@@ -1,0 +1,938 @@
+//! Bounded request/response framing for the local VM APP demo.
+#![allow(dead_code)]
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{self, Read, Write};
+
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DIMENSION: u32 = 2048;
+pub const MAX_EVENTS: usize = 64;
+pub const MAX_PRESSED_KEYS: usize = 256;
+pub const MAX_KEY_REPEATS: u16 = 32;
+const MAX_JSON_BYTES: usize = 64 * 1024;
+const MAX_HELLO_BYTES: usize = 512;
+const PROTOCOL: &str = "anyremote-app-demo-v6";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub seq: u64,
+    pub events: Vec<InputEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InputEvent {
+    /// A real button transition. The matching up is sent separately, so native
+    /// pressed/drag states exist for the duration of the user's gesture.
+    LeftDown {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    LeftUp {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Release only the left-button press owned by this connection, if any.
+    CancelPointer,
+    /// Latest pointer position in the displayed client image; no button state.
+    Move {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Atomic click convenience for scripted exercises; the GUI uses down/up.
+    Click {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Legacy scripted atomic-key helper. The GUI uses KeyEvent exclusively.
+    Key {
+        virtual_key: u16,
+    },
+    /// Raw physical transition. Repeat count comes from the native message;
+    /// repeated DOWNs retain one ownership entry. UP requires count=1/repeat=false.
+    KeyEvent {
+        epoch: u64,
+        key: KeyIdentity,
+        down: bool,
+        repeat: bool,
+        repeat_count: u16,
+        /// Source WM_SYSKEY classification, retained for diagnostics. SendInput
+        /// lets Windows choose the destination message from actual modifier state.
+        system: bool,
+    },
+    /// Release this connection's keys, then acknowledge a strictly newer epoch.
+    /// Failed cleanup keeps the old epoch and blocks further keyboard input.
+    KeyboardReset {
+        epoch: u64,
+    },
+    Text {
+        utf16: u16,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct KeyIdentity {
+    pub virtual_key: u16,
+    /// Set-1 byte, with E0 represented separately. Zero requests VK fallback;
+    /// Pause's E1 sequence must use VK_PAUSE with scan_code=0.
+    pub scan_code: u16,
+    pub extended: bool,
+}
+
+impl KeyIdentity {
+    /// VK may change with NumLock/layout during a press. A physical scan still
+    /// refers to the same held key; scanless fallback uses its virtual key.
+    pub fn same_physical_key(self, other: Self) -> bool {
+        if self.scan_code != 0 && other.scan_code != 0 {
+            self.scan_code == other.scan_code && self.extended == other.extended
+        } else {
+            self.scan_code == other.scan_code && self.virtual_key == other.virtual_key
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KeyboardState {
+    pub epoch: u64,
+    pub synchronized: bool,
+    /// Owned DOWNs remaining after this response's request sequence. This is
+    /// injected ownership, not a claim about physical keyboard state or receipt.
+    pub pressed: Vec<KeyIdentity>,
+}
+
+pub fn validate_key_identity(key: KeyIdentity) -> io::Result<()> {
+    if key.virtual_key == 0
+        || key.virtual_key > 0xfe
+        || matches!(key.virtual_key, 0x01 | 0x02 | 0x04..=0x06 | 0xe5 | 0xe7)
+        || key.scan_code > 0xff
+        || (key.virtual_key == 0x13 && key.scan_code != 0)
+        || (key.scan_code == 0 && matches!(key.virtual_key, 0x10..=0x12))
+    {
+        return Err(invalid("Unsupported raw key identity or scan encoding"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub seq: u64,
+    pub frame_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_100ns: i64,
+    pub source_pid: u32,
+    pub source_hwnd: u64,
+    pub status: String,
+    pub input_results: Vec<InputResult>,
+    pub keyboard_state: KeyboardState,
+    /// Current guest cursor shape, only when visible over the selected client.
+    /// Custom means the cursor has no supported standard shape mapping.
+    pub cursor: Option<CursorInfo>,
+    /// Accessible native caret bounds in selected-client physical pixels.
+    /// None means there is no usable caret; it must not imply exact anchoring.
+    pub caret: Option<CaretRect>,
+    /// Font at the actual focused insertion range, measured in remote physical
+    /// pixels. None means unavailable/mixed/stale; caret height is not a font size.
+    pub text_style: Option<TextStyle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TextStyle {
+    pub font_family: String,
+    pub em_height_px: f32,
+    pub weight: u16,
+    pub italic: bool,
+    /// Packed 0xRRGGBB; deliberately not the Windows COLORREF byte order.
+    pub foreground_rgb: Option<u32>,
+    pub background_rgb: Option<u32>,
+}
+
+pub fn validate_text_style(style: &TextStyle) -> io::Result<()> {
+    if style.font_family.trim().is_empty()
+        || style.font_family.len() > 128
+        || style.font_family.chars().any(char::is_control)
+        || !style.em_height_px.is_finite()
+        || !(1.0..=512.0).contains(&style.em_height_px)
+        || !(1..=1000).contains(&style.weight)
+        || style.foreground_rgb.is_some_and(|rgb| rgb > 0x00ff_ffff)
+        || style.background_rgb.is_some_and(|rgb| rgb > 0x00ff_ffff)
+    {
+        return Err(invalid("Text style contains invalid font units or values"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CursorInfo {
+    pub shape: CursorShape,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShape {
+    Arrow,
+    IBeam,
+    Hand,
+    SizeAll,
+    SizeNs,
+    SizeWe,
+    SizeNwSe,
+    SizeNeSw,
+    Wait,
+    AppStarting,
+    No,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CaretRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputResult {
+    pub accepted: bool,
+    pub detail: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hello {
+    protocol: String,
+    token: String,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn write_json<T: Serialize>(writer: &mut impl Write, value: &T, limit: usize) -> io::Result<()> {
+    let json = serde_json::to_vec(value).map_err(io::Error::other)?;
+    if json.is_empty() || json.len() > limit {
+        return Err(invalid("JSON message exceeds its size limit"));
+    }
+    writer.write_all(&(json.len() as u32).to_le_bytes())?;
+    writer.write_all(&json)
+}
+
+fn read_json<T: DeserializeOwned>(reader: &mut impl Read, limit: usize) -> io::Result<T> {
+    let mut size = [0; 4];
+    reader.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if size == 0 || size > limit {
+        return Err(invalid("JSON message exceeds its size limit"));
+    }
+    let mut json = vec![0; size];
+    reader.read_exact(&mut json)?;
+    serde_json::from_slice(&json).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid wire JSON: {error}"),
+        )
+    })
+}
+
+fn validate_token(token: &str) -> io::Result<()> {
+    if token.is_empty() || token.len() > 128 || !token.is_ascii() {
+        return Err(invalid("Session token must contain 1..128 ASCII bytes"));
+    }
+    Ok(())
+}
+
+pub fn write_hello(writer: &mut impl Write, token: &str) -> io::Result<()> {
+    validate_token(token)?;
+    write_json(
+        writer,
+        &Hello {
+            protocol: PROTOCOL.into(),
+            token: token.into(),
+        },
+        MAX_HELLO_BYTES,
+    )?;
+    writer.flush()
+}
+
+pub fn read_hello(reader: &mut impl Read) -> io::Result<String> {
+    let hello: Hello = read_json(reader, MAX_HELLO_BYTES)?;
+    if hello.protocol != PROTOCOL {
+        return Err(invalid("Unsupported APP demo protocol"));
+    }
+    validate_token(&hello.token)?;
+    Ok(hello.token)
+}
+
+fn validate_request(request: &Request) -> io::Result<()> {
+    if request.events.len() > MAX_EVENTS {
+        return Err(invalid("Too many input events"));
+    }
+    for event in &request.events {
+        match event {
+            InputEvent::Click {
+                x,
+                y,
+                width,
+                height,
+            }
+            | InputEvent::Move {
+                x,
+                y,
+                width,
+                height,
+            }
+            | InputEvent::LeftDown {
+                x,
+                y,
+                width,
+                height,
+            }
+            | InputEvent::LeftUp {
+                x,
+                y,
+                width,
+                height,
+            } if *width == 0
+                || *height == 0
+                || *width > MAX_DIMENSION
+                || *height > MAX_DIMENSION
+                || x >= width
+                || y >= height =>
+            {
+                return Err(invalid("Click coordinates exceed frame limits"));
+            }
+            InputEvent::Key { virtual_key } if *virtual_key == 0 || *virtual_key > 255 => {
+                return Err(invalid("Virtual key is outside the Windows key range"));
+            }
+            InputEvent::KeyEvent {
+                key,
+                down,
+                repeat,
+                repeat_count,
+                ..
+            } => {
+                validate_key_identity(*key)?;
+                if !(1..=MAX_KEY_REPEATS).contains(repeat_count)
+                    || (!down && (*repeat || *repeat_count != 1))
+                {
+                    return Err(invalid("Invalid raw key repeat count or UP flags"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn write_request(writer: &mut impl Write, request: &Request) -> io::Result<()> {
+    validate_request(request)?;
+    write_json(writer, request, MAX_JSON_BYTES)?;
+    writer.flush()
+}
+
+pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
+    let request = read_json(reader, MAX_JSON_BYTES)?;
+    validate_request(&request)?;
+    Ok(request)
+}
+
+fn frame_size(response: &Response) -> io::Result<usize> {
+    if response.keyboard_state.pressed.len() > MAX_PRESSED_KEYS {
+        return Err(invalid("Too many owned keyboard keys"));
+    }
+    for (i, key) in response.keyboard_state.pressed.iter().enumerate() {
+        validate_key_identity(*key)?;
+        if response.keyboard_state.pressed[..i]
+            .iter()
+            .any(|other| key.same_physical_key(*other))
+        {
+            return Err(invalid(
+                "Duplicate physical key in keyboard acknowledgement",
+            ));
+        }
+    }
+    if let Some(style) = &response.text_style {
+        validate_text_style(style)?;
+    }
+    if response.width > MAX_DIMENSION || response.height > MAX_DIMENSION {
+        return Err(invalid("Frame dimensions exceed the supported limit"));
+    }
+    if (response.width == 0) != (response.height == 0) {
+        return Err(invalid("An empty frame must have both dimensions zero"));
+    }
+    if response.status.len() > 4096
+        || response.input_results.len() > MAX_EVENTS
+        || response.input_results.iter().any(|r| r.detail.len() > 1024)
+    {
+        return Err(invalid("Response metadata exceeds its size limit"));
+    }
+    if let Some(caret) = response.caret
+        && (caret.x < 0
+            || caret.y < 0
+            || caret.width == 0
+            || caret.height == 0
+            || i64::from(caret.x) + i64::from(caret.width) > i64::from(MAX_DIMENSION)
+            || i64::from(caret.y) + i64::from(caret.height) > i64::from(MAX_DIMENSION))
+    {
+        return Err(invalid("Caret geometry exceeds client bounds"));
+    }
+    let bytes = (response.width as usize)
+        .checked_mul(response.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|bytes| *bytes <= MAX_FRAME_BYTES)
+        .ok_or_else(|| invalid("Frame byte count exceeds its size limit"))?;
+    Ok(bytes)
+}
+
+/// A length-prefixed JSON header followed by exactly width * height * 4 BGRA bytes.
+pub fn write_response(writer: &mut impl Write, response: &Response, bgra: &[u8]) -> io::Result<()> {
+    if frame_size(response)? != bgra.len() {
+        return Err(invalid(
+            "BGRA payload length does not match frame dimensions",
+        ));
+    }
+    write_json(writer, response, MAX_JSON_BYTES)?;
+    writer.write_all(bgra)?;
+    writer.flush()
+}
+
+pub fn read_response(reader: &mut impl Read) -> io::Result<(Response, Vec<u8>)> {
+    let response = read_json(reader, MAX_JSON_BYTES)?;
+    let mut bgra = vec![0; frame_size(&response)?];
+    reader.read_exact(&mut bgra)?;
+    Ok((response, bgra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn response() -> Response {
+        Response {
+            seq: 4,
+            frame_id: 9,
+            width: 2,
+            height: 1,
+            timestamp_100ns: 12345,
+            source_pid: 7,
+            source_hwnd: 10,
+            status: "ready".into(),
+            input_results: vec![InputResult {
+                accepted: true,
+                detail: "click sent".into(),
+            }],
+            cursor: Some(CursorInfo {
+                shape: CursorShape::IBeam,
+            }),
+            caret: Some(CaretRect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            }),
+            text_style: None,
+            keyboard_state: KeyboardState::default(),
+        }
+    }
+
+    #[test]
+    fn request_response_and_next_frame_preserve_boundaries() {
+        let request = Request {
+            seq: 4,
+            events: vec![
+                InputEvent::Click {
+                    x: 1,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+                InputEvent::Key { virtual_key: 65 },
+                InputEvent::Text { utf16: 0x4e2d },
+            ],
+        };
+        let frame = response();
+        let pixels = [0, 1, 2, 255, 3, 4, 5, 255];
+        let mut wire = Vec::new();
+        write_hello(&mut wire, "test-session-token").unwrap();
+        write_request(&mut wire, &request).unwrap();
+        write_response(&mut wire, &frame, &pixels).unwrap();
+        write_request(&mut wire, &request).unwrap();
+        let mut cursor = Cursor::new(wire);
+        assert_eq!(read_hello(&mut cursor).unwrap(), "test-session-token");
+        assert_eq!(read_request(&mut cursor).unwrap(), request);
+        assert_eq!(
+            read_response(&mut cursor).unwrap(),
+            (frame, pixels.to_vec())
+        );
+        assert_eq!(read_request(&mut cursor).unwrap(), request);
+        assert_eq!(cursor.position(), cursor.get_ref().len() as u64);
+    }
+
+    #[test]
+    fn rejects_large_prefix_before_reading_payload() {
+        for size in [0, (MAX_JSON_BYTES + 1) as u32, u32::MAX] {
+            assert_eq!(
+                read_request(&mut Cursor::new(size.to_le_bytes()))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_untrusted_frame_dimensions_before_allocation() {
+        for (width, height) in [(2049, 1), (1, 0), (u32::MAX, u32::MAX)] {
+            let frame = Response {
+                width,
+                height,
+                ..response()
+            };
+            let mut wire = Vec::new();
+            write_json(&mut wire, &frame, MAX_JSON_BYTES).unwrap();
+            assert_eq!(
+                read_response(&mut Cursor::new(wire)).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_event_flood_and_unknown_message_fields() {
+        let request = Request {
+            seq: 1,
+            events: vec![InputEvent::Key { virtual_key: 65 }; MAX_EVENTS + 1],
+        };
+        let mut wire = Vec::new();
+        write_json(&mut wire, &request, MAX_JSON_BYTES).unwrap();
+        assert!(read_request(&mut Cursor::new(wire)).is_err());
+        let mut wire = Vec::new();
+        write_json(
+            &mut wire,
+            &serde_json::json!({"seq":1,"events":[],"command":"exec"}),
+            MAX_JSON_BYTES,
+        )
+        .unwrap();
+        assert!(read_request(&mut Cursor::new(wire)).is_err());
+    }
+
+    #[test]
+    fn truncated_frame_is_not_treated_as_complete() {
+        let mut wire = Vec::new();
+        write_json(&mut wire, &response(), MAX_JSON_BYTES).unwrap();
+        wire.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            read_response(&mut Cursor::new(wire)).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn zero_frame_is_valid_but_mismatched_payload_is_not() {
+        let empty = Response {
+            width: 0,
+            height: 0,
+            status: "waiting for capture".into(),
+            ..response()
+        };
+        let mut wire = Vec::new();
+        write_response(&mut wire, &empty, &[]).unwrap();
+        assert_eq!(
+            read_response(&mut Cursor::new(wire)).unwrap(),
+            (empty, vec![])
+        );
+        let mut wire = Vec::new();
+        assert!(write_response(&mut wire, &response(), &[0; 7]).is_err());
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn hello_rejects_bad_version_and_oversized_token() {
+        let mut wire = Vec::new();
+        write_json(
+            &mut wire,
+            &Hello {
+                protocol: "other".into(),
+                token: "a".into(),
+            },
+            MAX_HELLO_BYTES,
+        )
+        .unwrap();
+        assert!(read_hello(&mut Cursor::new(wire)).is_err());
+        assert!(write_hello(&mut Vec::new(), &"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn click_coordinates_must_belong_to_the_announced_frame() {
+        for (x, y, width, height) in [(2, 0, 2, 1), (0, 1, 2, 1), (0, 0, 0, 0), (0, 0, 2049, 1)] {
+            let request = Request {
+                seq: 0,
+                events: vec![InputEvent::Click {
+                    x,
+                    y,
+                    width,
+                    height,
+                }],
+            };
+            let mut wire = Vec::new();
+            write_json(&mut wire, &request, MAX_JSON_BYTES).unwrap();
+            assert!(read_request(&mut Cursor::new(wire)).is_err());
+        }
+    }
+
+    #[test]
+    fn movement_and_metadata_round_trip_without_a_new_image() {
+        let request = Request {
+            seq: 15,
+            events: vec![InputEvent::Move {
+                x: 20,
+                y: 10,
+                width: 640,
+                height: 400,
+            }],
+        };
+        let metadata = Response {
+            width: 0,
+            height: 0,
+            cursor: Some(CursorInfo {
+                shape: CursorShape::Custom,
+            }),
+            caret: Some(CaretRect {
+                x: 32,
+                y: 15,
+                width: 1,
+                height: 20,
+            }),
+            ..response()
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request).unwrap();
+        write_response(&mut wire, &metadata, &[]).unwrap();
+        let mut wire = Cursor::new(wire);
+        assert_eq!(read_request(&mut wire).unwrap(), request);
+        assert_eq!(read_response(&mut wire).unwrap(), (metadata, vec![]));
+    }
+
+    #[test]
+    fn rejects_untrusted_movement_and_caret_bounds() {
+        let mut wire = Vec::new();
+        write_json(
+            &mut wire,
+            &Request {
+                seq: 0,
+                events: vec![InputEvent::Move {
+                    x: 2,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                }],
+            },
+            MAX_JSON_BYTES,
+        )
+        .unwrap();
+        assert!(read_request(&mut Cursor::new(wire)).is_err());
+        for caret in [
+            CaretRect {
+                x: -1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            CaretRect {
+                x: i32::MAX,
+                y: 0,
+                width: u32::MAX,
+                height: 1,
+            },
+            CaretRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1,
+            },
+        ] {
+            let mut wire = Vec::new();
+            write_json(
+                &mut wire,
+                &Response {
+                    caret: Some(caret),
+                    ..response()
+                },
+                MAX_JSON_BYTES,
+            )
+            .unwrap();
+            assert!(read_response(&mut Cursor::new(wire)).is_err());
+        }
+    }
+
+    #[test]
+    fn button_transitions_and_cancellation_preserve_order_across_messages() {
+        let events = [
+            InputEvent::LeftDown {
+                x: 30,
+                y: 10,
+                width: 640,
+                height: 400,
+            },
+            InputEvent::Move {
+                x: 70,
+                y: 10,
+                width: 640,
+                height: 400,
+            },
+            InputEvent::LeftUp {
+                x: 70,
+                y: 10,
+                width: 640,
+                height: 400,
+            },
+            InputEvent::CancelPointer,
+        ];
+        let mut wire = Vec::new();
+        for (seq, event) in events.iter().enumerate() {
+            write_request(
+                &mut wire,
+                &Request {
+                    seq: seq as u64,
+                    events: vec![event.clone()],
+                },
+            )
+            .unwrap();
+        }
+        let mut wire = Cursor::new(wire);
+        for (seq, event) in events.into_iter().enumerate() {
+            assert_eq!(
+                read_request(&mut wire).unwrap(),
+                Request {
+                    seq: seq as u64,
+                    events: vec![event]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn physical_font_metadata_round_trips_without_a_new_pixel_frame() {
+        let style = TextStyle {
+            font_family: "Example Sans".into(),
+            em_height_px: 18.5,
+            weight: 400,
+            italic: false,
+            foreground_rgb: Some(0x123456),
+            background_rgb: None,
+        };
+        let frame = Response {
+            width: 0,
+            height: 0,
+            text_style: Some(style),
+            ..response()
+        };
+        let mut wire = Vec::new();
+        write_response(&mut wire, &frame, &[]).unwrap();
+        assert_eq!(
+            read_response(&mut Cursor::new(wire)).unwrap(),
+            (frame, vec![])
+        );
+    }
+
+    #[test]
+    fn font_metadata_rejects_unknown_units_and_unbounded_values() {
+        let valid = TextStyle {
+            font_family: "Example Sans".into(),
+            em_height_px: 19.0,
+            weight: 400,
+            italic: false,
+            foreground_rgb: None,
+            background_rgb: None,
+        };
+        for em in [f32::NAN, f32::INFINITY, 0.0, -2.0, 513.0] {
+            assert!(
+                validate_text_style(&TextStyle {
+                    em_height_px: em,
+                    ..valid.clone()
+                })
+                .is_err()
+            );
+        }
+        for family in ["".into(), " ".into(), "bad\0name".into(), "x".repeat(129)] {
+            assert!(
+                validate_text_style(&TextStyle {
+                    font_family: family,
+                    ..valid.clone()
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            validate_text_style(&TextStyle {
+                weight: 0,
+                ..valid.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_text_style(&TextStyle {
+                weight: 1001,
+                ..valid.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_text_style(&TextStyle {
+                foreground_rgb: Some(0xff123456),
+                ..valid
+            })
+            .is_err()
+        );
+    }
+
+    fn raw_key() -> KeyIdentity {
+        KeyIdentity {
+            virtual_key: 0xa3,
+            scan_code: 0x1d,
+            extended: true,
+        }
+    }
+
+    #[test]
+    fn raw_keyboard_reset_repeats_and_ack_round_trip() {
+        let request = Request {
+            seq: 5,
+            events: vec![
+                InputEvent::KeyboardReset { epoch: 1 },
+                InputEvent::KeyEvent {
+                    epoch: 1,
+                    key: raw_key(),
+                    down: true,
+                    repeat: false,
+                    repeat_count: 3,
+                    system: false,
+                },
+            ],
+        };
+        let frame = Response {
+            keyboard_state: KeyboardState {
+                epoch: 1,
+                synchronized: true,
+                pressed: vec![raw_key()],
+            },
+            ..response()
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request).unwrap();
+        write_response(&mut wire, &frame, &[0; 8]).unwrap();
+        let mut wire = Cursor::new(wire);
+        assert_eq!(read_request(&mut wire).unwrap(), request);
+        assert_eq!(read_response(&mut wire).unwrap().0, frame);
+    }
+
+    #[test]
+    fn raw_wire_rejects_unbounded_repeats_and_ambiguous_up() {
+        for (down, repeat, repeat_count) in [
+            (true, false, 0),
+            (true, true, 33),
+            (false, true, 1),
+            (false, false, 2),
+        ] {
+            let request = Request {
+                seq: 1,
+                events: vec![InputEvent::KeyEvent {
+                    epoch: 1,
+                    key: raw_key(),
+                    down,
+                    repeat,
+                    repeat_count,
+                    system: false,
+                }],
+            };
+            let mut wire = Vec::new();
+            write_json(&mut wire, &request, MAX_JSON_BYTES).unwrap();
+            assert!(read_request(&mut Cursor::new(wire)).is_err());
+        }
+        for key in [
+            KeyIdentity {
+                scan_code: 0xe01d,
+                ..raw_key()
+            },
+            KeyIdentity {
+                virtual_key: 0x13,
+                scan_code: 0x45,
+                extended: false,
+            },
+            KeyIdentity {
+                virtual_key: 0xe7,
+                scan_code: 0,
+                extended: false,
+            },
+            KeyIdentity {
+                virtual_key: 1,
+                scan_code: 0,
+                extended: false,
+            },
+        ] {
+            assert!(validate_key_identity(key).is_err());
+        }
+        assert!(
+            validate_key_identity(KeyIdentity {
+                virtual_key: 0x13,
+                scan_code: 0,
+                extended: false
+            })
+            .is_ok()
+        );
+        // Ordinary Alt, Win, function keys and editing keys have no shortcut list.
+        for virtual_key in [0xa4, 0x5b, 0x70, 0x73, 0x87, 0x41] {
+            assert!(
+                validate_key_identity(KeyIdentity {
+                    virtual_key,
+                    scan_code: 0,
+                    extended: false
+                })
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_ack_rejects_duplicate_physical_keys_even_when_vk_changes() {
+        let frame = Response {
+            keyboard_state: KeyboardState {
+                epoch: 3,
+                synchronized: true,
+                pressed: vec![
+                    raw_key(),
+                    KeyIdentity {
+                        virtual_key: 0x11,
+                        ..raw_key()
+                    },
+                ],
+            },
+            ..response()
+        };
+        let mut wire = Vec::new();
+        write_json(&mut wire, &frame, MAX_JSON_BYTES).unwrap();
+        assert!(read_response(&mut Cursor::new(wire)).is_err());
+        assert!(!raw_key().same_physical_key(KeyIdentity {
+            extended: false,
+            ..raw_key()
+        }));
+    }
+}

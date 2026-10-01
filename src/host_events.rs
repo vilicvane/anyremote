@@ -1,0 +1,414 @@
+//! Coalesced event wakeups for the host. No polling or input injection occurs here.
+//! Hooks and the WTS notification window live and are destroyed on one thread.
+#![allow(dead_code)]
+
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use anyhow::{Context, Result, ensure};
+use windows::{
+    Win32::{
+        Foundation::{
+            CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+        },
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+            Threading::{
+                CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
+            },
+        },
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+pub const INPUT: u32 = 1;
+pub const FRAME: u32 = 2;
+pub const CONTEXT: u32 = 4;
+pub const CLOSED: u32 = 8;
+pub const STYLE: u32 = 16;
+
+#[derive(Default)]
+pub struct Signal {
+    pending: Mutex<u32>,
+    changed: Condvar,
+}
+
+impl Signal {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn notify(&self, bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *pending |= bits;
+        self.changed.notify_one();
+    }
+
+    /// Return all pending bits, or zero when the caller's absolute deadline ends.
+    /// The predicate and wait use one mutex, so pre-wait notifications are retained.
+    pub fn wait(&self, deadline: Option<Instant>) -> u32 {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while *pending == 0 {
+            pending = if let Some(deadline) = deadline {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return 0;
+                };
+                self.changed
+                    .wait_timeout(pending, remaining)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0
+            } else {
+                self.changed
+                    .wait(pending)
+                    .unwrap_or_else(|error| error.into_inner())
+            };
+        }
+        std::mem::take(&mut *pending)
+    }
+}
+
+struct StopEvent(HANDLE);
+// Kernel event handles support SetEvent and waits from different threads. Arc
+// keeps the handle alive until both the waiting thread and the owner release it.
+unsafe impl Send for StopEvent {}
+unsafe impl Sync for StopEvent {}
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static WATCH_SIGNAL: RefCell<Option<Arc<Signal>>> = const { RefCell::new(None) };
+}
+
+fn notify_context() {
+    let _ = WATCH_SIGNAL.try_with(|slot| {
+        if let Ok(signal) = slot.try_borrow()
+            && let Some(signal) = signal.as_ref()
+        {
+            signal.notify(CONTEXT);
+        }
+    });
+}
+
+unsafe extern "system" fn win_event(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time_ms: u32,
+) {
+    notify_context();
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_WTSSESSION_CHANGE => {
+            notify_context();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+struct Registration {
+    instance: HINSTANCE,
+    class: Vec<u16>,
+    registered_class: bool,
+    window: HWND,
+    session_registered: bool,
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl Registration {
+    fn create() -> Result<Self> {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class: Vec<u16> = format!(
+                "AnyRemoteHostEvents-{}-{}",
+                std::process::id(),
+                GetCurrentThreadId()
+            )
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+            let mut registration = Self {
+                instance,
+                class,
+                registered_class: false,
+                window: HWND::default(),
+                session_registered: false,
+                hooks: Vec::new(),
+            };
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: PCWSTR(registration.class.as_ptr()),
+                ..Default::default()
+            };
+            ensure!(
+                RegisterClassW(&class) != 0,
+                "register event notification window: {}",
+                windows::core::Error::from_thread()
+            );
+            registration.registered_class = true;
+            registration.window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                PCWSTR(registration.class.as_ptr()),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(instance),
+                None,
+            )
+            .context("create message-only event notification window")?;
+            WTSRegisterSessionNotification(registration.window, NOTIFY_FOR_THIS_SESSION)
+                .context("register current-session lock/unlock notifications")?;
+            registration.session_registered = true;
+            for event in [
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                EVENT_SYSTEM_CAPTURESTART,
+                EVENT_SYSTEM_CAPTUREEND,
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_HIDE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_VALUECHANGE,
+                EVENT_OBJECT_STATECHANGE,
+                EVENT_OBJECT_SELECTION,
+                EVENT_OBJECT_SELECTIONADD,
+                EVENT_OBJECT_SELECTIONREMOVE,
+                EVENT_OBJECT_SELECTIONWITHIN,
+            ] {
+                let hook = SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(win_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                ensure!(
+                    !hook.0.is_null(),
+                    "register WinEvent {event:#x}: {}",
+                    windows::core::Error::from_thread()
+                );
+                registration.hooks.push(hook);
+            }
+            Ok(registration)
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unsafe {
+            for hook in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(hook);
+            }
+            if self.session_registered {
+                let _ = WTSUnRegisterSessionNotification(self.window);
+            }
+            if !self.window.0.is_null() {
+                let _ = DestroyWindow(self.window);
+            }
+            if self.registered_class {
+                let _ = UnregisterClassW(PCWSTR(self.class.as_ptr()), Some(self.instance));
+            }
+        }
+    }
+}
+
+pub struct DesktopWatch {
+    thread_id: u32,
+    stop: Arc<StopEvent>,
+    thread: Option<JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
+}
+
+struct ObserverHealth(Arc<AtomicBool>);
+impl Drop for ObserverHealth {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl DesktopWatch {
+    pub fn start(signal: Arc<Signal>) -> Result<Self> {
+        let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }?));
+        let thread_stop = stop.clone();
+        let alive = Arc::new(AtomicBool::new(false));
+        let thread_alive = alive.clone();
+        let (ready, started) = mpsc::sync_channel::<Result<u32, String>>(1);
+        let thread = thread::Builder::new()
+            .name("app-desktop-events".into())
+            .spawn(move || {
+                let health = ObserverHealth(thread_alive.clone());
+                WATCH_SIGNAL.with(|slot| slot.replace(Some(signal.clone())));
+                let registration = match Registration::create() {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        let _ = ready.send(Err(format!("{error:#}")));
+                        WATCH_SIGNAL.with(|slot| slot.replace(None));
+                        signal.notify(CLOSED);
+                        return;
+                    }
+                };
+                let thread_id = unsafe { GetCurrentThreadId() };
+                thread_alive.store(true, Ordering::Release);
+                if ready.send(Ok(thread_id)).is_ok() {
+                    signal.notify(CONTEXT);
+                    // The native stop event also wakes this wait if a full message
+                    // queue prevents PostThreadMessage(WM_QUIT). No periodic timeout.
+                    'messages: loop {
+                        let result = unsafe {
+                            MsgWaitForMultipleObjectsEx(
+                                Some(&[thread_stop.0]),
+                                INFINITE,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            )
+                        };
+                        if result == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        if result.0 != WAIT_OBJECT_0.0 + 1 {
+                            break;
+                        }
+                        let mut message = MSG::default();
+                        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
+                        {
+                            if unsafe { WaitForSingleObject(thread_stop.0, 0) } == WAIT_OBJECT_0 {
+                                break 'messages;
+                            }
+                            if message.message == WM_QUIT {
+                                break 'messages;
+                            }
+                            unsafe {
+                                DispatchMessageW(&message);
+                            }
+                        }
+                    }
+                }
+                drop(health);
+                drop(registration);
+                WATCH_SIGNAL.with(|slot| slot.replace(None));
+                signal.notify(CLOSED);
+            })
+            .context("start desktop event observer thread")?;
+        match started.recv() {
+            Ok(Ok(thread_id)) => Ok(Self {
+                thread_id,
+                stop,
+                thread: Some(thread),
+                alive,
+            }),
+            result => {
+                unsafe {
+                    let _ = SetEvent(stop.0);
+                }
+                let _ = thread.join();
+                anyhow::bail!(
+                    "desktop event observer did not start: {}",
+                    match result {
+                        Ok(Err(error)) => error,
+                        Err(error) => error.to_string(),
+                        Ok(Ok(_)) => unreachable!(),
+                    }
+                )
+            }
+        }
+    }
+
+    pub fn health(&self) -> Arc<AtomicBool> {
+        self.alive.clone()
+    }
+}
+
+impl Drop for DesktopWatch {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            let _ = SetEvent(self.stop.0);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn queued_notifications_coalesce_and_are_consumed_once() {
+        let signal = Signal::new();
+        signal.notify(INPUT);
+        signal.notify(FRAME | INPUT);
+        assert_eq!(signal.wait(None), INPUT | FRAME);
+        assert_eq!(signal.wait(Some(Instant::now())), 0);
+    }
+
+    #[test]
+    fn notification_wakes_a_waiting_consumer_without_a_timer() {
+        let signal = Signal::new();
+        let consumer = signal.clone();
+        let waiter =
+            thread::spawn(move || consumer.wait(Some(Instant::now() + Duration::from_secs(2))));
+        signal.notify(CONTEXT);
+        assert_eq!(waiter.join().unwrap(), CONTEXT);
+    }
+
+    #[test]
+    fn absolute_deadline_does_not_consume_later_notifications() {
+        let signal = Signal::new();
+        assert_eq!(signal.wait(Some(Instant::now())), 0);
+        signal.notify(CLOSED);
+        assert_eq!(signal.wait(Some(Instant::now())), CLOSED);
+    }
+}

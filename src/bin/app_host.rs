@@ -1,0 +1,2494 @@
+#![windows_subsystem = "windows"]
+#![recursion_limit = "512"]
+
+//! Minimal fixed-window capture/input host. This is an unlocked-desktop demo,
+//! not a session broker: input is rejected across lock/UAC/foreground changes.
+
+use std::{
+    fs::{self, File},
+    mem::size_of,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use serde_json::{Value, json};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::ClientToScreen,
+        },
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetWindowDpiAwarenessContext,
+                LogicalToPhysicalPointForPerMonitorDPI, SetProcessDpiAwarenessContext,
+                SetThreadDpiAwarenessContext,
+            },
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::GUID,
+};
+
+#[allow(dead_code)]
+#[path = "../capture.rs"]
+mod capture;
+#[path = "../host_events.rs"]
+mod host_events;
+#[path = "../host_pipeline.rs"]
+mod host_pipeline;
+#[path = "../hyperv_socket.rs"]
+mod hyperv_socket;
+#[path = "../remote_wire.rs"]
+mod remote_wire;
+#[allow(dead_code)]
+#[path = "../session.rs"]
+mod session;
+#[path = "../text_style.rs"]
+mod text_style;
+#[path = "../window_placement.rs"]
+mod window_placement;
+
+use capture::{CapturedFrame, WindowCapture};
+use host_events::{CLOSED, CONTEXT, DesktopWatch, FRAME, INPUT, STYLE, Signal};
+use host_pipeline::{AsyncLog, Outbound, Outbox, elapsed_us};
+use hyperv_socket::{HyperVListener, HyperVStream};
+use remote_wire::{
+    CaretRect, CursorInfo, CursorShape, HostTiming, InputEvent, InputResult, KeyIdentity,
+    KeyboardState, Request, Response, ResponseKind,
+};
+use text_style::TextStyleReader;
+
+#[derive(Parser)]
+struct Arguments {
+    #[arg(long, value_parser = parse_hwnd)]
+    hwnd: usize,
+    #[arg(long)]
+    pid: u32,
+    #[arg(long)]
+    service: String,
+    #[arg(long)]
+    token_file: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 3600)]
+    seconds: u64,
+}
+
+fn parse_hwnd(value: &str) -> std::result::Result<usize, String> {
+    let result = if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        usize::from_str_radix(hex, 16)
+    } else {
+        value.parse()
+    };
+    result.map_err(|error| error.to_string())
+}
+
+struct Target {
+    hwnd: HWND,
+    pid: u32,
+    process: HANDLE,
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.process);
+        }
+    }
+}
+
+impl Target {
+    fn new(hwnd: usize, pid: u32) -> Result<Self> {
+        ensure!(hwnd != 0 && pid != 0, "target HWND/PID must be nonzero");
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .context("open fixed target process")?;
+        let target = Self {
+            hwnd: HWND(hwnd as *mut _),
+            pid,
+            process,
+        };
+        target.validate()?;
+        Ok(target)
+    }
+
+    fn validate(&self) -> Result<()> {
+        unsafe {
+            ensure!(
+                WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT,
+                "target process has exited"
+            );
+            ensure!(
+                IsWindow(Some(self.hwnd)).as_bool(),
+                "target window has closed"
+            );
+            let mut pid = 0;
+            GetWindowThreadProcessId(self.hwnd, Some(&mut pid));
+            ensure!(pid == self.pid, "target window identity changed");
+            ensure!(
+                IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool(),
+                "target is hidden or minimized"
+            );
+        }
+        Ok(())
+    }
+
+    fn owns(&self, hwnd: HWND) -> bool {
+        hwnd == self.hwnd || unsafe { IsChild(self.hwnd, hwnd).as_bool() }
+    }
+
+    fn client_geometry(&self) -> Result<(POINT, u32, u32)> {
+        self.validate()?;
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut rect).context("read target client rectangle")?;
+            ensure!(
+                ClientToScreen(self.hwnd, &mut origin).as_bool(),
+                "map client to screen"
+            );
+        }
+        ensure!(
+            rect.right > rect.left && rect.bottom > rect.top,
+            "empty client rectangle"
+        );
+        Ok((
+            origin,
+            (rect.right - rect.left) as u32,
+            (rect.bottom - rect.top) as u32,
+        ))
+    }
+
+    fn crop(&self, frame: CapturedFrame) -> Result<CapturedFrame> {
+        let (origin, width, height) = self.client_geometry()?;
+        ensure!(
+            width <= remote_wire::MAX_DIMENSION && height <= remote_wire::MAX_DIMENSION,
+            "client image exceeds demo frame limits"
+        );
+        let mut dwm = RECT::default();
+        let mut outer = RECT::default();
+        let dwm_ok = unsafe {
+            DwmGetWindowAttribute(
+                self.hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut dwm as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        unsafe {
+            GetWindowRect(self.hwnd, &mut outer).context("read physical window rectangle")?;
+        }
+        let candidates = if dwm_ok {
+            vec![dwm, outer]
+        } else {
+            vec![outer]
+        };
+        let mut selected = None;
+        for bounds in candidates {
+            if let Some(crop) =
+                crop_rectangle(frame.width, frame.height, bounds, origin, width, height)
+            {
+                selected = Some(crop);
+                break;
+            }
+        }
+        let (x, y) = selected.context(
+            "WGC dimensions do not match current physical window bounds; resize in progress",
+        )?;
+        let stride = frame.width as usize * 4;
+        let row = width as usize * 4;
+        let mut pixels = Vec::with_capacity(row * height as usize);
+        for offset in y..y + height {
+            let start = offset as usize * stride + x as usize * 4;
+            pixels.extend_from_slice(&frame.bgra[start..start + row]);
+        }
+        Ok(CapturedFrame {
+            width,
+            height,
+            bgra: pixels,
+            timestamp_100ns: frame.timestamp_100ns,
+        })
+    }
+
+    fn input_environment(&self, keyboard: &KeyboardLease) -> Result<()> {
+        self.validate()?;
+        ensure_unlocked()?;
+        unsafe {
+            for key in [
+                VK_LCONTROL,
+                VK_RCONTROL,
+                VK_LMENU,
+                VK_RMENU,
+                VK_LSHIFT,
+                VK_RSHIFT,
+                VK_LWIN,
+                VK_RWIN,
+            ] {
+                ensure!(
+                    GetAsyncKeyState(i32::from(key.0)) >= 0 || keyboard.owns_guest_vk(key.0),
+                    "local modifier is held; input rejected"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn input_context(&self, keyboard: &KeyboardLease) -> Result<()> {
+        self.input_environment(keyboard)?;
+        unsafe {
+            ensure!(
+                GetForegroundWindow() == self.hwnd,
+                "target is not foreground; activate its native window once"
+            );
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let tid = GetWindowThreadProcessId(self.hwnd, None);
+            GetGUIThreadInfo(tid, &mut info).context("query target keyboard focus")?;
+            ensure!(
+                self.owns(info.hwndFocus),
+                "keyboard focus is outside the target window"
+            );
+        }
+        Ok(())
+    }
+
+    fn held_pointer_context(&self, keyboard: &KeyboardLease) -> Result<()> {
+        self.input_context(keyboard)?;
+        unsafe {
+            let tid = GetWindowThreadProcessId(self.hwnd, None);
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(tid, &mut info).context("query held pointer capture owner")?;
+            ensure!(
+                info.hwndCapture.0.is_null() || self.owns(info.hwndCapture),
+                "mouse capture left the selected app during its owned press"
+            );
+        }
+        Ok(())
+    }
+
+    fn text_batch(
+        &self,
+        units: &[u16],
+        keyboard: &KeyboardLease,
+        unicode: &mut UnicodeLease,
+    ) -> TextBatchResult {
+        let mut accepted_units = 0;
+        let result = (|| -> Result<()> {
+            ensure!(
+                !units.is_empty() && units.len() <= remote_wire::MAX_EVENTS,
+                "invalid Unicode batch size"
+            );
+            ensure!(
+                unicode.pending.is_none(),
+                "previous Unicode UP remains pending"
+            );
+            ensure!(
+                units.iter().all(|unit| *unit >= 0x20 && *unit != 0x7f),
+                "control characters must use raw key events"
+            );
+            ensure!(
+                !keyboard
+                    .owned
+                    .iter()
+                    .any(|owned| matches!(owned.guest_vk, 0xa2..=0xa5 | 0x5b | 0x5c)),
+                "committed text requires releasing raw Ctrl/Alt/Windows modifiers first"
+            );
+            let inputs: Vec<_> = units
+                .iter()
+                .flat_map(|unit| key_pair(VIRTUAL_KEY(0), *unit, KEYEVENTF_UNICODE))
+                .collect();
+            // One fresh, complete safety check immediately before atomic queue
+            // insertion. No cached desktop/focus/security state is used.
+            self.input_context(keyboard)?;
+            let inserted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
+            accepted_units = unicode.record_prefix(units, inserted)?;
+            ensure!(
+                inserted == inputs.len(),
+                "Unicode batch inserted {inserted}/{} transitions; incomplete unit or uninserted suffix was not accepted",
+                inputs.len()
+            );
+            Ok(())
+        })();
+        TextBatchResult {
+            accepted_units,
+            result,
+        }
+    }
+
+    fn apply(
+        &self,
+        event: &InputEvent,
+        pointer: &mut PointerLease,
+        keyboard: &mut KeyboardLease,
+    ) -> Result<()> {
+        if matches!(event, InputEvent::CancelPointer) {
+            return pointer.cancel(self);
+        }
+        if let InputEvent::KeyboardReset { epoch } = *event {
+            return keyboard.reset_with(epoch, &mut NativeKeyboard::new(self.hwnd));
+        }
+        ensure!(
+            keyboard.synchronized || keyboard.owned.is_empty(),
+            "previous key cleanup is still pending"
+        );
+        if let InputEvent::LeftUp {
+            x,
+            y,
+            width,
+            height,
+        } = *event
+        {
+            ensure!(
+                pointer.state.held,
+                "this connection has no left-button press to release"
+            );
+            // Release takes priority over stale geometry, lost focus, or a closed
+            // target. Only a valid target point may move the pointer beforehand.
+            let move_event = InputEvent::Move {
+                x,
+                y,
+                width,
+                height,
+            };
+            if let Err(error) = self.apply(&move_event, pointer, keyboard) {
+                pointer
+                    .cancel(self)
+                    .context("cancel owned pointer after invalid release position")?;
+                return Err(error).context(
+                    "pointer gesture cancelled because release position is no longer valid",
+                );
+            }
+            return pointer.release();
+        }
+        let moving = matches!(event, InputEvent::Move { .. });
+        // Keyboard input needs established focus. A real mouse click establishes
+        // that focus itself; hover never activates or raises a background APP.
+        if matches!(
+            event,
+            InputEvent::Move { .. } | InputEvent::Click { .. } | InputEvent::LeftDown { .. }
+        ) {
+            self.input_environment(keyboard)?;
+        } else {
+            self.input_context(keyboard)?;
+        }
+        match *event {
+            InputEvent::Click {
+                x,
+                y,
+                width: displayed_width,
+                height: displayed_height,
+            }
+            | InputEvent::Move {
+                x,
+                y,
+                width: displayed_width,
+                height: displayed_height,
+            }
+            | InputEvent::LeftDown {
+                x,
+                y,
+                width: displayed_width,
+                height: displayed_height,
+            } => {
+                if !moving {
+                    ensure!(
+                        !pointer.state.held,
+                        "this connection already holds the left button"
+                    );
+                }
+                for button in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+                    if button == VK_LBUTTON && pointer.state.held {
+                        continue;
+                    }
+                    ensure!(
+                        unsafe { GetAsyncKeyState(i32::from(button.0)) } >= 0,
+                        "local mouse button is held; pointer event rejected"
+                    );
+                }
+                let (origin, width, height) = self.client_geometry()?;
+                ensure!(
+                    width == displayed_width && height == displayed_height,
+                    "target was resized after this client image; pointer event rejected"
+                );
+                ensure!(
+                    x < width && y < height,
+                    "pointer outside current client image"
+                );
+                let point = POINT {
+                    x: origin.x + x as i32,
+                    y: origin.y + y as i32,
+                };
+                let mut foreground_request = None;
+                let mut raised = false;
+                if !moving {
+                    // Windows may deny programmatic foreground activation.
+                    // An explicit click can still target this one known window:
+                    // raise it without activation, then let the actual click
+                    // perform normal Windows activation and child focus.
+                    unsafe {
+                        if GetForegroundWindow() != self.hwnd {
+                            foreground_request = Some(SetForegroundWindow(self.hwnd).as_bool());
+                        }
+                        if !self.owns(WindowFromPoint(point)) {
+                            SetWindowPos(
+                                self.hwnd,
+                                Some(HWND_TOP),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            )
+                            .context("raise selected window for explicit click")?;
+                            raised = true;
+                        }
+                    }
+                }
+                let hit = unsafe { WindowFromPoint(point) };
+                ensure!(
+                    self.owns(hit),
+                    "pointer point is obscured: {}",
+                    pointer_diagnostic(
+                        self.hwnd,
+                        hit,
+                        point,
+                        origin,
+                        width,
+                        height,
+                        foreground_request,
+                        raised
+                    )
+                );
+                let (left, top, screen_width, screen_height) = unsafe {
+                    (
+                        GetSystemMetrics(SM_XVIRTUALSCREEN),
+                        GetSystemMetrics(SM_YVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    )
+                };
+                let dx = absolute_coordinate(point.x, left, screen_width)
+                    .context("click outside virtual screen")?;
+                let dy = absolute_coordinate(point.y, top, screen_height)
+                    .context("click outside virtual screen")?;
+                let mouse = |flags| INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let movement =
+                    mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+                self.input_environment(keyboard)?;
+                let (latest_origin, latest_width, latest_height) = self.client_geometry()?;
+                ensure!(
+                    latest_origin.x == origin.x
+                        && latest_origin.y == origin.y
+                        && latest_width == width
+                        && latest_height == height,
+                    "target moved or resized before pointer delivery"
+                );
+                let hit = unsafe { WindowFromPoint(point) };
+                ensure!(
+                    self.owns(hit),
+                    "pointer target changed before delivery: {}",
+                    pointer_diagnostic(
+                        self.hwnd,
+                        hit,
+                        point,
+                        origin,
+                        width,
+                        height,
+                        foreground_request,
+                        raised
+                    )
+                );
+                ensure!(
+                    unsafe { SendInput(&[movement], size_of::<INPUT>() as i32) } == 1,
+                    "SendInput did not accept the pointer movement"
+                );
+                if !moving {
+                    self.input_environment(keyboard)?;
+                    ensure!(
+                        self.owns(unsafe { WindowFromPoint(point) }),
+                        "pointer target changed after movement and before button down"
+                    );
+                    pointer.press()?;
+                    if matches!(event, InputEvent::Click { .. }) {
+                        pointer.release()?;
+                    }
+                }
+            }
+            InputEvent::Key { virtual_key } => {
+                ensure!(
+                    keyboard.owned.is_empty(),
+                    "legacy atomic key cannot run while raw keys are held"
+                );
+                ensure!(
+                    allowed_key(virtual_key),
+                    "key is outside the demo whitelist"
+                );
+                ensure!(
+                    unsafe { GetAsyncKeyState(i32::from(virtual_key)) } >= 0,
+                    "key is already physically held"
+                );
+                let flags = if matches!(virtual_key, 0x21..=0x28 | 0x2d | 0x2e) {
+                    KEYEVENTF_EXTENDEDKEY
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                };
+                let inputs = key_pair(VIRTUAL_KEY(virtual_key), 0, flags);
+                self.input_context(keyboard)?;
+                send_pair_or_click(&inputs, &inputs[1])?;
+            }
+            InputEvent::KeyEvent {
+                epoch,
+                key,
+                down,
+                repeat,
+                repeat_count,
+                system: _,
+            } => {
+                keyboard.transition_with(
+                    epoch,
+                    key,
+                    down,
+                    repeat,
+                    repeat_count,
+                    &mut NativeKeyboard::new(self.hwnd),
+                )?;
+            }
+            InputEvent::Text { .. } => {
+                unreachable!("Text is processed through the owned Unicode batch path")
+            }
+            InputEvent::LeftUp { .. }
+            | InputEvent::CancelPointer
+            | InputEvent::KeyboardReset { .. } => {
+                unreachable!("handled before target validation")
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_owned_capture(&self) -> Result<()> {
+        ensure_unlocked()?;
+        unsafe {
+            // A vanished target cannot receive a click. Do not touch any reused
+            // HWND or another process while cleaning up our own injected button.
+            if WaitForSingleObject(self.process, 0) != WAIT_TIMEOUT
+                || !IsWindow(Some(self.hwnd)).as_bool()
+            {
+                return Ok(());
+            }
+            let mut pid = 0;
+            let tid = GetWindowThreadProcessId(self.hwnd, Some(&mut pid));
+            if pid != self.pid {
+                return Ok(());
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(tid, &mut info)
+                .context("query owned capture before pointer cancellation")?;
+            if info.hwndCapture.0.is_null() || !self.owns(info.hwndCapture) {
+                return Ok(());
+            }
+            let capture = info.hwndCapture;
+            let mut capture_pid = 0;
+            GetWindowThreadProcessId(capture, Some(&mut capture_pid));
+            ensure!(
+                capture_pid == self.pid,
+                "capture owner is outside the selected process; cancellation deferred"
+            );
+            let mut result = 0;
+            ensure!(
+                SendMessageTimeoutW(
+                    capture,
+                    WM_CANCELMODE,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    100,
+                    Some(&mut result)
+                )
+                .0 != 0,
+                "owned control did not acknowledge WM_CANCELMODE within 100 ms; release deferred"
+            );
+            GetGUIThreadInfo(tid, &mut info).context("verify native capture cancellation")?;
+            ensure!(
+                info.hwndCapture != capture,
+                "control retained capture after WM_CANCELMODE; generic cancellation is unsupported"
+            );
+        }
+        Ok(())
+    }
+
+    fn pointer_and_caret(&self) -> Result<(Option<CursorInfo>, Option<CaretRect>)> {
+        self.validate()?;
+        ensure_unlocked()?;
+        let (origin, width, height) = self.client_geometry()?;
+        let mut cursor = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        let cursor = unsafe { GetCursorInfo(&mut cursor) }.ok().and_then(|()| {
+            let point = cursor.ptScreenPos;
+            if cursor.flags.0 & CURSOR_SHOWING.0 == 0
+                || !point_in_client(point, origin, width, height)
+                || !self.owns(unsafe { WindowFromPoint(point) })
+            {
+                return None;
+            }
+            let standard = [
+                (IDC_ARROW, CursorShape::Arrow),
+                (IDC_IBEAM, CursorShape::IBeam),
+                (IDC_HAND, CursorShape::Hand),
+                (IDC_SIZEALL, CursorShape::SizeAll),
+                (IDC_SIZENS, CursorShape::SizeNs),
+                (IDC_SIZEWE, CursorShape::SizeWe),
+                (IDC_SIZENWSE, CursorShape::SizeNwSe),
+                (IDC_SIZENESW, CursorShape::SizeNeSw),
+                (IDC_WAIT, CursorShape::Wait),
+                (IDC_APPSTARTING, CursorShape::AppStarting),
+                (IDC_NO, CursorShape::No),
+            ];
+            let shape = standard
+                .into_iter()
+                .find_map(|(resource, shape)| {
+                    unsafe { LoadCursorW(None, resource) }
+                        .ok()
+                        .filter(|handle| *handle == cursor.hCursor)
+                        .map(|_| shape)
+                })
+                .unwrap_or(CursorShape::Custom);
+            Some(CursorInfo { shape })
+        });
+        // GetGUIThreadInfo provides actual native EDIT caret coordinates, even
+        // while its blink is invisible. Custom-rendered apps may expose no caret.
+        let caret = (|| -> Option<CaretRect> {
+            let foreground = unsafe { GetForegroundWindow() };
+            if foreground != self.hwnd {
+                return None;
+            }
+            let mut pid = 0;
+            let tid = unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+            if tid == 0 || pid != self.pid {
+                return None;
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe { GetGUIThreadInfo(tid, &mut info) }.ok()?;
+            if info.hwndCaret.0.is_null()
+                || !self.owns(info.hwndCaret)
+                || !self.owns(info.hwndFocus)
+            {
+                return None;
+            }
+            let (caret_origin, physical_rect) =
+                physical_caret_rectangle(info.hwndCaret, info.rcCaret)?;
+            caret_rectangle(caret_origin, physical_rect, origin, width, height)
+        })();
+        ensure_unlocked()?;
+        Ok((cursor, caret))
+    }
+}
+
+fn window_diagnostic(hwnd: HWND) -> Value {
+    unsafe {
+        let mut pid = 0;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut class = [0u16; 96];
+        let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let mut rect = RECT::default();
+        let rect = GetWindowRect(hwnd, &mut rect)
+            .ok()
+            .map(|_| [rect.left, rect.top, rect.right, rect.bottom]);
+        json!({"hwnd":hwnd.0 as usize,"pid":pid,"tid":tid,"class":String::from_utf16_lossy(&class[..length]),"rect":rect,"style":GetWindowLongPtrW(hwnd,GWL_STYLE) as usize,"ex_style":GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as usize,"root":GetAncestor(hwnd,GA_ROOT).0 as usize})
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pointer_diagnostic(
+    target: HWND,
+    hit: HWND,
+    point: POINT,
+    origin: POINT,
+    width: u32,
+    height: u32,
+    foreground_request: Option<bool>,
+    raised: bool,
+) -> Value {
+    json!({"point":[point.x,point.y],"client":[origin.x,origin.y,width as i64,height as i64],"target":window_diagnostic(target),"hit":window_diagnostic(hit),"foreground":unsafe{GetForegroundWindow()}.0 as usize,"foreground_request":foreground_request,"raised":raised})
+}
+
+fn physical_caret_rectangle(hwnd: HWND, rect: RECT) -> Option<(POINT, RECT)> {
+    // rcCaret is in the caret window's logical coordinates, regardless of the
+    // caller's DPI mode. Map both corners in that window's mode, then explicitly
+    // convert to physical screen pixels before returning to our own DPI mode.
+    unsafe {
+        let context = GetWindowDpiAwarenessContext(hwnd);
+        if context.0.is_null() {
+            return None;
+        }
+        let previous = SetThreadDpiAwarenessContext(context);
+        if previous.0.is_null() {
+            return None;
+        }
+        let mut first = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut last = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        let mapped = ClientToScreen(hwnd, &mut first).as_bool()
+            && ClientToScreen(hwnd, &mut last).as_bool()
+            && LogicalToPhysicalPointForPerMonitorDPI(Some(hwnd), &mut first).as_bool()
+            && LogicalToPhysicalPointForPerMonitorDPI(Some(hwnd), &mut last).as_bool();
+        SetThreadDpiAwarenessContext(previous);
+        mapped.then_some((
+            first,
+            RECT {
+                left: first.x,
+                top: first.y,
+                right: last.x,
+                bottom: last.y,
+            },
+        ))
+    }
+}
+
+fn point_in_client(point: POINT, origin: POINT, width: u32, height: u32) -> bool {
+    let x = i64::from(point.x) - i64::from(origin.x);
+    let y = i64::from(point.y) - i64::from(origin.y);
+    x >= 0 && y >= 0 && x < i64::from(width) && y < i64::from(height)
+}
+
+fn caret_rectangle(
+    caret_origin: POINT,
+    rect: RECT,
+    origin: POINT,
+    width: u32,
+    height: u32,
+) -> Option<CaretRect> {
+    let x = i64::from(caret_origin.x) - i64::from(origin.x);
+    let y = i64::from(caret_origin.y) - i64::from(origin.y);
+    let caret_width = i64::from(rect.right) - i64::from(rect.left);
+    let caret_height = i64::from(rect.bottom) - i64::from(rect.top);
+    if x < 0
+        || y < 0
+        || caret_width < 0
+        || caret_height <= 0
+        || x + caret_width.max(1) > i64::from(width)
+        || y + caret_height > i64::from(height)
+        || width > remote_wire::MAX_DIMENSION
+        || height > remote_wire::MAX_DIMENSION
+    {
+        return None;
+    }
+    Some(CaretRect {
+        x: x as i32,
+        y: y as i32,
+        width: caret_width.max(1) as u32,
+        height: caret_height as u32,
+    })
+}
+
+fn ensure_unlocked() -> Result<()> {
+    let state = session::snapshot();
+    ensure!(
+        state["input_desktop"]["opened"] == true && state["input_desktop"]["name"] == "Default",
+        "input desktop is unavailable or secure"
+    );
+    ensure!(
+        state["thread_desktop"]["name"] == "Default",
+        "host is not on Default desktop"
+    );
+    ensure!(
+        state["process_session"]["lock"]["locked"] == false,
+        "session is locked or lock state is unknown"
+    );
+    ensure!(
+        state["process_session"]["connection"]["state"]["value"] == 0,
+        "session is not active"
+    );
+    Ok(())
+}
+
+fn allowed_key(key: u16) -> bool {
+    matches!(key, 0x08 | 0x09 | 0x0d | 0x1b | 0x20..=0x28 | 0x2d | 0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x87)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyStroke {
+    key: KeyIdentity,
+    up: bool,
+}
+
+impl KeyStroke {
+    fn input(self) -> INPUT {
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if self.up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if self.key.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if self.key.scan_code != 0 {
+            flags |= KEYEVENTF_SCANCODE;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(if self.key.scan_code == 0 {
+                        self.key.virtual_key
+                    } else {
+                        0
+                    }),
+                    wScan: self.key.scan_code,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+}
+
+/// Small injection boundary lets state tests model partial SendInput acceptance
+/// and secure-desktop deferral without touching the developer's keyboard.
+trait KeyboardBackend {
+    fn ensure_default(&self) -> Result<()>;
+    fn guest_virtual_key(&self, key: KeyIdentity) -> Result<u16>;
+    fn is_down(&self, virtual_key: u16) -> bool;
+    fn insert(&mut self, events: &[KeyStroke]) -> usize;
+}
+
+struct NativeKeyboard {
+    target: HWND,
+}
+impl NativeKeyboard {
+    fn new(target: HWND) -> Self {
+        Self { target }
+    }
+}
+impl KeyboardBackend for NativeKeyboard {
+    fn ensure_default(&self) -> Result<()> {
+        ensure_unlocked()
+    }
+    fn guest_virtual_key(&self, key: KeyIdentity) -> Result<u16> {
+        if key.scan_code == 0 {
+            return Ok(key.virtual_key);
+        }
+        // A physical scan uses the guest target thread's keyboard layout, not
+        // the client's VK. Otherwise different layouts could miss a local hold.
+        let mapped = unsafe {
+            MapVirtualKeyExW(
+                u32::from(key.scan_code) | if key.extended { 0xe000 } else { 0 },
+                MAPVK_VSC_TO_VK_EX,
+                Some(GetKeyboardLayout(GetWindowThreadProcessId(
+                    self.target,
+                    None,
+                ))),
+            )
+        };
+        ensure!(
+            (1..=0xfe).contains(&mapped),
+            "guest layout has no VK mapping for physical scan"
+        );
+        Ok(mapped as u16)
+    }
+    fn is_down(&self, virtual_key: u16) -> bool {
+        unsafe { GetAsyncKeyState(i32::from(virtual_key)) < 0 }
+    }
+    fn insert(&mut self, events: &[KeyStroke]) -> usize {
+        let inputs: Vec<_> = events.iter().copied().map(KeyStroke::input).collect();
+        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OwnedKey {
+    key: KeyIdentity,
+    guest_vk: u16,
+}
+
+/// An epoch records only DOWNs accepted by SendInput in this connection. A reset
+/// never manufactures a DOWN. Failed cleanup retains ownership and blocks reuse.
+#[derive(Default)]
+struct KeyboardLease {
+    epoch: u64,
+    synchronized: bool,
+    owned: Vec<OwnedKey>,
+}
+
+impl KeyboardLease {
+    fn snapshot(&self) -> KeyboardState {
+        KeyboardState {
+            epoch: self.epoch,
+            synchronized: self.synchronized,
+            pressed: self.owned.iter().map(|owned| owned.key).collect(),
+        }
+    }
+    fn owns_guest_vk(&self, key: u16) -> bool {
+        self.owned.iter().any(|owned| owned.guest_vk == key)
+    }
+    fn stale_event(&self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::KeyEvent { epoch, .. } => *epoch < self.epoch,
+            InputEvent::KeyboardReset { epoch } => *epoch <= self.epoch,
+            _ => false,
+        }
+    }
+    fn reset_with(&mut self, epoch: u64, backend: &mut impl KeyboardBackend) -> Result<()> {
+        // Stale control traffic must not release a newer epoch's owned keys.
+        ensure!(
+            epoch > self.epoch,
+            "keyboard reset epoch must strictly increase"
+        );
+        self.cancel_with(backend)?;
+        backend.ensure_default()?;
+        self.epoch = epoch;
+        self.synchronized = true;
+        Ok(())
+    }
+    fn cancel_with(&mut self, backend: &mut impl KeyboardBackend) -> Result<()> {
+        self.synchronized = false;
+        if self.owned.is_empty() {
+            return Ok(());
+        }
+        backend
+            .ensure_default()
+            .context("owned keyboard cleanup deferred until unlocked Default desktop")?;
+        // Reverse press order so a main key is released before its modifiers.
+        // Do not trust GetAsyncKeyState=false: accepted DOWN can still be queued.
+        let releases: Vec<_> = self
+            .owned
+            .iter()
+            .rev()
+            .map(|owned| KeyStroke {
+                key: owned.key,
+                up: true,
+            })
+            .collect();
+        let inserted = backend.insert(&releases).min(releases.len());
+        self.owned.truncate(self.owned.len() - inserted);
+        ensure!(
+            self.owned.is_empty(),
+            "only {inserted}/{} owned key releases accepted; cleanup remains pending",
+            releases.len()
+        );
+        Ok(())
+    }
+    fn release(&mut self) -> Result<()> {
+        // Release uses stored scan/VK identities; it does not consult a layout.
+        self.cancel_with(&mut NativeKeyboard::new(HWND::default()))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn transition_with(
+        &mut self,
+        epoch: u64,
+        key: KeyIdentity,
+        down: bool,
+        repeat: bool,
+        repeat_count: u16,
+        backend: &mut impl KeyboardBackend,
+    ) -> Result<()> {
+        // Unlike a live-epoch fault, late traffic cannot disturb newer state.
+        ensure!(epoch >= self.epoch, "stale keyboard epoch ignored");
+        let result = (|| -> Result<()> {
+            ensure!(
+                epoch == self.epoch && self.synchronized,
+                "keyboard is unsynchronized; a newer reset is required"
+            );
+            remote_wire::validate_key_identity(key)?;
+            ensure!(
+                (1..=remote_wire::MAX_KEY_REPEATS).contains(&repeat_count)
+                    && (down || (!repeat && repeat_count == 1)),
+                "invalid raw repeat fields"
+            );
+            backend.ensure_default()?;
+            let owned = self
+                .owned
+                .iter()
+                .position(|owned| owned.key.same_physical_key(key));
+            if down {
+                ensure!(
+                    repeat == owned.is_some(),
+                    "unmatched repeated DOWN or duplicate initial DOWN"
+                );
+                let guest_vk = if let Some(index) = owned {
+                    self.owned[index].guest_vk
+                } else {
+                    ensure!(
+                        self.owned.len() < remote_wire::MAX_PRESSED_KEYS,
+                        "too many owned keys"
+                    );
+                    let guest_vk = backend.guest_virtual_key(key)?;
+                    ensure!(
+                        !self.owns_guest_vk(guest_vk),
+                        "another owned identity maps to the same guest VK; reset before changing scan encoding"
+                    );
+                    ensure!(
+                        !backend.is_down(guest_vk),
+                        "key is already held outside this connection"
+                    );
+                    guest_vk
+                };
+                let sequence = vec![KeyStroke { key, up: false }; repeat_count as usize];
+                let inserted = backend.insert(&sequence).min(sequence.len());
+                if inserted > 0 && owned.is_none() {
+                    self.owned.push(OwnedKey { key, guest_vk });
+                }
+                ensure!(
+                    inserted == sequence.len(),
+                    "raw DOWN inserted {inserted}/{} repeats; partial action may have occurred",
+                    sequence.len()
+                );
+            } else {
+                let index = owned.context("unmatched UP cannot release another source's key")?;
+                // Pair with the first DOWN identity even if client VK changed.
+                let release = KeyStroke {
+                    key: self.owned[index].key,
+                    up: true,
+                };
+                let inserted = backend.insert(&[release]);
+                if inserted == 1 {
+                    self.owned.remove(index);
+                }
+                ensure!(
+                    inserted == 1,
+                    "raw UP was not accepted; owned release remains pending"
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let cleanup = self.cancel_with(backend);
+            return Err(error).context(format!(
+                "keyboard reset required; cleanup_error={:?}",
+                cleanup.err().map(|error| format!("{error:#}"))
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct LeftButtonState {
+    held: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseAction {
+    None,
+    SendUp,
+    Defer,
+}
+
+impl LeftButtonState {
+    fn down_result(&mut self, inserted: u32) -> bool {
+        if self.held || inserted != 1 {
+            return false;
+        }
+        self.held = true;
+        true
+    }
+
+    fn release_action(&self, default_available: bool) -> ReleaseAction {
+        if !self.held {
+            ReleaseAction::None
+        } else if !default_available {
+            ReleaseAction::Defer
+        } else {
+            ReleaseAction::SendUp
+        }
+    }
+
+    fn up_result(&mut self, inserted: u32) -> bool {
+        if inserted != 1 {
+            return false;
+        }
+        self.held = false;
+        true
+    }
+}
+
+/// The only authority to release a remote left-button press. It persists beyond
+/// a disconnected socket when the desktop is secure, and blocks another client
+/// until the old press can be released on the unlocked Default desktop.
+#[derive(Default)]
+struct PointerLease {
+    state: LeftButtonState,
+}
+
+impl PointerLease {
+    fn press(&mut self) -> Result<()> {
+        ensure!(
+            !self.state.held,
+            "left button is already owned by this connection"
+        );
+        ensure_unlocked()?;
+        ensure!(
+            unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0,
+            "left button is already held outside this connection"
+        );
+        let inserted = send_left_transition(MOUSEEVENTF_LEFTDOWN);
+        ensure!(
+            self.state.down_result(inserted),
+            "SendInput did not accept left-button down"
+        );
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if !self.state.held {
+            return Ok(());
+        }
+        let default_available = ensure_unlocked().is_ok();
+        // Accepted DOWN may still be queued when GetAsyncKeyState is sampled.
+        // Always pair an owned DOWN with UP rather than trusting that snapshot.
+        match self.state.release_action(default_available) {
+            ReleaseAction::None => {}
+            ReleaseAction::SendUp => {
+                let inserted = send_left_transition(MOUSEEVENTF_LEFTUP);
+                ensure!(
+                    self.state.up_result(inserted),
+                    "owned left-button release failed; cleanup remains pending"
+                );
+            }
+            ReleaseAction::Defer => anyhow::bail!(
+                "owned left-button release deferred until unlocked Default desktop is available"
+            ),
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, target: &Target) -> Result<()> {
+        if !self.state.held {
+            return Ok(());
+        }
+        // Native controls must cancel their pressed/capture state before LEFTUP;
+        // otherwise disconnecting over a button would execute the click.
+        target.cancel_owned_capture()?;
+        self.release()
+    }
+}
+
+fn send_left_transition(flags: MOUSE_EVENT_FLAGS) -> u32 {
+    let event = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe { SendInput(&[event], size_of::<INPUT>() as i32) }
+}
+
+fn bounded_input_detail(detail: &str) -> String {
+    let mut end = detail.len().min(1024);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    detail[..end].to_owned()
+}
+
+fn key_pair(key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> [INPUT; 2] {
+    [flags, flags | KEYEVENTF_KEYUP].map(|dw_flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: scan,
+                dwFlags: dw_flags,
+                ..Default::default()
+            },
+        },
+    })
+}
+
+struct TextBatchResult {
+    accepted_units: usize,
+    result: Result<()>,
+}
+
+/// Adjacent Unicode DOWN/UP pairs leave at most one unmatched DOWN after a
+/// partial accepted prefix. It belongs to this connection until its matching
+/// Unicode UP succeeds on Default; it is distinct from physical key ownership.
+#[derive(Default)]
+struct UnicodeLease {
+    pending: Option<u16>,
+}
+impl UnicodeLease {
+    fn record_prefix(&mut self, units: &[u16], inserted: usize) -> Result<usize> {
+        ensure!(
+            self.pending.is_none(),
+            "existing Unicode cleanup is pending"
+        );
+        ensure!(
+            inserted <= units.len() * 2,
+            "SendInput returned an impossible Unicode transition count; acceptance is unknown"
+        );
+        if inserted % 2 == 1 {
+            self.pending = Some(units[inserted / 2]);
+        }
+        Ok(inserted / 2)
+    }
+    fn release_with(
+        &mut self,
+        default_available: bool,
+        mut send_up: impl FnMut(u16) -> usize,
+    ) -> Result<()> {
+        let Some(unit) = self.pending else {
+            return Ok(());
+        };
+        ensure!(
+            default_available,
+            "owned Unicode UP deferred until unlocked Default desktop"
+        );
+        ensure!(
+            send_up(unit) == 1,
+            "owned Unicode UP was not accepted; cleanup remains pending"
+        );
+        self.pending = None;
+        Ok(())
+    }
+    fn release(&mut self) -> Result<()> {
+        if self.pending.is_none() {
+            return Ok(());
+        }
+        self.release_with(ensure_unlocked().is_ok(), |unit| {
+            let up = key_pair(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE)[1];
+            unsafe { SendInput(&[up], size_of::<INPUT>() as i32) as usize }
+        })
+    }
+}
+
+fn send_pair_or_click(inputs: &[INPUT], release: &INPUT) -> Result<()> {
+    let inserted = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if inserted != inputs.len() as u32 {
+        if inserted > 0 {
+            unsafe {
+                SendInput(&[*release], size_of::<INPUT>() as i32);
+            }
+        }
+        anyhow::bail!(
+            "SendInput inserted {inserted}/{} events; target delivery unconfirmed",
+            inputs.len()
+        );
+    }
+    Ok(())
+}
+
+fn absolute_coordinate(point: i32, start: i32, extent: i32) -> Option<i32> {
+    if extent <= 1 || point < start || i64::from(point) >= i64::from(start) + i64::from(extent) {
+        return None;
+    }
+    Some(((i64::from(point) - i64::from(start)) * 65535 / i64::from(extent - 1)) as i32)
+}
+
+fn crop_rectangle(
+    frame_width: u32,
+    frame_height: u32,
+    bounds: RECT,
+    origin: POINT,
+    client_width: u32,
+    client_height: u32,
+) -> Option<(u32, u32)> {
+    if i64::from(bounds.right) - i64::from(bounds.left) != i64::from(frame_width)
+        || i64::from(bounds.bottom) - i64::from(bounds.top) != i64::from(frame_height)
+    {
+        return None;
+    }
+    let x = i64::from(origin.x) - i64::from(bounds.left);
+    let y = i64::from(origin.y) - i64::from(bounds.top);
+    if x < 0
+        || y < 0
+        || x + i64::from(client_width) > i64::from(frame_width)
+        || y + i64::from(client_height) > i64::from(frame_height)
+    {
+        return None;
+    }
+    Some((x as u32, y as u32))
+}
+
+fn log(writer: &mut AsyncLog, event: &str, details: Value) -> Result<()> {
+    writer.record(event, details)
+}
+
+struct ReceivedRequest {
+    request: Request,
+    received_at: Instant,
+    received_us: u64,
+}
+struct ConnectionIo {
+    requests: Receiver<ReceivedRequest>,
+    outbox: Arc<Outbox>,
+    control: HyperVStream,
+    failed: Arc<Mutex<Option<String>>>,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+impl ConnectionIo {
+    fn start(
+        stream: HyperVStream,
+        wake: Arc<Signal>,
+        origin: Instant,
+        log: &AsyncLog,
+    ) -> Result<Self> {
+        let control = stream.control_handle();
+        let (mut reader, mut writer) = stream.split();
+        reader.set_read_timeout(None)?;
+        let (requests_tx, requests) = mpsc::sync_channel(32);
+        let failed = Arc::new(Mutex::new(None));
+        let outbox = Outbox::new(64);
+        let fail = failed.clone();
+        let signal = wake.clone();
+        let shutdown = control.control_handle();
+        let reader = thread::Builder::new()
+            .name("app-input-reader".into())
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    loop {
+                        let request = remote_wire::read_request(&mut reader)?;
+                        requests_tx
+                            .try_send(ReceivedRequest {
+                                request,
+                                received_at: Instant::now(),
+                                received_us: elapsed_us(origin),
+                            })
+                            .map_err(|error| anyhow::anyhow!("input queue unavailable: {error}"))?;
+                        signal.notify(INPUT);
+                    }
+                })();
+                *fail.lock().unwrap() =
+                    result.err().map(|error| format!("input reader: {error:#}"));
+                signal.notify(CLOSED);
+                let _ = shutdown.shutdown();
+            })
+            .context("start input reader")?;
+        let fail = failed.clone();
+        let signal = wake;
+        let shutdown = control.control_handle();
+        let outgoing = outbox.clone();
+        let logs = log.sender();
+        let writer_result = thread::Builder::new()
+            .name("app-response-writer".into())
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    while let Some(mut message) = outgoing.take() {
+                        if let Some(timing) = &mut message.response.host_timing {
+                            timing.write_started_us = elapsed_us(origin);
+                        }
+                        remote_wire::write_response(
+                            &mut writer,
+                            &message.response,
+                            &message.pixels,
+                        )?;
+                        AsyncLog::send(
+                            &logs,
+                            origin,
+                            "response",
+                            json!({
+                                "response":message.response,
+                                "write_completed_us":elapsed_us(origin),
+                                "pixel_bytes":message.pixels.len(),
+                            }),
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    *fail.lock().unwrap() = Some(format!("response writer: {error:#}"));
+                    signal.notify(CLOSED);
+                    let _ = shutdown.shutdown();
+                    outgoing.close();
+                }
+            });
+        let writer = match writer_result {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = control.shutdown();
+                let _ = reader.join();
+                return Err(error).context("start response writer");
+            }
+        };
+        Ok(Self {
+            requests,
+            outbox,
+            control,
+            failed,
+            reader: Some(reader),
+            writer: Some(writer),
+        })
+    }
+    fn error(&self) -> String {
+        self.failed
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "connection closed".into())
+    }
+}
+impl Drop for ConnectionIo {
+    fn drop(&mut self) {
+        self.outbox.close();
+        let _ = self.control.shutdown();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+struct CapturedUpdate {
+    frame: std::result::Result<CapturedFrame, String>,
+    began_us: u64,
+    completed_us: u64,
+}
+struct CapturePump {
+    pending: Arc<Mutex<Option<CapturedUpdate>>>,
+    stopped: Arc<AtomicBool>,
+    wake: Arc<Signal>,
+    worker: Option<JoinHandle<()>>,
+}
+impl CapturePump {
+    fn start(hwnd: HWND, pid: u32, host_wake: Arc<Signal>, origin: Instant) -> Result<Self> {
+        let hwnd_value = hwnd.0 as usize;
+        let pending = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let wake = Signal::new();
+        let slot = pending.clone();
+        let stop = stopped.clone();
+        let signal = wake.clone();
+        let worker = thread::Builder::new()
+            .name("app-wgc-capture".into())
+            .spawn(move || {
+                let started = elapsed_us(origin);
+                let result = (|| -> Result<()> {
+                    let hwnd = HWND(hwnd_value as *mut _);
+                    let target = Target::new(hwnd_value, pid)?;
+                    let arrived = signal.clone();
+                    let mut capture = WindowCapture::new_event_driven(hwnd, false, move || {
+                        arrived.notify(FRAME)
+                    })?;
+                    // Consume an initial surface even if arrival raced construction.
+                    signal.notify(FRAME);
+                    loop {
+                        signal.wait(None);
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let began_us = elapsed_us(origin);
+                        match capture.try_latest_frame() {
+                            Ok(Some(frame)) => {
+                                let frame =
+                                    target.crop(frame).map_err(|error| format!("{error:#}"));
+                                *slot.lock().unwrap() = Some(CapturedUpdate {
+                                    frame,
+                                    began_us,
+                                    completed_us: elapsed_us(origin),
+                                });
+                                host_wake.notify(FRAME);
+                            }
+                            Ok(None) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                })();
+                if let Err(error) = result {
+                    *slot.lock().unwrap() = Some(CapturedUpdate {
+                        frame: Err(format!("{error:#}")),
+                        began_us: started,
+                        completed_us: elapsed_us(origin),
+                    });
+                    host_wake.notify(FRAME);
+                }
+            })
+            .context("start event-driven WGC worker")?;
+        Ok(Self {
+            pending,
+            stopped,
+            wake,
+            worker: Some(worker),
+        })
+    }
+    fn take(&self) -> Option<CapturedUpdate> {
+        self.pending.lock().unwrap().take()
+    }
+}
+impl Drop for CapturePump {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify(CLOSED);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Host {
+    target: Target,
+    deadline: Instant,
+    frame_id: u64,
+    requests: u64,
+    input_accepted: u64,
+    out: PathBuf,
+    log: AsyncLog,
+    origin: Instant,
+    wake: Arc<Signal>,
+    watch_alive: Arc<AtomicBool>,
+    pointer: PointerLease,
+    keyboard: KeyboardLease,
+    unicode: UnicodeLease,
+    text_style: TextStyleReader,
+    text_style_status: String,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.pointer.cancel(&self.target);
+        let _ = self.unicode.release();
+        let _ = self.keyboard.release();
+    }
+}
+
+impl Host {
+    fn cleanup_owned_input(&mut self) -> Result<()> {
+        // Try all three even when one fails. Release partial Unicode before
+        // physical modifiers; never send cleanup to a secure desktop.
+        let pointer = self.pointer.cancel(&self.target);
+        let unicode = self.unicode.release();
+        let keyboard = self.keyboard.release();
+        pointer.and(unicode).and(keyboard)
+    }
+    fn guard_owned_pointer(&mut self) -> Result<()> {
+        if !self.watch_alive.load(Ordering::Acquire) {
+            let cleanup = self.cleanup_owned_input();
+            anyhow::bail!(
+                "native event observer stopped; input disabled; cleanup_error={:?}",
+                cleanup.err().map(|error| format!("{error:#}"))
+            );
+        }
+        self.unicode
+            .release()
+            .context("finish pending Unicode release before accepting new events")?;
+        if !self.keyboard.synchronized && !self.keyboard.owned.is_empty() {
+            self.keyboard
+                .release()
+                .context("finish pending keyboard releases before accepting new events")?;
+        }
+        if !self.keyboard.owned.is_empty()
+            && let Err(error) = self.target.input_context(&self.keyboard)
+        {
+            self.cleanup_owned_input()
+                .context("release owned input after keyboard context changed")?;
+            log(
+                &mut self.log,
+                "keyboard_cancelled_context_change",
+                json!({"reason":format!("{error:#}"),"keyboard_state":self.keyboard.snapshot()}),
+            )?;
+        }
+        if self.pointer.state.held
+            && let Err(error) = self.target.held_pointer_context(&self.keyboard)
+        {
+            self.cleanup_owned_input()
+                .context("cancel owned pointer after foreground/capture context changed")?;
+            log(
+                &mut self.log,
+                "pointer_cancelled_context_change",
+                json!({"reason":format!("{error:#}")}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn serve(&mut self, stream: HyperVStream, token: &str) -> Result<()> {
+        self.cleanup_owned_input()
+            .context("finish owned input cleanup before accepting another client")?;
+        ensure!(
+            self.watch_alive.load(Ordering::Acquire),
+            "native event observer is unavailable"
+        );
+        let result = self.serve_connection(stream, token);
+        let cleanup = self.cleanup_owned_input();
+        if let Err(error) = &cleanup {
+            log(
+                &mut self.log,
+                "input_cleanup_pending",
+                json!({"error":format!("{error:#}")}),
+            )?;
+        }
+        result.and(cleanup)
+    }
+
+    fn serve_connection(&mut self, mut stream: HyperVStream, token: &str) -> Result<()> {
+        stream.set_timeouts(Duration::from_secs(5))?;
+        ensure!(
+            remote_wire::read_hello(&mut stream)? == token,
+            "client authentication failed"
+        );
+        self.target.validate()?;
+        ensure_unlocked()?;
+        self.keyboard = KeyboardLease::default();
+        // Old connection worker threads are joined before their pending wake bits
+        // are cleared. Native context is validated again before every injection.
+        self.wake.wait(Some(Instant::now()));
+        let io = ConnectionIo::start(stream, self.wake.clone(), self.origin, &self.log)?;
+        let capture = CapturePump::start(
+            self.target.hwnd,
+            self.target.pid,
+            self.wake.clone(),
+            self.origin,
+        )?;
+        let mut placement =
+            window_placement::PlacementLease::new(self.target.hwnd, self.target.pid);
+        let result = (|| -> Result<()> {
+            log(
+                &mut self.log,
+                "connected",
+                json!({"protocol":"event-driven v7"}),
+            )?;
+            let mut sequence = None;
+            let mut last_request = Instant::now();
+            self.publish_update(&io.outbox, 0, None, true)?;
+            loop {
+                let held = self.pointer.state.held
+                    || !self.keyboard.owned.is_empty()
+                    || self.unicode.pending.is_some();
+                let deadline = if held {
+                    self.deadline.min(last_request + Duration::from_secs(5))
+                } else {
+                    self.deadline
+                };
+                let events = self.wake.wait(Some(deadline));
+                if Instant::now() >= self.deadline {
+                    return Ok(());
+                }
+                ensure!(
+                    !held || last_request.elapsed() < Duration::from_secs(5),
+                    "held-input liveness deadline expired"
+                );
+                ensure!(events & CLOSED == 0, "{}", io.error());
+                self.guard_owned_pointer()?;
+                let mut inputs_processed = false;
+                // Native context events and input take precedence over image
+                // work. No GPU, image compression, or socket write runs here.
+                while let Ok(received) = io.requests.try_recv() {
+                    ensure!(
+                        sequence.is_none_or(|last| received.request.seq > last),
+                        "replayed or unordered request"
+                    );
+                    sequence = Some(received.request.seq);
+                    last_request = received.received_at;
+                    let had_events = !received.request.events.is_empty();
+                    let ack = self.process_request(received, &mut placement)?;
+                    io.outbox.push(Outbound {
+                        response: ack,
+                        pixels: vec![],
+                    })?;
+                    self.requests += 1;
+                    inputs_processed |= had_events;
+                }
+                let frame = capture.take();
+                if inputs_processed || frame.is_some() || events & (CONTEXT | STYLE) != 0 {
+                    self.publish_update(
+                        &io.outbox,
+                        sequence.unwrap_or(0),
+                        frame,
+                        inputs_processed || events & CONTEXT != 0,
+                    )?;
+                }
+            }
+        })();
+        // Always release before joining capture/transport threads. In particular,
+        // a stalled GPU readback must not delay releasing this connection's keys.
+        let cleanup = self.cleanup_owned_input();
+        if cleanup.is_ok() {
+            let restored = placement.restore();
+            log(
+                &mut self.log,
+                "placement_restore",
+                json!({"restored":restored.as_ref().ok(),"error":restored.err().map(|error|format!("{error:#}"))}),
+            )?;
+        }
+        drop(io);
+        drop(capture);
+        result.and(cleanup)
+    }
+
+    fn process_request(
+        &mut self,
+        received: ReceivedRequest,
+        placement: &mut window_placement::PlacementLease,
+    ) -> Result<Response> {
+        let input_started_us = elapsed_us(self.origin);
+        self.guard_owned_pointer()?;
+        let request = received.request;
+        let mut input_results = Vec::with_capacity(request.events.len());
+        let mut batch_halted = false;
+        let mut events = request.events.iter().peekable();
+        while let Some(event) = events.next() {
+            if batch_halted {
+                input_results.push(InputResult { accepted:false, detail:"remaining batch skipped after rejected input; reconcile keyboard state before retrying".into() });
+                continue;
+            }
+            if let InputEvent::Text { utf16 } = *event {
+                let mut units = vec![utf16];
+                while events
+                    .peek()
+                    .is_some_and(|event| matches!(event, InputEvent::Text { .. }))
+                {
+                    if let InputEvent::Text { utf16 } = *events.next().unwrap() {
+                        units.push(utf16);
+                    }
+                }
+                let outcome = self
+                    .target
+                    .text_batch(&units, &self.keyboard, &mut self.unicode);
+                let error = match outcome.result {
+                    Ok(()) => None,
+                    Err(error) => {
+                        batch_halted = true;
+                        let cleanup = self.cleanup_owned_input();
+                        let detail = format!("{error:#}");
+                        log(
+                            &mut self.log,
+                            "unicode_batch_rejected",
+                            json!({"units":units.len(),"accepted_complete_units":outcome.accepted_units,"error":detail,"cleanup_error":cleanup.err().map(|error|format!("{error:#}")),"unicode_cleanup_pending":self.unicode.pending.is_some()}),
+                        )?;
+                        Some(bounded_input_detail(&detail))
+                    }
+                };
+                for index in 0..units.len() {
+                    let accepted = index < outcome.accepted_units;
+                    input_results.push(InputResult { accepted, detail:if accepted {
+                        "Unicode DOWN/UP pair accepted; APP receipt and painting are asynchronous".into()
+                    } else { error.clone().unwrap_or_else(|| "Unicode unit acceptance is unknown".into()) } });
+                }
+                self.input_accepted += outcome.accepted_units as u64;
+                continue;
+            }
+            if self.keyboard.stale_event(event) {
+                input_results.push(InputResult {
+                    accepted: false,
+                    detail: "stale keyboard epoch ignored without changing current owned keys"
+                        .into(),
+                });
+                batch_halted = true;
+                continue;
+            }
+            let result = (|| -> Result<()> {
+                if let InputEvent::LeftDown {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+                | InputEvent::Click {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = *event
+                    && !self.pointer.state.held
+                {
+                    self.target.input_environment(&self.keyboard)?;
+                    for button in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+                        ensure!(
+                            unsafe { GetAsyncKeyState(i32::from(button.0)) } >= 0,
+                            "local mouse button is held; window movement rejected"
+                        );
+                    }
+                    if placement.ensure_point_visible(x, y, width, height)? {
+                        log(
+                            &mut self.log,
+                            "placement_adjusted",
+                            json!({"reason":"requested source pixel was outside all physical monitors"}),
+                        )?;
+                    }
+                }
+                self.target
+                    .apply(event, &mut self.pointer, &mut self.keyboard)
+            })();
+            match result {
+                Ok(()) => {
+                    self.input_accepted += 1;
+                    input_results.push(InputResult { accepted:true, detail:if matches!(event, InputEvent::KeyboardReset { .. }) {
+                        "old owned keys released; newer epoch synchronized without synthesized DOWN".into()
+                    } else if matches!(event, InputEvent::CancelPointer) {
+                        "connection-owned pointer cancelled or already unheld".into()
+                    } else { "SendInput accepted the event; APP receipt and painting are asynchronous".into() } });
+                }
+                Err(error) => {
+                    batch_halted = true;
+                    let cleanup = self.cleanup_owned_input();
+                    let detail = format!("{error:#}");
+                    log(
+                        &mut self.log,
+                        "input_rejected",
+                        json!({"event":event,"error":detail,"cleanup_error":cleanup.err().map(|error|format!("{error:#}"))}),
+                    )?;
+                    input_results.push(InputResult {
+                        accepted: false,
+                        detail: bounded_input_detail(&detail),
+                    });
+                }
+            }
+        }
+        let input_completed_us = elapsed_us(self.origin);
+        Ok(Response {
+            kind: ResponseKind::Ack,
+            seq: request.seq,
+            frame_id: self.frame_id,
+            width: 0,
+            height: 0,
+            timestamp_100ns: 0,
+            source_pid: self.target.pid,
+            source_hwnd: self.target.hwnd.0 as usize as u64,
+            status: "input acknowledged; rendering is asynchronous".into(),
+            input_results,
+            keyboard_state: self.keyboard.snapshot(),
+            cursor: None,
+            caret: None,
+            text_style: None,
+            host_timing: Some(HostTiming {
+                request_received_us: Some(received.received_us),
+                input_started_us: Some(input_started_us),
+                input_completed_us: Some(input_completed_us),
+                queued_us: elapsed_us(self.origin),
+                ..HostTiming::default()
+            }),
+        })
+    }
+
+    fn publish_update(
+        &mut self,
+        outbox: &Outbox,
+        sequence: u64,
+        captured: Option<CapturedUpdate>,
+        refresh_style: bool,
+    ) -> Result<()> {
+        self.guard_owned_pointer()?;
+        let mut timing = HostTiming::default();
+        let mut frame = None;
+        let mut status = match self.target.validate().and_then(|()| ensure_unlocked()) {
+            Ok(()) => "streaming".to_owned(),
+            Err(error) => format!("capture paused: {error:#}"),
+        };
+        if let Some(captured) = captured {
+            timing.capture_started_us = Some(captured.began_us);
+            timing.capture_completed_us = Some(captured.completed_us);
+            match captured.frame {
+                Ok(value) if status == "streaming" => {
+                    self.frame_id += 1;
+                    frame = Some(value);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    status = format!("capture paused: {error}");
+                    self.cleanup_owned_input()?;
+                }
+            }
+        }
+        let healthy = status == "streaming";
+        let (cursor, caret) = if healthy {
+            self.target.pointer_and_caret().unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let text_style = self.text_style.sample_event(healthy, refresh_style);
+        if self.text_style.status() != self.text_style_status {
+            self.text_style_status = self.text_style.status().to_owned();
+            log(
+                &mut self.log,
+                "text_style_status",
+                json!({"status":self.text_style_status,"text_style":text_style}),
+            )?;
+        }
+        timing.queued_us = elapsed_us(self.origin);
+        let response = Response {
+            kind: ResponseKind::Update,
+            seq: sequence,
+            frame_id: self.frame_id,
+            width: frame.as_ref().map_or(0, |frame| frame.width),
+            height: frame.as_ref().map_or(0, |frame| frame.height),
+            timestamp_100ns: frame.as_ref().map_or(0, |frame| frame.timestamp_100ns),
+            source_pid: self.target.pid,
+            source_hwnd: self.target.hwnd.0 as usize as u64,
+            status,
+            input_results: vec![],
+            keyboard_state: self.keyboard.snapshot(),
+            cursor,
+            caret,
+            text_style,
+            host_timing: Some(timing),
+        };
+        outbox.push(Outbound {
+            response,
+            pixels: frame.map_or_else(Vec::new, |frame| frame.bgra),
+        })
+    }
+}
+
+fn run(args: Arguments) -> Result<()> {
+    ensure!(
+        (1..=14400).contains(&args.seconds),
+        "seconds must be 1..14400"
+    );
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            .context("enable physical pixel coordinates")?;
+    }
+    let token = fs::read_to_string(&args.token_file).context("read local capability token")?;
+    let token = token.trim();
+    ensure!(
+        (32..=128).contains(&token.len()) && token.is_ascii(),
+        "capability token has invalid length or encoding"
+    );
+    let service = GUID::try_from(args.service.as_str()).context("parse Hyper-V service GUID")?;
+    let target = Target::new(args.hwnd, args.pid)?;
+    let origin = Instant::now();
+    let wake = Signal::new();
+    let _desktop_watch = DesktopWatch::start(wake.clone())?;
+    let style_wake = wake.clone();
+    let text_style = TextStyleReader::new_with_notification(
+        target.hwnd,
+        target.pid,
+        Some(Arc::new(move || style_wake.notify(STYLE))),
+    )?;
+    let capture = WindowCapture::new_with_cursor_capture(target.hwnd, false, false)?;
+    let listener = HyperVListener::bind(service).context("bind guest Hyper-V socket")?;
+    fs::create_dir_all(&args.out)?;
+    let logfile = File::options()
+        .write(true)
+        .create_new(true)
+        .open(args.out.join("host.jsonl"))?;
+    let metadata = json!({ "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo caret rectangle when exposed", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
+    fs::write(
+        args.out.join("ready.json"),
+        serde_json::to_vec_pretty(&metadata)?,
+    )?;
+    drop(capture);
+    let mut host = Host {
+        target,
+        deadline: Instant::now() + Duration::from_secs(args.seconds),
+        frame_id: 0,
+        requests: 0,
+        input_accepted: 0,
+        out: args.out,
+        log: AsyncLog::new(logfile, origin)?,
+        origin,
+        wake,
+        watch_alive: _desktop_watch.health(),
+        pointer: PointerLease::default(),
+        keyboard: KeyboardLease::default(),
+        unicode: UnicodeLease::default(),
+        text_style,
+        text_style_status: String::new(),
+    };
+    log(&mut host.log, "ready", metadata)?;
+    while Instant::now() < host.deadline {
+        if (host.pointer.state.held
+            || !host.keyboard.owned.is_empty()
+            || host.unicode.pending.is_some())
+            && host.cleanup_owned_input().is_err()
+        {
+            // Secure-desktop cleanup never injects there or transfers ownership
+            // to a new client. Retry when the native Default desktop returns.
+            host.wake.wait(Some(host.deadline));
+            continue;
+        }
+        let Some(remaining) = host.deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if let Some(stream) = listener.accept_timeout(remaining)?
+            && let Err(error) = host.serve(stream, token)
+        {
+            log(
+                &mut host.log,
+                "disconnected",
+                json!({ "error": format!("{error:#}") }),
+            )?;
+        }
+    }
+    let terminal_cleanup = host.cleanup_owned_input();
+    let cleanup_error = terminal_cleanup
+        .as_ref()
+        .err()
+        .map(|error| format!("{error:#}"));
+    let summary = json!({ "requests": host.requests, "frames": host.frame_id, "input_accepted": host.input_accepted, "source_pid": args.pid, "source_hwnd": args.hwnd, "session": session::snapshot(), "pointer_cleanup_pending":host.pointer.state.held, "unicode_cleanup_pending":host.unicode.pending.is_some(), "keyboard_cleanup_pending":host.keyboard.snapshot().pressed, "keyboard_state":host.keyboard.snapshot(), "cleanup_error":cleanup_error });
+    fs::write(
+        host.out.join("summary.json"),
+        serde_json::to_vec_pretty(&summary)?,
+    )?;
+    log(&mut host.log, "stopped", summary)?;
+    host.log.finish()?;
+    terminal_cleanup.context("host stopped with input cleanup still pending")
+}
+
+fn main() {
+    let args = Arguments::parse();
+    let out = args.out.clone();
+    if let Err(error) = run(args) {
+        let _ = fs::create_dir_all(&out);
+        let _ = fs::write(
+            out.join("error.json"),
+            serde_json::to_vec_pretty(&json!({ "error": format!("{error:#}") }))
+                .unwrap_or_default(),
+        );
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crops_physical_client_pixels_and_rejects_resize_or_negative_offsets() {
+        let bounds = RECT {
+            left: -100,
+            top: 40,
+            right: 548,
+            bottom: 472,
+        };
+        let origin = POINT { x: -96, y: 68 };
+        assert_eq!(
+            crop_rectangle(648, 432, bounds, origin, 640, 400),
+            Some((4, 28))
+        );
+        assert_eq!(crop_rectangle(640, 400, bounds, origin, 640, 400), None);
+        assert_eq!(
+            crop_rectangle(648, 432, bounds, POINT { x: -101, y: 68 }, 640, 400),
+            None
+        );
+        assert_eq!(crop_rectangle(648, 432, bounds, origin, 640, 410), None);
+    }
+
+    #[test]
+    fn virtual_screen_mapping_accepts_negative_monitors_but_never_outside_points() {
+        assert_eq!(absolute_coordinate(-1920, -1920, 3840), Some(0));
+        assert_eq!(absolute_coordinate(1919, -1920, 3840), Some(65535));
+        assert_eq!(absolute_coordinate(-1921, -1920, 3840), None);
+        assert_eq!(absolute_coordinate(1920, -1920, 3840), None);
+    }
+
+    #[test]
+    fn whitelist_excludes_modifiers_windows_and_system_function_keys() {
+        for key in [0x10, 0x11, 0x12, 0x5b, 0x5c, 0x70, 0x73, 0x7b] {
+            assert!(!allowed_key(key));
+        }
+        for key in [0x08, 0x0d, 0x25, 0x41, 0x87] {
+            assert!(allowed_key(key));
+        }
+    }
+
+    #[test]
+    fn pointer_bounds_exclude_other_windows_and_support_negative_screen_origin() {
+        let origin = POINT { x: -400, y: -20 };
+        assert!(point_in_client(POINT { x: -400, y: -20 }, origin, 400, 200));
+        assert!(point_in_client(POINT { x: -1, y: 179 }, origin, 400, 200));
+        assert!(!point_in_client(POINT { x: 0, y: 179 }, origin, 400, 200));
+        assert!(!point_in_client(
+            POINT { x: -401, y: -20 },
+            origin,
+            400,
+            200
+        ));
+    }
+
+    #[test]
+    fn caret_mapping_uses_selected_client_coordinates_and_rejects_outside_rectangles() {
+        let origin = POINT { x: -400, y: 50 };
+        let rect = RECT {
+            left: 10,
+            top: 4,
+            right: 12,
+            bottom: 24,
+        };
+        assert_eq!(
+            caret_rectangle(POINT { x: -390, y: 54 }, rect, origin, 400, 200),
+            Some(CaretRect {
+                x: 10,
+                y: 4,
+                width: 2,
+                height: 20
+            })
+        );
+        assert!(caret_rectangle(POINT { x: -401, y: 54 }, rect, origin, 400, 200).is_none());
+        assert!(caret_rectangle(POINT { x: -1, y: 54 }, rect, origin, 400, 200).is_none());
+        assert!(caret_rectangle(POINT { x: -390, y: 240 }, rect, origin, 400, 200).is_none());
+    }
+
+    #[test]
+    fn button_cleanup_never_releases_a_press_this_connection_did_not_insert() {
+        let mut state = LeftButtonState::default();
+        assert_eq!(state.release_action(true), ReleaseAction::None);
+        assert!(!state.down_result(0));
+        assert_eq!(state.release_action(true), ReleaseAction::None);
+        assert!(state.down_result(1));
+        assert_eq!(state.release_action(true), ReleaseAction::SendUp);
+        assert!(!state.down_result(1));
+        assert!(state.held);
+        assert!(state.up_result(1));
+        assert_eq!(state.release_action(true), ReleaseAction::None);
+    }
+
+    #[test]
+    fn failed_release_and_secure_desktop_keep_owned_cleanup_pending() {
+        let mut state = LeftButtonState::default();
+        assert!(state.down_result(1));
+        assert_eq!(state.release_action(false), ReleaseAction::Defer);
+        assert!(state.held);
+        assert!(!state.up_result(0));
+        assert_eq!(state.release_action(true), ReleaseAction::SendUp);
+        assert!(state.up_result(1));
+        assert!(!state.held);
+    }
+
+    #[derive(Default)]
+    struct FakeKeyboard {
+        secure: bool,
+        held: Vec<u16>,
+        accepted: std::collections::VecDeque<usize>,
+        inserted: Vec<KeyStroke>,
+        mapped_vk: Option<u16>,
+    }
+    impl KeyboardBackend for FakeKeyboard {
+        fn ensure_default(&self) -> Result<()> {
+            ensure!(!self.secure, "secure desktop");
+            Ok(())
+        }
+        fn guest_virtual_key(&self, key: KeyIdentity) -> Result<u16> {
+            Ok(self.mapped_vk.unwrap_or(key.virtual_key))
+        }
+        fn is_down(&self, key: u16) -> bool {
+            self.held.contains(&key)
+        }
+        fn insert(&mut self, events: &[KeyStroke]) -> usize {
+            let accepted = self
+                .accepted
+                .pop_front()
+                .unwrap_or(events.len())
+                .min(events.len());
+            self.inserted.extend_from_slice(&events[..accepted]);
+            accepted
+        }
+    }
+    fn test_key(virtual_key: u16, scan_code: u16, extended: bool) -> KeyIdentity {
+        KeyIdentity {
+            virtual_key,
+            scan_code,
+            extended,
+        }
+    }
+    fn synchronized_keyboard() -> (KeyboardLease, FakeKeyboard) {
+        let mut keyboard = KeyboardLease::default();
+        let mut backend = FakeKeyboard::default();
+        keyboard.reset_with(1, &mut backend).unwrap();
+        (keyboard, backend)
+    }
+
+    #[test]
+    fn raw_press_repeat_and_up_use_one_lease_across_requests() {
+        let (mut keyboard, mut backend) = synchronized_keyboard();
+        let key = test_key(0x41, 0x1e, false);
+        keyboard
+            .transition_with(1, key, true, false, 2, &mut backend)
+            .unwrap();
+        keyboard
+            .transition_with(1, key, true, true, 3, &mut backend)
+            .unwrap();
+        assert_eq!(keyboard.snapshot().pressed, vec![key]);
+        assert_eq!(backend.inserted.len(), 5);
+        // NumLock/layout can change VK without changing the physical release.
+        let changed_vk = KeyIdentity {
+            virtual_key: 0x42,
+            ..key
+        };
+        keyboard
+            .transition_with(1, changed_vk, false, false, 1, &mut backend)
+            .unwrap();
+        assert!(keyboard.snapshot().pressed.is_empty());
+        assert_eq!(backend.inserted.last(), Some(&KeyStroke { key, up: true }));
+        assert!(keyboard.synchronized);
+    }
+
+    #[test]
+    fn unmatched_up_or_repeat_never_injects_another_sources_key() {
+        let key = test_key(0x41, 0x1e, false);
+        for down in [false, true] {
+            let (mut keyboard, mut backend) = synchronized_keyboard();
+            assert!(
+                keyboard
+                    .transition_with(1, key, down, down, 1, &mut backend)
+                    .is_err()
+            );
+            assert!(backend.inserted.is_empty());
+            assert!(!keyboard.synchronized);
+        }
+    }
+
+    #[test]
+    fn old_epoch_cannot_release_new_epoch_and_future_event_requires_reset() {
+        let (mut keyboard, mut backend) = synchronized_keyboard();
+        keyboard.reset_with(2, &mut backend).unwrap();
+        let key = test_key(0xa2, 0x1d, false);
+        keyboard
+            .transition_with(2, key, true, false, 1, &mut backend)
+            .unwrap();
+        let prior = keyboard.snapshot();
+        assert!(
+            keyboard
+                .transition_with(1, key, false, false, 1, &mut backend)
+                .is_err()
+        );
+        assert!(keyboard.reset_with(1, &mut backend).is_err());
+        assert!(keyboard.reset_with(2, &mut backend).is_err());
+        assert_eq!(keyboard.snapshot(), prior);
+        assert_eq!(backend.inserted.len(), 1);
+        assert!(
+            keyboard
+                .transition_with(3, key, true, true, 1, &mut backend)
+                .is_err()
+        );
+        assert!(!keyboard.synchronized);
+        assert!(keyboard.owned.is_empty());
+        assert_eq!(backend.inserted.last(), Some(&KeyStroke { key, up: true }));
+    }
+
+    #[test]
+    fn secure_reset_keeps_old_epoch_and_keys_until_cleanup_succeeds() {
+        let (mut keyboard, mut backend) = synchronized_keyboard();
+        let key = test_key(0xa2, 0x1d, false);
+        keyboard
+            .transition_with(1, key, true, false, 1, &mut backend)
+            .unwrap();
+        backend.secure = true;
+        assert!(keyboard.reset_with(2, &mut backend).is_err());
+        assert_eq!(keyboard.epoch, 1);
+        assert!(!keyboard.synchronized);
+        assert_eq!(keyboard.snapshot().pressed, vec![key]);
+        assert_eq!(backend.inserted.len(), 1);
+        backend.secure = false;
+        keyboard.reset_with(2, &mut backend).unwrap();
+        assert_eq!(
+            keyboard.snapshot(),
+            KeyboardState {
+                epoch: 2,
+                synchronized: true,
+                pressed: vec![]
+            }
+        );
+        assert_eq!(
+            backend.inserted,
+            vec![KeyStroke { key, up: false }, KeyStroke { key, up: true }]
+        );
+    }
+
+    #[test]
+    fn partial_repeat_releases_once_and_partial_cleanup_retains_only_unreleased_keys() {
+        let (mut keyboard, mut backend) = synchronized_keyboard();
+        let ctrl = test_key(0xa2, 0x1d, false);
+        let letter = test_key(0x41, 0x1e, false);
+        keyboard
+            .transition_with(1, ctrl, true, false, 1, &mut backend)
+            .unwrap();
+        backend.accepted.extend([2, 1]); // two of three A downs, then only A up
+        assert!(
+            keyboard
+                .transition_with(1, letter, true, false, 3, &mut backend)
+                .is_err()
+        );
+        assert!(!keyboard.synchronized);
+        assert_eq!(keyboard.snapshot().pressed, vec![ctrl]);
+        assert_eq!(
+            backend
+                .inserted
+                .iter()
+                .filter(|event| event.key == letter && event.up)
+                .count(),
+            1
+        );
+        keyboard.cancel_with(&mut backend).unwrap();
+        assert!(keyboard.owned.is_empty());
+        assert_eq!(
+            backend.inserted.last(),
+            Some(&KeyStroke {
+                key: ctrl,
+                up: true
+            })
+        );
+    }
+
+    #[test]
+    fn physical_collision_checks_guest_layout_vk_without_releasing_local_key() {
+        let (mut keyboard, mut backend) = synchronized_keyboard();
+        backend.mapped_vk = Some(0x51);
+        backend.held.push(0x51);
+        assert!(
+            keyboard
+                .transition_with(1, test_key(0x41, 0x1e, false), true, false, 1, &mut backend)
+                .is_err()
+        );
+        assert!(backend.inserted.is_empty());
+        assert!(keyboard.owned.is_empty());
+    }
+
+    #[test]
+    fn queued_scan_down_cannot_gain_second_lease_through_vk_fallback() {
+        let (mut keyboard, mut backend) = synchronized_keyboard();
+        let physical = test_key(0xa2, 0x1d, false);
+        keyboard
+            .transition_with(1, physical, true, false, 1, &mut backend)
+            .unwrap();
+        // Fake GetAsyncKeyState still says up: the first DOWN is queued. A
+        // second spelling of that VK must not create two owned release claims.
+        let fallback = test_key(0xa2, 0, false);
+        assert!(
+            keyboard
+                .transition_with(1, fallback, true, false, 1, &mut backend)
+                .is_err()
+        );
+        assert_eq!(
+            backend.inserted,
+            vec![
+                KeyStroke {
+                    key: physical,
+                    up: false
+                },
+                KeyStroke {
+                    key: physical,
+                    up: true
+                },
+            ]
+        );
+        assert!(keyboard.owned.is_empty());
+        assert!(!keyboard.synchronized);
+    }
+
+    #[test]
+    fn raw_input_preserves_scan_extended_and_pause_fallback() {
+        let physical = KeyStroke {
+            key: test_key(0xa3, 0x1d, true),
+            up: true,
+        }
+        .input();
+        let input = unsafe { physical.Anonymous.ki };
+        assert_eq!(input.wVk.0, 0);
+        assert_eq!(input.wScan, 0x1d);
+        assert_eq!(
+            input.dwFlags,
+            KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+        );
+        let pause = KeyStroke {
+            key: test_key(0x13, 0, false),
+            up: false,
+        }
+        .input();
+        let input = unsafe { pause.Anonymous.ki };
+        assert_eq!(input.wVk, VK_PAUSE);
+        assert_eq!(input.wScan, 0);
+        assert_eq!(input.dwFlags, KEYBD_EVENT_FLAGS(0));
+    }
+
+    #[test]
+    fn every_unicode_prefix_acknowledges_only_complete_pairs_and_releases_only_its_partial_down() {
+        let units = [0x4e2d, 0xd83d, 0xde00, 0x6587];
+        for inserted in 0..=units.len() * 2 {
+            let mut lease = UnicodeLease::default();
+            let accepted_units = lease.record_prefix(&units, inserted).unwrap();
+            assert_eq!(accepted_units, inserted / 2);
+            let expected_pending = (inserted % 2 == 1).then(|| units[inserted / 2]);
+            assert_eq!(lease.pending, expected_pending);
+            let mut released = Vec::new();
+            lease
+                .release_with(true, |unit| {
+                    released.push(unit);
+                    1
+                })
+                .unwrap();
+            assert_eq!(released, expected_pending.into_iter().collect::<Vec<_>>());
+            assert!(lease.pending.is_none());
+            // A second cleanup cannot release anything from another source.
+            lease
+                .release_with(true, |_| panic!("no owned Unicode DOWN remains"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn secure_desktop_and_failed_unicode_up_preserve_pending_until_success() {
+        let mut lease = UnicodeLease::default();
+        assert_eq!(lease.record_prefix(&[0x4e2d, 0x6587], 3).unwrap(), 1);
+        assert!(
+            lease
+                .release_with(false, |_| panic!(
+                    "secure desktop must not receive Unicode UP"
+                ))
+                .is_err()
+        );
+        assert_eq!(lease.pending, Some(0x6587));
+        assert!(lease.record_prefix(&[0x41], 1).is_err());
+        assert!(lease.release_with(true, |_| 0).is_err());
+        assert_eq!(lease.pending, Some(0x6587));
+        lease
+            .release_with(true, |unit| {
+                assert_eq!(unit, 0x6587);
+                1
+            })
+            .unwrap();
+        assert!(lease.pending.is_none());
+    }
+
+    #[test]
+    fn impossible_unicode_count_is_not_reported_as_complete_acceptance() {
+        let mut lease = UnicodeLease::default();
+        assert!(lease.record_prefix(&[0x41], 3).is_err());
+        assert!(lease.pending.is_none());
+    }
+}

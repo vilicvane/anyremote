@@ -1,0 +1,3866 @@
+#![windows_subsystem = "windows"]
+#![recursion_limit = "512"]
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    fs,
+    io::Write,
+    ops::{Deref, DerefMut},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+use std::sync::mpsc;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use serde_json::json;
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
+            FillRect, GetDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient,
+            SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
+        },
+        System::{DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW},
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                SetProcessDpiAwarenessContext,
+            },
+            Input::{
+                Ime::*,
+                KeyboardAndMouse::{
+                    GetAsyncKeyState, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
+                    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                },
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{GUID, w},
+};
+
+#[path = "../client_keyboard.rs"]
+mod client_keyboard;
+#[path = "../hyperv_socket.rs"]
+mod hyperv_socket;
+#[path = "../ime_composition.rs"]
+mod ime_composition;
+#[path = "../remote_wire.rs"]
+mod remote_wire;
+use hyperv_socket::HyperVStream;
+use remote_wire::{
+    CaretRect, CursorInfo, CursorShape, InputEvent, Request, Response, ResponseKind, TextStyle,
+};
+
+const STRIP_HEIGHT: i32 = 54;
+const STALE_AFTER: Duration = Duration::from_secs(2);
+const MAX_QUEUED_INPUTS: usize = 256;
+const NORMAL_QUEUE_LIMIT: usize = MAX_QUEUED_INPUTS - 2;
+const WM_MOUSELEAVE_MESSAGE: u32 = 0x02a3;
+const WM_APP_UPDATE: u32 = WM_APP + 1;
+const DIAGNOSTIC_COPYDATA: usize = 0x41524337;
+
+#[derive(Clone, Parser)]
+struct Arguments {
+    #[arg(long, required_unless_present = "ime_style_preview")]
+    vm: Option<String>,
+    #[arg(long, required_unless_present = "ime_style_preview")]
+    service: Option<String>,
+    #[arg(long, required_unless_present = "ime_style_preview")]
+    token_file: Option<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 3600)]
+    seconds: u64,
+    /// Send a click, F24 and Unicode 'a', then verify captured fixture pixel counters.
+    #[arg(long)]
+    self_test: bool,
+    /// Send a bounded JSON list of input events and save acknowledgments and pixels.
+    #[arg(long, conflicts_with = "self_test")]
+    exercise_file: Option<PathBuf>,
+    /// Pause after each explicit exercise event, for observing native pressed states.
+    #[arg(long, default_value_t = 0, requires = "exercise_file", value_parser = clap::value_parser!(u64).range(0..=2000))]
+    exercise_pause_ms: u64,
+    /// Render synthetic preedit samples locally; this does not exercise a real IME.
+    #[arg(long, conflicts_with_all = ["self_test", "exercise_file"])]
+    ime_style_preview: bool,
+    /// Explicit local benchmark endpoint; commits still require exact remote PID/HWND.
+    #[arg(long)]
+    enable_diagnostic_commit: bool,
+}
+
+fn parse_guid(value: &str) -> Result<GUID> {
+    let digits: String = value
+        .chars()
+        .filter(|c| !matches!(c, '-' | '{' | '}'))
+        .collect();
+    ensure!(digits.len() == 32, "Expected GUID in --vm or --service");
+    Ok(GUID::from_u128(u128::from_str_radix(&digits, 16)?))
+}
+
+struct Frame {
+    response: Response,
+    bgra: Vec<u8>,
+    received: Instant,
+    round_trip_ms: f64,
+}
+
+impl Frame {
+    fn identity(&self) -> FrameIdentity {
+        FrameIdentity {
+            width: self.response.width,
+            height: self.response.height,
+            pid: self.response.source_pid,
+            hwnd: self.response.source_hwnd,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameIdentity {
+    width: u32,
+    height: u32,
+    pid: u32,
+    hwnd: u64,
+}
+
+struct Connection {
+    stream: HyperVStream,
+    seq: u64,
+    source: Option<(u32, u64)>,
+    pending_update: Option<Frame>,
+}
+
+impl Connection {
+    fn connect(args: &Arguments) -> Result<Self> {
+        let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
+            .context("Read session token file")?;
+        let mut stream = HyperVStream::connect(
+            parse_guid(args.vm.as_deref().context("Missing --vm")?)?,
+            parse_guid(args.service.as_deref().context("Missing --service")?)?,
+            Duration::from_secs(5),
+        )
+        .context("Connect to VM app host")?;
+        stream.set_timeouts(Duration::from_secs(3))?;
+        remote_wire::write_hello(&mut stream, token.trim())?;
+        Ok(Self {
+            stream,
+            seq: 0,
+            source: None,
+            pending_update: None,
+        })
+    }
+
+    /// Empty calls await server pushes; they never send a polling request.
+    /// Explicit input returns its ACK, independently of any pushed frame.
+    fn poll(&mut self, events: Vec<InputEvent>) -> Result<Frame> {
+        let awaiting_update = events.is_empty();
+        if awaiting_update && let Some(frame) = self.pending_update.take() {
+            return Ok(frame);
+        }
+        let started = Instant::now();
+        let event_count = events.len();
+        if !awaiting_update {
+            self.seq += 1;
+            remote_wire::write_request(
+                &mut self.stream,
+                &Request {
+                    seq: self.seq,
+                    events,
+                },
+            )?;
+        }
+        loop {
+            let (response, bgra) = remote_wire::read_response(&mut self.stream)?;
+            let source = (response.source_pid, response.source_hwnd);
+            ensure!(
+                self.source.is_none_or(|expected| expected == source),
+                "Remote app identity changed; connection stopped"
+            );
+            self.source = Some(source);
+            ensure!(
+                bgra.len() == response.width as usize * response.height as usize * 4,
+                "Frame pixel length mismatch"
+            );
+            let frame = Frame {
+                response,
+                bgra,
+                received: Instant::now(),
+                round_trip_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+            match frame.response.kind {
+                ResponseKind::Update if awaiting_update => return Ok(frame),
+                ResponseKind::Update => self.pending_update = Some(frame),
+                ResponseKind::Ack => {
+                    ensure!(
+                        !awaiting_update && frame.response.seq == self.seq,
+                        "Unexpected input acknowledgment sequence"
+                    );
+                    ensure!(
+                        frame.response.input_results.len() == event_count,
+                        "Input acknowledgment count mismatch"
+                    );
+                    return Ok(frame);
+                }
+            }
+        }
+    }
+}
+
+struct QueuedInput {
+    event: InputEvent,
+    identity: FrameIdentity,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct InputQueue {
+    ordered: VecDeque<QueuedInput>,
+    latest_move: Option<QueuedInput>,
+    keyboard: client_keyboard::Keyboard,
+    keyboard_identity: Option<FrameIdentity>,
+    reset_discarded_events: u64,
+    in_flight: Option<SentBatch>,
+    current_frame: Option<FrameIdentity>,
+    pointer_owned: bool,
+    closed: bool,
+    commit_tags: HashMap<Instant, String>,
+    request_commit_ids: Vec<String>,
+    last_ack_seq: u64,
+    reset_suspended: bool,
+}
+
+struct SentBatch {
+    seq: u64,
+    flight: client_keyboard::Flight,
+    events: Vec<InputEvent>,
+    commits: Vec<String>,
+    sent: Instant,
+}
+
+#[derive(Default)]
+struct InputSignal {
+    queue: Mutex<InputQueue>,
+    ready: Condvar,
+}
+struct QueueGuard<'a> {
+    guard: MutexGuard<'a, InputQueue>,
+    ready: &'a Condvar,
+}
+impl Deref for QueueGuard<'_> {
+    type Target = InputQueue;
+    fn deref(&self) -> &InputQueue {
+        &self.guard
+    }
+}
+impl DerefMut for QueueGuard<'_> {
+    fn deref_mut(&mut self) -> &mut InputQueue {
+        &mut self.guard
+    }
+}
+impl Drop for QueueGuard<'_> {
+    fn drop(&mut self) {
+        self.ready.notify_all();
+    }
+}
+impl InputSignal {
+    fn lock(&self) -> Result<QueueGuard<'_>, &'static str> {
+        self.queue
+            .lock()
+            .map(|guard| QueueGuard {
+                guard,
+                ready: &self.ready,
+            })
+            .map_err(|_| "input queue poisoned")
+    }
+}
+
+impl InputQueue {
+    fn push(&mut self, input: QueuedInput) -> bool {
+        if matches!(input.event, InputEvent::CancelPointer) {
+            if self.keyboard.has_ownership()
+                || self
+                    .ordered
+                    .iter()
+                    .any(|input| is_keyboard_event(&input.event))
+            {
+                self.reset_keyboard("pointer/focus cancellation discarded pending input");
+            }
+            self.ordered.clear();
+            self.latest_move = None;
+            self.ordered.push_back(input);
+            true
+        } else if matches!(input.event, InputEvent::Move { .. }) {
+            self.latest_move = Some(input);
+            true
+        } else {
+            let release = matches!(input.event, InputEvent::LeftUp { .. });
+            if matches!(
+                input.event,
+                InputEvent::LeftDown { .. } | InputEvent::Click { .. }
+            ) {
+                // Down/click already carries its position. An earlier rejected
+                // hover must not prevent this click from activating a moved app.
+                self.latest_move = None;
+            }
+            let barrier = release;
+            let needed = 1 + usize::from(barrier && self.latest_move.is_some());
+            let limit = if release {
+                MAX_QUEUED_INPUTS
+            } else {
+                NORMAL_QUEUE_LIMIT
+            };
+            if self.ordered.len() + needed > limit {
+                if release {
+                    // Release cannot be dropped, even if callers violate the one-drag invariant.
+                    self.reset_keyboard("pointer release overflow discarded pending input");
+                    self.ordered.clear();
+                    self.latest_move = None;
+                    self.ordered.push_back(QueuedInput {
+                        event: InputEvent::CancelPointer,
+                        ..input
+                    });
+                    return true;
+                }
+                return false;
+            }
+            if barrier && let Some(movement) = self.latest_move.take() {
+                self.ordered.push_back(movement);
+            }
+            self.ordered.push_back(input);
+            true
+        }
+    }
+    #[cfg(test)]
+    fn push_text(&mut self, text: &[u16], identity: FrameIdentity) -> bool {
+        self.push_text_at(text, identity, Instant::now())
+    }
+    fn push_text_at(&mut self, text: &[u16], identity: FrameIdentity, created: Instant) -> bool {
+        if self.reset_suspended {
+            return false;
+        }
+        if text.len() > NORMAL_QUEUE_LIMIT.saturating_sub(self.ordered.len()) {
+            self.reset_keyboard("IME text queue overflow");
+            return false;
+        }
+        self.ordered.extend(text.iter().map(|utf16| QueuedInput {
+            event: InputEvent::Text { utf16: *utf16 },
+            identity,
+            created,
+        }));
+        true
+    }
+    fn take_batch(&mut self) -> Vec<QueuedInput> {
+        let mut batch = Vec::new();
+        let mut pointer_boundary = false;
+        while batch.len() < 32
+            && let Some(input) = self.ordered.pop_front()
+        {
+            pointer_boundary = matches!(
+                input.event,
+                InputEvent::LeftDown { .. } | InputEvent::LeftUp { .. } | InputEvent::CancelPointer
+            );
+            batch.push(input);
+            if pointer_boundary {
+                break;
+            }
+        }
+        if !pointer_boundary
+            && self.ordered.is_empty()
+            && let Some(input) = self.latest_move.take()
+        {
+            batch.push(input);
+        }
+        batch
+    }
+
+    fn reset_keyboard(&mut self, reason: &str) {
+        self.reset_suspended = false;
+        self.keyboard.reset(reason);
+        self.keyboard_identity = None;
+        let before = self.ordered.len();
+        self.ordered
+            .retain(|input| !is_keyboard_event(&input.event));
+        self.reset_discarded_events += (before - self.ordered.len()) as u64;
+        self.commit_tags.clear();
+    }
+
+    fn raw_key(
+        &mut self,
+        key: client_keyboard::RawKey,
+        identity: Option<FrameIdentity>,
+        local: bool,
+    ) -> bool {
+        if local && self.keyboard.synchronized && self.keyboard.has_ownership() {
+            self.reset_keyboard("local IME took an owned keyboard");
+        }
+        if self
+            .keyboard_identity
+            .is_some_and(|bound| Some(bound) != identity)
+        {
+            self.reset_keyboard("keyboard target changed");
+        }
+        let suppressed = self.keyboard.suppressed_remote_downs;
+        let result = self.keyboard.observe(key, !local && identity.is_some());
+        match result {
+            Ok(Some(event)) => {
+                let identity = identity.unwrap();
+                self.keyboard_identity = Some(identity);
+                if self.push(QueuedInput {
+                    event,
+                    identity,
+                    created: Instant::now(),
+                }) {
+                    true
+                } else {
+                    self.reset_keyboard("keyboard queue overflow");
+                    false
+                }
+            }
+            Ok(None) => self.keyboard.suppressed_remote_downs == suppressed,
+            Err(reason) => {
+                self.reset_keyboard(reason);
+                false
+            }
+        }
+    }
+
+    fn diagnostic_clear(&mut self, identity: FrameIdentity, id: &str) -> bool {
+        if !self.keyboard.idle_for_diagnostic()
+            || self.in_flight.is_some()
+            || !self.ordered.is_empty()
+            || self.latest_move.is_some()
+            || self.pointer_owned
+        {
+            return false;
+        }
+        let created = Instant::now();
+        for (virtual_key, scan_code, down) in [
+            (0xa2, 0x1d, true),
+            (0x41, 0x1e, true),
+            (0x41, 0x1e, false),
+            (0xa2, 0x1d, false),
+            (0x08, 0x0e, true),
+            (0x08, 0x0e, false),
+        ] {
+            let raw = client_keyboard::RawKey {
+                key: remote_wire::KeyIdentity {
+                    virtual_key,
+                    scan_code,
+                    extended: false,
+                },
+                down,
+                repeat: false,
+                repeat_count: 1,
+                system: false,
+            };
+            let Ok(Some(event)) = self.keyboard.observe(raw, true) else {
+                self.reset_keyboard("diagnostic clear could not own keyboard");
+                return false;
+            };
+            self.ordered.push_back(QueuedInput {
+                event,
+                identity,
+                created,
+            });
+        }
+        self.keyboard_identity = Some(identity);
+        self.commit_tags.insert(created, id.into());
+        true
+    }
+
+    fn accept_ack(&mut self, response: &Response) -> Result<(SentBatch, Option<String>)> {
+        ensure!(
+            response.kind == ResponseKind::Ack,
+            "An update cannot acknowledge input"
+        );
+        let sent = self
+            .in_flight
+            .take()
+            .context("Unexpected input acknowledgment")?;
+        ensure!(
+            response.seq == sent.seq,
+            "Input acknowledgment sequence mismatch"
+        );
+        ensure!(
+            response.input_results.len() == sent.events.len(),
+            "Input acknowledgment count mismatch"
+        );
+        let mut error = response
+            .input_results
+            .iter()
+            .find(|ack| !ack.accepted)
+            .map(|ack| ack.detail.clone());
+        if sent.flight.epoch == self.keyboard.epoch {
+            self.last_ack_seq = response.seq;
+        }
+        if let Err(reason) =
+            self.keyboard
+                .acknowledge(&sent.flight, &response.keyboard_state, error.is_none())
+        {
+            error.get_or_insert_with(|| reason.into());
+            self.reset_keyboard(reason);
+            if sent
+                .events
+                .iter()
+                .any(|event| matches!(event, InputEvent::KeyboardReset { .. }))
+            {
+                // Locked/unavailable desktops may reject reset. Wait for an actual
+                // recovery/focus event instead of creating an ACK/reset busy loop.
+                self.keyboard.reset_pending = false;
+                self.reset_suspended = true;
+            }
+        }
+        for (event, ack) in sent.events.iter().zip(&response.input_results) {
+            if ack.accepted {
+                match event {
+                    InputEvent::LeftDown { .. } => self.pointer_owned = true,
+                    InputEvent::LeftUp { .. } | InputEvent::CancelPointer => {
+                        self.pointer_owned = false
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok((sent, error))
+    }
+
+    fn observe_update(&mut self, response: &Response, current: Option<FrameIdentity>) {
+        if self
+            .keyboard_identity
+            .is_some_and(|bound| Some(bound) != current)
+        {
+            self.reset_keyboard("keyboard target unavailable or resized");
+        } else if self.reset_suspended && self.current_frame.is_none() && current.is_some() {
+            self.reset_suspended = false;
+            self.keyboard.reset_pending = true;
+        } else if self.keyboard.synchronized
+            && response.keyboard_state.epoch == self.keyboard.epoch
+            && response.seq >= self.last_ack_seq
+            && !response.keyboard_state.synchronized
+        {
+            // A push can report failure, but only an ACK can confirm ownership
+            // or release a reset barrier. Ignore stale pushes from older epochs.
+            self.reset_keyboard("host reported keyboard ownership loss");
+        }
+        self.current_frame = current;
+    }
+
+    fn next_request(
+        &mut self,
+        previous: Option<FrameIdentity>,
+    ) -> (Vec<InputEvent>, client_keyboard::Flight, u64) {
+        self.request_commit_ids.clear();
+        if self.keyboard.reset_pending {
+            self.keyboard.reset_pending = false;
+            let events = vec![InputEvent::KeyboardReset {
+                epoch: self.keyboard.epoch,
+            }];
+            let flight = self.keyboard.flight(&events);
+            return (events, flight, 0);
+        }
+        let batch = self.take_batch();
+        let stale_keyboard = batch.iter().any(|input| {
+            is_keyboard_event(&input.event)
+                && (previous != Some(input.identity) || input.created.elapsed() > STALE_AFTER)
+        });
+        if stale_keyboard {
+            let dropped = batch.len() as u64;
+            self.reset_keyboard("keyboard queue became stale");
+            // A reset is higher priority than all remaining input. Preserve a
+            // pointer release/cancel from this discarded batch as well.
+            for input in batch.into_iter().filter(|input| {
+                matches!(
+                    input.event,
+                    InputEvent::LeftUp { .. } | InputEvent::CancelPointer
+                )
+            }) {
+                self.ordered.push_front(input);
+            }
+            let (events, flight, _) = self.next_request(previous);
+            return (events, flight, dropped);
+        }
+        let mut dropped = 0;
+        for input in &batch {
+            if let Some(id) = self.commit_tags.get(&input.created)
+                && !self.request_commit_ids.contains(id)
+            {
+                self.request_commit_ids.push(id.clone());
+            }
+        }
+        self.commit_tags
+            .retain(|created, _| self.ordered.iter().any(|input| input.created == *created));
+        let events = batch
+            .into_iter()
+            .filter_map(|input| {
+                if matches!(
+                    input.event,
+                    InputEvent::LeftUp { .. } | InputEvent::CancelPointer
+                ) || (previous == Some(input.identity) && input.created.elapsed() <= STALE_AFTER)
+                {
+                    Some(input.event)
+                } else {
+                    dropped += 1;
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let flight = self.keyboard.flight(&events);
+        (events, flight, dropped)
+    }
+}
+
+fn is_keyboard_event(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::KeyEvent { .. }
+            | InputEvent::KeyboardReset { .. }
+            | InputEvent::Key { .. }
+            | InputEvent::Text { .. }
+    )
+}
+
+#[derive(Default)]
+struct ImeEchoGuard {
+    chars: VecDeque<u16>,
+    ime_chars: VecDeque<u16>,
+}
+
+impl ImeEchoGuard {
+    fn committed(&mut self, text: &[u16]) {
+        self.chars = text.iter().copied().collect();
+        self.ime_chars = self.chars.clone();
+    }
+    fn new_key(&mut self) {
+        self.chars.clear();
+        self.ime_chars.clear();
+    }
+    fn forwarded_ime_char(&mut self, unit: u16) {
+        // This is an independently delivered result character, not an echo of
+        // GCS_RESULTSTR. Do not suppress the next identical WM_IME_CHAR.
+        if self.chars.len() == MAX_QUEUED_INPUTS {
+            self.chars.pop_front();
+        }
+        self.chars.push_back(unit);
+    }
+    fn consume(&mut self, value: u16, ime_char: bool) -> bool {
+        let expected = if ime_char {
+            &mut self.ime_chars
+        } else {
+            &mut self.chars
+        };
+        if expected.front().copied() == Some(value) {
+            expected.pop_front();
+            true
+        } else {
+            expected.clear();
+            false
+        }
+    }
+}
+
+fn composition_default_flags(flags: isize) -> isize {
+    // Microsoft TSF sample: forwarding result flags to DefWindowProc produces
+    // WM_IME_CHAR/WM_CHAR again. Retain only preedit metadata flags for our renderer.
+    flags
+        & !((GCS_RESULTSTR.0 | GCS_RESULTREADSTR.0 | GCS_RESULTCLAUSE.0 | GCS_RESULTREADCLAUSE.0)
+            as isize)
+}
+
+fn composition_context_flags(flags: isize) -> isize {
+    // Own only the inline preedit. All system candidate-window flags are preserved.
+    flags & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)
+}
+
+fn preedit_flags(flags: isize) -> bool {
+    flags
+        & ((GCS_COMPSTR.0 | GCS_COMPATTR.0 | GCS_COMPCLAUSE.0 | GCS_CURSORPOS.0 | GCS_DELTASTART.0)
+            as isize)
+        != 0
+}
+
+#[derive(Clone)]
+struct Shared {
+    frame: Option<Arc<Frame>>,
+    received: u64,
+    accepted: u64,
+    rejected: u64,
+    dropped: u64,
+    message: String,
+    connected: bool,
+    last_live_response: Option<Instant>,
+    cursor: Option<CursorInfo>,
+    caret: Option<CaretRect>,
+    ime_starts: u64,
+    ime_commits: u64,
+    ime_units: u64,
+    ime_echoes_suppressed: u64,
+    ime_composing: bool,
+    ime_anchor: Option<[i32; 4]>,
+    pointer_release: Option<String>,
+    text_style: Option<TextStyle>,
+    ime_font_status: serde_json::Value,
+    preedit_units: usize,
+    keyboard_state: serde_json::Value,
+    keyboard_client: serde_json::Value,
+    keyboard_release: Option<String>,
+    last_input_error: Option<String>,
+    input_rtt_ms: Option<f64>,
+}
+
+impl Shared {
+    fn usable_frame(&self) -> Option<Arc<Frame>> {
+        // A static app can be silent indefinitely. EOF/transport failure or an
+        // explicit unavailable update invalidates it, never pixel age alone.
+        self.frame.as_ref().filter(|_| self.connected).cloned()
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            received: 0,
+            accepted: 0,
+            rejected: 0,
+            dropped: 0,
+            message: "Connecting to remote app...".into(),
+            connected: false,
+            last_live_response: None,
+            cursor: None,
+            caret: None,
+            ime_starts: 0,
+            ime_commits: 0,
+            ime_units: 0,
+            ime_echoes_suppressed: 0,
+            ime_composing: false,
+            ime_anchor: None,
+            pointer_release: None,
+            text_style: None,
+            ime_font_status: serde_json::Value::Null,
+            preedit_units: 0,
+            keyboard_state: serde_json::Value::Null,
+            keyboard_client: serde_json::Value::Null,
+            keyboard_release: None,
+            last_input_error: None,
+            input_rtt_ms: None,
+        }
+    }
+}
+
+struct FrameStatus {
+    response: Response,
+    received: Instant,
+}
+struct StatusSnapshot {
+    shared: Shared,
+    frame: Option<FrameStatus>,
+    running: bool,
+}
+fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
+    let shared = &snapshot.shared;
+    let running = snapshot.running;
+    let frame = snapshot.frame.as_ref();
+    json!({
+        "schema_version": 1, "running": running, "connected": shared.connected,
+        "client_pid": std::process::id(), "frames_received": shared.received,
+        "input_accepted": shared.accepted, "input_rejected": shared.rejected,
+        "input_dropped": shared.dropped, "message": shared.message,
+        "last_input_error":shared.last_input_error,
+        "source_pid": frame.map(|f| f.response.source_pid),
+        "source_hwnd": frame.map(|f| f.response.source_hwnd),
+        "frame_id": frame.map(|f| f.response.frame_id),
+        "width": frame.map(|f| f.response.width), "height": frame.map(|f| f.response.height),
+        "round_trip_ms": shared.input_rtt_ms,
+        "image_age_ms": frame.map(|f| f.received.elapsed().as_millis()),
+        "last_live_response_age_ms": shared.last_live_response.map(|at| at.elapsed().as_millis()),
+        "cursor": shared.cursor, "caret": shared.caret,
+        "text_style":shared.text_style,
+        "pointer_release":shared.pointer_release,
+        "keyboard_state":shared.keyboard_state,"keyboard_client":shared.keyboard_client,
+        "keyboard_release":shared.keyboard_release,
+        "local_ime": {"starts":shared.ime_starts,"commits":shared.ime_commits,
+            "committed_utf16_units":shared.ime_units,"echoes_suppressed":shared.ime_echoes_suppressed,
+            "composing":shared.ime_composing,"anchor_client_rect":shared.ime_anchor,
+            "font":shared.ime_font_status,"preedit_utf16_units":shared.preedit_units,"preedit_rendering":"local inline overlay"},
+    })
+}
+
+struct DiagnosticRecord {
+    value: serde_json::Value,
+    frame: Option<Arc<Frame>>,
+}
+#[derive(Default)]
+struct DiagnosticQueue {
+    traces: VecDeque<DiagnosticRecord>,
+    latest_status: Option<Box<StatusSnapshot>>,
+}
+struct Telemetry {
+    started: Instant,
+    queue: Mutex<DiagnosticQueue>,
+    ready: Condvar,
+    dropped: AtomicU64,
+    status_coalesced: AtomicU64,
+    stopping: AtomicBool,
+    capture_paints: bool,
+    images_pending: AtomicU64,
+}
+impl Telemetry {
+    fn new(out: PathBuf, capture_paints: bool) -> Result<(Arc<Self>, thread::JoinHandle<()>)> {
+        let trace = fs::File::create(out.join("client-trace.jsonl"))?;
+        let this = Arc::new(Self {
+            started: Instant::now(),
+            queue: Mutex::new(DiagnosticQueue::default()),
+            ready: Condvar::new(),
+            dropped: AtomicU64::new(0),
+            status_coalesced: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            capture_paints,
+            images_pending: AtomicU64::new(0),
+        });
+        let control = this.clone();
+        let handle = thread::spawn(move || {
+            let mut trace = std::io::BufWriter::new(trace);
+            loop {
+                let (records, status) = {
+                    let mut queue = control.queue.lock().unwrap();
+                    while queue.traces.is_empty()
+                        && queue.latest_status.is_none()
+                        && !control.stopping.load(Ordering::Acquire)
+                    {
+                        queue = control.ready.wait(queue).unwrap();
+                    }
+                    if queue.traces.is_empty()
+                        && queue.latest_status.is_none()
+                        && control.stopping.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    (
+                        std::mem::take(&mut queue.traces),
+                        queue.latest_status.take(),
+                    )
+                };
+                for mut record in records {
+                    if let Some(frame) = record.frame.take() {
+                        let name = format!(
+                            "paint-{}-{}.bgra",
+                            frame.response.frame_id,
+                            record.value["t_us"].as_u64().unwrap_or_default()
+                        );
+                        // Raw diagnostic pixels avoid PNG compression delaying
+                        // subsequent evidence. The offline reporter may encode PNG.
+                        let saved = fs::write(out.join(&name), &frame.bgra);
+                        control.images_pending.fetch_sub(1, Ordering::Relaxed);
+                        match saved {
+                            Ok(()) => {
+                                record.value["image"] = json!(name);
+                                record.value["image_format"] = json!("bgra8");
+                                record.value["width"] = json!(frame.response.width);
+                                record.value["height"] = json!(frame.response.height);
+                            }
+                            Err(error) => {
+                                control.dropped.fetch_add(1, Ordering::Relaxed);
+                                record.value["image_error"] = json!(format!("{error:#}"));
+                            }
+                        }
+                    }
+                    if serde_json::to_writer(&mut trace, &record.value).is_err()
+                        || trace.write_all(b"\n").is_err()
+                    {
+                        control.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if trace.flush().is_err() {
+                    control.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(snapshot) = status {
+                    let mut value = status_snapshot(&snapshot);
+                    value["diagnostic_records_dropped"] =
+                        json!(control.dropped.load(Ordering::Relaxed));
+                    value["diagnostic_status_coalesced"] =
+                        json!(control.status_coalesced.load(Ordering::Relaxed));
+                    if let Err(error) = serde_json::to_vec_pretty(&value)
+                        .map_err(std::io::Error::other)
+                        .and_then(|bytes| fs::write(out.join("client-status.json"), bytes))
+                    {
+                        let _ = writeln!(
+                            trace,
+                            "{}",
+                            json!({"event":"status_write_error","error":error.to_string()})
+                        );
+                        let _ = trace.flush();
+                    }
+                }
+            }
+        });
+        Ok((this, handle))
+    }
+    fn now_us(&self) -> u64 {
+        self.started.elapsed().as_micros() as u64
+    }
+    fn evidence_dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+    fn offer(&self, mut record: DiagnosticRecord) {
+        if !self.capture_paints || record.value["commit_id"].as_str().is_none() {
+            record.frame = None;
+        }
+        // Explicit diagnostic evidence is bounded independently of status.
+        // A latest-status replacement can never consume a trace/image slot.
+        if record.frame.is_some() && self.images_pending.fetch_add(1, Ordering::Relaxed) >= 2 {
+            self.images_pending.fetch_sub(1, Ordering::Relaxed);
+            record.frame = None;
+            record.value["image_dropped"] = json!(true);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut queue = self.queue.lock().unwrap();
+        record.value["evidence_dropped_before"] = json!(self.evidence_dropped());
+        if queue.traces.len() >= 64 {
+            if record.frame.is_some() {
+                self.images_pending.fetch_sub(1, Ordering::Relaxed);
+            }
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            queue.traces.push_back(record);
+            self.ready.notify_one();
+        }
+    }
+    fn trace(&self, event: &str, mut value: serde_json::Value) {
+        value["event"] = json!(event);
+        value["t_us"] = json!(self.now_us());
+        self.offer(DiagnosticRecord { value, frame: None });
+    }
+    fn status(&self, shared: &Shared, running: bool) {
+        let mut snapshot = shared.clone();
+        let frame = snapshot.frame.take().map(|frame| FrameStatus {
+            response: frame.response.clone(),
+            received: frame.received,
+        });
+        let mut queue = self.queue.lock().unwrap();
+        if queue
+            .latest_status
+            .replace(Box::new(StatusSnapshot {
+                shared: snapshot,
+                frame,
+                running,
+            }))
+            .is_some()
+        {
+            self.status_coalesced.fetch_add(1, Ordering::Relaxed);
+        }
+        self.ready.notify_one();
+    }
+    fn stop(&self) {
+        let _queue = self.queue.lock().unwrap();
+        self.stopping.store(true, Ordering::Release);
+        self.ready.notify_one();
+    }
+}
+
+struct TelemetryCleanup {
+    telemetry: Arc<Telemetry>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+impl Drop for TelemetryCleanup {
+    fn drop(&mut self) {
+        self.telemetry.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn post_ui_update(hwnd: usize, pending: &AtomicBool) {
+    if !pending.swap(true, Ordering::AcqRel) {
+        unsafe {
+            if PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_APP_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_err()
+            {
+                pending.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+fn retain_unchanged_image(response: &Response, previous: Option<FrameIdentity>) -> bool {
+    response.width == 0
+        && response.height == 0
+        && matches!(
+            response.status.as_str(),
+            "waiting for a new WGC frame" | "streaming"
+        )
+        && previous.is_some_and(|image| {
+            image.pid == response.source_pid && image.hwnd == response.source_hwnd
+        })
+}
+
+fn worker(
+    args: Arguments,
+    shared: Arc<Mutex<Shared>>,
+    events: Arc<InputSignal>,
+    stop: Arc<AtomicBool>,
+    hwnd: usize,
+    notification: Arc<AtomicBool>,
+    telemetry: Arc<Telemetry>,
+) {
+    let result = (|| -> Result<()> {
+        let mut stream = Connection::connect(&args)?.stream;
+        stream.set_read_timeout(None)?;
+        let control = stream.control_handle();
+        let (mut reader, mut writer) = stream.split();
+        events.lock().unwrap().reset_keyboard("new connection");
+        let deadline_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let deadline_signal = deadline_done.clone();
+        let deadline_control = control.control_handle();
+        let deadline_stop = stop.clone();
+        let deadline_events = events.clone();
+        // One absolute experiment deadline. No periodic UI/transport timer.
+        let deadline = thread::spawn(move || {
+            let (lock, ready) = &*deadline_signal;
+            let (_deadline_guard, wait) = ready
+                .wait_timeout_while(
+                    lock.lock().unwrap(),
+                    Duration::from_secs(args.seconds),
+                    |done| !*done,
+                )
+                .unwrap();
+            if wait.timed_out() {
+                deadline_stop.store(true, Ordering::Release);
+                let _ = deadline_control.shutdown();
+                deadline_events.ready.notify_all();
+            }
+        });
+        let reader_shared = shared.clone();
+        let reader_events = events.clone();
+        let reader_stop = stop.clone();
+        let reader_control = control.control_handle();
+        let reader_notification = notification.clone();
+        let reader_telemetry = telemetry.clone();
+        let read_handle = thread::spawn(move || -> Result<()> {
+            let result = (|| -> Result<()> {
+                let mut source = None;
+                loop {
+                    let (response, bgra) = remote_wire::read_response(&mut reader)?;
+                    let received = Instant::now();
+                    let identity = (response.source_pid, response.source_hwnd);
+                    ensure!(
+                        source.is_none_or(|known| known == identity),
+                        "Remote app identity changed"
+                    );
+                    source = Some(identity);
+                    match response.kind {
+                        ResponseKind::Ack => {
+                            let (sent, keyboard_client, last_error) = {
+                                let mut queue = reader_events.lock().unwrap();
+                                let (sent, error) = queue.accept_ack(&response)?;
+                                let mut evidence = queue.keyboard.evidence();
+                                evidence["reset_discarded_events"] =
+                                    json!(queue.reset_discarded_events);
+                                (sent, evidence, error)
+                            };
+                            reader_telemetry.trace("input_ack",json!({"seq":response.seq,"commit_ids":sent.commits,"accepted":response.input_results,"keyboard_state":response.keyboard_state,"host_timing":response.host_timing,"round_trip_us":received.duration_since(sent.sent).as_micros()}));
+                            let mut state = reader_shared.lock().unwrap();
+                            state.connected = true;
+                            state.last_live_response = Some(received);
+                            state.accepted += response
+                                .input_results
+                                .iter()
+                                .filter(|ack| ack.accepted)
+                                .count() as u64;
+                            state.rejected += response
+                                .input_results
+                                .iter()
+                                .filter(|ack| !ack.accepted)
+                                .count() as u64;
+                            state.input_rtt_ms =
+                                Some(received.duration_since(sent.sent).as_secs_f64() * 1000.0);
+                            state.keyboard_state = json!(response.keyboard_state);
+                            state.keyboard_client = keyboard_client;
+                            if let Some(error) = last_error {
+                                state.last_input_error = Some(error);
+                            }
+                            reader_telemetry.status(&state, true);
+                        }
+                        ResponseKind::Update => {
+                            ensure!(
+                                bgra.len()
+                                    == response.width as usize * response.height as usize * 4,
+                                "Frame byte count mismatch"
+                            );
+                            reader_telemetry.trace("frame_received",json!({"frame_id":response.frame_id,"seq":response.seq,"width":response.width,"height":response.height,"timestamp_100ns":response.timestamp_100ns,"source_pid":response.source_pid,"source_hwnd":response.source_hwnd,"host_timing":response.host_timing,"status":response.status}));
+                            let frame_response = response.clone();
+                            let frame = Arc::new(Frame {
+                                response,
+                                bgra,
+                                received,
+                                round_trip_ms: 0.0,
+                            });
+                            let current = {
+                                let mut state = reader_shared.lock().unwrap();
+                                let retain = retain_unchanged_image(
+                                    &frame.response,
+                                    state.frame.as_ref().map(|frame| frame.identity()),
+                                );
+                                state.connected = true;
+                                state.last_live_response = Some(received);
+                                state.message = frame.response.status.clone();
+                                state.cursor = frame.response.cursor;
+                                state.caret = frame.response.caret;
+                                state.text_style = frame.response.text_style.clone();
+                                if frame.response.width > 0 {
+                                    state.received += 1;
+                                    state.frame = Some(frame);
+                                } else if !retain {
+                                    state.frame = None;
+                                    state.cursor = None;
+                                    state.caret = None;
+                                    state.text_style = None;
+                                }
+                                let current = state.frame.as_ref().map(|frame| frame.identity());
+                                reader_telemetry.status(&state, true);
+                                current
+                            };
+                            reader_events
+                                .lock()
+                                .unwrap()
+                                .observe_update(&frame_response, current);
+                        }
+                    }
+                    post_ui_update(hwnd, &reader_notification);
+                    if reader_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            let expected_shutdown = reader_stop.swap(true, Ordering::AcqRel);
+            reader_events.lock().unwrap().closed = true;
+            let _ = reader_control.shutdown();
+            if expected_shutdown { Ok(()) } else { result }
+        });
+        let mut sequence = 0_u64;
+        let mut last_sent = Instant::now();
+        let send_result = (|| -> Result<()> {
+            loop {
+                let (request, dropped, commits) = {
+                    let mut queue = events.queue.lock().unwrap();
+                    loop {
+                        if stop.load(Ordering::Acquire) || queue.closed {
+                            return Ok(());
+                        }
+                        if let Some(sent) = queue.in_flight.as_ref() {
+                            let remaining = Duration::from_secs(5)
+                                .checked_sub(sent.sent.elapsed())
+                                .context("Input acknowledgment timed out")?;
+                            queue = events.ready.wait_timeout(queue, remaining).unwrap().0;
+                            continue;
+                        }
+                        let queued = queue.keyboard.reset_pending
+                            || !queue.ordered.is_empty()
+                            || queue.latest_move.is_some();
+                        let owned = queue.keyboard.has_ownership() || queue.pointer_owned;
+                        let heartbeat = owned && last_sent.elapsed() >= Duration::from_secs(1);
+                        if queued || heartbeat {
+                            break;
+                        }
+                        queue = if owned {
+                            let remaining =
+                                Duration::from_secs(1).saturating_sub(last_sent.elapsed());
+                            events.ready.wait_timeout(queue, remaining).unwrap().0
+                        } else {
+                            events.ready.wait(queue).unwrap()
+                        };
+                    }
+                    let current = queue.current_frame;
+                    let (pending, flight, dropped) = queue.next_request(current);
+                    let commits = std::mem::take(&mut queue.request_commit_ids);
+                    sequence += 1;
+                    let request = Request {
+                        seq: sequence,
+                        events: pending,
+                    };
+                    queue.in_flight = Some(SentBatch {
+                        seq: sequence,
+                        flight,
+                        events: request.events.clone(),
+                        commits: commits.clone(),
+                        sent: Instant::now(),
+                    });
+                    (request, dropped, commits)
+                };
+                if dropped > 0 {
+                    shared.lock().unwrap().dropped += dropped;
+                }
+                telemetry.trace("input_send_started",json!({"seq":request.seq,"commit_ids":commits,"input_count":request.events.len()}));
+                remote_wire::write_request(&mut writer, &request)?;
+                last_sent = Instant::now();
+                telemetry.trace("input_send_completed", json!({"seq":request.seq}));
+            }
+        })();
+        stop.store(true, Ordering::Release);
+        events.lock().unwrap().closed = true;
+        let _ = control.shutdown();
+        let read_result = read_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Frame reader panicked")));
+        {
+            let (lock, ready) = &*deadline_done;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        let _ = deadline.join();
+        send_result?;
+        read_result?;
+        Ok(())
+    })();
+    stop.store(true, Ordering::Release);
+    events.lock().unwrap().closed = true;
+    let mut state = shared.lock().unwrap();
+    state.connected = false;
+    state.frame = None;
+    state.last_live_response = None;
+    state.cursor = None;
+    state.caret = None;
+    state.text_style = None;
+    state.message = match result {
+        Ok(()) => "Connection closed. The host releases this connection's owned input.".into(),
+        Err(error) => format!("Connection stopped: {error:#}"),
+    };
+    telemetry.status(&state, false);
+    drop(state);
+    post_ui_update(hwnd, &notification);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+fn letterbox(client_width: i32, client_height: i32, width: u32, height: u32) -> Option<ViewRect> {
+    let available_height = client_height - STRIP_HEIGHT;
+    if client_width <= 0 || available_height <= 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (client_width as f64 / width as f64).min(available_height as f64 / height as f64);
+    let w = (width as f64 * scale).floor().max(1.0) as i32;
+    let h = (height as f64 * scale).floor().max(1.0) as i32;
+    Some(ViewRect {
+        x: (client_width - w) / 2,
+        y: (available_height - h) / 2,
+        width: w,
+        height: h,
+    })
+}
+
+fn map_point(view: ViewRect, x: i32, y: i32, width: u32, height: u32) -> Option<(u32, u32)> {
+    if x < view.x
+        || y < view.y
+        || x >= view.x + view.width
+        || y >= view.y + view.height
+        || view.width <= 0
+        || view.height <= 0
+        || width == 0
+        || height == 0
+    {
+        return None;
+    }
+    Some((
+        ((x - view.x) as u64 * width as u64 / view.width as u64) as u32,
+        ((y - view.y) as u64 * height as u64 / view.height as u64) as u32,
+    ))
+}
+
+fn map_clamped_point(
+    view: ViewRect,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32)> {
+    if view.width <= 0 || view.height <= 0 {
+        return None;
+    }
+    map_point(
+        view,
+        x.clamp(view.x, view.x + view.width - 1),
+        y.clamp(view.y, view.y + view.height - 1),
+        width,
+        height,
+    )
+}
+
+fn display_status(raw: &str) -> String {
+    match raw {
+        "streaming" | "waiting for a new WGC frame" => "Streaming".into(),
+        _ => raw.into(),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PaintSnapshot {
+    image: Option<(u64, u32, u32)>,
+    received: u64,
+    accepted: u64,
+    latency_ms: u64,
+    message: String,
+    connected: bool,
+}
+
+fn paint_status(state: &Shared) -> String {
+    state.last_input_error.as_ref().map_or_else(
+        || display_status(&state.message),
+        |error| format!("Last input error: {error}"),
+    )
+}
+
+impl PaintSnapshot {
+    fn new(state: &Shared) -> Self {
+        Self {
+            image: state
+                .frame
+                .as_ref()
+                .map(|f| (f.response.frame_id, f.response.width, f.response.height)),
+            received: state.received,
+            accepted: state.accepted,
+            latency_ms: state.input_rtt_ms.unwrap_or_default().round() as u64,
+            message: paint_status(state),
+            connected: state.connected,
+        }
+    }
+}
+
+struct DiagnosticRun {
+    id: String,
+    started: Instant,
+    paints: u32,
+}
+#[derive(Default)]
+struct DiagnosticCapture {
+    active: Option<DiagnosticRun>,
+    finished: Option<String>,
+}
+impl DiagnosticCapture {
+    fn begin(&mut self, id: String, now: Instant) {
+        self.active = Some(DiagnosticRun {
+            id,
+            started: now,
+            paints: 0,
+        });
+    }
+    fn finish(&mut self, id: &str) -> bool {
+        if self.active.as_ref().is_some_and(|run| run.id == id) {
+            self.finished = self.active.take().map(|run| run.id);
+            true
+        } else {
+            self.finished.as_deref() == Some(id)
+        }
+    }
+    fn expire(&mut self, now: Instant) -> Option<String> {
+        let run = self.active.as_ref()?;
+        if now.saturating_duration_since(run.started) <= Duration::from_secs(5) && run.paints < 128
+        {
+            return None;
+        }
+        let id = run.id.clone();
+        self.finish(&id);
+        Some(id)
+    }
+    fn paint_id(&mut self) -> Option<String> {
+        let run = self.active.as_mut()?;
+        run.paints += 1;
+        Some(run.id.clone())
+    }
+}
+
+struct Ui {
+    shared: Arc<Mutex<Shared>>,
+    events: Arc<InputSignal>,
+    stop: Arc<AtomicBool>,
+    mouse_down: Cell<Option<FrameIdentity>>,
+    mouse_tracking: Cell<bool>,
+    last_click: Cell<Option<(u32, u32)>>,
+    composing: Cell<bool>,
+    ime_echo: RefCell<ImeEchoGuard>,
+    ime_position: Cell<Option<[i32; 4]>>,
+    last_paint: RefCell<Option<PaintSnapshot>>,
+    preedit: RefCell<ime_composition::Composition>,
+    ime_font: RefCell<Option<ime_composition::FontStyle>>,
+    ime_target: Cell<Option<FrameIdentity>>,
+    ime_canceling: Cell<bool>,
+    ime_accepting: Cell<bool>,
+    dispatched_key: RefCell<Option<KeyRoute>>,
+    local_keyboard: Cell<bool>,
+    notification_pending: Arc<AtomicBool>,
+    telemetry: Arc<Telemetry>,
+    diagnostic_enabled: bool,
+    requested_commit_id: RefCell<Option<String>>,
+    diagnostic_capture: RefCell<DiagnosticCapture>,
+    next_commit_id: Cell<u64>,
+}
+
+impl Ui {
+    fn queue(&self, event: InputEvent, identity: FrameIdentity) -> bool {
+        let accepted = self.events.lock().unwrap().push(QueuedInput {
+            event,
+            identity,
+            created: Instant::now(),
+        });
+        if !accepted {
+            let mut state = self.shared.lock().unwrap();
+            state.dropped += 1;
+            state.message = "Input queue full; event dropped.".into();
+        }
+        accepted
+    }
+    fn queue_text(&self, text: &[u16], identity: FrameIdentity) -> bool {
+        let entry_us = self.telemetry.now_us();
+        let evidence_dropped_start = self.telemetry.evidence_dropped();
+        let id = self
+            .requested_commit_id
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| {
+                let next = self.next_commit_id.get() + 1;
+                self.next_commit_id.set(next);
+                format!("ime-{next}")
+            });
+        let created = Instant::now();
+        let accepted = {
+            let mut queue = self.events.lock().unwrap();
+            let accepted = queue.push_text_at(text, identity, created);
+            if accepted {
+                queue.commit_tags.insert(created, id.clone());
+            }
+            accepted
+        };
+        self.telemetry.trace("commit_enqueue",json!({"action":"commit","commit_id":id,"entry_us":entry_us,"evidence_dropped_start":evidence_dropped_start,"utf16_units":text.len(),"accepted":accepted,"source_pid":identity.pid,"source_hwnd":identity.hwnd}));
+        if !accepted {
+            let mut state = self.shared.lock().unwrap();
+            state.dropped += text.len() as u64;
+            state.message = "Input queue full; complete text commit refused.".into();
+        }
+        accepted
+    }
+    fn finish_diagnostic(&self, id: &str) -> bool {
+        let finished = self.diagnostic_capture.borrow_mut().finish(id);
+        if finished {
+            self.telemetry
+                .trace("diagnostic_capture_finished", json!({"commit_id":id}));
+        }
+        finished
+    }
+    fn expire_diagnostic(&self) {
+        let expired = self.diagnostic_capture.borrow_mut().expire(Instant::now());
+        if let Some(id) = expired {
+            self.telemetry
+                .trace("diagnostic_capture_expired", json!({"commit_id":id}));
+        }
+    }
+    fn diagnostic_paint_id(&self) -> Option<String> {
+        self.expire_diagnostic();
+        self.diagnostic_capture.borrow_mut().paint_id()
+    }
+    fn current(&self) -> Option<Arc<Frame>> {
+        self.shared.lock().unwrap().usable_frame()
+    }
+    fn consume_ime_echo(&self, value: u16, ime_char: bool) -> bool {
+        let consumed = self.ime_echo.borrow_mut().consume(value, ime_char);
+        if consumed {
+            self.shared.lock().unwrap().ime_echoes_suppressed += 1;
+        }
+        consumed
+    }
+}
+
+fn map_remote_rect(view: ViewRect, caret: CaretRect, width: u32, height: u32) -> Option<[i32; 4]> {
+    if width == 0
+        || height == 0
+        || caret.x < 0
+        || caret.y < 0
+        || caret.x as u32 >= width
+        || caret.y as u32 >= height
+    {
+        return None;
+    }
+    let x = view.x + (i64::from(caret.x) * i64::from(view.width) / i64::from(width)) as i32;
+    let y = view.y + (i64::from(caret.y) * i64::from(view.height) / i64::from(height)) as i32;
+    let w = (u64::from(caret.width.max(1)) * view.width as u64 / u64::from(width)).max(1) as i32;
+    let h = (u64::from(caret.height.max(1)) * view.height as u64 / u64::from(height)).max(1) as i32;
+    Some([
+        x,
+        y,
+        (x + w).min(view.x + view.width),
+        (y + h).min(view.y + view.height),
+    ])
+}
+
+unsafe fn remote_point(hwnd: HWND, ui: &Ui, x: i32, y: i32) -> Option<(u32, u32, FrameIdentity)> {
+    let frame = ui.current()?;
+    let mut rect = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect).ok()?;
+    }
+    let view = letterbox(
+        rect.right,
+        rect.bottom,
+        frame.response.width,
+        frame.response.height,
+    )?;
+    let (x, y) = map_point(view, x, y, frame.response.width, frame.response.height)?;
+    Some((x, y, frame.identity()))
+}
+
+unsafe fn captured_point(
+    hwnd: HWND,
+    ui: &Ui,
+    identity: FrameIdentity,
+    x: i32,
+    y: i32,
+) -> Option<(u32, u32)> {
+    let frame = ui.current().filter(|frame| frame.identity() == identity)?;
+    let mut rect = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect).ok()?;
+    }
+    let view = letterbox(
+        rect.right,
+        rect.bottom,
+        frame.response.width,
+        frame.response.height,
+    )?;
+    map_clamped_point(view, x, y, identity.width, identity.height)
+}
+
+unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
+    // Clear first: ReleaseCapture can synchronously reenter WM_CAPTURECHANGED.
+    let identity = ui.mouse_down.take().or_else(|| {
+        force.then(|| {
+            ui.current()
+                .map(|frame| frame.identity())
+                .unwrap_or(FrameIdentity {
+                    width: 0,
+                    height: 0,
+                    pid: 0,
+                    hwnd: 0,
+                })
+        })
+    });
+    if let Some(identity) = identity {
+        ui.queue(InputEvent::CancelPointer, identity);
+    }
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+unsafe fn invalidate_changed_content(hwnd: HWND, ui: &Ui) {
+    let next = PaintSnapshot::new(&ui.shared.lock().unwrap());
+    let last = ui.last_paint.borrow();
+    if last.as_ref() == Some(&next) {
+        return;
+    }
+    unsafe {
+        if last.as_ref().is_some_and(|last| last.image == next.image) {
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect).is_ok() {
+                rect.top = (rect.bottom - STRIP_HEIGHT).max(0);
+                let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
+            }
+        } else {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+unsafe fn update_cursor(hwnd: HWND, ui: &Ui) {
+    unsafe {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() || !ScreenToClient(hwnd, &mut point).as_bool() {
+            return;
+        }
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err()
+            || point.x < client.left
+            || point.y < client.top
+            || point.x >= client.right
+            || point.y >= client.bottom
+        {
+            // Nonclient borders keep the system's resize/move cursor.
+            return;
+        }
+        // Do not replace another application's pointer when a metadata notification arrives in background.
+        let mut screen = POINT::default();
+        if GetCursorPos(&mut screen).is_err() || WindowFromPoint(screen) != hwnd {
+            return;
+        }
+        let shape = if remote_point(hwnd, ui, point.x, point.y).is_some() {
+            ui.shared
+                .lock()
+                .unwrap()
+                .cursor
+                .map(|c| c.shape)
+                .unwrap_or(CursorShape::Arrow)
+        } else {
+            CursorShape::Arrow
+        };
+        let resource = match shape {
+            CursorShape::Arrow | CursorShape::Custom => IDC_ARROW,
+            CursorShape::IBeam => IDC_IBEAM,
+            CursorShape::Hand => IDC_HAND,
+            CursorShape::SizeAll => IDC_SIZEALL,
+            CursorShape::SizeNs => IDC_SIZENS,
+            CursorShape::SizeWe => IDC_SIZEWE,
+            CursorShape::SizeNwSe => IDC_SIZENWSE,
+            CursorShape::SizeNeSw => IDC_SIZENESW,
+            CursorShape::Wait => IDC_WAIT,
+            CursorShape::AppStarting => IDC_APPSTARTING,
+            CursorShape::No => IDC_NO,
+        };
+        if let Ok(cursor) = LoadCursorW(None, resource) {
+            SetCursor(Some(cursor));
+        }
+    }
+}
+
+struct OverlayPlacement {
+    anchor: [i32; 4],
+    clip: RECT,
+    style: ime_composition::FontStyle,
+}
+
+unsafe fn overlay_placement(hwnd: HWND, ui: &Ui) -> Option<OverlayPlacement> {
+    let frame = ui.current()?;
+    let mut client = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut client).ok()?;
+    }
+    let view = letterbox(
+        client.right,
+        client.bottom,
+        frame.response.width,
+        frame.response.height,
+    )?;
+    let (caret, remote_style) = {
+        let state = ui.shared.lock().unwrap();
+        (state.caret, state.text_style.clone())
+    };
+    let caret = caret
+        .or_else(|| {
+            ui.last_click.get().map(|(x, y)| CaretRect {
+                x: x.min(frame.response.width.saturating_sub(1)) as i32,
+                y: y.min(frame.response.height.saturating_sub(1)) as i32,
+                width: 1,
+                height: 20,
+            })
+        })
+        .unwrap_or(CaretRect {
+            x: 8,
+            y: 8,
+            width: 1,
+            height: 20,
+        });
+    let anchor = map_remote_rect(view, caret, frame.response.width, frame.response.height)?;
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let style = ime_composition::FontStyle::resolve(
+        remote_style.as_ref(),
+        view.height as f32 / frame.response.height as f32,
+        (16 * dpi / 96) as i32,
+    );
+    Some(OverlayPlacement {
+        anchor,
+        style,
+        clip: RECT {
+            left: view.x,
+            top: view.y,
+            right: view.x + view.width,
+            bottom: view.y + view.height,
+        },
+    })
+}
+
+unsafe fn invalidate_preedit(hwnd: HWND, ui: &Ui) {
+    ui.last_paint.replace(None);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+unsafe fn clear_preedit(hwnd: HWND, ui: &Ui, cancel_system: bool) {
+    ui.composing.set(false);
+    ui.ime_target.set(None);
+    ui.preedit.replace(ime_composition::Composition::default());
+    if cancel_system {
+        ui.ime_accepting.set(false);
+        ui.ime_echo.borrow_mut().new_key();
+    }
+    {
+        let mut state = ui.shared.lock().unwrap();
+        state.ime_composing = false;
+        state.preedit_units = 0;
+    }
+    unsafe {
+        invalidate_preedit(hwnd, ui);
+    }
+    if cancel_system && !ui.ime_canceling.replace(true) {
+        unsafe {
+            let context = ImmGetContext(hwnd);
+            if !context.0.is_null() {
+                let _ = ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                let _ = ImmReleaseContext(hwnd, context);
+            }
+        }
+        ui.ime_canceling.set(false);
+    }
+}
+
+unsafe fn update_ime_position(hwnd: HWND, ui: &Ui, force: bool) {
+    let Some(placement) = (unsafe { overlay_placement(hwnd, ui) }) else {
+        return;
+    };
+    let mut anchor = placement.anchor;
+    let font_changed = ui.ime_font.borrow().as_ref() != Some(&placement.style);
+    if font_changed {
+        ui.ime_font.replace(Some(placement.style.clone()));
+        unsafe {
+            invalidate_preedit(hwnd, ui);
+        }
+    }
+    let mut font_info = json!({"requested_family":placement.style.family,"em_height_px":placement.style.em_pixels,
+        "weight":placement.style.weight,"italic":placement.style.italic,"approximate":placement.style.approximate,
+        "baseline":"estimated from local font ascent; remote baseline unavailable"});
+    if !font_changed {
+        let state = ui.shared.lock().unwrap();
+        for key in ["imm_font_applied", "imm_logfont"] {
+            if let Some(value) = state.ime_font_status.get(key) {
+                font_info[key] = value.clone();
+            }
+        }
+    }
+    if !ui.preedit.borrow().text.is_empty() {
+        unsafe {
+            let dc = GetDC(Some(hwnd));
+            if !dc.0.is_null() {
+                let layout = ime_composition::measure(
+                    dc,
+                    &placement.style,
+                    &ui.preedit.borrow(),
+                    placement.anchor,
+                    placement.clip,
+                );
+                let _ = ReleaseDC(Some(hwnd), dc);
+                if let Ok(layout) = layout {
+                    if let Some(caret) = layout.caret {
+                        anchor = caret;
+                    }
+                    font_info["actual_family"] = json!(layout.actual_font);
+                    font_info["font_substituted"] = json!(layout.font_substituted);
+                    font_info["approximate"] =
+                        json!(placement.style.approximate || layout.font_substituted);
+                    font_info["ascent_px"] = json!(layout.ascent);
+                }
+            }
+        }
+    }
+    ui.shared.lock().unwrap().ime_font_status = font_info;
+    if !force && !font_changed && ui.ime_position.get() == Some(anchor) {
+        return;
+    }
+    // Cache before IMM calls, which can synchronously notify this window again.
+    ui.ime_position.set(Some(anchor));
+    ui.shared.lock().unwrap().ime_anchor = Some(anchor);
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if context.0.is_null() {
+            return;
+        }
+        if force || font_changed {
+            let applied = ImmSetCompositionFontW(context, &placement.style.logfont()).as_bool();
+            let mut readback = placement.style.logfont();
+            let read_back = ImmGetCompositionFontW(context, &mut readback).as_bool();
+            let mut state = ui.shared.lock().unwrap();
+            state.ime_font_status["imm_font_applied"] = json!(applied);
+            state.ime_font_status["imm_logfont"] = if read_back {
+                json!({"family":String::from_utf16_lossy(&readback.lfFaceName).trim_end_matches('\0'),
+                    "height":readback.lfHeight,"weight":readback.lfWeight,"italic":readback.lfItalic!=0})
+            } else {
+                serde_json::Value::Null
+            };
+        }
+        let position = POINT {
+            x: anchor[0],
+            y: anchor[1],
+        };
+        let _ = ImmSetCompositionWindow(
+            context,
+            &COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: position,
+                ..Default::default()
+            },
+        );
+        for index in 0..4 {
+            let _ = ImmSetCandidateWindow(
+                context,
+                &CANDIDATEFORM {
+                    dwIndex: index,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: position,
+                    rcArea: RECT {
+                        left: anchor[0],
+                        top: anchor[1],
+                        right: anchor[2],
+                        bottom: anchor[3],
+                    },
+                },
+            );
+        }
+        let _ = ImmReleaseContext(hwnd, context);
+    }
+}
+
+unsafe fn read_ime_result(hwnd: HWND) -> Result<Vec<u16>> {
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        ensure!(!context.0.is_null(), "IME input context unavailable");
+        let result = (|| -> Result<Vec<u16>> {
+            let bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, None, 0);
+            ensure!(
+                bytes >= 0 && bytes % 2 == 0 && bytes as usize <= MAX_QUEUED_INPUTS * 2,
+                "IME result has invalid or excessive byte length: {bytes}"
+            );
+            let mut text = vec![0_u16; bytes as usize / 2];
+            if bytes > 0 {
+                let read = ImmGetCompositionStringW(
+                    context,
+                    GCS_RESULTSTR,
+                    Some(text.as_mut_ptr().cast()),
+                    bytes as u32,
+                );
+                ensure!(read == bytes, "IME result changed during retrieval");
+            }
+            ensure!(
+                text.iter().all(|unit| forwarded_text(usize::from(*unit))),
+                "IME result contains unsupported control characters"
+            );
+            Ok(text)
+        })();
+        let _ = ImmReleaseContext(hwnd, context);
+        result
+    }
+}
+
+unsafe fn has_ime_composition(hwnd: HWND, ui: &Ui) -> bool {
+    if ui.composing.get() {
+        return true;
+    }
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if context.0.is_null() {
+            return false;
+        }
+        let bytes = ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0);
+        let _ = ImmReleaseContext(hwnd, context);
+        bytes > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRoute {
+    LocalIme(client_keyboard::RawKey),
+    Raw(client_keyboard::RawKey),
+}
+
+impl KeyRoute {
+    fn translate(&self) -> bool {
+        matches!(self, Self::LocalIme(_))
+    }
+    fn key(&self) -> client_keyboard::RawKey {
+        match self {
+            Self::LocalIme(key) | Self::Raw(key) => *key,
+        }
+    }
+}
+
+fn key_route(message: u32, key: u16, flags: isize, composing: bool) -> KeyRoute {
+    let raw = client_keyboard::RawKey::from_message(message, key, flags);
+    if composing || matches!(key, 0xe5 | 0xe7) {
+        KeyRoute::LocalIme(raw)
+    } else {
+        KeyRoute::Raw(raw)
+    }
+}
+
+fn begin_local_keyboard(ui: &Ui) {
+    if !ui.local_keyboard.replace(true) {
+        ui.events
+            .lock()
+            .unwrap()
+            .reset_keyboard("local IME owns keyboard input");
+    }
+}
+
+fn forwarded_text(value: usize) -> bool {
+    (0x20..=0xffff).contains(&value) && value != 0x7f
+}
+
+unsafe fn paint(hwnd: HWND, ui: &Ui) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let target = BeginPaint(hwnd, &mut ps);
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        if rect.right <= 0 || rect.bottom <= 0 {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+        let dc = CreateCompatibleDC(Some(target));
+        let bitmap = CreateCompatibleBitmap(target, rect.right, rect.bottom);
+        if dc.0.is_null() || bitmap.0.is_null() {
+            if !dc.0.is_null() {
+                let _ = DeleteDC(dc);
+            }
+            if !bitmap.0.is_null() {
+                let _ = DeleteObject(bitmap.into());
+            }
+            let _ = EndPaint(hwnd, &ps);
+            ui.shared.lock().unwrap().message = "Display buffer allocation failed.".into();
+            return;
+        }
+        let original_bitmap = SelectObject(dc, bitmap.into());
+        let brush = CreateSolidBrush(COLORREF(0x00231b18));
+        FillRect(dc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+        let (frame, summary, message, connected, snapshot) = {
+            let state = ui.shared.lock().unwrap();
+            let latency = state.input_rtt_ms.unwrap_or_default();
+            (
+                state.frame.clone(),
+                format!(
+                    "Frames: {}    Input accepted: {}    RTT: {:.0} ms    Click or type in the app",
+                    state.received, state.accepted, latency
+                ),
+                paint_status(&state),
+                state.connected,
+                PaintSnapshot::new(&state),
+            )
+        };
+        let painted_frame = frame.clone();
+        if ps.rcPaint.top < rect.bottom - STRIP_HEIGHT
+            && let Some(frame) = frame
+            && let Some(view) = letterbox(
+                rect.right,
+                rect.bottom,
+                frame.response.width,
+                frame.response.height,
+            )
+        {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: frame.response.width as i32,
+                    biHeight: -(frame.response.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            StretchDIBits(
+                dc,
+                view.x,
+                view.y,
+                view.width,
+                view.height,
+                0,
+                0,
+                frame.response.width as i32,
+                frame.response.height as i32,
+                Some(frame.bgra.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            if ui.composing.get()
+                && !ui.preedit.borrow().text.is_empty()
+                && let Some(placement) = overlay_placement(hwnd, ui)
+                && let Err(error) = ime_composition::render(
+                    dc,
+                    &placement.style,
+                    &ui.preedit.borrow(),
+                    placement.anchor,
+                    placement.clip,
+                )
+            {
+                ui.shared.lock().unwrap().ime_font_status["render_error"] =
+                    json!(format!("{error:#}"));
+            }
+        }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(
+            dc,
+            COLORREF(if connected { 0x00e8e8e8 } else { 0x0099bbff }),
+        );
+        let summary: Vec<_> = summary.encode_utf16().collect();
+        let message: Vec<_> = message.encode_utf16().collect();
+        let _ = TextOutW(dc, 10, (rect.bottom - STRIP_HEIGHT + 7).max(0), &summary);
+        let _ = TextOutW(dc, 10, (rect.bottom - STRIP_HEIGHT + 29).max(0), &message);
+        // Compose off screen; one copy presents the complete invalidated area.
+        let copied = BitBlt(
+            target,
+            ps.rcPaint.left,
+            ps.rcPaint.top,
+            ps.rcPaint.right - ps.rcPaint.left,
+            ps.rcPaint.bottom - ps.rcPaint.top,
+            Some(dc),
+            ps.rcPaint.left,
+            ps.rcPaint.top,
+            SRCCOPY,
+        );
+        let paint_completed_us = ui.telemetry.now_us();
+        let _ = SelectObject(dc, original_bitmap);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        let _ = EndPaint(hwnd, &ps);
+        if copied.is_ok() {
+            let complete_image = ps.rcPaint.left <= 0
+                && ps.rcPaint.top <= 0
+                && ps.rcPaint.right >= rect.right
+                && ps.rcPaint.bottom >= (rect.bottom - STRIP_HEIGHT).max(0);
+            let mut presented = snapshot;
+            if !complete_image {
+                // The worker may publish a new frame after a status-only invalidation.
+                // Do not mark that unseen image as presented. Recheck after this paint.
+                presented.image = ui.last_paint.borrow().as_ref().and_then(|last| last.image);
+            }
+            if complete_image && let Some(frame) = painted_frame {
+                let diagnostic_id = ui.diagnostic_paint_id();
+                let value = json!({"event":"frame_painted","t_us":paint_completed_us,"frame_id":frame.response.frame_id,
+                    "seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
+                    "commit_id":diagnostic_id,"source_pid":frame.response.source_pid,"source_hwnd":frame.response.source_hwnd});
+                let save = ui.telemetry.capture_paints && diagnostic_id.is_some();
+                ui.telemetry.offer(DiagnosticRecord {
+                    value,
+                    frame: save.then_some(frame),
+                });
+            }
+            ui.last_paint.replace(Some(presented));
+            // A frame can arrive after a strip-only invalidation but before paint.
+            // Explicitly schedule its image damage; no periodic timer repairs races.
+            invalidate_changed_content(hwnd, ui);
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
+        if pointer.is_null() {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        let ui = &*pointer;
+        match message {
+            WM_PAINT => {
+                paint(hwnd, ui);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_APP_UPDATE | WM_SIZE => {
+                if message == WM_APP_UPDATE {
+                    ui.notification_pending.store(false, Ordering::Release);
+                }
+                {
+                    let current = ui.current().map(|frame| frame.identity());
+                    let mut queue = ui.events.lock().unwrap();
+                    if queue
+                        .keyboard_identity
+                        .is_some_and(|identity| Some(identity) != current)
+                    {
+                        queue.reset_keyboard("keyboard target unavailable or resized");
+                    }
+                }
+                if let Some(identity) = ui.mouse_down.get()
+                    && ui
+                        .current()
+                        .is_none_or(|frame| frame.identity() != identity)
+                {
+                    cancel_capture(hwnd, ui, false);
+                }
+                update_cursor(hwnd, ui);
+                if let Some(identity) = ui.ime_target.get()
+                    && ui
+                        .current()
+                        .is_none_or(|frame| frame.identity() != identity)
+                {
+                    clear_preedit(hwnd, ui, true);
+                }
+                if ui.composing.get() {
+                    update_ime_position(hwnd, ui, message == WM_SIZE);
+                }
+                if message == WM_SIZE {
+                    ui.last_paint.replace(None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    invalidate_changed_content(hwnd, ui);
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR if (lparam.0 as u16) == HTCLIENT as u16 => {
+                update_cursor(hwnd, ui);
+                LRESULT(1)
+            }
+            WM_COPYDATA => {
+                if !ui.diagnostic_enabled || lparam.0 == 0 {
+                    return LRESULT(0);
+                }
+                let data = &*(lparam.0 as *const COPYDATASTRUCT);
+                if data.dwData != DIAGNOSTIC_COPYDATA
+                    || data.cbData == 0
+                    || data.cbData > 16384
+                    || data.lpData.is_null()
+                {
+                    return LRESULT(0);
+                }
+                let bytes =
+                    std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
+                let Ok(commit) = serde_json::from_slice::<DiagnosticCommit>(bytes) else {
+                    return LRESULT(0);
+                };
+                let Some(frame) = ui.current() else {
+                    return LRESULT(0);
+                };
+                if commit.source_pid != frame.response.source_pid
+                    || commit.source_hwnd != frame.response.source_hwnd
+                    || commit.commit_id.is_empty()
+                    || commit.commit_id.len() > 64
+                    || commit.utf16.len() > NORMAL_QUEUE_LIMIT
+                    || !commit
+                        .utf16
+                        .iter()
+                        .all(|unit| forwarded_text(usize::from(*unit)))
+                {
+                    return LRESULT(0);
+                }
+                ui.expire_diagnostic();
+                if commit.action == "finish" && commit.utf16.is_empty() {
+                    return LRESULT(isize::from(ui.finish_diagnostic(&commit.commit_id)));
+                }
+                if ui.diagnostic_capture.borrow().active.is_some() {
+                    return LRESULT(0);
+                }
+                if ui.composing.get() || ui.ime_canceling.get() {
+                    return LRESULT(0);
+                }
+                let accepted = match commit.action.as_str() {
+                    "commit" if !commit.utf16.is_empty() => {
+                        ui.requested_commit_id
+                            .replace(Some(commit.commit_id.clone()));
+                        ui.queue_text(&commit.utf16, frame.identity())
+                    }
+                    "clear" if commit.utf16.is_empty() => {
+                        let entry_us = ui.telemetry.now_us();
+                        let evidence_dropped_start = ui.telemetry.evidence_dropped();
+                        let accepted = ui
+                            .events
+                            .lock()
+                            .unwrap()
+                            .diagnostic_clear(frame.identity(), &commit.commit_id);
+                        ui.telemetry.trace("commit_enqueue",json!({"action":"clear","commit_id":commit.commit_id,"entry_us":entry_us,"evidence_dropped_start":evidence_dropped_start,"utf16_units":0,"accepted":accepted,"source_pid":commit.source_pid,"source_hwnd":commit.source_hwnd}));
+                        accepted
+                    }
+                    _ => false,
+                };
+                if accepted {
+                    ui.diagnostic_capture
+                        .borrow_mut()
+                        .begin(commit.commit_id, Instant::now());
+                }
+                LRESULT(isize::from(accepted))
+            }
+            WM_MOUSEMOVE => {
+                if !ui.mouse_tracking.replace(true) {
+                    let mut tracking = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    };
+                    let _ = TrackMouseEvent(&mut tracking);
+                }
+                let x = lparam.0 as u16 as i16 as i32;
+                let y = (lparam.0 >> 16) as u16 as i16 as i32;
+                let mapped = if let Some(identity) = ui.mouse_down.get() {
+                    let point =
+                        captured_point(hwnd, ui, identity, x, y).map(|(x, y)| (x, y, identity));
+                    if point.is_none() {
+                        cancel_capture(hwnd, ui, false);
+                    }
+                    point
+                } else {
+                    remote_point(hwnd, ui, x, y)
+                };
+                if let Some((x, y, identity)) = mapped {
+                    ui.queue(
+                        InputEvent::Move {
+                            x,
+                            y,
+                            width: identity.width,
+                            height: identity.height,
+                        },
+                        identity,
+                    );
+                } else {
+                    ui.events.lock().unwrap().latest_move = None;
+                }
+                update_cursor(hwnd, ui);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE_MESSAGE => {
+                ui.mouse_tracking.set(false);
+                if ui.mouse_down.get().is_none() {
+                    ui.events.lock().unwrap().latest_move = None;
+                }
+                update_cursor(hwnd, ui);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let _ = SetFocus(Some(hwnd));
+                if ui.mouse_down.get().is_some() {
+                    return LRESULT(0);
+                }
+                let x = lparam.0 as u16 as i16 as i32;
+                let y = (lparam.0 >> 16) as u16 as i16 as i32;
+                // A new insertion point inside the same remote HWND is a new target too.
+                // Clear the old binding before IMM cancellation can synchronously reenter us.
+                if has_ime_composition(hwnd, ui) {
+                    clear_preedit(hwnd, ui, true);
+                }
+                if let Some((x, y, identity)) = remote_point(hwnd, ui, x, y)
+                    && ui.queue(
+                        InputEvent::LeftDown {
+                            x,
+                            y,
+                            width: identity.width,
+                            height: identity.height,
+                        },
+                        identity,
+                    )
+                {
+                    ui.last_click.set(Some((x, y)));
+                    ui.mouse_down.set(Some(identity));
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let down = ui.mouse_down.take();
+                if let Some(identity) = down {
+                    let x = lparam.0 as u16 as i16 as i32;
+                    let y = (lparam.0 >> 16) as u16 as i16 as i32;
+                    if let Some((x, y)) = captured_point(hwnd, ui, identity, x, y) {
+                        ui.queue(
+                            InputEvent::LeftUp {
+                                x,
+                                y,
+                                width: identity.width,
+                                height: identity.height,
+                            },
+                            identity,
+                        );
+                    } else {
+                        ui.queue(InputEvent::CancelPointer, identity);
+                    }
+                }
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                cancel_capture(hwnd, ui, message == WM_KILLFOCUS);
+                if message == WM_KILLFOCUS {
+                    ui.events.lock().unwrap().latest_move = None;
+                    ui.events
+                        .lock()
+                        .unwrap()
+                        .reset_keyboard("viewer lost keyboard focus");
+                    clear_preedit(hwnd, ui, true);
+                }
+                LRESULT(0)
+            }
+            WM_SETFOCUS => {
+                // Only forget reset blockers released while another window had
+                // focus. Raw event-time state still comes exclusively from lParam.
+                ui.events
+                    .lock()
+                    .unwrap()
+                    .keyboard
+                    .forget_released_blockers(|key| {
+                        GetAsyncKeyState(i32::from(key.virtual_key)) < 0
+                    });
+                // A key pressed before this window gained focus has no remote
+                // DOWN. Record it only as a blocker; never synthesize its press.
+                let held = (1_u16..=0xfe)
+                    .filter_map(|virtual_key| {
+                        if matches!(virtual_key, 0x10..=0x12)
+                            || GetAsyncKeyState(i32::from(virtual_key)) >= 0
+                        {
+                            return None;
+                        }
+                        let key = remote_wire::KeyIdentity {
+                            virtual_key,
+                            scan_code: 0,
+                            extended: false,
+                        };
+                        remote_wire::validate_key_identity(key)
+                            .ok()
+                            .map(|_| virtual_key)
+                    })
+                    .collect::<Vec<_>>();
+                ui.events
+                    .lock()
+                    .unwrap()
+                    .keyboard
+                    .block_unobserved_held(held);
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let dispatched = ui.dispatched_key.borrow_mut().take();
+                let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if dispatched.is_none() && down {
+                    // Direct/synchronous key messages bypass the main loop.
+                    if !ui.ime_canceling.get() {
+                        ui.ime_accepting.set(true);
+                    }
+                    ui.ime_echo.borrow_mut().new_key();
+                }
+                let route = dispatched.unwrap_or_else(|| {
+                    key_route(
+                        message,
+                        wparam.0 as u16,
+                        lparam.0,
+                        has_ime_composition(hwnd, ui),
+                    )
+                });
+                match route {
+                    KeyRoute::LocalIme(key) => {
+                        begin_local_keyboard(ui);
+                        let identity = ui.current().map(|frame| frame.identity());
+                        ui.events.lock().unwrap().raw_key(key, identity, true);
+                        return DefWindowProcW(hwnd, message, wparam, lparam);
+                    }
+                    KeyRoute::Raw(key) => {
+                        if key.down {
+                            ui.local_keyboard.set(false);
+                        }
+                        let identity = (GetFocus() == hwnd)
+                            .then(|| ui.current())
+                            .flatten()
+                            .map(|frame| frame.identity());
+                        let accepted = ui.events.lock().unwrap().raw_key(key, identity, false);
+                        if !accepted {
+                            let mut state = ui.shared.lock().unwrap();
+                            state.dropped += 1;
+                            state.message =
+                                "Keyboard reset required; release held keys and press again."
+                                    .into();
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                if wparam.0 <= 0xffff && ui.consume_ime_echo(wparam.0 as u16, false) {
+                    return LRESULT(0);
+                }
+                if !ui.composing.get()
+                    && ui.ime_accepting.get()
+                    && !ui.ime_canceling.get()
+                    && GetFocus() == hwnd
+                    && ui.local_keyboard.get()
+                    && forwarded_text(wparam.0)
+                    && let Some(frame) = ui.current()
+                {
+                    ui.queue(
+                        InputEvent::Text {
+                            utf16: wparam.0 as u16,
+                        },
+                        frame.identity(),
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_IME_STARTCOMPOSITION => {
+                if ui.ime_canceling.get() || GetFocus() != hwnd {
+                    return LRESULT(0);
+                }
+                let Some(frame) = ui.current() else {
+                    clear_preedit(hwnd, ui, true);
+                    return LRESULT(0);
+                };
+                begin_local_keyboard(ui);
+                ui.ime_accepting.set(true);
+                ui.ime_target.set(Some(frame.identity()));
+                ui.composing.set(true);
+                ui.preedit.replace(ime_composition::Composition::default());
+                ui.ime_echo.borrow_mut().new_key();
+                {
+                    let mut state = ui.shared.lock().unwrap();
+                    state.ime_starts += 1;
+                    state.ime_composing = true;
+                }
+                update_ime_position(hwnd, ui, true);
+                LRESULT(0)
+            }
+            WM_IME_COMPOSITION => {
+                let valid = !ui.ime_canceling.get()
+                    && ui.ime_accepting.get()
+                    && GetFocus() == hwnd
+                    && ui
+                        .current()
+                        .is_some_and(|frame| ui.ime_target.get() == Some(frame.identity()));
+                if !valid {
+                    clear_preedit(hwnd, ui, true);
+                    return LRESULT(0);
+                }
+                let identity = ui.ime_target.get().unwrap();
+                let flags = lparam.0;
+                let has_result = flags & GCS_RESULTSTR.0 as isize != 0;
+                if has_result {
+                    // Read the committed result before repositioning IME UI, which can reenter IMM.
+                    match read_ime_result(hwnd) {
+                        Ok(text) => {
+                            let delivered = ui.ime_target.get() == Some(identity)
+                                && ui.current().is_some_and(|frame| {
+                                    frame.identity() == identity && ui.queue_text(&text, identity)
+                                });
+                            if delivered {
+                                let mut state = ui.shared.lock().unwrap();
+                                state.ime_commits += 1;
+                                state.ime_units += text.len() as u64;
+                            }
+                            ui.ime_echo.borrow_mut().committed(&text);
+                        }
+                        Err(error) => {
+                            ui.shared.lock().unwrap().message =
+                                format!("IME commit refused: {error:#}")
+                        }
+                    }
+                }
+                // RESULTSTR and a new COMPSTR can arrive together. Attribute/cursor-only
+                // updates also need a complete IMM snapshot; offsets remain UTF-16 units.
+                if preedit_flags(composition_default_flags(flags)) {
+                    match ime_composition::read(hwnd) {
+                        Ok(composition) => {
+                            ui.shared.lock().unwrap().preedit_units = composition.text.len();
+                            ui.preedit.replace(composition);
+                        }
+                        Err(error) => {
+                            ui.preedit.replace(ime_composition::Composition::default());
+                            let mut state = ui.shared.lock().unwrap();
+                            state.preedit_units = 0;
+                            state.message = format!("IME preedit unavailable: {error:#}");
+                        }
+                    }
+                } else if has_result || flags == 0 {
+                    ui.preedit.replace(ime_composition::Composition::default());
+                    ui.shared.lock().unwrap().preedit_units = 0;
+                }
+                if flags == 0 {
+                    clear_preedit(hwnd, ui, false);
+                }
+                invalidate_preedit(hwnd, ui);
+                update_ime_position(hwnd, ui, false);
+                // The application owns preedit and committed text; default processing
+                // would generate extra characters or the default composition window.
+                LRESULT(0)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                clear_preedit(hwnd, ui, false);
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_IME_CHAR => {
+                if wparam.0 <= 0xffff
+                    && !ui.consume_ime_echo(wparam.0 as u16, true)
+                    && ui.ime_accepting.get()
+                    && !ui.ime_canceling.get()
+                    && GetFocus() == hwnd
+                    && forwarded_text(wparam.0)
+                    && let Some(frame) = ui.current()
+                {
+                    let unit = [wparam.0 as u16];
+                    let _ = ui.queue_text(&unit, frame.identity());
+                    ui.ime_echo.borrow_mut().forwarded_ime_char(unit[0]);
+                }
+                // We handle this text here; default processing would produce WM_CHAR again.
+                LRESULT(0)
+            }
+            WM_IME_SETCONTEXT => {
+                if wparam.0 == 0 {
+                    clear_preedit(hwnd, ui, true);
+                }
+                let result = DefWindowProcW(
+                    hwnd,
+                    message,
+                    wparam,
+                    LPARAM(composition_context_flags(lparam.0)),
+                );
+                if wparam.0 != 0 {
+                    update_ime_position(hwnd, ui, true);
+                }
+                result
+            }
+            WM_IME_NOTIFY => {
+                if wparam.0 == IMN_OPENCANDIDATE as usize {
+                    update_ime_position(hwnd, ui, true);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_CLOSE => {
+                ui.events.lock().unwrap().reset_keyboard("viewer closing");
+                clear_preedit(hwnd, ui, true);
+                cancel_capture(hwnd, ui, true);
+                ui.stop.store(true, Ordering::Relaxed);
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                clear_preedit(hwnd, ui, true);
+                cancel_capture(hwnd, ui, true);
+                ui.stop.store(true, Ordering::Relaxed);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticCommit {
+    #[serde(default = "diagnostic_commit_action")]
+    action: String,
+    commit_id: String,
+    source_pid: u32,
+    source_hwnd: u64,
+    #[serde(default)]
+    utf16: Vec<u16>,
+}
+fn diagnostic_commit_action() -> String {
+    "commit".into()
+}
+
+fn viewer(args: Arguments) -> Result<()> {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let events = Arc::new(InputSignal::default());
+    let notification = Arc::new(AtomicBool::new(false));
+    let (telemetry, diagnostic_writer) =
+        Telemetry::new(args.out.clone(), args.enable_diagnostic_commit)?;
+    let _diagnostic_cleanup = TelemetryCleanup {
+        telemetry: telemetry.clone(),
+        handle: Some(diagnostic_writer),
+    };
+    let mut ui = Box::new(Ui {
+        shared: shared.clone(),
+        events: events.clone(),
+        stop: stop.clone(),
+        mouse_down: Cell::new(None),
+        mouse_tracking: Cell::new(false),
+        last_click: Cell::new(None),
+        composing: Cell::new(false),
+        ime_echo: RefCell::new(ImeEchoGuard::default()),
+        ime_position: Cell::new(None),
+        last_paint: RefCell::new(None),
+        preedit: RefCell::new(ime_composition::Composition::default()),
+        ime_font: RefCell::new(None),
+        ime_target: Cell::new(None),
+        ime_canceling: Cell::new(false),
+        ime_accepting: Cell::new(true),
+        dispatched_key: RefCell::new(None),
+        local_keyboard: Cell::new(false),
+        notification_pending: notification.clone(),
+        telemetry: telemetry.clone(),
+        diagnostic_enabled: args.enable_diagnostic_commit,
+        requested_commit_id: RefCell::new(None),
+        diagnostic_capture: RefCell::new(DiagnosticCapture::default()),
+        next_commit_id: Cell::new(0),
+    });
+    // Keep UI creation failures from leaving an unattended transport worker behind.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("AnyRemoteAppClient"),
+            ..Default::default()
+        };
+        ensure!(
+            RegisterClassW(&class) != 0,
+            "Register app client window class failed"
+        );
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("AnyRemoteAppClient"),
+            w!("AnyRemote — App Demo"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            800,
+            600,
+            None,
+            None,
+            Some(instance),
+            Some((&mut *ui as *mut Ui).cast()),
+        )?;
+        let worker_stop = stop.clone();
+        let worker_telemetry = telemetry.clone();
+        let hwnd_value = hwnd.0 as usize;
+        let handle = thread::spawn(move || {
+            worker(
+                args,
+                shared,
+                events,
+                worker_stop,
+                hwnd_value,
+                notification,
+                worker_telemetry,
+            )
+        });
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let mut message = MSG::default();
+        let message_result = loop {
+            let result = GetMessageW(&mut message, None, 0, 0).0;
+            if result <= 0 {
+                break result;
+            }
+            let route = (matches!(
+                message.message,
+                WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+            ) && message.hwnd == hwnd)
+                .then(|| {
+                    key_route(
+                        message.message,
+                        message.wParam.0 as u16,
+                        message.lParam.0,
+                        has_ime_composition(hwnd, &ui),
+                    )
+                });
+            let translate = route.as_ref().is_none_or(KeyRoute::translate);
+            if let Some(route) = route {
+                if matches!(route, KeyRoute::LocalIme(_)) {
+                    begin_local_keyboard(&ui);
+                }
+                if route.key().down {
+                    if !ui.ime_canceling.get() {
+                        ui.ime_accepting.set(true);
+                    }
+                    // Clear the previous key's guard before translation. IMM may
+                    // commit synchronously during TranslateMessage; preserve the
+                    // newly created result guard when this key is dispatched.
+                    ui.ime_echo.borrow_mut().new_key();
+                }
+            }
+            if translate {
+                let _ = TranslateMessage(&message);
+            }
+            // Raw remote keys never enter TranslateMessage, so they cannot
+            // enqueue a later WM_CHAR after their modifiers have been released.
+            // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-translatemessage
+            // Reuse this routing decision even if TranslateMessage caused the
+            // IME to commit/end; that same key must not become a remote Enter.
+            ui.dispatched_key.replace(route);
+            DispatchMessageW(&message);
+            ui.dispatched_key.borrow_mut().take();
+        };
+        {
+            // Publish shutdown under the same mutex used by the sender's wait,
+            // so an idle sender cannot miss the final wake and block UI teardown.
+            let mut queue = ui.events.lock().unwrap();
+            stop.store(true, Ordering::Release);
+            queue.closed = true;
+        }
+        let joined = handle.join();
+        ensure!(joined.is_ok(), "Transport worker panicked");
+        ensure!(message_result >= 0, "Viewer message loop failed");
+    }
+    Ok(())
+}
+
+fn marker(frame: &Frame, y: u32) -> Option<u32> {
+    let pixel = |x: u32, y: u32| -> Option<&[u8]> {
+        if x >= frame.response.width || y >= frame.response.height {
+            return None;
+        }
+        let at = (y as usize * frame.response.width as usize + x as usize) * 4;
+        frame.bgra.get(at..at + 3)
+    };
+    let sync = pixel(296, y + 8)?;
+    if !(sync[0] > 220 && sync[1] < 35 && sync[2] > 220) {
+        return None;
+    }
+    let mut result = 0;
+    for bit in 0..32 {
+        let p = pixel(20 + bit * 8, y + 8)?;
+        let inverse = pixel(324 + bit * 8, y + 8)?;
+        if p.iter().all(|x| *x > 220) && inverse.iter().all(|x| *x < 35) {
+            result |= 1 << bit;
+        } else if !(p.iter().all(|x| *x < 35) && inverse.iter().all(|x| *x > 220)) {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn save_png(path: &Path, frame: &Frame) -> Result<()> {
+    let mut rgba = frame.bgra.clone();
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    let file = fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(file, frame.response.width, frame.response.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&rgba)?;
+    Ok(())
+}
+
+fn frame_evidence(frame: &Frame) -> serde_json::Value {
+    json!({"kind":frame.response.kind,"seq":frame.response.seq,"frame_id":frame.response.frame_id,
+        "timestamp_100ns":frame.response.timestamp_100ns,"tick":marker(frame,80),
+        "input_count":marker(frame,112),"source_pid":frame.response.source_pid,
+        "source_hwnd":frame.response.source_hwnd,"width":frame.response.width,
+        "height":frame.response.height,"round_trip_ms":frame.round_trip_ms,
+        "cursor":frame.response.cursor,"caret":frame.response.caret,"text_style":frame.response.text_style,
+        "keyboard_state":frame.response.keyboard_state,
+        "status":frame.response.status})
+}
+
+fn exercise(args: &Arguments, input_file: &Path) -> Result<()> {
+    ensure!(
+        fs::metadata(input_file)?.len() <= 64 * 1024,
+        "Exercise JSON exceeds 64 KiB"
+    );
+    let events: Vec<InputEvent> = serde_json::from_slice(&fs::read(input_file)?)?;
+    ensure!(
+        !events.is_empty() && events.len() <= 128,
+        "Exercise requires 1..128 events"
+    );
+    let mut report = json!({"schema_version":1,"kind":"explicit_input_exercise",
+        "success":false,"local_ime_exercised":false,"pause_ms":args.exercise_pause_ms,"events":[]});
+    let result = (|| -> Result<()> {
+        let mut connection = Connection::connect(args)?;
+        let started = Instant::now();
+        let mut latest = loop {
+            let frame = connection.poll(Vec::new())?;
+            if frame.response.width > 0 {
+                break frame;
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(10),
+                "No usable initial exercise frame: {}",
+                frame.response.status
+            );
+        };
+        save_png(&args.out.join("exercise-baseline.png"), &latest)?;
+        report["baseline"] = frame_evidence(&latest);
+        let mut latest_response = frame_evidence(&latest);
+        for (index, event) in events.into_iter().enumerate() {
+            ensure!(
+                started.elapsed() < Duration::from_secs(90),
+                "Exercise exceeded 90-second budget"
+            );
+            if let InputEvent::Click { width, height, .. }
+            | InputEvent::Move { width, height, .. }
+            | InputEvent::LeftDown { width, height, .. }
+            | InputEvent::LeftUp { width, height, .. } = &event
+            {
+                ensure!(
+                    *width == latest.response.width && *height == latest.response.height,
+                    "Exercise pointer dimensions do not match last received APP image"
+                );
+            }
+            let frame = connection.poll(vec![event.clone()])?;
+            let mut evidence = json!({"event":event,"ack":frame.response.input_results,"response":frame_evidence(&frame)});
+            if frame.response.width > 0 {
+                let filename = format!("event-{:03}.png", index + 1);
+                save_png(&args.out.join(&filename), &frame)?;
+                evidence["image"] = json!(filename);
+            }
+            let accepted = frame.response.input_results[0].accepted;
+            if let Some(update) = connection.pending_update.take() {
+                evidence["pushed_update"] = frame_evidence(&update);
+                if update.response.width > 0 {
+                    let filename = format!("event-{:03}.png", index + 1);
+                    save_png(&args.out.join(&filename), &update)?;
+                    evidence["image"] = json!(filename);
+                    latest = update;
+                }
+            }
+            report["events"].as_array_mut().unwrap().push(evidence);
+            latest_response = frame_evidence(&frame);
+            if frame.response.width > 0 {
+                latest = frame;
+            }
+            ensure!(accepted, "Exercise input rejected; inspect exercise.json");
+            if args.exercise_pause_ms > 0 {
+                thread::sleep(Duration::from_millis(args.exercise_pause_ms));
+            }
+        }
+        // Preserve the image itself; remote EDIT contents are checked separately by the lab controller.
+        save_png(&args.out.join("exercise-final.png"), &latest)?;
+        report["final_image"] = frame_evidence(&latest);
+        report["final"] = latest_response.clone();
+        report["final_response"] = latest_response;
+        report["success"] = json!(true);
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        report["error"] = json!(format!("{error:#}"));
+    }
+    fs::write(
+        args.out.join("exercise.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    result
+}
+
+fn self_test(args: &Arguments) -> Result<()> {
+    let mut report = json!({"schema_version":1,"kind":"single_app_round_trip",
+        "transport":"Hyper-V socket","capture_source":"remote app client area",
+        "success":false,"steps":[]});
+    let result = (|| -> Result<()> {
+        let mut connection = Connection::connect(args)?;
+        let startup = Instant::now();
+        let mut saved_first = false;
+        let baseline = loop {
+            let frame = connection.poll(Vec::new())?;
+            if frame.response.width > 0 {
+                if !saved_first {
+                    save_png(&args.out.join("first-received.png"), &frame)?;
+                    report["first_received"] = frame_evidence(&frame);
+                    saved_first = true;
+                }
+                if marker(&frame, 80).is_some() && marker(&frame, 112).is_some() {
+                    break frame;
+                }
+            }
+            ensure!(
+                startup.elapsed() < Duration::from_secs(10),
+                "No complete fixture markers within startup deadline: {}",
+                frame.response.status
+            );
+        };
+        // Keep the actual received surface even when marker validation fails.
+        save_png(&args.out.join("baseline.png"), &baseline)?;
+        report["baseline"] = frame_evidence(&baseline);
+        let baseline_input = marker(&baseline, 112)
+            .context("Fixture input marker absent from captured client pixels")?;
+        let baseline_tick = marker(&baseline, 80).context("Fixture tick marker absent")?;
+        let identity = baseline.identity();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let frame = connection.poll(Vec::new())?;
+            ensure!(
+                frame.response.width == 0 || frame.identity() == identity,
+                "Remote app identity or size changed during self-test"
+            );
+            if marker(&frame, 80).is_some_and(|tick| tick != baseline_tick)
+                && frame.response.timestamp_100ns != baseline.response.timestamp_100ns
+            {
+                report["live_frame"] = frame_evidence(&frame);
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Remote fixture pixels did not animate"
+            );
+        }
+        let mut previous_input = baseline_input;
+        for (index, (name, event)) in [
+            (
+                "click",
+                InputEvent::Click {
+                    x: identity.width / 2,
+                    y: identity.height / 2,
+                    width: identity.width,
+                    height: identity.height,
+                },
+            ),
+            ("f24", InputEvent::Key { virtual_key: 0x87 }),
+            (
+                "text-a",
+                InputEvent::Text {
+                    utf16: u16::from(b'a'),
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let started = Instant::now();
+            let ack = connection.poll(vec![event])?;
+            if ack.response.width > 0 {
+                save_png(&args.out.join(format!("ack-{name}.png")), &ack)?;
+            }
+            ensure!(
+                ack.response.input_results[0].accepted,
+                "{name} rejected: {}",
+                ack.response.input_results[0].detail
+            );
+            report["steps"].as_array_mut().unwrap().push(json!({"event":name,"accepted":true,"input_count_before":previous_input,
+                "ack_detail":ack.response.input_results[0].detail,"ack_frame":frame_evidence(&ack)}));
+            let mut frame = ack;
+            loop {
+                ensure!(
+                    frame.response.width == 0 || frame.identity() == identity,
+                    "Remote app identity or size changed during input verification"
+                );
+                if let Some(input) = marker(&frame, 112)
+                    && input.wrapping_sub(previous_input) > 0
+                    && input.wrapping_sub(previous_input) < 1024
+                {
+                    previous_input = input;
+                    save_png(&args.out.join(format!("after-{name}.png")), &frame)?;
+                    report["steps"][index]["visible_frame"] = frame_evidence(&frame);
+                    report["steps"][index]["input_to_pixel_ms"] =
+                        json!(started.elapsed().as_secs_f64() * 1000.0);
+                    break;
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(6),
+                    "{name} acknowledged but not visible in captured input marker"
+                );
+                frame = connection.poll(Vec::new())?;
+            }
+        }
+        report["success"] = json!(true);
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        report["error"] = json!(format!("{error:#}"));
+    }
+    fs::write(
+        args.out.join("self-test.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    result
+}
+
+fn main() {
+    let args = Arguments::parse();
+    let result = (|| -> Result<()> {
+        ensure!(
+            args.seconds > 0 && args.seconds <= 24 * 60 * 60,
+            "--seconds must be between 1 and 86400"
+        );
+        fs::create_dir_all(&args.out)?;
+        if args.ime_style_preview {
+            ime_composition::write_preview(&args.out)
+        } else if let Some(path) = &args.exercise_file {
+            exercise(&args, path)
+        } else if args.self_test {
+            self_test(&args)
+        } else {
+            viewer(args.clone())
+        }
+    })();
+    if let Err(error) = result {
+        let _ = fs::write(
+            args.out.join("client-error.json"),
+            serde_json::to_vec_pretty(&json!({"error":format!("{error:#}")})).unwrap(),
+        );
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn letterbox_excludes_status_and_maps_corner_pixels() {
+        let view = letterbox(800, 654, 640, 400).unwrap();
+        assert_eq!(
+            view,
+            ViewRect {
+                x: 0,
+                y: 50,
+                width: 800,
+                height: 500
+            }
+        );
+        assert_eq!(map_point(view, 0, 50, 640, 400), Some((0, 0)));
+        assert_eq!(map_point(view, 799, 549, 640, 400), Some((639, 399)));
+        assert_eq!(map_point(view, 400, 300, 640, 400), Some((320, 200)));
+        assert_eq!(map_point(view, 0, 49, 640, 400), None);
+        assert_eq!(map_point(view, 799, 550, 640, 400), None);
+        assert_eq!(map_point(view, 800, 549, 640, 400), None);
+    }
+    #[test]
+    fn narrow_view_maps_horizontal_letterboxing_without_overflow() {
+        let view = letterbox(801, 454, 400, 800).unwrap();
+        assert_eq!(
+            view,
+            ViewRect {
+                x: 300,
+                y: 0,
+                width: 200,
+                height: 400
+            }
+        );
+        assert_eq!(map_point(view, 499, 399, 400, 800), Some((398, 798)));
+        assert_eq!(map_point(view, 299, 0, 400, 800), None);
+        assert_eq!(letterbox(0, 500, 640, 400), None);
+        assert_eq!(letterbox(800, STRIP_HEIGHT, 640, 400), None);
+    }
+    #[test]
+    fn ordinary_and_system_keys_are_raw_and_never_translated_to_duplicate_text() {
+        for message in [WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP] {
+            for key in [0x41, 0x56, 0x09, 0x0d, 0x11, 0x12, 0x5b, 0x70, 0x87] {
+                let route = key_route(message, key, 1 | (0x1e << 16), false);
+                assert!(matches!(route, KeyRoute::Raw(_)));
+                assert!(!route.translate());
+            }
+        }
+    }
+    #[test]
+    fn local_ime_owns_composition_keys_and_preserves_translation() {
+        for key in [0x41, 0x25, 0x0d, 0x08, 0x1b] {
+            assert!(key_route(WM_KEYDOWN, key, 1, true).translate());
+        }
+        for key in [0xe5, 0xe7] {
+            assert!(key_route(WM_KEYDOWN, key, 1, false).translate());
+        }
+    }
+
+    #[test]
+    fn text_excludes_control_characters_and_preserves_unicode_units() {
+        for value in 0..0x20 {
+            assert!(!forwarded_text(value));
+        }
+        for value in [0x7f, 0x10000, usize::MAX] {
+            assert!(!forwarded_text(value));
+        }
+        for value in [0x20, 0x61, 0x4e2d, 0xd83d, 0xde42] {
+            assert!(forwarded_text(value));
+        }
+    }
+
+    #[test]
+    fn unchanged_image_requires_exact_healthy_status_and_same_source() {
+        let previous = Some(FrameIdentity {
+            width: 624,
+            height: 361,
+            pid: 123,
+            hwnd: 456,
+        });
+        let mut response = Response {
+            kind: ResponseKind::Update,
+            host_timing: None,
+            seq: 5,
+            frame_id: 4,
+            width: 0,
+            height: 0,
+            timestamp_100ns: 0,
+            source_pid: 123,
+            source_hwnd: 456,
+            status: "waiting for a new WGC frame".into(),
+            input_results: Vec::new(),
+            cursor: None,
+            caret: None,
+            text_style: None,
+            keyboard_state: remote_wire::KeyboardState::default(),
+        };
+        assert!(retain_unchanged_image(&response, previous));
+        assert!(!retain_unchanged_image(&response, None));
+        response.source_hwnd = 789;
+        assert!(!retain_unchanged_image(&response, previous));
+        response.source_hwnd = 456;
+        response.source_pid = 789;
+        assert!(!retain_unchanged_image(&response, previous));
+        response.source_pid = 123;
+        for status in ["capture paused: locked", "disconnected", "waiting", ""] {
+            response.status = status.into();
+            assert!(!retain_unchanged_image(&response, previous));
+        }
+    }
+
+    fn test_identity() -> FrameIdentity {
+        FrameIdentity {
+            width: 624,
+            height: 361,
+            pid: 123,
+            hwnd: 456,
+        }
+    }
+
+    #[test]
+    fn mouse_motion_coalesces_without_dropping_ordered_keys() {
+        let identity = test_identity();
+        let mut queue = InputQueue::default();
+        assert!(queue.push(QueuedInput {
+            event: InputEvent::Key { virtual_key: 0x25 },
+            identity,
+            created: Instant::now()
+        }));
+        for x in 0..624 {
+            assert!(queue.push(QueuedInput {
+                event: InputEvent::Move {
+                    x,
+                    y: 100,
+                    width: 624,
+                    height: 361
+                },
+                identity,
+                created: Instant::now()
+            }));
+        }
+        assert!(queue.push(QueuedInput {
+            event: InputEvent::Key { virtual_key: 0x27 },
+            identity,
+            created: Instant::now()
+        }));
+        let events: Vec<_> = queue
+            .take_batch()
+            .into_iter()
+            .map(|input| input.event)
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                InputEvent::Key { virtual_key: 0x25 },
+                InputEvent::Key { virtual_key: 0x27 },
+                InputEvent::Move {
+                    x: 623,
+                    y: 100,
+                    width: 624,
+                    height: 361
+                }
+            ]
+        );
+        assert!(queue.take_batch().is_empty());
+    }
+
+    #[test]
+    fn text_commit_overflow_cancels_pending_keyboard_input_without_partial_commit() {
+        let mut queue = InputQueue::default();
+        assert!(queue.push_text(&vec![0x61; NORMAL_QUEUE_LIMIT - 1], test_identity()));
+        assert!(!queue.push_text(&[0x4e2d, 0x6587], test_identity()));
+        assert!(queue.ordered.is_empty());
+        assert!(queue.keyboard.reset_pending);
+        assert!(!queue.keyboard.synchronized);
+    }
+
+    fn synchronized_queue() -> InputQueue {
+        let mut queue = InputQueue::default();
+        queue.reset_keyboard("test connection");
+        let (_, flight, _) = queue.next_request(None);
+        queue
+            .keyboard
+            .acknowledge(
+                &flight,
+                &remote_wire::KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        queue
+    }
+    fn raw_control(down: bool) -> client_keyboard::RawKey {
+        client_keyboard::RawKey::from_message(
+            if down { WM_KEYDOWN } else { WM_KEYUP },
+            0x11,
+            1 | (0x1d << 16),
+        )
+    }
+    #[test]
+    fn full_queue_cannot_drop_raw_up_and_leave_a_modifier_owned() {
+        let mut queue = synchronized_queue();
+        let identity = test_identity();
+        assert!(queue.raw_key(raw_control(true), Some(identity), false));
+        let (_, flight, _) = queue.next_request(Some(identity));
+        queue
+            .keyboard
+            .acknowledge(
+                &flight,
+                &remote_wire::KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![raw_control(true).key],
+                },
+                true,
+            )
+            .unwrap();
+        assert!(queue.push_text(&vec![0x61; NORMAL_QUEUE_LIMIT], identity));
+        assert!(!queue.raw_key(raw_control(false), Some(identity), false));
+        let (events, _, _) = queue.next_request(Some(identity));
+        assert_eq!(events, vec![InputEvent::KeyboardReset { epoch: 2 }]);
+        assert!(!queue.keyboard.synchronized);
+    }
+    #[test]
+    fn stale_raw_up_becomes_reset_before_any_later_input() {
+        let mut queue = synchronized_queue();
+        let identity = test_identity();
+        queue.raw_key(raw_control(true), Some(identity), false);
+        let (_, flight, _) = queue.next_request(Some(identity));
+        queue
+            .keyboard
+            .acknowledge(
+                &flight,
+                &remote_wire::KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![raw_control(true).key],
+                },
+                true,
+            )
+            .unwrap();
+        queue.raw_key(raw_control(false), Some(identity), false);
+        queue.ordered.front_mut().unwrap().created =
+            Instant::now() - STALE_AFTER - Duration::from_secs(1);
+        let (events, _, dropped) = queue.next_request(Some(identity));
+        assert_eq!(events, vec![InputEvent::KeyboardReset { epoch: 2 }]);
+        assert_eq!(dropped, 1);
+        assert!(!queue.keyboard.synchronized);
+    }
+    #[test]
+    fn entering_local_ime_releases_remote_control_before_unicode_commit() {
+        let mut queue = synchronized_queue();
+        let identity = test_identity();
+        queue.raw_key(raw_control(true), Some(identity), false);
+        let (_, flight, _) = queue.next_request(Some(identity));
+        queue
+            .keyboard
+            .acknowledge(
+                &flight,
+                &remote_wire::KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![raw_control(true).key],
+                },
+                true,
+            )
+            .unwrap();
+        queue.raw_key(
+            client_keyboard::RawKey::from_message(WM_KEYDOWN, 0xe5, 1 | (0x1e << 16)),
+            Some(identity),
+            true,
+        );
+        assert!(queue.push_text(&[0x4e2d], identity));
+        queue.raw_key(
+            client_keyboard::RawKey::from_message(WM_KEYUP, 0xe5, 1 | (0x1e << 16)),
+            Some(identity),
+            true,
+        );
+        queue.raw_key(
+            client_keyboard::RawKey::from_message(WM_KEYDOWN, 0xe5, 1 | (0x30 << 16)),
+            Some(identity),
+            true,
+        );
+        assert_eq!(
+            queue.keyboard.epoch, 2,
+            "local IME events must not supersede their pending reset"
+        );
+        let (events, flight, _) = queue.next_request(Some(identity));
+        assert_eq!(events, vec![InputEvent::KeyboardReset { epoch: 2 }]);
+        queue
+            .keyboard
+            .acknowledge(
+                &flight,
+                &remote_wire::KeyboardState {
+                    epoch: 2,
+                    synchronized: true,
+                    pressed: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        let (events, _, _) = queue.next_request(Some(identity));
+        assert_eq!(events, vec![InputEvent::Text { utf16: 0x4e2d }]);
+        queue.raw_key(raw_control(false), Some(identity), false);
+        assert!(queue.next_request(Some(identity)).0.is_empty());
+    }
+
+    #[test]
+    fn ime_result_echoes_are_consumed_but_new_typing_is_preserved() {
+        let mut guard = ImeEchoGuard::default();
+        let text = [0x4e2d, 0x6587, 0xd83d, 0xde42];
+        guard.committed(&text);
+        for unit in text {
+            assert!(guard.consume(unit, true));
+        }
+        for unit in text {
+            assert!(guard.consume(unit, false));
+        }
+        guard.committed(&text);
+        guard.new_key();
+        assert!(!guard.consume(0x4e2d, false));
+        assert!(!guard.consume(0x4e2d, true));
+    }
+
+    #[test]
+    fn independent_ime_char_fallback_preserves_repeated_characters() {
+        let mut guard = ImeEchoGuard::default();
+        for _ in 0..2 {
+            assert!(!guard.consume(0x54c8, true));
+            guard.forwarded_ime_char(0x54c8);
+        }
+        assert!(guard.consume(0x54c8, false));
+        assert!(guard.consume(0x54c8, false));
+        assert!(!guard.consume(0x54c8, false));
+
+        guard.committed(&[0x54c8, 0x54c8]);
+        assert!(guard.consume(0x54c8, true));
+        assert!(guard.consume(0x54c8, true));
+        assert!(!guard.consume(0x54c8, true));
+        guard.new_key();
+        assert!(!guard.consume(0x54c8, false));
+    }
+
+    #[test]
+    fn mixed_ime_result_and_preedit_updates_preserve_both_paths() {
+        let flags = (GCS_COMPSTR.0
+            | GCS_CURSORPOS.0
+            | GCS_RESULTSTR.0
+            | GCS_RESULTCLAUSE.0
+            | GCS_RESULTREADSTR.0
+            | GCS_RESULTREADCLAUSE.0) as isize;
+        assert_eq!(
+            composition_default_flags(flags),
+            (GCS_COMPSTR.0 | GCS_CURSORPOS.0) as isize
+        );
+        assert!(preedit_flags(composition_default_flags(flags)));
+        assert!(preedit_flags(GCS_COMPATTR.0 as isize));
+        assert!(preedit_flags(GCS_CURSORPOS.0 as isize));
+        assert!(!preedit_flags(GCS_RESULTSTR.0 as isize));
+    }
+
+    #[test]
+    fn own_preedit_hides_only_composition_ui_and_preserves_candidates() {
+        let all = 0xffff_ffff_u32 as isize;
+        let updated = composition_context_flags(all);
+        assert_eq!((all ^ updated) as u32, ISC_SHOWUICOMPOSITIONWINDOW);
+        assert_eq!(
+            updated & ISC_SHOWUICANDIDATEWINDOW as isize,
+            ISC_SHOWUICANDIDATEWINDOW as isize
+        );
+    }
+
+    #[test]
+    fn remote_caret_scales_into_letterboxed_client_coordinates() {
+        let view = ViewRect {
+            x: 100,
+            y: 20,
+            width: 800,
+            height: 400,
+        };
+        assert_eq!(
+            map_remote_rect(
+                view,
+                CaretRect {
+                    x: 200,
+                    y: 20,
+                    width: 1,
+                    height: 18
+                },
+                400,
+                200
+            ),
+            Some([500, 60, 502, 96])
+        );
+        assert_eq!(
+            map_remote_rect(
+                view,
+                CaretRect {
+                    x: -1,
+                    y: 20,
+                    width: 1,
+                    height: 18
+                },
+                400,
+                200
+            ),
+            None
+        );
+    }
+
+    fn pointer_event(kind: &str, x: u32) -> InputEvent {
+        match kind {
+            "down" => InputEvent::LeftDown {
+                x,
+                y: 100,
+                width: 624,
+                height: 361,
+            },
+            "up" => InputEvent::LeftUp {
+                x,
+                y: 100,
+                width: 624,
+                height: 361,
+            },
+            _ => InputEvent::Move {
+                x,
+                y: 100,
+                width: 624,
+                height: 361,
+            },
+        }
+    }
+
+    fn push_test_event(queue: &mut InputQueue, event: InputEvent) {
+        assert!(queue.push(QueuedInput {
+            event,
+            identity: test_identity(),
+            created: Instant::now()
+        }));
+    }
+
+    fn take_test_events(queue: &mut InputQueue) -> Vec<InputEvent> {
+        queue
+            .take_batch()
+            .into_iter()
+            .map(|input| input.event)
+            .collect()
+    }
+
+    #[test]
+    fn pointer_barriers_preserve_hover_drag_and_release_order() {
+        let mut queue = InputQueue::default();
+        for (kind, x) in [
+            ("move", 10),
+            ("down", 20),
+            ("move", 30),
+            ("move", 40),
+            ("up", 50),
+            ("move", 60),
+        ] {
+            push_test_event(&mut queue, pointer_event(kind, x));
+        }
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("down", 20)]
+        );
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("move", 40), pointer_event("up", 50)]
+        );
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("move", 60)]
+        );
+    }
+
+    #[test]
+    fn quick_click_down_and_up_require_separate_responses() {
+        let mut queue = InputQueue::default();
+        push_test_event(&mut queue, pointer_event("down", 10));
+        push_test_event(&mut queue, pointer_event("up", 10));
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("down", 10)]
+        );
+        assert_eq!(take_test_events(&mut queue), vec![pointer_event("up", 10)]);
+    }
+
+    #[test]
+    fn release_has_reserved_capacity_and_cancel_removes_unsent_input() {
+        let mut queue = InputQueue::default();
+        push_test_event(&mut queue, pointer_event("down", 10));
+        assert!(queue.push_text(&vec![0x61; NORMAL_QUEUE_LIMIT - 1], test_identity()));
+        push_test_event(&mut queue, pointer_event("move", 20));
+        push_test_event(&mut queue, pointer_event("up", 20));
+        assert_eq!(queue.ordered.len(), MAX_QUEUED_INPUTS);
+        let mut last = None;
+        while !queue.ordered.is_empty() {
+            last = take_test_events(&mut queue).last().cloned();
+        }
+        assert_eq!(last, Some(pointer_event("up", 20)));
+
+        push_test_event(&mut queue, pointer_event("down", 10));
+        push_test_event(&mut queue, pointer_event("move", 20));
+        push_test_event(&mut queue, InputEvent::Text { utf16: 0x61 });
+        push_test_event(&mut queue, InputEvent::CancelPointer);
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![InputEvent::CancelPointer]
+        );
+        assert!(take_test_events(&mut queue).is_empty());
+    }
+
+    #[test]
+    fn drag_outside_display_clamps_to_captured_app() {
+        let view = ViewRect {
+            x: 100,
+            y: 20,
+            width: 624,
+            height: 361,
+        };
+        assert_eq!(map_clamped_point(view, -100, 10, 624, 361), Some((0, 0)));
+        assert_eq!(
+            map_clamped_point(view, 999, 999, 624, 361),
+            Some((623, 360))
+        );
+        assert_eq!(map_point(view, 999, 999, 624, 361), None);
+    }
+
+    fn response_for_test(kind: ResponseKind, seq: u64) -> Response {
+        Response {
+            kind,
+            seq,
+            frame_id: 1,
+            width: 0,
+            height: 0,
+            timestamp_100ns: 0,
+            source_pid: 123,
+            source_hwnd: 456,
+            status: "streaming".into(),
+            input_results: vec![],
+            keyboard_state: remote_wire::KeyboardState {
+                epoch: 1,
+                synchronized: true,
+                pressed: vec![],
+            },
+            host_timing: None,
+            cursor: None,
+            caret: None,
+            text_style: None,
+        }
+    }
+    fn stage_request(queue: &mut InputQueue, seq: u64) {
+        let (events, flight, _) = queue.next_request(Some(test_identity()));
+        queue.in_flight = Some(SentBatch {
+            seq,
+            events,
+            flight,
+            commits: vec![],
+            sent: Instant::now(),
+        });
+    }
+    #[test]
+    fn update_cannot_consume_inflight_and_ack_uses_sent_keyboard_snapshot() {
+        let mut queue = synchronized_queue();
+        let identity = test_identity();
+        queue.raw_key(raw_control(true), Some(identity), false);
+        stage_request(&mut queue, 10);
+        queue.raw_key(raw_control(false), Some(identity), false);
+        let update = response_for_test(ResponseKind::Update, 10);
+        assert!(queue.accept_ack(&update).is_err());
+        assert!(queue.in_flight.is_some());
+        queue.observe_update(&update, Some(identity));
+        assert!(queue.in_flight.is_some());
+        let mut ack = response_for_test(ResponseKind::Ack, 10);
+        ack.keyboard_state.pressed = vec![raw_control(true).key];
+        ack.input_results.push(remote_wire::InputResult {
+            accepted: true,
+            detail: "down".into(),
+        });
+        let (_, error) = queue.accept_ack(&ack).unwrap();
+        assert!(error.is_none());
+        assert!(queue.keyboard.synchronized);
+        assert_eq!(queue.ordered.len(), 1);
+        stage_request(&mut queue, 11);
+        ack.seq = 11;
+        ack.keyboard_state.pressed.clear();
+        queue.accept_ack(&ack).unwrap();
+        assert!(!queue.keyboard.has_ownership());
+    }
+    #[test]
+    fn rejected_reset_waits_for_recovery_instead_of_spinning() {
+        let mut queue = InputQueue::default();
+        queue.reset_keyboard("connect");
+        stage_request(&mut queue, 1);
+        let mut ack = response_for_test(ResponseKind::Ack, 1);
+        ack.keyboard_state.synchronized = false;
+        ack.input_results.push(remote_wire::InputResult {
+            accepted: false,
+            detail: "locked".into(),
+        });
+        queue.accept_ack(&ack).unwrap();
+        assert!(queue.reset_suspended);
+        assert!(!queue.keyboard.reset_pending);
+        assert!(!queue.push_text(&[0x4e2d], test_identity()));
+        queue.observe_update(
+            &response_for_test(ResponseKind::Update, 1),
+            Some(test_identity()),
+        );
+        assert!(queue.keyboard.reset_pending);
+        assert!(!queue.reset_suspended);
+        assert!(!queue.keyboard.synchronized);
+    }
+    #[test]
+    fn stale_push_cannot_reopen_reset_barrier_or_invalidate_newer_ack() {
+        let mut queue = synchronized_queue();
+        queue.last_ack_seq = 20;
+        let mut update = response_for_test(ResponseKind::Update, 19);
+        update.keyboard_state.synchronized = false;
+        queue.observe_update(&update, Some(test_identity()));
+        assert!(queue.keyboard.synchronized);
+        update.seq = 20;
+        update.keyboard_state.epoch = 0;
+        queue.observe_update(&update, Some(test_identity()));
+        assert!(queue.keyboard.synchronized);
+        update.keyboard_state.epoch = 1;
+        queue.observe_update(&update, Some(test_identity()));
+        assert!(queue.keyboard.reset_pending);
+        assert!(!queue.keyboard.synchronized);
+        update.keyboard_state.epoch = 2;
+        update.keyboard_state.synchronized = true;
+        queue.observe_update(&update, Some(test_identity()));
+        assert!(!queue.keyboard.synchronized);
+    }
+    #[test]
+    fn static_frame_does_not_expire_without_network_events() {
+        let mut response = response_for_test(ResponseKind::Update, 1);
+        response.width = 1;
+        response.height = 1;
+        let mut state = Shared {
+            connected: true,
+            frame: Some(Arc::new(Frame {
+                response,
+                bgra: vec![0; 4],
+                received: Instant::now() - Duration::from_secs(3600),
+                round_trip_ms: 0.0,
+            })),
+            ..Shared::default()
+        };
+        assert!(state.usable_frame().is_some());
+        state.connected = false;
+        assert!(state.usable_frame().is_none());
+    }
+    #[test]
+    fn queued_input_wakes_an_idle_sender_without_polling() {
+        let signal = Arc::new(InputSignal::default());
+        let worker_signal = signal.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut queue = worker_signal.queue.lock().unwrap();
+            ready_tx.send(()).unwrap();
+            while queue.ordered.is_empty() {
+                let (next, wait) = worker_signal
+                    .ready
+                    .wait_timeout(queue, Duration::from_secs(2))
+                    .unwrap();
+                queue = next;
+                assert!(
+                    !wait.timed_out(),
+                    "input mutation failed to wake waiting sender"
+                );
+            }
+            queue.ordered.len()
+        });
+        ready_rx.recv().unwrap();
+        signal
+            .lock()
+            .unwrap()
+            .push_text(&[0x4e2d, 0x6587], test_identity());
+        assert_eq!(reader.join().unwrap(), 2);
+    }
+    #[test]
+    fn whole_commit_trace_follows_every_actual_split_batch() {
+        let mut queue = synchronized_queue();
+        let created = Instant::now();
+        assert!(queue.push_text_at(&[0x4e2d; 40], test_identity(), created));
+        queue.commit_tags.insert(created, "whole-commit".into());
+        let (first, _, _) = queue.next_request(Some(test_identity()));
+        assert_eq!(first.len(), 32);
+        assert_eq!(queue.request_commit_ids, ["whole-commit"]);
+        let (second, _, _) = queue.next_request(Some(test_identity()));
+        assert_eq!(second.len(), 8);
+        assert_eq!(queue.request_commit_ids, ["whole-commit"]);
+        assert!(queue.commit_tags.is_empty());
+    }
+    #[test]
+    fn diagnostic_clear_uses_raw_transitions_and_refuses_held_keys() {
+        let mut queue = synchronized_queue();
+        assert!(queue.diagnostic_clear(test_identity(), "clear-1"));
+        let (events, flight, _) = queue.next_request(Some(test_identity()));
+        assert_eq!(events.len(), 6);
+        assert_eq!(queue.request_commit_ids, ["clear-1"]);
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, InputEvent::KeyEvent { .. }))
+        );
+        queue
+            .keyboard
+            .acknowledge(
+                &flight,
+                &remote_wire::KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        assert!(queue.keyboard.idle_for_diagnostic());
+        queue.raw_key(raw_control(true), Some(test_identity()), false);
+        assert!(!queue.diagnostic_clear(test_identity(), "clear-2"));
+    }
+    #[test]
+    fn click_discards_pending_offscreen_hover_but_up_keeps_drag_motion() {
+        let mut queue = InputQueue::default();
+        push_test_event(&mut queue, pointer_event("move", 623));
+        push_test_event(&mut queue, pointer_event("down", 10));
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("down", 10)]
+        );
+        push_test_event(&mut queue, pointer_event("move", 30));
+        push_test_event(&mut queue, pointer_event("up", 40));
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("move", 30), pointer_event("up", 40)]
+        );
+    }
+
+    fn telemetry_without_writer(capture_paints: bool) -> Telemetry {
+        Telemetry {
+            started: Instant::now(),
+            queue: Mutex::new(DiagnosticQueue::default()),
+            ready: Condvar::new(),
+            dropped: AtomicU64::new(0),
+            status_coalesced: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            capture_paints,
+            images_pending: AtomicU64::new(0),
+        }
+    }
+    #[test]
+    fn status_pressure_cannot_discard_timing_evidence() {
+        let telemetry = telemetry_without_writer(false);
+        for seq in 0..64 {
+            telemetry.trace("test", json!({"seq":seq}));
+        }
+        for _ in 0..1000 {
+            telemetry.status(&Shared::default(), true);
+        }
+        assert_eq!(telemetry.evidence_dropped(), 0);
+        assert_eq!(telemetry.status_coalesced.load(Ordering::Relaxed), 999);
+        let queue = telemetry.queue.lock().unwrap();
+        assert_eq!(queue.traces.len(), 64);
+        assert!(queue.latest_status.is_some());
+        assert_eq!(queue.traces.back().unwrap().value["seq"], 63);
+        drop(queue);
+        telemetry.trace("bounded_overflow", json!({}));
+        assert_eq!(telemetry.evidence_dropped(), 1);
+    }
+    #[test]
+    fn diagnostic_capture_requires_a_live_explicit_run_and_finish_is_bound() {
+        let mut capture = DiagnosticCapture::default();
+        let now = Instant::now();
+        assert!(capture.paint_id().is_none());
+        capture.begin("one".into(), now);
+        assert_eq!(capture.paint_id().as_deref(), Some("one"));
+        assert!(!capture.finish("another"));
+        assert!(capture.finish("one"));
+        assert!(capture.finish("one"));
+        assert!(capture.paint_id().is_none());
+        capture.begin("two".into(), now);
+        assert!(capture.finish("one")); // idempotence must not stop a newer run
+        assert_eq!(capture.paint_id().as_deref(), Some("two"));
+        assert_eq!(
+            capture.expire(now + Duration::from_secs(6)).as_deref(),
+            Some("two")
+        );
+        assert!(capture.paint_id().is_none());
+    }
+    #[test]
+    fn production_never_retains_pixels_and_diagnostic_image_bound_is_honest() {
+        let mut response = response_for_test(ResponseKind::Update, 1);
+        response.width = 1;
+        response.height = 1;
+        let frame = Arc::new(Frame {
+            response,
+            bgra: vec![1, 2, 3, 4],
+            received: Instant::now(),
+            round_trip_ms: 0.0,
+        });
+        let production = telemetry_without_writer(false);
+        production.offer(DiagnosticRecord {
+            value: json!({"commit_id":"explicit"}),
+            frame: Some(frame.clone()),
+        });
+        assert!(production.queue.lock().unwrap().traces[0].frame.is_none());
+        let diagnostic = telemetry_without_writer(true);
+        for _ in 0..3 {
+            diagnostic.offer(DiagnosticRecord {
+                value: json!({"commit_id":"explicit"}),
+                frame: Some(frame.clone()),
+            });
+        }
+        let queue = diagnostic.queue.lock().unwrap();
+        assert_eq!(queue.traces.len(), 3);
+        assert!(queue.traces[0].frame.is_some());
+        assert!(queue.traces[2].frame.is_none());
+        assert_eq!(queue.traces[2].value["image_dropped"], true);
+        assert_eq!(queue.traces[2].value["evidence_dropped_before"], 1);
+        assert_eq!(diagnostic.images_pending.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn viewer_defaults_do_not_require_an_exercise_file() {
+        assert!(Arguments::try_parse_from(["client", "--ime-style-preview", "--out", "o"]).is_ok());
+        assert!(Arguments::try_parse_from(["client", "--out", "o"]).is_err());
+        assert!(
+            Arguments::try_parse_from([
+                "client",
+                "--vm",
+                "a",
+                "--service",
+                "b",
+                "--token-file",
+                "t",
+                "--out",
+                "o"
+            ])
+            .is_ok()
+        );
+        assert_eq!(
+            display_status("streaming"),
+            display_status("waiting for a new WGC frame")
+        );
+    }
+}
