@@ -2,16 +2,18 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Prepare','Fixture','Host','KeyProbe')][string] $Mode,
-    [ValidateSet(2,3,4,5,6,7)][int] $Revision = 7,
-    [ValidateSet(0,2,3,4,5,6,7)][int] $FixtureRevision = 0,
+    [ValidateSet(2,3,4,5,6,7,8)][int] $Revision = 8,
+    [ValidateSet(0,2,3,4,5,6,7,8)][int] $FixtureRevision = 0,
+    [ValidatePattern('^(?:[a-z][a-z0-9-]{0,24})?$')][string] $Variant = '',
     [ValidateSet('anyremote-app-host.exe','anyremote-app-host-final.exe')][string] $HostExecutableName = 'anyremote-app-host.exe',
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string] $ExpectedExecutableSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $lab = 'C:\AnyRemoteLab'
-$deploy = 'C:\AnyRemoteLab\app-demo-v' + $Revision + '-b8f17f92'
-$fixtureDeploy = 'C:\AnyRemoteLab\app-demo-v' + $(if ($FixtureRevision -eq 0) { $Revision } else { $FixtureRevision }) + '-b8f17f92'
+$suffix = $(if ($Variant) { '-' + $Variant } else { '' }) + '-b8f17f92'
+$deploy = 'C:\AnyRemoteLab\app-demo-v' + $Revision + $suffix
+$fixtureDeploy = 'C:\AnyRemoteLab\app-demo-v' + $(if ($FixtureRevision -eq 0) { $Revision } else { $FixtureRevision }) + $suffix
 $token = 'C:\AnyRemoteLab\app-demo-b8f17f92\session-token.txt'
 $service = 'b8f17f92-eba9-4ed8-871f-93601ed34276'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()

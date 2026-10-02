@@ -42,16 +42,32 @@ $ready = Get-Content -LiteralPath (Join-Path $exchange 'controller-ready.json') 
 if ([Guid]$ready.vmId -ne $vmId) { throw 'Old controller belongs to another VM.' }
 $ended = Join-Path $exchange ('controller-ended-' + $ready.runId + '.json')
 if (-not (Test-Path -LiteralPath $ended)) {
-    $id = [Guid]::NewGuid().ToString('D')
-    $pending = Join-Path $exchange ('inbox\' + $id + '.pending')
-    $request = @{id=$id;action='quit';timeoutSeconds=30;args=@{}} | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText($pending,$request,[Text.UTF8Encoding]::new($false))
-    [IO.File]::Move($pending,(Join-Path $exchange ('inbox\' + $id + '.json')),$false)
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    while (-not (Test-Path -LiteralPath $ended) -and $timer.Elapsed.TotalSeconds -lt 40) { Start-Sleep -Milliseconds 200 }
-    if (-not (Test-Path -LiteralPath $ended)) { throw 'Old controller did not confirm orderly shutdown.' }
-    # Its finally block releases pinned handles immediately after the marker.
-    Start-Sleep -Milliseconds 500
+    $previousProcess = Get-Process -Id ([int]$ready.pid) -ErrorAction SilentlyContinue
+    if (-not $previousProcess) {
+        # A killed controller cannot produce its normal finally marker. Require
+        # both an absent PID and an unheld exclusive lock before recovery.
+        $recoveryLock = [IO.File]::Open((Join-Path $exchange 'controller.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        try {
+            if (Get-Process -Id ([int]$ready.pid) -ErrorAction SilentlyContinue) { throw 'Previous PID reappeared; inspect before recovery.' }
+            $abandoned = Join-Path $exchange ('controller-abandoned-' + $ready.runId + '.json')
+            if (-not (Test-Path -LiteralPath $abandoned)) {
+                @{utc=[DateTime]::UtcNow.ToString('o');previous_run_id=$ready.runId;previous_pid=$ready.pid;
+                    reason='process_absent_and_exclusive_lock_available';orderly_shutdown=$false} |
+                    ConvertTo-Json | Set-Content -LiteralPath $abandoned -Encoding utf8
+            }
+        } finally { $recoveryLock.Dispose() }
+    } else {
+        $id = [Guid]::NewGuid().ToString('D')
+        $pending = Join-Path $exchange ('inbox\' + $id + '.pending')
+        $request = @{id=$id;action='quit';timeoutSeconds=30;args=@{}} | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($pending,$request,[Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($pending,(Join-Path $exchange ('inbox\' + $id + '.json')),$false)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $ended) -and $timer.Elapsed.TotalSeconds -lt 40) { Start-Sleep -Milliseconds 200 }
+        if (-not (Test-Path -LiteralPath $ended)) { throw 'Old controller did not confirm orderly shutdown.' }
+        # Its finally block releases pinned handles immediately after the marker.
+        Start-Sleep -Milliseconds 500
+    }
 }
 [ordered]@{utc=[DateTime]::UtcNow.ToString('o');pid=$PID;vm_id=$vmId;previous_run_id=$ready.runId;
     controller_sha256=$ExpectedControllerSha256;protected_script=$protected} |

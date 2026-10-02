@@ -61,6 +61,13 @@ impl Outbox {
                     && !previous.pixels.is_empty()
                     && previous.response.source_pid == item.response.source_pid
                     && previous.response.source_hwnd == item.response.source_hwnd
+                    && previous.response.geometry.as_ref().map(|g| g.generation)
+                        == item.response.geometry.as_ref().map(|g| g.generation)
+                    && !item
+                        .response
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.pending_frame)
                 {
                     item.pixels = std::mem::take(&mut previous.pixels);
                     item.response.width = previous.response.width;
@@ -185,6 +192,7 @@ mod tests {
         Outbound {
             response: Response {
                 kind,
+                geometry: None,
                 seq,
                 frame_id: seq,
                 width: if pixels { 1 } else { 0 },
@@ -241,5 +249,51 @@ mod tests {
         queue.close();
         assert!(worker.join().unwrap());
         assert!(queue.push(item(ResponseKind::Ack, 1, false)).is_err());
+    }
+    #[test]
+    fn new_geometry_never_inherits_old_pending_pixels_even_after_same_size_aba() {
+        use crate::remote_wire::SourceGeometry;
+        let geometry = SourceGeometry {
+            generation: 1,
+            physical_width: 1,
+            physical_height: 1,
+            actual_dpi: 96,
+            applied_viewport_request_generation: 1,
+            requested_client_dpi: 96,
+            constrained: false,
+            dpi_mismatch: false,
+            pending_frame: false,
+            detail: String::new(),
+        };
+        let queue = Outbox::new(1);
+        let mut old = item(ResponseKind::Update, 1, true);
+        old.response.geometry = Some(geometry.clone());
+        queue.push(old).unwrap();
+        let mut pending = item(ResponseKind::Update, 2, false);
+        pending.response.geometry = Some(SourceGeometry {
+            generation: 2,
+            pending_frame: true,
+            ..geometry.clone()
+        });
+        queue.push(pending).unwrap();
+        let update = queue.take().unwrap();
+        assert!(update.pixels.is_empty());
+        assert_eq!(update.response.width, 0);
+        assert_eq!(update.response.geometry.unwrap().generation, 2);
+        let mut fresh = item(ResponseKind::Update, 3, true);
+        fresh.response.geometry = Some(SourceGeometry {
+            generation: 2,
+            ..geometry.clone()
+        });
+        queue.push(fresh).unwrap();
+        let mut metadata = item(ResponseKind::Update, 4, false);
+        metadata.response.geometry = Some(SourceGeometry {
+            generation: 2,
+            ..geometry
+        });
+        queue.push(metadata).unwrap();
+        let update = queue.take().unwrap();
+        assert_eq!(update.pixels, vec![3; 4]);
+        assert_eq!(update.response.geometry.unwrap().generation, 2);
     }
 }

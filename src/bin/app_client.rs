@@ -27,15 +27,17 @@ use windows::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
-            CreateCompatibleDC, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
-            FillRect, GetDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient,
-            SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
+            CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
+            DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
+            SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, StretchDIBits,
+            TRANSPARENT, TextOutW,
         },
         System::{DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW},
         UI::{
             HiDpi::{
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-                SetProcessDpiAwarenessContext,
+                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                GetDpiForWindow, SetProcessDpiAwarenessContext,
             },
             Input::{
                 Ime::*,
@@ -47,7 +49,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{GUID, w},
+    core::{GUID, PCWSTR, w},
 };
 
 #[path = "../client_keyboard.rs"]
@@ -60,7 +62,8 @@ mod ime_composition;
 mod remote_wire;
 use hyperv_socket::HyperVStream;
 use remote_wire::{
-    CaretRect, CursorInfo, CursorShape, InputEvent, Request, Response, ResponseKind, TextStyle,
+    CaretRect, CursorInfo, CursorShape, InputEvent, Request, Response, ResponseKind,
+    SourceGeometry, TextStyle, ViewportSpec,
 };
 
 const STRIP_HEIGHT: i32 = 54;
@@ -83,6 +86,12 @@ struct Arguments {
     out: PathBuf,
     #[arg(long, default_value_t = 3600)]
     seconds: u64,
+    #[arg(long, default_value = "AnyRemote — App Demo")]
+    window_title: String,
+    /// APP content scale; 100 requests 96 DPI and starts at 800x500 physical pixels.
+    /// Omit to follow the local monitor. Window chrome keeps the monitor's DPI.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(50..=800))]
+    content_scale_percent: Option<u32>,
     /// Send a click, F24 and Unicode 'a', then verify captured fixture pixel counters.
     #[arg(long)]
     self_test: bool,
@@ -123,6 +132,11 @@ impl Frame {
             height: self.response.height,
             pid: self.response.source_pid,
             hwnd: self.response.source_hwnd,
+            geometry_generation: self
+                .response
+                .geometry
+                .as_ref()
+                .map_or(0, |geometry| geometry.generation),
         }
     }
 }
@@ -133,6 +147,7 @@ struct FrameIdentity {
     height: u32,
     pid: u32,
     hwnd: u64,
+    geometry_generation: u64,
 }
 
 struct Connection {
@@ -239,6 +254,8 @@ struct InputQueue {
     request_commit_ids: Vec<String>,
     last_ack_seq: u64,
     reset_suspended: bool,
+    latest_viewport: Option<ViewportSpec>,
+    viewport_waiting: bool,
 }
 
 struct SentBatch {
@@ -436,6 +453,24 @@ impl InputQueue {
         }
     }
 
+    fn set_viewport(&mut self, spec: ViewportSpec) {
+        // A live resize may publish many specs. Cancel the old input context once
+        // and replace only the not-yet-sent viewport, without a debounce timer.
+        if !self.viewport_waiting && !self.keyboard.reset_pending {
+            self.reset_keyboard("viewer viewport changed");
+        }
+        self.viewport_waiting = true;
+        self.current_frame = None;
+        self.latest_viewport = Some(spec);
+        self.latest_move = None;
+        self.ordered.retain(|input| {
+            matches!(
+                input.event,
+                InputEvent::CancelPointer | InputEvent::LeftUp { .. }
+            )
+        });
+    }
+
     fn diagnostic_clear(&mut self, identity: FrameIdentity, id: &str) -> bool {
         if !self.keyboard.idle_for_diagnostic()
             || self.in_flight.is_some()
@@ -555,6 +590,9 @@ impl InputQueue {
             self.reset_keyboard("host reported keyboard ownership loss");
         }
         self.current_frame = current;
+        if current.is_some() {
+            self.viewport_waiting = false;
+        }
     }
 
     fn next_request(
@@ -566,6 +604,13 @@ impl InputQueue {
             self.keyboard.reset_pending = false;
             let events = vec![InputEvent::KeyboardReset {
                 epoch: self.keyboard.epoch,
+            }];
+            let flight = self.keyboard.flight(&events);
+            return (events, flight, 0);
+        }
+        if self.latest_viewport.is_some() && self.ordered.is_empty() {
+            let events = vec![InputEvent::Viewport {
+                spec: self.latest_viewport.take().unwrap(),
             }];
             let flight = self.keyboard.flight(&events);
             return (events, flight, 0);
@@ -717,13 +762,61 @@ struct Shared {
     keyboard_release: Option<String>,
     last_input_error: Option<String>,
     input_rtt_ms: Option<f64>,
+    geometry: Option<SourceGeometry>,
+    viewport: Option<ViewportSpec>,
+    viewport_failed_generation: Option<u64>,
+}
+
+fn geometry_ready(
+    frame: &Frame,
+    geometry: Option<&SourceGeometry>,
+    viewport: Option<&ViewportSpec>,
+) -> bool {
+    let Some(image) = frame.response.geometry.as_ref() else {
+        return false;
+    };
+    let Some(latest) = geometry else {
+        return false;
+    };
+    !latest.pending_frame
+        && !image.pending_frame
+        && latest.generation == image.generation
+        && image.physical_width == frame.response.width
+        && image.physical_height == frame.response.height
+        && viewport.is_none_or(|requested| {
+            latest.applied_viewport_request_generation == requested.request_generation
+                && image.applied_viewport_request_generation == requested.request_generation
+        })
 }
 
 impl Shared {
+    fn reject_viewport(&mut self, generation: u64) -> bool {
+        if self
+            .viewport
+            .is_some_and(|spec| spec.request_generation == generation)
+        {
+            self.viewport_failed_generation = Some(generation);
+            true
+        } else {
+            false
+        }
+    }
     fn usable_frame(&self) -> Option<Arc<Frame>> {
         // A static app can be silent indefinitely. EOF/transport failure or an
         // explicit unavailable update invalidates it, never pixel age alone.
-        self.frame.as_ref().filter(|_| self.connected).cloned()
+        self.frame
+            .as_ref()
+            .filter(|frame| {
+                self.connected
+                    && geometry_ready(
+                        frame,
+                        self.geometry.as_ref(),
+                        self.viewport.as_ref().filter(|spec| {
+                            self.viewport_failed_generation != Some(spec.request_generation)
+                        }),
+                    )
+            })
+            .cloned()
     }
 }
 
@@ -755,6 +848,9 @@ impl Default for Shared {
             keyboard_release: None,
             last_input_error: None,
             input_rtt_ms: None,
+            geometry: None,
+            viewport: None,
+            viewport_failed_generation: None,
         }
     }
 }
@@ -767,6 +863,7 @@ struct StatusSnapshot {
     shared: Shared,
     frame: Option<FrameStatus>,
     running: bool,
+    viewport_ready: bool,
 }
 fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     let shared = &snapshot.shared;
@@ -778,6 +875,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
         "input_dropped": shared.dropped, "message": shared.message,
         "last_input_error":shared.last_input_error,
+        "geometry":shared.geometry,"viewport":shared.viewport,"viewport_failed_generation":shared.viewport_failed_generation,"viewport_ready":snapshot.viewport_ready,
         "source_pid": frame.map(|f| f.response.source_pid),
         "source_hwnd": frame.map(|f| f.response.source_hwnd),
         "frame_id": frame.map(|f| f.response.frame_id),
@@ -943,6 +1041,7 @@ impl Telemetry {
         self.offer(DiagnosticRecord { value, frame: None });
     }
     fn status(&self, shared: &Shared, running: bool) {
+        let viewport_ready = shared.usable_frame().is_some();
         let mut snapshot = shared.clone();
         let frame = snapshot.frame.take().map(|frame| FrameStatus {
             response: frame.response.clone(),
@@ -955,6 +1054,7 @@ impl Telemetry {
                 shared: snapshot,
                 frame,
                 running,
+                viewport_ready,
             }))
             .is_some()
         {
@@ -1076,7 +1176,24 @@ fn worker(
                                 (sent, evidence, error)
                             };
                             reader_telemetry.trace("input_ack",json!({"seq":response.seq,"commit_ids":sent.commits,"accepted":response.input_results,"keyboard_state":response.keyboard_state,"host_timing":response.host_timing,"round_trip_us":received.duration_since(sent.sent).as_micros()}));
+                            let failed_viewport =
+                                sent.events.iter().zip(&response.input_results).find_map(
+                                    |(event, ack)| match event {
+                                        InputEvent::Viewport { spec } if !ack.accepted => {
+                                            Some(spec.request_generation)
+                                        }
+                                        _ => None,
+                                    },
+                                );
+                            let mut queue = reader_events.lock().unwrap();
                             let mut state = reader_shared.lock().unwrap();
+                            if let Some(generation) = failed_viewport
+                                && state.reject_viewport(generation)
+                            {
+                                queue.current_frame =
+                                    state.usable_frame().map(|frame| frame.identity());
+                                queue.viewport_waiting = queue.current_frame.is_none();
+                            }
                             state.connected = true;
                             state.last_live_response = Some(received);
                             state.accepted += response
@@ -1124,6 +1241,7 @@ fn worker(
                                 state.cursor = frame.response.cursor;
                                 state.caret = frame.response.caret;
                                 state.text_style = frame.response.text_style.clone();
+                                state.geometry = frame.response.geometry.clone();
                                 if frame.response.width > 0 {
                                     state.received += 1;
                                     state.frame = Some(frame);
@@ -1133,7 +1251,7 @@ fn worker(
                                     state.caret = None;
                                     state.text_style = None;
                                 }
-                                let current = state.frame.as_ref().map(|frame| frame.identity());
+                                let current = state.usable_frame().map(|frame| frame.identity());
                                 reader_telemetry.status(&state, true);
                                 current
                             };
@@ -1174,7 +1292,8 @@ fn worker(
                         }
                         let queued = queue.keyboard.reset_pending
                             || !queue.ordered.is_empty()
-                            || queue.latest_move.is_some();
+                            || queue.latest_move.is_some()
+                            || queue.latest_viewport.is_some();
                         let owned = queue.keyboard.has_ownership() || queue.pointer_owned;
                         let heartbeat = owned && last_sent.elapsed() >= Duration::from_secs(1);
                         if queued || heartbeat {
@@ -1239,6 +1358,7 @@ fn worker(
     state.cursor = None;
     state.caret = None;
     state.text_style = None;
+    state.geometry = None;
     state.message = match result {
         Ok(()) => "Connection closed. The host releases this connection's owned input.".into(),
         Err(error) => format!("Connection stopped: {error:#}"),
@@ -1256,8 +1376,27 @@ struct ViewRect {
     height: i32,
 }
 
-fn letterbox(client_width: i32, client_height: i32, width: u32, height: u32) -> Option<ViewRect> {
-    let available_height = client_height - STRIP_HEIGHT;
+fn scale_dip(value: i32, dpi: u32) -> i32 {
+    ((i64::from(value) * i64::from(dpi.max(48)) + 48) / 96) as i32
+}
+fn content_dpi(window_dpi: u32, scale_percent: Option<u32>) -> u32 {
+    scale_percent.map_or(window_dpi, |percent| (percent * 96 + 50) / 100)
+}
+fn strip_height(dpi: u32) -> i32 {
+    scale_dip(STRIP_HEIGHT, dpi)
+}
+fn viewport_dimensions(client_width: i32, client_height: i32, dpi: u32) -> Option<(u32, u32)> {
+    let height = client_height - strip_height(dpi);
+    (client_width > 0 && height > 0).then_some((client_width as u32, height as u32))
+}
+fn letterbox(
+    client_width: i32,
+    client_height: i32,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> Option<ViewRect> {
+    let available_height = client_height - strip_height(dpi);
     if client_width <= 0 || available_height <= 0 || width == 0 || height == 0 {
         return None;
     }
@@ -1318,7 +1457,7 @@ fn display_status(raw: &str) -> String {
 
 #[derive(Clone, PartialEq, Eq)]
 struct PaintSnapshot {
-    image: Option<(u64, u32, u32)>,
+    image: Option<(u64, u32, u32, u64)>,
     received: u64,
     accepted: u64,
     latency_ms: u64,
@@ -1327,19 +1466,45 @@ struct PaintSnapshot {
 }
 
 fn paint_status(state: &Shared) -> String {
-    state.last_input_error.as_ref().map_or_else(
-        || display_status(&state.message),
-        |error| format!("Last input error: {error}"),
-    )
+    if let Some(error) = &state.last_input_error {
+        return format!("Last input error: {error}");
+    }
+    if let Some(spec) = &state.viewport {
+        if state.usable_frame().is_none() && state.connected {
+            return format!(
+                "Resizing app to {} × {} at {} DPI...",
+                spec.physical_width, spec.physical_height, spec.client_dpi
+            );
+        }
+        if let Some(geometry) = &state.geometry {
+            if geometry.constrained {
+                return format!(
+                    "Streaming — app size limited: {} × {}",
+                    geometry.physical_width, geometry.physical_height
+                );
+            }
+            if geometry.dpi_mismatch {
+                return format!(
+                    "Streaming — host {} DPI; view {} DPI",
+                    geometry.actual_dpi, spec.client_dpi
+                );
+            }
+        }
+    }
+    display_status(&state.message)
 }
 
 impl PaintSnapshot {
     fn new(state: &Shared) -> Self {
         Self {
-            image: state
-                .frame
-                .as_ref()
-                .map(|f| (f.response.frame_id, f.response.width, f.response.height)),
+            image: state.frame.as_ref().map(|f| {
+                (
+                    f.response.frame_id,
+                    f.response.width,
+                    f.response.height,
+                    f.identity().geometry_generation,
+                )
+            }),
             received: state.received,
             accepted: state.accepted,
             latency_ms: state.input_rtt_ms.unwrap_or_default().round() as u64,
@@ -1416,6 +1581,10 @@ struct Ui {
     requested_commit_id: RefCell<Option<String>>,
     diagnostic_capture: RefCell<DiagnosticCapture>,
     next_commit_id: Cell<u64>,
+    dpi: Cell<u32>,
+    content_scale_percent: Option<u32>,
+    dpi_changing: Cell<bool>,
+    initializing: Cell<bool>,
 }
 
 impl Ui {
@@ -1514,6 +1683,75 @@ fn map_remote_rect(view: ViewRect, caret: CaretRect, width: u32, height: u32) ->
     ])
 }
 
+fn next_viewport(
+    previous: Option<ViewportSpec>,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    scale_percent: Option<u32>,
+) -> Option<ViewportSpec> {
+    let (physical_width, physical_height) = viewport_dimensions(width, height, dpi)?;
+    let dpi = content_dpi(dpi, scale_percent);
+    if physical_width > 16384 || physical_height > 16384 {
+        return None;
+    }
+    if previous.is_some_and(|old| {
+        old.physical_width == physical_width
+            && old.physical_height == physical_height
+            && old.client_dpi == dpi
+    }) {
+        return None;
+    }
+    Some(ViewportSpec {
+        physical_width,
+        physical_height,
+        client_dpi: dpi,
+        request_generation: previous.map_or(1, |old| old.request_generation + 1),
+    })
+}
+
+unsafe fn publish_viewport(hwnd: HWND, ui: &Ui) {
+    if ui.initializing.get() {
+        return;
+    }
+    let mut client = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut client).is_err() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+    }
+    let spec = {
+        let mut shared = ui.shared.lock().unwrap();
+        let Some(spec) = next_viewport(
+            shared.viewport,
+            client.right,
+            client.bottom,
+            ui.dpi.get(),
+            ui.content_scale_percent,
+        ) else {
+            return;
+        };
+        shared.viewport = Some(spec);
+        shared.viewport_failed_generation = None;
+        spec
+    };
+    // Stop a drag and preedit at the old insertion point before requesting a
+    // new remote layout. ReleaseCapture may synchronously reenter this window.
+    let entering_pending = !ui.events.lock().unwrap().viewport_waiting;
+    if entering_pending {
+        unsafe {
+            clear_preedit(hwnd, ui, true);
+            cancel_capture(hwnd, ui, true);
+        }
+    }
+    ui.events.lock().unwrap().set_viewport(spec);
+    ui.ime_position.set(None);
+    ui.ime_font.replace(None);
+    ui.telemetry
+        .trace("viewport_requested", json!({"viewport":spec}));
+    ui.telemetry.status(&ui.shared.lock().unwrap(), true);
+}
+
 unsafe fn remote_point(hwnd: HWND, ui: &Ui, x: i32, y: i32) -> Option<(u32, u32, FrameIdentity)> {
     let frame = ui.current()?;
     let mut rect = RECT::default();
@@ -1525,6 +1763,7 @@ unsafe fn remote_point(hwnd: HWND, ui: &Ui, x: i32, y: i32) -> Option<(u32, u32,
         rect.bottom,
         frame.response.width,
         frame.response.height,
+        ui.dpi.get(),
     )?;
     let (x, y) = map_point(view, x, y, frame.response.width, frame.response.height)?;
     Some((x, y, frame.identity()))
@@ -1547,6 +1786,7 @@ unsafe fn captured_point(
         rect.bottom,
         frame.response.width,
         frame.response.height,
+        ui.dpi.get(),
     )?;
     map_clamped_point(view, x, y, identity.width, identity.height)
 }
@@ -1562,6 +1802,7 @@ unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
                     height: 0,
                     pid: 0,
                     hwnd: 0,
+                    geometry_generation: 0,
                 })
         })
     });
@@ -1585,7 +1826,7 @@ unsafe fn invalidate_changed_content(hwnd: HWND, ui: &Ui) {
         if last.as_ref().is_some_and(|last| last.image == next.image) {
             let mut rect = RECT::default();
             if GetClientRect(hwnd, &mut rect).is_ok() {
-                rect.top = (rect.bottom - STRIP_HEIGHT).max(0);
+                rect.top = (rect.bottom - strip_height(ui.dpi.get())).max(0);
                 let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
             }
         } else {
@@ -1661,6 +1902,7 @@ unsafe fn overlay_placement(hwnd: HWND, ui: &Ui) -> Option<OverlayPlacement> {
         client.bottom,
         frame.response.width,
         frame.response.height,
+        ui.dpi.get(),
     )?;
     let (caret, remote_style) = {
         let state = ui.shared.lock().unwrap();
@@ -1967,13 +2209,14 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             )
         };
         let painted_frame = frame.clone();
-        if ps.rcPaint.top < rect.bottom - STRIP_HEIGHT
+        if ps.rcPaint.top < rect.bottom - strip_height(ui.dpi.get())
             && let Some(frame) = frame
             && let Some(view) = letterbox(
                 rect.right,
                 rect.bottom,
                 frame.response.width,
                 frame.response.height,
+                ui.dpi.get(),
             )
         {
             let info = BITMAPINFO {
@@ -2018,6 +2261,14 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                     json!(format!("{error:#}"));
             }
         }
+        let status_style =
+            ime_composition::FontStyle::resolve(None, 1.0, scale_dip(14, ui.dpi.get()));
+        let status_font = CreateFontIndirectW(&status_style.logfont());
+        let original_font = if status_font.0.is_null() {
+            None
+        } else {
+            Some(SelectObject(dc, status_font.into()))
+        };
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(
             dc,
@@ -2025,8 +2276,24 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
         );
         let summary: Vec<_> = summary.encode_utf16().collect();
         let message: Vec<_> = message.encode_utf16().collect();
-        let _ = TextOutW(dc, 10, (rect.bottom - STRIP_HEIGHT + 7).max(0), &summary);
-        let _ = TextOutW(dc, 10, (rect.bottom - STRIP_HEIGHT + 29).max(0), &message);
+        let _ = TextOutW(
+            dc,
+            scale_dip(10, ui.dpi.get()),
+            (rect.bottom - strip_height(ui.dpi.get()) + scale_dip(7, ui.dpi.get())).max(0),
+            &summary,
+        );
+        let _ = TextOutW(
+            dc,
+            scale_dip(10, ui.dpi.get()),
+            (rect.bottom - strip_height(ui.dpi.get()) + scale_dip(29, ui.dpi.get())).max(0),
+            &message,
+        );
+        if let Some(font) = original_font {
+            let _ = SelectObject(dc, font);
+        }
+        if !status_font.0.is_null() {
+            let _ = DeleteObject(status_font.into());
+        }
         // Compose off screen; one copy presents the complete invalidated area.
         let copied = BitBlt(
             target,
@@ -2048,7 +2315,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             let complete_image = ps.rcPaint.left <= 0
                 && ps.rcPaint.top <= 0
                 && ps.rcPaint.right >= rect.right
-                && ps.rcPaint.bottom >= (rect.bottom - STRIP_HEIGHT).max(0);
+                && ps.rcPaint.bottom >= (rect.bottom - strip_height(ui.dpi.get())).max(0);
             let mut presented = snapshot;
             if !complete_image {
                 // The worker may publish a new frame after a status-only invalidation.
@@ -2059,7 +2326,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 let diagnostic_id = ui.diagnostic_paint_id();
                 let value = json!({"event":"frame_painted","t_us":paint_completed_us,"frame_id":frame.response.frame_id,
                     "seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
-                    "commit_id":diagnostic_id,"source_pid":frame.response.source_pid,"source_hwnd":frame.response.source_hwnd});
+                    "commit_id":diagnostic_id,"source_pid":frame.response.source_pid,"source_hwnd":frame.response.source_hwnd,"geometry":frame.response.geometry});
                 let save = ui.telemetry.capture_paints && diagnostic_id.is_some();
                 ui.telemetry.offer(DiagnosticRecord {
                     value,
@@ -2096,7 +2363,34 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_DPICHANGED => {
+                ui.dpi.set((wparam.0 as u32 & 0xffff).max(48));
+                ui.dpi_changing.set(true);
+                if lparam.0 != 0 {
+                    let suggested = *(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                ui.dpi_changing.set(false);
+                ui.ime_position.set(None);
+                ui.ime_font.replace(None);
+                publish_viewport(hwnd, ui);
+                ui.last_paint.replace(None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_APP_UPDATE | WM_SIZE => {
+                if message == WM_SIZE && !ui.dpi_changing.get() {
+                    ui.dpi.set(GetDpiForWindow(hwnd).max(96));
+                    publish_viewport(hwnd, ui);
+                }
                 if message == WM_APP_UPDATE {
                     ui.notification_pending.store(false, Ordering::Release);
                 }
@@ -2237,6 +2531,7 @@ unsafe extern "system" fn window_proc(
                             y,
                             width: identity.width,
                             height: identity.height,
+                            geometry_generation: identity.geometry_generation,
                         },
                         identity,
                     );
@@ -2273,6 +2568,7 @@ unsafe extern "system" fn window_proc(
                             y,
                             width: identity.width,
                             height: identity.height,
+                            geometry_generation: identity.geometry_generation,
                         },
                         identity,
                     )
@@ -2295,6 +2591,7 @@ unsafe extern "system" fn window_proc(
                                 y,
                                 width: identity.width,
                                 height: identity.height,
+                                geometry_generation: identity.geometry_generation,
                             },
                             identity,
                         );
@@ -2586,6 +2883,91 @@ fn diagnostic_commit_action() -> String {
     "commit".into()
 }
 
+fn initial_client_size(dpi: u32, scale_percent: Option<u32>) -> [i32; 2] {
+    let content_dpi = content_dpi(dpi, scale_percent);
+    [
+        scale_dip(800, content_dpi),
+        scale_dip(500, content_dpi) + strip_height(dpi),
+    ]
+}
+fn fit_initial_outer(current: RECT, work: RECT, desired: [i32; 2]) -> Option<RECT> {
+    let available_width = work.right.checked_sub(work.left)?;
+    let available_height = work.bottom.checked_sub(work.top)?;
+    if available_width <= 0 || available_height <= 0 || desired.iter().any(|size| *size <= 0) {
+        return None;
+    }
+    let width = desired[0].min(available_width);
+    let height = desired[1].min(available_height);
+    let left = current.left.clamp(work.left, work.right - width);
+    let top = current.top.clamp(work.top, work.bottom - height);
+    Some(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+unsafe fn size_initial_window(hwnd: HWND, ui: &Ui) -> Result<()> {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        ensure!(dpi > 0, "read initial window DPI");
+        ui.dpi.set(dpi);
+        let [width, height] = initial_client_size(dpi, ui.content_scale_percent);
+        let mut desired = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        AdjustWindowRectExForDpi(
+            &mut desired,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE::default(),
+            dpi,
+        )
+        .context("measure initial window frame")?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        ensure!(
+            GetMonitorInfoW(monitor, &mut info).as_bool(),
+            "read initial monitor work area"
+        );
+        let mut current = RECT::default();
+        GetWindowRect(hwnd, &mut current)?;
+        let fitted = fit_initial_outer(
+            current,
+            info.rcWork,
+            [desired.right - desired.left, desired.bottom - desired.top],
+        )
+        .context("invalid initial monitor bounds")?;
+        // Only the hidden, newly created window receives this preferred DIP size.
+        // Later WM_SIZE/WM_DPICHANGED events keep the user's chosen size.
+        SetWindowPos(
+            hwnd,
+            None,
+            fitted.left,
+            fitted.top,
+            fitted.right - fitted.left,
+            fitted.bottom - fitted.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .context("size initial viewer to monitor work area")?;
+        ui.dpi.set(GetDpiForWindow(hwnd).max(96));
+        let mut actual = RECT::default();
+        GetClientRect(hwnd, &mut actual)?;
+        ui.telemetry.trace("initial_window_sized",json!({"dpi":ui.dpi.get(),
+            "content_scale_percent":ui.content_scale_percent,"content_dpi":content_dpi(ui.dpi.get(),ui.content_scale_percent),
+            "preferred_app_dip":[800,500],"actual_app_physical":viewport_dimensions(actual.right,actual.bottom,ui.dpi.get()),
+            "work_area":[info.rcWork.left,info.rcWork.top,info.rcWork.right,info.rcWork.bottom],
+            "requested_outer":[fitted.left,fitted.top,fitted.right,fitted.bottom]}));
+        Ok(())
+    }
+}
+
 fn viewer(args: Arguments) -> Result<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -2621,6 +3003,10 @@ fn viewer(args: Arguments) -> Result<()> {
         requested_commit_id: RefCell::new(None),
         diagnostic_capture: RefCell::new(DiagnosticCapture::default()),
         next_commit_id: Cell::new(0),
+        dpi: Cell::new(96),
+        content_scale_percent: args.content_scale_percent,
+        dpi_changing: Cell::new(false),
+        initializing: Cell::new(true),
     });
     // Keep UI creation failures from leaving an unattended transport worker behind.
     unsafe {
@@ -2637,10 +3023,11 @@ fn viewer(args: Arguments) -> Result<()> {
             RegisterClassW(&class) != 0,
             "Register app client window class failed"
         );
+        let title: Vec<u16> = args.window_title.encode_utf16().chain(Some(0)).collect();
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("AnyRemoteAppClient"),
-            w!("AnyRemote — App Demo"),
+            PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -2651,6 +3038,12 @@ fn viewer(args: Arguments) -> Result<()> {
             Some(instance),
             Some((&mut *ui as *mut Ui).cast()),
         )?;
+        if let Err(error) = size_initial_window(hwnd, &ui) {
+            let _ = DestroyWindow(hwnd);
+            return Err(error);
+        }
+        ui.initializing.set(false);
+        publish_viewport(hwnd, &ui);
         let worker_stop = stop.clone();
         let worker_telemetry = telemetry.clone();
         let hwnd_value = hwnd.0 as usize;
@@ -2771,7 +3164,7 @@ fn frame_evidence(frame: &Frame) -> serde_json::Value {
         "source_hwnd":frame.response.source_hwnd,"width":frame.response.width,
         "height":frame.response.height,"round_trip_ms":frame.round_trip_ms,
         "cursor":frame.response.cursor,"caret":frame.response.caret,"text_style":frame.response.text_style,
-        "keyboard_state":frame.response.keyboard_state,
+        "keyboard_state":frame.response.keyboard_state,"geometry":frame.response.geometry,
         "status":frame.response.status})
 }
 
@@ -2809,13 +3202,35 @@ fn exercise(args: &Arguments, input_file: &Path) -> Result<()> {
                 started.elapsed() < Duration::from_secs(90),
                 "Exercise exceeded 90-second budget"
             );
-            if let InputEvent::Click { width, height, .. }
-            | InputEvent::Move { width, height, .. }
-            | InputEvent::LeftDown { width, height, .. }
-            | InputEvent::LeftUp { width, height, .. } = &event
+            if let InputEvent::Click {
+                width,
+                height,
+                geometry_generation,
+                ..
+            }
+            | InputEvent::Move {
+                width,
+                height,
+                geometry_generation,
+                ..
+            }
+            | InputEvent::LeftDown {
+                width,
+                height,
+                geometry_generation,
+                ..
+            }
+            | InputEvent::LeftUp {
+                width,
+                height,
+                geometry_generation,
+                ..
+            } = &event
             {
                 ensure!(
-                    *width == latest.response.width && *height == latest.response.height,
+                    *width == latest.response.width
+                        && *height == latest.response.height
+                        && *geometry_generation == latest.identity().geometry_generation,
                     "Exercise pointer dimensions do not match last received APP image"
                 );
             }
@@ -2924,6 +3339,7 @@ fn self_test(args: &Arguments) -> Result<()> {
                     y: identity.height / 2,
                     width: identity.width,
                     height: identity.height,
+                    geometry_generation: identity.geometry_generation,
                 },
             ),
             ("f24", InputEvent::Key { virtual_key: 0x87 }),
@@ -3018,7 +3434,7 @@ mod tests {
     use super::*;
     #[test]
     fn letterbox_excludes_status_and_maps_corner_pixels() {
-        let view = letterbox(800, 654, 640, 400).unwrap();
+        let view = letterbox(800, 654, 640, 400, 96).unwrap();
         assert_eq!(
             view,
             ViewRect {
@@ -3037,7 +3453,7 @@ mod tests {
     }
     #[test]
     fn narrow_view_maps_horizontal_letterboxing_without_overflow() {
-        let view = letterbox(801, 454, 400, 800).unwrap();
+        let view = letterbox(801, 454, 400, 800, 96).unwrap();
         assert_eq!(
             view,
             ViewRect {
@@ -3049,8 +3465,8 @@ mod tests {
         );
         assert_eq!(map_point(view, 499, 399, 400, 800), Some((398, 798)));
         assert_eq!(map_point(view, 299, 0, 400, 800), None);
-        assert_eq!(letterbox(0, 500, 640, 400), None);
-        assert_eq!(letterbox(800, STRIP_HEIGHT, 640, 400), None);
+        assert_eq!(letterbox(0, 500, 640, 400, 96), None);
+        assert_eq!(letterbox(800, STRIP_HEIGHT, 640, 400, 96), None);
     }
     #[test]
     fn ordinary_and_system_keys_are_raw_and_never_translated_to_duplicate_text() {
@@ -3092,10 +3508,12 @@ mod tests {
             height: 361,
             pid: 123,
             hwnd: 456,
+            geometry_generation: 1,
         });
         let mut response = Response {
             kind: ResponseKind::Update,
             host_timing: None,
+            geometry: None,
             seq: 5,
             frame_id: 4,
             width: 0,
@@ -3130,6 +3548,7 @@ mod tests {
             height: 361,
             pid: 123,
             hwnd: 456,
+            geometry_generation: 1,
         }
     }
 
@@ -3148,7 +3567,8 @@ mod tests {
                     x,
                     y: 100,
                     width: 624,
-                    height: 361
+                    height: 361,
+                    geometry_generation: 1
                 },
                 identity,
                 created: Instant::now()
@@ -3173,7 +3593,8 @@ mod tests {
                     x: 623,
                     y: 100,
                     width: 624,
-                    height: 361
+                    height: 361,
+                    geometry_generation: 1
                 }
             ]
         );
@@ -3433,18 +3854,21 @@ mod tests {
                 y: 100,
                 width: 624,
                 height: 361,
+                geometry_generation: 1,
             },
             "up" => InputEvent::LeftUp {
                 x,
                 y: 100,
                 width: 624,
                 height: 361,
+                geometry_generation: 1,
             },
             _ => InputEvent::Move {
                 x,
                 y: 100,
                 width: 624,
                 height: 361,
+                geometry_generation: 1,
             },
         }
     }
@@ -3545,6 +3969,212 @@ mod tests {
         assert_eq!(map_point(view, 999, 999, 624, 361), None);
     }
 
+    fn geometry_for_test(
+        generation: u64,
+        request_generation: u64,
+        width: u32,
+        height: u32,
+    ) -> SourceGeometry {
+        SourceGeometry {
+            generation,
+            physical_width: width,
+            physical_height: height,
+            actual_dpi: 96,
+            applied_viewport_request_generation: request_generation,
+            requested_client_dpi: 96,
+            constrained: false,
+            dpi_mismatch: false,
+            pending_frame: false,
+            detail: String::new(),
+        }
+    }
+    fn viewport_for_test(
+        request_generation: u64,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> ViewportSpec {
+        ViewportSpec {
+            physical_width: width,
+            physical_height: height,
+            client_dpi: dpi,
+            request_generation,
+        }
+    }
+    fn image_for_geometry(geometry: SourceGeometry) -> Frame {
+        let mut response = response_for_test(ResponseKind::Update, 1);
+        response.width = geometry.physical_width;
+        response.height = geometry.physical_height;
+        response.geometry = Some(geometry);
+        Frame {
+            response,
+            bgra: vec![],
+            received: Instant::now(),
+            round_trip_ms: 0.0,
+        }
+    }
+    #[test]
+    fn initial_viewer_prefers_same_app_dips_at_96_and_192_dpi() {
+        for dpi in [96, 144, 192] {
+            let [width, height] = initial_client_size(dpi, None);
+            assert_eq!(
+                viewport_dimensions(width, height, dpi),
+                Some((scale_dip(800, dpi) as u32, scale_dip(500, dpi) as u32))
+            );
+        }
+        assert_eq!(initial_client_size(192, None), [1600, 1108]);
+    }
+    #[test]
+    fn fixed_content_scale_keeps_800x500_pixels_on_a_200_percent_monitor() {
+        let [width, height] = initial_client_size(192, Some(100));
+        assert_eq!([width, height], [800, 608]);
+        let spec = next_viewport(None, width, height, 192, Some(100)).unwrap();
+        assert_eq!(spec, viewport_for_test(1, 800, 500, 96));
+        assert!(next_viewport(Some(spec), width, height, 192, Some(100)).is_none());
+        // Changing content scale at unchanged window size is a new layout request.
+        let follow_monitor = next_viewport(Some(spec), width, height, 192, None).unwrap();
+        assert_eq!(follow_monitor, viewport_for_test(2, 800, 500, 192));
+        let view = letterbox(width, height, 800, 500, 192).unwrap();
+        assert_eq!([view.x, view.y, view.width, view.height], [0, 0, 800, 500]);
+        assert_eq!(map_point(view, 799, 499, 800, 500), Some((799, 499)));
+        assert_eq!(map_point(view, 799, 500, 800, 500), None);
+    }
+    #[test]
+    fn initial_outer_size_fits_work_area_including_negative_monitor_coordinates() {
+        let current = RECT {
+            left: -50,
+            top: 800,
+            right: 750,
+            bottom: 1400,
+        };
+        let work = RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1080,
+        };
+        let fitted = fit_initial_outer(current, work, [1626, 1200]).unwrap();
+        assert_eq!(
+            [fitted.left, fitted.top, fitted.right, fitted.bottom],
+            [-1626, 40, 0, 1080]
+        );
+        let small = fit_initial_outer(current, work, [900, 600]).unwrap();
+        assert_eq!(
+            [small.left, small.top, small.right, small.bottom],
+            [-900, 480, 0, 1080]
+        );
+        assert!(fit_initial_outer(current, RECT::default(), [900, 600]).is_none());
+    }
+
+    #[test]
+    fn dpi_viewport_uses_available_pixels_and_duplicate_size_does_not_feedback() {
+        let normal = next_viewport(None, 800, 654, 96, None).unwrap();
+        assert_eq!(normal, viewport_for_test(1, 800, 600, 96));
+        assert!(next_viewport(Some(normal), 800, 654, 96, None).is_none());
+        let larger_dpi = next_viewport(Some(normal), 1200, 981, 144, None).unwrap();
+        assert_eq!(larger_dpi, viewport_for_test(2, 1200, 900, 144));
+        // Both viewports describe exactly the same 800x600 DIPs.
+        assert_eq!(normal.physical_width * 144, larger_dpi.physical_width * 96);
+        assert_eq!(
+            normal.physical_height * 144,
+            larger_dpi.physical_height * 96
+        );
+        assert!(next_viewport(Some(larger_dpi), 1200, 981, 144, None).is_none());
+        assert!(next_viewport(Some(larger_dpi), 0, 0, 144, None).is_none());
+        let view = letterbox(1200, 981, 800, 600, 144).unwrap();
+        assert_eq!(
+            view,
+            ViewRect {
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 900
+            }
+        );
+        assert_eq!(map_point(view, 1199, 899, 800, 600), Some((799, 599)));
+        assert!(map_point(view, 1199, 900, 800, 600).is_none());
+    }
+    #[test]
+    fn geometry_metadata_never_relabels_old_pixels_even_after_size_aba() {
+        let old = image_for_geometry(geometry_for_test(1, 1, 800, 600));
+        let expected = viewport_for_test(2, 800, 600, 96);
+        let mut metadata = geometry_for_test(3, 2, 800, 600);
+        assert!(!geometry_ready(&old, Some(&metadata), Some(&expected)));
+        metadata.pending_frame = true;
+        let fresh = image_for_geometry(geometry_for_test(3, 2, 800, 600));
+        assert!(!geometry_ready(&fresh, Some(&metadata), Some(&expected)));
+        metadata.pending_frame = false;
+        assert!(geometry_ready(&fresh, Some(&metadata), Some(&expected)));
+        let superseded = viewport_for_test(3, 900, 700, 120);
+        assert!(!geometry_ready(&fresh, Some(&metadata), Some(&superseded)));
+        let mut constrained = metadata.clone();
+        constrained.constrained = true;
+        constrained.dpi_mismatch = true;
+        // Host constraints are explicit, not permanent pending or invented DPI.
+        assert!(geometry_ready(&fresh, Some(&constrained), Some(&expected)));
+    }
+    #[test]
+    fn rejected_viewport_releases_only_its_request_barrier_without_relabeling_pixels() {
+        let image = Arc::new(image_for_geometry(geometry_for_test(1, 1, 800, 600)));
+        let mut shared = Shared {
+            connected: true,
+            geometry: image.response.geometry.clone(),
+            frame: Some(image),
+            viewport: Some(viewport_for_test(2, 900, 700, 144)),
+            ..Shared::default()
+        };
+        assert!(shared.usable_frame().is_none());
+        assert!(!shared.reject_viewport(1));
+        assert!(shared.usable_frame().is_none());
+        assert!(shared.reject_viewport(2));
+        assert!(shared.usable_frame().is_some());
+        shared.geometry.as_mut().unwrap().generation = 3;
+        assert!(shared.usable_frame().is_none()); // Failed request never authorizes mismatched pixels.
+        shared.geometry.as_mut().unwrap().generation = 1;
+        shared.viewport = Some(viewport_for_test(3, 1000, 700, 144));
+        assert!(shared.usable_frame().is_none());
+    }
+
+    #[test]
+    fn live_resize_coalesces_only_unsent_viewport_after_input_cleanup() {
+        let mut queue = synchronized_queue();
+        let identity = test_identity();
+        assert!(queue.raw_key(raw_control(true), Some(identity), false));
+        push_test_event(&mut queue, pointer_event("down", 100));
+        push_test_event(&mut queue, InputEvent::CancelPointer);
+        queue.set_viewport(viewport_for_test(1, 800, 600, 96));
+        let epoch = queue.keyboard.epoch;
+        queue.set_viewport(viewport_for_test(2, 900, 700, 120));
+        assert_eq!(queue.keyboard.epoch, epoch);
+        let (reset, _, _) = queue.next_request(None);
+        assert_eq!(reset, vec![InputEvent::KeyboardReset { epoch }]);
+        let (cancel, _, _) = queue.next_request(None);
+        assert_eq!(cancel, vec![InputEvent::CancelPointer]);
+        let (viewport, _, _) = queue.next_request(None);
+        assert_eq!(
+            viewport,
+            vec![InputEvent::Viewport {
+                spec: viewport_for_test(2, 900, 700, 120)
+            }]
+        );
+        assert!(queue.latest_viewport.is_none());
+        assert!(queue.viewport_waiting);
+    }
+    #[test]
+    fn same_size_new_generation_drops_old_pointer_but_preserves_release() {
+        let mut queue = InputQueue::default();
+        let mut current = test_identity();
+        current.geometry_generation += 1;
+        push_test_event(&mut queue, pointer_event("down", 100));
+        let (events, _, dropped) = queue.next_request(Some(current));
+        assert!(events.is_empty());
+        assert_eq!(dropped, 1);
+        push_test_event(&mut queue, pointer_event("up", 100));
+        let (events, _, dropped) = queue.next_request(Some(current));
+        assert_eq!(events, vec![pointer_event("up", 100)]);
+        assert_eq!(dropped, 0);
+    }
+
     fn response_for_test(kind: ResponseKind, seq: u64) -> Response {
         Response {
             kind,
@@ -3563,6 +4193,7 @@ mod tests {
                 pressed: vec![],
             },
             host_timing: None,
+            geometry: None,
             cursor: None,
             caret: None,
             text_style: None,
@@ -3655,7 +4286,9 @@ mod tests {
         let mut response = response_for_test(ResponseKind::Update, 1);
         response.width = 1;
         response.height = 1;
+        response.geometry = Some(geometry_for_test(1, 1, 1, 1));
         let mut state = Shared {
+            geometry: response.geometry.clone(),
             connected: true,
             frame: Some(Arc::new(Frame {
                 response,

@@ -11,7 +11,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v7";
+const PROTOCOL: &str = "anyremote-app-demo-v8";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -23,15 +23,22 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
+    /// Native window layout request; independent from keyboard epochs. The
+    /// client sends it alone after cancelling old input and keeps only latest.
+    Viewport {
+        spec: ViewportSpec,
+    },
     /// A real button transition. The matching up is sent separately, so native
     /// pressed/drag states exist for the duration of the user's gesture.
     LeftDown {
+        geometry_generation: u64,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
     },
     LeftUp {
+        geometry_generation: u64,
         x: u32,
         y: u32,
         width: u32,
@@ -41,6 +48,7 @@ pub enum InputEvent {
     CancelPointer,
     /// Latest pointer position in the displayed client image; no button state.
     Move {
+        geometry_generation: u64,
         x: u32,
         y: u32,
         width: u32,
@@ -48,6 +56,7 @@ pub enum InputEvent {
     },
     /// Atomic click convenience for scripted exercises; the GUI uses down/up.
     Click {
+        geometry_generation: u64,
         x: u32,
         y: u32,
         width: u32,
@@ -77,6 +86,32 @@ pub enum InputEvent {
     Text {
         utf16: u16,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ViewportSpec {
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub client_dpi: u32,
+    pub request_generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceGeometry {
+    pub generation: u64,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub actual_dpi: u32,
+    pub applied_viewport_request_generation: u64,
+    pub requested_client_dpi: u32,
+    pub constrained: bool,
+    pub dpi_mismatch: bool,
+    /// Native layout was observed, but no surface from its new capture epoch
+    /// has passed the geometry checks yet. Old pixels cannot authorize input.
+    pub pending_frame: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -128,6 +163,7 @@ pub fn validate_key_identity(key: KeyIdentity) -> io::Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct Response {
     pub kind: ResponseKind,
+    pub geometry: Option<SourceGeometry>,
     pub seq: u64,
     pub frame_id: u64,
     pub width: u32,
@@ -313,30 +349,47 @@ fn validate_request(request: &Request) -> io::Result<()> {
     }
     for event in &request.events {
         match event {
+            InputEvent::Viewport { spec } => {
+                if request.events.len() != 1
+                    || spec.request_generation == 0
+                    || spec.physical_width == 0
+                    || spec.physical_height == 0
+                    || spec.physical_width > 16384
+                    || spec.physical_height > 16384
+                    || !(48..=768).contains(&spec.client_dpi)
+                {
+                    return Err(invalid("Viewport must be one bounded standalone event"));
+                }
+            }
             InputEvent::Click {
                 x,
                 y,
                 width,
                 height,
+                geometry_generation,
             }
             | InputEvent::Move {
                 x,
                 y,
                 width,
                 height,
+                geometry_generation,
             }
             | InputEvent::LeftDown {
                 x,
                 y,
                 width,
                 height,
+                geometry_generation,
             }
             | InputEvent::LeftUp {
                 x,
                 y,
                 width,
                 height,
-            } if *width == 0
+                geometry_generation,
+            } if *geometry_generation == 0
+                || *width == 0
                 || *height == 0
                 || *width > MAX_DIMENSION
                 || *height > MAX_DIMENSION
@@ -381,6 +434,28 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
 }
 
 fn frame_size(response: &Response) -> io::Result<usize> {
+    if let Some(geometry) = &response.geometry {
+        if geometry.generation == 0
+            || geometry.physical_width == 0
+            || geometry.physical_height == 0
+            || geometry.physical_width > 16384
+            || geometry.physical_height > 16384
+            || !(48..=768).contains(&geometry.actual_dpi)
+            || !(48..=768).contains(&geometry.requested_client_dpi)
+            || geometry.detail.len() > 1024
+        {
+            return Err(invalid("Source geometry is outside supported bounds"));
+        }
+        if response.width != 0
+            && (geometry.pending_frame
+                || response.width != geometry.physical_width
+                || response.height != geometry.physical_height)
+        {
+            return Err(invalid(
+                "Pixel frame does not match its confirmed source geometry",
+            ));
+        }
+    }
     if response.keyboard_state.pressed.len() > MAX_PRESSED_KEYS {
         return Err(invalid("Too many owned keyboard keys"));
     }
@@ -455,6 +530,7 @@ mod tests {
     fn response() -> Response {
         Response {
             kind: ResponseKind::Update,
+            geometry: None,
             seq: 4,
             frame_id: 9,
             width: 2,
@@ -488,6 +564,7 @@ mod tests {
             seq: 4,
             events: vec![
                 InputEvent::Click {
+                    geometry_generation: 1,
                     x: 1,
                     y: 0,
                     width: 2,
@@ -615,6 +692,7 @@ mod tests {
             let request = Request {
                 seq: 0,
                 events: vec![InputEvent::Click {
+                    geometry_generation: 1,
                     x,
                     y,
                     width,
@@ -632,6 +710,7 @@ mod tests {
         let request = Request {
             seq: 15,
             events: vec![InputEvent::Move {
+                geometry_generation: 1,
                 x: 20,
                 y: 10,
                 width: 640,
@@ -668,6 +747,7 @@ mod tests {
             &Request {
                 seq: 0,
                 events: vec![InputEvent::Move {
+                    geometry_generation: 1,
                     x: 2,
                     y: 0,
                     width: 2,
@@ -716,18 +796,21 @@ mod tests {
     fn button_transitions_and_cancellation_preserve_order_across_messages() {
         let events = [
             InputEvent::LeftDown {
+                geometry_generation: 1,
                 x: 30,
                 y: 10,
                 width: 640,
                 height: 400,
             },
             InputEvent::Move {
+                geometry_generation: 1,
                 x: 70,
                 y: 10,
                 width: 640,
                 height: 400,
             },
             InputEvent::LeftUp {
+                geometry_generation: 1,
                 x: 70,
                 y: 10,
                 width: 640,
@@ -963,5 +1046,116 @@ mod tests {
             extended: false,
             ..raw_key()
         }));
+    }
+    fn source_geometry() -> SourceGeometry {
+        SourceGeometry {
+            generation: 9,
+            physical_width: 2,
+            physical_height: 1,
+            actual_dpi: 96,
+            applied_viewport_request_generation: 3,
+            requested_client_dpi: 144,
+            constrained: false,
+            dpi_mismatch: true,
+            pending_frame: false,
+            detail: "existing source DPI retained".into(),
+        }
+    }
+    #[test]
+    fn viewport_is_bounded_and_independent_from_keyboard_batches() {
+        let spec = ViewportSpec {
+            physical_width: 1600,
+            physical_height: 900,
+            client_dpi: 144,
+            request_generation: 3,
+        };
+        let request = Request {
+            seq: 7,
+            events: vec![InputEvent::Viewport { spec }],
+        };
+        let mut bytes = vec![];
+        write_request(&mut bytes, &request).unwrap();
+        assert_eq!(read_request(&mut Cursor::new(bytes)).unwrap(), request);
+        for invalid_spec in [
+            ViewportSpec {
+                client_dpi: 0,
+                ..spec
+            },
+            ViewportSpec {
+                physical_width: 16385,
+                ..spec
+            },
+            ViewportSpec {
+                physical_height: 0,
+                ..spec
+            },
+            ViewportSpec {
+                request_generation: 0,
+                ..spec
+            },
+        ] {
+            assert!(
+                write_request(
+                    &mut vec![],
+                    &Request {
+                        seq: 8,
+                        events: vec![InputEvent::Viewport { spec: invalid_spec }]
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            write_request(
+                &mut vec![],
+                &Request {
+                    seq: 9,
+                    events: vec![
+                        InputEvent::Viewport { spec },
+                        InputEvent::KeyboardReset { epoch: 1 }
+                    ]
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            write_request(
+                &mut vec![],
+                &Request {
+                    seq: 10,
+                    events: vec![InputEvent::Move {
+                        geometry_generation: 0,
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 1
+                    }]
+                }
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn pending_or_mismatched_source_geometry_cannot_label_pixel_frames() {
+        let mut response = response();
+        response.geometry = Some(source_geometry());
+        let mut bytes = vec![];
+        write_response(&mut bytes, &response, &[0; 8]).unwrap();
+        assert_eq!(read_response(&mut Cursor::new(bytes)).unwrap().0, response);
+        response.geometry.as_mut().unwrap().pending_frame = true;
+        assert!(write_response(&mut vec![], &response, &[0; 8]).is_err());
+        response.width = 0;
+        response.height = 0;
+        write_response(&mut vec![], &response, &[]).unwrap();
+        response.geometry.as_mut().unwrap().pending_frame = false;
+        response.width = 1;
+        response.height = 2;
+        assert!(write_response(&mut vec![], &response, &[0; 8]).is_err());
+        response.width = 0;
+        response.height = 0;
+        response.geometry.as_mut().unwrap().physical_width = 4096;
+        // Honest native metadata may exceed the capture limit before adaptation;
+        // it never authorizes an oversized pixel allocation.
+        write_response(&mut vec![], &response, &[]).unwrap();
     }
 }

@@ -1,4 +1,5 @@
-//! Passive RDS provider: COM lifecycle observation only, with no connections.
+//! Default: passive RDS COM lifecycle observer. The explicit lab-connection
+//! feature adds an administrator-triggered, disposable-VM connection probe.
 //!
 //! All interface pointers use the SDK vtable types. Raw entry points are needed
 //! because the generated implementation helpers cannot clear failed out-params.
@@ -51,6 +52,12 @@ static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 static LOG_EVENTS: Mutex<u64> = Mutex::new(0);
+static LOG_FILE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+#[cfg(test)]
+static TEST_OBJECT_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(feature = "lab-connection")]
+mod lab_connection;
 
 #[derive(Serialize)]
 struct Event {
@@ -100,9 +107,6 @@ fn log_event(callback: &'static str, object_id: u64, session_id: Option<u32>, va
         if *events >= MAX_LOG_EVENTS {
             return;
         }
-        let Some(path) = module_log_path() else {
-            return;
-        };
         let event = Event {
             callback,
             object_id,
@@ -118,7 +122,18 @@ fn log_event(callback: &'static str, object_id: u64, session_id: Option<u32>, va
             return;
         };
         data.push(b'\n');
-        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        // Retain the service-opened handle: connection callbacks may run under
+        // RPC impersonation and cannot reopen the service-owned log directory.
+        let Some(mut file) = LOG_FILE
+            .get_or_init(|| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(module_log_path()?)
+                    .ok()
+            })
+            .as_ref()
+        else {
             return;
         };
         let Ok(metadata) = file.metadata() else {
@@ -650,7 +665,12 @@ unsafe extern "system" fn start_listen(this: *mut c_void, callback: *mut c_void)
         // Repeated StartListen replaces the retained reference without leaking.
         drop(previous);
         log_event("Listener.StartListen", listener.header.id, None, None);
-        // Deliberately no OnConnected, worker thread, socket, or new session.
+        #[cfg(feature = "lab-connection")]
+        unsafe {
+            lab_connection::start(this, listener.header.id);
+        }
+        // The default build remains passive. The lab feature additionally needs
+        // the dedicated VM name and an administrator-created trigger event.
         S_OK
     })
 }
@@ -661,6 +681,8 @@ unsafe extern "system" fn stop_listen(this: *mut c_void) -> HRESULT {
             return E_POINTER;
         }
         let listener = unsafe { &*this.cast::<Listener>() };
+        #[cfg(feature = "lab-connection")]
+        lab_connection::stop(listener.header.id);
         let previous = listener
             .callback
             .lock()
@@ -771,6 +793,7 @@ mod tests {
 
     #[test]
     fn abi_lifetime_out_parameters_and_passive_listener() {
+        let _guard = TEST_OBJECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             assert_eq!(DllCanUnloadNow(), S_OK);
             let mut raw = ptr::dangling_mut::<c_void>();

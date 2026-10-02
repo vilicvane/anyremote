@@ -10,7 +10,11 @@ param(
     [string] $RecoverManifest,
     [switch] $UserConfirmedSequence,
     [switch] $AllowTermServiceRestart,
-    [switch] $LabSuppressUmRdpServiceRestart
+    [switch] $LabSuppressUmRdpServiceRestart,
+    [switch] $LabConnectionSequence,
+    [switch] $LabSessionHandoff,
+    [switch] $LabAuthenticate,
+    [switch] $LabInteractiveDemo
 )
 
 # This script is prepared for a separately confirmed experiment. It does not
@@ -21,7 +25,10 @@ param(
 # dependent in the fixed disposable guest and restores its saved startup type.
 # If this process is forcibly terminated, finally cannot run. Use the protected
 # Recover-RdsProviderProbe.ps1 within the user-confirmed recovery sequence.
-# No RDP-Tcp settings, credentials, connections, sessions, or drivers are created.
+# The default probe creates no connections or sessions. LabConnectionSequence
+# additionally permits one lab connection with the feature DLL. LabAuthenticate
+# permits the protected test account credential; LabInteractiveDemo waits for an
+# explicit stop event, with a one-hour safety deadline. No driver is installed here.
 # WTSCreateListener is specifically for RDP; it is intentionally not used here.
 # References:
 # https://learn.microsoft.com/windows/win32/termserv/registering-the-custom-protocol
@@ -698,6 +705,44 @@ param([switch] $UserConfirmedSequence, [switch] $AllowTermServiceRestart)
 $failure = $null
 $cleanupErrors = @()
 $observedHost = $null
+$connectionTrigger = [IntPtr]::Zero
+$connectionDone = [IntPtr]::Zero
+$displayReady = [IntPtr]::Zero
+$authentication = [IntPtr]::Zero
+$demoStop = [IntPtr]::Zero
+$handoffAttempted = $false
+$originalSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+if ($LabSessionHandoff -and (-not $LabConnectionSequence -or $env:COMPUTERNAME -cne 'ANYREMOTE-LAB')) { throw 'Handoff requires the fixed VM connection experiment' }
+if ($LabAuthenticate -and (-not $LabConnectionSequence -or $LabSessionHandoff -or $env:COMPUTERNAME -cne 'ANYREMOTE-LAB')) { throw 'Authentication requires the fixed VM connection experiment without manual handoff' }
+if ($LabInteractiveDemo -and -not $LabAuthenticate) {throw 'Interactive demo requires lab authentication'}
+if ($LabConnectionSequence) {
+    Assert-LabServiceScope
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class AnyRemoteConnectionEvents {
+    [StructLayout(LayoutKind.Sequential)] struct SA {public int Length;public IntPtr Descriptor;public int Inherit;}
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s,uint r,out IntPtr p,out uint n);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateEventW(ref SA sa,bool manual,bool initial,string name);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr h,uint ms);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] public static extern bool SetEvent(IntPtr h);
+    [DllImport("wtsapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool WTSConnectSessionW(uint source,uint target,string password,bool wait);
+    public static IntPtr Create(string name,bool manual,bool initial) {
+        IntPtr p;uint n;if(!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;NS)",1,out p,out n))throw new Win32Exception();
+        try {var sa=new SA {Length=Marshal.SizeOf(typeof(SA)),Descriptor=p};var h=CreateEventW(ref sa,manual,initial,name);int e=Marshal.GetLastWin32Error();if(h==IntPtr.Zero)throw new Win32Exception(e);if(e==183){CloseHandle(h);throw new InvalidOperationException("Experiment event already exists");}return h;}finally{LocalFree(p);}
+    }
+}
+'@
+    $connectionDone = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsDone-v10',$true,$false)
+    try { $connectionTrigger = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsConnect-v10',$false,$false) }
+    catch { [void][AnyRemoteConnectionEvents]::CloseHandle($connectionDone); throw }
+    if ($LabSessionHandoff) { $displayReady = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsDisplayReady-v11',$true,$false) }
+    if ($LabAuthenticate) { $authentication = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsAuthenticate-v11',$true,$true) }
+    if ($LabInteractiveDemo) { $demoStop = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsDemoStop-v11',$true,$false) }
+}
 try {
     if ($PSCmdlet.ParameterSetName -eq 'Probe') {
         foreach ($path in @($script:ClsidKey, $script:ListenerKey)) {
@@ -723,15 +768,51 @@ try {
         $script:Manifest.activation_restart_attempted = $true
         Save-Manifest
         $observedHost = Restart-ProbeTermService 'activate_probe'
-        Write-Evidence 'observation_begin' @{ termservice_host_pid = $observedHost.ProcessId; seconds = 60 }
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        while ($timer.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 500 }
+        Write-Evidence 'observation_begin' @{ termservice_host_pid = $observedHost.ProcessId; connection_sequence = [bool]$LabConnectionSequence }
+        if ($LabConnectionSequence) {
+            if ($LabAuthenticate) { $handoffAttempted = $true }
+            if (-not [AnyRemoteConnectionEvents]::SetEvent($connectionTrigger)) {throw 'Connection trigger failed'}
+            if ($LabSessionHandoff) {
+                if ([AnyRemoteConnectionEvents]::WaitForSingleObject($displayReady,15000) -ne 0) {throw 'Remote display did not become ready'}
+                $events = @(Get-Content (Join-Path $script:Stage "logs/provider-events-$($observedHost.ProcessId).jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+                $ready = @($events | Where-Object callback -eq 'Display1.OnDriverLoad')
+                if ($ready.Count -ne 1) {throw 'Expected exactly one remote display session'}
+                $remoteSession = [uint32]$ready[0].session_id
+                $sessions = @([AnyRemoteRdsProbeNative]::Sessions())
+                $target = @($sessions | Where-Object Id -eq $remoteSession)
+                Write-Evidence 'handoff_begin' @{source=$originalSession;target=$remoteSession;sessions=$sessions}
+                # The service's pre-logon session may not yet appear in WTS enumeration.
+                # Its ID came from our sole connection's successful driver callback.
+                if ($target.Count -gt 1 -or ($target.Count -eq 1 -and $target[0].HasUser) -or $remoteSession -eq $originalSession -or $remoteSession -eq 0) {throw 'Unexpected handoff target'}
+                $handoffAttempted = $true
+                if (-not [AnyRemoteConnectionEvents]::WTSConnectSessionW($originalSession,$remoteSession,'',$true)) {throw [ComponentModel.Win32Exception]::new()}
+                Write-Evidence 'handoff_complete' @{source=$originalSession;target=$remoteSession;console=[AnyRemoteRdsProbeNative]::WTSGetActiveConsoleSessionId();sessions=@([AnyRemoteRdsProbeNative]::Sessions())}
+            }
+            $waitResult = [AnyRemoteConnectionEvents]::WaitForSingleObject($connectionDone,$(if($LabInteractiveDemo){3615000}else{45000}))
+            Write-Evidence 'connection_probe_wait' @{ result = $waitResult; completion_observed = ($waitResult -eq 0) }
+        } else {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($timer.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 500 }
+        }
         Write-Evidence 'observation_complete' (Remember-ServiceHost)
     }
 } catch {
     $failure = $_.Exception.ToString()
     Write-Evidence 'probe_error' @{ error = $failure }
 } finally {
+    if ($handoffAttempted) {
+        try {
+            $console = [AnyRemoteRdsProbeNative]::WTSGetActiveConsoleSessionId()
+            if ($console -eq [uint32]::MaxValue) {throw 'No console session available for restoration'}
+            if ($console -ne $originalSession -and -not [AnyRemoteConnectionEvents]::WTSConnectSessionW($originalSession,$console,'',$true)) {throw [ComponentModel.Win32Exception]::new()}
+            Write-Evidence 'handoff_console_restored' @{source=$originalSession;console=[AnyRemoteRdsProbeNative]::WTSGetActiveConsoleSessionId();sessions=@([AnyRemoteRdsProbeNative]::Sessions())}
+        } catch { $cleanupErrors += $_.Exception.ToString() }
+    }
+    if ($displayReady -ne [IntPtr]::Zero) { [void][AnyRemoteConnectionEvents]::CloseHandle($displayReady) }
+    if ($demoStop -ne [IntPtr]::Zero) { [void][AnyRemoteConnectionEvents]::CloseHandle($demoStop) }
+    if ($authentication -ne [IntPtr]::Zero) { [void][AnyRemoteConnectionEvents]::CloseHandle($authentication) }
+    if ($connectionTrigger -ne [IntPtr]::Zero) { [void][AnyRemoteConnectionEvents]::CloseHandle($connectionTrigger) }
+    if ($connectionDone -ne [IntPtr]::Zero) { [void][AnyRemoteConnectionEvents]::CloseHandle($connectionDone) }
     try { Remove-OwnedRegistration } catch { $cleanupErrors += $_.Exception.ToString() }
     # A failed manifest save can precede the recorded activation flag even when
     # TermService has loaded the registration. Explicit recovery must unload it.

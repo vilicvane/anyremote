@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -107,6 +107,7 @@ impl Drop for StopEvent {
 
 thread_local! {
     static WATCH_SIGNAL: RefCell<Option<Arc<Signal>>> = const { RefCell::new(None) };
+    static WATCH_GEOMETRY: RefCell<Option<(usize, Arc<AtomicU64>)>> = const { RefCell::new(None) };
 }
 
 fn notify_context() {
@@ -121,13 +122,23 @@ fn notify_context() {
 
 unsafe extern "system" fn win_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
-    _object: i32,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
     _child: i32,
     _thread: u32,
     _time_ms: u32,
 ) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE && object == OBJID_WINDOW.0 {
+        let _ = WATCH_GEOMETRY.try_with(|slot| {
+            if let Ok(value) = slot.try_borrow()
+                && let Some((target, revision)) = value.as_ref()
+                && *target == hwnd.0 as usize
+            {
+                revision.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+    }
     notify_context();
 }
 
@@ -266,6 +277,7 @@ pub struct DesktopWatch {
     stop: Arc<StopEvent>,
     thread: Option<JoinHandle<()>>,
     alive: Arc<AtomicBool>,
+    geometry_revision: Arc<AtomicU64>,
 }
 
 struct ObserverHealth(Arc<AtomicBool>);
@@ -277,6 +289,12 @@ impl Drop for ObserverHealth {
 
 impl DesktopWatch {
     pub fn start(signal: Arc<Signal>) -> Result<Self> {
+        Self::start_for_target(signal, HWND::default())
+    }
+    pub fn start_for_target(signal: Arc<Signal>, target: HWND) -> Result<Self> {
+        let target = target.0 as usize;
+        let geometry_revision = Arc::new(AtomicU64::new(1));
+        let thread_revision = geometry_revision.clone();
         let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }?));
         let thread_stop = stop.clone();
         let alive = Arc::new(AtomicBool::new(false));
@@ -287,6 +305,7 @@ impl DesktopWatch {
             .spawn(move || {
                 let health = ObserverHealth(thread_alive.clone());
                 WATCH_SIGNAL.with(|slot| slot.replace(Some(signal.clone())));
+                WATCH_GEOMETRY.with(|slot| slot.replace(Some((target, thread_revision))));
                 let registration = match Registration::create() {
                     Ok(registration) => registration,
                     Err(error) => {
@@ -335,6 +354,7 @@ impl DesktopWatch {
                 drop(health);
                 drop(registration);
                 WATCH_SIGNAL.with(|slot| slot.replace(None));
+                WATCH_GEOMETRY.with(|slot| slot.replace(None));
                 signal.notify(CLOSED);
             })
             .context("start desktop event observer thread")?;
@@ -344,6 +364,7 @@ impl DesktopWatch {
                 stop,
                 thread: Some(thread),
                 alive,
+                geometry_revision,
             }),
             result => {
                 unsafe {
@@ -360,6 +381,11 @@ impl DesktopWatch {
                 )
             }
         }
+    }
+    /// Counts every delivered target window geometry event, even when several
+    /// notifications coalesce into one wake or the rectangle changes A-B-A.
+    pub fn geometry_revision(&self) -> Arc<AtomicU64> {
+        self.geometry_revision.clone()
     }
 
     pub fn health(&self) -> Arc<AtomicBool> {
@@ -410,5 +436,55 @@ mod tests {
         assert_eq!(signal.wait(Some(Instant::now())), 0);
         signal.notify(CLOSED);
         assert_eq!(signal.wait(Some(Instant::now())), CLOSED);
+    }
+    #[test]
+    fn coalesced_target_events_retain_each_geometry_revision_but_ignore_caret_motion() {
+        let signal = Signal::new();
+        let revision = Arc::new(AtomicU64::new(4));
+        WATCH_SIGNAL.with(|slot| slot.replace(Some(signal.clone())));
+        WATCH_GEOMETRY.with(|slot| slot.replace(Some((123, revision.clone()))));
+        unsafe {
+            win_event(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_LOCATIONCHANGE,
+                HWND(123usize as *mut _),
+                OBJID_WINDOW.0,
+                0,
+                0,
+                0,
+            );
+            win_event(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_LOCATIONCHANGE,
+                HWND(123usize as *mut _),
+                OBJID_WINDOW.0,
+                0,
+                0,
+                0,
+            );
+            win_event(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_LOCATIONCHANGE,
+                HWND(123usize as *mut _),
+                OBJID_CARET.0,
+                0,
+                0,
+                0,
+            );
+            win_event(
+                HWINEVENTHOOK::default(),
+                EVENT_OBJECT_LOCATIONCHANGE,
+                HWND(456usize as *mut _),
+                OBJID_WINDOW.0,
+                0,
+                0,
+                0,
+            );
+        }
+        assert_eq!(revision.load(Ordering::Acquire), 6);
+        assert_eq!(signal.wait(None), CONTEXT);
+        assert_eq!(signal.wait(Some(Instant::now())), 0);
+        WATCH_SIGNAL.with(|slot| slot.replace(None));
+        WATCH_GEOMETRY.with(|slot| slot.replace(None));
     }
 }

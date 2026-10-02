@@ -4,7 +4,7 @@
 
 RDP 兼容性目标是最终产品保留用户使用 RDP 的能力，允许通过交接或交替使用实现共存，不要求 RDP 与 AnyRemote 同时控制会话。具体交接和恢复行为仍需实测。
 
-当前实测、证据与方案判断见 [Windows 预研记录](docs/windows-prestudy.md)。已实现 Rust 单 APP 客户端的最小交互闭环；跨机器网络传输和完整会话接管仍待实现。
+当前实测、证据与方案判断见 [Windows 预研记录](docs/windows-prestudy.md)。已实现 Rust 单 APP 客户端，并在 Windows 11 Pro build 26300 用自定义 provider + remote IDD 接管原会话，验证锁屏接入、交互和正常断开后的本机恢复。跨机器网络传输及完整产品生命周期仍待实现。
 
 ## 单 APP 客户端演示
 
@@ -30,17 +30,25 @@ RDP 兼容性目标是最终产品保留用户使用 RDP 的能力，允许通�
 
 随后通过真实 GUI 的文字队列完成 10 轮验证：从提交入口到完整字形所在画面完成 BitBlt，中位数 **38.94 ms**、p95 **55.94 ms**，每轮均有完整像素证据且没有诊断丢失。自动工具走同一 Unicode 提交路径，但没有操作真实 IME 候选栏；BitBlt 返回也不代表显示器已完成扫描输出。[GUI 绘制测量](artifacts/app-demo-20261001-07/latency-gui-final/latency.json)
 
-当前仍传输原始 BGRA，未接入视频编码器；Hyper-V Socket 仅用于本机 VM 验证，无需 VM 网卡，也不使用 RDP。客户端和客机端都使用普通用户令牌。输入按固定 PID/HWND、窗口尺寸、前台和遮挡情况校验，锁屏或安全桌面期间明确暂停。持键或按住鼠标时保留存活检测和超时释放；空闲时没有这个周期心跳。
+当前仍传输原始 BGRA，未接入视频编码器；Hyper-V Socket 仅用于本机 VM 验证，无需 VM 网卡，也不使用 RDP。客户端和客机端都使用普通用户令牌。输入按固定 PID/HWND、画面几何代际、实际窗口尺寸、前台和遮挡情况校验，锁屏或安全桌面期间明确暂停。持键或按住鼠标时保留存活检测和超时释放；空闲时没有这个周期心跳。
 
-源窗口部分移出屏幕后，WGC 可捕获的像素可能超出系统鼠标可达区域。v7 已验证在显式点击时最小平移同一窗口、完成原生 Clear 操作，并在断连后恢复位置；源 PID/HWND 不变。窗口尺寸、DPI 和虚拟显示器的后续方案见 [位置与 DPI 研究](docs/window-placement-dpi.md)。
+源窗口部分移出屏幕后，WGC 可捕获的像素可能超出系统鼠标可达区域。v7 已验证在显式点击时最小平移同一窗口、完成原生 Clear 操作，并在断连后恢复位置；源 PID/HWND 不变。v8 已实现视口尺寸适配：客户端报告可用物理尺寸和 DPI，主机按实际窗口 DPI 换算客户区，遵守 APP 尺寸约束与工作区，并在断连后有条件恢复。每次布局建立新的画面几何代际，必须收到匹配的新图才能继续指针输入；尺寸 A→B→A 也会拒绝旧坐标。
+
+视口请求 144 DPI、远端实际仍为 96 DPI 时，主机只调整对应的 DIP 空间范围并回报 `dpi_mismatch`，由客户端缩放图像。已有匹配 DPI 的显示器时可尝试移动原生窗口，由 Windows 和 APP 处理真实 DPI 变化；实现不更改全局缩放，也不伪造 DPI 消息。v8 已在 VM 同一实例验证尺寸约束、旧坐标拒绝、原生字体随真实 96→120→96 DPI 重建、普通与最大化状态恢复，以及断开时保留本机新调整。任意 DPI、多显示器及第三方 APP 兼容性尚未全部验证。实测、恢复边界及必要超时见 [位置与 DPI 研究](docs/window-placement-dpi.md)。
 
 服务入口：`anyremote-app-host --hwnd ... --pid ... --service ... --token-file ... --out ...`；客户端入口：`anyremote-app-client --vm ... --service ... --token-file ... --out ...`。会话 token 不写入日志。`scripts/Set-LabAppChannel.ps1` 登记专用 Hyper-V Socket GUID，结束全部演示后可在提权 PowerShell 中使用 `-Mode Remove` 清理；该脚本不更改 RDP 配置。
+
+2026-10-02 的虚拟显示器实验验证了真实 144/192 DPI：在 VM 临时安装签名 IDD，通过 Rust 工具动态创建 3840×2160 扩展屏；同一个 APP 从原屏 96 DPI 移入后，字体 EM 从 19 像素重绘为 29/38 像素，客户端收到原生 1200×750 / 1600×1000 图像。原屏始终保持 1024×768、96 DPI。修复了跨屏恢复时高 DPI 最小尺寸阻止返回原屏的问题，普通和最大化状态恢复均通过。显示器移除后的系统重排、重建后的编号/模式变化仍需纳入产品生命周期管理；驱动及临时证书已从 VM 清理。[实验结果与限制](docs/window-placement-dpi.md#v9-虚拟显示器实测2026-10-02)
 
 [UAC 控制实验](docs/uac-control.md) 已在宿主机和 Windows 11 Pro 客机验证临时 SYSTEM 服务、同会话 Winlogon 助手、真实提示捕获、详情展开、Escape 取消，以及批准固定诊断程序后实际以高完整性运行。宿主机 UAC 会打断用户桌面，须事先说明并确认操作时机；已获授权的 VM 实验批次内，客机 UAC 可按已确认范围自主执行，无须逐次重新请求许可。
 
 [锁屏输入实验](docs/lock-input.md) 已完成完整补测：三组锁屏 F24 均未抵达原 APP，SendInput 返回依次为 2、0、0；锁屏前后四组均有回执和像素确认。锁屏采集继续，但普通用户进程的全局输入路径不满足本机锁屏操控原 APP 的要求。
 
-后续优先普通 Windows 10/11 的非 RDP 方案。自定义 Remote Desktop Protocol Provider 已在 **Windows 11 Pro build 26300** 客机通过真实 TermService 的 **StartListen 回调**验证：同一 DLL 的策略 A/B 实验中，RDP-Tcp 均保持禁用，允许全局远程连接后出现 StartListen，并持续约 **60.790 秒**后收到 StopListen。这是当前 build 的受控实测，不是所有 Windows 版本的支持保证；provider 仍是被动探针，连接认证、原会话接管、输入设备和显示路径尚未实现。[A/B 证据结论](artifacts/lab-validation-20261001-01/rds-policy-assessment.json)
+两条路径都已取得实测结果：普通虚拟屏完成自动 100%→150%→200% 原生 DPI 切换和撤屏后的窗口恢复；v11 自定义 provider + remote IDD 完成凭据验证、原 Session/PID/HWND 接管、单 APP 画面/鼠标/原始 Ctrl+A/文字交互，以及正常断开后的 console 恢复。锁屏接入后，经客户端 Clear 点击也实际到达原 APP。传输使用我们自己的 Hyper-V Socket 协议，没有使用 RDP wire protocol。[DPI 实验与限制](docs/window-placement-dpi.md#v10-自动缩放与恢复事务2026-10-02) · [v11 会话证据与边界](docs/windows-prestudy.md#v11-远程会话接管与最小客户端2026-10-02)
+
+在当前已准备好的 VM 和控制器上运行 `./scripts/Start-LabSessionClient.ps1`，会打开 **AnyRemote - Remote Session**，默认以 800×500 DIP 展示并将客户端所在显示器的 DPI 同步到 remote IDD。宿主机 200% 时，远端同一 APP 原生绘制 1600×1000；传回图像按 1:1 显示。`-ContentScalePercent 100` 可显式测试 100%，`-ValidationProbe` 在同一连接内自动验证多次 DPI 切换、文字与旧坐标拒绝。v12 已核对真实 96/144/192 DPI、原生字体重建和正常断开后的窗口/DPI 精确恢复。[v12 实测](docs/window-placement-dpi.md#v12-客户端同步远程会话-dpi2026-10-02)
+
+关闭客户端触发会话接回和配置恢复；一次实验最长一小时。此版本仍使用固定测试账号和已启动的 APP helper。断开后会接回可交互 console，尚未实现原锁态恢复；会话路径上的 UAC、异常恢复、普通 Windows 版本覆盖和与 RDP 的交替使用需要后续验收。
 
 首批实验已完成。专用 Hyper-V VM 使用固定 4 GiB 内存、4 vCPU、无网络配置；客机取消与批准两轮 UAC 均通过，活跃提示期间未借助人手或 Hyper-V 输入。注册、模块和临时任务清理已核验，客机策略及依赖服务配置已恢复。该批次 VM 于 **10:19:12 UTC 确认状态为 Saved**，控制器于 **10:19:35 UTC 退出**；之后已恢复运行，用于上面的交互演示。主机 TermService 未改动。[首批状态与证据索引](artifacts/lab-validation-20261001-01/status.json)
 
@@ -63,7 +71,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 .\target\debug\anyremote-rds-probe.exe smoke --dll target\debug\anyremote_rds_provider.dll --out artifacts\rds-smoke-new
 ```
 
-`scripts/Invoke-RdsProviderProbe.ps1` 是系统加载实验工具，需要已授权的临时注册与 TermService 重启范围，并从已提权的控制台执行。本批真实验证在专用客机完成；DLL 只记录加载和监听回调，不创建连接。独立 COM 检查与真实 TermService 回调分别保存，不能把前者冒充系统实测。实验范围、恢复方式和结果见预研记录的“Rust 加载探针”。
+`scripts/Invoke-RdsProviderProbe.ps1` 是系统加载实验工具，需要已授权的临时注册与 TermService 重启范围，并从已提权的控制台执行。默认 DLL 仅观察生命周期；显式编译 `anyremote-rds-provider` 的 `lab-connection` feature，并在专用客机使用 `-LabConnectionSequence`，才启用一次受事件控制的连接序列。独立 COM 检查与真实 TermService 回调分别保存，不能把前者冒充系统实测。实验范围、恢复方式和结果见预研记录。
 
 从实际 Windows 用户桌面的 PowerShell 执行以下实验。某些代理运行环境使用独立桌面，结果不能代替真实用户桌面；先检查 `doctor` 的 `thread_desktop`、`input_desktop`、Session ID 和 token。
 
@@ -112,6 +120,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ## 代码入口
 
 - `src/capture.rs`：WGC `CreateForWindow` → D3D11 → CPU BGRA，处理尺寸改变与资源释放。
+- `src/bin/app_host.rs` / `src/bin/app_client.rs`：事件驱动的单 APP 交互、原始键盘状态、IME 提交和视口请求。
+- `src/window_placement.rs` / `src/source_geometry.rs`：实际尺寸/DPI 适配、条件恢复与捕获代际校验。
+- `src/host_events.rs` / `src/host_pipeline.rs`：原生事件唤醒、有限 ACK 队列和只保留最新画面的队列。
 - `src/bin/fixture.rs`：原生 Win32 主窗口、owned popup、同 PID 的无 owner 遮挡窗口、画面校验标记。
 - `src/experiment.rs`：阶段实验、证据保存、输入确认、转换观察和测试实例清理。
 - `src/lock_input.rs`：锁屏输入试次、独立事件标记与像素确认、锁定/解锁状态机及累计输入预算。
@@ -121,7 +132,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 - `src/bin/uac.rs`：临时 SYSTEM 服务、Winlogon 助手、受保护证据目录及退出清理。
 - `src/secure_desktop.rs`：核验 consent 前台、读取 UIA、展开固定诊断目标详情并发送取消输入。
 - `src/desktop_capture.rs`：Desktop Duplication 与 GDI 诊断捕获、帧元数据及像素检查。
-- `crates/rds-provider/src/lib.rs`：自定义 RDS provider 的 COM Factory/Manager/Listener、受限回调日志，无连接创建。
+- `crates/rds-provider/src/lib.rs`：自定义 RDS provider 的 COM Factory/Manager/Listener、受限回调日志；`lab_connection.rs` 是默认关闭的客机连接实验。
 - `src/bin/rds_probe.rs`：在独立子进程中经真实 DLL ABI 检查接口、引用生命周期和日志，默认 15 秒超时。
 
 目前的 GPU → CPU 读回用于验证内容正确性，不能代表产品的零拷贝媒体路径或性能上限。

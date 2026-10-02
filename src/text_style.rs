@@ -14,7 +14,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
-        Graphics::Gdi::ClientToScreen,
+        Graphics::Gdi::{ClientToScreen, GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -319,7 +319,26 @@ fn read_style(automation: &IUIAutomation2, focus: Focus) -> Result<TextStyle> {
             .GetAttributeValue(UIA_BackgroundColorAttributeId)
             .ok()
             .and_then(|value| variant_color(&value));
-        let (dpi, scale) = physical_font_scale(HWND(focus.hwnd as *mut _))?;
+        let (mut dpi, scale) = physical_font_scale(HWND(focus.hwnd as *mut _))?;
+        // The standard Win32 EDIT proxy derives points from the screen DC's
+        // LOGPIXELSY, rounded to integral points. Its value already reflects a
+        // PMv2 control's enlarged HFONT. Undo that conversion with the same DC
+        // DPI; applying the monitor DPI again doubles the IME size at 200%.
+        // Other UIA providers retain their documented point-size conversion.
+        // Reference: dotnet/wpf WindowsEditBoxRange.GetFontSize.
+        if element.CurrentFrameworkId()? == "Win32"
+            && element
+                .CurrentClassName()?
+                .to_string()
+                .eq_ignore_ascii_case("Edit")
+        {
+            let dc = GetDC(None);
+            ensure!(!dc.0.is_null(), "EDIT font screen DC unavailable");
+            let screen_dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+            ReleaseDC(None, dc);
+            ensure!(screen_dpi > 0, "EDIT font screen DPI unavailable");
+            dpi = screen_dpi as u32;
+        }
         let em_height_px = points_to_physical_em(points, dpi, scale)
             .context("UIA font point size cannot map to physical pixels")?;
         ensure!(

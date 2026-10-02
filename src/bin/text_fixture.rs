@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![recursion_limit = "256"]
 
 //! Native EDIT control used to verify real text, selection, caret and IME input.
 //! The control keeps Windows' default text/IME handling. This APP implements
@@ -27,15 +28,19 @@ use windows::{
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
-            Controls::{BST_HOT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL},
+            Controls::{
+                BST_HOT, EM_GETSEL, EM_LINESCROLL, EM_REPLACESEL, EM_SCROLL, EM_SCROLLCARET,
+                EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE,
+            },
             HiDpi::{
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-                SetProcessDpiAwarenessContext,
+                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                GetDpiForWindow, SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, SetFocus, VK_CONTROL,
                 VK_LBUTTON, VK_MENU, VK_SHIFT,
             },
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -47,6 +52,10 @@ const CLEAR_ID: usize = 101;
 const TIMER_ID: usize = 1;
 const BUTTON_SAMPLE_TIMER_ID: usize = 2;
 const BUTTON_SAMPLE_INTERVAL_MS: u32 = 20;
+const STATE_DIRTY_MESSAGE: u32 = WM_APP + 21;
+const OBSERVER_SUBCLASS_ID: usize = 1;
+const BASE_DPI: u32 = 96;
+const MIN_CLIENT_DIP: [i32; 2] = [480, 280];
 
 #[derive(Parser)]
 struct Arguments {
@@ -54,6 +63,12 @@ struct Arguments {
     state_file: PathBuf,
     #[arg(long)]
     activate: bool,
+    /// Diagnostic only: sample native button state every 20 ms.
+    #[arg(long)]
+    sample_button_state: bool,
+    /// Diagnostic only: publish a state snapshot every 500 ms.
+    #[arg(long)]
+    poll_state: bool,
 }
 
 struct Fixture {
@@ -64,11 +79,20 @@ struct Fixture {
     label: HWND,
     status: HWND,
     font: HFONT,
+    dpi: u32,
+    dpi_changes: u64,
+    font_rebuilds: u64,
+    dpi_events: VecDeque<serde_json::Value>,
+    dpi_error: Option<String>,
     ready: bool,
     running: bool,
     change_count: u64,
     click_count: u64,
     button: ButtonObservation,
+    sample_button_state: bool,
+    poll_state: bool,
+    publish_pending: bool,
+    last_status: Vec<u16>,
     last_error: Option<String>,
 }
 
@@ -76,6 +100,7 @@ struct Fixture {
 struct ButtonObservation {
     raw: Option<u32>,
     samples: u64,
+    event_observations: u64,
     pressed_observations: u64,
     press_transitions: u64,
     release_transitions: u64,
@@ -85,10 +110,14 @@ struct ButtonObservation {
 }
 
 impl ButtonObservation {
-    fn observe(&mut self, raw: u32, now: Instant) -> bool {
-        self.samples += 1;
+    fn observe(&mut self, raw: u32, now: Instant, sampled: bool) -> bool {
+        if sampled {
+            self.samples += 1;
+        } else {
+            self.event_observations += 1;
+        }
         let pressed = raw & BST_PUSHED != 0;
-        self.pressed_observations += u64::from(pressed);
+        self.pressed_observations += u64::from(sampled && pressed);
         let previous_pressed = self.raw.is_some_and(|previous| previous & BST_PUSHED != 0);
         if pressed != previous_pressed {
             if pressed {
@@ -109,7 +138,9 @@ impl ButtonObservation {
                 "unix_time_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
                 "pressed": pressed,
                 "raw": raw,
-                "sample": self.samples,
+                "sample": sampled.then_some(self.samples),
+                "event_observation": (!sampled).then_some(self.event_observations),
+                "source": if sampled { "diagnostic_timer" } else { "native_event" },
             }));
         }
         let changed = self.raw != Some(raw);
@@ -118,13 +149,106 @@ impl ButtonObservation {
     }
 }
 
-unsafe fn observe_button(state: *mut Fixture) -> bool {
+unsafe fn observe_button(state: *mut Fixture, sampled: bool) -> bool {
     unsafe {
         if !(*state).ready {
             return false;
         }
         let raw = SendMessageW((*state).clear, BM_GETSTATE, None, None).0 as u32;
-        (*state).button.observe(raw, Instant::now())
+        (*state).button.observe(raw, Instant::now(), sampled)
+    }
+}
+
+unsafe fn schedule_publish(state: *mut Fixture) {
+    unsafe {
+        if !(*state).ready || !(*state).running {
+            return;
+        }
+        // Observe transitions now, including a complete DOWN/UP pair in one
+        // native dispatch, while coalescing file I/O into one queued message.
+        observe_button(state, false);
+        if !(*state).publish_pending {
+            (*state).publish_pending = true;
+            if PostMessageW(
+                Some((*state).main),
+                STATE_DIRTY_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_err()
+            {
+                (*state).publish_pending = false;
+            }
+        }
+    }
+}
+
+fn observes_native_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_CANCELMODE
+            | WM_CAPTURECHANGED
+            | WM_KEYDOWN
+            | WM_KEYUP
+            | WM_SYSKEYDOWN
+            | WM_SYSKEYUP
+            | WM_CHAR
+            | WM_SYSCHAR
+            | WM_UNICHAR
+            | WM_IME_STARTCOMPOSITION
+            | WM_IME_COMPOSITION
+            | WM_IME_ENDCOMPOSITION
+            | WM_IME_CHAR
+            | WM_IME_NOTIFY
+            | WM_IME_SETCONTEXT
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_MBUTTONDBLCLK
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_CUT
+            | WM_PASTE
+            | WM_CLEAR
+            | WM_UNDO
+            | WM_SETTEXT
+            | EM_SETSEL
+            | EM_REPLACESEL
+            | EM_SCROLL
+            | EM_LINESCROLL
+            | EM_SCROLLCARET
+            | BM_SETSTATE
+            | BM_CLICK
+    )
+}
+
+unsafe extern "system" fn observe_control(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    reference: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(observe_control), subclass_id);
+            return DefSubclassProc(hwnd, message, wparam, lparam);
+        }
+        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        if observes_native_message(message) {
+            schedule_publish(reference as *mut Fixture);
+        }
+        result
     }
 }
 
@@ -244,9 +368,8 @@ unsafe fn publish(state: *mut Fixture) {
         if !(*state).ready {
             return;
         }
-        // Read current flags for this snapshot, but count observations only on
-        // the independent sampling timer. A transition-triggered publish must
-        // not double-count one pressed sample as two.
+        // Snapshot reads do not add samples or transitions. Native callbacks
+        // already observed changes; optional timer samples are counted separately.
         let button_raw = SendMessageW((*state).clear, BM_GETSTATE, None, None).0 as u32;
         let length = GetWindowTextLengthW((*state).edit).max(0) as usize;
         let mut utf16 = vec![0; length + 1];
@@ -310,18 +433,29 @@ unsafe fn publish(state: *mut Fixture) {
                 "left_button_down": GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
                 "capture_hwnd": GetCapture().0 as usize,
             },
-            "button_sample_interval_ms": BUTTON_SAMPLE_INTERVAL_MS,
+            "diagnostic_poll_state": (*state).poll_state,
+            "diagnostic_sample_button_state": (*state).sample_button_state,
+            "state_poll_interval_ms": (*state).poll_state.then_some(500),
+            "button_sample_interval_ms": (*state).sample_button_state.then_some(BUTTON_SAMPLE_INTERVAL_MS),
             "button_samples": (*state).button.samples,
+            "button_event_observations": (*state).button.event_observations,
             "button_pressed_observations": (*state).button.pressed_observations,
             "button_press_transitions": (*state).button.press_transitions,
             "button_release_transitions": (*state).button.release_transitions,
-            "button_held_observed_ms": (*state).button.pressed_since.map(|start| start.elapsed().as_millis()),
-            "button_longest_observed_hold_ms": (*state).button.longest_observed_hold_ms.max((*state).button.pressed_since.map_or(0, |start| start.elapsed().as_millis())),
+            "button_held_observed_ms": (*state).sample_button_state.then(|| (*state).button.pressed_since.map(|start| start.elapsed().as_millis())).flatten(),
+            "button_longest_observed_hold_ms": (*state).sample_button_state.then(|| (*state).button.longest_observed_hold_ms.max((*state).button.pressed_since.map_or(0, |start| start.elapsed().as_millis()))),
             "button_transitions": (*state).button.transitions,
             "focus_hwnd": GetFocus().0 as usize,
             "foreground_hwnd": GetForegroundWindow().0 as usize,
             "caret": caret,
             "font": font_snapshot((*state).edit),
+            "dpi": GetDpiForWindow((*state).main),
+            "layout_dpi": (*state).dpi,
+            "dpi_change_count": (*state).dpi_changes,
+            "font_rebuild_count": (*state).font_rebuilds,
+            "dpi_events": (*state).dpi_events,
+            "dpi_error": (*state).dpi_error,
+            "minimum_client_dip": MIN_CLIENT_DIP,
             "client_size": [client.right, client.bottom],
             "edit_bounds_client_xywh": edit_bounds,
             "clear_bounds_client_xywh": clear_bounds,
@@ -338,8 +472,84 @@ unsafe fn publish(state: *mut Fixture) {
             (*state).click_count,
             copied
         ));
-        let _ = SetWindowTextW((*state).status, PCWSTR(status.as_ptr()));
+        if status != (*state).last_status {
+            let _ = SetWindowTextW((*state).status, PCWSTR(status.as_ptr()));
+            (*state).last_status = status;
+        }
     }
+}
+
+fn dip(value: i32, dpi: u32) -> i32 {
+    ((i64::from(value) * i64::from(dpi) + i64::from(BASE_DPI / 2)) / i64::from(BASE_DPI)) as i32
+}
+
+unsafe fn create_font(dpi: u32) -> Result<HFONT> {
+    let font = unsafe {
+        CreateFontW(
+            -dip(19, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            DEFAULT_QUALITY,
+            u32::from(DEFAULT_PITCH.0),
+            w!("Segoe UI"),
+        )
+    };
+    ensure!(!font.0.is_null(), "create DPI-scaled control font");
+    Ok(font)
+}
+
+unsafe fn replace_font(state: *mut Fixture, dpi: u32) -> Result<()> {
+    unsafe {
+        let font = create_font(dpi)?;
+        let previous = (*state).font;
+        (*state).font = font;
+        for control in [
+            (*state).label,
+            (*state).clear,
+            (*state).edit,
+            (*state).status,
+        ] {
+            if !control.0.is_null() {
+                SendMessageW(
+                    control,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+        }
+        if !previous.0.is_null() {
+            let _ = DeleteObject(previous.into());
+        }
+        (*state).font_rebuilds += 1;
+        Ok(())
+    }
+}
+
+fn outer_size(client: [i32; 2], dpi: u32) -> Result<[i32; 2]> {
+    let mut rect = RECT {
+        right: client[0],
+        bottom: client[1],
+        ..Default::default()
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut rect,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            false,
+            WINDOW_EX_STYLE::default(),
+            dpi,
+        )?;
+    }
+    Ok([rect.right - rect.left, rect.bottom - rect.top])
 }
 
 unsafe fn layout(state: *mut Fixture) {
@@ -351,12 +561,41 @@ unsafe fn layout(state: *mut Fixture) {
         if GetClientRect((*state).main, &mut rect).is_err() {
             return;
         }
-        let width = rect.right.max(300);
-        let height = rect.bottom.max(220);
-        let _ = MoveWindow((*state).label, 16, 16, (width - 160).max(120), 50, true);
-        let _ = MoveWindow((*state).clear, width - 132, 16, 116, 34, true);
-        let _ = MoveWindow((*state).edit, 16, 76, width - 32, height - 132, true);
-        let _ = MoveWindow((*state).status, 16, height - 40, width - 32, 28, true);
+        let width = rect.right.max(1);
+        let height = rect.bottom.max(1);
+        let d = |value| dip(value, (*state).dpi);
+        let _ = MoveWindow(
+            (*state).label,
+            d(16),
+            d(16),
+            (width - d(160)).max(1),
+            d(50),
+            true,
+        );
+        let _ = MoveWindow(
+            (*state).clear,
+            (width - d(132)).max(0),
+            d(16),
+            d(116),
+            d(34),
+            true,
+        );
+        let _ = MoveWindow(
+            (*state).edit,
+            d(16),
+            d(76),
+            (width - d(32)).max(1),
+            (height - d(132)).max(1),
+            true,
+        );
+        let _ = MoveWindow(
+            (*state).status,
+            d(16),
+            (height - d(40)).max(0),
+            (width - d(32)).max(1),
+            d(28),
+            true,
+        );
     }
 }
 
@@ -376,43 +615,106 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         match message {
+            STATE_DIRTY_MESSAGE => {
+                (*state).publish_pending = false;
+                publish(state);
+                LRESULT(0)
+            }
+            WM_DPICHANGED if lparam.0 != 0 => {
+                // Only Windows display transitions exercise this handler in the
+                // lab; scaling a requested rectangle is not proof of new DPI.
+                let next = (wparam.0 & 0xffff) as u32;
+                let suggested = *(lparam.0 as *const RECT);
+                let previous = (*state).dpi;
+                let observed = GetDpiForWindow(hwnd);
+                if next == 0 || observed != next {
+                    (*state).dpi_error = Some(format!(
+                        "DPI message {next} does not match actual window DPI {observed}"
+                    ));
+                    return LRESULT(0);
+                }
+                (*state).dpi = next;
+                (*state).dpi_changes += 1;
+                (*state).dpi_error = replace_font(state, next)
+                    .err()
+                    .map(|error| format!("{error:#}"));
+                let moved = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                if let Err(error) = moved {
+                    (*state).dpi_error = Some(error.to_string());
+                }
+                layout(state);
+                let mut actual = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut actual);
+                if (*state).dpi_events.len() == 16 {
+                    (*state).dpi_events.pop_front();
+                }
+                (*state).dpi_events.push_back(json!({
+                    "previous_dpi":previous,"message_dpi":next,"actual_dpi":GetDpiForWindow(hwnd),
+                    "suggested_rect":[suggested.left,suggested.top,suggested.right,suggested.bottom],
+                    "actual_rect":[actual.left,actual.top,actual.right,actual.bottom],
+                    "unix_time_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                }));
+                schedule_publish(state);
+                LRESULT(0)
+            }
             WM_SIZE => {
                 layout(state);
-                publish(state);
+                schedule_publish(state);
                 LRESULT(0)
             }
             WM_SETFOCUS if (*state).ready => {
                 let _ = SetFocus(Some((*state).edit));
-                publish(state);
+                schedule_publish(state);
                 LRESULT(0)
+            }
+            WM_ACTIVATE | WM_ACTIVATEAPP | WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                let result = DefWindowProcW(hwnd, message, wparam, lparam);
+                schedule_publish(state);
+                result
             }
             WM_COMMAND if (*state).ready => {
                 let control = wparam.0 & 0xffff;
                 let notification = ((wparam.0 >> 16) & 0xffff) as u32;
                 if control == EDIT_ID && notification == EN_CHANGE {
                     (*state).change_count += 1;
-                    publish(state);
+                    schedule_publish(state);
                 } else if control == CLEAR_ID && notification == BN_CLICKED {
                     (*state).click_count += 1;
                     let _ = SetWindowTextW((*state).edit, w!(""));
                     let _ = SetFocus(Some((*state).edit));
-                    publish(state);
+                    schedule_publish(state);
                 }
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == TIMER_ID => {
+            WM_TIMER if wparam.0 == TIMER_ID && (*state).poll_state => {
                 publish(state);
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == BUTTON_SAMPLE_TIMER_ID => {
-                if observe_button(state) {
+            WM_TIMER if wparam.0 == BUTTON_SAMPLE_TIMER_ID && (*state).sample_button_state => {
+                if observe_button(state, true) {
                     publish(state);
                 }
                 LRESULT(0)
             }
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                info.ptMinTrackSize = POINT { x: 500, y: 320 };
+                let actual_dpi = GetDpiForWindow(hwnd);
+                let dpi = if actual_dpi == 0 {
+                    (*state).dpi
+                } else {
+                    actual_dpi
+                };
+                if let Ok([x, y]) = outer_size(MIN_CLIENT_DIP.map(|value| dip(value, dpi)), dpi) {
+                    info.ptMinTrackSize = POINT { x, y };
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -422,8 +724,12 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let _ = KillTimer(Some(hwnd), TIMER_ID);
-                let _ = KillTimer(Some(hwnd), BUTTON_SAMPLE_TIMER_ID);
+                if (*state).poll_state {
+                    let _ = KillTimer(Some(hwnd), TIMER_ID);
+                }
+                if (*state).sample_button_state {
+                    let _ = KillTimer(Some(hwnd), BUTTON_SAMPLE_TIMER_ID);
+                }
                 (*state).running = false;
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -465,23 +771,7 @@ fn run(args: &Arguments) -> Result<()> {
             RegisterClassW(&class) != 0,
             "register text fixture window class"
         );
-        let font = CreateFontW(
-            -19,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            DEFAULT_QUALITY,
-            u32::from(DEFAULT_PITCH.0),
-            w!("Segoe UI"),
-        );
-        ensure!(!font.0.is_null(), "create control font");
+        let font = create_font(BASE_DPI)?;
         let mut fixture = Box::new(Fixture {
             state_file: args.state_file.clone(),
             main: HWND::default(),
@@ -490,11 +780,20 @@ fn run(args: &Arguments) -> Result<()> {
             label: HWND::default(),
             status: HWND::default(),
             font,
+            dpi: BASE_DPI,
+            dpi_changes: 0,
+            font_rebuilds: 1,
+            dpi_events: VecDeque::new(),
+            dpi_error: None,
             ready: false,
             running: true,
             change_count: 0,
             click_count: 0,
             button: ButtonObservation::default(),
+            sample_button_state: args.sample_button_state,
+            poll_state: args.poll_state,
+            publish_pending: false,
+            last_status: Vec::new(),
             last_error: None,
         });
         let state: *mut Fixture = &mut *fixture;
@@ -585,7 +884,7 @@ fn run(args: &Arguments) -> Result<()> {
                 SendMessageW(
                     control,
                     WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
+                    Some(WPARAM((*state).font.0 as usize)),
                     Some(LPARAM(1)),
                 );
             }
@@ -595,21 +894,52 @@ fn run(args: &Arguments) -> Result<()> {
                 Some(WPARAM(16_384)),
                 Some(LPARAM(0)),
             );
+            for control in [(*state).edit, (*state).clear] {
+                ensure!(
+                    SetWindowSubclass(
+                        control,
+                        Some(observe_control),
+                        OBSERVER_SUBCLASS_ID,
+                        state as usize
+                    )
+                    .as_bool(),
+                    "install native control event observer"
+                );
+            }
             (*state).ready = true;
+            (*state).dpi = GetDpiForWindow(parent).max(BASE_DPI);
+            replace_font(state, (*state).dpi)?;
+            let initial = outer_size(
+                [dip(744, (*state).dpi), dip(481, (*state).dpi)],
+                (*state).dpi,
+            )?;
+            SetWindowPos(
+                parent,
+                None,
+                0,
+                0,
+                initial[0],
+                initial[1],
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
             layout(state);
-            ensure!(
-                SetTimer(Some(parent), TIMER_ID, 500, None) != 0,
-                "start state observation timer"
-            );
-            ensure!(
-                SetTimer(
-                    Some(parent),
-                    BUTTON_SAMPLE_TIMER_ID,
-                    BUTTON_SAMPLE_INTERVAL_MS,
-                    None
-                ) != 0,
-                "start native button state observation timer"
-            );
+            if args.poll_state {
+                ensure!(
+                    SetTimer(Some(parent), TIMER_ID, 500, None) != 0,
+                    "start diagnostic state observation timer"
+                );
+            }
+            if args.sample_button_state {
+                ensure!(
+                    SetTimer(
+                        Some(parent),
+                        BUTTON_SAMPLE_TIMER_ID,
+                        BUTTON_SAMPLE_INTERVAL_MS,
+                        None
+                    ) != 0,
+                    "start diagnostic native button state observation timer"
+                );
+            }
             let _ = ShowWindow(parent, SW_SHOWNORMAL);
             if args.activate {
                 let _ = SetForegroundWindow(parent);
@@ -634,7 +964,7 @@ fn run(args: &Arguments) -> Result<()> {
                     && GetKeyState(i32::from(VK_MENU.0)) >= 0
                 {
                     SendMessageW((*state).edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-                    publish(state);
+                    schedule_publish(state);
                     continue;
                 }
                 let _ = TranslateMessage(&message);
@@ -661,5 +991,82 @@ fn main() {
                 .unwrap_or_default(),
         );
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_timers_are_explicitly_opted_in() {
+        let default = Arguments::try_parse_from(["fixture", "--state-file", "new.json"]).unwrap();
+        assert!(!default.poll_state);
+        assert!(!default.sample_button_state);
+        let enabled = Arguments::try_parse_from([
+            "fixture",
+            "--state-file",
+            "new.json",
+            "--poll-state",
+            "--sample-button-state",
+        ])
+        .unwrap();
+        assert!(enabled.poll_state && enabled.sample_button_state);
+    }
+
+    #[test]
+    fn native_transitions_do_not_claim_timer_samples() {
+        let mut button = ButtonObservation::default();
+        let now = Instant::now();
+        button.observe(0, now, false);
+        button.observe(BST_PUSHED, now, false);
+        button.observe(0, now, false);
+        assert_eq!(
+            (button.press_transitions, button.release_transitions),
+            (1, 1)
+        );
+        assert_eq!(button.samples, 0);
+        assert_eq!(button.pressed_observations, 0);
+        assert_eq!(button.event_observations, 3);
+        assert_eq!(button.transitions[0]["source"], "native_event");
+    }
+
+    #[test]
+    fn diagnostic_samples_do_not_duplicate_native_transitions() {
+        let mut button = ButtonObservation::default();
+        let now = Instant::now();
+        button.observe(BST_PUSHED, now, false);
+        button.observe(BST_PUSHED, now, true);
+        button.observe(BST_PUSHED, now, true);
+        button.observe(0, now, false);
+        assert_eq!(
+            (button.press_transitions, button.release_transitions),
+            (1, 1)
+        );
+        assert_eq!(button.samples, 2);
+        assert_eq!(button.pressed_observations, 2);
+    }
+
+    #[test]
+    fn snapshot_reads_and_paint_never_schedule_another_snapshot() {
+        for message in [
+            WM_PAINT,
+            WM_ERASEBKGND,
+            WM_GETFONT,
+            WM_GETTEXT,
+            EM_GETSEL,
+            BM_GETSTATE,
+        ] {
+            assert!(!observes_native_message(message));
+        }
+        for message in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_CANCELMODE,
+            WM_KILLFOCUS,
+            EM_SETSEL,
+        ] {
+            assert!(observes_native_message(message));
+        }
     }
 }

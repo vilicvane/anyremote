@@ -1,0 +1,50 @@
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer=2.0
+Provider=%Manufacturer%
+CatalogFile=AnyRemoteLabIdd.cat
+DriverVer=10/02/2026,0.12.0.4
+PnpLockdown=1
+
+[Manufacturer]
+%Manufacturer%=Models,NTamd64.10.0...22000
+[Models.NTamd64.10.0...22000]
+%Device%=Install,AnyRemoteLab_RemoteIdd_v11
+[SourceDisksFiles]
+AnyRemoteLabIdd.dll=1
+[SourceDisksNames]
+1=%Disk%
+[Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=DriverCopy
+[Install.NT.HW]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+AddReg=Hardware
+[Hardware]
+HKR,,UpperFilters,0x00010000,"IndirectKmd"
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-2021229005-4121690276-505559181-1000)"
+[Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+[Install.NT.Wdf]
+UmdfService=AnyRemoteLabIdd,DriverService
+UmdfServiceOrder=AnyRemoteLabIdd
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfImpersonationLevel=Identification
+UmdfHostProcessSharing=ProcessSharingDisabled
+[DriverService]
+UmdfLibraryVersion=2.25.0
+ServiceBinary=%12%\UMDF\AnyRemoteLabIdd.dll
+UmdfExtensions=IddCx0102
+[DestinationDirs]
+DriverCopy=12,UMDF
+[DriverCopy]
+AnyRemoteLabIdd.dll
+[Strings]
+Manufacturer="AnyRemote Lab"
+Device="AnyRemote Lab Remote Display"
+Disk="AnyRemote Lab Remote Display Package"

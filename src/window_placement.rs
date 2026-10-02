@@ -4,20 +4,25 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-        MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-    },
-    UI::{
-        HiDpi::GetDpiForWindow,
-        WindowsAndMessaging::{
-            GetClientRect, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-            IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
-            WINDOWPLACEMENT,
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+            MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW,
+            MonitorFromPoint, MonitorFromWindow,
+        },
+        UI::{
+            HiDpi::{
+                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_PER_MONITOR_AWARE,
+                GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetSystemMetricsForDpi,
+                GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            },
+            WindowsAndMessaging::*,
         },
     },
+    core::{BOOL, w},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +43,7 @@ impl From<RECT> for Bounds {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Geometry {
     pub window: Bounds,
     pub client: Bounds,
@@ -46,6 +51,10 @@ pub struct Geometry {
     pub work_area: Bounds,
     pub dpi: u32,
     pub minimized: bool,
+    pub maximized: bool,
+    pub style: u32,
+    pub ex_style: u32,
+    pub dpi_awareness: i32,
 }
 
 pub fn validate(hwnd: HWND, pid: u32) -> Result<()> {
@@ -97,8 +106,228 @@ pub fn geometry(hwnd: HWND, pid: u32) -> Result<Geometry> {
             work_area: monitor.rcWork.into(),
             dpi: GetDpiForWindow(hwnd),
             minimized: IsIconic(hwnd).as_bool(),
+            maximized: IsZoomed(hwnd).as_bool(),
+            style: GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+            ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            dpi_awareness: GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd))
+                .0,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportSpec {
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub client_dpi: u32,
+    pub request_generation: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewportApplied {
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub actual_dpi: u32,
+    pub constrained: bool,
+    pub dpi_mismatch: bool,
+    pub detail: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Monitor {
+    pub handle: usize,
+    pub name: String,
+    pub monitor: Bounds,
+    pub work_area: Bounds,
+    pub dpi: u32,
+}
+struct DpiContext(DPI_AWARENESS_CONTEXT);
+impl Drop for DpiContext {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+struct ProbeWindow(HWND);
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    unsafe {
+        (*(data.0 as *mut Vec<HMONITOR>)).push(monitor);
+    }
+    BOOL(1)
+}
+
+/// Query actual per-monitor DPI through a hidden PMv2 window. This does not
+/// change display settings, focus, or the source APP's DPI awareness.
+pub fn monitors() -> Result<Vec<Monitor>> {
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        ensure!(
+            !previous.0.is_null(),
+            "enter PMv2 context for monitor query"
+        );
+        let _context = DpiContext(previous);
+        let mut handles = Vec::<HMONITOR>::new();
+        ensure!(
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect_monitor),
+                LPARAM((&mut handles as *mut Vec<HMONITOR>) as isize)
+            )
+            .as_bool(),
+            "enumerate active monitors"
+        );
+        let mut result = Vec::new();
+        for handle in handles {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            ensure!(
+                GetMonitorInfoW(handle, &mut info.monitorInfo).as_bool(),
+                "read monitor details"
+            );
+            let area = info.monitorInfo.rcMonitor;
+            let x =
+                (i64::from(area.left) + (i64::from(area.right) - i64::from(area.left)) / 2) as i32;
+            let y =
+                (i64::from(area.top) + (i64::from(area.bottom) - i64::from(area.top)) / 2) as i32;
+            let probe = ProbeWindow(CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                x,
+                y,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )?);
+            ensure!(
+                MonitorFromWindow(probe.0, MONITOR_DEFAULTTONULL) == handle,
+                "display topology changed during DPI query"
+            );
+            let dpi = GetDpiForWindow(probe.0);
+            ensure!(dpi > 0, "monitor DPI query failed");
+            let length = info
+                .szDevice
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(info.szDevice.len());
+            result.push(Monitor {
+                handle: handle.0 as usize,
+                name: String::from_utf16_lossy(&info.szDevice[..length]),
+                monitor: area.into(),
+                work_area: info.monitorInfo.rcWork.into(),
+                dpi,
+            });
+        }
+        ensure!(!result.is_empty(), "no active monitor");
+        Ok(result)
+    }
+}
+
+fn scaled_client(spec: &ViewportSpec, actual_dpi: u32) -> Result<[u32; 2]> {
+    ensure!(
+        spec.physical_width > 0
+            && spec.physical_height > 0
+            && (48..=768).contains(&spec.client_dpi)
+            && actual_dpi > 0,
+        "invalid viewport or source DPI"
+    );
+    let scale = |pixels: u32| -> Result<u32> {
+        let value = (u64::from(pixels) * u64::from(actual_dpi) + u64::from(spec.client_dpi / 2))
+            / u64::from(spec.client_dpi);
+        u32::try_from(value.max(1)).context("scaled viewport exceeds integer limits")
+    };
+    Ok([scale(spec.physical_width)?, scale(spec.physical_height)?])
+}
+
+fn outer_for_client(hwnd: HWND, before: &Geometry, size: [u32; 2]) -> Result<[i32; 2]> {
+    let mut rect = RECT {
+        right: i32::try_from(size[0])?,
+        bottom: i32::try_from(size[1])?,
+        ..Default::default()
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut rect,
+            WINDOW_STYLE(before.style),
+            !GetMenu(hwnd).0.is_null(),
+            WINDOW_EX_STYLE(before.ex_style),
+            before.dpi,
+        )?;
+    }
+    Ok([rect.right - rect.left, rect.bottom - rect.top])
+}
+
+fn track_limits(hwnd: HWND, dpi: u32) -> Result<MINMAXINFO> {
+    unsafe {
+        let mut info = MINMAXINFO {
+            ptMinTrackSize: POINT {
+                x: GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+                y: GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
+            },
+            ptMaxTrackSize: POINT {
+                x: GetSystemMetricsForDpi(SM_CXMAXTRACK, dpi),
+                y: GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi),
+            },
+            ..Default::default()
+        };
+        let reply = SendMessageTimeoutW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM((&mut info as *mut MINMAXINFO) as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            250,
+            None,
+        );
+        ensure!(
+            reply.0 != 0,
+            "APP minimum/maximum size query timed out or failed"
+        );
+        ensure!(
+            info.ptMinTrackSize.x > 0
+                && info.ptMinTrackSize.y > 0
+                && info.ptMaxTrackSize.x >= info.ptMinTrackSize.x
+                && info.ptMaxTrackSize.y >= info.ptMinTrackSize.y,
+            "APP reports inconsistent track limits"
+        );
+        Ok(info)
+    }
+}
+
+fn constrained_outer(
+    desired: [i32; 2],
+    minimum: [i32; 2],
+    maximum: [i32; 2],
+    work: Bounds,
+    pixel_cap: [i32; 2],
+) -> Result<[i32; 2]> {
+    let available = [work.right - work.left, work.bottom - work.top];
+    let mut result = [0; 2];
+    for i in 0..2 {
+        let upper = maximum[i].min(available[i]).min(pixel_cap[i]);
+        ensure!(
+            upper >= minimum[i] && minimum[i] > 0,
+            "APP minimum size does not fit available work area or capture limit"
+        );
+        result[i] = desired[i].clamp(minimum[i], upper);
+    }
+    Ok(result)
 }
 
 /// Smallest translation that fits the entire native outer window. Never resize
@@ -120,12 +349,14 @@ pub fn fit_translation(window: Bounds, area: Bounds) -> Result<(i32, i32)> {
 
 struct Saved {
     placement: WINDOWPLACEMENT,
-    last_managed: Bounds,
+    original: Geometry,
+    last_managed: Geometry,
 }
 pub struct PlacementLease {
     hwnd: HWND,
     pid: u32,
     saved: Option<Saved>,
+    last_viewport: Option<(ViewportSpec, Geometry, ViewportApplied)>,
 }
 impl PlacementLease {
     pub fn new(hwnd: HWND, pid: u32) -> Self {
@@ -133,7 +364,229 @@ impl PlacementLease {
             hwnd,
             pid,
             saved: None,
+            last_viewport: None,
         }
+    }
+
+    fn save_before(&mut self, before: &Geometry) -> Result<()> {
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.last_managed == *before)
+        {
+            return Ok(());
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
+            .context("save source placement")?;
+        self.saved = Some(Saved {
+            placement,
+            original: before.clone(),
+            last_managed: before.clone(),
+        });
+        Ok(())
+    }
+
+    fn record_managed(&mut self) -> Result<Geometry> {
+        let after = geometry(self.hwnd, self.pid)?;
+        if let Some(saved) = &mut self.saved {
+            saved.last_managed = after.clone();
+        }
+        Ok(after)
+    }
+
+    /// Move onto a caller-selected, currently enumerated display while retaining
+    /// the original placement. The display service must resolve identity afresh.
+    pub fn move_to_monitor(&mut self, target: &Monitor) -> Result<Geometry> {
+        let before = geometry(self.hwnd, self.pid)?;
+        ensure!(!before.minimized, "source window is minimized");
+        ensure!(
+            monitors()?.iter().any(|m| m.name == target.name
+                && m.handle == target.handle
+                && m.monitor == target.monitor
+                && m.dpi == target.dpi),
+            "selected display changed"
+        );
+        self.save_before(&before)?;
+        if before.maximized {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                GetWindowPlacement(self.hwnd, &mut placement)?;
+                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                SetWindowPlacement(self.hwnd, &placement)?;
+            }
+            self.record_managed()?;
+        }
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                target.work_area.left,
+                target.work_area.top,
+                target.work_area.right - target.work_area.left,
+                target.work_area.bottom - target.work_area.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+        }
+        let after = self.record_managed()?;
+        ensure!(
+            after.monitor == target.monitor,
+            "APP did not move to selected monitor"
+        );
+        Ok(after)
+    }
+
+    pub fn apply_viewport(&mut self, spec: &ViewportSpec) -> Result<ViewportApplied> {
+        let mut current = geometry(self.hwnd, self.pid)?;
+        ensure!(!current.minimized, "source window is minimized");
+        if let Some((known, actual, result)) = &self.last_viewport
+            && known == spec
+            && *actual == current
+        {
+            return Ok(result.clone());
+        }
+        ensure!(
+            spec.request_generation > 0,
+            "viewport request generation must be nonzero"
+        );
+        let mut notes = Vec::new();
+        if current.maximized {
+            self.save_before(&current)?;
+            let mut normal = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                GetWindowPlacement(self.hwnd, &mut normal)?;
+                normal.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                SetWindowPlacement(self.hwnd, &normal)?;
+            }
+            current = self.record_managed()?;
+            ensure!(
+                !current.maximized && !current.minimized,
+                "APP did not enter normal placement for viewport adaptation"
+            );
+            notes.push("temporarily restored maximized APP to its normal placement");
+        }
+        if current.dpi != spec.client_dpi
+            && current.dpi_awareness == DPI_AWARENESS_PER_MONITOR_AWARE.0
+        {
+            let choices = monitors()?;
+            if let Some(target) = choices
+                .iter()
+                .find(|monitor| monitor.dpi == spec.client_dpi)
+            {
+                let target_handle = HMONITOR(target.handle as *mut _);
+                if unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) }
+                    != target_handle
+                {
+                    self.save_before(&current)?;
+                    // Move once onto the existing matching-DPI display. The APP
+                    // handles its real WM_DPICHANGED; actual DPI is re-read below.
+                    unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            None,
+                            target.work_area.left,
+                            target.work_area.top,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                        )?;
+                    }
+                    current = self.record_managed()?;
+                    notes.push("moved to an existing monitor with the requested DPI");
+                }
+            } else {
+                notes
+                    .push("no existing monitor has the requested DPI; rendering at the source DPI");
+            }
+        } else if current.dpi != spec.client_dpi {
+            notes.push("source APP is not per-monitor aware; rendering at its existing DPI");
+        }
+        let desired = scaled_client(spec, current.dpi)?;
+        let bounded_client = desired.map(|value| value.min(2048));
+        let desired_outer = outer_for_client(self.hwnd, &current, bounded_client)?;
+        let cap_outer = outer_for_client(self.hwnd, &current, [2048, 2048])?;
+        let limits = track_limits(self.hwnd, current.dpi)?;
+        let outer = constrained_outer(
+            desired_outer,
+            [limits.ptMinTrackSize.x, limits.ptMinTrackSize.y],
+            [limits.ptMaxTrackSize.x, limits.ptMaxTrackSize.y],
+            current.work_area,
+            cap_outer,
+        )?;
+        let expected = Bounds {
+            left: current.window.left,
+            top: current.window.top,
+            right: current
+                .window
+                .left
+                .checked_add(outer[0])
+                .context("window x overflow")?,
+            bottom: current
+                .window
+                .top
+                .checked_add(outer[1])
+                .context("window y overflow")?,
+        };
+        let (x, y) = fit_translation(expected, current.work_area)?;
+        if x != current.window.left
+            || y != current.window.top
+            || outer[0] != current.window.right - current.window.left
+            || outer[1] != current.window.bottom - current.window.top
+        {
+            self.save_before(&current)?;
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    x,
+                    y,
+                    outer[0],
+                    outer[1],
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+            current = self.record_managed()?;
+        }
+        let width = u32::try_from(current.client.right - current.client.left)?;
+        let height = u32::try_from(current.client.bottom - current.client.top)?;
+        ensure!(
+            width > 0 && height > 0 && width <= 2048 && height <= 2048,
+            "APP actual client size exceeds capture limits"
+        );
+        let (fit_x, fit_y) = fit_translation(current.window, current.work_area)?;
+        ensure!(
+            fit_x == current.window.left && fit_y == current.window.top,
+            "APP did not keep its native window inside the requested work area"
+        );
+        let constrained = [width, height] != desired;
+        if constrained {
+            notes.push("actual size is constrained by APP limits, work area, frame limit, or DPI transition");
+        }
+        if current.dpi != spec.client_dpi {
+            notes.push("client scales actual source pixels; requested DPI was not synthesized");
+        }
+        if notes.is_empty() {
+            notes.push("native client size and DPI match the requested viewport");
+        }
+        let result = ViewportApplied {
+            physical_width: width,
+            physical_height: height,
+            actual_dpi: current.dpi,
+            constrained,
+            dpi_mismatch: current.dpi != spec.client_dpi,
+            detail: notes.join("; "),
+        };
+        self.last_viewport = Some((*spec, current, result.clone()));
+        Ok(result)
     }
 
     /// Only relocate when the requested source pixel has no real monitor. This
@@ -186,18 +639,7 @@ impl PlacementLease {
         if x == before.window.left && y == before.window.top {
             return Ok(false);
         }
-        // A later local move belongs to the user. Preserve that newer position,
-        // rather than restoring an obsolete location from the first adjustment.
-        let mut placement = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
-            .context("save source placement")?;
-        let keep_original = self
-            .saved
-            .as_ref()
-            .is_some_and(|saved| saved.last_managed == before.window);
+        self.save_before(&before)?;
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -210,15 +652,7 @@ impl PlacementLease {
             )
         }
         .context("move source into monitor work area")?;
-        let after = geometry(self.hwnd, self.pid)?;
-        if keep_original {
-            self.saved.as_mut().unwrap().last_managed = after.window;
-        } else {
-            self.saved = Some(Saved {
-                placement,
-                last_managed: after.window,
-            });
-        }
+        let after = self.record_managed()?;
         ensure!(
             after.window.left == x && after.window.top == y,
             "source APP did not accept requested position"
@@ -232,13 +666,55 @@ impl PlacementLease {
             return Ok(false);
         };
         let current = geometry(self.hwnd, self.pid)?;
-        if current.window != saved.last_managed || current.minimized {
+        if current != saved.last_managed || current.minimized {
             self.saved = None;
             return Ok(false);
         }
+        if current.dpi != saved.original.dpi
+            && current.dpi_awareness == DPI_AWARENESS_PER_MONITOR_AWARE.0
+        {
+            let displays = monitors()?;
+            let target = displays
+                .iter()
+                .find(|monitor| {
+                    monitor.monitor == saved.original.monitor && monitor.dpi == saved.original.dpi
+                })
+                .context("original monitor/DPI is unavailable for restoration")?;
+            // Change monitor before restoring the exact rectangle. Otherwise a
+            // high-DPI minimum size can enlarge a partly off-screen old rectangle
+            // enough to keep it on the high-DPI display, preventing WM_DPICHANGED.
+            // The source APP still handles the genuine DPI transition itself.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    target.work_area.left,
+                    target.work_area.top,
+                    target.work_area.right - target.work_area.left,
+                    target.work_area.bottom - target.work_area.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+            let transitioned = geometry(self.hwnd, self.pid)?;
+            ensure!(
+                transitioned.dpi == saved.original.dpi
+                    && transitioned.monitor == saved.original.monitor,
+                "APP could not return to the original monitor/DPI before placement restoration"
+            );
+        }
         unsafe { SetWindowPlacement(self.hwnd, &saved.placement) }
             .context("restore source placement")?;
+        let restored = geometry(self.hwnd, self.pid)?;
+        ensure!(
+            restored.window == saved.original.window
+                && restored.client == saved.original.client
+                && restored.dpi == saved.original.dpi
+                && restored.minimized == saved.original.minimized
+                && restored.maximized == saved.original.maximized,
+            "native placement restoration did not reproduce original geometry/DPI"
+        );
         self.saved = None;
+        self.last_viewport = None;
         Ok(true)
     }
 }
@@ -277,6 +753,67 @@ mod tests {
         assert_eq!(
             fit_translation(b(-5, 40, 795, 640), b(0, 0, 1024, 728)).unwrap(),
             (0, 40)
+        );
+    }
+    #[test]
+    fn preserves_dip_extent_when_client_and_source_dpi_differ() {
+        let spec = ViewportSpec {
+            physical_width: 1200,
+            physical_height: 900,
+            client_dpi: 144,
+            request_generation: 1,
+        };
+        assert_eq!(scaled_client(&spec, 96).unwrap(), [800, 600]);
+        assert_eq!(scaled_client(&spec, 144).unwrap(), [1200, 900]);
+        assert_eq!(
+            scaled_client(
+                &ViewportSpec {
+                    physical_width: 1,
+                    ..spec
+                },
+                96
+            )
+            .unwrap(),
+            [1, 600]
+        );
+        assert!(
+            scaled_client(
+                &ViewportSpec {
+                    client_dpi: 0,
+                    ..spec
+                },
+                96
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn app_minimum_and_work_area_constrain_both_resize_directions() {
+        let work = b(-1920, 0, 0, 1040);
+        assert_eq!(
+            constrained_outer([200, 100], [496, 319], [4096, 4096], work, [2064, 2087]).unwrap(),
+            [496, 319]
+        );
+        assert_eq!(
+            constrained_outer([2500, 1400], [496, 319], [4096, 4096], work, [2064, 2087]).unwrap(),
+            [1920, 1040]
+        );
+        assert!(
+            constrained_outer([1200, 900], [496, 1100], [4096, 4096], work, [2064, 2087]).is_err()
+        );
+    }
+    #[test]
+    fn protocol_pixel_cap_wins_even_when_monitor_and_app_allow_more() {
+        assert_eq!(
+            constrained_outer(
+                [3500, 2500],
+                [496, 319],
+                [5000, 5000],
+                b(0, 0, 3840, 2160),
+                [2064, 2087]
+            )
+            .unwrap(),
+            [2064, 2087]
         );
     }
 }

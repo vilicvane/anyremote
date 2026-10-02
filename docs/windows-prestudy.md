@@ -1,6 +1,6 @@
 # Windows APP 远程交互：第一轮实测
 
-日期：2026-10-01。项目约束是 Windows 主机和客户端、Rust 验证、单 APP 及相关窗口、无显示器/锁屏可用、解锁后继续操作同一实例的原生窗口，尽可能支持 UAC secure desktop。
+更新：2026-10-02。项目约束是 Windows 主机和客户端、Rust 验证、单 APP 及相关窗口、无显示器/锁屏可用、解锁后继续操作同一实例的原生窗口，尽可能支持 UAC secure desktop。
 
 RDP 兼容性验收以最终产品保留用户使用 RDP 的能力为目标，可采用明确的交接或交替使用方式，不要求两种连接同时控制会话。后续需验证两种连接的切换、断开和恢复，以及原 APP 实例与状态的连续性；当前 listener 实验尚未覆盖这些行为。
 
@@ -10,9 +10,9 @@ RDP 兼容性验收以最终产品保留用户使用 RDP 的能力为目标，�
 
 随后已用临时 SYSTEM 助手验证真实 UAC 像素捕获、鼠标展开详情、Escape 取消，以及自动批准固定诊断程序后实际以高完整性运行。锁屏输入已完成完整补测：三组普通 SendInput 的返回值为 2、0、0，均未抵达原 APP；锁屏前后四组均成功。因此在本机，仅靠普通用户进程的全局输入路径不满足要求，下一项重点应是会话交互方式。无显示器、凭据输入型 UAC、其他类型 APP 以及网络传输也尚未验证；本轮结果不能推及所有 Windows 主机或所有应用。
 
-用户进一步明确希望尽量避免 RDP，优先普通 Windows 10/11。自定义 Remote Desktop Protocol Provider 已在 **Windows 11 Pro build 26300** 客机通过真实 TermService 的加载、设置查询和 **StartListen 回调**验证。受控 A/B 中，RDP-Tcp 始终禁用，允许全局远程连接后才进入 StartListen，持续 **60.790 秒**后停止。这个结果支持继续实现自研协议，不代表连接、原 console 会话续接、远程键鼠或本机接回已成功；这些仍是下一阶段门槛。UI Automation 或 APP 自带控制接口可补充部分锁定会话操作，不能当作通用键鼠路径。[A/B 结论及限制](../artifacts/lab-validation-20261001-01/rds-policy-assessment.json)
+用户进一步明确希望尽量避免 RDP，优先普通 Windows 10/11。**v11 已在 Windows 11 Pro build 26300 验证自定义 provider + remote IDD 接管原会话，传输原 APP 画面和输入，断开后接回 console。** 从真实锁屏状态发起也通过，原 Session/PID/HWND 保持不变。使用 Windows 的会话基础设施，没有使用 RDP 传输或修改系统二进制。下面的 v10 记录保留为历史，最新证据见 [v11 会话接管](#v11-远程会话接管与最小客户端2026-10-02)。另一路普通虚拟屏已验证同一 APP 的原生高 DPI 重绘与位置恢复。[DPI 与恢复](window-placement-dpi.md#v10-自动缩放与恢复事务2026-10-02)
 
-客机 UAC 取消和固定目标批准也已通过；实验期间没有人手或 Hyper-V 输入代为完成提示。当前批次已收尾：客机策略、服务配置及临时注册清理已核验，VM 于 **10:19:12 UTC** 确认状态为 Saved，释放 4 GiB 运行内存，控制器于 **10:19:35 UTC** 退出。[最终状态](../artifacts/lab-validation-20261001-01/status.json)
+客机 UAC 取消和固定目标批准也已通过；实验期间没有人手或 Hyper-V 输入代为完成提示。2026-10-01 首批实验已收尾：客机策略、服务配置及临时注册清理已核验，VM 于 **10:19:12 UTC** 确认状态为 Saved，控制器于 **10:19:35 UTC** 退出。之后已恢复 VM，用于后续会话与客户端实验。[首批最终状态](../artifacts/lab-validation-20261001-01/status.json)
 
 “采集一个 HWND”也不足以代表一个 APP：独立弹窗需要单独 surface，显式传送父子/owner 关系、位置、尺寸和生命周期。`IncludeSecondaryWindows` 在本机生效，但会裁掉主窗口边界之外的弹窗部分，无法单独承担完整 APP 界面传输。
 
@@ -195,11 +195,11 @@ Sunshine 固定到提交 `03fb771731b97f181ca62b2499830106b6975341`，其中 lib
 
 源码定位：[Sunshine 输入转发](https://github.com/LizardByte/Sunshine/blob/03fb771731b97f181ca62b2499830106b6975341/src/platform/virtualhid_input.cpp#L841)、[Windows 桌面同步与 SendInput](https://github.com/LizardByte/libvirtualhid/blob/b54a7c2fc17c8c9e091f7be059f1588c59998160/src/platform/windows/windows_backend.cpp#L109)、[驱动键盘报告](https://github.com/LizardByte/libvirtualhid/blob/b54a7c2fc17c8c9e091f7be059f1588c59998160/src/platform/windows/windows_backend.cpp#L2049)。只读源码快照位于 `artifacts/research-sources/sunshine-03fb7717/`，没有构建或安装第三方组件。
 
-### 下一项有信息量的验证
+### v10 阶段的验证计划
 
 优先推进自定义协议 provider，按普通 Windows 10/11 主机的要求设立以下门槛：
 
-1. **加载与监听已验证，继续实现连接。** Rust COM provider 已在 Windows 11 Pro 客机获得真实 StartListen 回调。下一步实现认证、连接建立与会话通知，并明确输入设备契约和 remote IDD 的最小实现；监听回调不等于远程交互成功。
+1. **监听和未认证连接接入已验证，继续实现设备后端。** v10 已获得真实 OnConnected/OnReady 成功结果及 Session ID，当前明确停在 GetInputHandles。下一步实现符合该接口契约的输入设备和 remote IDD，并补认证；Session ID 不等于用户会话已经可交互。
 2. **真实会话输入与采集。** 在明确的 Session ID 内让测试 APP 收到成对输入，取得 APP 事件与 WGC 像素确认；验证输入属于已接入的会话，并核验显示设备确实由远程会话栈创建。认证、会话选择和设备生命周期必须有实际实现。
 3. **原实例来回接管。** 将本机已打开的 fixture 纳入同一认证用户的接管流程，核对 Session ID、PID/创建时间、HWND 与业务状态。检查本机 Windows 登录界面、远端可交互状态、断连恢复及本机认证接回；随后复测 UAC 和真实 APP。
 
@@ -208,6 +208,75 @@ Sunshine 固定到提交 `03fb771731b97f181ca62b2499830106b6975341`，其中 lib
 UIA 可作为并行的局部兼容性研究：保留原 APP HWND/进程，在真正锁定期间调用标准 Button/Edit/CheckBox 的 Invoke/SetValue/Toggle，同时用 APP 业务状态、独立语义操作标记和 WGC 像素三方确认。真实键鼠计数继续单独记录，不能把 UIA 的成功改记为 SendInput 成功。提供进程级超时隔离与同 PID/HWND 恢复检查，并保留自绘画布、拖拽或缺少 Value 模式的负例。
 
 本轮没有创建新的锁屏实验，也没有将原要求改为隐私模式。通用会话接管路线与有限控件自动化各有明确边界，均尚未记作本机验证通过。
+
+### v10 远程会话连接序列（2026-10-02）
+
+本节记录当时的阶段结果；下面的 v11 已继续完成会话接管、出图、输入和正常断开恢复。
+
+在无网卡的 ANYREMOTE-LAB、Windows 11 Pro build 26300 中，新增 Rust `lab-connection` feature 和 `scripts/Invoke-LabConnectionSequence.ps1`，让自定义 provider 实际调用系统 listener callback。它通过受保护命名事件触发一次连接，没有 RDP 客户端或网络传输实现；因此这轮验证的是 Windows 会话扩展接入能力。
+
+最终日志来自真正的 TermService 宿主 PID **4860**，DLL SHA256 为 `94F73CDA0EA67CA0922389FBB02DCF1468C66FC621B7A23155F82C8FCC2B1E8B`。证据根目录为 `artifacts/dual-path-20261002/`。
+
+| 实际到达阶段 | 结果与边界 |
+| --- | --- |
+| `StartListen` → `OnConnected` → `OnReady` | 系统接受连接对象；后两项返回成功。未提供用户凭据 |
+| `GetLicenseConnection` / 能力协商 | Windows 返回 16 字节的 `ERROR_ALERT / STATUS_VALID_CLIENT`，随后调用 `OnProtocolComplete(1)` |
+| `AuthenticateClientToSession` | 返回 E_NOTIMPL，交给系统默认处理；没有认证用户或选择原 console 会话 |
+| `NotifySessionId(3)` | Windows 分配连接建立阶段的 Session 3；原测试 APP 仍属于 console Session 2 |
+| `GetInputHandles` | 到达明确缺口：尚未实现键鼠设备，输出句柄清零并返回 E_NOTIMPL，连接结束 |
+| remote IDD | 已声明启用 WDDM IDD 接口，尚无自己的 remote IDD 驱动或图像输出，不能记作显示路径通过 |
+
+许可处理仅识别并校验系统发来的上述状态通知；没有生成许可证、伪造授权响应或实现完整许可交换。其他消息、长度不符及错误状态均明确拒绝。该状态流在微软协议文档中有描述，但本次结果仅代表当前 Windows 客机实际返回的状态。[许可消息流程](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpele/32851b14-da8a-4a72-9fd4-41209bddd6e8)
+
+中间失败记录也全部保留：`connection-v10-first` 的跨线程 COM 封送返回 `0x80040155`；核验 listener callback 实际属于 MTA 后，改为在同一 MTA 中持有和调用接口，其他 apartment 明确拒绝。`connection-v10-mta` 返回 `0x80070519`，原因是嵌套的 `WRDS_LISTENER_SETTINGS` 版本字段未填写；按固定版本的微软样例补齐后进入 OnReady。后续 `settings`、`license-object`、`capabilities` 三轮逐步到达尚未实现的许可接口，最终 `valid-client` 进入输入设备请求。外层 wrapper 的 `success` 仅表示实验及清理脚本成功，连接结论以回调日志为准。
+
+设备后端仍是下一项实质工作。`GetInputHandles` 要求 provider 提供符合 Windows 远程输入契约的键鼠设备句柄，不能以普通 SendInput 或任意 HID 句柄代替；remote IDD 也必须由远程会话栈创建设备节点，不能直接复用普通控制台软件显示器。[输入句柄要求](https://learn.microsoft.com/en-us/windows/win32/api/wtsprotocol/nf-wtsprotocol-iwrdsprotocolconnection-getinputhandles) · [remote IDD 要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iddcx1.4-updates-for-remote-idds)
+
+实验只临时修改客机：运行时禁用 RDP-Tcp、允许全局远程连接；结束后恢复为全局拒绝=1、RDP-Tcp 启用=1，恢复原 DLL，撤销 COM/listener 注册，核实已观察的服务宿主均卸载实验 DLL。最终 Session 3 已退出，console Session 2 仍 Active，两项相关服务 Running。主机 TermService 和显示配置未改动。检查依据为 `connection-v10-valid-client/result.json`、对应 wrapper 和 `dual-path-v10/cleanup.json`。
+
+新增路径由事件唤醒，只有触发、连接终止及实验回收的失败期限，没有固定等待后才推进的步骤。默认构建仍是被动探针。默认 provider 的 4 项测试、启用 feature 的 7 项测试及对应 Clippy 通过；COM 测试与上述真实系统回调证据分别保存。
+
+### v11 远程会话接管与最小客户端（2026-10-02）
+
+后续 **v12 已接通客户端 DPI 同步**：同一会话内真实 96/144/192 DPI 切换、APP 原生字体重建、WGC 新像素、输入和正常断开后的精确窗口恢复均通过。当前客户端默认跟随本机 DPI；下面的固定 1280×720 / 96 DPI 是 v11 历史配置。[v12 实现与完整证据](window-placement-dpi.md#v12-客户端同步远程会话-dpi2026-10-02)
+
+**核心路径已通过实机验证。** 固定的 Windows 11 Pro build 26300 客机使用自定义 RDS provider 和自建 remote IDD，把原 console Session 2 接到 `AnyRemoteProbe#0`；本机 console 变成另一条未登录的连接。原生 fixture PID 7124、HWND 458834 在接管、交互和接回过程中保持不变。APP 画面与输入继续使用我们自己的 Hyper-V Socket 协议，没有 mstsc、RDP 图形/输入通道或系统 DLL 补丁。
+
+| 验证项 | 实际结果与证据 |
+| --- | --- |
+| 原会话接管 | `EnhancedReconnect.Selected(2)` → `NotifySessionId(2)` → `Display1.OnDriverLoad(2)` → `LogonNotify(2)`；见 [首轮 provider 日志](../artifacts/session-demo-v11/guest-evidence/connection-v10-v11-enhanced-01/provider-events-8092.jsonl) |
+| remote IDD | Windows 创建 `SWD\REMOTEDISPLAYENUM\ANYREMOTELAB_REMOTEIDD_V11&SESSIONID_0002`，PnP 状态 OK；1280×720、96 DPI。驱动收到真实 DWM swapchain 并读回帧；单 APP 客户端继续从 WGC 取目标窗口 |
+| 图像与输入 | 客户端实际收到原窗口的 800×500 图像；点击编辑区后提交 `Remote session 中文`，随后原始 Ctrl+A 的四个 DOWN/UP 事件加 `R` 将全部文字替换为 `R`。见 [文字传输](../artifacts/app-demo-20261001-08/exercise-20261002T013248132Z-6599f04d/exercise.json)、[原始 Ctrl+A](../artifacts/app-demo-20261001-08/exercise-20261002T013323015Z-30f6e680/exercise.json) |
+| 从锁屏接入 | 接入前 `WTSSessionInfoEx` 明确 `locked=true`，console=Session 2；认证接管后原 Session 2 为 `AnyRemoteProbe#0`、unlocked，console=Session 3。见 [锁屏前态](../artifacts/session-demo-v11/locked-console.json)、[接管后态](../artifacts/session-demo-v11/after-locked-connect.json) |
+| 锁屏接入后的真实点击 | 经客户端窗口消息入口触发 Clear，经正常传输和 SendInput 到原 APP；fixture 记录按下、释放各一次，click_count=1，文字为空。见 [APP 回执](../artifacts/session-demo-v11/locked-client-click-result.json)。这是程序驱动 GUI 的验证，并非真人新一轮 IME 选词 |
+| 关闭客户端 | 本机 watcher 等待客户端进程退出，发出停止事件；provider 断开、runner 用 WTSConnectSession 接回 console，移除自己的注册并还原客机策略/DLL。两轮 GUI 关闭均无恢复错误。见 [正常连接恢复](../artifacts/session-demo-v11/connection-v10-demo-20261002-013830-04d360c422c7/restoration.json)、[锁屏连接恢复](../artifacts/session-demo-v11/connection-v10-demo-20261002-014234-391e5a5521ff/restoration.json)、[原实例最终状态](../artifacts/session-demo-v11/after-locked-disconnect.json) |
+
+这里的机制是先验证凭据，再让 Windows 接管并解锁远程会话；不是向仍处于 Winlogon 的原桌面强行投递普通输入。`WTSClientProtocolType` 在本次自定义 provider 中仍返回 0，不能用它单独判定 console/remote。判定同时使用 WinStation 名称、active console ID、provider 回调和会话专属显示设备。
+
+**最小客户端入口：**在本仓库 PowerShell 7 执行 `./scripts/Start-LabSessionClient.ps1`。它依赖当前已准备好的实验 VM、控制器、测试凭据和 APP helper，默认窗口标题 `AnyRemote - Remote Session`，内容区 800×500、100%。`Watch-LabSessionClient.ps1` 负责关闭后的恢复；也可用 `Stop-LabSessionClient.ps1 -RunName <launch.json 中的 run>` 显式结束。每次 launch.json、客户端 trace、恢复结果保存在 `artifacts/session-demo-v11/<run>/`。控制器回应、登录就绪、客户端退出、断开均用事件/进程等待；一小时是实验回收期限，不是输入或渲染延迟。
+
+为避免前一轮两小时任务即将到期影响人工体验，最后另起了一组演示 APP/helper，**PID 8620、HWND 1508152**，从此组自己的 console 基线接管。不能把它和前面的 PID 7124 称为跨批次同一实例。当前人工演示见 [启动记录](../artifacts/session-demo-v11/connection-v10-demo-20261002-015108-feab44f9e2e8/launch.json)、[接管状态](../artifacts/session-demo-v11/user-demo-connected.json)。原验证实例未被替换或强制结束，仍按原实验任务期限退出。
+
+#### 实现与关键修正
+
+- `IWRdsWddmIddProps1` 是本机 SDK 中实际可用的路径：回调传设备实例字符串。旧 `IWRdsWddmIddProps` 需要系统打开旧设备接口；即使驱动已经完成初始化，也曾以 disconnect reason 18 结束。切到 Props1 后开始稳定出帧。reason 18 是 driver-interface failure，不是 DWM crash。
+- UMDF 2.25 / IddCx 1.4 驱动使用 remote 和 smallest-mode 标记，调用 `IddCxAdapterDisplayConfigUpdate` 提交初始显示布局。无 EDID 的模式回调仍需完整提供。`UmdfExtensions=IddCx0102` 与所用 INF/框架匹配；驱动包为 0.11.0.4。源代码见 `drivers/remote-idd/`，Microsoft 样例衍生部分保留 MS-PL 和版权声明。
+- `GetInputHandles` 返回 S_OK 和三个 NULL，在当前客机允许继续建立会话。输入由会话内普通用户 helper 执行 SendInput。这是“未声明协议输入设备”的实测结果，不是把 HWND/HID/SendInput 伪装成设备句柄，也不等于安全桌面的输入后端已完成。
+- 普通新会话自动登录仍停在密码页；手工把原会话接向预登录 Session 3 返回 access denied。最终使用官方增强快速重连：Windows `LogonUserW` 校验测试账号，再验证 token SID，与固定测试账号一致才声明 enhanced reconnect；只接受系统返回的唯一已有会话。SID 字符串按接口要求用 LocalAlloc 分配。
+- 测试凭据只保存在 VM 内的 ACL 保护目录，以 DPAPI LocalMachine 加密；仅 SYSTEM、管理员及 TermService 所需读取权限。临时 RSA 传递私钥已删除。没有在源码、命令参数、日志或网络中保存明文密码。该固定测试账号流程不构成产品认证协议。
+- provider 日志改为保留服务身份打开的文件句柄，解决 Windows 在 RPC impersonation 回调中无法重新打开日志的问题；否则“缺少 Close 日志”会被误当成 Windows 没有调用 Close。
+
+默认 provider 仍是被动探针；带 `lab-connection` feature 的行为同时受 VM 名称和受保护事件限制。最终 feature 版本 8 项测试及 Clippy `-D warnings` 通过；客户端 73 项测试及 Clippy 通过。驱动 C++ `/W4 /WX` 编译、Inf2Cat 与签名检查通过，VM 保持 Secure Boot 开启且没有启用 testsigning；实验签名证书只加入 VM 信任存储。最终 provider SHA-256 为 `E6F1F5B54B46CD6D0AD330939C04B57D4CFBD73EFC7167840BC2B507FE3D5DB6`。
+
+#### 尚未覆盖的产品边界
+
+只验证了这个 Windows 11 Pro build 和自建 Win32 APP；微软旧接口文档的 Server 支持范围没有因此变成 Windows 10/11 的官方兼容承诺。没有验证普通稳定版 Windows 10/11、冷启动未登录、物理无显示器、任意第三方 APP、真实跨机器网络或硬件编码。
+
+本轮断开策略会把已认证的会话接回可交互 console：即使开始时锁屏，结束后也没有恢复原锁态。正式产品必须设计并验证本机重新认证、原锁态恢复、用户主动登录抢回、异常退出和断电恢复；不能把现有正常收尾称为完整安全策略。UAC 助手尚未接入这个 remote IDD 会话；之前独立 UAC 实验不替代本轮验收。动态远程分辨率/DPI、remote IDD 与客户端 viewport 的联动也仍未接入。
+
+实验只更改 VM：连接期间暂禁用 RDP-Tcp listener、启用全局会话接入，结束恢复原配置。产品与用户 RDP 的交替使用尚需专门验收，当前不能把实验 wrapper 当作共存实现。宿主机 TermService、显示器模式和系统 DPI 没有改动。
+
+官方接口依据：[增强快速重连属性](https://learn.microsoft.com/en-us/windows/win32/api/wtsprotocol/nf-wtsprotocol-iwrdsprotocolconnection-queryproperty)、[会话仲裁](https://learn.microsoft.com/en-us/windows/win32/api/wtsprotocol/nn-wtsprotocol-iwrdsenhancedfastreconnectarbitrator)、[remote IDD](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/iddcx1.4-updates-for-remote-idds)、[WTSConnectSession](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsconnectsessionw)。成功与失败的原始日志均保存在 `artifacts/session-demo-v11/guest-evidence/`。
 
 ### Rust 加载探针：2026-10-01
 

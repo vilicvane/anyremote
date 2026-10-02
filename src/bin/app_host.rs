@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     thread::{self, JoinHandle},
@@ -53,11 +53,15 @@ mod host_events;
 mod host_pipeline;
 #[path = "../hyperv_socket.rs"]
 mod hyperv_socket;
+#[path = "../remote_display.rs"]
+mod remote_display;
 #[path = "../remote_wire.rs"]
 mod remote_wire;
 #[allow(dead_code)]
 #[path = "../session.rs"]
 mod session;
+#[path = "../source_geometry.rs"]
+mod source_geometry;
 #[path = "../text_style.rs"]
 mod text_style;
 #[path = "../window_placement.rs"]
@@ -69,8 +73,9 @@ use host_pipeline::{AsyncLog, Outbound, Outbox, elapsed_us};
 use hyperv_socket::{HyperVListener, HyperVStream};
 use remote_wire::{
     CaretRect, CursorInfo, CursorShape, HostTiming, InputEvent, InputResult, KeyIdentity,
-    KeyboardState, Request, Response, ResponseKind,
+    KeyboardState, Request, Response, ResponseKind, ViewportSpec,
 };
+use source_geometry::{CaptureGeometry, NativeGeometry};
 use text_style::TextStyleReader;
 
 #[derive(Parser)]
@@ -87,6 +92,9 @@ struct Arguments {
     out: PathBuf,
     #[arg(long, default_value_t = 3600)]
     seconds: u64,
+    /// Follow client DPI using the dedicated VM remote IDD control interface.
+    #[arg(long)]
+    sync_remote_display: bool,
 }
 
 fn parse_hwnd(value: &str) -> std::result::Result<usize, String> {
@@ -361,6 +369,7 @@ impl Target {
             "previous key cleanup is still pending"
         );
         if let InputEvent::LeftUp {
+            geometry_generation,
             x,
             y,
             width,
@@ -374,6 +383,7 @@ impl Target {
             // Release takes priority over stale geometry, lost focus, or a closed
             // target. Only a valid target point may move the pointer beforehand.
             let move_event = InputEvent::Move {
+                geometry_generation,
                 x,
                 y,
                 width,
@@ -406,18 +416,21 @@ impl Target {
                 y,
                 width: displayed_width,
                 height: displayed_height,
+                ..
             }
             | InputEvent::Move {
                 x,
                 y,
                 width: displayed_width,
                 height: displayed_height,
+                ..
             }
             | InputEvent::LeftDown {
                 x,
                 y,
                 width: displayed_width,
                 height: displayed_height,
+                ..
             } => {
                 if !moving {
                     ensure!(
@@ -591,6 +604,9 @@ impl Target {
                     repeat_count,
                     &mut NativeKeyboard::new(self.hwnd),
                 )?;
+            }
+            InputEvent::Viewport { .. } => {
+                unreachable!("viewport is processed by the host geometry lease")
             }
             InputEvent::Text { .. } => {
                 unreachable!("Text is processed through the owned Unicode batch path")
@@ -1485,81 +1501,140 @@ impl Drop for ConnectionIo {
 }
 
 struct CapturedUpdate {
+    geometry: CaptureGeometry,
     frame: std::result::Result<CapturedFrame, String>,
     began_us: u64,
     completed_us: u64,
 }
 struct CapturePump {
     pending: Arc<Mutex<Option<CapturedUpdate>>>,
+    requested: Arc<Mutex<Option<CaptureGeometry>>>,
     stopped: Arc<AtomicBool>,
     wake: Arc<Signal>,
     worker: Option<JoinHandle<()>>,
 }
 impl CapturePump {
-    fn start(hwnd: HWND, pid: u32, host_wake: Arc<Signal>, origin: Instant) -> Result<Self> {
+    fn start(
+        hwnd: HWND,
+        pid: u32,
+        host_wake: Arc<Signal>,
+        origin: Instant,
+        native_revision: Arc<AtomicU64>,
+    ) -> Result<Self> {
         let hwnd_value = hwnd.0 as usize;
         let pending = Arc::new(Mutex::new(None));
+        let requested = Arc::new(Mutex::new(None::<CaptureGeometry>));
         let stopped = Arc::new(AtomicBool::new(false));
         let wake = Signal::new();
         let slot = pending.clone();
+        let commands = requested.clone();
         let stop = stopped.clone();
         let signal = wake.clone();
         let worker = thread::Builder::new()
             .name("app-wgc-capture".into())
             .spawn(move || {
-                let started = elapsed_us(origin);
-                let result = (|| -> Result<()> {
-                    let hwnd = HWND(hwnd_value as *mut _);
-                    let target = Target::new(hwnd_value, pid)?;
-                    let arrived = signal.clone();
-                    let mut capture = WindowCapture::new_event_driven(hwnd, false, move || {
-                        arrived.notify(FRAME)
-                    })?;
-                    // Consume an initial surface even if arrival raced construction.
-                    signal.notify(FRAME);
-                    loop {
-                        signal.wait(None);
-                        if stop.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        let began_us = elapsed_us(origin);
-                        match capture.try_latest_frame() {
-                            Ok(Some(frame)) => {
-                                let frame =
-                                    target.crop(frame).map_err(|error| format!("{error:#}"));
+                let hwnd = HWND(hwnd_value as *mut _);
+                let mut current: Option<CaptureGeometry> = None;
+                let mut capture: Option<WindowCapture> = None;
+                loop {
+                    signal.wait(None);
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    // One slot coalesces resize storms. Rebuild only the newest
+                    // requested epoch; never queue one capture session per resize.
+                    let newest_geometry = { commands.lock().unwrap().take() };
+                    if let Some(spec) = newest_geometry {
+                        capture.take();
+                        current = Some(spec.clone());
+                        let arrived = signal.clone();
+                        match WindowCapture::new_event_driven(hwnd, false, move || {
+                            arrived.notify(FRAME)
+                        }) {
+                            Ok(session) => {
+                                capture = Some(session);
+                                signal.notify(FRAME);
+                            }
+                            Err(error) => {
                                 *slot.lock().unwrap() = Some(CapturedUpdate {
-                                    frame,
-                                    began_us,
+                                    geometry: spec,
+                                    frame: Err(format!("{error:#}")),
+                                    began_us: elapsed_us(origin),
                                     completed_us: elapsed_us(origin),
                                 });
                                 host_wake.notify(FRAME);
+                                continue;
                             }
-                            Ok(None) => {}
-                            Err(error) => return Err(error),
                         }
                     }
-                })();
-                if let Err(error) = result {
+                    let (Some(spec), Some(capture)) = (&current, &mut capture) else {
+                        continue;
+                    };
+                    let began_us = elapsed_us(origin);
+                    let result = (|| -> Result<Option<CapturedFrame>> {
+                        let before = NativeGeometry::read(hwnd, pid)?;
+                        let revision = native_revision.load(Ordering::Acquire);
+                        if before != spec.native || revision != spec.native_revision {
+                            host_wake.notify(CONTEXT);
+                            return Ok(None);
+                        }
+                        let Some(frame) = capture.try_latest_frame()? else {
+                            return Ok(None);
+                        };
+                        let target = Target::new(hwnd_value, pid)?;
+                        let frame = target.crop(frame)?;
+                        let after = NativeGeometry::read(hwnd, pid)?;
+                        let revision = native_revision.load(Ordering::Acquire);
+                        if !spec.accepts(
+                            spec.info.generation,
+                            revision,
+                            &after,
+                            frame.width,
+                            frame.height,
+                        ) {
+                            host_wake.notify(CONTEXT);
+                            return Ok(None);
+                        }
+                        Ok(Some(frame))
+                    })();
+                    let frame = match result {
+                        Ok(Some(frame)) => Ok(frame),
+                        Ok(None) => continue,
+                        Err(error) => Err(format!("{error:#}")),
+                    };
+                    // A newer command supersedes even a completed old GPU readback.
+                    if commands.lock().unwrap().is_some() {
+                        signal.notify(FRAME);
+                        continue;
+                    }
                     *slot.lock().unwrap() = Some(CapturedUpdate {
-                        frame: Err(format!("{error:#}")),
-                        began_us: started,
+                        geometry: spec.clone(),
+                        frame,
+                        began_us,
                         completed_us: elapsed_us(origin),
                     });
                     host_wake.notify(FRAME);
                 }
             })
-            .context("start event-driven WGC worker")?;
+            .context("start geometry-aware WGC worker")?;
         Ok(Self {
             pending,
+            requested,
             stopped,
             wake,
             worker: Some(worker),
         })
     }
+    fn set_geometry(&self, geometry: CaptureGeometry) {
+        *self.pending.lock().unwrap() = None;
+        *self.requested.lock().unwrap() = Some(geometry);
+        self.wake.notify(FRAME);
+    }
     fn take(&self) -> Option<CapturedUpdate> {
         self.pending.lock().unwrap().take()
     }
 }
+
 impl Drop for CapturePump {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
@@ -1581,6 +1656,12 @@ struct Host {
     origin: Instant,
     wake: Arc<Signal>,
     watch_alive: Arc<AtomicBool>,
+    native_geometry_revision: Arc<AtomicU64>,
+    geometry: Option<CaptureGeometry>,
+    next_geometry_generation: u64,
+    geometry_unavailable: bool,
+    latest_viewport: Option<ViewportSpec>,
+    sync_remote_display: bool,
     pointer: PointerLease,
     keyboard: KeyboardLease,
     unicode: UnicodeLease,
@@ -1683,14 +1764,18 @@ impl Host {
             self.target.pid,
             self.wake.clone(),
             self.origin,
+            self.native_geometry_revision.clone(),
         )?;
+        self.geometry = None;
+        self.latest_viewport = None;
         let mut placement =
             window_placement::PlacementLease::new(self.target.hwnd, self.target.pid);
+        self.refresh_geometry(&capture, &mut placement, true)?;
         let result = (|| -> Result<()> {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v7"}),
+                json!({"protocol":"event-driven v8"}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();
@@ -1714,6 +1799,7 @@ impl Host {
                 );
                 ensure!(events & CLOSED == 0, "{}", io.error());
                 self.guard_owned_pointer()?;
+                let geometry_changed = self.refresh_geometry(&capture, &mut placement, false)?;
                 let mut inputs_processed = false;
                 // Native context events and input take precedence over image
                 // work. No GPU, image compression, or socket write runs here.
@@ -1725,7 +1811,7 @@ impl Host {
                     sequence = Some(received.request.seq);
                     last_request = received.received_at;
                     let had_events = !received.request.events.is_empty();
-                    let ack = self.process_request(received, &mut placement)?;
+                    let ack = self.process_request(received, &mut placement, &capture)?;
                     io.outbox.push(Outbound {
                         response: ack,
                         pixels: vec![],
@@ -1734,7 +1820,11 @@ impl Host {
                     inputs_processed |= had_events;
                 }
                 let frame = capture.take();
-                if inputs_processed || frame.is_some() || events & (CONTEXT | STYLE) != 0 {
+                if inputs_processed
+                    || geometry_changed
+                    || frame.is_some()
+                    || events & (CONTEXT | STYLE) != 0
+                {
                     self.publish_update(
                         &io.outbox,
                         sequence.unwrap_or(0),
@@ -1747,7 +1837,16 @@ impl Host {
         // Always release before joining capture/transport threads. In particular,
         // a stalled GPU readback must not delay releasing this connection's keys.
         let cleanup = self.cleanup_owned_input();
-        if cleanup.is_ok() {
+        if cleanup.is_ok() && self.sync_remote_display {
+            // The lab session owner saved placement before the OS attached the
+            // remote display. It restores after returning to the console, whose
+            // monitor and DPI do not exist in this remote display topology.
+            log(
+                &mut self.log,
+                "placement_restore_deferred",
+                json!({"owner":"lab remote-session runner","reason":"return to console before restoring the pre-session window geometry"}),
+            )?;
+        } else if cleanup.is_ok() {
             let restored = placement.restore();
             log(
                 &mut self.log,
@@ -1760,10 +1859,195 @@ impl Host {
         result.and(cleanup)
     }
 
+    fn install_geometry(
+        &mut self,
+        capture: &CapturePump,
+        native: NativeGeometry,
+        applied: Option<(ViewportSpec, window_placement::ViewportApplied)>,
+    ) -> Result<()> {
+        self.next_geometry_generation = self
+            .next_geometry_generation
+            .checked_add(1)
+            .context("source geometry generation exhausted")?;
+        let mut geometry = CaptureGeometry::new(
+            native,
+            self.native_geometry_revision.load(Ordering::Acquire),
+            self.next_geometry_generation,
+            self.geometry.as_ref().map(|v| &v.info),
+        );
+        if let Some((spec, applied)) = applied {
+            geometry.info.applied_viewport_request_generation = spec.request_generation;
+            geometry.info.requested_client_dpi = spec.client_dpi;
+            geometry.info.constrained = applied.constrained;
+            geometry.info.dpi_mismatch = geometry.native.dpi != spec.client_dpi;
+            geometry.info.detail = applied.detail;
+        }
+        log(
+            &mut self.log,
+            "source_geometry",
+            json!({"geometry":geometry.info,"native_revision":geometry.native_revision}),
+        )?;
+        capture.set_geometry(geometry.clone());
+        self.geometry = Some(geometry);
+        self.geometry_unavailable = false;
+        Ok(())
+    }
+
+    fn refresh_geometry(
+        &mut self,
+        capture: &CapturePump,
+        placement: &mut window_placement::PlacementLease,
+        force: bool,
+    ) -> Result<bool> {
+        let mut native = match NativeGeometry::read(self.target.hwnd, self.target.pid) {
+            Ok(value) => value,
+            Err(_) => {
+                let changed = !self.geometry_unavailable;
+                self.geometry_unavailable = true;
+                if let Some(geometry) = &mut self.geometry {
+                    geometry.info.pending_frame = true;
+                }
+                if self.pointer.state.held
+                    || !self.keyboard.owned.is_empty()
+                    || self.unicode.pending.is_some()
+                {
+                    self.cleanup_owned_input()?;
+                }
+                return Ok(changed);
+            }
+        };
+        let revision = self.native_geometry_revision.load(Ordering::Acquire);
+        let changed = force
+            || self.geometry_unavailable
+            || self
+                .geometry
+                .as_ref()
+                .is_none_or(|g| g.changed(&native, revision));
+        if !changed {
+            return Ok(false);
+        }
+        // A source reflow invalidates any gesture tied to the old pixel geometry.
+        if self.pointer.state.held
+            || !self.keyboard.owned.is_empty()
+            || self.unicode.pending.is_some()
+        {
+            self.cleanup_owned_input()?;
+        }
+        let mut applied = None;
+        // Cross-monitor WM_DPICHANGED may settle after the first SetWindowPos.
+        // Recompute the latest viewport only on an actual DPI transition; ordinary
+        // layout/caret events must never create a self-sustaining resize loop.
+        if self
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.native.dpi != native.dpi)
+            && let Some(spec) = self.latest_viewport
+            && ensure_unlocked().is_ok()
+        {
+            let result = placement.apply_viewport(&placement_spec(spec))?;
+            native = NativeGeometry::read(self.target.hwnd, self.target.pid)?;
+            applied = Some((spec, result));
+        }
+        self.install_geometry(capture, native, applied)?;
+        Ok(true)
+    }
+
+    fn apply_viewport(
+        &mut self,
+        spec: ViewportSpec,
+        placement: &mut window_placement::PlacementLease,
+        capture: &CapturePump,
+    ) -> Result<()> {
+        self.target.validate()?;
+        ensure_unlocked()?;
+        ensure!(
+            self.latest_viewport
+                .is_none_or(|old| spec.request_generation > old.request_generation),
+            "stale viewport request generation ignored"
+        );
+        ensure!(
+            !self.pointer.state.held
+                && self.keyboard.owned.is_empty()
+                && self.unicode.pending.is_none(),
+            "release owned input before changing viewport"
+        );
+        for button in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+            ensure!(
+                unsafe { GetAsyncKeyState(i32::from(button.0)) } >= 0,
+                "local mouse button is held; viewport change rejected"
+            );
+        }
+        if self.sync_remote_display {
+            let scale = remote_display::request_dpi(spec.client_dpi)?;
+            log(
+                &mut self.log,
+                "remote_display_scale_requested",
+                json!({"dpi":spec.client_dpi,"scale_percent":scale,"viewport_generation":spec.request_generation}),
+            )?;
+        }
+        let applied = placement.apply_viewport(&placement_spec(spec))?;
+        let native = NativeGeometry::read(self.target.hwnd, self.target.pid)?;
+        self.latest_viewport = Some(spec);
+        // Even a constrained/no-op viewport gets a new capture session and initial
+        // image. A static APP cannot leave the client waiting for an absent redraw.
+        self.install_geometry(capture, native, Some((spec, applied)))
+    }
+
+    fn validate_pointer_geometry(&self, event: &InputEvent) -> Result<()> {
+        let (generation, width, height) = match *event {
+            InputEvent::Move {
+                geometry_generation,
+                width,
+                height,
+                ..
+            }
+            | InputEvent::Click {
+                geometry_generation,
+                width,
+                height,
+                ..
+            }
+            | InputEvent::LeftDown {
+                geometry_generation,
+                width,
+                height,
+                ..
+            }
+            | InputEvent::LeftUp {
+                geometry_generation,
+                width,
+                height,
+                ..
+            } => (geometry_generation, width, height),
+            _ => return Ok(()),
+        };
+        let geometry = self
+            .geometry
+            .as_ref()
+            .context("source geometry has no frame yet")?;
+        ensure!(
+            !geometry.info.pending_frame && !self.geometry_unavailable,
+            "source geometry is waiting for a fresh frame; pointer input rejected"
+        );
+        let live = NativeGeometry::read(self.target.hwnd, self.target.pid)?;
+        ensure!(
+            geometry.accepts(
+                generation,
+                self.native_geometry_revision.load(Ordering::Acquire),
+                &live,
+                width,
+                height
+            ),
+            "stale source geometry generation; pointer input rejected"
+        );
+        Ok(())
+    }
+
     fn process_request(
         &mut self,
         received: ReceivedRequest,
         placement: &mut window_placement::PlacementLease,
+        capture: &CapturePump,
     ) -> Result<Response> {
         let input_started_us = elapsed_us(self.origin);
         self.guard_owned_pointer()?;
@@ -1822,17 +2106,32 @@ impl Host {
                 continue;
             }
             let result = (|| -> Result<()> {
+                if let InputEvent::Viewport { spec } = *event {
+                    return self.apply_viewport(spec, placement, capture);
+                }
+                if matches!(
+                    event,
+                    InputEvent::Move { .. }
+                        | InputEvent::Click { .. }
+                        | InputEvent::LeftDown { .. }
+                        | InputEvent::LeftUp { .. }
+                ) {
+                    self.refresh_geometry(capture, placement, false)?;
+                    self.validate_pointer_geometry(event)?;
+                }
                 if let InputEvent::LeftDown {
                     x,
                     y,
                     width,
                     height,
+                    ..
                 }
                 | InputEvent::Click {
                     x,
                     y,
                     width,
                     height,
+                    ..
                 } = *event
                     && !self.pointer.state.held
                 {
@@ -1849,6 +2148,10 @@ impl Host {
                             "placement_adjusted",
                             json!({"reason":"requested source pixel was outside all physical monitors"}),
                         )?;
+                        self.refresh_geometry(capture, placement, true)?;
+                        anyhow::bail!(
+                            "source moved into the physical desktop; wait for its new geometry frame before clicking"
+                        );
                     }
                 }
                 self.target
@@ -1859,6 +2162,8 @@ impl Host {
                     self.input_accepted += 1;
                     input_results.push(InputResult { accepted:true, detail:if matches!(event, InputEvent::KeyboardReset { .. }) {
                         "old owned keys released; newer epoch synchronized without synthesized DOWN".into()
+                    } else if matches!(event, InputEvent::Viewport {..}) {
+                        "viewport applied; pointer input waits for pixels from its new geometry generation".into()
                     } else if matches!(event, InputEvent::CancelPointer) {
                         "connection-owned pointer cancelled or already unheld".into()
                     } else { "SendInput accepted the event; APP receipt and painting are asynchronous".into() } });
@@ -1882,6 +2187,7 @@ impl Host {
         let input_completed_us = elapsed_us(self.origin);
         Ok(Response {
             kind: ResponseKind::Ack,
+            geometry: self.geometry.as_ref().map(|v| v.info.clone()),
             seq: request.seq,
             frame_id: self.frame_id,
             width: 0,
@@ -1924,13 +2230,38 @@ impl Host {
             timing.capture_completed_us = Some(captured.completed_us);
             match captured.frame {
                 Ok(value) if status == "streaming" => {
-                    self.frame_id += 1;
-                    frame = Some(value);
+                    let live = NativeGeometry::read(self.target.hwnd, self.target.pid)?;
+                    let revision = self.native_geometry_revision.load(Ordering::Acquire);
+                    if let Some(geometry) = &mut self.geometry
+                        && geometry.accepts(
+                            captured.geometry.info.generation,
+                            revision,
+                            &live,
+                            value.width,
+                            value.height,
+                        )
+                        && captured.geometry.native_revision == geometry.native_revision
+                    {
+                        geometry.info.pending_frame = false;
+                        self.frame_id += 1;
+                        frame = Some(value);
+                    } else {
+                        self.wake.notify(CONTEXT);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    status = format!("capture paused: {error}");
-                    self.cleanup_owned_input()?;
+                    if self
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.info.generation == captured.geometry.info.generation)
+                    {
+                        status = format!("capture paused: {error}");
+                        if let Some(geometry) = &mut self.geometry {
+                            geometry.info.pending_frame = true;
+                        }
+                        self.cleanup_owned_input()?;
+                    }
                 }
             }
         }
@@ -1952,6 +2283,7 @@ impl Host {
         timing.queued_us = elapsed_us(self.origin);
         let response = Response {
             kind: ResponseKind::Update,
+            geometry: self.geometry.as_ref().map(|v| v.info.clone()),
             seq: sequence,
             frame_id: self.frame_id,
             width: frame.as_ref().map_or(0, |frame| frame.width),
@@ -1974,6 +2306,15 @@ impl Host {
     }
 }
 
+fn placement_spec(spec: ViewportSpec) -> window_placement::ViewportSpec {
+    window_placement::ViewportSpec {
+        physical_width: spec.physical_width,
+        physical_height: spec.physical_height,
+        client_dpi: spec.client_dpi,
+        request_generation: spec.request_generation,
+    }
+}
+
 fn run(args: Arguments) -> Result<()> {
     ensure!(
         (1..=14400).contains(&args.seconds),
@@ -1993,7 +2334,7 @@ fn run(args: Arguments) -> Result<()> {
     let target = Target::new(args.hwnd, args.pid)?;
     let origin = Instant::now();
     let wake = Signal::new();
-    let _desktop_watch = DesktopWatch::start(wake.clone())?;
+    let _desktop_watch = DesktopWatch::start_for_target(wake.clone(), target.hwnd)?;
     let style_wake = wake.clone();
     let text_style = TextStyleReader::new_with_notification(
         target.hwnd,
@@ -2024,6 +2365,12 @@ fn run(args: Arguments) -> Result<()> {
         origin,
         wake,
         watch_alive: _desktop_watch.health(),
+        native_geometry_revision: _desktop_watch.geometry_revision(),
+        geometry: None,
+        next_geometry_generation: 0,
+        geometry_unavailable: false,
+        latest_viewport: None,
+        sync_remote_display: args.sync_remote_display,
         pointer: PointerLease::default(),
         keyboard: KeyboardLease::default(),
         unicode: UnicodeLease::default(),
