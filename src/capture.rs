@@ -148,7 +148,24 @@ impl WindowCapture {
         cursor_enabled: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::new_configured(hwnd, false, Some(cursor_enabled), Some(Arc::new(wake)))
+        Self::new_event_driven_with_secondary(hwnd, false, cursor_enabled, wake)
+    }
+
+    /// Secondary composition is an explicit diagnostic option. Independent
+    /// window streams normally leave it disabled to avoid double composition.
+    #[allow(dead_code)]
+    pub fn new_event_driven_with_secondary(
+        hwnd: HWND,
+        include_secondary: bool,
+        cursor_enabled: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::new_configured(
+            hwnd,
+            include_secondary,
+            Some(cursor_enabled),
+            Some(Arc::new(wake)),
+        )
     }
 
     fn new_configured(

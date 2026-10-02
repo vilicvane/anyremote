@@ -33,7 +33,10 @@ use windows::{
             SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, StretchDIBits,
             TRANSPARENT, TextOutW,
         },
-        System::{DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW},
+        System::{
+            DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW,
+            Threading::GetCurrentThreadId,
+        },
         UI::{
             HiDpi::{
                 AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -318,11 +321,17 @@ impl InputQueue {
             self.latest_move = None;
             self.ordered.push_back(input);
             true
-        } else if matches!(input.event, InputEvent::Move { .. }) {
+        } else if matches!(
+            input.event,
+            InputEvent::Move { .. } | InputEvent::PointerMotion { .. }
+        ) {
             self.latest_move = Some(input);
             true
         } else {
-            let release = matches!(input.event, InputEvent::LeftUp { .. });
+            let release = matches!(
+                input.event,
+                InputEvent::LeftUp { .. } | InputEvent::PointerFinish { .. }
+            );
             if matches!(
                 input.event,
                 InputEvent::LeftDown { .. } | InputEvent::Click { .. }
@@ -386,7 +395,10 @@ impl InputQueue {
         {
             pointer_boundary = matches!(
                 input.event,
-                InputEvent::LeftDown { .. } | InputEvent::LeftUp { .. } | InputEvent::CancelPointer
+                InputEvent::LeftDown { .. }
+                    | InputEvent::LeftUp { .. }
+                    | InputEvent::PointerFinish { .. }
+                    | InputEvent::CancelPointer
             );
             batch.push(input);
             if pointer_boundary {
@@ -466,7 +478,9 @@ impl InputQueue {
         self.ordered.retain(|input| {
             matches!(
                 input.event,
-                InputEvent::CancelPointer | InputEvent::LeftUp { .. }
+                InputEvent::CancelPointer
+                    | InputEvent::LeftUp { .. }
+                    | InputEvent::PointerFinish { .. }
             )
         });
     }
@@ -561,9 +575,9 @@ impl InputQueue {
             if ack.accepted {
                 match event {
                     InputEvent::LeftDown { .. } => self.pointer_owned = true,
-                    InputEvent::LeftUp { .. } | InputEvent::CancelPointer => {
-                        self.pointer_owned = false
-                    }
+                    InputEvent::LeftUp { .. }
+                    | InputEvent::PointerFinish { .. }
+                    | InputEvent::CancelPointer => self.pointer_owned = false,
                     _ => {}
                 }
             }
@@ -628,7 +642,9 @@ impl InputQueue {
             for input in batch.into_iter().filter(|input| {
                 matches!(
                     input.event,
-                    InputEvent::LeftUp { .. } | InputEvent::CancelPointer
+                    InputEvent::LeftUp { .. }
+                        | InputEvent::PointerFinish { .. }
+                        | InputEvent::CancelPointer
                 )
             }) {
                 self.ordered.push_front(input);
@@ -651,7 +667,9 @@ impl InputQueue {
             .filter_map(|input| {
                 if matches!(
                     input.event,
-                    InputEvent::LeftUp { .. } | InputEvent::CancelPointer
+                    InputEvent::LeftUp { .. }
+                        | InputEvent::PointerFinish { .. }
+                        | InputEvent::CancelPointer
                 ) || (previous == Some(input.identity) && input.created.elapsed() <= STALE_AFTER)
                 {
                     Some(input.event)
@@ -754,6 +772,7 @@ struct Shared {
     ime_composing: bool,
     ime_anchor: Option<[i32; 4]>,
     pointer_release: Option<String>,
+    pointer_state: remote_wire::PointerState,
     text_style: Option<TextStyle>,
     ime_font_status: serde_json::Value,
     preedit_units: usize,
@@ -840,6 +859,7 @@ impl Default for Shared {
             ime_composing: false,
             ime_anchor: None,
             pointer_release: None,
+            pointer_state: Default::default(),
             text_style: None,
             ime_font_status: serde_json::Value::Null,
             preedit_units: 0,
@@ -885,7 +905,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "last_live_response_age_ms": shared.last_live_response.map(|at| at.elapsed().as_millis()),
         "cursor": shared.cursor, "caret": shared.caret,
         "text_style":shared.text_style,
-        "pointer_release":shared.pointer_release,
+        "pointer_release":shared.pointer_release,"pointer_state":shared.pointer_state,
         "keyboard_state":shared.keyboard_state,"keyboard_client":shared.keyboard_client,
         "keyboard_release":shared.keyboard_release,
         "local_ime": {"starts":shared.ime_starts,"commits":shared.ime_commits,
@@ -1209,6 +1229,7 @@ fn worker(
                             state.input_rtt_ms =
                                 Some(received.duration_since(sent.sent).as_secs_f64() * 1000.0);
                             state.keyboard_state = json!(response.keyboard_state);
+                            state.pointer_state = response.pointer_state;
                             state.keyboard_client = keyboard_client;
                             if let Some(error) = last_error {
                                 state.last_input_error = Some(error);
@@ -1242,6 +1263,7 @@ fn worker(
                                 state.caret = frame.response.caret;
                                 state.text_style = frame.response.text_style.clone();
                                 state.geometry = frame.response.geometry.clone();
+                                state.pointer_state = frame.response.pointer_state;
                                 if frame.response.width > 0 {
                                     state.received += 1;
                                     state.frame = Some(frame);
@@ -1557,7 +1579,39 @@ impl DiagnosticCapture {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LocalGesture {
+    id: u64,
+    screen: [i32; 2],
+    window: [i32; 4],
+    scale: [f64; 2],
+    native: bool,
+    offset: [i32; 2],
+}
+thread_local! { static NATIVE_DRAG_UI: Cell<*const Ui> = const {Cell::new(std::ptr::null())}; }
+unsafe extern "system" fn drag_keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 {
+            let down = lp.0 & (1 << 31) == 0;
+            let message = if down { WM_KEYDOWN } else { WM_KEYUP };
+            NATIVE_DRAG_UI.with(|slot| {
+                let ui = slot.get();
+                if !ui.is_null() {
+                    let raw = key_route(message, wp.0 as u16, lp.0, false).key();
+                    (*ui).events.lock().unwrap().raw_key(raw, None, true);
+                    if down && wp.0 == 0x1b {
+                        (*ui).drag_cancelled.set(true);
+                    }
+                }
+            });
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+}
 struct Ui {
+    gesture: Cell<Option<LocalGesture>>,
+    next_gesture: Cell<u64>,
+    drag_cancelled: Cell<bool>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<InputSignal>,
     stop: Arc<AtomicBool>,
@@ -1711,6 +1765,9 @@ fn next_viewport(
 }
 
 unsafe fn publish_viewport(hwnd: HWND, ui: &Ui) {
+    if ui.gesture.get().is_some_and(|g| g.native) {
+        return;
+    }
     if ui.initializing.get() {
         return;
     }
@@ -1792,6 +1849,16 @@ unsafe fn captured_point(
 }
 
 unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
+    if ui.gesture.get().is_some_and(|g| g.native) {
+        if !force {
+            return;
+        }
+        ui.drag_cancelled.set(true);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+    }
+    ui.gesture.set(None);
     // Clear first: ReleaseCapture can synchronously reenter WM_CAPTURECHANGED.
     let identity = ui.mouse_down.take().or_else(|| {
         force.then(|| {
@@ -1812,6 +1879,151 @@ unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
     unsafe {
         if GetCapture() == hwnd {
             let _ = ReleaseCapture();
+        }
+    }
+}
+
+unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
+    unsafe {
+        let Some(mut gesture) = ui.gesture.get() else {
+            return;
+        };
+        let remote = ui.shared.lock().unwrap().pointer_state;
+        if remote.gesture_id != gesture.id {
+            return;
+        }
+        if gesture.native {
+            if !ui.shared.lock().unwrap().connected {
+                ui.drag_cancelled.set(true);
+                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        if let Some(hit) = remote.system_hit
+            && remote.held
+            && ui.mouse_down.get().is_some()
+            && GetAsyncKeyState(1) < 0
+            && GetCapture() == hwnd
+            && GetForegroundWindow() == hwnd
+        {
+            let Ok(hook) = SetWindowsHookExW(
+                WH_KEYBOARD,
+                Some(drag_keyboard_hook),
+                None,
+                GetCurrentThreadId(),
+            ) else {
+                ui.telemetry.trace(
+                    "local_window_drag_unavailable",
+                    json!({"reason":"keyboard hook installation failed"}),
+                );
+                cancel_capture(hwnd, ui, true);
+                return;
+            };
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_err() {
+                let _ = UnhookWindowsHookEx(hook);
+                return;
+            }
+            // Do not accumulate coordinates from either moving window.
+            let x = gesture.window[0] + cursor.x - gesture.screen[0];
+            let y = gesture.window[1] + cursor.y - gesture.screen[1];
+            if hit == HTCAPTION as i32 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            gesture.native = true;
+            ui.gesture.set(Some(gesture));
+            ui.drag_cancelled.set(false);
+            ui.events.lock().unwrap().latest_move = None;
+            ui.events
+                .lock()
+                .unwrap()
+                .reset_keyboard("local window move owns the keyboard");
+            // Ownership transfers now. Finish the remote native loop before
+            // the local loop begins, so a stationary local drag never leaves a
+            // remote button held or needs periodic liveness messages.
+            if let Some(identity) = ui.mouse_down.take() {
+                ui.queue(
+                    InputEvent::PointerFinish {
+                        gesture_id: gesture.id,
+                        cancel: false,
+                    },
+                    identity,
+                );
+            }
+            let _ = ReleaseCapture();
+            NATIVE_DRAG_UI.set(ui as *const Ui);
+            ui.telemetry.trace(
+                "local_window_drag_started",
+                json!({"gesture_id":gesture.id,"hit":hit,"remote_offset":remote.offset}),
+            );
+            DefWindowProcW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                WPARAM(hit as usize),
+                LPARAM(((cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16)) as isize),
+            );
+            let _ = UnhookWindowsHookEx(hook);
+            NATIVE_DRAG_UI.set(std::ptr::null());
+            let cancelled = ui.drag_cancelled.get();
+            if cancelled && IsWindow(Some(hwnd)).as_bool() {
+                let r = gesture.window;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r[0],
+                    r[1],
+                    r[2] - r[0],
+                    r[3] - r[1],
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Some(identity) = ui.mouse_down.take() {
+                ui.queue(
+                    InputEvent::PointerFinish {
+                        gesture_id: gesture.id,
+                        cancel: cancelled,
+                    },
+                    identity,
+                );
+            }
+            ui.gesture.set(None);
+            ui.telemetry.trace(
+                "local_window_drag_ended",
+                json!({"gesture_id":gesture.id,"cancelled":cancelled}),
+            );
+            if IsWindow(Some(hwnd)).as_bool() {
+                publish_viewport(hwnd, ui);
+            }
+        } else if remote.system_hit.is_none() && remote.offset != gesture.offset {
+            // An APP-managed move keeps receiving raw motion. Mirror only actual
+            // translations; no guessed title region or client-side capture takeover.
+            gesture.offset = remote.offset;
+            ui.gesture.set(Some(gesture));
+            let x =
+                gesture.window[0] + (f64::from(remote.offset[0]) / gesture.scale[0]).round() as i32;
+            let y =
+                gesture.window[1] + (f64::from(remote.offset[1]) / gesture.scale[1]).round() as i32;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            ui.telemetry.trace(
+                "app_window_translation",
+                json!({"gesture_id":gesture.id,"remote_offset":remote.offset,"local_origin":[x,y]}),
+            );
         }
     }
 }
@@ -2358,6 +2570,15 @@ unsafe extern "system" fn window_proc(
         }
         let ui = &*pointer;
         match message {
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE | WM_WINDOWPOSCHANGED
+                if ui.gesture.get().is_some_and(|g| g.native) =>
+            {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                ui.telemetry.trace("local_native_move_event", json!({"message":message,
+                    "gesture_id":ui.gesture.get().map(|g|g.id),"rect":[r.left,r.top,r.right,r.bottom]}));
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
             WM_PAINT => {
                 paint(hwnd, ui);
                 LRESULT(0)
@@ -2393,6 +2614,7 @@ unsafe extern "system" fn window_proc(
                 }
                 if message == WM_APP_UPDATE {
                     ui.notification_pending.store(false, Ordering::Release);
+                    sync_pointer_window(hwnd, ui);
                 }
                 {
                     let current = ui.current().map(|frame| frame.identity());
@@ -2503,6 +2725,27 @@ unsafe extern "system" fn window_proc(
                 LRESULT(isize::from(accepted))
             }
             WM_MOUSEMOVE => {
+                if ui.gesture.get().is_some_and(|g| g.native) {
+                    return LRESULT(0);
+                }
+                if let Some(g) = ui.gesture.get()
+                    && let Some(identity) = ui.mouse_down.get()
+                {
+                    if !g.native {
+                        let mut p = POINT::default();
+                        if GetCursorPos(&mut p).is_ok() {
+                            ui.queue(
+                                InputEvent::PointerMotion {
+                                    gesture_id: g.id,
+                                    dx: (f64::from(p.x - g.screen[0]) * g.scale[0]).round() as i32,
+                                    dy: (f64::from(p.y - g.screen[1]) * g.scale[1]).round() as i32,
+                                },
+                                identity,
+                            );
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if !ui.mouse_tracking.replace(true) {
                     let mut tracking = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2564,6 +2807,7 @@ unsafe extern "system" fn window_proc(
                 if let Some((x, y, identity)) = remote_point(hwnd, ui, x, y)
                     && ui.queue(
                         InputEvent::LeftDown {
+                            gesture_id: ui.next_gesture.get() + 1,
                             x,
                             y,
                             width: identity.width,
@@ -2573,6 +2817,34 @@ unsafe extern "system" fn window_proc(
                         identity,
                     )
                 {
+                    let id = ui.next_gesture.get() + 1;
+                    ui.next_gesture.set(id);
+                    let mut p = POINT::default();
+                    let mut r = RECT::default();
+                    let mut client = RECT::default();
+                    if GetCursorPos(&mut p).is_ok()
+                        && GetWindowRect(hwnd, &mut r).is_ok()
+                        && GetClientRect(hwnd, &mut client).is_ok()
+                        && let Some(view) = letterbox(
+                            client.right,
+                            client.bottom,
+                            identity.width,
+                            identity.height,
+                            ui.dpi.get(),
+                        )
+                    {
+                        ui.gesture.set(Some(LocalGesture {
+                            id,
+                            screen: [p.x, p.y],
+                            window: [r.left, r.top, r.right, r.bottom],
+                            scale: [
+                                f64::from(identity.width) / f64::from(view.width),
+                                f64::from(identity.height) / f64::from(view.height),
+                            ],
+                            native: false,
+                            offset: [0, 0],
+                        }));
+                    }
                     ui.last_click.set(Some((x, y)));
                     ui.mouse_down.set(Some(identity));
                     SetCapture(hwnd);
@@ -2580,6 +2852,22 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                if let Some(g) = ui.gesture.get()
+                    && !g.native
+                    && let Some(identity) = ui.mouse_down.take()
+                {
+                    ui.queue(
+                        InputEvent::PointerFinish {
+                            gesture_id: g.id,
+                            cancel: false,
+                        },
+                        identity,
+                    );
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                    return LRESULT(0);
+                }
                 let down = ui.mouse_down.take();
                 if let Some(identity) = down {
                     let x = lparam.0 as u16 as i16 as i32;
@@ -2587,6 +2875,7 @@ unsafe extern "system" fn window_proc(
                     if let Some((x, y)) = captured_point(hwnd, ui, identity, x, y) {
                         ui.queue(
                             InputEvent::LeftUp {
+                                gesture_id: ui.next_gesture.get(),
                                 x,
                                 y,
                                 width: identity.width,
@@ -2605,6 +2894,9 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                if message == WM_CAPTURECHANGED && ui.mouse_down.get().is_none() {
+                    return LRESULT(0);
+                }
                 cancel_capture(hwnd, ui, message == WM_KILLFOCUS);
                 if message == WM_KILLFOCUS {
                     ui.events.lock().unwrap().latest_move = None;
@@ -2980,6 +3272,9 @@ fn viewer(args: Arguments) -> Result<()> {
         handle: Some(diagnostic_writer),
     };
     let mut ui = Box::new(Ui {
+        gesture: Cell::new(None),
+        next_gesture: Cell::new(0),
+        drag_cancelled: Cell::new(false),
         shared: shared.clone(),
         events: events.clone(),
         stop: stop.clone(),
@@ -3511,6 +3806,7 @@ mod tests {
             geometry_generation: 1,
         });
         let mut response = Response {
+            pointer_state: Default::default(),
             kind: ResponseKind::Update,
             host_timing: None,
             geometry: None,
@@ -3850,6 +4146,7 @@ mod tests {
     fn pointer_event(kind: &str, x: u32) -> InputEvent {
         match kind {
             "down" => InputEvent::LeftDown {
+                gesture_id: 1,
                 x,
                 y: 100,
                 width: 624,
@@ -3857,6 +4154,7 @@ mod tests {
                 geometry_generation: 1,
             },
             "up" => InputEvent::LeftUp {
+                gesture_id: 1,
                 x,
                 y: 100,
                 width: 624,
@@ -4177,6 +4475,7 @@ mod tests {
 
     fn response_for_test(kind: ResponseKind, seq: u64) -> Response {
         Response {
+            pointer_state: Default::default(),
             kind,
             seq,
             frame_id: 1,

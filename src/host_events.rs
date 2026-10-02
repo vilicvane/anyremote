@@ -43,6 +43,60 @@ pub const CONTEXT: u32 = 4;
 pub const CLOSED: u32 = 8;
 pub const STYLE: u32 = 16;
 
+/// Capture items create native windows even with a free-threaded frame pool.
+/// Their owning thread must dispatch messages for lifetime notifications. This
+/// auto-reset event also wakes on commands/frames without a polling interval.
+pub struct MessageWake(StopEvent);
+impl MessageWake {
+    pub fn new() -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(StopEvent(unsafe {
+            CreateEventW(None, false, false, None)?
+        }))))
+    }
+    pub fn notify(&self) {
+        unsafe {
+            let _ = SetEvent(self.0.0);
+        }
+    }
+    pub fn wait(&self) -> Result<()> {
+        self.wait_until(None)
+    }
+    pub fn wait_until(&self, deadline: Option<Instant>) -> Result<()> {
+        unsafe {
+            let milliseconds = match deadline {
+                None => INFINITE,
+                Some(end) => end
+                    .checked_duration_since(Instant::now())
+                    .context("capture message wait deadline")?
+                    .as_millis()
+                    .max(1)
+                    .min(u32::MAX as u128 - 1) as u32,
+            };
+            let result = MsgWaitForMultipleObjectsEx(
+                Some(&[self.0.0]),
+                milliseconds,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            ensure!(
+                result.0 == WAIT_OBJECT_0.0 || result.0 == WAIT_OBJECT_0.0 + 1,
+                "capture message wait failed: {}",
+                result.0
+            );
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                ensure!(
+                    message.message != WM_QUIT,
+                    "capture thread received WM_QUIT"
+                );
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Signal {
     pending: Mutex<u32>,
@@ -221,6 +275,8 @@ impl Registration {
                 EVENT_SYSTEM_DESKTOPSWITCH,
                 EVENT_SYSTEM_CAPTURESTART,
                 EVENT_SYSTEM_CAPTUREEND,
+                EVENT_SYSTEM_MOVESIZESTART,
+                EVENT_SYSTEM_MOVESIZEEND,
                 EVENT_OBJECT_FOCUS,
                 EVENT_OBJECT_DESTROY,
                 EVENT_OBJECT_HIDE,
@@ -410,6 +466,62 @@ impl Drop for DesktopWatch {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn capture_wake_dispatches_native_messages_and_keeps_pre_wait_notifications() {
+        unsafe extern "system" fn callback(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe {
+                if message == WM_NCCREATE {
+                    let create = &*(lparam.0 as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                }
+                if message == WM_APP + 19 {
+                    let count = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AtomicU64;
+                    (*count).fetch_add(1, Ordering::Relaxed);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
+        let wake = MessageWake::new().unwrap();
+        let count = AtomicU64::new(0);
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(callback),
+                hInstance: GetModuleHandleW(None).unwrap().into(),
+                lpszClassName: w!("AnyRemoteCaptureWakeTest"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class.lpszClassName,
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(class.hInstance),
+                Some((&count as *const AtomicU64).cast()),
+            )
+            .unwrap();
+            PostMessageW(Some(hwnd), WM_APP + 19, WPARAM(0), LPARAM(0)).unwrap();
+            wake.notify();
+            let outcome = wake.wait_until(Some(Instant::now() + Duration::from_secs(2)));
+            DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(class.lpszClassName, Some(class.hInstance)).unwrap();
+            outcome.unwrap();
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn queued_notifications_coalesce_and_are_consumed_once() {

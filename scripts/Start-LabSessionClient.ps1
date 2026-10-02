@@ -1,6 +1,12 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([ValidateRange(100,500)][int]$ContentScalePercent, [switch]$ValidationProbe)
+param(
+    [ValidateRange(100,500)][int]$ContentScalePercent,
+    [switch]$ValidationProbe,
+    [switch]$SessionOnly,
+    [string]$ClientPath,
+    [ValidatePattern('^[a-zA-Z0-9 .-]+$')][string]$WindowTitle = 'AnyRemote - Remote Session'
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
@@ -9,11 +15,14 @@ $id=[Guid]::NewGuid().ToString('N').Substring(0,12)
 $run='connection-v10-demo-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+$id
 $out=Join-Path $repo "artifacts\session-demo-v11\$run"
 $client=Join-Path $repo 'target\iteration8\debug\anyremote-app-client.exe'
+if($ClientPath){$client=(Resolve-Path -LiteralPath $ClientPath).Path}
 if($ValidationProbe){$client=Join-Path $repo 'target\iteration12\debug\examples\viewport_probe.exe'}
 $provider=Join-Path $repo 'target\iteration11\debug\anyremote_rds_provider.dll'
 $token=Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt'
-foreach($file in @($client,$provider,$token)){if(-not (Test-Path -LiteralPath $file)){throw "Missing lab dependency: $file"}}
-if(Get-Process anyremote-app-client -ErrorAction SilentlyContinue){throw 'Close the existing lab client first'}
+if($SessionOnly -and $ValidationProbe){throw 'SessionOnly and ValidationProbe are mutually exclusive'}
+$dependencies=if($SessionOnly){@($provider)}else{@($client,$provider,$token)}
+foreach($file in $dependencies){if(-not (Test-Path -LiteralPath $file)){throw "Missing lab dependency: $file"}}
+if(-not $SessionOnly -and (Get-Process anyremote-app-client -ErrorAction SilentlyContinue)){throw 'Close the existing lab client first'}
 $null=New-Item -ItemType Directory -Path $out
 $files=@(
     @{source=$provider;leaf="rds-$id.dll";target='anyremote_rds_provider-v10.dll'},
@@ -37,8 +46,10 @@ if($existing.Count){throw 'Another lab session runner is active'}
 $fixture=Get-Content C:\AnyRemoteLab\session-demo-v11\fixture.json -Raw -Encoding UTF8|ConvertFrom-Json
 $app=Get-Process -Id $fixture.pid
 if($app.ProcessName -ne 'anyremote-text-fixture' -or -not $fixture.running){throw 'Fixture is not alive'}
-$hostProcess=Get-Process anyremote-app-host
-if($hostProcess.SessionId -ne $app.SessionId){throw 'APP host is in another session'}
+if('__SESSION_ONLY__' -ne 'True'){
+    $hostProcess=Get-Process anyremote-app-host
+    if($hostProcess.SessionId -ne $app.SessionId){throw 'APP host is in another session'}
+}
 foreach($f in $files){if($f.leaf -ne $f.target){Copy-Item ($root+'\'+$f.leaf) ($root+'\'+$f.target) -Force}}
 Add-Type @"
 using System;using System.ComponentModel;using System.Runtime.InteropServices;
@@ -74,7 +85,7 @@ try{
  @{run=$run;app_pid=$app.Id;app_hwnd=$fixture.main_hwnd;session_id=$app.SessionId;console_session_id=[SessionReady]::WTSGetActiveConsoleSessionId();task=$run;ready=$true}|ConvertTo-Json -Compress
 }finally{[void][SessionReady]::CloseHandle($ready)}
 '@
-$guest=$guest.Replace('__RUN__',$run).Replace('__FILES__',($files|ConvertTo-Json -Depth 5 -Compress).Replace("'","''")).Replace('__SEQUENCE__',$files[2].leaf).Replace('__SHA__',$files[0].hash)
+$guest=$guest.Replace('__RUN__',$run).Replace('__FILES__',($files|ConvertTo-Json -Depth 5 -Compress).Replace("'","''")).Replace('__SEQUENCE__',$files[2].leaf).Replace('__SHA__',$files[0].hash).Replace('__SESSION_ONLY__',[string][bool]$SessionOnly)
 $launchFile=Join-Path $out 'launch.json'
 $started=$false
 try{
@@ -82,9 +93,15 @@ try{
     $remote=& $request -Action guestInvoke -Arguments @{script=$guest} -TimeoutSeconds 45
     $remoteInfo=$remote.output | ConvertFrom-Json
     if(-not $remoteInfo.ready){throw 'Remote readiness was not verified'}
+    if($SessionOnly){
+        $record=@{run=$run;out=$out;remote=$remoteInfo;session_only=$true;provider_sha256=$files[0].hash}
+        $record|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $launchFile
+        $record|ConvertTo-Json -Depth 8
+        return # The caller must stop this run in its finally block.
+    }
     $arguments=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
         '--token-file',('"'+$token+'"'),'--out',('"'+(Join-Path $out 'client')+'"'),'--seconds','3600',
-        '--window-title','"AnyRemote - Remote Session"')
+        '--window-title',('"'+$WindowTitle+'"'))
     $windowStyle='Normal'
     if($ValidationProbe){
         $arguments=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276',

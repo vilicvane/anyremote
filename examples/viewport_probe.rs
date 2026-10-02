@@ -273,15 +273,33 @@ fn click(image: &Image, x: u32, y: u32, generation: u64) -> InputEvent {
 }
 fn run(connection: &mut Connection, virtual_display: bool, remote_display: bool) -> Result<()> {
     let initial = connection.image("initial", |_| true)?;
-    ensure!(
-        edit_ink(&initial)? <= 2,
-        "fixture is not empty; refusing to overwrite existing text"
-    );
     connection.command(
         "initial-keyboard-reset",
         vec![InputEvent::KeyboardReset { epoch: 1 }],
         true,
     )?;
+    // A background EDIT can leave its last painted caret in the WGC surface
+    // while foreground-only caret metadata is absent. Focus without editing,
+    // then bind the empty-content check to an image with an actual caret rect.
+    let dpi = initial.geometry()?.actual_dpi;
+    connection.command(
+        "focus-before-empty-check",
+        vec![click(
+            &initial,
+            dip(80, dpi),
+            dip(110, dpi),
+            initial.geometry()?.generation,
+        )],
+        true,
+    )?;
+    let focus_seq = connection.seq;
+    let focused = connection.image("focused-initial", |image| {
+        image.response.seq >= focus_seq && image.response.caret.is_some()
+    })?;
+    ensure!(
+        edit_ink(&focused)? <= 2,
+        "fixture is not empty; refusing to overwrite existing text"
+    );
     let first = connection.viewport(1, 600, 360, 96, "viewport-600x360-at-96")?;
     let (second_dpi, second_width, second_height) = if virtual_display {
         (192, 1200, 720)

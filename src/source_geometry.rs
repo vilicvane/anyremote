@@ -40,6 +40,15 @@ impl NativeGeometry {
     pub fn width(&self) -> u32 {
         (self.client[2] - self.client[0]) as u32
     }
+    pub fn same_surface(&self, other: &Self) -> bool {
+        self.dpi == other.dpi
+            && self.width() == other.width()
+            && self.height() == other.height()
+            && self.window[2] - self.window[0] == other.window[2] - other.window[0]
+            && self.window[3] - self.window[1] == other.window[3] - other.window[1]
+            && self.client[0] - self.window[0] == other.client[0] - other.window[0]
+            && self.client[1] - self.window[1] == other.client[1] - other.window[1]
+    }
     pub fn height(&self) -> u32 {
         (self.client[3] - self.client[1]) as u32
     }

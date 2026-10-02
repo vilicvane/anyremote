@@ -19,12 +19,14 @@ use clap::Parser;
 use serde_json::json;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-            DEFAULT_QUALITY, DeleteObject, FW_NORMAL, GetDC, GetMapMode, GetObjectW, GetTextFaceW,
-            GetTextMetricsW, HBRUSH, HFONT, LOGFONTW, MM_TEXT, OUT_DEFAULT_PRECIS, ReleaseDC,
-            ScreenToClient, SelectObject, TEXTMETRICW,
+            BeginPaint, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW, CreateSolidBrush,
+            DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DeleteObject, EndPaint, FW_NORMAL,
+            FillRect, GetDC, GetMapMode, GetObjectW, GetTextFaceW, GetTextMetricsW, HBRUSH, HFONT,
+            InvalidateRect, LOGFONTW, MM_TEXT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC,
+            ScreenToClient, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+            TextOutW,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
@@ -59,6 +61,9 @@ const MIN_CLIENT_DIP: [i32; 2] = [480, 280];
 
 #[derive(Parser)]
 struct Arguments {
+    /// Three event-driven frameless-window examples, selectable in the APP.
+    #[arg(long)]
+    frameless_drag_demo: bool,
     #[arg(long)]
     state_file: PathBuf,
     #[arg(long)]
@@ -72,6 +77,12 @@ struct Arguments {
 }
 
 struct Fixture {
+    drag_demo: bool,
+    drag_mode: usize,
+    mode_buttons: [HWND; 3],
+    drag_anchor: Option<(POINT, RECT)>,
+    native_move_starts: u64,
+    native_move_ends: u64,
     state_file: PathBuf,
     main: HWND,
     edit: HWND,
@@ -412,6 +423,8 @@ unsafe fn publish(state: *mut Fixture) {
             bounds.map(|[x, y, width, height]| [x, y, x + width, y + height])
         };
         let value = json!({
+            "frameless_drag_demo":(*state).drag_demo,"drag_mode":(*state).drag_mode,
+            "native_move_starts":(*state).native_move_starts,"native_move_ends":(*state).native_move_ends,
             "schema_version": 1,
             "unix_time_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
             "pid": std::process::id(),
@@ -516,7 +529,10 @@ unsafe fn replace_font(state: *mut Fixture, dpi: u32) -> Result<()> {
             (*state).clear,
             (*state).edit,
             (*state).status,
-        ] {
+        ]
+        .into_iter()
+        .chain((*state).mode_buttons)
+        {
             if !control.0.is_null() {
                 SendMessageW(
                     control,
@@ -564,10 +580,11 @@ unsafe fn layout(state: *mut Fixture) {
         let width = rect.right.max(1);
         let height = rect.bottom.max(1);
         let d = |value| dip(value, (*state).dpi);
+        let extra = if (*state).drag_demo { d(96) } else { 0 };
         let _ = MoveWindow(
             (*state).label,
             d(16),
-            d(16),
+            d(16) + extra,
             (width - d(160)).max(1),
             d(50),
             true,
@@ -583,11 +600,24 @@ unsafe fn layout(state: *mut Fixture) {
         let _ = MoveWindow(
             (*state).edit,
             d(16),
-            d(76),
+            d(76) + extra,
             (width - d(32)).max(1),
-            (height - d(132)).max(1),
+            (height - d(132) - extra).max(1),
             true,
         );
+        if (*state).drag_demo {
+            for (i, button) in (*state).mode_buttons.iter().enumerate() {
+                let _ = MoveWindow(
+                    *button,
+                    d(16) + (i as i32) * (width - d(32)) / 3,
+                    d(64),
+                    (width - d(48)) / 3,
+                    d(32),
+                    true,
+                );
+            }
+            let _ = InvalidateRect(Some((*state).main), None, false);
+        }
         let _ = MoveWindow(
             (*state).status,
             d(16),
@@ -615,6 +645,111 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         match message {
+            WM_NCCALCSIZE if (*state).drag_demo => LRESULT(0),
+            WM_NCHITTEST if (*state).drag_demo => {
+                let mut p = POINT {
+                    x: lparam.0 as u16 as i16 as i32,
+                    y: (lparam.0 >> 16) as u16 as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                let d = (*state).dpi;
+                let hit = if (*state).drag_mode == 0
+                    && p.y >= 0
+                    && p.y < dip(56, d)
+                    && p.x < r.right - dip(148, d)
+                {
+                    HTCAPTION
+                } else {
+                    HTCLIENT
+                };
+                LRESULT(hit as isize)
+            }
+            WM_LBUTTONDOWN if (*state).drag_demo => {
+                let x = lparam.0 as u16 as i16 as i32;
+                let y = (lparam.0 >> 16) as u16 as i16 as i32;
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                if y >= 0 && y < dip(56, (*state).dpi) && x < r.right - dip(148, (*state).dpi) {
+                    if (*state).drag_mode == 1 {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_SYSCOMMAND,
+                            WPARAM((SC_MOVE | HTCAPTION) as usize),
+                            LPARAM(0),
+                        );
+                    } else if (*state).drag_mode == 2 {
+                        let mut p = POINT::default();
+                        let _ = GetCursorPos(&mut p);
+                        let _ = GetWindowRect(hwnd, &mut r);
+                        (*state).drag_anchor = Some((p, r));
+                        windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE if (*state).drag_demo && (*state).drag_anchor.is_some() => {
+                let (anchor, r) = (*state).drag_anchor.unwrap();
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left + p.x - anchor.x,
+                    r.top + p.y - anchor.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                schedule_publish(state);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP if (*state).drag_demo => {
+                (*state).drag_anchor = None;
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                schedule_publish(state);
+                LRESULT(0)
+            }
+            WM_ENTERSIZEMOVE if (*state).drag_demo => {
+                (*state).native_move_starts += 1;
+                schedule_publish(state);
+                LRESULT(0)
+            }
+            WM_EXITSIZEMOVE if (*state).drag_demo => {
+                (*state).native_move_ends += 1;
+                schedule_publish(state);
+                LRESULT(0)
+            }
+            WM_WINDOWPOSCHANGED if (*state).drag_demo => {
+                let result = DefWindowProcW(hwnd, message, wparam, lparam);
+                schedule_publish(state);
+                result
+            }
+            WM_PAINT if (*state).drag_demo => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                r.bottom = dip(56, (*state).dpi);
+                let brush = CreateSolidBrush(COLORREF(0x58412c));
+                FillRect(dc, &r, brush);
+                let _ = DeleteObject(brush.into());
+                let old = SelectObject(dc, (*state).font.into());
+                SetTextColor(dc, COLORREF(0xffffff));
+                SetBkMode(dc, TRANSPARENT);
+                let labels = [
+                    "1. Drag here - native title region",
+                    "2. Drag here - APP starts system move",
+                    "3. Drag here - APP moves its own window",
+                ];
+                let text: Vec<u16> = labels[(*state).drag_mode].encode_utf16().collect();
+                let _ = TextOutW(dc, dip(16, (*state).dpi), dip(18, (*state).dpi), &text);
+                SelectObject(dc, old);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
             STATE_DIRTY_MESSAGE => {
                 (*state).publish_pending = false;
                 publish(state);
@@ -676,6 +811,9 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_ACTIVATE | WM_ACTIVATEAPP | WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                if matches!(message, WM_CANCELMODE | WM_CAPTURECHANGED) {
+                    (*state).drag_anchor = None;
+                }
                 let result = DefWindowProcW(hwnd, message, wparam, lparam);
                 schedule_publish(state);
                 result
@@ -683,6 +821,12 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND if (*state).ready => {
                 let control = wparam.0 & 0xffff;
                 let notification = ((wparam.0 >> 16) & 0xffff) as u32;
+                if (*state).drag_demo && (200..203).contains(&control) && notification == BN_CLICKED
+                {
+                    (*state).drag_mode = control - 200;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    schedule_publish(state);
+                }
                 if control == EDIT_ID && notification == EN_CHANGE {
                     (*state).change_count += 1;
                     schedule_publish(state);
@@ -773,6 +917,12 @@ fn run(args: &Arguments) -> Result<()> {
         );
         let font = create_font(BASE_DPI)?;
         let mut fixture = Box::new(Fixture {
+            drag_demo: args.frameless_drag_demo,
+            drag_mode: 0,
+            mode_buttons: [HWND::default(); 3],
+            drag_anchor: None,
+            native_move_starts: 0,
+            native_move_ends: 0,
             state_file: args.state_file.clone(),
             main: HWND::default(),
             edit: HWND::default(),
@@ -802,7 +952,11 @@ fn run(args: &Arguments) -> Result<()> {
                 WINDOW_EX_STYLE::default(),
                 w!("AnyRemoteNativeTextFixture"),
                 w!("AnyRemote Text Input"),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                if args.frameless_drag_demo {
+                    WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN
+                } else {
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+                },
                 120,
                 90,
                 760,
@@ -813,6 +967,38 @@ fn run(args: &Arguments) -> Result<()> {
                 Some(state.cast()),
             )?;
             let parent = (*state).main;
+            if args.frameless_drag_demo {
+                for (i, label) in [
+                    "1  Native caption",
+                    "2  Client-area gesture",
+                    "3  APP-managed move",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let label = wide(label);
+                    (*state).mode_buttons[i] = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("BUTTON"),
+                        PCWSTR(label.as_ptr()),
+                        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                        0,
+                        0,
+                        1,
+                        1,
+                        Some(parent),
+                        Some(HMENU((200 + i) as *mut _)),
+                        Some(instance),
+                        None,
+                    )?;
+                    SendMessageW(
+                        (*state).mode_buttons[i],
+                        WM_SETFONT,
+                        Some(WPARAM((*state).font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+            }
             (*state).label = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),

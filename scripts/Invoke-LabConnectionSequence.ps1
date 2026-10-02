@@ -40,7 +40,10 @@ public static class LabAppPlacement {
   }finally{SetThreadDpiAwarenessContext(previous);}
  }
  public static Snapshot Restore(Snapshot before) {
-  var current=Read(before.Hwnd,before.Pid);if(current.Dpi!=before.Dpi)throw new Exception("Console APP DPI has not returned to its original value");
+  // Validate identity before writing. A window hidden during the remote
+  // session may keep its old DPI until its original visibility is restored.
+  // Let Windows deliver the real DPI transition, then verify the result.
+  Read(before.Hwnd,before.Pid);
   var previous=SetThreadDpiAwarenessContext(new IntPtr(-4));if(previous==IntPtr.Zero)throw new Win32Exception();
   try {var p=before.Placement;var h=new IntPtr(before.Hwnd);if(!SetWindowPlacement(h,ref p))throw new Win32Exception();
    // Windows can normalize a partly off-screen normal rectangle during a
@@ -76,6 +79,7 @@ finally {
     if($appBefore){
         try {
             if([LabAppPlacement]::WTSGetActiveConsoleSessionId() -ne $app.SessionId){throw 'APP session has not returned to console'}
+            $result.app_observed_before_restore=[LabAppPlacement]::Read($appBefore.Hwnd,$appBefore.Pid)
             $appAfter=[LabAppPlacement]::Restore($appBefore)
             $result.app_restoration=@{before=$appBefore;after=$appAfter;verified=$true}
         }catch{$result.cleanup_errors+=$_.Exception.Message;$result.app_restoration=@{before=$appBefore;verified=$false}}

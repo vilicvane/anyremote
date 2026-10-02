@@ -52,7 +52,11 @@ RDP 兼容性目标是最终产品保留用户使用 RDP 的能力，允许通�
 
 首批实验已完成。专用 Hyper-V VM 使用固定 4 GiB 内存、4 vCPU、无网络配置；客机取消与批准两轮 UAC 均通过，活跃提示期间未借助人手或 Hyper-V 输入。注册、模块和临时任务清理已核验，客机策略及依赖服务配置已恢复。该批次 VM 于 **10:19:12 UTC 确认状态为 Saved**，控制器于 **10:19:35 UTC 退出**；之后已恢复运行，用于上面的交互演示。主机 TermService 未改动。[首批状态与证据索引](artifacts/lab-validation-20261001-01/status.json)
 
+v13 已将无边框拖动接入演示客户端：`./scripts/Start-LabFramelessDemo.ps1` 打开三个可切换例子，分别验证 HTCAPTION、客户区发起系统移动、APP 自行移动。前两种由客户端本机接管，第三种保留原始位移并跟随 APP 的实际位置。固定锚点、手势身份、原生 Escape 取消和远端按键释放已有实测；第三方 APP 尚未验收。[研究、运行方法与证据](docs/window-placement-dpi.md#v13-客户端演示)
+
 ## 构建
+
+多窗口重叠实验已在控制台和自建 remote IDD 会话中分别通过 17 项检查，包括遮挡后刷新、独立弹窗、原生菜单/MessageBox、最小化恢复、置顶状态和持键保护。Settings 前台遮挡时的显式点击激活、WGC 关闭通知的原生消息处理已修正并接入 host；实际协议客户端的 29 步验证通过。隐藏窗口断开后的 DPI 恢复也已复现并修正，普通和最大化恢复均通过。多窗口流尚未接入客户端，第三方 APP 与更多 Windows 版本仍需验收。[实测结果、证据与运行方法](docs/window-placement-dpi.md#多窗口重叠实测2026-10-02)
 
 已验证环境：Windows build 26300、Rust/Cargo 1.98.1、`x86_64-pc-windows-msvc`、Visual Studio 2022 Build Tools 与 Windows SDK。
 

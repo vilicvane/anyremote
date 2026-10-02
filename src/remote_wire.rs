@@ -11,7 +11,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v8";
+const PROTOCOL: &str = "anyremote-app-demo-v13";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +31,7 @@ pub enum InputEvent {
     /// A real button transition. The matching up is sent separately, so native
     /// pressed/drag states exist for the duration of the user's gesture.
     LeftDown {
+        gesture_id: u64,
         geometry_generation: u64,
         x: u32,
         y: u32,
@@ -38,6 +39,7 @@ pub enum InputEvent {
         height: u32,
     },
     LeftUp {
+        gesture_id: u64,
         geometry_generation: u64,
         x: u32,
         y: u32,
@@ -46,6 +48,17 @@ pub enum InputEvent {
     },
     /// Release only the left-button press owned by this connection, if any.
     CancelPointer,
+    /// Cumulative physical displacement from this press's fixed remote anchor.
+    PointerMotion {
+        gesture_id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    /// End a press even if its pixels or native window rectangle changed.
+    PointerFinish {
+        gesture_id: u64,
+        cancel: bool,
+    },
     /// Latest pointer position in the displayed client image; no button state.
     Move {
         geometry_generation: u64,
@@ -162,6 +175,7 @@ pub fn validate_key_identity(key: KeyIdentity) -> io::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
+    pub pointer_state: PointerState,
     pub kind: ResponseKind,
     pub geometry: Option<SourceGeometry>,
     pub seq: u64,
@@ -184,6 +198,17 @@ pub struct Response {
     /// Font at the actual focused insertion range, measured in remote physical
     /// pixels. None means unavailable/mixed/stale; caret height is not a font size.
     pub text_style: Option<TextStyle>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PointerState {
+    pub gesture_id: u64,
+    pub held: bool,
+    /// HTCAPTION or a sizing hit code, only after a real native loop is observed.
+    pub system_hit: Option<i32>,
+    /// Actual APP translation since DOWN, in remote physical pixels.
+    pub offset: [i32; 2],
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -349,6 +374,24 @@ fn validate_request(request: &Request) -> io::Result<()> {
     }
     for event in &request.events {
         match event {
+            InputEvent::LeftDown { gesture_id, .. }
+            | InputEvent::LeftUp { gesture_id, .. }
+            | InputEvent::PointerMotion { gesture_id, .. }
+            | InputEvent::PointerFinish { gesture_id, .. }
+                if *gesture_id == 0 =>
+            {
+                return Err(invalid("Pointer gesture identity must be nonzero"));
+            }
+            InputEvent::PointerMotion { dx, dy, .. }
+                if dx.unsigned_abs() > 65536 || dy.unsigned_abs() > 65536 =>
+            {
+                return Err(invalid(
+                    "Pointer displacement exceeds supported desktop bounds",
+                ));
+            }
+            _ => {}
+        }
+        match event {
             InputEvent::Viewport { spec } => {
                 if request.events.len() != 1
                     || spec.request_generation == 0
@@ -381,6 +424,7 @@ fn validate_request(request: &Request) -> io::Result<()> {
                 width,
                 height,
                 geometry_generation,
+                ..
             }
             | InputEvent::LeftUp {
                 x,
@@ -388,6 +432,7 @@ fn validate_request(request: &Request) -> io::Result<()> {
                 width,
                 height,
                 geometry_generation,
+                ..
             } if *geometry_generation == 0
                 || *width == 0
                 || *height == 0
@@ -434,6 +479,19 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
 }
 
 fn frame_size(response: &Response) -> io::Result<usize> {
+    if response
+        .pointer_state
+        .system_hit
+        .is_some_and(|hit| hit != 2 && !(10..=17).contains(&hit))
+        || response
+            .pointer_state
+            .offset
+            .iter()
+            .any(|v| v.unsigned_abs() > 65536)
+        || (response.pointer_state.held && response.pointer_state.gesture_id == 0)
+    {
+        return Err(invalid("Invalid pointer gesture metadata"));
+    }
     if let Some(geometry) = &response.geometry {
         if geometry.generation == 0
             || geometry.physical_width == 0
@@ -529,6 +587,7 @@ mod tests {
 
     fn response() -> Response {
         Response {
+            pointer_state: Default::default(),
             kind: ResponseKind::Update,
             geometry: None,
             seq: 4,
@@ -796,6 +855,7 @@ mod tests {
     fn button_transitions_and_cancellation_preserve_order_across_messages() {
         let events = [
             InputEvent::LeftDown {
+                gesture_id: 1,
                 geometry_generation: 1,
                 x: 30,
                 y: 10,
@@ -810,6 +870,7 @@ mod tests {
                 height: 400,
             },
             InputEvent::LeftUp {
+                gesture_id: 1,
                 geometry_generation: 1,
                 x: 70,
                 y: 10,
