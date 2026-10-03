@@ -6,7 +6,7 @@ publish = false
 default-run = "anyremote-probe"
 
 [workspace]
-members = ["crates/rds-provider", "crates/window-agent"]
+members = ["crates/rds-provider", "crates/window-agent", "crates/tsf-probe"]
 resolver = "3"
 
 [[bin]]

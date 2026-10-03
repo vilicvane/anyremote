@@ -90,6 +90,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-tsf-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "anyremote-window-agent"
 version = "0.1.0"
 dependencies = [
