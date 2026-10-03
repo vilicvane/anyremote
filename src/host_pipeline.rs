@@ -3,7 +3,7 @@ use crate::remote_wire::{Response, ResponseKind};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{BufWriter, Write},
     sync::{
@@ -20,7 +20,8 @@ pub struct Outbound {
 }
 struct QueueState {
     acknowledgements: VecDeque<Outbound>,
-    update: Option<Outbound>,
+    updates: HashMap<u64, Outbound>,
+    update_order: VecDeque<u64>,
     closed: bool,
 }
 pub struct Outbox {
@@ -34,7 +35,8 @@ impl Outbox {
         Arc::new(Self {
             state: Mutex::new(QueueState {
                 acknowledgements: VecDeque::new(),
-                update: None,
+                updates: HashMap::new(),
+                update_order: VecDeque::new(),
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -53,11 +55,36 @@ impl Outbox {
                 state.acknowledgements.push_back(item);
             }
             ResponseKind::Update => {
+                let id = item.response.surface.map_or(0, |key| key.id);
+                let revision = item.response.scene_revision;
+                state.updates.retain(|key, value| {
+                    *key == 0
+                        || value.response.scene_revision > revision
+                        || item
+                            .response
+                            .surfaces
+                            .iter()
+                            .any(|surface| Some(surface.key) == value.response.surface)
+                });
+                let live = state.updates.keys().copied().collect::<Vec<_>>();
+                state.update_order.retain(|key| live.contains(key));
+                for pending in state
+                    .updates
+                    .values_mut()
+                    .filter(|p| p.response.scene_revision < revision)
+                {
+                    pending.response.scene_revision = revision;
+                    pending.response.surfaces = item.response.surfaces.clone();
+                }
+                if !state.updates.contains_key(&id) {
+                    state.update_order.push_back(id);
+                }
+
                 // Metadata-only updates must not erase the only pending image
                 // of a static APP. Suspended/invalid source updates do erase it.
                 if item.pixels.is_empty()
                     && item.response.status == "streaming"
-                    && let Some(previous) = state.update.as_mut()
+                    && let Some(previous) = state.updates.get_mut(&id)
                     && !previous.pixels.is_empty()
                     && previous.response.source_pid == item.response.source_pid
                     && previous.response.source_hwnd == item.response.source_hwnd
@@ -80,9 +107,10 @@ impl Outbox {
                     ) {
                         new.capture_started_us = old.capture_started_us;
                         new.capture_completed_us = old.capture_completed_us;
+                        new.capture_stages = old.capture_stages.clone();
                     }
                 }
-                state.update = Some(item);
+                state.updates.insert(id, item);
             }
         }
         self.changed.notify_one();
@@ -97,7 +125,9 @@ impl Outbox {
             if let Some(ack) = state.acknowledgements.pop_front() {
                 return Some(ack);
             }
-            if let Some(update) = state.update.take() {
+            if let Some(id) = state.update_order.pop_front()
+                && let Some(update) = state.updates.remove(&id)
+            {
                 return Some(update);
             }
             state = self.changed.wait(state).unwrap();
@@ -106,7 +136,8 @@ impl Outbox {
     pub fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
-        state.update = None;
+        state.updates.clear();
+        state.update_order.clear();
         state.acknowledgements.clear();
         self.changed.notify_all();
     }
@@ -191,6 +222,9 @@ mod tests {
     fn item(kind: ResponseKind, seq: u64, pixels: bool) -> Outbound {
         Outbound {
             response: Response {
+                scene_revision: 0,
+                surfaces: vec![],
+                surface: None,
                 window: None,
                 pointer_state: Default::default(),
                 kind,
@@ -212,6 +246,64 @@ mod tests {
             },
             pixels: if pixels { vec![seq as u8; 4] } else { vec![] },
         }
+    }
+    fn surface(id: u64, generation: u64) -> crate::remote_wire::SurfaceInfo {
+        crate::remote_wire::SurfaceInfo {
+            key: crate::remote_wire::SurfaceKey { id, generation },
+            pid: 1,
+            hwnd: 100,
+            owner: 2,
+            rect: [0, 0, 1, 1],
+            dpi: 96,
+            title: String::new(),
+            enabled: true,
+            no_activate: true,
+            focused: false,
+            ready: true,
+        }
+    }
+    #[test]
+    fn auxiliary_images_coalesce_independently_and_expire_with_their_geometry() {
+        let queue = Outbox::new(4);
+        let menu = surface(1, 1);
+        let mut main = item(ResponseKind::Update, 1, true);
+        main.response.scene_revision = 1;
+        main.response.surfaces = vec![menu.clone()];
+        queue.push(main).unwrap();
+        let mut popup = item(ResponseKind::Update, 2, true);
+        popup.response.scene_revision = 1;
+        popup.response.surfaces = vec![menu.clone()];
+        popup.response.surface = Some(menu.key);
+        queue.push(popup).unwrap();
+        let mut metadata = item(ResponseKind::Update, 3, false);
+        metadata.response.scene_revision = 1;
+        metadata.response.surfaces = vec![menu.clone()];
+        queue.push(metadata).unwrap();
+        assert_eq!(queue.take().unwrap().pixels, vec![1; 4]);
+        assert_eq!(queue.take().unwrap().pixels, vec![2; 4]);
+        let mut old = item(ResponseKind::Update, 4, true);
+        old.response.scene_revision = 1;
+        old.response.surfaces = vec![menu.clone()];
+        old.response.surface = Some(menu.key);
+        queue.push(old).unwrap();
+        let mut resized = item(ResponseKind::Update, 5, false);
+        resized.response.scene_revision = 2;
+        resized.response.surfaces = vec![surface(1, 2)];
+        queue.push(resized).unwrap();
+        assert!(queue.take().unwrap().response.surface.is_none());
+        assert!(queue.state.lock().unwrap().updates.is_empty());
+        // Reusing the native HWND must not reuse the destroyed surface identity.
+        let mut old = item(ResponseKind::Update, 6, true);
+        old.response.scene_revision = 3;
+        old.response.surfaces = vec![menu.clone()];
+        old.response.surface = Some(menu.key);
+        queue.push(old).unwrap();
+        let mut recreated = item(ResponseKind::Update, 7, false);
+        recreated.response.scene_revision = 4;
+        recreated.response.surfaces = vec![surface(2, 1)];
+        queue.push(recreated).unwrap();
+        assert!(queue.take().unwrap().response.surface.is_none());
+        assert!(queue.state.lock().unwrap().updates.is_empty());
     }
     #[test]
     fn slow_consumer_retains_latest_pixels_and_all_acks_in_order() {

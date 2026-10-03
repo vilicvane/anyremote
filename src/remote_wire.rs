@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
 pub use anyremote_probe::frame_limits::{MAX_DIMENSION, MAX_FRAME_BYTES};
+pub use anyremote_probe::surface_model::{MAX_SURFACES, SurfaceInfo, SurfaceKey};
 pub use anyremote_probe::window_model::{WindowInfo, WindowMode};
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v15";
+const PROTOCOL: &str = "anyremote-app-demo-v16";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,12 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
+    /// Input bound to a discovered auxiliary window and its displayed geometry.
+    /// Nesting, viewport changes and reset events are not permitted inside it.
+    Surface {
+        key: SurfaceKey,
+        event: Box<InputEvent>,
+    },
     /// Native window layout request; independent from keyboard epochs. The
     /// client sends it alone after cancelling old input and keeps only latest.
     Viewport {
@@ -176,6 +183,11 @@ pub fn validate_key_identity(key: KeyIdentity) -> io::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
+    /// A complete front-to-back roster, with a monotonically increasing revision.
+    pub scene_revision: u64,
+    pub surfaces: Vec<SurfaceInfo>,
+    /// None identifies the main image. Present identifies an independent image.
+    pub surface: Option<SurfaceKey>,
     pub window: Option<WindowInfo>,
     pub pointer_state: PointerState,
     pub kind: ResponseKind,
@@ -229,6 +241,7 @@ pub enum ResponseKind {
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HostTiming {
+    pub capture_stages: Option<anyremote_probe::capture_timing::CaptureTiming>,
     pub request_received_us: Option<u64>,
     pub input_started_us: Option<u64>,
     pub input_completed_us: Option<u64>,
@@ -375,6 +388,46 @@ fn validate_request(request: &Request) -> io::Result<()> {
         return Err(invalid("Too many input events"));
     }
     for event in &request.events {
+        if let InputEvent::Surface { key, event } = event {
+            if key.id == 0
+                || key.generation == 0
+                || matches!(
+                    **event,
+                    InputEvent::Surface { .. }
+                        | InputEvent::Viewport { .. }
+                        | InputEvent::KeyboardReset { .. }
+                )
+            {
+                return Err(invalid("Invalid auxiliary input target or nested event"));
+            }
+            if let InputEvent::Move {
+                geometry_generation,
+                ..
+            }
+            | InputEvent::Click {
+                geometry_generation,
+                ..
+            }
+            | InputEvent::LeftDown {
+                geometry_generation,
+                ..
+            }
+            | InputEvent::LeftUp {
+                geometry_generation,
+                ..
+            } = **event
+                && geometry_generation != key.generation
+            {
+                return Err(invalid(
+                    "Auxiliary input geometry does not match its target",
+                ));
+            }
+            validate_request(&Request {
+                seq: request.seq,
+                events: vec![(**event).clone()],
+            })?;
+            continue;
+        }
         match event {
             InputEvent::LeftDown { gesture_id, .. }
             | InputEvent::LeftUp { gesture_id, .. }
@@ -481,6 +534,44 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
 }
 
 fn frame_size(response: &Response) -> io::Result<usize> {
+    if response.surfaces.len() > MAX_SURFACES {
+        return Err(invalid("Too many auxiliary windows"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for surface in &response.surfaces {
+        let width = i64::from(surface.rect[2]) - i64::from(surface.rect[0]);
+        let height = i64::from(surface.rect[3]) - i64::from(surface.rect[1]);
+        if surface.key.id == 0
+            || surface.key.generation == 0
+            || !ids.insert(surface.key.id)
+            || surface.pid == 0
+            || surface.hwnd == 0
+            || surface.title.len() > 4096
+            || !(1..=i64::from(MAX_DIMENSION)).contains(&width)
+            || !(1..=i64::from(MAX_DIMENSION)).contains(&height)
+            || surface.rect.iter().any(|v| v.unsigned_abs() > 65536)
+            || !(48..=768).contains(&surface.dpi)
+        {
+            return Err(invalid("Invalid auxiliary window metadata"));
+        }
+    }
+    if let Some(key) = response.surface {
+        let surface = response
+            .surfaces
+            .iter()
+            .find(|s| s.key == key)
+            .ok_or_else(|| invalid("Image window is absent from roster"))?;
+        if response.kind != ResponseKind::Update
+            || (response.width > 0
+                && (!surface.ready
+                    || response.width != (surface.rect[2] - surface.rect[0]) as u32
+                    || response.height != (surface.rect[3] - surface.rect[1]) as u32))
+        {
+            return Err(invalid(
+                "Auxiliary image geometry does not match its roster",
+            ));
+        }
+    }
     if response
         .window
         .as_ref()
@@ -570,22 +661,31 @@ fn frame_size(response: &Response) -> io::Result<usize> {
     Ok(bytes)
 }
 
-/// A length-prefixed JSON header followed by exactly width * height * 4 BGRA bytes.
+/// A bounded JSON header followed by one independent lossless image block.
 pub fn write_response(writer: &mut impl Write, response: &Response, bgra: &[u8]) -> io::Result<()> {
+    write_response_measured(writer, response, bgra, true).map(|_| ())
+}
+
+pub fn write_response_measured(
+    writer: &mut impl Write,
+    response: &Response,
+    bgra: &[u8],
+    compress: bool,
+) -> io::Result<anyremote_probe::frame_codec::Stats> {
     if frame_size(response)? != bgra.len() {
         return Err(invalid(
             "BGRA payload length does not match frame dimensions",
         ));
     }
     write_json(writer, response, MAX_JSON_BYTES)?;
-    writer.write_all(bgra)?;
-    writer.flush()
+    let stats = anyremote_probe::frame_codec::write(writer, bgra, compress)?;
+    writer.flush()?;
+    Ok(stats)
 }
 
 pub fn read_response(reader: &mut impl Read) -> io::Result<(Response, Vec<u8>)> {
     let response = read_json(reader, MAX_JSON_BYTES)?;
-    let mut bgra = vec![0; frame_size(&response)?];
-    reader.read_exact(&mut bgra)?;
+    let bgra = anyremote_probe::frame_codec::read(reader, frame_size(&response)?)?;
     Ok((response, bgra))
 }
 
@@ -593,9 +693,67 @@ pub fn read_response(reader: &mut impl Read) -> io::Result<(Response, Vec<u8>)> 
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn auxiliary_input_rejects_missing_identity_nested_targets_and_viewport_mutation() {
+        let key = SurfaceKey {
+            id: 1,
+            generation: 2,
+        };
+        let event = InputEvent::Move {
+            geometry_generation: 2,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let request = |key, event| Request {
+            seq: 1,
+            events: vec![InputEvent::Surface {
+                key,
+                event: Box::new(event),
+            }],
+        };
+        let valid = request(key, event.clone());
+        let mut bytes = vec![];
+        write_request(&mut bytes, &valid).unwrap();
+        assert_eq!(read_request(&mut Cursor::new(bytes)).unwrap(), valid);
+        assert!(
+            write_request(
+                &mut vec![],
+                &request(SurfaceKey { id: 0, ..key }, event.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            write_request(
+                &mut vec![],
+                &request(
+                    key,
+                    InputEvent::Surface {
+                        key,
+                        event: Box::new(event)
+                    }
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            write_request(
+                &mut vec![],
+                &request(key, InputEvent::KeyboardReset { epoch: 1 })
+            )
+            .is_err()
+        );
+        let mut orphan = response();
+        orphan.surface = Some(key);
+        assert!(write_response(&mut vec![], &orphan, &[0; 8]).is_err());
+    }
 
     fn response() -> Response {
         Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             window: None,
             pointer_state: Default::default(),
             kind: ResponseKind::Update,
@@ -677,6 +835,9 @@ mod tests {
     fn rejects_untrusted_frame_dimensions_before_allocation() {
         for (width, height) in [(4097, 1), (1, 4097), (1, 0), (u32::MAX, u32::MAX)] {
             let frame = Response {
+                scene_revision: 0,
+                surfaces: vec![],
+                surface: None,
                 width,
                 height,
                 ..response()
@@ -693,6 +854,9 @@ mod tests {
     #[test]
     fn maximized_4k_frame_and_far_edge_input_preserve_wire_boundaries() {
         let frame = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             width: 3840,
             height: 2160,
             caret: Some(CaretRect {
@@ -762,6 +926,9 @@ mod tests {
     #[test]
     fn zero_frame_is_valid_but_mismatched_payload_is_not() {
         let empty = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             width: 0,
             height: 0,
             status: "waiting for capture".into(),
@@ -826,6 +993,9 @@ mod tests {
             }],
         };
         let metadata = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             width: 0,
             height: 0,
             cursor: Some(CursorInfo {
@@ -890,6 +1060,9 @@ mod tests {
             write_json(
                 &mut wire,
                 &Response {
+                    scene_revision: 0,
+                    surfaces: vec![],
+                    surface: None,
                     caret: Some(caret),
                     ..response()
                 },
@@ -962,6 +1135,9 @@ mod tests {
             background_rgb: None,
         };
         let frame = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             width: 0,
             height: 0,
             text_style: Some(style),
@@ -1051,6 +1227,9 @@ mod tests {
             ],
         };
         let frame = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             keyboard_state: KeyboardState {
                 epoch: 1,
                 synchronized: true,
@@ -1136,6 +1315,9 @@ mod tests {
     #[test]
     fn keyboard_ack_rejects_duplicate_physical_keys_even_when_vk_changes() {
         let frame = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             keyboard_state: KeyboardState {
                 epoch: 3,
                 synchronized: true,

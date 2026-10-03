@@ -36,6 +36,17 @@ struct Args {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    /// Scripted atomic pair, useful when DOWN itself destroys a popup.
+    Tap {
+        virtual_key: u16,
+    },
+    /// Null returns input and snapshots to the selected root window.
+    SelectSurface {
+        title_contains: Option<String>,
+    },
+    ExpectSurfaceClosed {
+        title_contains: String,
+    },
     Click {
         x: f64,
         y: f64,
@@ -87,6 +98,10 @@ enum Action {
     },
 }
 struct Client {
+    scene_revision: u64,
+    surfaces: Vec<remote_wire::SurfaceInfo>,
+    surface_images: std::collections::HashMap<u64, (Response, Vec<u8>)>,
+    selected_surface: Option<u64>,
     window: Option<remote_wire::WindowInfo>,
     metadata: Option<Response>,
     socket: hyperv_socket::HyperVStream,
@@ -108,25 +123,74 @@ impl Client {
                 .max(Duration::from_millis(1)),
         )?;
         let (r, p) = remote_wire::read_response(&mut self.socket)?;
-        if r.kind == ResponseKind::Update {
-            self.metadata = Some(r.clone());
-        }
-        self.window = r.window.clone();
         ensure!(
             r.source_pid == self.pid && r.source_hwnd == self.hwnd,
             "APP identity changed"
         );
+        if r.kind == ResponseKind::Update && r.scene_revision >= self.scene_revision {
+            self.scene_revision = r.scene_revision;
+            self.surfaces = r.surfaces.clone();
+            self.surface_images.retain(|_, (image, _)| {
+                self.surfaces
+                    .iter()
+                    .any(|info| image.surface == Some(info.key) && info.ready)
+            });
+        }
+        if r.surface.is_none() {
+            if r.kind == ResponseKind::Update {
+                self.metadata = Some(r.clone());
+            }
+            self.window = r.window.clone();
+        }
         if !p.is_empty() {
             let g = r.geometry.as_ref().context("frame lacks geometry")?;
             ensure!(
                 !g.pending_frame && r.width == g.physical_width && r.height == g.physical_height,
                 "unsettled frame"
             );
-            self.image = Some((r.clone(), p));
+            if let Some(key) = r.surface {
+                if self
+                    .surfaces
+                    .iter()
+                    .any(|info| info.key == key && info.ready)
+                {
+                    self.surface_images.insert(key.id, (r.clone(), p));
+                }
+            } else {
+                self.image = Some((r.clone(), p));
+            }
         }
         Ok(r)
     }
-    fn command(&mut self, events: Vec<InputEvent>, accepted: bool) -> Result<()> {
+    fn current_image(&self) -> Option<&(Response, Vec<u8>)> {
+        match self.selected_surface {
+            Some(id) => self.surface_images.get(&id),
+            None => self.image.as_ref(),
+        }
+    }
+    fn command(&mut self, mut events: Vec<InputEvent>, accepted: bool) -> Result<()> {
+        if let Some(id) = self.selected_surface {
+            let key = self
+                .surfaces
+                .iter()
+                .find(|s| s.key.id == id && s.ready)
+                .context("selected surface unavailable")?
+                .key;
+            for event in &mut events {
+                if !matches!(
+                    event,
+                    InputEvent::KeyboardReset { .. }
+                        | InputEvent::Viewport { .. }
+                        | InputEvent::CancelPointer
+                        | InputEvent::PointerFinish { .. }
+                ) {
+                    *event = InputEvent::Surface {
+                        key,
+                        event: Box::new(event.clone()),
+                    };
+                }
+            }
+        }
         self.seq += 1;
         remote_wire::write_request(
             &mut self.socket,
@@ -157,7 +221,7 @@ impl Client {
     }
     fn frame(&mut self, predicate: impl Fn(&Response) -> bool) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(10);
-        while !self.image.as_ref().is_some_and(|(r, _)| predicate(r)) {
+        while !self.current_image().is_some_and(|(r, _)| predicate(r)) {
             self.receive(end)?;
         }
         Ok(())
@@ -176,7 +240,7 @@ impl Client {
                     .and_then(|t| t.capture_started_us)
                     .is_some_and(|t| t >= after_us)
         })?;
-        let (r, p) = self.image.as_ref().unwrap();
+        let (r, p) = self.current_image().unwrap();
         let mut rgba = p.clone();
         for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -190,9 +254,9 @@ impl Client {
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header()?.write_image_data(&rgba)?;
+        let record = json!({"image":format!("{name}.png"),"frame":r});
         self.snapshot_frame = r.frame_id;
-        self.records
-            .push(json!({"image":format!("{name}.png"),"frame":r}));
+        self.records.push(record);
         Ok(())
     }
     fn chord(&mut self, keys: &[u16], accepted: bool) -> Result<()> {
@@ -233,12 +297,49 @@ impl Client {
         let mut viewport_generation = 0;
         for action in actions {
             match action {
+                Action::Tap { virtual_key } => {
+                    self.command(vec![InputEvent::Key { virtual_key }], true)?
+                }
+                Action::SelectSurface { title_contains } => {
+                    if let Some(title) = title_contains {
+                        let end = Instant::now() + Duration::from_secs(10);
+                        loop {
+                            if let Some(info) = self.surfaces.iter().find(|s| {
+                                s.title.contains(&title)
+                                    && s.ready
+                                    && self.surface_images.contains_key(&s.key.id)
+                            }) {
+                                self.selected_surface = Some(info.key.id);
+                                self.records.push(json!({"selected_surface":info}));
+                                break;
+                            }
+                            self.receive(end)?;
+                        }
+                    } else {
+                        self.selected_surface = None;
+                    }
+                }
+                Action::ExpectSurfaceClosed { title_contains } => {
+                    let end = Instant::now() + Duration::from_secs(10);
+                    while self
+                        .surfaces
+                        .iter()
+                        .any(|s| s.title.contains(&title_contains))
+                    {
+                        self.receive(end)?;
+                    }
+                    self.records.push(json!({"closed_surface":title_contains,"scene_revision":self.scene_revision}));
+                    self.selected_surface = None;
+                }
                 Action::Click { x, y } => {
                     ensure!(
                         (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
                         "click fractions out of range"
                     );
-                    let r = &self.image.as_ref().unwrap().0;
+                    let r = &self
+                        .current_image()
+                        .context("selected surface has no image")?
+                        .0;
                     self.command(
                         vec![InputEvent::Click {
                             geometry_generation: r.geometry.as_ref().unwrap().generation,
@@ -317,7 +418,7 @@ impl Client {
                     );
                     let end = Instant::now() + Duration::from_secs(10);
                     loop {
-                        if let Some((r, pixels)) = &self.image {
+                        if let Some((r, pixels)) = self.current_image() {
                             let [x0, y0, x1, y1] = [
                                 (rect[0] * f64::from(r.width)) as u32,
                                 (rect[1] * f64::from(r.height)) as u32,
@@ -385,6 +486,7 @@ impl Client {
                 }
             }
         }
+        self.selected_surface = None;
         self.command(vec![InputEvent::KeyboardReset { epoch: 2 }], true)?;
         Ok(())
     }
@@ -401,6 +503,10 @@ fn main() -> Result<()> {
     socket.set_timeouts(Duration::from_secs(10))?;
     remote_wire::write_hello(&mut socket, fs::read_to_string(args.token_file)?.trim())?;
     let mut c = Client {
+        scene_revision: 0,
+        surfaces: vec![],
+        surface_images: Default::default(),
+        selected_surface: None,
         window: None,
         metadata: None,
         socket,

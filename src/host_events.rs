@@ -4,6 +4,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -42,6 +43,34 @@ pub const FRAME: u32 = 2;
 pub const CONTEXT: u32 = 4;
 pub const CLOSED: u32 = 8;
 pub const STYLE: u32 = 16;
+pub const SURFACES: u32 = 32;
+
+#[derive(Default)]
+pub struct WindowRevisions {
+    entries: HashMap<usize, (u64, u64)>,
+    clock: u64,
+    base: u64,
+}
+impl WindowRevisions {
+    pub fn get(&self, hwnd: usize) -> (u64, u64) {
+        self.entries
+            .get(&hwnd)
+            .copied()
+            .unwrap_or((self.base, self.base))
+    }
+    fn record(&mut self, hwnd: usize, lifecycle: bool) {
+        self.clock += 1;
+        if self.entries.len() >= 4096 && !self.entries.contains_key(&hwnd) {
+            self.entries.clear();
+            self.base = self.clock;
+        }
+        let entry = self.entries.entry(hwnd).or_insert((self.base, self.base));
+        if lifecycle {
+            entry.0 = self.clock;
+        }
+        entry.1 = self.clock;
+    }
+}
 
 /// Capture items create native windows even with a free-threaded frame pool.
 /// Their owning thread must dispatch messages for lifetime notifications. This
@@ -162,6 +191,7 @@ impl Drop for StopEvent {
 thread_local! {
     static WATCH_SIGNAL: RefCell<Option<Arc<Signal>>> = const { RefCell::new(None) };
     static WATCH_GEOMETRY: RefCell<Option<(usize, Arc<AtomicU64>)>> = const { RefCell::new(None) };
+    static WATCH_WINDOWS: RefCell<Option<Arc<Mutex<WindowRevisions>>>> = const { RefCell::new(None) };
 }
 
 fn notify_context() {
@@ -183,6 +213,42 @@ unsafe extern "system" fn win_event(
     _thread: u32,
     _time_ms: u32,
 ) {
+    if object == OBJID_WINDOW.0
+        && !hwnd.0.is_null()
+        && matches!(
+            event,
+            EVENT_OBJECT_CREATE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_LOCATIONCHANGE
+        )
+    {
+        WATCH_WINDOWS.with(|slot| {
+            if let Some(book) = slot.borrow().as_ref() {
+                book.lock().unwrap().record(
+                    hwnd.0 as usize,
+                    matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY),
+                );
+            }
+        });
+    }
+    if object == OBJID_WINDOW.0
+        || matches!(
+            event,
+            EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MENUSTART
+                | EVENT_SYSTEM_MENUEND
+                | EVENT_SYSTEM_MENUPOPUPSTART
+                | EVENT_SYSTEM_MENUPOPUPEND
+        )
+    {
+        WATCH_SIGNAL.with(|slot| {
+            if let Some(signal) = slot.borrow().as_ref() {
+                signal.notify(SURFACES);
+            }
+        });
+    }
     if event == EVENT_OBJECT_LOCATIONCHANGE && object == OBJID_WINDOW.0 {
         let _ = WATCH_GEOMETRY.try_with(|slot| {
             if let Ok(value) = slot.try_borrow()
@@ -271,6 +337,13 @@ impl Registration {
                 .context("register current-session lock/unlock notifications")?;
             registration.session_registered = true;
             for event in [
+                EVENT_OBJECT_CREATE,
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_REORDER,
+                EVENT_SYSTEM_MENUSTART,
+                EVENT_SYSTEM_MENUEND,
+                EVENT_SYSTEM_MENUPOPUPSTART,
+                EVENT_SYSTEM_MENUPOPUPEND,
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_DESKTOPSWITCH,
                 EVENT_SYSTEM_CAPTURESTART,
@@ -337,6 +410,7 @@ pub struct DesktopWatch {
     thread: Option<JoinHandle<()>>,
     alive: Arc<AtomicBool>,
     geometry_revision: Arc<AtomicU64>,
+    window_revisions: Arc<Mutex<WindowRevisions>>,
 }
 
 struct ObserverHealth(Arc<AtomicBool>);
@@ -352,6 +426,8 @@ impl DesktopWatch {
     }
     pub fn start_for_target(signal: Arc<Signal>, target: HWND) -> Result<Self> {
         let target = target.0 as usize;
+        let window_revisions = Arc::new(Mutex::new(WindowRevisions::default()));
+        let thread_windows = window_revisions.clone();
         let geometry_revision = Arc::new(AtomicU64::new(1));
         let thread_revision = geometry_revision.clone();
         let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }?));
@@ -365,6 +441,7 @@ impl DesktopWatch {
                 let health = ObserverHealth(thread_alive.clone());
                 WATCH_SIGNAL.with(|slot| slot.replace(Some(signal.clone())));
                 WATCH_GEOMETRY.with(|slot| slot.replace(Some((target, thread_revision))));
+                WATCH_WINDOWS.with(|slot| slot.replace(Some(thread_windows)));
                 let registration = match Registration::create() {
                     Ok(registration) => registration,
                     Err(error) => {
@@ -414,6 +491,7 @@ impl DesktopWatch {
                 drop(registration);
                 WATCH_SIGNAL.with(|slot| slot.replace(None));
                 WATCH_GEOMETRY.with(|slot| slot.replace(None));
+                WATCH_WINDOWS.with(|slot| slot.replace(None));
                 signal.notify(CLOSED);
             })
             .context("start desktop event observer thread")?;
@@ -424,6 +502,7 @@ impl DesktopWatch {
                 thread: Some(thread),
                 alive,
                 geometry_revision,
+                window_revisions,
             }),
             result => {
                 unsafe {
@@ -450,6 +529,9 @@ impl DesktopWatch {
     pub fn health(&self) -> Arc<AtomicBool> {
         self.alive.clone()
     }
+    pub fn window_revisions(&self) -> Arc<Mutex<WindowRevisions>> {
+        self.window_revisions.clone()
+    }
 }
 
 impl Drop for DesktopWatch {
@@ -468,6 +550,26 @@ impl Drop for DesktopWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auxiliary_lifetimes_and_aba_layout_events_remain_distinct() {
+        let mut book = WindowRevisions::default();
+        book.record(123, true);
+        let first = book.get(123);
+        book.record(123, false);
+        book.record(123, false);
+        let moved = book.get(123);
+        assert_eq!(moved.0, first.0);
+        assert!(moved.1 > first.1);
+        book.record(123, true);
+        book.record(123, true);
+        let reused = book.get(123);
+        assert!(reused.0 > moved.0);
+        for hwnd in 1000..6000 {
+            book.record(hwnd, true);
+        }
+        assert!(book.entries.len() <= 4096);
+        assert_ne!(book.get(123), reused);
+    }
     use std::time::Duration;
 
     #[test]
@@ -597,7 +699,7 @@ mod tests {
             );
         }
         assert_eq!(revision.load(Ordering::Acquire), 6);
-        assert_eq!(signal.wait(None), CONTEXT);
+        assert_eq!(signal.wait(None), CONTEXT | SURFACES);
         assert_eq!(signal.wait(Some(Instant::now())), 0);
         WATCH_SIGNAL.with(|slot| slot.replace(None));
         WATCH_GEOMETRY.with(|slot| slot.replace(None));

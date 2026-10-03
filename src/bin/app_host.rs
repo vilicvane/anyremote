@@ -44,6 +44,8 @@ use windows::{
     core::GUID,
 };
 
+#[path = "../app_surfaces.rs"]
+mod app_surfaces;
 #[allow(dead_code)]
 #[path = "../capture.rs"]
 mod capture;
@@ -86,6 +88,9 @@ use text_style::TextStyleReader;
 
 #[derive(Parser)]
 struct Arguments {
+    /// Benchmark the original uncompressed image transport.
+    #[arg(long)]
+    raw_frames: bool,
     /// Permit the dedicated VM's GUI client to test the real protocol locally.
     #[arg(long)]
     lab_loopback: bool,
@@ -125,6 +130,8 @@ struct Target {
     hwnd: HWND,
     pid: u32,
     process: HANDLE,
+    full_window: bool,
+    focus_owner: Option<HWND>,
 }
 
 impl Drop for Target {
@@ -150,6 +157,8 @@ impl Target {
             hwnd: HWND(hwnd as *mut _),
             pid,
             process,
+            full_window: false,
+            focus_owner: None,
         };
         target.validate()?;
         Ok(target)
@@ -188,6 +197,14 @@ impl Target {
 
     fn client_geometry(&self) -> Result<(POINT, u32, u32)> {
         self.validate()?;
+        if self.full_window {
+            let r = app_surfaces::image_bounds(self.hwnd)?;
+            return Ok((
+                POINT { x: r[0], y: r[1] },
+                (r[2] - r[0]) as u32,
+                (r[3] - r[1]) as u32,
+            ));
+        }
         let mut rect = RECT::default();
         let mut origin = POINT::default();
         unsafe {
@@ -245,6 +262,9 @@ impl Target {
         let (x, y) = selected.context(
             "WGC dimensions do not match current physical window bounds; resize in progress",
         )?;
+        if x == 0 && y == 0 && width == frame.width && height == frame.height {
+            return Ok(frame);
+        }
         let stride = frame.width as usize * 4;
         let row = width as usize * 4;
         let mut pixels = Vec::with_capacity(row * height as usize);
@@ -291,7 +311,8 @@ impl Target {
         self.input_environment(keyboard)?;
         unsafe {
             ensure!(
-                GetForegroundWindow() == self.hwnd,
+                GetForegroundWindow() == self.hwnd
+                    || self.focus_owner == Some(GetForegroundWindow()),
                 "target is not foreground; activate its native window once"
             );
             let mut info = GUITHREADINFO {
@@ -301,7 +322,11 @@ impl Target {
             let tid = GetWindowThreadProcessId(self.hwnd, None);
             GetGUIThreadInfo(tid, &mut info).context("query target keyboard focus")?;
             ensure!(
-                self.owns(info.hwndFocus),
+                self.owns(info.hwndFocus)
+                    || self
+                        .focus_owner
+                        .is_some_and(|owner| owner == info.hwndFocus
+                            || IsChild(owner, info.hwndFocus).as_bool()),
                 "keyboard focus is outside the target window"
             );
         }
@@ -311,7 +336,8 @@ impl Target {
     fn held_pointer_context(&self, keyboard: &KeyboardLease) -> Result<()> {
         self.input_environment(keyboard)?;
         ensure!(
-            unsafe { GetForegroundWindow() } == self.hwnd,
+            unsafe { GetForegroundWindow() } == self.hwnd
+                || self.focus_owner == Some(unsafe { GetForegroundWindow() }),
             "pointer target lost foreground"
         );
         unsafe {
@@ -322,7 +348,9 @@ impl Target {
             };
             GetGUIThreadInfo(tid, &mut info).context("query held pointer capture owner")?;
             ensure!(
-                info.hwndCapture.0.is_null() || self.owns(info.hwndCapture),
+                info.hwndCapture.0.is_null()
+                    || self.owns(info.hwndCapture)
+                    || self.focus_owner == Some(info.hwndCapture),
                 "mouse capture left the selected app during its owned press"
             );
         }
@@ -489,7 +517,7 @@ impl Target {
                 };
                 let mut foreground_request = None;
                 let mut raised = false;
-                if !moving {
+                if !moving && self.focus_owner.is_none() {
                     // Windows may deny programmatic foreground activation.
                     // An explicit click can still target this one known window:
                     // raise it without activation, then let the actual click
@@ -621,6 +649,7 @@ impl Target {
             InputEvent::Viewport { .. } => {
                 unreachable!("viewport is processed by the host geometry lease")
             }
+            InputEvent::Surface { .. } => unreachable!("surface input is dispatched by the host"),
             InputEvent::PointerMotion { .. } | InputEvent::PointerFinish { .. } => {
                 unreachable!("owned pointer gesture is processed by the host")
             }
@@ -1408,6 +1437,7 @@ impl ConnectionIo {
         wake: Arc<Signal>,
         origin: Instant,
         log: &AsyncLog,
+        compress: bool,
     ) -> Result<Self> {
         let control = stream.control_handle();
         let (mut reader, mut writer) = stream.split();
@@ -1453,10 +1483,11 @@ impl ConnectionIo {
                         if let Some(timing) = &mut message.response.host_timing {
                             timing.write_started_us = elapsed_us(origin);
                         }
-                        remote_wire::write_response(
+                        let stats=remote_wire::write_response_measured(
                             &mut writer,
                             &message.response,
                             &message.pixels,
+                            compress,
                         )?;
                         AsyncLog::send(
                             &logs,
@@ -1465,7 +1496,7 @@ impl ConnectionIo {
                             json!({
                                 "response":message.response,
                                 "write_completed_us":elapsed_us(origin),
-                                "pixel_bytes":message.pixels.len(),
+                                "pixel_bytes":stats.raw_bytes,"wire_bytes":stats.wire_bytes,"encode_us":stats.encode_us,"compressed":stats.compressed,
                             }),
                         )?;
                     }
@@ -1517,6 +1548,7 @@ impl Drop for ConnectionIo {
 }
 
 struct CapturedUpdate {
+    stages: Option<anyremote_probe::capture_timing::CaptureTiming>,
     geometry: CaptureGeometry,
     frame: std::result::Result<CapturedFrame, String>,
     began_us: u64,
@@ -1536,6 +1568,7 @@ impl CapturePump {
         host_wake: Arc<Signal>,
         origin: Instant,
         native_revision: Arc<AtomicU64>,
+        full_window: bool,
     ) -> Result<Self> {
         let hwnd_value = hwnd.0 as usize;
         let pending = Arc::new(Mutex::new(None));
@@ -1556,6 +1589,7 @@ impl CapturePump {
                     if let Err(error) = signal.wait() {
                         if let Some(spec) = current.take() {
                             *slot.lock().unwrap() = Some(CapturedUpdate {
+                                stages: None,
                                 geometry: spec,
                                 frame: Err(format!("{error:#}")),
                                 began_us: elapsed_us(origin),
@@ -1591,6 +1625,7 @@ impl CapturePump {
                             }
                             Err(error) => {
                                 *slot.lock().unwrap() = Some(CapturedUpdate {
+                                    stages: None,
                                     geometry: spec,
                                     frame: Err(format!("{error:#}")),
                                     began_us: elapsed_us(origin),
@@ -1605,8 +1640,9 @@ impl CapturePump {
                         continue;
                     };
                     let began_us = elapsed_us(origin);
+                    let mut stages = None;
                     let result = (|| -> Result<Option<CapturedFrame>> {
-                        let before = NativeGeometry::read(hwnd, pid)?;
+                        let before = app_surfaces::capture_geometry(hwnd, pid, full_window)?;
                         let revision = native_revision.load(Ordering::Acquire);
                         if before != spec.native || revision != spec.native_revision {
                             host_wake.notify(CONTEXT);
@@ -1615,9 +1651,14 @@ impl CapturePump {
                         let Some(frame) = capture.try_latest_frame()? else {
                             return Ok(None);
                         };
-                        let target = Target::new(hwnd_value, pid)?;
+                        let crop_started = Instant::now();
+                        let mut target = Target::new(hwnd_value, pid)?;
+                        target.full_window = full_window;
                         let frame = target.crop(frame)?;
-                        let after = NativeGeometry::read(hwnd, pid)?;
+                        let mut measured = capture.last_timing();
+                        measured.crop_us = crop_started.elapsed().as_micros() as u64;
+                        stages = Some(measured);
+                        let after = app_surfaces::capture_geometry(hwnd, pid, full_window)?;
                         let revision = native_revision.load(Ordering::Acquire);
                         if !spec.accepts(
                             spec.info.generation,
@@ -1642,6 +1683,7 @@ impl CapturePump {
                         continue;
                     }
                     *slot.lock().unwrap() = Some(CapturedUpdate {
+                        stages,
                         geometry: spec.clone(),
                         frame,
                         began_us,
@@ -1667,19 +1709,26 @@ impl CapturePump {
     fn take(&self) -> Option<CapturedUpdate> {
         self.pending.lock().unwrap().take()
     }
+    fn retire(&mut self) -> Option<JoinHandle<()>> {
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify();
+        self.worker.take()
+    }
 }
 
 impl Drop for CapturePump {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        self.wake.notify();
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.retire() {
             let _ = worker.join();
         }
     }
 }
 
 struct Host {
+    compress: bool,
+    surfaces: app_surfaces::Surfaces,
+    input_target: Option<Target>,
+    active_surface: Option<remote_wire::SurfaceKey>,
     agent_path: Option<PathBuf>,
     agent: Option<window_agent::Agent>,
     gestures: pointer_gesture::Gestures,
@@ -1709,13 +1758,131 @@ struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.pointer.cancel(&self.target);
+        let _ = self
+            .pointer
+            .cancel(self.input_target.as_ref().unwrap_or(&self.target));
         let _ = self.unicode.release();
         let _ = self.keyboard.release();
     }
 }
 
 impl Host {
+    fn select_input_surface(&mut self, key: Option<remote_wire::SurfaceKey>) -> Result<()> {
+        let target = key.map(|key| self.surfaces.target(key)).transpose()?;
+        if self.active_surface != key {
+            ensure!(
+                !self.pointer.state.held
+                    && self.keyboard.owned.is_empty()
+                    && self.unicode.pending.is_none(),
+                "finish owned input before switching windows"
+            );
+            self.input_target = target;
+            self.active_surface = key;
+        } else if key.is_some() {
+            self.input_target = target;
+        }
+        Ok(())
+    }
+
+    fn publish_surfaces(
+        &mut self,
+        outbox: &Outbox,
+        seq: u64,
+        frames: Vec<(remote_wire::SurfaceKey, CapturedUpdate)>,
+        refresh: bool,
+    ) -> Result<()> {
+        let mut frames = frames
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        let roster = self.surfaces.roster();
+        let pointer_state = self.pointer_snapshot();
+        for entry in self.surfaces.entries.values_mut() {
+            let captured = frames.remove(&entry.info.key);
+            if captured.is_none() && !refresh {
+                continue;
+            }
+            let style = entry.style.sample_event(entry.ready, refresh);
+            let (cursor, native_caret) = if entry.ready {
+                Target::new(entry.info.hwnd as usize, entry.info.pid)
+                    .and_then(|mut target| {
+                        target.full_window = true;
+                        target.pointer_and_caret()
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+            let caret = native_caret.or_else(|| {
+                entry.style.caret().and_then(|mut caret| {
+                    // A transient popup can close between discovery and this read.
+                    let g = NativeGeometry::read(HWND(entry.info.hwnd as *mut _), entry.info.pid)
+                        .ok()?;
+                    caret.x += g.client[0] - entry.geometry.native.client[0];
+                    caret.y += g.client[1] - entry.geometry.native.client[1];
+                    Some(caret)
+                })
+            });
+            let mut timing = HostTiming::default();
+            let (width, height, timestamp, pixels) = match captured {
+                Some(captured) => {
+                    timing.capture_stages = captured.stages.clone();
+                    timing.capture_started_us = Some(captured.began_us);
+                    timing.capture_completed_us = Some(captured.completed_us);
+                    match captured.frame {
+                        Ok(frame) => {
+                            self.frame_id += 1;
+                            (frame.width, frame.height, frame.timestamp_100ns, frame.bgra)
+                        }
+                        Err(error) => {
+                            log(
+                                &mut self.log,
+                                "auxiliary_capture_error",
+                                json!({"key":entry.info.key,"error":error}),
+                            )?;
+                            (0, 0, 0, vec![])
+                        }
+                    }
+                }
+                None => (0, 0, 0, vec![]),
+            };
+            timing.queued_us = elapsed_us(self.origin);
+            let mut geometry = entry.geometry.info.clone();
+            geometry.pending_frame = !entry.ready;
+            outbox.push(Outbound {
+                response: Response {
+                    scene_revision: self.surfaces.revision,
+                    surfaces: roster.clone(),
+                    surface: Some(entry.info.key),
+                    window: None,
+                    pointer_state,
+                    kind: ResponseKind::Update,
+                    geometry: Some(geometry),
+                    seq,
+                    frame_id: self.frame_id,
+                    width,
+                    height,
+                    timestamp_100ns: timestamp,
+                    source_pid: self.target.pid,
+                    source_hwnd: self.target.hwnd.0 as u64,
+                    status: if entry.ready {
+                        "streaming"
+                    } else {
+                        "waiting for auxiliary image"
+                    }
+                    .into(),
+                    input_results: vec![],
+                    keyboard_state: self.keyboard.snapshot(),
+                    host_timing: Some(timing),
+                    cursor,
+                    caret,
+                    text_style: style,
+                },
+                pixels,
+            })?;
+        }
+        Ok(())
+    }
+
     fn window_info(&self) -> Result<WindowInfo> {
         self.target.validate_identity()?;
         let g = window_placement::geometry(self.target.hwnd, self.target.pid)?;
@@ -1753,9 +1920,16 @@ impl Host {
                 ..Default::default()
             };
             let native_loop = unsafe {
-                GetGUIThreadInfo(GetWindowThreadProcessId(self.target.hwnd, None), &mut gui).is_ok()
+                GetGUIThreadInfo(
+                    GetWindowThreadProcessId(
+                        self.input_target.as_ref().unwrap_or(&self.target).hwnd,
+                        None,
+                    ),
+                    &mut gui,
+                )
+                .is_ok()
             } && gui.flags.contains(GUI_INMOVESIZE)
-                && gui.hwndMoveSize == self.target.hwnd;
+                && gui.hwndMoveSize == self.input_target.as_ref().unwrap_or(&self.target).hwnd;
             if native_loop {
                 if g.hit == HTCAPTION as i32 || (g.hit == HTCLIENT as i32 && origin != g.origin) {
                     g.system_hit = Some(HTCAPTION as i32);
@@ -1772,7 +1946,10 @@ impl Host {
             self.gestures.matches(id) && self.pointer.state.held,
             "pointer gesture is no longer active"
         );
-        self.target.held_pointer_context(&self.keyboard)?;
+        self.input_target
+            .as_ref()
+            .unwrap_or(&self.target)
+            .held_pointer_context(&self.keyboard)?;
         // Stop queued remote motion as soon as the native loop is confirmed.
         // The client will move its own window and finish this exact press.
         if self.pointer_snapshot().system_hit.is_some() {
@@ -1787,11 +1964,26 @@ impl Host {
             ..Default::default()
         };
         unsafe {
-            GetGUIThreadInfo(GetWindowThreadProcessId(self.target.hwnd, None), &mut gui)?;
+            GetGUIThreadInfo(
+                GetWindowThreadProcessId(
+                    self.input_target.as_ref().unwrap_or(&self.target).hwnd,
+                    None,
+                ),
+                &mut gui,
+            )?;
             ensure!(
-                self.target.owns(gui.hwndCapture)
-                    || (gui.hwndMoveSize == self.target.hwnd && gui.flags.contains(GUI_INMOVESIZE))
-                    || self.target.owns(WindowFromPoint(point)),
+                self.input_target
+                    .as_ref()
+                    .unwrap_or(&self.target)
+                    .owns(gui.hwndCapture)
+                    || (gui.hwndMoveSize
+                        == self.input_target.as_ref().unwrap_or(&self.target).hwnd
+                        && gui.flags.contains(GUI_INMOVESIZE))
+                    || self
+                        .input_target
+                        .as_ref()
+                        .unwrap_or(&self.target)
+                        .owns(WindowFromPoint(point)),
                 "drag left its target without capture"
             );
             let dx = absolute_coordinate(
@@ -1831,7 +2023,8 @@ impl Host {
             "pointer finish belongs to an inactive gesture"
         );
         if cancel {
-            self.pointer.cancel(&self.target)?;
+            self.pointer
+                .cancel(self.input_target.as_ref().unwrap_or(&self.target))?;
         } else {
             self.pointer.release()?;
         }
@@ -1842,7 +2035,9 @@ impl Host {
     fn cleanup_owned_input(&mut self) -> Result<()> {
         // Try all three even when one fails. Release partial Unicode before
         // physical modifiers; never send cleanup to a secure desktop.
-        let pointer = self.pointer.cancel(&self.target);
+        let pointer = self
+            .pointer
+            .cancel(self.input_target.as_ref().unwrap_or(&self.target));
         if !self.pointer.state.held {
             self.gestures.finish();
         }
@@ -1867,7 +2062,11 @@ impl Host {
                 .context("finish pending keyboard releases before accepting new events")?;
         }
         if !self.keyboard.owned.is_empty()
-            && let Err(error) = self.target.input_context(&self.keyboard)
+            && let Err(error) = self
+                .input_target
+                .as_ref()
+                .unwrap_or(&self.target)
+                .input_context(&self.keyboard)
         {
             self.cleanup_owned_input()
                 .context("release owned input after keyboard context changed")?;
@@ -1878,7 +2077,11 @@ impl Host {
             )?;
         }
         if self.pointer.state.held
-            && let Err(error) = self.target.held_pointer_context(&self.keyboard)
+            && let Err(error) = self
+                .input_target
+                .as_ref()
+                .unwrap_or(&self.target)
+                .held_pointer_context(&self.keyboard)
         {
             self.cleanup_owned_input()
                 .context("cancel owned pointer after foreground/capture context changed")?;
@@ -1923,14 +2126,24 @@ impl Host {
         // Old connection worker threads are joined before their pending wake bits
         // are cleared. Native context is validated again before every injection.
         self.wake.wait(Some(Instant::now()));
-        let io = ConnectionIo::start(stream, self.wake.clone(), self.origin, &self.log)?;
+        let io = ConnectionIo::start(
+            stream,
+            self.wake.clone(),
+            self.origin,
+            &self.log,
+            self.compress,
+        )?;
         let capture = CapturePump::start(
             self.target.hwnd,
             self.target.pid,
             self.wake.clone(),
             self.origin,
             self.native_geometry_revision.clone(),
+            false,
         )?;
+        self.surfaces.clear();
+        self.input_target = None;
+        self.active_surface = None;
         self.geometry = None;
         self.latest_viewport = None;
         self.reconcile_first_surface = false;
@@ -1944,6 +2157,8 @@ impl Host {
         let mut placement =
             window_placement::PlacementLease::new(self.target.hwnd, self.target.pid);
         self.refresh_geometry(&capture, &mut placement, true)?;
+        self.surfaces
+            .refresh(&self.target, self.wake.clone(), self.origin)?;
         let result = (|| -> Result<()> {
             log(
                 &mut self.log,
@@ -1973,6 +2188,12 @@ impl Host {
                 ensure!(events & CLOSED == 0, "{}", io.error());
                 self.guard_owned_pointer()?;
                 let geometry_changed = self.refresh_geometry(&capture, &mut placement, false)?;
+                let scene_changed = if geometry_changed || events & host_events::SURFACES != 0 {
+                    self.surfaces
+                        .refresh(&self.target, self.wake.clone(), self.origin)?
+                } else {
+                    false
+                };
                 let mut inputs_processed = false;
                 // Native context events and input take precedence over image
                 // work. No GPU, image compression, or socket write runs here.
@@ -1992,9 +2213,13 @@ impl Host {
                     self.requests += 1;
                     inputs_processed |= had_events;
                 }
+                let auxiliary_frames = self.surfaces.take_frames();
+                let auxiliary_changed = !auxiliary_frames.is_empty();
                 let frame = capture.take();
                 if inputs_processed
                     || geometry_changed
+                    || scene_changed
+                    || auxiliary_changed
                     || frame.is_some()
                     || events & (CONTEXT | STYLE) != 0
                 {
@@ -2005,6 +2230,12 @@ impl Host {
                         inputs_processed || events & CONTEXT != 0,
                     )?;
                 }
+                self.publish_surfaces(
+                    &io.outbox,
+                    sequence.unwrap_or(0),
+                    auxiliary_frames,
+                    inputs_processed || events & (CONTEXT | STYLE) != 0,
+                )?;
             }
         })();
         // Always release before joining capture/transport threads. In particular,
@@ -2029,6 +2260,7 @@ impl Host {
             )?;
         }
         drop(io);
+        self.surfaces.clear();
         drop(capture);
         result.and(cleanup)
     }
@@ -2293,18 +2525,47 @@ impl Host {
                 input_results.push(InputResult { accepted:false, detail:"remaining batch skipped after rejected input; reconcile keyboard state before retrying".into() });
                 continue;
             }
+            let (surface, event) = match event {
+                InputEvent::Surface { key, event } => (Some(*key), event.as_ref()),
+                event => (None, event),
+            };
+            if !matches!(
+                event,
+                InputEvent::CancelPointer
+                    | InputEvent::KeyboardReset { .. }
+                    | InputEvent::PointerFinish { .. }
+            ) && !(matches!(event, InputEvent::PointerMotion { .. })
+                && surface.map(|s| s.id) == self.active_surface.map(|s| s.id))
+                && let Err(error) = self.select_input_surface(surface)
+            {
+                batch_halted = true;
+                let _ = self.cleanup_owned_input();
+                input_results.push(InputResult {
+                    accepted: false,
+                    detail: bounded_input_detail(&format!("{error:#}")),
+                });
+                continue;
+            }
             if let InputEvent::Text { utf16 } = *event {
                 let mut units = vec![utf16];
-                while events
-                    .peek()
-                    .is_some_and(|event| matches!(event, InputEvent::Text { .. }))
-                {
-                    if let InputEvent::Text { utf16 } = *events.next().unwrap() {
-                        units.push(utf16);
-                    }
+                while let Some(next) = events.peek() {
+                    let next = match next {
+                        InputEvent::Surface { key, event } if Some(*key) == surface => {
+                            event.as_ref()
+                        }
+                        event if surface.is_none() => event,
+                        _ => break,
+                    };
+                    let InputEvent::Text { utf16 } = next else {
+                        break;
+                    };
+                    units.push(*utf16);
+                    events.next();
                 }
                 let outcome = self
-                    .target
+                    .input_target
+                    .as_ref()
+                    .unwrap_or(&self.target)
                     .text_batch(&units, &self.keyboard, &mut self.unicode);
                 let error = match outcome.result {
                     Ok(()) => None,
@@ -2369,8 +2630,12 @@ impl Host {
                         | InputEvent::LeftDown { .. }
                         | InputEvent::LeftUp { .. }
                 ) {
-                    self.refresh_geometry(capture, placement, false)?;
-                    self.validate_pointer_geometry(event)?;
+                    if let Some(key) = surface {
+                        self.surfaces.target(key)?;
+                    } else {
+                        self.refresh_geometry(capture, placement, false)?;
+                        self.validate_pointer_geometry(event)?;
+                    }
                 }
                 if let InputEvent::LeftDown {
                     x,
@@ -2388,14 +2653,17 @@ impl Host {
                 } = *event
                     && !self.pointer.state.held
                 {
-                    self.target.input_environment(&self.keyboard)?;
+                    self.input_target
+                        .as_ref()
+                        .unwrap_or(&self.target)
+                        .input_environment(&self.keyboard)?;
                     for button in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
                         ensure!(
                             unsafe { GetAsyncKeyState(i32::from(button.0)) } >= 0,
                             "local mouse button is held; window movement rejected"
                         );
                     }
-                    if placement.ensure_point_visible(x, y, width, height)? {
+                    if surface.is_none() && placement.ensure_point_visible(x, y, width, height)? {
                         log(
                             &mut self.log,
                             "placement_adjusted",
@@ -2415,12 +2683,13 @@ impl Host {
                         self.gestures.can_begin(gesture_id),
                         "duplicate or unordered pointer down"
                     );
-                    let (p, _, _) = self.target.client_geometry()?;
+                    let input_target = self.input_target.as_ref().unwrap_or(&self.target);
+                    let (p, _, _) = input_target.client_geometry()?;
                     let anchor = [p.x + x as i32, p.y + y as i32];
                     let mut hit = HTCLIENT as usize;
                     unsafe {
                         SendMessageTimeoutW(
-                            self.target.hwnd,
+                            input_target.hwnd,
                             WM_NCHITTEST,
                             WPARAM(0),
                             LPARAM(
@@ -2442,8 +2711,11 @@ impl Host {
                 } else {
                     None
                 };
-                self.target
-                    .apply(event, &mut self.pointer, &mut self.keyboard)?;
+                self.input_target.as_ref().unwrap_or(&self.target).apply(
+                    event,
+                    &mut self.pointer,
+                    &mut self.keyboard,
+                )?;
                 if let Some(g) = gesture {
                     ensure!(self.gestures.begin(g), "pointer begin state changed");
                 }
@@ -2481,6 +2753,9 @@ impl Host {
         }
         let input_completed_us = elapsed_us(self.origin);
         Ok(Response {
+            scene_revision: self.surfaces.revision,
+            surfaces: self.surfaces.roster(),
+            surface: None,
             window: Some(self.window_info()?),
             pointer_state: self.pointer_snapshot(),
             kind: ResponseKind::Ack,
@@ -2535,6 +2810,7 @@ impl Host {
             Err(error) => format!("capture paused: {error:#}"),
         };
         if let Some(captured) = captured {
+            timing.capture_stages = captured.stages.clone();
             timing.capture_started_us = Some(captured.began_us);
             timing.capture_completed_us = Some(captured.completed_us);
             match captured.frame {
@@ -2596,6 +2872,9 @@ impl Host {
         }
         timing.queued_us = elapsed_us(self.origin);
         let response = Response {
+            scene_revision: self.surfaces.revision,
+            surfaces: self.surfaces.roster(),
+            surface: None,
             window: Some(self.window_info()?),
             pointer_state: self.pointer_snapshot(),
             kind: ResponseKind::Update,
@@ -2677,6 +2956,10 @@ fn run(args: Arguments) -> Result<()> {
     )?;
     drop(capture);
     let mut host = Host {
+        compress: !args.raw_frames,
+        surfaces: app_surfaces::Surfaces::new(_desktop_watch.window_revisions()),
+        input_target: None,
+        active_surface: None,
         agent_path: args.window_agent_dll,
         agent: None,
         gestures: pointer_gesture::Gestures::default(),

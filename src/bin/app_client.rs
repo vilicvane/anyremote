@@ -26,12 +26,11 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
-            CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-            DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect,
-            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC,
-            SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, StretchDIBits,
-            TRANSPARENT, TextOutW,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, ClientToScreen,
+            CreateFontIndirectW, CreateSolidBrush, DIB_RGB_COLORS, DeleteObject, EndPaint,
+            FillRect, GetDC, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient,
+            SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
         },
         System::{
             DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW,
@@ -63,6 +62,8 @@ mod client_keyboard;
 mod hyperv_socket;
 #[path = "../ime_composition.rs"]
 mod ime_composition;
+#[path = "../paint_buffer.rs"]
+mod paint_buffer;
 #[path = "../remote_wire.rs"]
 mod remote_wire;
 use hyperv_socket::HyperVStream;
@@ -140,6 +141,7 @@ struct Frame {
 impl Frame {
     fn identity(&self) -> FrameIdentity {
         FrameIdentity {
+            surface: self.response.surface,
             width: self.response.width,
             height: self.response.height,
             pid: self.response.source_pid,
@@ -153,8 +155,9 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct FrameIdentity {
+    surface: Option<remote_wire::SurfaceKey>,
     width: u32,
     height: u32,
     pid: u32,
@@ -210,6 +213,9 @@ impl Connection {
         }
         loop {
             let (response, bgra) = remote_wire::read_response(&mut self.stream)?;
+            if response.surface.is_some() {
+                continue;
+            }
             let source = (response.source_pid, response.source_hwnd);
             ensure!(
                 self.source.is_none_or(|expected| expected == source),
@@ -253,6 +259,8 @@ struct QueuedInput {
 
 #[derive(Default)]
 struct InputQueue {
+    surface_frames: HashMap<u64, FrameIdentity>,
+    request_targets: Vec<Option<remote_wire::SurfaceKey>>,
     ordered: VecDeque<QueuedInput>,
     latest_move: Option<QueuedInput>,
     keyboard: client_keyboard::Keyboard,
@@ -595,9 +603,19 @@ impl InputQueue {
     }
 
     fn observe_update(&mut self, response: &Response, current: Option<FrameIdentity>) {
+        if let Some(key) = response.surface {
+            if let Some(frame) = current {
+                self.surface_frames.insert(key.id, frame);
+            } else {
+                self.surface_frames.remove(&key.id);
+            }
+        }
+        let relevant = self
+            .keyboard_identity
+            .is_none_or(|bound| bound.surface.map(|s| s.id) == response.surface.map(|s| s.id));
         if self
             .keyboard_identity
-            .is_some_and(|bound| Some(bound) != current)
+            .is_some_and(|bound| relevant && Some(bound) != current)
         {
             self.reset_keyboard("keyboard target unavailable or resized");
         } else if self.reset_suspended && self.current_frame.is_none() && current.is_some() {
@@ -612,17 +630,26 @@ impl InputQueue {
             // or release a reset barrier. Ignore stale pushes from older epochs.
             self.reset_keyboard("host reported keyboard ownership loss");
         }
-        self.current_frame = current;
-        if current.is_some() {
+        if response.surface.is_none() {
+            self.current_frame = current;
+        }
+        if response.surface.is_none() && current.is_some() {
             self.viewport_waiting = false;
         }
     }
 
+    fn frame_is_current(&self, identity: FrameIdentity, root: Option<FrameIdentity>) -> bool {
+        match identity.surface {
+            Some(key) => self.surface_frames.get(&key.id) == Some(&identity),
+            None => root == Some(identity),
+        }
+    }
     fn next_request(
         &mut self,
         previous: Option<FrameIdentity>,
     ) -> (Vec<InputEvent>, client_keyboard::Flight, u64) {
         self.request_commit_ids.clear();
+        self.request_targets.clear();
         if self.keyboard.reset_pending {
             self.keyboard.reset_pending = false;
             let events = vec![InputEvent::KeyboardReset {
@@ -641,7 +668,8 @@ impl InputQueue {
         let batch = self.take_batch();
         let stale_keyboard = batch.iter().any(|input| {
             is_keyboard_event(&input.event)
-                && (previous != Some(input.identity) || input.created.elapsed() > STALE_AFTER)
+                && (!self.frame_is_current(input.identity, previous)
+                    || input.created.elapsed() > STALE_AFTER)
         });
         if stale_keyboard {
             let dropped = batch.len() as u64;
@@ -678,9 +706,12 @@ impl InputQueue {
                     input.event,
                     InputEvent::LeftUp { .. }
                         | InputEvent::PointerFinish { .. }
+                        | InputEvent::PointerMotion { .. }
                         | InputEvent::CancelPointer
-                ) || (previous == Some(input.identity) && input.created.elapsed() <= STALE_AFTER)
+                ) || (self.frame_is_current(input.identity, previous)
+                    && input.created.elapsed() <= STALE_AFTER)
                 {
+                    self.request_targets.push(input.identity.surface);
                     Some(input.event)
                 } else {
                     dropped += 1;
@@ -764,6 +795,7 @@ fn preedit_flags(flags: isize) -> bool {
 
 #[derive(Clone)]
 struct Shared {
+    surfaces: Vec<remote_wire::SurfaceInfo>,
     window: Option<WindowInfo>,
     frame: Option<Arc<Frame>>,
     received: u64,
@@ -852,6 +884,7 @@ impl Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            surfaces: vec![],
             window: None,
             frame: None,
             received: 0,
@@ -902,7 +935,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     let running = snapshot.running;
     let frame = snapshot.frame.as_ref();
     json!({
-        "schema_version": 1, "running": running, "connected": shared.connected,
+        "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
         "input_dropped": shared.dropped, "message": shared.message,
@@ -1143,6 +1176,7 @@ fn retain_unchanged_image(response: &Response, previous: Option<FrameIdentity>) 
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker(
     args: Arguments,
     shared: Arc<Mutex<Shared>>,
@@ -1151,6 +1185,7 @@ fn worker(
     hwnd: usize,
     notification: Arc<AtomicBool>,
     telemetry: Arc<Telemetry>,
+    scene: Arc<Mutex<ClientScene>>,
 ) {
     let result = (|| -> Result<()> {
         let mut stream = Connection::connect(&args)?.stream;
@@ -1179,6 +1214,7 @@ fn worker(
                 deadline_events.ready.notify_all();
             }
         });
+        let reader_scene = scene.clone();
         let reader_shared = shared.clone();
         let reader_events = events.clone();
         let reader_stop = stop.clone();
@@ -1189,7 +1225,7 @@ fn worker(
             let result = (|| -> Result<()> {
                 let mut source = None;
                 loop {
-                    let (response, bgra) = remote_wire::read_response(&mut reader)?;
+                    let (mut response, bgra) = remote_wire::read_response(&mut reader)?;
                     let received = Instant::now();
                     let identity = (response.source_pid, response.source_hwnd);
                     ensure!(
@@ -1197,6 +1233,28 @@ fn worker(
                         "Remote app identity changed"
                     );
                     source = Some(identity);
+                    let target_shared = {
+                        let mut scene = reader_scene.lock().unwrap();
+                        if response.kind == ResponseKind::Update {
+                            scene.observe_roster(&response, &mut reader_events.lock().unwrap());
+                        }
+                        if let Some(key) = response.surface {
+                            let Some(info) =
+                                scene.roster.iter().find(|info| info.key == key).cloned()
+                            else {
+                                continue;
+                            };
+                            response.source_pid = info.pid;
+                            response.source_hwnd = info.hwnd;
+                            scene
+                                .states
+                                .entry(key.id)
+                                .or_insert_with(|| Arc::new(Mutex::new(Shared::default())))
+                                .clone()
+                        } else {
+                            reader_shared.clone()
+                        }
+                    };
                     match response.kind {
                         ResponseKind::Ack => {
                             let (sent, keyboard_client, last_error) = {
@@ -1263,7 +1321,7 @@ fn worker(
                                 round_trip_ms: 0.0,
                             });
                             let current = {
-                                let mut state = reader_shared.lock().unwrap();
+                                let mut state = target_shared.lock().unwrap();
                                 let retain = retain_unchanged_image(
                                     &frame.response,
                                     state.frame.as_ref().map(|frame| frame.identity()),
@@ -1276,6 +1334,7 @@ fn worker(
                                 state.text_style = frame.response.text_style.clone();
                                 state.geometry = frame.response.geometry.clone();
                                 state.window = frame.response.window.clone();
+                                state.surfaces = frame.response.surfaces.clone();
                                 state.pointer_state = frame.response.pointer_state;
                                 if frame.response.width > 0 {
                                     state.received += 1;
@@ -1287,7 +1346,9 @@ fn worker(
                                     state.text_style = None;
                                 }
                                 let current = state.usable_frame().map(|frame| frame.identity());
-                                reader_telemetry.status(&state, true);
+                                if frame_response.surface.is_none() {
+                                    reader_telemetry.status(&state, true);
+                                }
                                 current
                             };
                             reader_events
@@ -1357,6 +1418,15 @@ fn worker(
                         commits: commits.clone(),
                         sent: Instant::now(),
                     });
+                    let mut request = request;
+                    for (event, target) in request.events.iter_mut().zip(&queue.request_targets) {
+                        if let Some(key) = target {
+                            *event = InputEvent::Surface {
+                                key: *key,
+                                event: Box::new(event.clone()),
+                            };
+                        }
+                    }
                     (request, dropped, commits)
                 };
                 if dropped > 0 {
@@ -1386,6 +1456,11 @@ fn worker(
     })();
     stop.store(true, Ordering::Release);
     events.lock().unwrap().closed = true;
+    {
+        let mut scene = scene.lock().unwrap();
+        scene.roster.clear();
+        scene.states.clear();
+    }
     let mut state = shared.lock().unwrap();
     state.connected = false;
     state.frame = None;
@@ -1621,13 +1696,71 @@ unsafe extern "system" fn drag_keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) 
         CallNextHookEx(None, code, wp, lp)
     }
 }
+#[derive(Default)]
+struct ClientScene {
+    revision: u64,
+    roster: Vec<remote_wire::SurfaceInfo>,
+    states: HashMap<u64, Arc<Mutex<Shared>>>,
+}
+impl ClientScene {
+    fn observe_roster(&mut self, response: &Response, queue: &mut InputQueue) {
+        if response.scene_revision < self.revision {
+            return;
+        }
+
+        self.revision = response.scene_revision;
+        self.roster = response.surfaces.clone();
+        let live = self.roster.iter().map(|s| s.key.id).collect::<Vec<_>>();
+        self.states.retain(|id, _| live.contains(id));
+        for info in &self.roster {
+            if let Some(state) = self.states.get(&info.key.id) {
+                let mut state = state.lock().unwrap();
+                if !info.ready
+                    || state
+                        .frame
+                        .as_ref()
+                        .is_some_and(|f| f.response.surface != Some(info.key))
+                {
+                    state.frame = None;
+                    state.geometry = None;
+                    state.caret = None;
+                    state.text_style = None;
+                }
+            }
+        }
+
+        queue.surface_frames.retain(|_, frame| {
+            self.roster
+                .iter()
+                .any(|info| Some(info.key) == frame.surface && info.ready)
+        });
+        if queue
+            .keyboard_identity
+            .and_then(|f| f.surface)
+            .is_some_and(|s| !self.roster.iter().any(|info| info.key == s && info.ready))
+        {
+            queue.reset_keyboard("keyboard window closed");
+        }
+    }
+}
+
+struct AuxiliaryWindow {
+    hwnd: HWND,
+    ui: Box<Ui>,
+}
 struct Ui {
+    surface_id: Option<u64>,
+    passive: Cell<bool>,
+    scene: Arc<Mutex<ClientScene>>,
+    children: RefCell<Vec<AuxiliaryWindow>>,
+    paint_buffer: RefCell<Option<paint_buffer::BackBuffer>>,
+
     lab_loopback_input: bool,
     remote_title: RefCell<String>,
     frame_hidden: Cell<bool>,
     native_size_move: Cell<bool>,
     gesture: Cell<Option<LocalGesture>>,
-    next_gesture: Cell<u64>,
+    next_gesture: Arc<std::sync::atomic::AtomicU64>,
     drag_cancelled: Cell<bool>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<InputSignal>,
@@ -1660,6 +1793,70 @@ struct Ui {
 }
 
 impl Ui {
+    fn strip_height(&self) -> i32 {
+        if self.surface_id.is_some() {
+            0
+        } else {
+            strip_height(self.dpi.get())
+        }
+    }
+    fn image_view(&self, w: i32, h: i32, fw: u32, fh: u32) -> Option<ViewRect> {
+        letterbox(
+            w,
+            h + if self.surface_id.is_some() {
+                strip_height(self.dpi.get())
+            } else {
+                0
+            },
+            fw,
+            fh,
+            self.dpi.get(),
+        )
+    }
+    fn auxiliary(&self, id: u64, passive: bool, shared: Arc<Mutex<Shared>>) -> Box<Self> {
+        Box::new(Ui {
+            surface_id: Some(id),
+            passive: Cell::new(passive),
+            scene: self.scene.clone(),
+            children: RefCell::new(vec![]),
+            paint_buffer: RefCell::new(None),
+            lab_loopback_input: self.lab_loopback_input,
+            remote_title: RefCell::new(String::new()),
+            frame_hidden: Cell::new(true),
+            native_size_move: Cell::new(false),
+            gesture: Cell::new(None),
+            next_gesture: self.next_gesture.clone(),
+            drag_cancelled: Cell::new(false),
+            shared: shared.clone(),
+            events: self.events.clone(),
+            stop: self.stop.clone(),
+            mouse_down: Cell::new(None),
+            mouse_tracking: Cell::new(false),
+            composition_caret: Cell::new(None),
+            composition_font: RefCell::new(None),
+            composing: Cell::new(false),
+            ime_echo: RefCell::new(ImeEchoGuard::default()),
+            ime_position: Cell::new(None),
+            last_paint: RefCell::new(None),
+            preedit: RefCell::new(ime_composition::Composition::default()),
+            ime_font: RefCell::new(None),
+            ime_target: Cell::new(None),
+            ime_canceling: Cell::new(false),
+            ime_accepting: Cell::new(true),
+            dispatched_key: RefCell::new(None),
+            local_keyboard: Cell::new(false),
+            notification_pending: Arc::new(AtomicBool::new(false)),
+            telemetry: self.telemetry.clone(),
+            diagnostic_enabled: false,
+            requested_commit_id: RefCell::new(None),
+            diagnostic_capture: RefCell::new(DiagnosticCapture::default()),
+            next_commit_id: Cell::new(0),
+            dpi: Cell::new(self.dpi.get()),
+            content_scale_percent: self.content_scale_percent,
+            dpi_changing: Cell::new(false),
+            initializing: Cell::new(false),
+        })
+    }
     fn queue(&self, event: InputEvent, identity: FrameIdentity) -> bool {
         let accepted = self.events.lock().unwrap().push(QueuedInput {
             event,
@@ -1784,6 +1981,9 @@ fn next_viewport(
 }
 
 unsafe fn publish_viewport(hwnd: HWND, ui: &Ui) {
+    if ui.surface_id.is_some() {
+        return;
+    }
     if ui.gesture.get().is_some_and(|g| g.native) {
         return;
     }
@@ -1856,6 +2056,9 @@ unsafe fn local_window_mode(hwnd: HWND) -> WindowMode {
 }
 
 unsafe fn sync_remote_window(hwnd: HWND, ui: &Ui) {
+    if ui.surface_id.is_some() {
+        return;
+    }
     let (info, requested) = {
         let shared = ui.shared.lock().unwrap();
         (shared.window.clone(), shared.pending_viewport().copied())
@@ -1911,12 +2114,11 @@ unsafe fn remote_point(hwnd: HWND, ui: &Ui, x: i32, y: i32) -> Option<(u32, u32,
     unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
     }
-    let view = letterbox(
+    let view = ui.image_view(
         rect.right,
         rect.bottom,
         frame.response.width,
         frame.response.height,
-        ui.dpi.get(),
     )?;
     let (x, y) = map_point(view, x, y, frame.response.width, frame.response.height)?;
     Some((x, y, frame.identity()))
@@ -1934,12 +2136,11 @@ unsafe fn captured_point(
     unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
     }
-    let view = letterbox(
+    let view = ui.image_view(
         rect.right,
         rect.bottom,
         frame.response.width,
         frame.response.height,
-        ui.dpi.get(),
     )?;
     map_clamped_point(view, x, y, identity.width, identity.height)
 }
@@ -1961,6 +2162,7 @@ unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
             ui.current()
                 .map(|frame| frame.identity())
                 .unwrap_or(FrameIdentity {
+                    surface: None,
                     width: 0,
                     height: 0,
                     pid: 0,
@@ -1983,6 +2185,9 @@ unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
 }
 
 unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
+    if ui.surface_id.is_some() {
+        return;
+    }
     unsafe {
         let Some(mut gesture) = ui.gesture.get() else {
             return;
@@ -2152,7 +2357,7 @@ unsafe fn invalidate_changed_content(hwnd: HWND, ui: &Ui) {
         if last.as_ref().is_some_and(|last| last.image == next.image) {
             let mut rect = RECT::default();
             if GetClientRect(hwnd, &mut rect).is_ok() {
-                rect.top = (rect.bottom - strip_height(ui.dpi.get())).max(0);
+                rect.top = (rect.bottom - ui.strip_height()).max(0);
                 let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
             }
         } else {
@@ -2224,12 +2429,11 @@ unsafe fn overlay_placement(hwnd: HWND, ui: &Ui) -> Option<OverlayPlacement> {
     unsafe {
         GetClientRect(hwnd, &mut client).ok()?;
     }
-    let view = letterbox(
+    let view = ui.image_view(
         client.right,
         client.bottom,
         frame.response.width,
         frame.response.height,
-        ui.dpi.get(),
     )?;
     let (caret, remote_style) = {
         let state = ui.shared.lock().unwrap();
@@ -2520,6 +2724,144 @@ fn forwarded_text(value: usize) -> bool {
     (0x20..=0xffff).contains(&value) && value != 0x7f
 }
 
+unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
+    unsafe {
+        let (roster, states) = {
+            let scene = ui.scene.lock().unwrap();
+            (scene.roster.clone(), scene.states.clone())
+        };
+        let frame = ui.current();
+        let mut children = ui.children.borrow_mut();
+        children.retain(|child| {
+            let live = frame.is_some()
+                && roster
+                    .iter()
+                    .any(|info| Some(info.key.id) == child.ui.surface_id);
+            if !live {
+                let _ = DestroyWindow(child.hwnd);
+            }
+            live
+        });
+        let Some(frame) = frame else { return Ok(()) };
+        let mut client = RECT::default();
+        GetClientRect(root, &mut client)?;
+        let Some(view) = ui.image_view(
+            client.right,
+            client.bottom,
+            frame.response.width,
+            frame.response.height,
+        ) else {
+            return Ok(());
+        };
+        let mut origin = POINT::default();
+        ensure!(
+            ClientToScreen(root, &mut origin).as_bool(),
+            "read main client origin"
+        );
+        let scale_x = f64::from(view.width) / f64::from(frame.response.width);
+        let scale_y = f64::from(view.height) / f64::from(frame.response.height);
+        let foreground = GetForegroundWindow();
+        let local_active = foreground == root || children.iter().any(|c| c.hwnd == foreground);
+        // Create back-to-front; each carrier owns a complete independent image.
+        for info in roster.iter().rev() {
+            let Some(state) = states.get(&info.key.id) else {
+                continue;
+            };
+            if state.lock().unwrap().usable_frame().is_none() || !info.ready {
+                if let Some(child) = children
+                    .iter()
+                    .find(|c| c.ui.surface_id == Some(info.key.id))
+                {
+                    let _ = ShowWindow(child.hwnd, SW_HIDE);
+                    SendMessageW(child.hwnd, WM_APP_UPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
+                }
+                continue;
+            }
+            let x = origin.x + view.x + (f64::from(info.rect[0]) * scale_x).round() as i32;
+            let y = origin.y + view.y + (f64::from(info.rect[1]) * scale_y).round() as i32;
+            let w = (f64::from(info.rect[2] - info.rect[0]) * scale_x)
+                .round()
+                .max(1.0) as i32;
+            let h = (f64::from(info.rect[3] - info.rect[1]) * scale_y)
+                .round()
+                .max(1.0) as i32;
+            let index = if let Some(index) = children
+                .iter()
+                .position(|c| c.ui.surface_id == Some(info.key.id))
+            {
+                index
+            } else {
+                let mut child = ui.auxiliary(info.key.id, info.no_activate, state.clone());
+                let title: Vec<_> = format!("AnyRemote - {}", info.title)
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW
+                        | if info.no_activate {
+                            WS_EX_NOACTIVATE
+                        } else {
+                            WINDOW_EX_STYLE(0)
+                        },
+                    w!("AnyRemoteAppClient"),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    Some(root),
+                    None,
+                    Some(HINSTANCE(GetModuleHandleW(None)?.0)),
+                    Some((&mut *child as *mut Ui).cast()),
+                )?;
+                children.push(AuxiliaryWindow { hwnd, ui: child });
+                children.len() - 1
+            };
+            let child = &children[index];
+            child.ui.passive.set(info.no_activate);
+            let mut old = RECT::default();
+            GetWindowRect(child.hwnd, &mut old)?;
+            let same = old.left == x
+                && old.top == y
+                && old.right - old.left == w
+                && old.bottom - old.top == h;
+            // Keep carriers above their local owner but never use global topmost.
+            SetWindowPos(
+                child.hwnd,
+                Some(HWND_TOP),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE
+                    | SWP_SHOWWINDOW
+                    | SWP_NOOWNERZORDER
+                    | if local_active {
+                        SET_WINDOW_POS_FLAGS(0)
+                    } else {
+                        SWP_NOZORDER
+                    }
+                    | if same {
+                        SWP_NOMOVE | SWP_NOSIZE
+                    } else {
+                        SET_WINDOW_POS_FLAGS(0)
+                    },
+            )?;
+            SendMessageW(child.hwnd, WM_APP_UPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
+            if info.focused
+                && !info.no_activate
+                && local_active
+                && GetForegroundWindow() != child.hwnd
+            {
+                let _ = SetForegroundWindow(child.hwnd);
+                let _ = SetFocus(Some(child.hwnd));
+            }
+        }
+        Ok(())
+    }
+}
+
 unsafe fn paint(hwnd: HWND, ui: &Ui) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -2530,22 +2872,24 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             let _ = EndPaint(hwnd, &ps);
             return;
         }
-        let dc = CreateCompatibleDC(Some(target));
-        let bitmap = CreateCompatibleBitmap(target, rect.right, rect.bottom);
-        if dc.0.is_null() || bitmap.0.is_null() {
-            if !dc.0.is_null() {
-                let _ = DeleteDC(dc);
+        let paint_started_us = ui.telemetry.now_us();
+        let mut buffer = ui.paint_buffer.borrow_mut();
+        if buffer
+            .as_ref()
+            .is_none_or(|b| b.size != [rect.right, rect.bottom])
+        {
+            match paint_buffer::BackBuffer::new(target, [rect.right, rect.bottom]) {
+                Ok(new) => *buffer = Some(new),
+                Err(error) => {
+                    let _ = EndPaint(hwnd, &ps);
+                    ui.shared.lock().unwrap().message = format!("Display buffer: {error:#}");
+                    return;
+                }
             }
-            if !bitmap.0.is_null() {
-                let _ = DeleteObject(bitmap.into());
-            }
-            let _ = EndPaint(hwnd, &ps);
-            ui.shared.lock().unwrap().message = "Display buffer allocation failed.".into();
-            return;
         }
-        let original_bitmap = SelectObject(dc, bitmap.into());
+        let dc = buffer.as_ref().unwrap().dc;
         let brush = CreateSolidBrush(COLORREF(0x00231b18));
-        FillRect(dc, &rect, brush);
+        FillRect(dc, &ps.rcPaint, brush);
         let _ = DeleteObject(brush.into());
         let (frame, summary, message, connected, snapshot) = {
             let state = ui.shared.lock().unwrap();
@@ -2562,14 +2906,13 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             )
         };
         let painted_frame = frame.clone();
-        if ps.rcPaint.top < rect.bottom - strip_height(ui.dpi.get())
+        if ps.rcPaint.top < rect.bottom - ui.strip_height()
             && let Some(frame) = frame
-            && let Some(view) = letterbox(
+            && let Some(view) = ui.image_view(
                 rect.right,
                 rect.bottom,
                 frame.response.width,
                 frame.response.height,
-                ui.dpi.get(),
             )
         {
             let info = BITMAPINFO {
@@ -2614,56 +2957,58 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                     json!(format!("{error:#}"));
             }
         }
-        let status_style =
-            ime_composition::FontStyle::resolve(None, 1.0, scale_dip(14, ui.dpi.get()));
-        let status_font = CreateFontIndirectW(&status_style.logfont());
-        let original_font = if status_font.0.is_null() {
-            None
-        } else {
-            Some(SelectObject(dc, status_font.into()))
-        };
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(
-            dc,
-            COLORREF(if connected { 0x00e8e8e8 } else { 0x0099bbff }),
-        );
-        let summary: Vec<_> = summary.encode_utf16().collect();
-        let message: Vec<_> = message.encode_utf16().collect();
-        let _ = TextOutW(
-            dc,
-            scale_dip(10, ui.dpi.get()),
-            (rect.bottom - strip_height(ui.dpi.get()) + scale_dip(7, ui.dpi.get())).max(0),
-            &summary,
-        );
-        let _ = TextOutW(
-            dc,
-            scale_dip(10, ui.dpi.get()),
-            (rect.bottom - strip_height(ui.dpi.get()) + scale_dip(29, ui.dpi.get())).max(0),
-            &message,
-        );
-        let button = frame_button(rect, ui.dpi.get());
-        let brush = CreateSolidBrush(COLORREF(0x004b4540));
-        FillRect(dc, &button, brush);
-        let _ = DeleteObject(brush.into());
-        SetTextColor(dc, COLORREF(0x00ffffff));
-        let label: Vec<u16> = if ui.frame_hidden.get() {
-            "Show frame"
-        } else {
-            "Hide frame"
-        }
-        .encode_utf16()
-        .collect();
-        let _ = TextOutW(
-            dc,
-            button.left + scale_dip(8, ui.dpi.get()),
-            button.top + scale_dip(3, ui.dpi.get()),
-            &label,
-        );
-        if let Some(font) = original_font {
-            let _ = SelectObject(dc, font);
-        }
-        if !status_font.0.is_null() {
-            let _ = DeleteObject(status_font.into());
+        if ui.surface_id.is_none() {
+            let status_style =
+                ime_composition::FontStyle::resolve(None, 1.0, scale_dip(14, ui.dpi.get()));
+            let status_font = CreateFontIndirectW(&status_style.logfont());
+            let original_font = if status_font.0.is_null() {
+                None
+            } else {
+                Some(SelectObject(dc, status_font.into()))
+            };
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(
+                dc,
+                COLORREF(if connected { 0x00e8e8e8 } else { 0x0099bbff }),
+            );
+            let summary: Vec<_> = summary.encode_utf16().collect();
+            let message: Vec<_> = message.encode_utf16().collect();
+            let _ = TextOutW(
+                dc,
+                scale_dip(10, ui.dpi.get()),
+                (rect.bottom - ui.strip_height() + scale_dip(7, ui.dpi.get())).max(0),
+                &summary,
+            );
+            let _ = TextOutW(
+                dc,
+                scale_dip(10, ui.dpi.get()),
+                (rect.bottom - ui.strip_height() + scale_dip(29, ui.dpi.get())).max(0),
+                &message,
+            );
+            let button = frame_button(rect, ui.dpi.get());
+            let brush = CreateSolidBrush(COLORREF(0x004b4540));
+            FillRect(dc, &button, brush);
+            let _ = DeleteObject(brush.into());
+            SetTextColor(dc, COLORREF(0x00ffffff));
+            let label: Vec<u16> = if ui.frame_hidden.get() {
+                "Show frame"
+            } else {
+                "Hide frame"
+            }
+            .encode_utf16()
+            .collect();
+            let _ = TextOutW(
+                dc,
+                button.left + scale_dip(8, ui.dpi.get()),
+                button.top + scale_dip(3, ui.dpi.get()),
+                &label,
+            );
+            if let Some(font) = original_font {
+                let _ = SelectObject(dc, font);
+            }
+            if !status_font.0.is_null() {
+                let _ = DeleteObject(status_font.into());
+            }
         }
         // Compose off screen; one copy presents the complete invalidated area.
         let copied = BitBlt(
@@ -2678,15 +3023,13 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             SRCCOPY,
         );
         let paint_completed_us = ui.telemetry.now_us();
-        let _ = SelectObject(dc, original_bitmap);
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(dc);
+        drop(buffer);
         let _ = EndPaint(hwnd, &ps);
         if copied.is_ok() {
             let complete_image = ps.rcPaint.left <= 0
                 && ps.rcPaint.top <= 0
                 && ps.rcPaint.right >= rect.right
-                && ps.rcPaint.bottom >= (rect.bottom - strip_height(ui.dpi.get())).max(0);
+                && ps.rcPaint.bottom >= (rect.bottom - ui.strip_height()).max(0);
             let mut presented = snapshot;
             if !complete_image {
                 // The worker may publish a new frame after a status-only invalidation.
@@ -2695,7 +3038,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             }
             if complete_image && let Some(frame) = painted_frame {
                 let diagnostic_id = ui.diagnostic_paint_id();
-                let value = json!({"event":"frame_painted","t_us":paint_completed_us,"frame_id":frame.response.frame_id,
+                let value = json!({"event":"frame_painted","t_us":paint_completed_us,"paint_started_us":paint_started_us,"paint_duration_us":paint_completed_us-paint_started_us,"frame_id":frame.response.frame_id,
                     "seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
                     "commit_id":diagnostic_id,"source_pid":frame.response.source_pid,"source_hwnd":frame.response.source_hwnd,"geometry":frame.response.geometry});
                 let save = ui.telemetry.capture_paints && diagnostic_id.is_some();
@@ -2739,7 +3082,7 @@ unsafe extern "system" fn window_proc(
                 let _ = GetClientRect(hwnd, &mut rect);
                 let button = frame_button(rect, ui.dpi.get());
                 if point_in_rect(rect, point.x, point.y)
-                    && point.y >= rect.bottom - strip_height(ui.dpi.get())
+                    && point.y >= rect.bottom - ui.strip_height()
                     && !point_in_rect(button, point.x, point.y)
                 {
                     return LRESULT(HTCAPTION as isize);
@@ -2792,6 +3135,13 @@ unsafe extern "system" fn window_proc(
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
+            WM_MOVE if ui.surface_id.is_none() => {
+                if let Err(error) = sync_auxiliary_windows(hwnd, ui) {
+                    ui.shared.lock().unwrap().message = format!("Auxiliary windows: {error:#}");
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE if ui.passive.get() => LRESULT(MA_NOACTIVATE as isize),
             WM_APP_UPDATE | WM_SIZE => {
                 if message == WM_SIZE && !ui.dpi_changing.get() {
                     ui.dpi.set(GetDpiForWindow(hwnd).max(96));
@@ -2805,10 +3155,9 @@ unsafe extern "system" fn window_proc(
                 {
                     let current = ui.current().map(|frame| frame.identity());
                     let mut queue = ui.events.lock().unwrap();
-                    if queue
-                        .keyboard_identity
-                        .is_some_and(|identity| Some(identity) != current)
-                    {
+                    if queue.keyboard_identity.is_some_and(|identity| {
+                        identity.surface.map(|s| s.id) == ui.surface_id && Some(identity) != current
+                    }) {
                         queue.reset_keyboard("keyboard target unavailable or resized");
                     }
                 }
@@ -2835,6 +3184,11 @@ unsafe extern "system" fn window_proc(
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else {
                     invalidate_changed_content(hwnd, ui);
+                }
+                if ui.surface_id.is_none()
+                    && let Err(error) = sync_auxiliary_windows(hwnd, ui)
+                {
+                    ui.shared.lock().unwrap().message = format!("Auxiliary windows: {error:#}");
                 }
                 LRESULT(0)
             }
@@ -2979,7 +3333,9 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                let _ = SetFocus(Some(hwnd));
+                if !ui.passive.get() {
+                    let _ = SetFocus(Some(hwnd));
+                }
                 if ui.mouse_down.get().is_some() {
                     return LRESULT(0);
                 }
@@ -3012,7 +3368,7 @@ unsafe extern "system" fn window_proc(
                 if let Some((x, y, identity)) = remote_point(hwnd, ui, x, y)
                     && ui.queue(
                         InputEvent::LeftDown {
-                            gesture_id: ui.next_gesture.get() + 1,
+                            gesture_id: ui.next_gesture.load(Ordering::Relaxed) + 1,
                             x,
                             y,
                             width: identity.width,
@@ -3022,20 +3378,19 @@ unsafe extern "system" fn window_proc(
                         identity,
                     )
                 {
-                    let id = ui.next_gesture.get() + 1;
-                    ui.next_gesture.set(id);
+                    let id = ui.next_gesture.load(Ordering::Relaxed) + 1;
+                    ui.next_gesture.store(id, Ordering::Relaxed);
                     let mut p = POINT::default();
                     let mut r = RECT::default();
                     let mut client = RECT::default();
                     if GetCursorPos(&mut p).is_ok()
                         && GetWindowRect(hwnd, &mut r).is_ok()
                         && GetClientRect(hwnd, &mut client).is_ok()
-                        && let Some(view) = letterbox(
+                        && let Some(view) = ui.image_view(
                             client.right,
                             client.bottom,
                             identity.width,
                             identity.height,
-                            ui.dpi.get(),
                         )
                     {
                         ui.gesture.set(Some(LocalGesture {
@@ -3079,7 +3434,7 @@ unsafe extern "system" fn window_proc(
                     if let Some((x, y)) = captured_point(hwnd, ui, identity, x, y) {
                         ui.queue(
                             InputEvent::LeftUp {
-                                gesture_id: ui.next_gesture.get(),
+                                gesture_id: ui.next_gesture.load(Ordering::Relaxed),
                                 x,
                                 y,
                                 width: identity.width,
@@ -3345,6 +3700,12 @@ unsafe extern "system" fn window_proc(
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
+            WM_CLOSE if ui.surface_id.is_some() => {
+                if let Some(frame) = ui.current() {
+                    ui.queue(InputEvent::Key { virtual_key: 0x1b }, frame.identity());
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 ui.events.lock().unwrap().reset_keyboard("viewer closing");
                 clear_preedit(hwnd, ui, true);
@@ -3355,9 +3716,11 @@ unsafe extern "system" fn window_proc(
             }
             WM_DESTROY => {
                 clear_preedit(hwnd, ui, true);
-                cancel_capture(hwnd, ui, true);
-                ui.stop.store(true, Ordering::Relaxed);
-                PostQuitMessage(0);
+                cancel_capture(hwnd, ui, ui.surface_id.is_none());
+                if ui.surface_id.is_none() {
+                    ui.stop.store(true, Ordering::Relaxed);
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             WM_NCDESTROY => {
@@ -3482,6 +3845,7 @@ unsafe fn size_initial_window(hwnd: HWND, ui: &Ui) -> Result<()> {
 
 fn viewer(args: Arguments) -> Result<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
+    let scene = Arc::new(Mutex::new(ClientScene::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let events = Arc::new(InputSignal::default());
     let notification = Arc::new(AtomicBool::new(false));
@@ -3492,12 +3856,17 @@ fn viewer(args: Arguments) -> Result<()> {
         handle: Some(diagnostic_writer),
     };
     let mut ui = Box::new(Ui {
+        surface_id: None,
+        passive: Cell::new(false),
+        scene: scene.clone(),
+        children: RefCell::new(vec![]),
+        paint_buffer: RefCell::new(None),
         lab_loopback_input: args.lab_loopback_input,
         remote_title: RefCell::new(String::new()),
         frame_hidden: Cell::new(args.frameless),
         native_size_move: Cell::new(false),
         gesture: Cell::new(None),
-        next_gesture: Cell::new(0),
+        next_gesture: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         drag_cancelled: Cell::new(false),
         shared: shared.clone(),
         events: events.clone(),
@@ -3576,6 +3945,7 @@ fn viewer(args: Arguments) -> Result<()> {
                 hwnd_value,
                 notification,
                 worker_telemetry,
+                scene,
             )
         });
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -3585,22 +3955,32 @@ fn viewer(args: Arguments) -> Result<()> {
             if result <= 0 {
                 break result;
             }
+            let message_ui = if message.hwnd == hwnd {
+                Some(&*ui as *const Ui)
+            } else {
+                ui.children
+                    .borrow()
+                    .iter()
+                    .find(|child| child.hwnd == message.hwnd)
+                    .map(|child| &*child.ui as *const Ui)
+            };
+            let routed_ui = message_ui.map(|pointer| &*pointer);
             let route = (matches!(
                 message.message,
                 WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
-            ) && message.hwnd == hwnd)
-                .then(|| {
-                    key_route(
-                        message.message,
-                        message.wParam.0 as u16,
-                        message.lParam.0,
-                        has_ime_composition(hwnd, &ui),
-                    )
-                });
+            ) && routed_ui.is_some())
+            .then(|| {
+                key_route(
+                    message.message,
+                    message.wParam.0 as u16,
+                    message.lParam.0,
+                    has_ime_composition(message.hwnd, routed_ui.unwrap()),
+                )
+            });
             let translate = route.as_ref().is_none_or(KeyRoute::translate);
-            if let Some(route) = route {
+            if let (Some(route), Some(ui)) = (route, routed_ui) {
                 if matches!(route, KeyRoute::LocalIme(_)) {
-                    begin_local_keyboard(&ui);
+                    begin_local_keyboard(ui);
                 }
                 if route.key().down {
                     if !ui.ime_canceling.get() {
@@ -3620,9 +4000,13 @@ fn viewer(args: Arguments) -> Result<()> {
             // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-translatemessage
             // Reuse this routing decision even if TranslateMessage caused the
             // IME to commit/end; that same key must not become a remote Enter.
-            ui.dispatched_key.replace(route);
+            if let Some(ui) = routed_ui {
+                ui.dispatched_key.replace(route);
+            }
             DispatchMessageW(&message);
-            ui.dispatched_key.borrow_mut().take();
+            if let Some(ui) = routed_ui {
+                ui.dispatched_key.borrow_mut().take();
+            }
         };
         {
             // Publish shutdown under the same mutex used by the sender's wait,
@@ -4032,6 +4416,7 @@ mod tests {
     #[test]
     fn unchanged_image_requires_exact_healthy_status_and_same_source() {
         let previous = Some(FrameIdentity {
+            surface: None,
             width: 624,
             height: 361,
             pid: 123,
@@ -4039,6 +4424,9 @@ mod tests {
             geometry_generation: 1,
         });
         let mut response = Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             window: None,
             pointer_state: Default::default(),
             kind: ResponseKind::Update,
@@ -4074,6 +4462,7 @@ mod tests {
 
     fn test_identity() -> FrameIdentity {
         FrameIdentity {
+            surface: None,
             width: 624,
             height: 361,
             pid: 123,
@@ -4501,7 +4890,7 @@ mod tests {
         assert_eq!(map_point(view, 999, 999, 624, 361), None);
     }
 
-    fn geometry_for_test(
+    pub(super) fn geometry_for_test(
         generation: u64,
         request_generation: u64,
         width: u32,
@@ -4712,8 +5101,11 @@ mod tests {
         assert_eq!(dropped, 0);
     }
 
-    fn response_for_test(kind: ResponseKind, seq: u64) -> Response {
+    pub(super) fn response_for_test(kind: ResponseKind, seq: u64) -> Response {
         Response {
+            scene_revision: 0,
+            surfaces: vec![],
+            surface: None,
             window: None,
             pointer_state: Default::default(),
             kind,
@@ -4748,6 +5140,86 @@ mod tests {
             sent: Instant::now(),
         });
     }
+    #[test]
+    fn root_updates_do_not_reset_dialog_keys_and_dialog_epoch_change_does() {
+        let mut queue = synchronized_queue();
+        let root = test_identity();
+        let key = remote_wire::SurfaceKey {
+            id: 7,
+            generation: 1,
+        };
+        let auxiliary = FrameIdentity {
+            surface: Some(key),
+            hwnd: 789,
+            ..root
+        };
+        queue.current_frame = Some(root);
+        queue.surface_frames.insert(key.id, auxiliary);
+        queue.raw_key(raw_control(true), Some(auxiliary), false);
+        assert_eq!(queue.keyboard_identity, Some(auxiliary));
+        queue.observe_update(&response_for_test(ResponseKind::Update, 0), Some(root));
+        assert!(!queue.keyboard.reset_pending);
+        let (events, _, _) = queue.next_request(Some(root));
+        assert!(matches!(
+            events.as_slice(),
+            [InputEvent::KeyEvent { down: true, .. }]
+        ));
+        assert_eq!(queue.request_targets, [Some(key)]);
+        let mut moved = response_for_test(ResponseKind::Update, 0);
+        moved.surface = Some(remote_wire::SurfaceKey {
+            generation: 2,
+            ..key
+        });
+        queue.observe_update(&moved, None);
+        assert!(queue.keyboard.reset_pending);
+        assert!(!queue.frame_is_current(auxiliary, Some(root)));
+    }
+
+    #[test]
+    fn closing_popup_revokes_pixels_and_input_even_if_native_handle_is_reused() {
+        let mut scene = ClientScene::default();
+        let mut queue = synchronized_queue();
+        let key = remote_wire::SurfaceKey {
+            id: 7,
+            generation: 1,
+        };
+        let identity = FrameIdentity {
+            surface: Some(key),
+            ..test_identity()
+        };
+        let mut update = response_for_test(ResponseKind::Update, 0);
+        update.scene_revision = 1;
+        update.surfaces = vec![remote_wire::SurfaceInfo {
+            key,
+            pid: 123,
+            hwnd: 456,
+            owner: 111,
+            rect: [0, 0, 624, 361],
+            dpi: 96,
+            title: "Popup".into(),
+            enabled: true,
+            no_activate: false,
+            focused: true,
+            ready: true,
+        }];
+        scene.observe_roster(&update, &mut queue);
+        scene
+            .states
+            .insert(7, Arc::new(Mutex::new(Shared::default())));
+        queue.surface_frames.insert(7, identity);
+        queue.raw_key(raw_control(true), Some(identity), false);
+        update.scene_revision = 2;
+        update.surfaces[0].key.id = 8; // New lifetime, same HWND and dimensions.
+        scene.observe_roster(&update, &mut queue);
+        assert!(!scene.states.contains_key(&7));
+        assert!(!queue.frame_is_current(identity, Some(test_identity())));
+        assert!(queue.keyboard.reset_pending);
+        update.scene_revision = 1;
+        update.surfaces[0].key = key;
+        scene.observe_roster(&update, &mut queue);
+        assert_eq!(scene.roster[0].key.id, 8); // Old frame cannot resurrect it.
+    }
+
     #[test]
     fn update_cannot_consume_inflight_and_ack_uses_sent_keyboard_snapshot() {
         let mut queue = synchronized_queue();
@@ -4928,7 +5400,7 @@ mod tests {
         );
     }
 
-    fn telemetry_without_writer(capture_paints: bool) -> Telemetry {
+    pub(super) fn telemetry_without_writer(capture_paints: bool) -> Telemetry {
         Telemetry {
             started: Instant::now(),
             queue: Mutex::new(DiagnosticQueue::default()),
@@ -5036,3 +5508,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../client_surface_tests.rs"]
+mod surface_tests;

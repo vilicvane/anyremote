@@ -81,28 +81,33 @@ impl Connection {
         })
     }
     fn receive(&mut self, deadline: Instant) -> Result<Arc<Image>> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .context("viewport probe deadline elapsed")?;
-        self.stream
-            .set_timeouts(remaining.max(Duration::from_millis(1)))?;
-        let (response, pixels) = remote_wire::read_response(&mut self.stream)?;
-        ensure!(
-            response.source_pid == self.pid && response.source_hwnd == self.hwnd,
-            "source identity changed"
-        );
-        let image = Arc::new(Image { response, pixels });
-        if image.response.kind == ResponseKind::Update && image.response.width > 0 {
-            let geometry = image.geometry()?;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("viewport probe deadline elapsed")?;
+            self.stream
+                .set_timeouts(remaining.max(Duration::from_millis(1)))?;
+            let (response, pixels) = remote_wire::read_response(&mut self.stream)?;
+            if response.surface.is_some() {
+                continue;
+            }
             ensure!(
-                !geometry.pending_frame
-                    && geometry.physical_width == image.response.width
-                    && geometry.physical_height == image.response.height,
-                "pixels are not bound to settled geometry"
+                response.source_pid == self.pid && response.source_hwnd == self.hwnd,
+                "source identity changed"
             );
-            self.last_image = Some(image.clone());
+            let image = Arc::new(Image { response, pixels });
+            if image.response.kind == ResponseKind::Update && image.response.width > 0 {
+                let geometry = image.geometry()?;
+                ensure!(
+                    !geometry.pending_frame
+                        && geometry.physical_width == image.response.width
+                        && geometry.physical_height == image.response.height,
+                    "pixels are not bound to settled geometry"
+                );
+                self.last_image = Some(image.clone());
+            }
+            return Ok(image);
         }
-        Ok(image)
     }
     fn command(
         &mut self,

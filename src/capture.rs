@@ -10,6 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -99,10 +100,15 @@ pub struct WindowCapture {
     pool_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     device_kind: &'static str,
+    timing: anyremote_probe::capture_timing::CaptureTiming,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl WindowCapture {
+    #[allow(dead_code)] // Only the streaming host reports per-stage timing.
+    pub fn last_timing(&self) -> anyremote_probe::capture_timing::CaptureTiming {
+        self.timing.clone()
+    }
     /// Control whether WGC paints the source pointer into returned pixels.
     /// APP remoting disables it and carries cursor shape separately; observation
     /// probes keep the Windows default unless they explicitly call this method.
@@ -271,6 +277,7 @@ impl WindowCapture {
             pool_size: size,
             staging: None,
             device_kind,
+            timing: Default::default(),
             _thread_bound: PhantomData,
         };
         let closed = Arc::clone(&capture.closed);
@@ -334,6 +341,11 @@ impl WindowCapture {
     /// buffers are consumed, so a continuously painting APP cannot starve input.
     #[allow(dead_code)]
     pub fn try_latest_frame(&mut self) -> Result<Option<CapturedFrame>> {
+        let began = Instant::now();
+        self.timing = anyremote_probe::capture_timing::CaptureTiming {
+            device: self.device_kind.into(),
+            ..Default::default()
+        };
         let mut newest = None;
         for _ in 0..BUFFER_COUNT {
             let Some(frame) = self.take_frame()? else {
@@ -343,6 +355,7 @@ impl WindowCapture {
                 previous.close().context("discard superseded WGC surface")?;
             }
         }
+        self.timing.acquire_us = began.elapsed().as_micros() as u64;
         match newest {
             Some(frame) => self.finish_frame(frame),
             None => Ok(None),
@@ -475,16 +488,20 @@ impl WindowCapture {
             bottom: height,
             back: 1,
         };
+        let copy_started = Instant::now();
         unsafe {
             self.context
                 .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&source_box));
         }
+        self.timing.copy_submit_us = copy_started.elapsed().as_micros() as u64;
+        let map_started = Instant::now();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
         .context("map captured pixels for CPU readback")?;
+        self.timing.map_wait_us = map_started.elapsed().as_micros() as u64;
         let _unmap = MappedTexture {
             context: &self.context,
             texture: staging,
@@ -497,10 +514,10 @@ impl WindowCapture {
             mapped.RowPitch as usize >= row_bytes,
             "invalid D3D11 row pitch"
         );
-        let mut bgra = Vec::new();
+        let cpu_started = Instant::now();
+        let mut bgra: Vec<u8> = Vec::new();
         bgra.try_reserve_exact(byte_count)
             .map_err(|error| anyhow!("allocate capture buffer: {error}"))?;
-        bgra.resize(byte_count, 0);
         for y in 0..height as usize {
             // Read only ContentSize, excluding undefined pixels and GPU row
             // padding. Map's allocation remains alive until _unmap is dropped.
@@ -512,6 +529,10 @@ impl WindowCapture {
                 );
             }
         }
+        // Every byte in the reserved allocation has now been initialized by
+        // the row copies. Do not zero a full image just to overwrite it.
+        unsafe { bgra.set_len(byte_count) };
+        self.timing.cpu_copy_us = cpu_started.elapsed().as_micros() as u64;
         Ok(Some(CapturedFrame {
             width,
             height,

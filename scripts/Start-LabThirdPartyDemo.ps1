@@ -4,11 +4,16 @@ param(
  [Parameter(Mandatory)][string]$ApplicationRecord,
  [string[]]$AdditionalRecords=@(),
  [ValidatePattern('^[a-zA-Z0-9 .+-]+$')][string]$Title='Third-party APP',
- [ValidateRange(100,500)][int]$ContentScalePercent
+ [ValidateRange(100,500)][int]$ContentScalePercent,
+ [string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v16\release')
 )
 # Prepare a selected, already-running lab APP. Showing the host GUI is a separate step.
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
+$hostBinary=(Resolve-Path (Join-Path $BinaryDirectory 'anyremote-app-host.exe')).Path
+$clientBinary=(Resolve-Path (Join-Path $BinaryDirectory 'anyremote-app-client.exe')).Path
+$clientHash=(Get-FileHash $clientBinary).Hash
+$null=Resolve-Path (Join-Path $BinaryDirectory 'anyremote_window_agent.dll')
 $selected=Get-Content -LiteralPath $ApplicationRecord -Raw|ConvertFrom-Json
 $apps=@($selected)
 foreach($file in $AdditionalRecords){$apps+=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json}
@@ -31,8 +36,8 @@ $null=New-Item -ItemType Directory $out
 $record=Join-Path $out 'run.json'
 $session=& "$PSScriptRoot\Start-LabSessionClient.ps1" -SessionOnly|ConvertFrom-Json
 try {
- $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay
- $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record}
+ $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay -Binary $hostBinary
+ $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record;client_binary=$clientBinary;client_sha256=$clientHash}
  $run|ConvertTo-Json -Depth 14|Set-Content $record
  $run
 }catch{
