@@ -3416,11 +3416,17 @@ unsafe extern "system" fn window_proc(
                 ui.ime_position.set(None);
                 ui.ime_font.replace(None);
                 publish_viewport(hwnd, ui);
+                if GetFocus() == hwnd || ui.composing.get() {
+                    update_ime_position(hwnd, ui, true);
+                }
                 ui.last_paint.replace(None);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
             WM_MOVE if ui.surface_id.is_none() => {
+                if GetFocus() == hwnd {
+                    update_ime_position(hwnd, ui, true);
+                }
                 if let Err(error) = sync_auxiliary_windows(hwnd, ui) {
                     ui.shared.lock().unwrap().message = format!("Auxiliary windows: {error:#}");
                 }
@@ -3477,7 +3483,10 @@ unsafe extern "system" fn window_proc(
                     let result = ime_scope::apply(hwnd, &scopes);
                     ui.telemetry.trace("ime_scope",json!({"scopes":scopes,"accepted":result.is_ok(),"error":result.err().map(|e|e.to_string())}));
                 }
-                if ui.composing.get() {
+                // IMEs can query/use their cached insertion point before the
+                // first STARTCOMPOSITION message. Keep it current while idle,
+                // as soon as remote focus/caret metadata reaches this window.
+                if GetFocus() == hwnd || ui.composing.get() {
                     update_ime_position(hwnd, ui, message == WM_SIZE);
                 }
                 if message == WM_SIZE {
@@ -3530,6 +3539,36 @@ unsafe extern "system" fn window_proc(
                     return LRESULT(0);
                 }
                 ui.expire_diagnostic();
+                if commit.action == "ime_position_probe" {
+                    // Read on the owning UI thread: HIMC handles are process
+                    // local. This endpoint deliberately does not reposition UI.
+                    let context = ImmGetContext(hwnd);
+                    let mut candidate = CANDIDATEFORM::default();
+                    let mut composition = COMPOSITIONFORM::default();
+                    let candidate_ok = !context.0.is_null()
+                        && ImmGetCandidateWindow(context, 0, &mut candidate).as_bool();
+                    let composition_ok = !context.0.is_null()
+                        && ImmGetCompositionWindow(context, &mut composition).as_bool();
+                    if !context.0.is_null() {
+                        let _ = ImmReleaseContext(hwnd, context);
+                    }
+                    let expected = overlay_placement(hwnd, ui);
+                    let mut origin = POINT::default();
+                    let _ = ClientToScreen(hwnd, &mut origin);
+                    ui.telemetry.trace("ime_position_probe", json!({
+                        "commit_id":commit.commit_id,"focused":GetFocus()==hwnd,
+                        "composing":ui.composing.get(),"anchor":ui.ime_position.get(),
+                        "expected":expected.as_ref().map(|p|p.anchor),
+                        "source":expected.as_ref().map(|p|p.anchor_source),
+                        "client_origin":[origin.x,origin.y],
+                        "candidate_ok":candidate_ok,"candidate_style":candidate.dwStyle,
+                        "candidate_point":[candidate.ptCurrentPos.x,candidate.ptCurrentPos.y],
+                        "candidate_area":[candidate.rcArea.left,candidate.rcArea.top,candidate.rcArea.right,candidate.rcArea.bottom],
+                        "composition_ok":composition_ok,"composition_style":composition.dwStyle,
+                        "composition_point":[composition.ptCurrentPos.x,composition.ptCurrentPos.y]
+                    }));
+                    return LRESULT(1);
+                }
                 if commit.action.starts_with("system_ime_") {
                     let result = match commit.action.as_str() {
                         "system_ime_activate" => commit
@@ -3913,6 +3952,7 @@ unsafe extern "system" fn window_proc(
                     .unwrap()
                     .keyboard
                     .block_unobserved_held(held);
+                update_ime_position(hwnd, ui, true);
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
@@ -4496,6 +4536,12 @@ fn viewer(args: Arguments) -> Result<()> {
                     // commit synchronously during TranslateMessage; preserve the
                     // newly created result guard when this key is dispatched.
                     ui.ime_echo.borrow_mut().new_key();
+                    // TranslateMessage may open the IME UI synchronously, before
+                    // STARTCOMPOSITION or a queued metadata notification runs.
+                    // Read the latest cache before handing it the first key.
+                    if translate {
+                        update_ime_position(message.hwnd, ui, false);
+                    }
                 }
             }
             if translate {

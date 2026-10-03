@@ -94,6 +94,14 @@ RichEdit 还暴露出 CRLF 写入后 composition 范围收缩的问题。适配�
 
 最后从恢复后的控制台状态使用统一入口重新建立会话，保持 TIP 安装，成功接入新的完整 Edge。客户端和远端均为 192 DPI，原生组词与取消正常，零拒绝/丢弃，见 `unified-start28.json`、`unified-client28.json`。旧的两个用户浏览器进程保留。
 
+### 首次组词前的候选定位
+
+旧客户端只在 composition 已开始时响应光标元数据的位置变化。隐藏 VM 桌面的对照验证发现：从第一个输入位置切换到第二个位置后，Windows 的候选排除区仍是 `[80,160,82,208]`，而当前光标映射后应为 `[480,520,482,584]`。读取诊断本身不改变位置；旧版和修复版使用相同的确定性光标输入。证据：`artifacts/ime-first-position-20261003/idle-position-ab03.json`。
+
+现在获焦客户端收到光标元数据后立即更新 IMM 定位，在交给 `TranslateMessage` 处理按键之前再读取一次最新缓存；获焦、移动、缩放和 DPI 变化也更新对应位置。没有增加定时器或延后输入。`Test-IdlePosition.ps1` 的 10 项原生 IMM 缓存检查全部通过，客户端 90 项 Rust tests 和 Clippy 通过，见 `idle-matrix04.json`。这些测试没有显示真实候选窗口；具体输入法首次弹出的视觉效果仍需新版客户端复测。
+
+本次同时保留了旧演示中的其他异常证据：弹出层遮挡引发鼠标目标校验拒绝，以及一次远端 TSF 读取超时。它们不是上述缓存缺陷已被修复的证据，仍需在后续完整交互中单独核对。诊断位置：`artifacts/ime-first-position-20261003/before-client.json` 和 `before-errors.json`。
+
 ## 尚未覆盖的边界
 
 - 任意选中文字的再转换：IMR_RECONVERTSTRING/IMR_CONFIRMRECONVERTSTRING 明确返回不支持。需要带文档 revision 的选区协议，不能把旧缓存直接写回。

@@ -99,6 +99,16 @@ pub(super) fn record_local_ime(
         }
         post_ui_update(hwnd, &notification);
         let mut transactions = anyremote_ime_bridge::model::Transactions::default();
+        // Two deterministic insertion points let the native IME tests change
+        // focus before the first keystroke. These are fixture coordinates, not
+        // an inference about a real APP's caret from its mouse position.
+        let mut field = false;
+        let mut caret = CaretRect {
+            x: 40,
+            y: 80,
+            width: 1,
+            height: 24,
+        };
         let mut seq = 0u64;
         loop {
             let batch = {
@@ -125,6 +135,29 @@ pub(super) fn record_local_ime(
                 serde_json::to_writer(&mut file, &json!({"seq":seq,"event":item.event}))?;
                 file.write_all(b"\n")?;
                 use anyremote_ime_bridge::model::Operation;
+                if let InputEvent::PointerBegin { y, .. } = &item.event {
+                    let next = *y >= 250;
+                    if next != field {
+                        field = next;
+                        caret = if field {
+                            CaretRect {
+                                x: 240,
+                                y: 260,
+                                width: 1,
+                                height: 32,
+                            }
+                        } else {
+                            CaretRect {
+                                x: 40,
+                                y: 80,
+                                width: 1,
+                                height: 24,
+                            }
+                        };
+                        context.epoch += 1;
+                        transactions.end("focus_changed");
+                    }
+                }
                 if let InputEvent::Ime { operation } = item.event {
                     match operation {
                         Operation::Begin { composition, .. } => transactions.begin(composition)?,
@@ -160,6 +193,7 @@ pub(super) fn record_local_ime(
             // its presentation only; no remote resize is being simulated.
             state.viewport_failed_generation = state.viewport.map(|v| v.request_generation);
             state.ime = Some(context.clone());
+            state.caret = Some(caret);
             state.accepted = seq;
             telemetry.status(&state, true);
             drop(state);

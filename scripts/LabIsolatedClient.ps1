@@ -25,6 +25,10 @@ public sealed class IsolatedViewer:IDisposable {
  [DllImport("user32.dll",SetLastError=true)] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [DllImport("user32.dll",SetLastError=true)] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+ [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+ [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from,uint to,bool attach);
+ [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr h);
+ [DllImport("user32.dll")] static extern IntPtr GetFocus();
  IntPtr desktop;public uint Pid;public string Name;
  public IsolatedViewer(string exe,string args,string dir){Name="AnyRemoteValidation-"+Guid.NewGuid().ToString("N");desktop=CreateDesktopW(Name,IntPtr.Zero,IntPtr.Zero,0,0x10000000,IntPtr.Zero);if(desktop==IntPtr.Zero)throw new Win32Exception();var s=new Startup{size=Marshal.SizeOf<Startup>(),desktop="winsta0\\"+Name};Info p;if(!CreateProcessW(exe,new StringBuilder("\""+exe+"\" "+args),IntPtr.Zero,IntPtr.Zero,false,0x08000000,IntPtr.Zero,dir,ref s,out p)){Dispose();throw new Win32Exception();}Pid=p.pid;CloseHandle(p.thread);CloseHandle(p.process);}
  public static long Find(string name,uint pid){var d=OpenDesktopW(name,0,false,0x0041);if(d==IntPtr.Zero)throw new Win32Exception();long result=0;try{EnumDesktopWindows(d,(h,p)=>{uint actual;GetWindowThreadProcessId(h,out actual);var c=new StringBuilder(128);GetClassNameW(h,c,128);if(actual==pid&&c.ToString()=="AnyRemoteAppClient"&&GetWindow(h,4)==IntPtr.Zero){result=h.ToInt64();return false;}return true;},IntPtr.Zero);}finally{CloseDesktop(d);}return result;}
@@ -46,9 +50,11 @@ public sealed class IsolatedViewer:IDisposable {
  public static long PointOn(string name,long h,int x,int y)=>On(name,()=>{var p=new Point{X=x,Y=y};if(!ClientToScreen(new IntPtr(h),ref p))throw new Win32Exception();return (long)((uint)(ushort)p.X|((uint)(ushort)p.Y<<16));});
  public static Rect ClientOn(string name,long h)=>On(name,()=>Client(h));
  public static bool ResizeOn(string name,uint pid,long h,int width,int height)=>On(name,()=>{if(Find(name,pid)!=h)throw new ArgumentException("Isolated client identity changed");if(!SetWindowPos(new IntPtr(h),IntPtr.Zero,0,0,width,height,0x16))throw new Win32Exception();return true;});
+ public static bool MoveOn(string name,uint pid,long h,int x,int y)=>On(name,()=>{if(Find(name,pid)!=h)throw new ArgumentException("Isolated client identity changed");if(!SetWindowPos(new IntPtr(h),IntPtr.Zero,x,y,0,0,0x15))throw new Win32Exception();return true;});
  public static long DpiOn(string name,uint pid,long h,uint dpi)=>On(name,()=>{if(Find(name,pid)!=h||dpi<96||dpi>480)throw new ArgumentException("Invalid isolated DPI test");Rect r;if(!GetWindowRect(new IntPtr(h),out r))throw new Win32Exception();var p=Marshal.AllocHGlobal(Marshal.SizeOf<Rect>());try{Marshal.StructureToPtr(r,p,false);return Send(h,0x2E0,dpi|((ulong)dpi<<16),p.ToInt64());}finally{Marshal.FreeHGlobal(p);}});
  public static string ModeOn(string name,long h)=>On(name,()=>IsIconic(new IntPtr(h))?"minimized":IsZoomed(new IntPtr(h))?"maximized":"normal");
  public static bool ClickOn(string name,long h,int x,int y)=>On(name,()=>{Click(h,x,y);return true;});
+ public static bool FocusOn(string name,uint pid,long h,bool focus=true)=>On(name,()=>{if(Find(name,pid)!=h)throw new ArgumentException("Isolated client identity changed");uint actual;uint target=GetWindowThreadProcessId(new IntPtr(h),out actual),current=GetCurrentThreadId();if(!AttachThreadInput(current,target,true))throw new Win32Exception();try{var desired=focus?new IntPtr(h):IntPtr.Zero;SetFocus(desired);if(GetFocus()!=desired)throw new Exception("Hidden focus failed");return true;}finally{AttachThreadInput(current,target,false);}});
  public void Dispose(){if(desktop!=IntPtr.Zero){CloseDesktop(desktop);desktop=IntPtr.Zero;}}
 }
 '@

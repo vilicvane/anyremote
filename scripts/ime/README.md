@@ -38,6 +38,8 @@ VM 需要微软拼音、日文 IME、韩文 IME 和对应 Language.Basic 组件�
 
 对 Pinyin、Japanese、Korean 分别执行。测试会在 VM 的可见录制器窗口中发送原生按键；Run 阶段 finally 恢复激活前的输入配置。关闭录制器也恢复配置。候选词预期使用本次干净实验环境的微软词库；个性化词库改变候选顺序时，应核对实际候选，不能简单把断言改成“有提交即可”。
 
+`Test-IdlePosition.ps1 -Binary <client.exe> -TokenFile <既有令牌文件> -Out <新的目录>` 验证尚未组词时的定位。脚本在 VM 创建从不激活的桌面，使用两个确定性光标位置，覆盖切换输入位置、窗口缩放/移动、DPI 消息和重新获焦。只读 `ime_position_probe` 在客户端所属 UI 线程读取原生 `CANDIDATEFORM/COMPOSITIONFORM`，不会为测试主动纠正坐标。10 项检查均在开始 composition 之前执行；这属于原生 IMM 定位缓存验证，不代表实际候选弹窗或远端 APP 的端到端验证。等待使用文件事件，结束时关闭本轮录制器。
+
 脚本同时检查客户端状态和最终 UTF-16 提交内容，避免把输入模式错误产生的空格误认为日文通过。韩文检查同一次 composition 中的部分提交。录制 JSONL 包含自有测试文字，只在显式实验模式启用。
 
 ## 完整链路
