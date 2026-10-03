@@ -102,9 +102,21 @@ pub struct HyperVListener {
 impl HyperVListener {
     /// Bind inside the guest. Only this VM's parent partition may connect.
     pub fn bind(service: GUID) -> io::Result<Self> {
+        Self::bind_partition(service, HV_GUID_PARENT)
+    }
+    pub fn bind_lab_loopback(service: GUID) -> io::Result<Self> {
+        if std::env::var("COMPUTERNAME").as_deref() != Ok("ANYREMOTE-LAB") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "loopback lab listener is VM-only",
+            ));
+        }
+        Self::bind_partition(service, GUID::zeroed())
+    }
+    fn bind_partition(service: GUID, partition: GUID) -> io::Result<Self> {
         validate_service(service)?;
         let socket = OwnedSocket::create()?;
-        let address = SockaddrHv::new(HV_GUID_PARENT, service);
+        let address = SockaddrHv::new(partition, service);
         check(unsafe {
             bind(
                 socket.socket,
@@ -166,6 +178,8 @@ impl HyperVStream {
             GUID::from_u128(0x36bd0c5c_7276_4223_88ba_7d03b654c568),
         ]
         .contains(&vm)
+            && !(vm == GUID::from_u128(0xe0e16197_dd56_4a10_9195_5ee7a155a838)
+                && std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

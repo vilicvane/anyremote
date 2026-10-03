@@ -1,0 +1,42 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param(
+ [Parameter(Mandatory)][string]$ApplicationRecord,
+ [string[]]$AdditionalRecords=@(),
+ [ValidatePattern('^[a-zA-Z0-9 .+-]+$')][string]$Title='Third-party APP',
+ [ValidateRange(100,500)][int]$ContentScalePercent
+)
+# Prepare a selected, already-running lab APP. Showing the host GUI is a separate step.
+$ErrorActionPreference='Stop'
+$repo=Split-Path $PSScriptRoot -Parent
+$selected=Get-Content -LiteralPath $ApplicationRecord -Raw|ConvertFrom-Json
+$apps=@($selected)
+foreach($file in $AdditionalRecords){$apps+=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json}
+$identities=@($apps|ForEach-Object {@{pid=$_.pid;exe=$_.exe;hwnd=$_.window.Hwnd}})
+$data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $identities -Depth 3 -Compress)))
+$script=@'
+. C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v2.ps1
+$apps=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__APPS__'))|ConvertFrom-Json
+foreach($app in $apps){
+ $p=Get-Process -Id $app.pid
+ if($p.Path -cne $app.exe){throw 'Selected APP process identity changed'}
+ $w=[LabWindows]::Read($app.hwnd)
+ if($w.Pid -ne $p.Id -or -not $w.Visible -or $w.Iconic){throw 'Selected APP window is unavailable'}
+ @{window=$w;placement=[LabWindows]::SavePlacement($w.Hwnd)}
+}
+'@
+$before=@(& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script.Replace('__APPS__',$data))
+$id=[Guid]::NewGuid().ToString('N');$out=Join-Path $repo "artifacts\third-party-demo\$id"
+$null=New-Item -ItemType Directory $out
+$record=Join-Path $out 'run.json'
+$session=& "$PSScriptRoot\Start-LabSessionClient.ps1" -SessionOnly|ConvertFrom-Json
+try {
+ $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay
+ $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record}
+ $run|ConvertTo-Json -Depth 14|Set-Content $record
+ $run
+}catch{
+ $restore=& "$PSScriptRoot\Stop-LabSessionClient.ps1" -RunName $session.run
+ $restore|Set-Content (Join-Path $out 'startup-restoration.json')
+ throw
+}

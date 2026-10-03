@@ -68,6 +68,8 @@ mod source_geometry;
 mod text_style;
 #[path = "../window_activation.rs"]
 mod window_activation;
+#[path = "../window_agent.rs"]
+mod window_agent;
 #[path = "../window_placement.rs"]
 mod window_placement;
 
@@ -77,13 +79,19 @@ use host_pipeline::{AsyncLog, Outbound, Outbox, elapsed_us};
 use hyperv_socket::{HyperVListener, HyperVStream};
 use remote_wire::{
     CaretRect, CursorInfo, CursorShape, HostTiming, InputEvent, InputResult, KeyIdentity,
-    KeyboardState, Request, Response, ResponseKind, ViewportSpec,
+    KeyboardState, Request, Response, ResponseKind, ViewportSpec, WindowInfo, WindowMode,
 };
 use source_geometry::{CaptureGeometry, NativeGeometry};
 use text_style::TextStyleReader;
 
 #[derive(Parser)]
 struct Arguments {
+    /// Permit the dedicated VM's GUI client to test the real protocol locally.
+    #[arg(long)]
+    lab_loopback: bool,
+    /// Same-bitness window-thread adapter for native maximize bounds.
+    #[arg(long)]
+    window_agent_dll: Option<PathBuf>,
     #[arg(long, value_parser = parse_hwnd)]
     hwnd: usize,
     #[arg(long)]
@@ -147,7 +155,7 @@ impl Target {
         Ok(target)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate_identity(&self) -> Result<()> {
         unsafe {
             ensure!(
                 WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT,
@@ -160,6 +168,12 @@ impl Target {
             let mut pid = 0;
             GetWindowThreadProcessId(self.hwnd, Some(&mut pid));
             ensure!(pid == self.pid, "target window identity changed");
+        }
+        Ok(())
+    }
+    fn validate(&self) -> Result<()> {
+        self.validate_identity()?;
+        unsafe {
             ensure!(
                 IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool(),
                 "target is hidden or minimized"
@@ -1666,6 +1680,8 @@ impl Drop for CapturePump {
 }
 
 struct Host {
+    agent_path: Option<PathBuf>,
+    agent: Option<window_agent::Agent>,
     gestures: pointer_gesture::Gestures,
     target: Target,
     deadline: Instant,
@@ -1682,6 +1698,7 @@ struct Host {
     next_geometry_generation: u64,
     geometry_unavailable: bool,
     latest_viewport: Option<ViewportSpec>,
+    reconcile_first_surface: bool,
     sync_remote_display: bool,
     pointer: PointerLease,
     keyboard: KeyboardLease,
@@ -1699,6 +1716,31 @@ impl Drop for Host {
 }
 
 impl Host {
+    fn window_info(&self) -> Result<WindowInfo> {
+        self.target.validate_identity()?;
+        let g = window_placement::geometry(self.target.hwnd, self.target.pid)?;
+        let mut title = [0u16; 1024];
+        let length = unsafe { GetWindowTextW(self.target.hwnd, &mut title) }.max(0) as usize;
+        let caption =
+            unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYCAPTION, g.dpi) };
+        Ok(WindowInfo {
+            mode: if g.minimized {
+                WindowMode::Minimized
+            } else if g.maximized {
+                WindowMode::Maximized
+            } else {
+                WindowMode::Normal
+            },
+            applied_layout_generation: self.latest_viewport.map_or(0, |v| v.request_generation),
+            title: String::from_utf16_lossy(&title[..length]),
+            system_caption: g.style & WS_CAPTION.0 == WS_CAPTION.0
+                && !g.minimized
+                && g.client.top - g.window.top >= caption,
+            can_minimize: g.style & WS_MINIMIZEBOX.0 != 0,
+            can_maximize: g.style & WS_MAXIMIZEBOX.0 != 0,
+            resizable: g.style & WS_THICKFRAME.0 != 0,
+        })
+    }
     fn pointer_snapshot(&mut self) -> remote_wire::PointerState {
         let origin = self
             .target
@@ -1891,6 +1933,14 @@ impl Host {
         )?;
         self.geometry = None;
         self.latest_viewport = None;
+        self.reconcile_first_surface = false;
+        if let Some(path) = &self.agent_path {
+            self.agent = Some(window_agent::Agent::attach(
+                self.target.hwnd,
+                self.target.pid,
+                path,
+            )?);
+        }
         let mut placement =
             window_placement::PlacementLease::new(self.target.hwnd, self.target.pid);
         self.refresh_geometry(&capture, &mut placement, true)?;
@@ -1960,6 +2010,7 @@ impl Host {
         // Always release before joining capture/transport threads. In particular,
         // a stalled GPU readback must not delay releasing this connection's keys.
         let cleanup = self.cleanup_owned_input();
+        drop(self.agent.take());
         if cleanup.is_ok() && self.sync_remote_display {
             // The lab session owner saved placement before the OS attached the
             // remote display. It restores after returning to the console, whose
@@ -2069,16 +2120,26 @@ impl Host {
             self.cleanup_owned_input()?;
         }
         let mut applied = None;
-        // Cross-monitor WM_DPICHANGED may settle after the first SetWindowPos.
-        // Recompute the latest viewport only on an actual DPI transition; ordinary
-        // layout/caret events must never create a self-sustaining resize loop.
-        if self
-            .geometry
-            .as_ref()
-            .is_some_and(|g| g.native.dpi != native.dpi)
+        // Chromium may apply its WM_DPICHANGED layout after our SetWindowPos,
+        // even after GetDpiForWindow already reports the new DPI. Permit one
+        // event-driven correction before accepting the first new surface.
+        let late_layout = self.reconcile_first_surface
+            && self
+                .geometry
+                .as_ref()
+                .is_some_and(|g| g.info.constrained || !g.native.same_surface(&native));
+        if (late_layout
+            || self
+                .geometry
+                .as_ref()
+                .is_some_and(|g| g.native.dpi != native.dpi))
             && let Some(spec) = self.latest_viewport
             && ensure_unlocked().is_ok()
+            && self.window_info()?.mode == spec.window_mode
         {
+            self.reconcile_first_surface = false;
+            self.update_window_agent(spec, native.dpi)?;
+            placement.invalidate_viewport();
             let result = placement.apply_viewport(&placement_spec(spec))?;
             native = NativeGeometry::read(self.target.hwnd, self.target.pid)?;
             applied = Some((spec, result));
@@ -2093,7 +2154,7 @@ impl Host {
         placement: &mut window_placement::PlacementLease,
         capture: &CapturePump,
     ) -> Result<()> {
-        self.target.validate()?;
+        self.target.validate_identity()?;
         ensure_unlocked()?;
         ensure!(
             self.latest_viewport
@@ -2112,6 +2173,20 @@ impl Host {
                 "local mouse button is held; viewport change rejected"
             );
         }
+        if spec.window_mode == WindowMode::Minimized {
+            self.reconcile_first_surface = false;
+            placement.set_window_mode(WindowMode::Minimized)?;
+            self.latest_viewport = Some(spec);
+            self.refresh_geometry(capture, placement, true)?;
+            return Ok(());
+        }
+        // Connecting to this APP or restoring its carrier is an explicit show
+        // action in our dedicated remote session. A restored Chromium window
+        // left behind another APP may stop rendering after a DPI change.
+        // Do not reorder windows for ordinary resize or on the console path.
+        let reveal_remote_app = self.sync_remote_display
+            && (self.latest_viewport.is_none()
+                || self.window_info()?.mode == WindowMode::Minimized);
         if self.sync_remote_display {
             let scale = remote_display::request_dpi(spec.client_dpi)?;
             log(
@@ -2120,12 +2195,35 @@ impl Host {
                 json!({"dpi":spec.client_dpi,"scale_percent":scale,"viewport_generation":spec.request_generation}),
             )?;
         }
+        let dpi = window_placement::geometry(self.target.hwnd, self.target.pid)?.dpi;
+        self.update_window_agent(spec, dpi)?;
         let applied = placement.apply_viewport(&placement_spec(spec))?;
+        if reveal_remote_app {
+            window_activation::raise_preserving_topmost(self.target.hwnd, self.target.pid)?;
+        }
         let native = NativeGeometry::read(self.target.hwnd, self.target.pid)?;
         self.latest_viewport = Some(spec);
+        self.reconcile_first_surface = true;
         // Even a constrained/no-op viewport gets a new capture session and initial
         // image. A static APP cannot leave the client waiting for an absent redraw.
         self.install_geometry(capture, native, Some((spec, applied)))
+    }
+
+    fn update_window_agent(&self, spec: ViewportSpec, dpi: u32) -> Result<()> {
+        if let Some(agent) = &self.agent {
+            let scaled = |v: u32| {
+                ((u64::from(v) * u64::from(dpi) + u64::from(spec.client_dpi / 2))
+                    / u64::from(spec.client_dpi))
+                .clamp(1, u64::from(remote_wire::MAX_DIMENSION)) as u32
+            };
+            agent.update(scaled(spec.physical_width), scaled(spec.physical_height))?;
+        } else {
+            ensure!(
+                spec.window_mode != WindowMode::Maximized,
+                "native maximize requires the window adapter"
+            );
+        }
+        Ok(())
     }
 
     fn validate_pointer_geometry(&self, event: &InputEvent) -> Result<()> {
@@ -2383,6 +2481,7 @@ impl Host {
         }
         let input_completed_us = elapsed_us(self.origin);
         Ok(Response {
+            window: Some(self.window_info()?),
             pointer_state: self.pointer_snapshot(),
             kind: ResponseKind::Ack,
             geometry: self.geometry.as_ref().map(|v| v.info.clone()),
@@ -2419,7 +2518,19 @@ impl Host {
         self.guard_owned_pointer()?;
         let mut timing = HostTiming::default();
         let mut frame = None;
-        let mut status = match self.target.validate().and_then(|()| ensure_unlocked()) {
+        let mut status = match self
+            .target
+            .client_geometry()
+            .and_then(|(_, width, height)| {
+                ensure!(
+                    width <= remote_wire::MAX_DIMENSION && height <= remote_wire::MAX_DIMENSION,
+                    "client image exceeds demo frame limits ({}x{}, maximum {} per side)",
+                    width,
+                    height,
+                    remote_wire::MAX_DIMENSION
+                );
+                ensure_unlocked()
+            }) {
             Ok(()) => "streaming".to_owned(),
             Err(error) => format!("capture paused: {error:#}"),
         };
@@ -2441,6 +2552,7 @@ impl Host {
                         && captured.geometry.native_revision == geometry.native_revision
                     {
                         geometry.info.pending_frame = false;
+                        self.reconcile_first_surface = false;
                         self.frame_id += 1;
                         frame = Some(value);
                     } else {
@@ -2463,6 +2575,9 @@ impl Host {
                 }
             }
         }
+        if status == "streaming" && self.geometry.as_ref().is_some_and(|g| g.info.pending_frame) {
+            status = "waiting for a fresh source frame".to_owned();
+        }
         let healthy = status == "streaming";
         let (cursor, caret) = if healthy {
             self.target.pointer_and_caret().unwrap_or((None, None))
@@ -2470,6 +2585,7 @@ impl Host {
             (None, None)
         };
         let text_style = self.text_style.sample_event(healthy, refresh_style);
+        let caret = caret.or_else(|| self.text_style.caret());
         if self.text_style.status() != self.text_style_status {
             self.text_style_status = self.text_style.status().to_owned();
             log(
@@ -2480,6 +2596,7 @@ impl Host {
         }
         timing.queued_us = elapsed_us(self.origin);
         let response = Response {
+            window: Some(self.window_info()?),
             pointer_state: self.pointer_snapshot(),
             kind: ResponseKind::Update,
             geometry: self.geometry.as_ref().map(|v| v.info.clone()),
@@ -2507,6 +2624,7 @@ impl Host {
 
 fn placement_spec(spec: ViewportSpec) -> window_placement::ViewportSpec {
     window_placement::ViewportSpec {
+        window_mode: spec.window_mode,
         physical_width: spec.physical_width,
         physical_height: spec.physical_height,
         client_dpi: spec.client_dpi,
@@ -2541,19 +2659,26 @@ fn run(args: Arguments) -> Result<()> {
         Some(Arc::new(move || style_wake.notify(STYLE))),
     )?;
     let capture = WindowCapture::new_with_cursor_capture(target.hwnd, false, false)?;
-    let listener = HyperVListener::bind(service).context("bind guest Hyper-V socket")?;
+    let listener = if args.lab_loopback {
+        HyperVListener::bind_lab_loopback(service)
+    } else {
+        HyperVListener::bind(service)
+    }
+    .context("bind guest Hyper-V socket")?;
     fs::create_dir_all(&args.out)?;
     let logfile = File::options()
         .write(true)
         .create_new(true)
         .open(args.out.join("host.jsonl"))?;
-    let metadata = json!({ "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo caret rectangle when exposed", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
+    let metadata = json!({ "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo plus asynchronous MSAA OBJID_CARET; physical client coordinates", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
     fs::write(
         args.out.join("ready.json"),
         serde_json::to_vec_pretty(&metadata)?,
     )?;
     drop(capture);
     let mut host = Host {
+        agent_path: args.window_agent_dll,
+        agent: None,
         gestures: pointer_gesture::Gestures::default(),
         target,
         deadline: Instant::now() + Duration::from_secs(args.seconds),
@@ -2570,6 +2695,7 @@ fn run(args: Arguments) -> Result<()> {
         next_geometry_generation: 0,
         geometry_unavailable: false,
         latest_viewport: None,
+        reconcile_first_surface: false,
         sync_remote_display: args.sync_remote_display,
         pointer: PointerLease::default(),
         keyboard: KeyboardLease::default(),

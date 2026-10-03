@@ -1,0 +1,58 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param(
+ [Parameter(Mandatory)][uint32]$TargetPid,
+ [Parameter(Mandatory)][uint64]$TargetWindow,
+ [Parameter(Mandatory)][string]$ExpectedExecutable,
+ [string]$Binary=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v12\debug\anyremote-app-host.exe'),
+ [switch]$RemoteDisplay,
+ [switch]$LabLoopback,
+ [switch]$DisableWindowAgent
+)
+$ErrorActionPreference='Stop'
+$repo=Split-Path $PSScriptRoot -Parent
+$id=[Guid]::NewGuid().ToString('N');$leaf="selected-host-$id.exe"
+$hash=(Get-FileHash $Binary).Hash
+Copy-Item $Binary (Join-Path $repo "artifacts\lab-vm\exchange\files\$leaf")
+$null=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action copyToGuest -Arguments @{hostFile=$leaf;guestPath="C:\AnyRemoteLab\scripts\$leaf"}
+$agentLeaf="window-agent-$id.dll"
+$agentBinary=Join-Path (Split-Path $Binary) 'anyremote_window_agent.dll'
+$agentHash=(Get-FileHash $agentBinary).Hash
+Copy-Item $agentBinary (Join-Path $repo "artifacts\lab-vm\exchange\files\$agentLeaf")
+$null=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action copyToGuest -Arguments @{hostFile=$agentLeaf;guestPath="C:\AnyRemoteLab\scripts\$agentLeaf"}
+$expected=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ExpectedExecutable))
+$script=@'
+. C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v1.ps1
+$p=Get-Process -Id __PID__
+$expected=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__EXPECTED__'))
+if($p.Path -cne $expected -or $p.SessionId -ne (Get-Process -Id $PID).SessionId){throw 'Selected APP identity changed'}
+$window=[LabWindows]::Read(__HWND__)
+if($window.Pid -ne $p.Id -or -not $window.Visible){throw 'Selected HWND identity changed'}
+$exe='C:\AnyRemoteLab\scripts\__LEAF__';if((Get-FileHash $exe).Hash -cne '__HASH__'){throw 'Host binary hash mismatch'}
+$agent='C:\AnyRemoteLab\scripts\__AGENT__';if((Get-FileHash $agent).Hash -cne '__AGENTHASH__'){throw 'Window adapter hash mismatch'}
+$out=Join-Path $env:LOCALAPPDATA 'AnyRemoteCompat-20261002\host-__ID__';$null=New-Item -ItemType Directory $out
+$ready=Join-Path $out 'ready.json'
+$watcher=[IO.FileSystemWatcher]::new($out,'ready.json');$watcher.EnableRaisingEvents=$true
+try {
+ $agentArgs=if('__AGENT_ENABLED__' -eq 'True'){' --window-agent-dll "'+$agent+'"'}else{''}
+ $args='--hwnd __HWND__ --pid __PID__ --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file C:\AnyRemoteLab\app-demo-b8f17f92\session-token.txt --out "'+$out+'"'+$agentArgs+' --seconds 7200 __REMOTE__ __LOOPBACK__'
+ $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru
+ $deadline=[DateTime]::UtcNow.AddSeconds(15)
+ while($true){
+  if(Test-Path $ready){try{$r=Get-Content $ready -Raw|ConvertFrom-Json;if($r.host_pid){break}}catch{}}
+  $left=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds;if($left -le 0){throw 'Host startup deadline; inspect owned process'}
+  $null=$watcher.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
+ }
+ @{pid=$hostProcess.Id;exe=$exe;out=$out;ready=$r;app_before=$window}
+}finally{$watcher.Dispose()}
+'@
+$script=$script.Replace('__PID__',[string]$TargetPid).Replace('__HWND__',[string]$TargetWindow).Replace('__EXPECTED__',$expected).Replace('__ID__',$id).Replace('__LEAF__',$leaf).Replace('__HASH__',$hash).Replace('__REMOTE__',$(if($RemoteDisplay){'--sync-remote-display'}else{''}))
+$script=$script.Replace('__AGENT__',$agentLeaf).Replace('__AGENTHASH__',$agentHash)
+$script=$script.Replace('__LOOPBACK__',$(if($LabLoopback){'--lab-loopback'}else{''}))
+$script=$script.Replace('__AGENT_ENABLED__',[string](-not $DisableWindowAgent))
+$r=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script
+$r|Add-Member binary_sha256 $hash
+$record=Join-Path $repo "artifacts\selected-host-$id.json"
+$r|ConvertTo-Json -Depth 8|Set-Content $record
+$r|Add-Member record $record
+$r

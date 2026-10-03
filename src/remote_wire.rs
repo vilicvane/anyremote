@@ -4,14 +4,14 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_DIMENSION: u32 = 2048;
+pub use anyremote_probe::frame_limits::{MAX_DIMENSION, MAX_FRAME_BYTES};
+pub use anyremote_probe::window_model::{WindowInfo, WindowMode};
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v13";
+const PROTOCOL: &str = "anyremote-app-demo-v15";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +104,7 @@ pub enum InputEvent {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ViewportSpec {
+    pub window_mode: WindowMode,
     pub physical_width: u32,
     pub physical_height: u32,
     pub client_dpi: u32,
@@ -175,6 +176,7 @@ pub fn validate_key_identity(key: KeyIdentity) -> io::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
+    pub window: Option<WindowInfo>,
     pub pointer_state: PointerState,
     pub kind: ResponseKind,
     pub geometry: Option<SourceGeometry>,
@@ -480,6 +482,13 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
 
 fn frame_size(response: &Response) -> io::Result<usize> {
     if response
+        .window
+        .as_ref()
+        .is_some_and(|w| w.title.len() > 4096)
+    {
+        return Err(invalid("Window title exceeds limit"));
+    }
+    if response
         .pointer_state
         .system_hit
         .is_some_and(|hit| hit != 2 && !(10..=17).contains(&hit))
@@ -587,6 +596,7 @@ mod tests {
 
     fn response() -> Response {
         Response {
+            window: None,
             pointer_state: Default::default(),
             kind: ResponseKind::Update,
             geometry: None,
@@ -665,7 +675,7 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_frame_dimensions_before_allocation() {
-        for (width, height) in [(2049, 1), (1, 0), (u32::MAX, u32::MAX)] {
+        for (width, height) in [(4097, 1), (1, 4097), (1, 0), (u32::MAX, u32::MAX)] {
             let frame = Response {
                 width,
                 height,
@@ -678,6 +688,45 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn maximized_4k_frame_and_far_edge_input_preserve_wire_boundaries() {
+        let frame = Response {
+            width: 3840,
+            height: 2160,
+            caret: Some(CaretRect {
+                x: 3800,
+                y: 2100,
+                width: 2,
+                height: 32,
+            }),
+            ..response()
+        };
+        let mut pixels = vec![0; 3840 * 2160 * 4];
+        pixels[0] = 17;
+        *pixels.last_mut().unwrap() = 231;
+        let mut wire = Vec::new();
+        write_response(&mut wire, &frame, &pixels).unwrap();
+        write_response(&mut wire, &response(), &[3; 8]).unwrap();
+        let mut reader = Cursor::new(wire);
+        let (decoded, payload) = read_response(&mut reader).unwrap();
+        assert_eq!(decoded, frame);
+        assert_eq!(payload, pixels);
+        assert_eq!(read_response(&mut reader).unwrap().1, [3; 8]);
+        let request = Request {
+            seq: 1,
+            events: vec![InputEvent::Click {
+                geometry_generation: 1,
+                x: 3839,
+                y: 2159,
+                width: 3840,
+                height: 2160,
+            }],
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request).unwrap();
+        assert_eq!(read_request(&mut Cursor::new(wire)).unwrap(), request);
     }
 
     #[test]
@@ -747,7 +796,7 @@ mod tests {
 
     #[test]
     fn click_coordinates_must_belong_to_the_announced_frame() {
-        for (x, y, width, height) in [(2, 0, 2, 1), (0, 1, 2, 1), (0, 0, 0, 0), (0, 0, 2049, 1)] {
+        for (x, y, width, height) in [(2, 0, 2, 1), (0, 1, 2, 1), (0, 0, 0, 0), (0, 0, 4097, 1)] {
             let request = Request {
                 seq: 0,
                 events: vec![InputEvent::Click {
@@ -1125,6 +1174,7 @@ mod tests {
     #[test]
     fn viewport_is_bounded_and_independent_from_keyboard_batches() {
         let spec = ViewportSpec {
+            window_mode: WindowMode::Normal,
             physical_width: 1600,
             physical_height: 900,
             client_dpi: 144,
@@ -1214,7 +1264,7 @@ mod tests {
         assert!(write_response(&mut vec![], &response, &[0; 8]).is_err());
         response.width = 0;
         response.height = 0;
-        response.geometry.as_mut().unwrap().physical_width = 4096;
+        response.geometry.as_mut().unwrap().physical_width = 8192;
         // Honest native metadata may exceed the capture limit before adaptation;
         // it never authorizes an oversized pixel allocation.
         write_response(&mut vec![], &response, &[]).unwrap();

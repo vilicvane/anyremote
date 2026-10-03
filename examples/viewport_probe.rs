@@ -178,6 +178,7 @@ impl Connection {
             name,
             vec![InputEvent::Viewport {
                 spec: ViewportSpec {
+                    window_mode: remote_wire::WindowMode::Normal,
                     physical_width: width,
                     physical_height: height,
                     client_dpi: dpi,

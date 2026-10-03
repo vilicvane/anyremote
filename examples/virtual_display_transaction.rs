@@ -152,6 +152,7 @@ fn run(a: &Args) -> Result<()> {
             );
             lease.move_to_monitor(&target)?;
             let applied = lease.apply_viewport(&window_placement::ViewportSpec {
+                window_mode: anyremote_probe::window_model::WindowMode::Normal,
                 physical_width: 800 * percent / 100,
                 physical_height: 500 * percent / 100,
                 client_dpi: target.dpi,

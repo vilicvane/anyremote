@@ -191,6 +191,7 @@ mod tests {
     fn item(kind: ResponseKind, seq: u64, pixels: bool) -> Outbound {
         Outbound {
             response: Response {
+                window: None,
                 pointer_state: Default::default(),
                 kind,
                 geometry: None,

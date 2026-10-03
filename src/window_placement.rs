@@ -2,11 +2,16 @@
 //! does not make screen coordinates outside the desktop injectable.
 #![allow(dead_code)]
 
+use anyremote_probe::frame_limits::{MAX_DIMENSION, MAX_FRAME_BYTES};
+use anyremote_probe::window_model::WindowMode;
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{
+            ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WPARAM,
+        },
         Graphics::Gdi::{
             ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
             MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW,
@@ -14,10 +19,10 @@ use windows::{
         },
         UI::{
             HiDpi::{
-                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT,
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_PER_MONITOR_AWARE,
-                GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetSystemMetricsForDpi,
-                GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+                GetDpiForWindow, GetSystemMetricsForDpi, GetWindowDpiAwarenessContext,
+                SetThreadDpiAwarenessContext,
             },
             WindowsAndMessaging::*,
         },
@@ -117,6 +122,7 @@ pub fn geometry(hwnd: HWND, pid: u32) -> Result<Geometry> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewportSpec {
+    pub window_mode: WindowMode,
     pub physical_width: u32,
     pub physical_height: u32,
     pub client_dpi: u32,
@@ -255,22 +261,52 @@ fn scaled_client(spec: &ViewportSpec, actual_dpi: u32) -> Result<[u32; 2]> {
     Ok([scale(spec.physical_width)?, scale(spec.physical_height)?])
 }
 
-fn outer_for_client(hwnd: HWND, before: &Geometry, size: [u32; 2]) -> Result<[i32; 2]> {
-    let mut rect = RECT {
-        right: i32::try_from(size[0])?,
-        bottom: i32::try_from(size[1])?,
-        ..Default::default()
-    };
-    unsafe {
-        AdjustWindowRectExForDpi(
-            &mut rect,
-            WINDOW_STYLE(before.style),
-            !GetMenu(hwnd).0.is_null(),
-            WINDOW_EX_STYLE(before.ex_style),
-            before.dpi,
-        )?;
+fn outer_for_client(before: &Geometry, size: [u32; 2]) -> Result<[i32; 2]> {
+    // Custom WM_NCCALCSIZE implementations (e.g. Chromium) do not necessarily
+    // use the caption/border implied by WS_CAPTION. Measure the actual native
+    // margins at the current DPI instead of adding a second synthetic caption.
+    let margin = [
+        i64::from(before.window.right)
+            - i64::from(before.window.left)
+            - (i64::from(before.client.right) - i64::from(before.client.left)),
+        i64::from(before.window.bottom)
+            - i64::from(before.window.top)
+            - (i64::from(before.client.bottom) - i64::from(before.client.top)),
+    ];
+    ensure!(
+        margin.iter().all(|m| *m >= 0),
+        "APP client exceeds its outer window"
+    );
+    Ok([
+        i32::try_from(i64::from(size[0]) + margin[0])?,
+        i32::try_from(i64::from(size[1]) + margin[1])?,
+    ])
+}
+
+fn layout_area(g: &Geometry) -> Bounds {
+    if !g.maximized {
+        return g.work_area;
     }
-    Ok([rect.right - rect.left, rect.bottom - rect.top])
+    // Native maximized resize borders sit outside the monitor work area. The
+    // actual client pixels must fit, not those invisible non-client margins.
+    Bounds {
+        left: g
+            .work_area
+            .left
+            .saturating_sub((g.client.left - g.window.left).max(0)),
+        top: g
+            .work_area
+            .top
+            .saturating_sub((g.client.top - g.window.top).max(0)),
+        right: g
+            .work_area
+            .right
+            .saturating_add((g.window.right - g.client.right).max(0)),
+        bottom: g
+            .work_area
+            .bottom
+            .saturating_add((g.window.bottom - g.client.bottom).max(0)),
+    }
 }
 
 fn track_limits(hwnd: HWND, dpi: u32) -> Result<MINMAXINFO> {
@@ -286,18 +322,24 @@ fn track_limits(hwnd: HWND, dpi: u32) -> Result<MINMAXINFO> {
             },
             ..Default::default()
         };
+        SetLastError(ERROR_SUCCESS);
+        let began = std::time::Instant::now();
         let reply = SendMessageTimeoutW(
             hwnd,
             WM_GETMINMAXINFO,
             WPARAM(0),
             LPARAM((&mut info as *mut MINMAXINFO) as isize),
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            250,
+            // DPI transitions can keep the APP thread busy beyond 250 ms.
+            // This is only a failure deadline; a reply returns immediately.
+            2000,
             None,
         );
         ensure!(
             reply.0 != 0,
-            "APP minimum/maximum size query timed out or failed"
+            "APP minimum/maximum size query failed: win32={}, elapsed_ms={}",
+            GetLastError().0,
+            began.elapsed().as_millis()
         );
         ensure!(
             info.ptMinTrackSize.x > 0
@@ -359,6 +401,9 @@ pub struct PlacementLease {
     last_viewport: Option<(ViewportSpec, Geometry, ViewportApplied)>,
 }
 impl PlacementLease {
+    pub fn invalidate_viewport(&mut self) {
+        self.last_viewport = None;
+    }
     pub fn new(hwnd: HWND, pid: u32) -> Self {
         Self {
             hwnd,
@@ -442,7 +487,42 @@ impl PlacementLease {
         Ok(after)
     }
 
+    pub fn set_window_mode(&mut self, mode: WindowMode) -> Result<Geometry> {
+        let current = geometry(self.hwnd, self.pid)?;
+        let actual = if current.minimized {
+            WindowMode::Minimized
+        } else if current.maximized {
+            WindowMode::Maximized
+        } else {
+            WindowMode::Normal
+        };
+        if actual == mode {
+            return Ok(current);
+        }
+        self.save_before(&current)?;
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetWindowPlacement(self.hwnd, &mut placement)?;
+            placement.showCmd = match mode {
+                WindowMode::Normal => SW_SHOWNOACTIVATE,
+                WindowMode::Maximized => SW_SHOWMAXIMIZED,
+                WindowMode::Minimized => SW_SHOWMINNOACTIVE,
+            }
+            .0 as u32;
+            // Restoring a normal client must not inherit a previous maximize flag.
+            if mode == WindowMode::Normal {
+                placement.flags &= !WPF_RESTORETOMAXIMIZED;
+            }
+            SetWindowPlacement(self.hwnd, &placement)?;
+        }
+        self.record_managed()
+    }
+
     pub fn apply_viewport(&mut self, spec: &ViewportSpec) -> Result<ViewportApplied> {
+        self.set_window_mode(spec.window_mode)?;
         let mut current = geometry(self.hwnd, self.pid)?;
         ensure!(!current.minimized, "source window is minimized");
         if let Some((known, actual, result)) = &self.last_viewport
@@ -456,7 +536,7 @@ impl PlacementLease {
             "viewport request generation must be nonzero"
         );
         let mut notes = Vec::new();
-        if current.maximized {
+        if current.maximized && spec.window_mode != WindowMode::Maximized {
             self.save_before(&current)?;
             let mut normal = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -510,59 +590,71 @@ impl PlacementLease {
         } else if current.dpi != spec.client_dpi {
             notes.push("source APP is not per-monitor aware; rendering at its existing DPI");
         }
-        let desired = scaled_client(spec, current.dpi)?;
-        let bounded_client = desired.map(|value| value.min(2048));
-        let desired_outer = outer_for_client(self.hwnd, &current, bounded_client)?;
-        let cap_outer = outer_for_client(self.hwnd, &current, [2048, 2048])?;
-        let limits = track_limits(self.hwnd, current.dpi)?;
-        let outer = constrained_outer(
-            desired_outer,
-            [limits.ptMinTrackSize.x, limits.ptMinTrackSize.y],
-            [limits.ptMaxTrackSize.x, limits.ptMaxTrackSize.y],
-            current.work_area,
-            cap_outer,
-        )?;
-        let expected = Bounds {
-            left: current.window.left,
-            top: current.window.top,
-            right: current
-                .window
-                .left
-                .checked_add(outer[0])
-                .context("window x overflow")?,
-            bottom: current
-                .window
-                .top
-                .checked_add(outer[1])
-                .context("window y overflow")?,
-        };
-        let (x, y) = fit_translation(expected, current.work_area)?;
-        if x != current.window.left
-            || y != current.window.top
-            || outer[0] != current.window.right - current.window.left
-            || outer[1] != current.window.bottom - current.window.top
-        {
-            self.save_before(&current)?;
-            unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    None,
-                    x,
-                    y,
-                    outer[0],
-                    outer[1],
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                )?;
+        // A real DPI transition can change custom non-client margins during
+        // SetWindowPos itself. Permit one immediate correction using readback;
+        // never retry on a timer or loop indefinitely against APP constraints.
+        for _ in 0..2 {
+            let desired = scaled_client(spec, current.dpi)?;
+            let bounded_client = desired.map(|value| value.min(MAX_DIMENSION));
+            let desired_outer = outer_for_client(&current, bounded_client)?;
+            let cap_outer = outer_for_client(&current, [MAX_DIMENSION, MAX_DIMENSION])?;
+            let limits = track_limits(self.hwnd, current.dpi)?;
+            let outer = constrained_outer(
+                desired_outer,
+                [limits.ptMinTrackSize.x, limits.ptMinTrackSize.y],
+                [limits.ptMaxTrackSize.x, limits.ptMaxTrackSize.y],
+                layout_area(&current),
+                cap_outer,
+            )?;
+            let expected = Bounds {
+                left: current.window.left,
+                top: current.window.top,
+                right: current
+                    .window
+                    .left
+                    .checked_add(outer[0])
+                    .context("window x overflow")?,
+                bottom: current
+                    .window
+                    .top
+                    .checked_add(outer[1])
+                    .context("window y overflow")?,
+            };
+            let (x, y) = fit_translation(expected, layout_area(&current))?;
+            if x != current.window.left
+                || y != current.window.top
+                || outer[0] != current.window.right - current.window.left
+                || outer[1] != current.window.bottom - current.window.top
+            {
+                self.save_before(&current)?;
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        x,
+                        y,
+                        outer[0],
+                        outer[1],
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )?;
+                }
+                current = self.record_managed()?;
+            } else {
+                break;
             }
-            current = self.record_managed()?;
         }
+        let desired = scaled_client(spec, current.dpi)?;
         let width = u32::try_from(current.client.right - current.client.left)?;
         let height = u32::try_from(current.client.bottom - current.client.top)?;
         ensure!(
-            width > 0 && height > 0 && width <= 2048 && height <= 2048,
+            width > 0
+                && height > 0
+                && width <= MAX_DIMENSION
+                && height <= MAX_DIMENSION
+                && u64::from(width) * u64::from(height) * 4 <= MAX_FRAME_BYTES as u64,
             "APP actual client size exceeds capture limits"
         );
-        let (fit_x, fit_y) = fit_translation(current.window, current.work_area)?;
+        let (fit_x, fit_y) = fit_translation(current.window, layout_area(&current))?;
         ensure!(
             fit_x == current.window.left && fit_y == current.window.top,
             "APP did not keep its native window inside the requested work area"
@@ -756,8 +848,36 @@ mod tests {
         );
     }
     #[test]
+    fn full_width_maximized_client_allows_native_invisible_borders() {
+        // Edge at 200%: its maximized outer frame extends 13 px beyond the
+        // work area, while every captured client pixel remains inside it.
+        let g = Geometry {
+            window: b(-13, -13, 3853, 1924),
+            client: b(0, 0, 3840, 1911),
+            monitor: b(0, 0, 3840, 2160),
+            work_area: b(0, 0, 3840, 2064),
+            dpi: 192,
+            minimized: false,
+            maximized: true,
+            style: WS_OVERLAPPEDWINDOW.0,
+            ex_style: 0,
+            dpi_awareness: DPI_AWARENESS_PER_MONITOR_AWARE.0,
+        };
+        assert!(fit_translation(g.window, g.work_area).is_err());
+        assert_eq!(
+            fit_translation(g.window, layout_area(&g)).unwrap(),
+            (-13, -13)
+        );
+        let normal = Geometry {
+            maximized: false,
+            ..g
+        };
+        assert!(fit_translation(normal.window, layout_area(&normal)).is_err());
+    }
+    #[test]
     fn preserves_dip_extent_when_client_and_source_dpi_differ() {
         let spec = ViewportSpec {
+            window_mode: WindowMode::Normal,
             physical_width: 1200,
             physical_height: 900,
             client_dpi: 144,

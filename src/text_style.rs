@@ -1,7 +1,7 @@
-//! Read focused insertion formatting through UI Automation on a dedicated MTA.
+//! Read focused insertion formatting and accessible caret on a dedicated MTA.
 //! No foreign HFONT is dereferenced and no document text is read.
 
-use crate::remote_wire::{TextStyle, validate_text_style};
+use crate::remote_wire::{CaretRect, TextStyle, validate_text_style};
 use anyhow::{Context, Result, ensure};
 use std::{
     mem::size_of,
@@ -24,14 +24,16 @@ use windows::{
         },
         UI::{
             Accessibility::*,
+            Controls::{STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN},
             HiDpi::{
-                GetDpiForWindow, GetWindowDpiAwarenessContext,
-                LogicalToPhysicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                GetWindowDpiAwarenessContext, LogicalToPhysicalPointForPerMonitorDPI,
+                SetThreadDpiAwarenessContext,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::BOOL,
+    core::{BOOL, Interface},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,8 @@ struct Focus {
     hwnd: usize,
     caret_owner: usize,
     caret_rect: [i32; 4],
+    client_bounds: [i32; 4],
+    dpi: u32,
 }
 
 struct Query {
@@ -52,6 +56,7 @@ struct Sample {
     focus: Focus,
     generation: u64,
     style: Option<TextStyle>,
+    caret: Option<CaretRect>,
     detail: String,
 }
 
@@ -65,6 +70,7 @@ pub struct TextStyleReader {
     in_flight: Option<(Focus, u64)>,
     dirty: bool,
     cached: Option<TextStyle>,
+    cached_caret: Option<CaretRect>,
     detail: String,
 }
 
@@ -91,6 +97,10 @@ impl TextStyleReader {
                 };
                 while let Ok(query) = request_rx.recv() {
                     let focus = query.focus;
+                    // MSAA exposes custom carets (including Chromium) even when
+                    // GetGUIThreadInfo has no HWND caret. Keep it independent of
+                    // optional font attributes and off the capture/input thread.
+                    let caret = apartment.as_ref().ok().and_then(|_| read_caret(focus).ok());
                     let result = match &automation {
                         Ok(automation) => read_style(automation, focus),
                         Err(error) => Err(anyhow::anyhow!("UIA client unavailable: {error:#}")),
@@ -100,12 +110,14 @@ impl TextStyleReader {
                             focus,
                             generation: query.generation,
                             style: Some(style),
+                            caret,
                             detail: "UIA focused insertion range".into(),
                         },
                         Err(error) => Sample {
                             focus,
                             generation: query.generation,
                             style: None,
+                            caret,
                             detail: format!("{error:#}"),
                         },
                     };
@@ -129,6 +141,7 @@ impl TextStyleReader {
             in_flight: None,
             dirty: true,
             cached: None,
+            cached_caret: None,
             detail: "not sampled".into(),
         })
     }
@@ -151,6 +164,7 @@ impl TextStyleReader {
             self.current = focus;
             self.generation = self.generation.wrapping_add(1);
             self.cached = None;
+            self.cached_caret = None;
             self.dirty = focus.is_some();
             self.detail = "formatting changed or focused range unavailable; query pending".into();
         }
@@ -160,6 +174,7 @@ impl TextStyleReader {
             }
             if Some(sample.focus) == focus && sample.generation == self.generation {
                 self.cached = sample.style;
+                self.cached_caret = sample.caret;
                 self.detail = sample.detail;
             }
         }
@@ -183,6 +198,10 @@ impl TextStyleReader {
     pub fn status(&self) -> &str {
         &self.detail
     }
+
+    pub fn caret(&self) -> Option<CaretRect> {
+        self.cached_caret
+    }
 }
 
 struct Apartment;
@@ -191,6 +210,7 @@ impl Apartment {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .context("initialize UIA MTA")?;
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         Ok(Self)
     }
 }
@@ -235,6 +255,12 @@ fn native_focus(target: usize, expected_pid: u32) -> Option<Focus> {
         if pid != expected_pid {
             return None;
         }
+        let mut client = RECT::default();
+        GetClientRect(target_hwnd, &mut client).ok()?;
+        let mut origin = POINT::default();
+        if !ClientToScreen(target_hwnd, &mut origin).as_bool() {
+            return None;
+        }
         Some(Focus {
             target,
             pid,
@@ -246,8 +272,91 @@ fn native_focus(target: usize, expected_pid: u32) -> Option<Focus> {
                 info.rcCaret.right,
                 info.rcCaret.bottom,
             ],
+            client_bounds: [
+                origin.x,
+                origin.y,
+                origin.x.checked_add(client.right)?,
+                origin.y.checked_add(client.bottom)?,
+            ],
+            dpi: GetDpiForWindow(target_hwnd),
         })
     }
+}
+
+fn accessible_rect_in_client(rect: [i32; 4], client: [i32; 4]) -> Option<CaretRect> {
+    let [left, top, width, height] = rect;
+    let x = left.checked_sub(client[0])?;
+    let y = top.checked_sub(client[1])?;
+    if width < 0
+        || height <= 0
+        || x < 0
+        || y < 0
+        || left.checked_add(width.max(1))? > client[2]
+        || top.checked_add(height)? > client[3]
+    {
+        return None;
+    }
+    Some(CaretRect {
+        x,
+        y,
+        width: width.max(1) as u32,
+        height: height as u32,
+    })
+}
+
+fn read_caret(focus: Focus) -> Result<CaretRect> {
+    ensure!(
+        native_focus(focus.target, focus.pid) == Some(focus),
+        "focus changed before accessible caret query"
+    );
+    for owner in [focus.hwnd, focus.target] {
+        let result = (|| -> Result<CaretRect> {
+            unsafe {
+                let mut raw = std::ptr::null_mut();
+                AccessibleObjectFromWindow(
+                    HWND(owner as *mut _),
+                    OBJID_CARET.0 as u32,
+                    &IAccessible::IID,
+                    &mut raw,
+                )?;
+                ensure!(!raw.is_null(), "accessible caret object is null");
+                let object = IAccessible::from_raw(raw);
+                let child = VARIANT::from(0i32);
+                let state = object.get_accState(&child)?;
+                ensure!(
+                    state.vt() == VT_I4
+                        && (state.Anonymous.Anonymous.Anonymous.lVal as u32
+                            & (STATE_SYSTEM_INVISIBLE.0 | STATE_SYSTEM_OFFSCREEN.0))
+                            == 0,
+                    "accessible caret is hidden"
+                );
+                let mut rect = [0i32; 4];
+                object.accLocation(
+                    &mut rect[0],
+                    &mut rect[1],
+                    &mut rect[2],
+                    &mut rect[3],
+                    &child,
+                )?;
+                // accLocation is already in physical screen pixels. Subtract
+                // the physical client origin once; never multiply by DPI again.
+                let caret = accessible_rect_in_client(rect, focus.client_bounds)
+                    .context("accessible caret is outside selected APP")?;
+                ensure!(
+                    native_focus(focus.target, focus.pid) == Some(focus),
+                    "focus or geometry changed during accessible caret query"
+                );
+                Ok(caret)
+            }
+        })();
+        if result.is_ok() {
+            return result;
+        }
+        if focus.hwnd == focus.target {
+            break;
+        }
+    }
+    anyhow::bail!("selected APP exposes no visible accessible caret")
 }
 
 fn read_style(automation: &IUIAutomation2, focus: Focus) -> Result<TextStyle> {
@@ -274,7 +383,14 @@ fn read_style(automation: &IUIAutomation2, focus: Focus) -> Result<TextStyle> {
         for _ in 0..8 {
             let hwnd = ancestor.CurrentNativeWindowHandle()?;
             if !hwnd.0.is_null() {
-                owned_native = hwnd.0 as usize == focus.hwnd;
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let target = HWND(focus.target as *mut _);
+                // Chromium's UIA tree is hosted by a child HWND while its GUI
+                // thread can focus the top-level HWND. Both must belong to the
+                // selected APP, but they need not be the identical HWND.
+                owned_native =
+                    pid == focus.pid && (hwnd == target || IsChild(target, hwnd).as_bool());
                 break;
             }
             ancestor = walker.GetParentElement(&ancestor)?;
@@ -463,6 +579,38 @@ fn physical_font_scale(hwnd: HWND) -> Result<(u32, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accessible_caret_uses_physical_pixels_once_with_negative_screen_origins() {
+        assert_eq!(
+            accessible_rect_in_client([640, 244, 1, 58], [70, 28, 1670, 1028]),
+            Some(CaretRect {
+                x: 570,
+                y: 216,
+                width: 1,
+                height: 58
+            })
+        );
+        assert_eq!(
+            accessible_rect_in_client([-630, -56, 0, 29], [-700, -164, 100, 336]),
+            Some(CaretRect {
+                x: 70,
+                y: 108,
+                width: 1,
+                height: 29
+            })
+        );
+        for rect in [
+            [69, 244, 1, 58],
+            [640, 27, 1, 58],
+            [1670, 244, 1, 58],
+            [640, 1020, 1, 58],
+            [640, 244, 1, 0],
+            [640, 244, -1, 58],
+            [i32::MAX, 244, 1, 58],
+        ] {
+            assert!(accessible_rect_in_client(rect, [70, 28, 1670, 1028]).is_none());
+        }
+    }
     #[test]
     fn point_units_map_to_physical_em_without_using_caret_line_height() {
         assert_eq!(points_to_physical_em(14.25, 96, 1.0), Some(19.0));

@@ -1,0 +1,20 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Record,[switch]$Frameless)
+$ErrorActionPreference='Stop'
+$repo=Split-Path $PSScriptRoot -Parent
+$run=Get-Content -LiteralPath $Record -Raw|ConvertFrom-Json
+if(Get-Process anyremote-app-client -ErrorAction SilentlyContinue){throw 'Close the existing client before showing this APP'}
+$exe=Join-Path $repo 'target\checkpoint-v12\debug\anyremote-app-client.exe'
+$out=Join-Path (Split-Path $Record) 'client'
+if(Test-Path $out){throw 'Client output exists; prepare a new demo run'}
+$args=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',('"'+(Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt')+'"'),'--out',('"'+$out+'"'),'--window-title',('"AnyRemote - '+$run.title+'"'))
+if($run.content_scale_percent){$args+=@('--content-scale-percent',[string]$run.content_scale_percent)}
+if($Frameless){$args+='--frameless'}
+$client=Start-Process $exe -ArgumentList $args -WindowStyle Normal -PassThru
+$run|Add-Member client_pid $client.Id
+$run|Add-Member client_start_ticks $client.StartTime.ToUniversalTime().Ticks
+$run|ConvertTo-Json -Depth 14|Set-Content $Record
+$pwsh=(Get-Process -Id $PID).Path
+$watcher=Start-Process $pwsh -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-File',('"'+(Join-Path $PSScriptRoot 'Watch-LabThirdPartyClient.ps1')+'"'),'-Record',('"'+(Resolve-Path $Record).Path+'"')) -WindowStyle Hidden -PassThru
+@{client_pid=$client.Id;watcher_pid=$watcher.Id;record=$Record;title=('AnyRemote - '+$run.title);frameless=[bool]$Frameless}

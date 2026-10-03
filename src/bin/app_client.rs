@@ -55,6 +55,8 @@ use windows::{
     core::{GUID, PCWSTR, w},
 };
 
+#[path = "../client_frame.rs"]
+mod client_frame;
 #[path = "../client_keyboard.rs"]
 mod client_keyboard;
 #[path = "../hyperv_socket.rs"]
@@ -66,7 +68,7 @@ mod remote_wire;
 use hyperv_socket::HyperVStream;
 use remote_wire::{
     CaretRect, CursorInfo, CursorShape, InputEvent, Request, Response, ResponseKind,
-    SourceGeometry, TextStyle, ViewportSpec,
+    SourceGeometry, TextStyle, ViewportSpec, WindowInfo, WindowMode,
 };
 
 const STRIP_HEIGHT: i32 = 54;
@@ -91,6 +93,13 @@ struct Arguments {
     seconds: u64,
     #[arg(long, default_value = "AnyRemote — App Demo")]
     window_title: String,
+    /// Hide this viewer's local title bar and border; its bottom strip restores them.
+    #[arg(long)]
+    frameless: bool,
+    /// VM-only input test: sender and receiver share a desktop. Ignore the
+    /// resulting local focus/capture transfers, which do not occur across PCs.
+    #[arg(long, hide = true)]
+    lab_loopback_input: bool,
     /// APP content scale; 100 requests 96 DPI and starts at 800x500 physical pixels.
     /// Omit to follow the local monitor. Window chrome keeps the monitor's DPI.
     #[arg(long, value_parser = clap::value_parser!(u32).range(50..=800))]
@@ -755,6 +764,7 @@ fn preedit_flags(flags: isize) -> bool {
 
 #[derive(Clone)]
 struct Shared {
+    window: Option<WindowInfo>,
     frame: Option<Arc<Frame>>,
     received: u64,
     accepted: u64,
@@ -771,6 +781,7 @@ struct Shared {
     ime_echoes_suppressed: u64,
     ime_composing: bool,
     ime_anchor: Option<[i32; 4]>,
+    ime_anchor_source: &'static str,
     pointer_release: Option<String>,
     pointer_state: remote_wire::PointerState,
     text_style: Option<TextStyle>,
@@ -809,6 +820,11 @@ fn geometry_ready(
 }
 
 impl Shared {
+    fn pending_viewport(&self) -> Option<&ViewportSpec> {
+        self.viewport
+            .as_ref()
+            .filter(|spec| self.viewport_failed_generation != Some(spec.request_generation))
+    }
     fn reject_viewport(&mut self, generation: u64) -> bool {
         if self
             .viewport
@@ -827,13 +843,7 @@ impl Shared {
             .as_ref()
             .filter(|frame| {
                 self.connected
-                    && geometry_ready(
-                        frame,
-                        self.geometry.as_ref(),
-                        self.viewport.as_ref().filter(|spec| {
-                            self.viewport_failed_generation != Some(spec.request_generation)
-                        }),
-                    )
+                    && geometry_ready(frame, self.geometry.as_ref(), self.pending_viewport())
             })
             .cloned()
     }
@@ -842,6 +852,7 @@ impl Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            window: None,
             frame: None,
             received: 0,
             accepted: 0,
@@ -858,6 +869,7 @@ impl Default for Shared {
             ime_echoes_suppressed: 0,
             ime_composing: false,
             ime_anchor: None,
+            ime_anchor_source: "unavailable",
             pointer_release: None,
             pointer_state: Default::default(),
             text_style: None,
@@ -895,7 +907,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
         "input_dropped": shared.dropped, "message": shared.message,
         "last_input_error":shared.last_input_error,
-        "geometry":shared.geometry,"viewport":shared.viewport,"viewport_failed_generation":shared.viewport_failed_generation,"viewport_ready":snapshot.viewport_ready,
+        "window":shared.window,"geometry":shared.geometry,"viewport":shared.viewport,"viewport_failed_generation":shared.viewport_failed_generation,"viewport_ready":snapshot.viewport_ready,
         "source_pid": frame.map(|f| f.response.source_pid),
         "source_hwnd": frame.map(|f| f.response.source_hwnd),
         "frame_id": frame.map(|f| f.response.frame_id),
@@ -910,7 +922,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "keyboard_release":shared.keyboard_release,
         "local_ime": {"starts":shared.ime_starts,"commits":shared.ime_commits,
             "committed_utf16_units":shared.ime_units,"echoes_suppressed":shared.ime_echoes_suppressed,
-            "composing":shared.ime_composing,"anchor_client_rect":shared.ime_anchor,
+            "composing":shared.ime_composing,"anchor_client_rect":shared.ime_anchor,"anchor_source":shared.ime_anchor_source,
             "font":shared.ime_font_status,"preedit_utf16_units":shared.preedit_units,"preedit_rendering":"local inline overlay"},
     })
 }
@@ -1263,6 +1275,7 @@ fn worker(
                                 state.caret = frame.response.caret;
                                 state.text_style = frame.response.text_style.clone();
                                 state.geometry = frame.response.geometry.clone();
+                                state.window = frame.response.window.clone();
                                 state.pointer_state = frame.response.pointer_state;
                                 if frame.response.width > 0 {
                                     state.received += 1;
@@ -1609,6 +1622,10 @@ unsafe extern "system" fn drag_keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) 
     }
 }
 struct Ui {
+    lab_loopback_input: bool,
+    remote_title: RefCell<String>,
+    frame_hidden: Cell<bool>,
+    native_size_move: Cell<bool>,
     gesture: Cell<Option<LocalGesture>>,
     next_gesture: Cell<u64>,
     drag_cancelled: Cell<bool>,
@@ -1617,7 +1634,8 @@ struct Ui {
     stop: Arc<AtomicBool>,
     mouse_down: Cell<Option<FrameIdentity>>,
     mouse_tracking: Cell<bool>,
-    last_click: Cell<Option<(u32, u32)>>,
+    composition_caret: Cell<Option<CaretRect>>,
+    composition_font: RefCell<Option<ime_composition::FontStyle>>,
     composing: Cell<bool>,
     ime_echo: RefCell<ImeEchoGuard>,
     ime_position: Cell<Option<[i32; 4]>>,
@@ -1757,6 +1775,7 @@ fn next_viewport(
         return None;
     }
     Some(ViewportSpec {
+        window_mode: WindowMode::Normal,
         physical_width,
         physical_height,
         client_dpi: dpi,
@@ -1773,21 +1792,36 @@ unsafe fn publish_viewport(hwnd: HWND, ui: &Ui) {
     }
     let mut client = RECT::default();
     unsafe {
-        if GetClientRect(hwnd, &mut client).is_err() || IsIconic(hwnd).as_bool() {
+        if GetClientRect(hwnd, &mut client).is_err() {
             return;
         }
     }
     let spec = {
         let mut shared = ui.shared.lock().unwrap();
-        let Some(spec) = next_viewport(
-            shared.viewport,
-            client.right,
-            client.bottom,
-            ui.dpi.get(),
-            ui.content_scale_percent,
-        ) else {
+        let mode = unsafe { local_window_mode(hwnd) };
+        let previous = shared.viewport;
+        let sized = if mode == WindowMode::Minimized {
+            None
+        } else {
+            next_viewport(
+                shared.viewport,
+                client.right,
+                client.bottom,
+                ui.dpi.get(),
+                ui.content_scale_percent,
+            )
+        };
+        let Some(mut spec) = sized.or_else(|| {
+            previous
+                .filter(|old| old.window_mode != mode)
+                .map(|old| ViewportSpec {
+                    request_generation: old.request_generation + 1,
+                    ..old
+                })
+        }) else {
             return;
         };
+        spec.window_mode = mode;
         shared.viewport = Some(spec);
         shared.viewport_failed_generation = None;
         spec
@@ -1807,6 +1841,68 @@ unsafe fn publish_viewport(hwnd: HWND, ui: &Ui) {
     ui.telemetry
         .trace("viewport_requested", json!({"viewport":spec}));
     ui.telemetry.status(&ui.shared.lock().unwrap(), true);
+}
+
+unsafe fn local_window_mode(hwnd: HWND) -> WindowMode {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            WindowMode::Minimized
+        } else if IsZoomed(hwnd).as_bool() {
+            WindowMode::Maximized
+        } else {
+            WindowMode::Normal
+        }
+    }
+}
+
+unsafe fn sync_remote_window(hwnd: HWND, ui: &Ui) {
+    let (info, requested) = {
+        let shared = ui.shared.lock().unwrap();
+        (shared.window.clone(), shared.pending_viewport().copied())
+    };
+    let Some(info) = info else { return };
+    unsafe {
+        if info.system_caption {
+            let _ = client_frame::capabilities(
+                hwnd,
+                ui.frame_hidden.get(),
+                info.can_minimize,
+                info.can_maximize,
+                info.resizable,
+            );
+        }
+        if info.system_caption && *ui.remote_title.borrow() != info.title {
+            let title: Vec<u16> = info.title.encode_utf16().chain(Some(0)).collect();
+            let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+            *ui.remote_title.borrow_mut() = info.title.clone();
+        }
+        // Old server notifications must not undo a newer local maximize/restore.
+        // A rejected request no longer owns the layout: its unreachable generation
+        // must not block later APP-originated minimize/maximize notifications.
+        if requested.is_some_and(|v| info.applied_layout_generation < v.request_generation) {
+            return;
+        }
+        if local_window_mode(hwnd) != info.mode
+            && ui.gesture.get().is_none()
+            && !ui.native_size_move.get()
+        {
+            ui.telemetry.trace(
+                "remote_window_mode_applied",
+                json!({"mode":info.mode,
+                "applied_layout_generation":info.applied_layout_generation}),
+            );
+            clear_preedit(hwnd, ui, true);
+            cancel_capture(hwnd, ui, true);
+            let cmd = match info.mode {
+                WindowMode::Normal => SW_SHOWNORMAL,
+                WindowMode::Maximized => SW_MAXIMIZE,
+                WindowMode::Minimized => SW_MINIMIZE,
+            };
+            let _ = ShowWindow(hwnd, cmd);
+            // WM_SIZE can be suppressed by Windows for an unchanged client rectangle.
+            publish_viewport(hwnd, ui);
+        }
+    }
 }
 
 unsafe fn remote_point(hwnd: HWND, ui: &Ui, x: i32, y: i32) -> Option<(u32, u32, FrameIdentity)> {
@@ -1877,7 +1973,10 @@ unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
         ui.queue(InputEvent::CancelPointer, identity);
     }
     unsafe {
-        if GetCapture() == hwnd {
+        // The native move/size loop also owns mouse capture. A layout change
+        // during drag-to-restore must release remote input without cancelling
+        // Windows' local drag. WM_CANCELMODE handles an explicit cancellation.
+        if GetCapture() == hwnd && !ui.native_size_move.get() {
             let _ = ReleaseCapture();
         }
     }
@@ -1927,7 +2026,7 @@ unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
             // Do not accumulate coordinates from either moving window.
             let x = gesture.window[0] + cursor.x - gesture.screen[0];
             let y = gesture.window[1] + cursor.y - gesture.screen[1];
-            if hit == HTCAPTION as i32 {
+            if hit == HTCAPTION as i32 && !IsZoomed(hwnd).as_bool() {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -2002,7 +2101,16 @@ unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
             if IsWindow(Some(hwnd)).as_bool() {
                 publish_viewport(hwnd, ui);
             }
-        } else if remote.system_hit.is_none() && remote.offset != gesture.offset {
+        } else if remote.system_hit.is_none()
+            && remote.offset != gesture.offset
+            && ui
+                .shared
+                .lock()
+                .unwrap()
+                .window
+                .as_ref()
+                .is_none_or(|info| info.mode == local_window_mode(hwnd))
+        {
             // An APP-managed move keeps receiving raw motion. Mirror only actual
             // translations; no guessed title region or client-side capture takeover.
             gesture.offset = remote.offset;
@@ -2024,6 +2132,12 @@ unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
                 "app_window_translation",
                 json!({"gesture_id":gesture.id,"remote_offset":remote.offset,"local_origin":[x,y]}),
             );
+        }
+        // A completed click used to remain in `gesture` indefinitely, blocking
+        // remote maximize/minimize until an unrelated focus/capture event.
+        // Retain it only through the final remote translation acknowledgement.
+        if !remote.held && ui.mouse_down.get().is_none() {
+            ui.gesture.set(None);
         }
     }
 }
@@ -2099,6 +2213,7 @@ unsafe fn update_cursor(hwnd: HWND, ui: &Ui) {
 
 struct OverlayPlacement {
     anchor: [i32; 4],
+    anchor_source: &'static str,
     clip: RECT,
     style: ime_composition::FontStyle,
 }
@@ -2120,21 +2235,29 @@ unsafe fn overlay_placement(hwnd: HWND, ui: &Ui) -> Option<OverlayPlacement> {
         let state = ui.shared.lock().unwrap();
         (state.caret, state.text_style.clone())
     };
-    let caret = caret
-        .or_else(|| {
-            ui.last_click.get().map(|(x, y)| CaretRect {
-                x: x.min(frame.response.width.saturating_sub(1)) as i32,
-                y: y.min(frame.response.height.saturating_sub(1)) as i32,
-                width: 1,
-                height: 20,
-            })
-        })
-        .unwrap_or(CaretRect {
-            x: 8,
-            y: 8,
-            width: 1,
-            height: 20,
-        });
+    // Retain the last known insertion point only while metadata is unknown.
+    // Fresh remote carets still win, including after a partial IME commit that
+    // starts another segment without WM_IME_ENDCOMPOSITION.
+    let caret = if ui.composing.get() {
+        let captured = caret.or(ui.composition_caret.get());
+        ui.composition_caret.set(captured);
+        captured
+    } else {
+        caret
+    };
+    let anchor_source = if caret.is_some() {
+        "remote_caret"
+    } else {
+        "fallback_no_caret"
+    };
+    // A click in blank textarea space need not move its insertion point there.
+    // Missing caret data must never be replaced by the mouse click position.
+    let caret = caret.unwrap_or(CaretRect {
+        x: 8,
+        y: 8,
+        width: 1,
+        height: 20,
+    });
     let anchor = map_remote_rect(view, caret, frame.response.width, frame.response.height)?;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let style = ime_composition::FontStyle::resolve(
@@ -2142,8 +2265,20 @@ unsafe fn overlay_placement(hwnd: HWND, ui: &Ui) -> Option<OverlayPlacement> {
         view.height as f32 / frame.response.height as f32,
         (16 * dpi / 96) as i32,
     );
+    let style = if ui.composing.get() {
+        let mut captured = ui.composition_font.borrow_mut();
+        if remote_style.is_some() {
+            *captured = Some(style.clone());
+        }
+        // A metadata refresh must not briefly replace a known font with the
+        // fallback font and move the preedit caret/candidate exclusion area.
+        captured.clone().unwrap_or(style)
+    } else {
+        style
+    };
     Some(OverlayPlacement {
         anchor,
+        anchor_source,
         style,
         clip: RECT {
             left: view.x,
@@ -2164,6 +2299,8 @@ unsafe fn invalidate_preedit(hwnd: HWND, ui: &Ui) {
 unsafe fn clear_preedit(hwnd: HWND, ui: &Ui, cancel_system: bool) {
     ui.composing.set(false);
     ui.ime_target.set(None);
+    ui.composition_caret.set(None);
+    ui.composition_font.borrow_mut().take();
     ui.preedit.replace(ime_composition::Composition::default());
     if cancel_system {
         ui.ime_accepting.set(false);
@@ -2243,7 +2380,11 @@ unsafe fn update_ime_position(hwnd: HWND, ui: &Ui, force: bool) {
     }
     // Cache before IMM calls, which can synchronously notify this window again.
     ui.ime_position.set(Some(anchor));
-    ui.shared.lock().unwrap().ime_anchor = Some(anchor);
+    {
+        let mut state = ui.shared.lock().unwrap();
+        state.ime_anchor = Some(anchor);
+        state.ime_anchor_source = placement.anchor_source;
+    }
     unsafe {
         let context = ImmGetContext(hwnd);
         if context.0.is_null() {
@@ -2500,6 +2641,24 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             (rect.bottom - strip_height(ui.dpi.get()) + scale_dip(29, ui.dpi.get())).max(0),
             &message,
         );
+        let button = frame_button(rect, ui.dpi.get());
+        let brush = CreateSolidBrush(COLORREF(0x004b4540));
+        FillRect(dc, &button, brush);
+        let _ = DeleteObject(brush.into());
+        SetTextColor(dc, COLORREF(0x00ffffff));
+        let label: Vec<u16> = if ui.frame_hidden.get() {
+            "Show frame"
+        } else {
+            "Hide frame"
+        }
+        .encode_utf16()
+        .collect();
+        let _ = TextOutW(
+            dc,
+            button.left + scale_dip(8, ui.dpi.get()),
+            button.top + scale_dip(3, ui.dpi.get()),
+            &label,
+        );
         if let Some(font) = original_font {
             let _ = SelectObject(dc, font);
         }
@@ -2570,9 +2729,35 @@ unsafe extern "system" fn window_proc(
         }
         let ui = &*pointer;
         match message {
-            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE | WM_WINDOWPOSCHANGED
-                if ui.gesture.get().is_some_and(|g| g.native) =>
-            {
+            WM_NCHITTEST if ui.frame_hidden.get() => {
+                let mut point = POINT {
+                    x: lparam.0 as u16 as i16 as i32,
+                    y: (lparam.0 >> 16) as u16 as i16 as i32,
+                };
+                let mut rect = RECT::default();
+                let _ = ScreenToClient(hwnd, &mut point);
+                let _ = GetClientRect(hwnd, &mut rect);
+                let button = frame_button(rect, ui.dpi.get());
+                if point_in_rect(rect, point.x, point.y)
+                    && point.y >= rect.bottom - strip_height(ui.dpi.get())
+                    && !point_in_rect(button, point.x, point.y)
+                {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                ui.native_size_move.set(message == WM_ENTERSIZEMOVE);
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                ui.telemetry.trace("local_native_move_event", json!({"message":message,
+                    "gesture_id":ui.gesture.get().map(|g|g.id),"rect":[r.left,r.top,r.right,r.bottom]}));
+                if message == WM_EXITSIZEMOVE {
+                    publish_viewport(hwnd, ui);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_WINDOWPOSCHANGED if ui.gesture.get().is_some_and(|g| g.native) => {
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
                 ui.telemetry.trace("local_native_move_event", json!({"message":message,
@@ -2615,6 +2800,7 @@ unsafe extern "system" fn window_proc(
                 if message == WM_APP_UPDATE {
                     ui.notification_pending.store(false, Ordering::Release);
                     sync_pointer_window(hwnd, ui);
+                    sync_remote_window(hwnd, ui);
                 }
                 {
                     let current = ui.current().map(|frame| frame.identity());
@@ -2799,6 +2985,25 @@ unsafe extern "system" fn window_proc(
                 }
                 let x = lparam.0 as u16 as i16 as i32;
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                if point_in_rect(frame_button(client, ui.dpi.get()), x, y) {
+                    clear_preedit(hwnd, ui, true);
+                    ui.events
+                        .lock()
+                        .unwrap()
+                        .reset_keyboard("local frame control");
+                    let hidden = !ui.frame_hidden.get();
+                    ui.frame_hidden.set(hidden);
+                    if let Err(error) = client_frame::set_hidden(hwnd, hidden) {
+                        ui.frame_hidden.set(!hidden);
+                        ui.shared.lock().unwrap().message =
+                            format!("Frame change failed: {error:#}");
+                    }
+                    ui.last_paint.replace(None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 // A new insertion point inside the same remote HWND is a new target too.
                 // Clear the old binding before IMM cancellation can synchronously reenter us.
                 if has_ime_composition(hwnd, ui) {
@@ -2845,7 +3050,6 @@ unsafe extern "system" fn window_proc(
                             offset: [0, 0],
                         }));
                     }
-                    ui.last_click.set(Some((x, y)));
                     ui.mouse_down.set(Some(identity));
                     SetCapture(hwnd);
                 }
@@ -2894,6 +3098,9 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                if ui.lab_loopback_input {
+                    return LRESULT(0);
+                }
                 if message == WM_CAPTURECHANGED && ui.mouse_down.get().is_none() {
                     return LRESULT(0);
                 }
@@ -3022,6 +3229,8 @@ unsafe extern "system" fn window_proc(
                 ui.ime_accepting.set(true);
                 ui.ime_target.set(Some(frame.identity()));
                 ui.composing.set(true);
+                ui.composition_caret.set(None);
+                ui.composition_font.borrow_mut().take();
                 ui.preedit.replace(ime_composition::Composition::default());
                 ui.ime_echo.borrow_mut().new_key();
                 {
@@ -3182,6 +3391,17 @@ fn initial_client_size(dpi: u32, scale_percent: Option<u32>) -> [i32; 2] {
         scale_dip(500, content_dpi) + strip_height(dpi),
     ]
 }
+fn frame_button(client: RECT, dpi: u32) -> RECT {
+    RECT {
+        left: (client.right - scale_dip(116, dpi)).max(0),
+        top: (client.bottom - strip_height(dpi) + scale_dip(5, dpi)).max(0),
+        right: (client.right - scale_dip(6, dpi)).max(0),
+        bottom: (client.bottom - strip_height(dpi) + scale_dip(29, dpi)).max(0),
+    }
+}
+fn point_in_rect(rect: RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
 fn fit_initial_outer(current: RECT, work: RECT, desired: [i32; 2]) -> Option<RECT> {
     let available_width = work.right.checked_sub(work.left)?;
     let available_height = work.bottom.checked_sub(work.top)?;
@@ -3213,7 +3433,7 @@ unsafe fn size_initial_window(hwnd: HWND, ui: &Ui) -> Result<()> {
         };
         AdjustWindowRectExForDpi(
             &mut desired,
-            WS_OVERLAPPEDWINDOW,
+            client_frame::style(ui.frame_hidden.get()),
             false,
             WINDOW_EX_STYLE::default(),
             dpi,
@@ -3272,6 +3492,10 @@ fn viewer(args: Arguments) -> Result<()> {
         handle: Some(diagnostic_writer),
     };
     let mut ui = Box::new(Ui {
+        lab_loopback_input: args.lab_loopback_input,
+        remote_title: RefCell::new(String::new()),
+        frame_hidden: Cell::new(args.frameless),
+        native_size_move: Cell::new(false),
         gesture: Cell::new(None),
         next_gesture: Cell::new(0),
         drag_cancelled: Cell::new(false),
@@ -3280,7 +3504,8 @@ fn viewer(args: Arguments) -> Result<()> {
         stop: stop.clone(),
         mouse_down: Cell::new(None),
         mouse_tracking: Cell::new(false),
-        last_click: Cell::new(None),
+        composition_caret: Cell::new(None),
+        composition_font: RefCell::new(None),
         composing: Cell::new(false),
         ime_echo: RefCell::new(ImeEchoGuard::default()),
         ime_position: Cell::new(None),
@@ -3323,7 +3548,7 @@ fn viewer(args: Arguments) -> Result<()> {
             WINDOW_EX_STYLE::default(),
             w!("AnyRemoteAppClient"),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            client_frame::style(ui.frame_hidden.get()),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             800,
@@ -3701,6 +3926,14 @@ fn main() {
     let args = Arguments::parse();
     let result = (|| -> Result<()> {
         ensure!(
+            !args.lab_loopback_input
+                || (std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB")
+                    && args.vm.as_deref().is_some_and(
+                        |vm| vm.eq_ignore_ascii_case("e0e16197-dd56-4a10-9195-5ee7a155a838")
+                    )),
+            "--lab-loopback-input is restricted to the dedicated VM's loopback transport"
+        );
+        ensure!(
             args.seconds > 0 && args.seconds <= 24 * 60 * 60,
             "--seconds must be between 1 and 86400"
         );
@@ -3806,6 +4039,7 @@ mod tests {
             geometry_generation: 1,
         });
         let mut response = Response {
+            window: None,
             pointer_state: Default::default(),
             kind: ResponseKind::Update,
             host_timing: None,
@@ -4293,6 +4527,7 @@ mod tests {
         dpi: u32,
     ) -> ViewportSpec {
         ViewportSpec {
+            window_mode: WindowMode::Normal,
             physical_width: width,
             physical_height: height,
             client_dpi: dpi,
@@ -4412,7 +4647,7 @@ mod tests {
         assert!(geometry_ready(&fresh, Some(&constrained), Some(&expected)));
     }
     #[test]
-    fn rejected_viewport_releases_only_its_request_barrier_without_relabeling_pixels() {
+    fn rejected_viewport_releases_pixel_and_window_state_barriers_without_relabeling_pixels() {
         let image = Arc::new(image_for_geometry(geometry_for_test(1, 1, 800, 600)));
         let mut shared = Shared {
             connected: true,
@@ -4422,15 +4657,19 @@ mod tests {
             ..Shared::default()
         };
         assert!(shared.usable_frame().is_none());
+        assert_eq!(shared.pending_viewport().unwrap().request_generation, 2);
         assert!(!shared.reject_viewport(1));
         assert!(shared.usable_frame().is_none());
         assert!(shared.reject_viewport(2));
         assert!(shared.usable_frame().is_some());
+        assert!(shared.pending_viewport().is_none()); // An APP-originated mode change can now apply.
         shared.geometry.as_mut().unwrap().generation = 3;
         assert!(shared.usable_frame().is_none()); // Failed request never authorizes mismatched pixels.
         shared.geometry.as_mut().unwrap().generation = 1;
         shared.viewport = Some(viewport_for_test(3, 1000, 700, 144));
         assert!(shared.usable_frame().is_none());
+        assert!(!shared.reject_viewport(2));
+        assert_eq!(shared.pending_viewport().unwrap().request_generation, 3);
     }
 
     #[test]
@@ -4475,6 +4714,7 @@ mod tests {
 
     fn response_for_test(kind: ResponseKind, seq: u64) -> Response {
         Response {
+            window: None,
             pointer_state: Default::default(),
             kind,
             seq,

@@ -6,7 +6,7 @@ publish = false
 default-run = "anyremote-probe"
 
 [workspace]
-members = ["crates/rds-provider"]
+members = ["crates/rds-provider", "crates/window-agent"]
 resolver = "3"
 
 [[bin]]
@@ -79,6 +79,7 @@ windows = { version = "0.62", features = [
   "Win32_System_RemoteDesktop",
   "Win32_System_Services",
   "Win32_System_SystemInformation",
+  "Win32_System_Diagnostics_Debug",
   "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_System_WinRT",

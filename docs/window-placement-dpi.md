@@ -6,6 +6,75 @@ v8 已实现客户端视口驱动的原生窗口尺寸调整、实际 DPI 回报
 
 产品约束：不能为了远程 APP 适配而更改远端现有显示器的分辨率或缩放比例。下文 v9–v12 已分别验证独立虚拟显示器和 remote IDD 会话，以及断开后回到原显示器、原窗口状态。通过 VM 设置页切换缩放只用于诊断 APP 的真实 DPI 响应，不属于产品适配流程。
 
+## v15 窗口状态与客户端边框（2026-10-02）
+
+最大化现在表示“最大化本机承载窗口，并让远端 APP 按本机可用内容区域重新布局”。最小化进入本机任务栏；还原保留普通窗口的位置和尺寸。最小化期间没有新图像，也可以通过独立的窗口状态通知和视口请求恢复。此行为已在实际 Rust GUI 客户端验证。
+
+协议 v15 把窗口语义与边框绘制分开：视口请求带 `normal / maximized / minimized`，状态通知带标题、最小化/最大化/调整尺寸能力和已经应用的布局代际。当前由 Windows 原生客户端边框执行；后续 RemoteAny 自绘边框可以使用相同语义。标准系统标题栏的标题和能力映射到本机；Edge 的自绘标签/标题栏继续保留在 APP 图像中。`system_caption` 目前由样式与客户区偏移判断，是实验性识别方式，不能覆盖所有自绘窗口。
+
+本机布局代际阻止过期远端通知撤销新操作。原生拖拽进行时由本机控制窗口状态，远端尺寸调整仍由实际尺寸消息触发。清理远端输入时保留本机原生拖拽持有的鼠标捕获，修复了“从最大化拖回普通窗口时，拖动被打断、窗口保留最大化尺寸”的问题。没有增加 resize 防抖、周期状态同步或固定等待；实验脚本的事件等待只有失败期限。
+
+### 远端原生最大化
+
+手动试用进一步发现：点击远端标题栏按钮后，客户端保留了已经结束的鼠标手势，因而推迟应用远端状态，直到另一次移动/失焦才生效。此前的原生窗口命令检查没有经过这个点击路径。现已在远端确认释放后结束本机手势，先完成鼠标状态同步，再在同一次通知中应用窗口状态；最大化引起的源窗口位移也不再当作 APP 自行拖动。
+
+首次切换 DPI 时，Chromium 的布局和尺寸约束可能晚于显示配置 API 返回。现在只在首张新画面确认之前，根据原生事件允许一次重新读取约束并应用视口，随后关闭这次纠正机会；没有轮询或无限重试。真实 192→96→192→96→192 DPI 往返的尺寸及新帧代际验证通过，见 `late-dpi-02/report.json`。该轮未检查网页内容是否已经绘制；后续发现其中一张首帧只有背景，因此它不能作为页面内容完整的证据。
+
+单靠外部 `SetWindowPos` 无法让已最大化的 Edge 持续保持指定客户区：Chromium 会再次按远端显示器工作区调整。新增显式启用的 `anyremote_window_agent.dll`，通过指定 GUI 线程的 `WH_CALLWNDPROC` 加载，在目标窗口所属线程安装 subclass；不安装桌面全局 hook。适配器保留真正的原生最大化状态，在 `WM_GETMINMAXINFO` 和 `WM_WINDOWPOSCHANGING` 中约束客户区，保留 APP 的最小跟踪尺寸。[SetWindowsHookExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookexw) · [SetWindowSubclass](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-setwindowsubclass) · [WM_GETMINMAXINFO](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-getminmaxinfo)
+
+请求使用物理像素。Notepad++ 的窗口线程使用 system-aware 逻辑坐标，适配器通过 `PhysicalToLogicalPointForPerMonitorDPI` 转换后再修改原生消息，避免尺寸再次放大。它仍以原来的 96 DPI 绘制，回报 `dpi_mismatch=true`，没有把这称为原生 192 DPI 重绘。最大化外框的不可见调整边缘可以位于工作区之外，要求客户区完整落在工作区内。[坐标转换语义](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-physicaltologicalpointforpermonitordpi)
+
+普通断开移除 subclass 和 thread hook。宿主异常退出时，适配器在下一次窗口消息中检查进程句柄并移除自身；为避免悬空回调，实验 DLL 被 pin 在 APP 中直到 APP 退出，正常断开也不会卸载 DLL 映像。本轮实测了正常断开，异常退出恢复尚未做端到端验收。当前只验证 x64 普通权限应用；不同位数直接拒绝，受保护进程、提权 APP、其他架构和拒绝加载 DLL 的应用不在成功范围内。DLL 是实验依赖，不是已完成的通用兼容方案。
+
+### 实测结果
+
+环境为 Windows 11 Pro build 26300 的 remote IDD 会话。Edge 始终为 PID 8504 / HWND 66774，Notepad++ 为 PID 4532 / HWND 984136。实际 GUI 客户端运行在专用 VM 内，通过限于 ANYREMOTE-LAB 的 Hyper-V Socket loopback 连接；主机键鼠没有用于自动实验。另有主机无界面协议工具验证实际中英文输入。
+
+| 检查 | 结果 |
+| --- | --- |
+| Edge 的 15 项状态检查 | 本机与远端发起最大化、最小化、从任务栏还原、回到普通位置尺寸，以及三轮连续切换，全部通过 |
+| 最大化内容范围 | Edge 的普通内容为 1600×1000 @192，最大化为 3840×1911 @192，逐步核对实际新帧与客户端请求一致 |
+| Notepad++ 的 15 项状态检查 | 全部通过；按实际 96 DPI 检查尺寸换算，逐步核对标准标题映射 |
+| 原生拖动 | 两个 APP 均通过普通拖动、从最大化拖回普通窗口；源窗口也恢复普通状态 |
+| 没有图像时还原 | 最小化后控制通道仍有效；原先最大化的窗口从任务栏恢复到最大化，再还原到原普通矩形 |
+| 正常断开 | 关闭 VM 客户端后，适配器不再应答私有消息；Notepad++ 原生最大化恢复 3840×1978 客户区，鼠标和修饰键均未按下 |
+
+证据目录为 `artifacts/window-state-20261002/`：`edge-final.json`、`native-frame-03.json`、`drag-v8.json`、`drag-v7.json`、`detach-01.json`。`protocol-01/report.json` 记录 1600×1000 普通 → 1800×1100 最大化 → 最小化 → 还原 → 中文输入提交；它与真实 GUI 的测试分别记录。保留的失败包括最大化边缘被错误限制、原生捕获被清理打断，以及 system-aware 消息坐标未转换；不把这些失败批次列为成功。
+
+自动实验结束后，两个原 APP 均回到原 console 的 96 DPI、原位置和客户区尺寸，PID/HWND 不变，`held_keys=[]`，最新记录见 `restoration-final.json`。全 workspace/all-targets/all-features 的 377 次测试执行通过（公共模块会在不同目标重复执行），Clippy `-D warnings`、格式检查和十个 PowerShell 脚本的语法检查通过。
+
+复用 `scripts/Test-LabWindowState.ps1` / `Test-LabWindowDrag.ps1` 可执行上述 GUI 检查。脚本要求专用 VM，核对 PID/HWND，使用原生窗口命令、真实 VM 鼠标和事件等待。`-AllowDpiScaling` 显式允许按 APP 的实际 DPI 校验尺寸，并不会略过尺寸检查。测试中的 loopback 入口只用于后台验证；主机手动试用仍使用 parent partition 连接。
+
+另加 `Test-LabRemoteCaption.ps1`：由 Edge 自己的 hit-test 确定按钮位置，向真实客户端的鼠标消息入口投递按下/抬起，客户端再通过协议和远端 `SendInput` 点击按钮；之后不再移动鼠标，核对最大化、还原、最小化和任务栏恢复。该测试不向源窗口发送最大化命令。测试客户端使用仅限专用 VM loopback 的 `--lab-loopback-input`：同一桌面上的收发两端会互相夺走焦点/捕获，该开关仅为这项输入链路测试屏蔽这种干扰；它不验证本机物理鼠标的焦点/捕获切换，也不用于主机手动试用。三轮共十五项检查通过，证据为 `caption-final.json`；随后原生状态回归的十五项检查也通过，见 `state-after-caption.json`。此前不含此隔离的 `caption-before.json` 受同桌面失焦干扰，不能作为用户问题的准确复现。
+
+手动试用结束时还发现实验 baseline fixture 的两小时任务期限已到，其窗口已消失。会话本身返回 console，但旧包装脚本因此提前退出，漏掉了其余 APP 的恢复。脚本现会完成其他 APP 的恢复，再报告该 fixture 的失败；本次 Edge 和 Notepad++ 已独立恢复并核验，随后新建了 baseline。不能把旧 fixture 的恢复列为成功。
+
+当前仍是单主窗口客户端：独立菜单、对话框的多窗口映射尚未接入。客户端外框的关闭按钮仍是断开连接并恢复会话、保留 APP；它尚未映射为关闭远端 APP。远端自绘栏中的关闭按钮仍属于 APP 自己。完整 RemoteAny 边框需要为“关闭 APP”和“断开”提供各自明确的操作，并处理关闭时的保存对话框。
+
+### 手动反馈后的失败路径修复（2026-10-03）
+
+用户截图中的比例失配还有第二条原因：首次 1600×1000 @192 请求在查询 APP 最小/最大尺寸时失败，远端已经改变 DPI，但已应用布局代际仍为 0。客户端虽然允许显示实际可用画面，却继续用失败请求的代际 1 阻止窗口状态通知。因此 APP 最大化到远端屏幕大小后，本机承载窗口仍保持普通大小，出现大幅缩放和留黑。此前只检查成功请求及已结束手势，没有覆盖这个失败分支。
+
+客户端现让像素和窗口状态使用同一套有效请求判定：已拒绝的当前请求不再阻挡后续 APP 状态，旧请求的失败也不能撤销更新的请求；旧像素仍必须满足原来的几何校验。尺寸查询的失败期限从 250ms 改为 2s，并记录 Win32 错误及耗时；收到答复立即继续，没有固定等待、轮询或延迟重试。
+
+补充的页面像素检查还复现了独立问题：Edge 被远端 Notepad++ 完全遮住时，DPI 切换后采到标题栏和绿色背景，等待 10s 仍没有输入框；显式点击抬起 Edge 后内容恢复。这与 Chromium 的遮挡处理一致，但未对 Edge 内部线程做跟踪：[Chromium 原生遮挡说明](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/docs/windows_native_window_occlusion_tracking.md)。现在仅在专用 remote IDD 模式下，首次连接和从最小化恢复时，将选定 APP 抬到前面，保留 owner 家族原有置顶标志；普通 resize 不反复改层级。这不等于解决了任意多个后台 Chromium 窗口持续渲染的问题，多窗口激活和层级同步仍需实现。
+
+验证新增了主机独立隐藏桌面：普通 GUI 客户端走 parent partition → VM 连接，不使用 `--lab-loopback-input`，也不切换用户桌面。测试向客户端鼠标入口发送按下/抬起，由协议转发到远端真实 `SendInput`；点击后不补发鼠标移动。它覆盖正常客户端代码，但仍不能替代物理鼠标的焦点/捕获手动验收。
+
+证据根目录为 `artifacts/window-debug-20261003/`：
+
+| 检查 | 证据与结果 |
+| --- | --- |
+| 重建会话后的首次连接 | `isolated-final-01/caption-report.json`：1600×1000 @192，布局请求 1 成功；源按钮最大化、还原、最小化及本机任务栏恢复共 5 项通过 |
+| 加入抬窗处理后的 GUI 回归 | `isolated-final-02/caption-report.json`：上述 5 项通过；普通和最大化分别为 1600×1000、3840×1911 |
+| 被其他 APP 遮挡后连接、DPI 往返 | `covered-before-final.json`、`dpi-content-final-02/report.json`：96→192→96→192，精确尺寸及输入框白色区域全部通过，无需额外点击 |
+| 最大化、最小化、还原后的内容与输入 | `window-content-final/report.json`：4 次页面区域检查通过；原生窗口标题 `Committed: Window controls 输入正常` 独立确认输入提交，见 `app-receipt-final.json` |
+| 普通窗口从最小化恢复后的页面 | `restore-content-final/report.json` 与 PNG：1600×1000 @192 的输入框内容恢复，无需再点击 |
+
+像素检查只验证这张已知测试页的指定白色区域，不是通用空白页识别，也不在产品路径中过滤帧。早期 `content-baseline`、`activate-baseline` 和 `content-no-agent` 使用错误取样区域，不能列为产品失败；后续 `dpi-content-final` 使用正确区域复现了上面的遮挡问题。`content-failure-after/initial.png` 保留背景空白证据，`activation-content-final` 保留点击后的恢复。测试工具失败时也会保存最后一帧。最终 workspace/all-targets/all-features 共 382 次测试执行通过，Clippy `-D warnings` 通过。
+
+自动实验结束后，两个原 APP 的 PID/HWND 不变，回到 console 的原位置、客户区和 96 DPI，所有鼠标及修饰键均释放；见 `restoration-final.json`。隐藏客户端均已关闭。新的手动试用会话单独记录在 `manual-demo-ready.json`，打开窗口前仍需与用户协调时机。
+
 ## 多窗口重叠实测（2026-10-02）
 
 多窗口需要独立图像流和窗口关系。微软 [Enhanced RemoteApp](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/ead02bce-64ef-41d6-aa06-8565956b9fe7) 明确支持取得远端被遮挡窗口的完整内容；RAIL 另行同步窗口层级和激活状态。我们的 remote IDD 会话接管不会自动提供这一整层能力，需要在自有协议中实现。
@@ -88,6 +157,51 @@ try {
 `SessionOnly` 启动原有远程会话实验而不打开宿主机 GUI，也不要求单窗口 app-host 存活；调用方必须在 finally 中恢复会话。该入口仍依赖已准备好的 provider、控制台中存活的原始 fixture 和固定实验账号。`Start-LabSessionBaseline.ps1` 保留 fixture 供连续实验，完成后应关闭其窗口并删除返回的实验任务。`Start-LabBaselineHost.ps1 -BaselineRecord $baseline.record` 可为实际协议测试启动普通用户 host；同样需要在客户端断开后清理。`Invoke-LabMultiwindowProbe.ps1 -ActivationStudy -SettingsForeground` 重跑 Settings 诊断；`-BaselineRecord $baseline.record -HideBaseline` 在当前远程会话中重跑 DPI 切换与隐藏条件。普通流程未添加周期计时器或固定等待。
 
 **当前结果是机制验证，尚未把多窗口流接入客户端。** 独立采集、重叠输入、普通系统菜单/模态框、激活及正常断开恢复已有闭合的实测证据；单窗口真实 host 也已接入激活与消息处理修正。APP 归属仍按同一 PID，不能覆盖浏览器等多进程程序。后续协议需携带窗口 ID/生命周期、owner、层级、激活确认，以及每窗独立的图像几何代际。客户端拖动只改变本机位置时，远端仅为输入调整层级，并在所属虚拟屏内安排窗口；模态弹窗优先激活且禁止向禁用 owner 注入。第三方框架、自绘菜单、透明阴影、跨客户端 DPI、异常终止恢复和 Windows 10/其他构建属于后续兼容性及集成验收范围，不能从这组 fixture 推断全部可用。
+
+## 第三方 APP 补测与客户端外框（2026-10-02）
+
+本轮使用 Windows 11 Pro build 26300 中的 Notepad++ 8.9.8.1 portable x64 和 Edge 152.0.4191.66。Notepad++ 来自[官方 release](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.8.1)，ZIP SHA-256 为 `beddf5548e75c97930d1575ba1c7d113e6e2b33d0a200310e734ca08e225f414`，已与官方资产 digest 核对。应用使用独立实验目录/浏览器 profile，不修改宿主机应用配置。Edge 使用本地测试页面，未测试公网浏览和真实账户登录。
+
+输入由 `examples/app_compat_client.rs` 通过实际 Hyper-V Socket 协议发往 app-host，再由 SendInput 注入。管理通道只负责准备、读取证据和清理。探针保存 ACK 和图像，APP 收到输入另用文件内容或窗口标题/像素确认；截图等待采集开始时间晚于最后一次输入确认，避免把输入前排队的画面当结果。
+
+| 应用 / 行为 | 结果与边界 |
+| --- | --- |
+| Notepad++ 点击、Ctrl+A、Unicode、Enter、Ctrl+S | 保存的 UTF-8 文件逐字节匹配两行中英文输入，WGC 显示完整文字；自动测试未操作真实 IME 候选框 |
+| Notepad++ Ctrl+O | 原生 Open 对话框出现，owner 被禁用，Ctrl 松开后无持键残留；主窗口流上的 Escape 被拒绝。独立对话框尚未自动接入客户端，实验通过管理通道关闭它作清理 |
+| Notepad++ 菜单 | 原生菜单属于非客户区，当前客户区图像没有包含它；需要后续扩展采集范围和坐标语义 |
+| Notepad++ DPI | 窗口报告 system-aware，remote IDD 切到 144/192 后 GetDpiForWindow 仍为 96。现有 DIP 换算使显示偏大，尚未解决；不能把字体变大称为 per-monitor 原生 DPI 适配。手工试用先固定 100% |
+| Edge 输入与页面动作 | 点击、Ctrl+A、中英文 Unicode、Tab、Enter 成功；页面实际提交的文字进入标题和状态区，背景颜色变化与截图相符 |
+| Edge 新窗口 | window.open 创建独立 HWND，与主窗口同 PID，但 Win32 owner=0；不能仅沿 owner 链发现所有应用窗口。本轮观察到新窗口，尚未在客户端自动展示 |
+| Edge DPI 与大小 | 修正非客户区测量后，同一 PID/HWND 在 144 DPI 精确取得 1200×750，在 192 DPI 精确取得 1600×1000；检查同时要求 DPI、实际像素尺寸和新采集代际满足条件 |
+| 断开恢复 | 两个应用都保持原 PID/HWND，回到控制台后恢复原 96 DPI、外框及客户区尺寸；会话配置与基准窗口恢复通过 |
+
+Edge 补测发现 `AdjustWindowRectExForDpi` 会按窗口样式加入标准标题栏，但 Chromium 的 `WM_NCCALCSIZE` 有自己的客户区，导致请求 1600×1000 却得到 1600×1058。`window_placement::outer_for_client` 已改为测量真实外框与客户区的差值；DPI 切换可能在 SetWindowPos 内改变边距，因此最多做一次立即校正。没有周期重试；APP 最小尺寸、工作区和上限仍然约束结果。原生 fixture 的视口回归也通过。
+
+客户端现在支持 `--frameless`，也可点击状态区右侧的 **Hide frame / Show frame**。它只控制客户端自己的标题栏和外框。普通窗口切换时保持内容区的屏幕位置与尺寸；隐藏后可拖动底部状态区，恢复外框后可使用标准调整大小与关闭按钮。没有占用 F11 等远端快捷键。VM 中的实际 GUI 检查确认鼠标悬停不切换、点击隐藏/恢复、内容矩形保持以及状态区 HTCAPTION 命中，测试窗口已关闭。
+
+证据位于 `artifacts/third-party-20261002/`：
+
+- `notepad-console-02/` 与 `notepad-file-verified.json`：完整图像与文件字节。
+- `notepad-open-dialog/`、`notepad-dialog-observation.json`、`notepad-disabled-owner/`：真实模态窗口与拒绝输入。
+- `edge-console-01/`、`edge-commit-observation.json`、`edge-popup-observation.json`：Chromium 输入和独立 HWND。
+- `remote-dpi-observation.json`：Notepad++ awareness=1、Edge awareness=2 的对照。
+- `edge-remote-final/`：修正后真实 144/192 DPI 和精确客户区尺寸；此前失败与约束尺寸的对照仍保留。
+- `client-frame-ui.json`：实际客户端外框切换验证。
+- `session-restoration.json`、`app-restoration.json`：会话和两个第三方 APP 的恢复。
+
+`Invoke-LabInteractiveTask.ps1` 使用普通用户交互任务和文件事件，不操作宿主机桌面；结果采用 UTF-8 文件的 base64，避免 Windows PowerShell 管理通道把中文替换为问号。任务执行临时脚本文件，避免多个窗口记录超过 Windows 命令行长度限制。`Start-LabSelectedAppHost.ps1` 以明确的 PID/HWND/可执行文件路径启动 host。`Start-LabThirdPartyDemo.ps1` 准备已运行应用的实验会话，`Show-LabThirdPartyClient.ps1` 打开宿主机客户端；后者会创建基于进程退出事件的 watcher，关闭客户端后恢复会话与应用。宿主机 GUI 展示仍需协调用户操作时机。
+
+最终工作区执行了 355 项测试，Clippy（warnings 为错误）、Rust 格式检查及 7 个新增 PowerShell 脚本的语法检查均通过。`index.json` 汇总本轮证据与试用记录。
+
+### 试用中发现的最大化问题
+
+用户点击 Edge 自绘标题栏的最大化按钮后，远端客户区扩大到 3840×2064，超过原型的 2048 单边和 16 MiB BGRA 帧上限。几何信息已切到新尺寸，但图像被拒绝，因此新帧屏障持续阻止输入。后续无图像的状态更新还会错误显示 streaming。
+
+已将窗口适配和传输统一到共享的 4096 单边、64 MiB 帧上限，并将实验协议升到 v14，要求主机和客户端一起更新。超过上限仍会在分配前被拒绝；状态会显示尺寸限制或等待新画面。没有增加计时器，也没有自动取消 APP 的最大化。
+
+`artifacts/maximize-20261002/edge-01/report.json` 记录了实际协议点击 Edge 的最大化按钮、3840×2064/192 DPI 采集、中英文输入并提交、点击还原按钮、1600×1000 下继续输入，以及 3800×1900 大视口请求。截图确认页面收到两次输入，恢复后原 PID/HWND 不变。断开后两个 APP 的窗口恢复通过，未残留鼠标或修饰键。362 项测试、Clippy 和格式检查通过，包括 4K 帧与后续帧的边界、2048 以外的输入坐标和超限拒绝。
+
+本轮修复的是最大化导致画面与输入失效。远端最大化仍按远端显示器工作区生效，再由客户端适配显示；尚未将远端最小化/最大化与本地承载窗口状态联动。超过 4096 单边的画面也仍不在当前原型支持范围内。
 
 ## 无边框窗口与拖动预研（2026-10-02）
 

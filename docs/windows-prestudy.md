@@ -415,6 +415,20 @@ VM 已于 **10:19:12 UTC 确认状态为 Saved**，释放 4 GiB 运行内存并�
 
 当前仍有明确边界：基线由本地字体度量估算；字体缺失或应用不提供格式时只能近似；组词层按单行裁切，不负责远端正文的换行与后续文字重排，也尚未覆盖复杂脚本的完整 shaping。Ctrl/Shift 编辑快捷键尚未包含在 v4，继续按用户反馈处理。
 
+### Edge 输入法位置补测（2026-10-03）
+
+用户确认窗口最大化、最小化、还原正常后，报告反复点击输入框时，拼音与候选栏出现在不同位置。截图中的插入光标位于正文行尾，但客户端状态为 `caret=null`，组合锚点为 `(624,457)`。源码确认这是旧回退逻辑使用了最后一次点击坐标。点击空白处与文字实际插入位置并不相同；这一原因不依赖用户是否通过 RDP 使用主机。本轮没有修改 RDP 或主机显示设置。
+
+同一 Edge 窗口的 `GetGUIThreadInfo` 不提供原生 caret HWND，但 `AccessibleObjectFromWindow(OBJID_CARET)` 返回可见的 MSAA caret。独立探针读取物理屏幕矩形 `(640,244,1,58)`，减去 APP 客户区原点 `(70,28)` 后为 `(570,216,1,58)`，与行尾一致。[IAccessible::accLocation 的物理坐标约定](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-acclocation) · [Chromium caret 实现](https://chromium.googlesource.com/chromium/src/+/c3772d7f288270cfb7ae671aa773f1fe68fed93a/ui/accessibility/platform/ax_system_caret_win.cc)
+
+现在保留原生 caret 读取，并在已有辅助功能工作线程中补充 MSAA 路径。查询与结果应用校验焦点、选定窗口身份、物理客户区、DPI 和请求代际；隐藏、越界及过期结果不会作为新位置。字体查询失败不影响独立读取到的 caret。客户端移除了点击坐标回退；组合期间暂时缺少元数据时，保留已知位置和字体，新的有效 caret 仍会更新位置，以支持一次组合内提交后继续组词。布局改变、失焦、取消和结束会清除组合缓存。候选栏继续由本机输入法显示，没有新增计时器或轮询。
+
+UIA 字体校验还修正了 Chromium 的窗口结构差异：它的原生焦点在顶层 HWND，而 UIA 文本元素由该窗口的 `Chrome_RenderWidgetHostHWND` 子窗口承载。现在核验该 HWND 属于选定 APP，而非要求二者完全相同；仍拒绝其他 APP 或其他顶层窗口。实测得到 Segoe UI 的 22/33/44 像素 EM，分别对应 96/144/192 DPI。
+
+证据在 `artifacts/ime-caret-20261003/`。`caret-before.json` 为独立接口读取；`caret-second/report.json` 验证三处点击及 Home/End；`dpi-first/report.json` 验证三个 DPI 的真实 caret 与字体；`gui-complete/ime-report.json` 的 11 项检查覆盖普通/最大化/还原下的三个点击位置，以及组合期间新的行首/行尾位置继续更新。GUI 自动检查在主机隐藏桌面运行，不切换用户桌面，使用合成的组合开始/结束通知，未自动操作用户的系统候选栏。因此真实 IME 组词、候选栏最终外观及 RDP 重连后动态 DPI 变化仍需手动确认。全量 383 次测试执行通过；组合缓存最终调整后另通过客户端 75 项测试及 Clippy。正常断连、原窗口与 DPI 恢复见 `restoration.json`。
+
+缺少原生和 MSAA caret 的 APP 仍只有固定位置回退，状态明确记录 `fallback_no_caret`；这不是任意自绘输入控件的兼容性承诺。首轮探针错误假定点击文本左下方也一定把光标移到行尾，实际 Edge 按横坐标定位到行内；首轮 GUI 检查又把最大化后的标题栏高度当成普通高度。保留这两次失败记录，修正断言后验证实际位置，未修改 APP 行为来满足错误预期。
+
 ## 原始键盘事件与状态管理（v6，2026-10-01）
 
 用户要求尽量保留原始输入，提高通用性。GUI 的键盘主路径改为转发窗口收到的 `WM_KEYDOWN/UP`、`WM_SYSKEYDOWN/UP` 信息：扫描码、E0 扩展位、左右修饰键、虚拟键、初次/重复按下和重复次数。远端优先使用 `KEYEVENTF_SCANCODE`，由 Windows 和目标 APP 解释组合。普通物理按键不再同时发送 `WM_CHAR` 文本；本机 IME 仍保留候选栏和组词，提交后发送 Unicode。这里的原始信息指窗口键盘事件，尚不是 Raw Input/HID 设备数据；Pause 的 E1 序列在窗口消息里不完整，采用明确的 VK 回退。[窗口按键信息](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown)、[扫描码注入](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-keybdinput)
