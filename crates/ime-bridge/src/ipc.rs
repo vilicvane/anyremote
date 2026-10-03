@@ -172,7 +172,22 @@ impl Mapping {
         Ok(())
     }
     pub fn wait(&self) -> Result<Reply> {
-        if unsafe { WaitForSingleObject(self.event, 3000) } != WAIT_OBJECT_0 {
+        self.wait_or_stop(None)
+    }
+    pub fn wait_or_stop(&self, stop: Option<HANDLE>) -> Result<Reply> {
+        let result = unsafe {
+            if let Some(stop) = stop {
+                WaitForMultipleObjects(&[stop, self.event], false, 3000)
+            } else {
+                WaitForSingleObject(self.event, 3000)
+            }
+        };
+        let completed = if stop.is_some() {
+            WAIT_EVENT(WAIT_OBJECT_0.0 + 1)
+        } else {
+            WAIT_OBJECT_0
+        };
+        if result != completed {
             self.cancel();
             anyhow::bail!("IME edit deadline elapsed; result is unknown, do not retry text");
         }
@@ -216,6 +231,28 @@ mod tests {
         )
         .unwrap();
         (name, map)
+    }
+    #[test]
+    fn snapshot_shutdown_cancels_pending_and_completed_reads() {
+        let (_name, pending) = request();
+        let stop = unsafe { CreateEventW(None, true, true, None).unwrap() };
+        assert!(pending.wait_or_stop(Some(stop)).is_err());
+        assert!(pending.cancelled());
+        let (_name, completed) = request();
+        completed
+            .write(&Reply {
+                accepted: true,
+                detail: "snapshot".into(),
+                context: Context::default(),
+            })
+            .unwrap();
+        // Shutdown wins even when completion is already signaled, so a disposed
+        // connection cannot publish late context or wait for another edit grant.
+        assert!(completed.wait_or_stop(Some(stop)).is_err());
+        assert!(completed.cancelled());
+        unsafe {
+            CloseHandle(stop).unwrap();
+        }
     }
     #[test]
     fn mappings_validate_identity_collision_and_completion() {

@@ -9,10 +9,11 @@ $exe=$run.client_binary
 if(-not $exe -or (Get-FileHash -LiteralPath $exe).Hash -cne $run.client_sha256){throw 'Prepare a new demo with its matching, verified client binary'}
 $out=Join-Path (Split-Path $Record) 'client'
 if(Test-Path $out){throw 'Client output exists; prepare a new demo run'}
-$args=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',('"'+(Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt')+'"'),'--out',('"'+$out+'"'),'--window-title',('"AnyRemote - '+$run.title+'"'))
+$args=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',(Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt'),'--out',$out,'--window-title',('AnyRemote - '+$run.title))
 if($run.content_scale_percent){$args+=@('--content-scale-percent',[string]$run.content_scale_percent)}
 if($Frameless){$args+='--frameless'}
-$client=Start-Process $exe -ArgumentList $args -WindowStyle Normal -PassThru
+. "$PSScriptRoot/LabClientLauncher.ps1"
+$client=Get-Process -Id ([LabClientLauncher]::Start($exe,$args,$repo))
 $run|Add-Member client_pid $client.Id
 $run|Add-Member client_start_ticks $client.StartTime.ToUniversalTime().Ticks
 $run|ConvertTo-Json -Depth 14|Set-Content $Record

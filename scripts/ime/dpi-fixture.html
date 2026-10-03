@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>AnyRemote DPI IME test</title>
+<style>body{margin:24px;font:20px 'Segoe UI';background:#eef6ff}textarea{box-sizing:border-box;width:100%;height:140px;font:24px 'Segoe UI'}</style>
+<h2>AnyRemote DPI and IME validation</h2><textarea id="plain" autofocus></textarea>
+<script>
+const field=document.getElementById('plain');let serial=0,composing=false,lastUpdate='';
+function report(){requestAnimationFrame(()=>{const s={serial:++serial,active:document.activeElement.id,text:field.value,composing,lastUpdate,dpr:devicePixelRatio,font:getComputedStyle(field).font,start:field.selectionStart,end:field.selectionEnd};document.title='AnyRemoteDpi:'+btoa(unescape(encodeURIComponent(JSON.stringify(s))))})}
+document.addEventListener('compositionstart',()=>{composing=true;report()});
+document.addEventListener('compositionupdate',e=>{lastUpdate=e.data;report()});
+document.addEventListener('compositionend',()=>{composing=false;report()});
+document.addEventListener('input',report);document.addEventListener('selectionchange',report);window.addEventListener('resize',report);
+document.addEventListener('keydown',e=>{if(e.key==='F8'){e.preventDefault();field.value='';field.focus();lastUpdate='';report()}if(e.key==='F9'){e.preventDefault();field.style.font='italic 17px Georgia';report()}});
+report();
+</script>

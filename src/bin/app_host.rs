@@ -2230,10 +2230,12 @@ impl Host {
                     self.requests += 1;
                     inputs_processed |= had_events;
                 }
-                if (events & (host_events::IME | CONTEXT) != 0 || inputs_processed)
+                if (events & (host_events::IME | CONTEXT) != 0
+                    || inputs_processed
+                    || geometry_changed)
                     && let Some(ime) = &mut self.ime
                 {
-                    ime.refresh();
+                    ime.refresh(events & CONTEXT != 0 || inputs_processed || geometry_changed);
                 }
                 let auxiliary_frames = self.surfaces.take_frames();
                 let auxiliary_changed = !auxiliary_frames.is_empty();

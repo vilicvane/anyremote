@@ -41,6 +41,10 @@ Windows 的输入配置文件需要关联 LANGID，因此注册器为已安装�
 
 整个新增运行路径没有采样定时器或周期轮询。内核事件、窗口消息和条件变量驱动工作；3 秒 IPC 故障期限用于终止无响应请求，不用于输入节奏。测试脚本同样使用事件与有界故障等待。
 
+上下文快照由独立工作线程等待 TSF 读锁，完成后通过事件发布到 host。鼠标按下、窗口恢复等阶段，Chromium 可能延后授予读锁；host 不再为这类读取阻塞后续鼠标抬起、按键或画面更新。请求合并且最多一个读取在途；本机代次会丢弃编辑或焦点变化前的迟到结果，快照完成本身不会触发下一次读取。窗口尺寸和焦点事件继续触发更新。
+
+Windows 可能在会话切换后保留已选中的通用 TIP。接入时允许复用没有 composition、没有控制器租约的服务；新连接分配新的上下文代次并重置事务编号。断开恢复原来的输入配置，即使原配置也是该 TIP。不能仅凭“已选中该输入法”就判定存在另一个控制器。
+
 ## 能力回退
 
 | 场景 | 当前行为 |
@@ -78,12 +82,24 @@ RichEdit 还暴露出 CRLF 写入后 composition 范围收缩的问题。适配�
 
 原用户 Edge 进程仍缓存了最早一版实验 TIP DLL，无法在同一进程中直接替换 COM 实现。本轮保留原进程与标签页，使用独立测试配置启动新的完整浏览器。正式安装更新需要处理已加载 DLL 的应用生命周期，不能假定修改注册路径后旧进程立即采用新版。
 
+### DPI、窗口管理与输入法联合验证
+
+第三方演示入口现在同时启用自有会话/远程显示适配和通用 TIP，使用同一组 release 二进制。`Start-LabThirdPartyDemo.ps1` 明确要求 `-ImeAgentDll`，不再分别准备只有窗口适配或只有输入法的演示。客户端仍按实际 DPI 请求远端布局，远端原生窗口重排后采集。
+
+在同一条客户端→host→TIP→完整 Edge 链路上，`scripts/ime/Test-CombinedDpi.ps1` 的 10 项用例全部通过：96/144/192 DPI 原生组词和提交、DPI 变化取消未提交内容、窗口缩放取消、最大化/还原/最小化/还原，以及恢复后继续提交。光标与客户端候选定位锚点在对应物理像素下相差不超过 2px；APP 自有页面的 DOM composition 事件和最终正文独立确认写入，输入拒绝和丢弃均为 0。证据：`artifacts/ime-dpi-20261003/combined-matrix14.json`。
+
+另测组词期间关闭客户端、同一浏览器进程重连：未提交内容被清理，24 个 UTF-16 单元的已提交正文保留；重连后继续提交得到预期的 28 单元正文，零拒绝/丢弃。证据：`reconnect-final28.json`。结束会话后，原演示浏览器回到控制台的 96 DPI、800×500 客户区和原位置，鼠标及修饰键均释放，见 `app-restoration.json` 和 `session-restoration.json`。工作区 Rust tests 增至 205 项，Clippy 无警告。
+
+自动测试在隐藏宿主桌面合成 `WM_DPICHANGED`，实际验证了远端原生 DPI、浏览器 DPR 和窗口重排；它不等于宿主物理跨屏或宿主 RDP 断开重连测试。早期会话建立曾在 Windows 连接阶段失败，发生在 APP host/TIP 接入前；移除 TIP 后一次成功、重新安装后也成功，因此不能据此归因于 TIP。保留相关失败日志，尚未确定这次会话启动失败的根因。
+
+最后从恢复后的控制台状态使用统一入口重新建立会话，保持 TIP 安装，成功接入新的完整 Edge。客户端和远端均为 192 DPI，原生组词与取消正常，零拒绝/丢弃，见 `unified-start28.json`、`unified-client28.json`。旧的两个用户浏览器进程保留。
+
 ## 尚未覆盖的边界
 
 - 任意选中文字的再转换：IMR_RECONVERTSTRING/IMR_CONFIRMRECONVERTSTRING 明确返回不支持。需要带文档 revision 的选区协议，不能把旧缓存直接写回。
 - 客户端是 IMM 接口接入，尚未实现完整 TSF text store；本轮实测不能代表所有第三方输入法、手写、语音或触摸键盘。
 - 尚未验证 x86/ARM64、提权 APP、安全桌面、锁屏期间的 TSF 编辑，以及 Office、Electron、自绘编辑器和跨 UI 线程子窗口的完整兼容性。当前桥接要求进程位数匹配；不同 UI 线程需要独立上下文适配。
-- 本轮字体与光标位置实测在 96 DPI 控制台环境完成。现有 DPI/窗口几何管理继续参与映射，但本轮不能替代带活跃 composition 的跨显示器 DPI 和 RDP 重连实测。
+- 已覆盖自有远程会话内的 96/144/192 DPI 与活跃 composition 联动；仍需验证宿主物理跨屏和宿主 RDP 重连，尤其输入法自身候选窗口在系统切换后的布局。
 - 桥接 hook 与注册器目前仅允许专用实验 VM；安装失败回滚、签名、按用户安装及正式产品卸载器尚不属于这套实验安装工具。
 
 ## 代码与使用
@@ -97,6 +113,9 @@ anyremote-ime-lab.exe install --dll C:\AnyRemoteLab\ime\anyremote_ime_bridge.dll
 anyremote-ime-lab.exe uninstall
 # APP host 增加参数；客户端无需安装代理输入法。
 anyremote-app-host.exe <既有参数> --ime-agent-dll C:\AnyRemoteLab\ime\anyremote_ime_bridge.dll
+# 同时启用 DPI/窗口适配与 TIP 的完整浏览器演示：
+./scripts/Start-LabThirdPartyDemo.ps1 -ApplicationRecord <APP记录.json> -ImeAgentDll C:\AnyRemoteLab\ime\anyremote_ime_bridge.dll -Title 'Edge Browser'
+./scripts/Show-LabThirdPartyClient.ps1 -Record <返回的run.json>
 ```
 
 详细复现方法见 scripts/ime/README.md。既有只读探针仍保留在 crates/tsf-probe/；新通路不会把只读探针的偶然快照当作编辑授权。

@@ -30,6 +30,24 @@ pub struct Bridge {
     gone: HANDLE,
     attached: bool,
 }
+// A read-only IPC endpoint contains no COM pointer or owned hook. The Bridge
+// lease must outlive its worker; snapshot requests cannot modify APP text.
+pub struct SnapshotReader {
+    hwnd: usize,
+    pid: u32,
+    tid: u32,
+}
+impl SnapshotReader {
+    pub fn read(&self, stop: HANDLE) -> Result<Reply> {
+        command(
+            HWND(self.hwnd as *mut _),
+            self.pid,
+            self.tid,
+            Command::Invoke(Operation::Snapshot),
+            Some(stop),
+        )
+    }
+}
 impl Bridge {
     pub fn attach(hwnd: HWND, pid: u32, dll: &Path) -> Result<Self> {
         unsafe {
@@ -111,41 +129,19 @@ impl Bridge {
     pub fn notice(&self) -> HANDLE {
         self.notice
     }
+    pub fn snapshot_reader(&self) -> SnapshotReader {
+        SnapshotReader {
+            hwnd: self.hwnd.0 as usize,
+            pid: self.pid,
+            tid: self.tid,
+        }
+    }
     pub fn invoke(&self, op: Operation) -> Result<Reply> {
         op.validate()?;
         self.command(Command::Invoke(op))
     }
     fn command(&self, cmd: Command) -> Result<Reply> {
-        let nonce = nonce();
-        let map = Mapping::create(
-            &Mapping::name(std::process::id(), nonce),
-            self.pid,
-            self.tid,
-            &cmd,
-        )?;
-        let mut pid = 0;
-        ensure!(
-            unsafe { GetWindowThreadProcessId(self.hwnd, Some(&mut pid)) } == self.tid
-                && pid == self.pid,
-            "IME window expired"
-        );
-        if unsafe {
-            SendMessageTimeoutW(
-                self.hwnd,
-                message(),
-                WPARAM(std::process::id() as usize),
-                LPARAM(nonce as isize),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                3000,
-                None,
-            )
-        }
-        .0 == 0
-        {
-            map.cancel();
-            anyhow::bail!("IME dispatcher timeout; do not retry text");
-        }
-        map.wait()
+        command(self.hwnd, self.pid, self.tid, cmd, None)
     }
     pub fn detach(&mut self) -> Result<Reply> {
         let reply = self.command(Command::Detach)?;
@@ -154,6 +150,32 @@ impl Bridge {
         }
         Ok(reply)
     }
+}
+fn command(hwnd: HWND, pid: u32, tid: u32, cmd: Command, stop: Option<HANDLE>) -> Result<Reply> {
+    let nonce = nonce();
+    let map = Mapping::create(&Mapping::name(std::process::id(), nonce), pid, tid, &cmd)?;
+    let mut actual = 0;
+    ensure!(
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut actual)) } == tid && actual == pid,
+        "IME window expired"
+    );
+    if unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            message(),
+            WPARAM(std::process::id() as usize),
+            LPARAM(nonce as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            3000,
+            None,
+        )
+    }
+    .0 == 0
+    {
+        map.cancel();
+        anyhow::bail!("IME dispatcher timeout; do not retry text");
+    }
+    map.wait_or_stop(stop)
 }
 fn create_event(name: &str, manual: bool) -> Result<HANDLE> {
     unsafe {

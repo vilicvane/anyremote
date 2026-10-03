@@ -1071,10 +1071,16 @@ fn attach(hwnd: HWND, owner: u32, notice: &str) -> anyhow::Result<Context> {
                 CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
             let mut previous = TF_INPUTPROCESSORPROFILE::default();
             profiles.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut previous)?;
-            anyhow::ensure!(
-                previous.clsid != CLSID,
-                "proxy was already active without this controller"
-            );
+            // Windows can keep this profile selected after a session transition
+            // or select it before a controller attaches. Profile selection is
+            // not an ownership lease. Reuse an idle service and restore that
+            // same selection on detach, while refusing any unowned composition.
+            if previous.clsid == CLSID {
+                anyhow::ensure!(
+                    active().map_or(true, |state| state.composition.borrow().is_none()),
+                    "selected proxy still has an unowned composition"
+                );
+            }
             let process = OpenProcess(PROCESS_SYNCHRONIZE, false, owner)?;
             let gone = match OpenEventW(
                 SYNCHRONIZATION_SYNCHRONIZE,
@@ -1135,6 +1141,12 @@ fn attach(hwnd: HWND, owner: u32, notice: &str) -> anyhow::Result<Context> {
             OWNER.with(|o| *o.borrow_mut() = Some(lease));
             activate_owned_proxy()?;
             let s = active()?;
+            // A selected TIP can outlive its connection. The next connection
+            // has its own transaction IDs; retire the old context and counters
+            // even when Windows reuses this service object without Activate.
+            s.epoch.set(next_epoch());
+            s.revision.set(0);
+            *s.transaction.borrow_mut() = Transactions::default();
             Ok(s.base())
         })();
         if result.is_err() {

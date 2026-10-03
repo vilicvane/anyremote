@@ -49,3 +49,17 @@ VM 需要微软拼音、日文 IME、韩文 IME 和对应 Language.Basic 组件�
 本轮还覆盖了客户端崩溃后清理、重连、中日韩真实事件重放，以及组词期间最小化/还原。结果索引见 `validation-summary.json`，完整本地证据位于仓库的 `artifacts/ime-native-20261003/`。
 
 结束后关闭只属于本轮的录制器和测试 APP，恢复 VM 用户语言列表，检查修饰键/鼠标全部释放。保留用户原来的完整 Edge 进程和标签页。实验 TIP 可通过 `anyremote-ime-lab.exe uninstall` 卸载；宿主客户端不需要安装它。
+
+## DPI 与窗口状态组合
+
+统一演示使用 `Start-LabThirdPartyDemo.ps1 -ApplicationRecord <记录> -ImeAgentDll <VM DLL>`，默认取 `target/release`，同时启动自有远程会话、远程显示布局和 TIP。`Show-LabThirdPartyClient.ps1 -Record <run.json>` 不抢占宿主焦点；用户关闭客户端后，既有 watcher 恢复会话、APP 窗口尺寸和 DPI。必须使用与 APP 已加载版本一致的 DLL；更新注册后应新建专用测试进程，保留用户原浏览器。
+
+把 `dpi-fixture.html` 复制到 VM，用独立 Edge profile 打开并保存 PID、HWND。连接启用了远程显示和 TIP 的 host；宿主测试客户端放在 `AnyRemoteValidation-` 隐藏桌面，并开启 `--enable-diagnostic-commit`。待页面空文本框获得焦点后运行：
+
+```powershell
+./scripts/ime/Test-CombinedDpi.ps1 -ClientLaunch <隐藏客户端launch.json> -ApplicationRecord <APP记录.json> -Out <新的结果.json>
+```
+
+测试合成客户端 DPI 消息，检查远端实际 DPI 和浏览器 DPR，不修改宿主显示器。页面只包含自有测试文字，以紧凑窗口标题报告 DOM 状态。10 项覆盖组词、提交、缩放、最小化、最大化和还原；还原后的原始 End 键会收起连续快速点击形成的原生双击选区。等待均由诊断文件事件驱动，只有失败期限。
+
+最新组合证据位于 `artifacts/ime-dpi-20261003/`：`combined-matrix14.json`（10 项）、`reconnect-final28.json`（同 APP 重连继续输入）、`app-restoration.json` 和 `session-restoration.json`（断开恢复）。这个测试驱动注入的是客户端真实事务入口，系统中日韩 IME 的按键转换覆盖仍由前面的本机系统输入法用例提供。
