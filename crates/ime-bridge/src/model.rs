@@ -143,6 +143,18 @@ pub enum Operation {
     },
 }
 impl Operation {
+    pub fn diagnostic(&self) -> serde_json::Value {
+        let mut value = serde_json::json!(self);
+        if let Self::Update { preedit, .. } = self {
+            value["preedit"].as_object_mut().unwrap().remove("text");
+            value["preedit"]["utf16_units"] = serde_json::json!(preedit.text.len());
+        }
+        if let Self::Commit { text, .. } = self {
+            value.as_object_mut().unwrap().remove("text");
+            value["utf16_units"] = serde_json::json!(text.len());
+        }
+        value
+    }
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Snapshot => {}
@@ -198,6 +210,17 @@ pub struct Context {
     pub terminal: Option<Terminal>,
 }
 impl Context {
+    pub fn diagnostic(&self) -> serde_json::Value {
+        let mut value = serde_json::json!(self);
+        value["surrounding"] = self
+            .surrounding
+            .as_ref()
+            .map_or(serde_json::Value::Null, |text| {
+                serde_json::json!({"utf16_units":text.text.len(),
+                "selection":text.selection,"composition":text.composition})
+            });
+        value
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.detail.len() <= 4096 && self.input_scopes.len() <= 128,
@@ -320,6 +343,32 @@ impl Transactions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_projection_removes_text_without_mutating_wire_data() {
+        let preedit = Preedit {
+            text: vec![65, 66],
+            cursor: 2,
+            attributes: vec![0, 0],
+        };
+        let update = Operation::Update {
+            composition: 1,
+            serial: 1,
+            preedit,
+        };
+        assert!(update.diagnostic()["preedit"].get("text").is_none());
+        assert_eq!(update.diagnostic()["preedit"]["utf16_units"], 2);
+        assert_eq!(
+            serde_json::to_value(&update).unwrap()["preedit"]["text"][0],
+            65
+        );
+        let commit = Operation::Commit {
+            composition: 1,
+            serial: 2,
+            text: vec![65, 66],
+        };
+        assert!(commit.diagnostic().get("text").is_none());
+        assert_eq!(commit.diagnostic()["utf16_units"], 2);
+    }
     #[test]
     fn editor_newline_normalization_preserves_caret_and_attributes() {
         let p = Preedit {

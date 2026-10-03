@@ -88,6 +88,16 @@ use remote_wire::{
 use source_geometry::{CaptureGeometry, NativeGeometry};
 use text_style::TextStyleReader;
 
+fn input_diagnostic(event: &InputEvent) -> serde_json::Value {
+    let mut metadata = json!(event);
+    match event {
+        InputEvent::Ime { operation } => metadata["operation"] = operation.diagnostic(),
+        InputEvent::Surface { event, .. } => metadata["event"] = input_diagnostic(event),
+        _ => {}
+    }
+    metadata
+}
+
 #[derive(Parser)]
 struct Arguments {
     #[arg(long)]
@@ -1456,12 +1466,15 @@ impl ConnectionIo {
                             &message.pixels,
                             compress,
                         )?;
+                        let mut metadata = json!(message.response);
+                        metadata["ime"] = message.response.ime.as_ref()
+                            .map_or(serde_json::Value::Null, |context| context.diagnostic());
                         AsyncLog::send(
                             &logs,
                             origin,
                             "response",
                             json!({
-                                "response":message.response,
+                                "response":metadata,
                                 "write_completed_us":elapsed_us(origin),
                                 "pixel_bytes":stats.raw_bytes,"wire_bytes":stats.wire_bytes,"encode_us":stats.encode_us,"compressed":stats.compressed,
                             }),
@@ -2167,7 +2180,7 @@ impl Host {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v17"}),
+                json!({"protocol":"event-driven v18"}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();
@@ -2856,7 +2869,7 @@ impl Host {
                     log(
                         &mut self.log,
                         "input_rejected",
-                        json!({"event":event,"error":detail,"cleanup_error":cleanup.err().map(|error|format!("{error:#}"))}),
+                        json!({"event":input_diagnostic(event),"error":detail,"cleanup_error":cleanup.err().map(|error|format!("{error:#}"))}),
                     )?;
                     input_results.push(InputResult {
                         accepted: false,

@@ -93,9 +93,10 @@
     "real CJK event replay, exact DOM text, zero input rejected/dropped",
     "minimize/restore cancels preedit",
     "client selection fallback cancellation/commit, exact DOM text",
-    "latest DLL/client native commit and disconnect cleanup"
+    "latest DLL/client native commit and disconnect cleanup",
+    "full browser native composition, commit/cancel and reconnect with redacted client metadata"
   ],
-  "unit_tests": 203,
+  "unit_tests": 204,
   "clippy": "workspace all targets, -D warnings",
   "format": "cargo fmt --all --check",
   "tested_vm_dll_sha256": "C581470155009974E33FB6D3DB15AFAFED339FB25827233C464DFAA02473F7D6",

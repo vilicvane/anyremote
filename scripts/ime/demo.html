@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AnyRemote 输入测试</title>
+<style>
+body{margin:24px;font:16px "Segoe UI",sans-serif;background:#f4f7fa;color:#18232e}
+h1{font-size:24px}label{display:block;margin:18px 0 8px}textarea,[contenteditable]{box-sizing:border-box;width:100%;min-height:100px;padding:12px;border:1px solid #aab5bf;border-radius:6px;background:white;font:20px "Segoe UI",sans-serif}
+#large{font:italic 30px Georgia,serif}button{margin-top:16px;padding:8px 20px}
+</style>
+<h1>输入测试</h1>
+<p>可以在标签页、地址栏和下列文本框中试输入法。</p>
+<label for="plain">普通文字</label><textarea id="plain" autofocus placeholder="中文、日本語、한국어、emoji…"></textarea>
+<label for="large">较大字号与斜体</label><textarea id="large"></textarea>
+<label for="rich">富文本与选区替换</label><div id="rich" contenteditable><b>粗体 Bold</b> · <i>斜体 Italic</i> · 普通文字</div>
+<button id="clear">清空普通文字</button>
+<script>
+let composing=false;
+function report(e){const text=e.target.value??e.target.textContent;document.title=`AnyRemote 输入测试 · ${composing?'组词中':'已提交'} · ${text.length} UTF-16`;}
+document.addEventListener('compositionstart',e=>{composing=true;report(e)});
+document.addEventListener('compositionend',e=>{composing=false;report(e)});
+document.addEventListener('input',report);
+document.getElementById('clear').onclick=()=>{const e=document.getElementById('plain');e.value='';e.focus();report({target:e})};
+</script>

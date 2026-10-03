@@ -944,19 +944,8 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     let shared = &snapshot.shared;
     let running = snapshot.running;
     let frame = snapshot.frame.as_ref();
-    let ime = shared.ime.as_ref().map(|context| {
-        let mut metadata = json!(context);
-        // The synchronous IME cache needs nearby text, but diagnostics do not.
-        metadata["surrounding"] =
-            context
-                .surrounding
-                .as_ref()
-                .map_or(serde_json::Value::Null, |text| {
-                    json!({"utf16_units":text.text.len(),"selection":text.selection,
-                "composition":text.composition})
-                });
-        metadata
-    });
+    // The synchronous IME cache needs nearby text, but diagnostics do not.
+    let ime = shared.ime.as_ref().map(|context| context.diagnostic());
     json!({
         "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,

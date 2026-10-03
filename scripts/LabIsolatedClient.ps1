@@ -13,6 +13,7 @@ public sealed class IsolatedViewer:IDisposable {
  [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenDesktopW(string n,uint f,bool inherit,uint access);
  [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr d,EnumProc p,IntPtr arg);
  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+ [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint command);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h,StringBuilder s,int n);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcessW(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string dir,ref Startup s,out Info p);
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -24,7 +25,7 @@ public sealed class IsolatedViewer:IDisposable {
  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
  IntPtr desktop;public uint Pid;public string Name;
  public IsolatedViewer(string exe,string args,string dir){Name="AnyRemoteValidation-"+Guid.NewGuid().ToString("N");desktop=CreateDesktopW(Name,IntPtr.Zero,IntPtr.Zero,0,0x10000000,IntPtr.Zero);if(desktop==IntPtr.Zero)throw new Win32Exception();var s=new Startup{size=Marshal.SizeOf<Startup>(),desktop="winsta0\\"+Name};Info p;if(!CreateProcessW(exe,new StringBuilder("\""+exe+"\" "+args),IntPtr.Zero,IntPtr.Zero,false,0x08000000,IntPtr.Zero,dir,ref s,out p)){Dispose();throw new Win32Exception();}Pid=p.pid;CloseHandle(p.thread);CloseHandle(p.process);}
- public static long Find(string name,uint pid){var d=OpenDesktopW(name,0,false,0x0041);if(d==IntPtr.Zero)throw new Win32Exception();long result=0;try{EnumDesktopWindows(d,(h,p)=>{uint actual;GetWindowThreadProcessId(h,out actual);var c=new StringBuilder(128);GetClassNameW(h,c,128);if(actual==pid&&c.ToString()=="AnyRemoteAppClient"){result=h.ToInt64();return false;}return true;},IntPtr.Zero);}finally{CloseDesktop(d);}return result;}
+ public static long Find(string name,uint pid){var d=OpenDesktopW(name,0,false,0x0041);if(d==IntPtr.Zero)throw new Win32Exception();long result=0;try{EnumDesktopWindows(d,(h,p)=>{uint actual;GetWindowThreadProcessId(h,out actual);var c=new StringBuilder(128);GetClassNameW(h,c,128);if(actual==pid&&c.ToString()=="AnyRemoteAppClient"&&GetWindow(h,4)==IntPtr.Zero){result=h.ToInt64();return false;}return true;},IntPtr.Zero);}finally{CloseDesktop(d);}return result;}
  static Rect Client(long hwnd){var old=SetThreadDpiAwarenessContext(new IntPtr(-4));try{Rect r;if(!GetClientRect(new IntPtr(hwnd),out r))throw new Win32Exception();return r;}finally{SetThreadDpiAwarenessContext(old);}}
  static long Send(long hwnd,uint message,ulong wp,long lp){UIntPtr r;if(SendMessageTimeoutW(new IntPtr(hwnd),message,new UIntPtr(wp),new IntPtr(lp),3,3000,out r)==IntPtr.Zero)throw new Win32Exception();return (long)r.ToUInt64();}
  static void Click(long hwnd,int x,int y){long pt=(long)((uint)(ushort)x|((uint)(ushort)y<<16));Send(hwnd,0x200,0,pt);Send(hwnd,0x201,1,pt);Send(hwnd,0x202,0,pt);}
