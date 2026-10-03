@@ -529,6 +529,36 @@ v16 已取消重复清零、在无需裁切时复用像素缓冲，并让客户�
 
 本轮发现断连后的清理停滞：旧连接记录输入已释放、窗口恢复交由会话控制器负责之后，没有返回接受下一个连接，新客户端停在连接中。尚未定位到具体 join 或 WinRT 调用，不能直接归因于捕获线程。再次独立核对 VM 无持键后，重启实验 host，并更新演示的恢复记录；新客户端已收到图像、视口匹配、按键同步且没有输入拒绝。重连清理问题仍未修复。[停滞现场线程状态](../artifacts/full-edge-20261003/v16-teardown-stall.json)
 
+## 通用鼠标、透明弹窗与模态交接（v17，2026-10-03）
+
+右键菜单缺失的首要原因是旧客户端只发送左键，未把右键交给远端。v17 补齐统一的五按钮、双向滚轮和按钮组合输入；窗口发现仍按原生进程/owner 关系处理，没有增加 Edge 专用菜单坐标或类名分支。客户端的每个辅助窗口改用 `UpdateLayeredWindow` 保留 WGC 的预乘 BGRA 透明度，因此透明边缘不再被当作黑色不透明矩形。合法的黑色像素保留，不使用色键去黑。[UpdateLayeredWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow)
+
+基础状态规则：
+
+- 第一个按钮 DOWN 建立带唯一编号的手势，其余按钮在同一手势内独立按下和释放。服务端只拥有实际被 SendInput 接受的 DOWN；UP 失败保留所有权并继续尝试其他按钮。旧手势不能释放新手势。对已经取消的同一手势，迟到的 UP 幂等成功。
+- 移动仍可合并，但按钮变化和滚轮是顺序屏障；水平/垂直方向和有符号原始滚轮 delta 直接传送，不换算为“滚几行”，也不等待凑够 120。布局失效可以丢弃新 DOWN，不能丢弃释放。
+- 键盘所有权属于连接中的 APP 窗口集合。Ctrl+O 禁用原窗口、对话框取得焦点、Esc 销毁对话框及激活暂时为空的过程中保留待释放按键；新 DOWN 仍验证活窗口、enabled、前台和焦点。切换到无关 APP 或安全桌面继续触发原有保护。客户端窗口间焦点交接不自动补造 DOWN。
+- 主窗口也传输原生 enabled 状态。模态窗口消失不等于原窗口已经恢复可交互；客户端在禁用期间不提交新的指针定位输入。原生状态事件驱动恢复，不添加固定等待。
+- 客户端在发送首个 DOWN 前，用该事件的客户区坐标建立完整手势；不再把 `GetCursorPos` 成功作为后续 UP 能否找到手势的前提。IME 预编辑绘制到透明辅助窗口时，只把实际填充的文字背景区域恢复为不透明。
+- 窗口恢复同时校验可见性。实验中曾出现原几何恢复成功而窗口隐藏的情况；恢复过程现在显式恢复连接前的可见状态，恢复脚本也检查五个鼠标按钮全部释放。
+
+验证使用同一 Edge PID 8504 / HWND 5440778。自动输入只发生在 VM 或未切换到前台的隔离桌面，未占用主机鼠标键盘。
+
+| 验证 | 结果与证据 |
+| --- | --- |
+| 实际 GUI 的左/右/中键和组合 | 浏览器 DOM 收到 trusted DOWN/UP；左右同时按住、先释放左键后右键的 buttons 状态与服务端一致。`artifacts/full-edge-20261003/v17-native-input-c/native-input-tests.json` |
+| 两个侧键 | Edge 实际后退到原测试页、再前进到回执页；浏览器在 DOM 之前消费侧键，故用导航结果验收。证据同上 |
+| 横向、纵向与小于一格的滚轮 | ±30、±120 分别经过实际客户端窗口消息与远端 SendInput；核对浏览器 trusted wheel 方向及 delta。证据同上 |
+| 右键菜单、跨进程文件对话框 | 协议探针和实际 GUI 均验证创建、独立出图、Esc 关闭；GUI 最终记录无输入拒绝。`artifacts/input-foundations-20261003/menu-protocol-v17d/report.json`、`artifacts/full-edge-20261003/v17-remote-final/gui-tests.json` |
+| 原生透明呈现 | 隐藏桌面测试实际调用 UpdateLayeredWindow；像素测试覆盖透明、半透明、纯黑、缩放及 IME 后清除。真实菜单记录透明像素与局部 alpha，实际 GUI 的辅助窗口记录 `alpha:true`，无呈现错误 |
+| remote IDD、DPI、4K | 两轮 192 DPI 的右键菜单 → 文件对话框 → 4K 最大化 → 1600×1000 还原及重新连接通过。`artifacts/input-foundations-20261003/remote-cycle-1/`、`remote-cycle-2/` |
+| 菜单仍存在时断开 | 实际 GUI 在菜单 ready 时关闭，下一客户端立即重新连接并收到图像。`remote-before-close-menu-final.json`、`remote-final-reconnect/report.json` |
+| 回到本机 | 同一 Edge 实例恢复原位置、988×692 客户区、96 DPI、可见且 enabled；五个鼠标按钮及修饰键均释放。`restoration-final.json` |
+
+本轮全量测试共 402 次执行通过（共享模块在不同目标重复运行），Clippy 无警告，Release 构建通过。原生测试 helper 和 HTML 回执页保存在 `scripts/LabIsolatedClient.ps1`、`scripts/Test-LabClientInput.ps1`、`tests/fixtures/input-receipt.html`。脚本读取状态文件事件，不以 sleep 等待页面或 ACK。
+
+v16 的单次断连清理停滞仍未定位。本轮新增 transport / auxiliary capture / root capture 清理阶段记录，console 与 remote IDD 的复测全部完成清理，但这不足以宣布偶发停滞已修复。当前验证范围是该 Windows 11 Pro VM 和 Edge；任意第三方 APP、复杂窗口归属、透明边缘实际命中形状和 GPU 驱动故障隔离仍需扩展覆盖。媒体路径继续使用逐帧无损压缩，尚未接入实时 H.264 编解码。
+
 ## 编码与传输
 
 本机枚举到 3 个 H.264 硬件 MFT 条目：1 个 NVIDIA、2 个 Intel Quick Sync，后两项友好名和 CLSID 相同。枚举条目数不等于不同物理编码设备数，也不能证明输出 profile、4:4:4、低延迟参数或 GPU texture 输入可用。

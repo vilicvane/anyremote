@@ -347,17 +347,21 @@ impl InputQueue {
         } else {
             let release = matches!(
                 input.event,
-                InputEvent::LeftUp { .. } | InputEvent::PointerFinish { .. }
+                InputEvent::PointerButton { down: false, .. } | InputEvent::PointerFinish { .. }
             );
             if matches!(
                 input.event,
-                InputEvent::LeftDown { .. } | InputEvent::Click { .. }
+                InputEvent::PointerBegin { .. } | InputEvent::Click { .. }
             ) {
                 // Down/click already carries its position. An earlier rejected
                 // hover must not prevent this click from activating a moved app.
                 self.latest_move = None;
             }
-            let barrier = release;
+            let barrier = release
+                || matches!(
+                    input.event,
+                    InputEvent::PointerButton { .. } | InputEvent::Wheel { .. }
+                );
             let needed = 1 + usize::from(barrier && self.latest_move.is_some());
             let limit = if release {
                 MAX_QUEUED_INPUTS
@@ -412,8 +416,8 @@ impl InputQueue {
         {
             pointer_boundary = matches!(
                 input.event,
-                InputEvent::LeftDown { .. }
-                    | InputEvent::LeftUp { .. }
+                InputEvent::PointerBegin { .. }
+                    | InputEvent::PointerButton { .. }
                     | InputEvent::PointerFinish { .. }
                     | InputEvent::CancelPointer
             );
@@ -450,12 +454,6 @@ impl InputQueue {
     ) -> bool {
         if local && self.keyboard.synchronized && self.keyboard.has_ownership() {
             self.reset_keyboard("local IME took an owned keyboard");
-        }
-        if self
-            .keyboard_identity
-            .is_some_and(|bound| Some(bound) != identity)
-        {
-            self.reset_keyboard("keyboard target changed");
         }
         let suppressed = self.keyboard.suppressed_remote_downs;
         let result = self.keyboard.observe(key, !local && identity.is_some());
@@ -496,7 +494,7 @@ impl InputQueue {
             matches!(
                 input.event,
                 InputEvent::CancelPointer
-                    | InputEvent::LeftUp { .. }
+                    | InputEvent::PointerButton { down: false, .. }
                     | InputEvent::PointerFinish { .. }
             )
         });
@@ -588,17 +586,7 @@ impl InputQueue {
                 self.reset_suspended = true;
             }
         }
-        for (event, ack) in sent.events.iter().zip(&response.input_results) {
-            if ack.accepted {
-                match event {
-                    InputEvent::LeftDown { .. } => self.pointer_owned = true,
-                    InputEvent::LeftUp { .. }
-                    | InputEvent::PointerFinish { .. }
-                    | InputEvent::CancelPointer => self.pointer_owned = false,
-                    _ => {}
-                }
-            }
-        }
+        self.pointer_owned = response.pointer_state.held;
         Ok((sent, error))
     }
 
@@ -679,7 +667,7 @@ impl InputQueue {
             for input in batch.into_iter().filter(|input| {
                 matches!(
                     input.event,
-                    InputEvent::LeftUp { .. }
+                    InputEvent::PointerButton { down: false, .. }
                         | InputEvent::PointerFinish { .. }
                         | InputEvent::CancelPointer
                 )
@@ -704,7 +692,7 @@ impl InputQueue {
             .filter_map(|input| {
                 if matches!(
                     input.event,
-                    InputEvent::LeftUp { .. }
+                    InputEvent::PointerButton { down: false, .. }
                         | InputEvent::PointerFinish { .. }
                         | InputEvent::PointerMotion { .. }
                         | InputEvent::CancelPointer
@@ -1754,6 +1742,7 @@ struct Ui {
     scene: Arc<Mutex<ClientScene>>,
     children: RefCell<Vec<AuxiliaryWindow>>,
     paint_buffer: RefCell<Option<paint_buffer::BackBuffer>>,
+    layered_buffer: RefCell<Option<paint_buffer::LayeredBuffer>>,
 
     lab_loopback_input: bool,
     remote_title: RefCell<String>,
@@ -1766,6 +1755,7 @@ struct Ui {
     events: Arc<InputSignal>,
     stop: Arc<AtomicBool>,
     mouse_down: Cell<Option<FrameIdentity>>,
+    mouse_buttons: Cell<anyremote_probe::pointer_model::Buttons>,
     mouse_tracking: Cell<bool>,
     composition_caret: Cell<Option<CaretRect>>,
     composition_font: RefCell<Option<ime_composition::FontStyle>>,
@@ -1820,6 +1810,7 @@ impl Ui {
             scene: self.scene.clone(),
             children: RefCell::new(vec![]),
             paint_buffer: RefCell::new(None),
+            layered_buffer: RefCell::new(None),
             lab_loopback_input: self.lab_loopback_input,
             remote_title: RefCell::new(String::new()),
             frame_hidden: Cell::new(true),
@@ -1831,6 +1822,7 @@ impl Ui {
             events: self.events.clone(),
             stop: self.stop.clone(),
             mouse_down: Cell::new(None),
+            mouse_buttons: Cell::new(Default::default()),
             mouse_tracking: Cell::new(false),
             composition_caret: Cell::new(None),
             composition_font: RefCell::new(None),
@@ -2109,6 +2101,24 @@ unsafe fn sync_remote_window(hwnd: HWND, ui: &Ui) {
 }
 
 unsafe fn remote_point(hwnd: HWND, ui: &Ui, x: i32, y: i32) -> Option<(u32, u32, FrameIdentity)> {
+    let enabled = if let Some(id) = ui.surface_id {
+        ui.scene
+            .lock()
+            .unwrap()
+            .roster
+            .iter()
+            .any(|s| s.key.id == id && s.enabled)
+    } else {
+        ui.shared
+            .lock()
+            .unwrap()
+            .window
+            .as_ref()
+            .is_none_or(|w| w.enabled)
+    };
+    if !enabled {
+        return None;
+    }
     let frame = ui.current()?;
     let mut rect = RECT::default();
     unsafe {
@@ -2145,6 +2155,21 @@ unsafe fn captured_point(
     map_clamped_point(view, x, y, identity.width, identity.height)
 }
 
+unsafe fn is_family_carrier(hwnd: HWND, ui: &Ui) -> bool {
+    unsafe {
+        if hwnd.0.is_null() || GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class);
+        if String::from_utf16_lossy(&class[..n.max(0) as usize]) != "AnyRemoteAppClient" {
+            return false;
+        }
+        let other = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ui;
+        !other.is_null() && Arc::ptr_eq(&(*other).events, &ui.events)
+    }
+}
+
 unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
     if ui.gesture.get().is_some_and(|g| g.native) {
         if !force {
@@ -2156,6 +2181,7 @@ unsafe fn cancel_capture(hwnd: HWND, ui: &Ui, force: bool) {
         }
     }
     ui.gesture.set(None);
+    ui.mouse_buttons.set(Default::default());
     // Clear first: ReleaseCapture can synchronously reenter WM_CAPTURECHANGED.
     let identity = ui.mouse_down.take().or_else(|| {
         force.then(|| {
@@ -2205,6 +2231,7 @@ unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
         }
         if let Some(hit) = remote.system_hit
             && remote.held
+            && ui.mouse_buttons.get().bits() == remote_wire::MouseButton::Left.bit()
             && ui.mouse_down.get().is_some()
             && GetAsyncKeyState(1) < 0
             && GetCapture() == hwnd
@@ -2254,6 +2281,7 @@ unsafe fn sync_pointer_window(hwnd: HWND, ui: &Ui) {
             // the local loop begins, so a stationary local drag never leaves a
             // remote button held or needs periodic liveness messages.
             if let Some(identity) = ui.mouse_down.take() {
+                ui.mouse_buttons.set(Default::default());
                 ui.queue(
                     InputEvent::PointerFinish {
                         gesture_id: gesture.id,
@@ -2724,6 +2752,22 @@ fn forwarded_text(value: usize) -> bool {
     (0x20..=0xffff).contains(&value) && value != 0x7f
 }
 
+fn mouse_button(message: u32, wparam: WPARAM) -> remote_wire::MouseButton {
+    use remote_wire::MouseButton::*;
+    match message {
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => Right,
+        WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => Middle,
+        WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => {
+            if (wparam.0 >> 16) as u16 == 1 {
+                X1
+            } else {
+                X2
+            }
+        }
+        _ => Left,
+    }
+}
+
 unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
     unsafe {
         let (roster, states) = {
@@ -2798,6 +2842,7 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
                     .collect();
                 let hwnd = CreateWindowExW(
                     WS_EX_TOOLWINDOW
+                        | WS_EX_LAYERED
                         | if info.no_activate {
                             WS_EX_NOACTIVATE
                         } else {
@@ -2862,6 +2907,49 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
     }
 }
 
+unsafe fn paint_layered(hwnd: HWND, ui: &Ui, size: [i32; 2]) -> Result<()> {
+    let paint_started_us = ui.telemetry.now_us();
+    let (frame, snapshot) = {
+        let state = ui.shared.lock().unwrap();
+        (state.frame.clone(), PaintSnapshot::new(&state))
+    };
+    let Some(frame) = frame else {
+        return Ok(());
+    };
+    let mut buffer = ui.layered_buffer.borrow_mut();
+    if buffer.as_ref().is_none_or(|b| b.size != size) {
+        *buffer = Some(paint_buffer::LayeredBuffer::new(size)?);
+    }
+    let buffer = buffer.as_mut().unwrap();
+    buffer.update(&frame.bgra, [frame.response.width, frame.response.height])?;
+    if ui.composing.get()
+        && !ui.preedit.borrow().text.is_empty()
+        && let Some(placement) = unsafe { overlay_placement(hwnd, ui) }
+    {
+        buffer.draw_opaque(|dc| unsafe {
+            ime_composition::render(
+                dc,
+                &placement.style,
+                &ui.preedit.borrow(),
+                placement.anchor,
+                placement.clip,
+            )
+            .map(|layout| layout.bounds)
+        })?;
+    }
+    buffer.present(hwnd)?;
+    let completed = ui.telemetry.now_us();
+    ui.telemetry.trace(
+        "frame_painted",
+        json!({"t_us":completed,"paint_started_us":paint_started_us,
+        "paint_duration_us":completed-paint_started_us,"frame_id":frame.response.frame_id,
+        "surface":frame.response.surface,"alpha":true,"source_pid":frame.response.source_pid,
+        "source_hwnd":frame.response.source_hwnd,"geometry":frame.response.geometry}),
+    );
+    ui.last_paint.replace(Some(snapshot));
+    Ok(())
+}
+
 unsafe fn paint(hwnd: HWND, ui: &Ui) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -2870,6 +2958,18 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
         let _ = GetClientRect(hwnd, &mut rect);
         if rect.right <= 0 || rect.bottom <= 0 {
             let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+        if ui.surface_id.is_some() {
+            let result = paint_layered(hwnd, ui, [rect.right, rect.bottom]);
+            let _ = EndPaint(hwnd, &ps);
+            if let Err(error) = result {
+                ui.shared.lock().unwrap().message = format!("Popup display: {error:#}");
+                ui.telemetry
+                    .trace("surface_paint_error", json!({"error":format!("{error:#}")}));
+            } else {
+                invalidate_changed_content(hwnd, ui);
+            }
             return;
         }
         let paint_started_us = ui.telemetry.now_us();
@@ -3332,18 +3432,39 @@ unsafe extern "system" fn window_proc(
                 update_cursor(hwnd, ui);
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+                let button = mouse_button(message, wparam);
                 if !ui.passive.get() {
                     let _ = SetFocus(Some(hwnd));
                 }
-                if ui.mouse_down.get().is_some() {
-                    return LRESULT(0);
+                if let Some(identity) = ui.mouse_down.get() {
+                    if let Some(g) = ui.gesture.get() {
+                        let mut held = ui.mouse_buttons.get();
+                        if !held.contains(button)
+                            && ui.queue(
+                                InputEvent::PointerButton {
+                                    gesture_id: g.id,
+                                    button,
+                                    down: true,
+                                },
+                                identity,
+                            )
+                        {
+                            held.record(button, true, 1);
+                            ui.mouse_buttons.set(held);
+                        }
+                    }
+                    return LRESULT(1);
                 }
                 let x = lparam.0 as u16 as i16 as i32;
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                if point_in_rect(frame_button(client, ui.dpi.get()), x, y) {
+                if ui.surface_id.is_none()
+                    && button == remote_wire::MouseButton::Left
+                    && point_in_rect(frame_button(client, ui.dpi.get()), x, y)
+                {
                     clear_preedit(hwnd, ui, true);
                     ui.events
                         .lock()
@@ -3365,38 +3486,39 @@ unsafe extern "system" fn window_proc(
                 if has_ime_composition(hwnd, ui) {
                     clear_preedit(hwnd, ui, true);
                 }
-                if let Some((x, y, identity)) = remote_point(hwnd, ui, x, y)
-                    && ui.queue(
-                        InputEvent::LeftDown {
-                            gesture_id: ui.next_gesture.load(Ordering::Relaxed) + 1,
-                            x,
-                            y,
+                if let Some((rx, ry, identity)) = remote_point(hwnd, ui, x, y) {
+                    let mut screen = POINT { x, y };
+                    let mut window = RECT::default();
+                    // Use this event's position. GetCursorPos can fail on a
+                    // non-input desktop and can already refer to a later event.
+                    if !ClientToScreen(hwnd, &mut screen).as_bool()
+                        || GetWindowRect(hwnd, &mut window).is_err()
+                    {
+                        return LRESULT(1);
+                    }
+                    let Some(view) =
+                        ui.image_view(client.right, client.bottom, identity.width, identity.height)
+                    else {
+                        return LRESULT(1);
+                    };
+                    let id = ui.next_gesture.load(Ordering::Relaxed) + 1;
+                    if ui.queue(
+                        InputEvent::PointerBegin {
+                            button,
+                            gesture_id: id,
+                            x: rx,
+                            y: ry,
                             width: identity.width,
                             height: identity.height,
                             geometry_generation: identity.geometry_generation,
                         },
                         identity,
-                    )
-                {
-                    let id = ui.next_gesture.load(Ordering::Relaxed) + 1;
-                    ui.next_gesture.store(id, Ordering::Relaxed);
-                    let mut p = POINT::default();
-                    let mut r = RECT::default();
-                    let mut client = RECT::default();
-                    if GetCursorPos(&mut p).is_ok()
-                        && GetWindowRect(hwnd, &mut r).is_ok()
-                        && GetClientRect(hwnd, &mut client).is_ok()
-                        && let Some(view) = ui.image_view(
-                            client.right,
-                            client.bottom,
-                            identity.width,
-                            identity.height,
-                        )
-                    {
+                    ) {
+                        ui.next_gesture.store(id, Ordering::Relaxed);
                         ui.gesture.set(Some(LocalGesture {
                             id,
-                            screen: [p.x, p.y],
-                            window: [r.left, r.top, r.right, r.bottom],
+                            screen: [screen.x, screen.y],
+                            window: [window.left, window.top, window.right, window.bottom],
                             scale: [
                                 f64::from(identity.width) / f64::from(view.width),
                                 f64::from(identity.height) / f64::from(view.height),
@@ -3404,37 +3526,58 @@ unsafe extern "system" fn window_proc(
                             native: false,
                             offset: [0, 0],
                         }));
+                        ui.mouse_down.set(Some(identity));
+                        let mut buttons = ui.mouse_buttons.get();
+                        buttons.record(button, true, 1);
+                        ui.mouse_buttons.set(buttons);
+                        SetCapture(hwnd);
                     }
-                    ui.mouse_down.set(Some(identity));
-                    SetCapture(hwnd);
                 }
-                LRESULT(0)
+                LRESULT(1)
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                let button = mouse_button(message, wparam);
+                let mut buttons = ui.mouse_buttons.get();
+                if !buttons.contains(button) {
+                    return LRESULT(1);
+                }
                 if let Some(g) = ui.gesture.get()
                     && !g.native
-                    && let Some(identity) = ui.mouse_down.take()
+                    && let Some(identity) = ui.mouse_down.get()
                 {
                     ui.queue(
-                        InputEvent::PointerFinish {
+                        InputEvent::PointerButton {
                             gesture_id: g.id,
-                            cancel: false,
+                            button,
+                            down: false,
                         },
                         identity,
                     );
+                }
+                buttons.record(button, false, 1);
+                ui.mouse_buttons.set(buttons);
+                if !buttons.any() {
+                    ui.mouse_down.set(None);
                     if GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
-                    return LRESULT(0);
                 }
-                let down = ui.mouse_down.take();
-                if let Some(identity) = down {
-                    let x = lparam.0 as u16 as i16 as i32;
-                    let y = (lparam.0 >> 16) as u16 as i16 as i32;
-                    if let Some((x, y)) = captured_point(hwnd, ui, identity, x, y) {
+                LRESULT(1)
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let mut point = POINT {
+                    x: lparam.0 as u16 as i16 as i32,
+                    y: (lparam.0 >> 16) as u16 as i16 as i32,
+                };
+                if ScreenToClient(hwnd, &mut point).as_bool()
+                    && let Some((x, y, identity)) = remote_point(hwnd, ui, point.x, point.y)
+                {
+                    let delta = (wparam.0 >> 16) as u16 as i16;
+                    if delta != 0 {
                         ui.queue(
-                            InputEvent::LeftUp {
-                                gesture_id: ui.next_gesture.load(Ordering::Relaxed),
+                            InputEvent::Wheel {
+                                horizontal: message == WM_MOUSEHWHEEL,
+                                delta,
                                 x,
                                 y,
                                 width: identity.width,
@@ -3443,12 +3586,7 @@ unsafe extern "system" fn window_proc(
                             },
                             identity,
                         );
-                    } else {
-                        ui.queue(InputEvent::CancelPointer, identity);
                     }
-                }
-                if GetCapture() == hwnd {
-                    let _ = ReleaseCapture();
                 }
                 LRESULT(0)
             }
@@ -3457,6 +3595,15 @@ unsafe extern "system" fn window_proc(
                     return LRESULT(0);
                 }
                 if message == WM_CAPTURECHANGED && ui.mouse_down.get().is_none() {
+                    return LRESULT(0);
+                }
+                if message == WM_KILLFOCUS && is_family_carrier(HWND(wparam.0 as *mut _), ui) {
+                    // Focus between our root and dialog is one keyboard session.
+                    // IME composition remains local to its originating text field.
+                    if ui.mouse_down.get().is_some() {
+                        cancel_capture(hwnd, ui, false);
+                    }
+                    clear_preedit(hwnd, ui, true);
                     return LRESULT(0);
                 }
                 cancel_capture(hwnd, ui, message == WM_KILLFOCUS);
@@ -3861,6 +4008,7 @@ fn viewer(args: Arguments) -> Result<()> {
         scene: scene.clone(),
         children: RefCell::new(vec![]),
         paint_buffer: RefCell::new(None),
+        layered_buffer: RefCell::new(None),
         lab_loopback_input: args.lab_loopback_input,
         remote_title: RefCell::new(String::new()),
         frame_hidden: Cell::new(args.frameless),
@@ -3872,6 +4020,7 @@ fn viewer(args: Arguments) -> Result<()> {
         events: events.clone(),
         stop: stop.clone(),
         mouse_down: Cell::new(None),
+        mouse_buttons: Cell::new(Default::default()),
         mouse_tracking: Cell::new(false),
         composition_caret: Cell::new(None),
         composition_font: RefCell::new(None),
@@ -4118,13 +4267,13 @@ fn exercise(args: &Arguments, input_file: &Path) -> Result<()> {
                 geometry_generation,
                 ..
             }
-            | InputEvent::LeftDown {
+            | InputEvent::PointerBegin {
                 width,
                 height,
                 geometry_generation,
                 ..
             }
-            | InputEvent::LeftUp {
+            | InputEvent::Wheel {
                 width,
                 height,
                 geometry_generation,
@@ -4768,7 +4917,8 @@ mod tests {
 
     fn pointer_event(kind: &str, x: u32) -> InputEvent {
         match kind {
-            "down" => InputEvent::LeftDown {
+            "down" => InputEvent::PointerBegin {
+                button: remote_wire::MouseButton::Left,
                 gesture_id: 1,
                 x,
                 y: 100,
@@ -4776,13 +4926,10 @@ mod tests {
                 height: 361,
                 geometry_generation: 1,
             },
-            "up" => InputEvent::LeftUp {
+            "up" => InputEvent::PointerButton {
                 gesture_id: 1,
-                x,
-                y: 100,
-                width: 624,
-                height: 361,
-                geometry_generation: 1,
+                button: remote_wire::MouseButton::Left,
+                down: false,
             },
             _ => InputEvent::Move {
                 x,
@@ -4847,6 +4994,74 @@ mod tests {
             vec![pointer_event("down", 10)]
         );
         assert_eq!(take_test_events(&mut queue), vec![pointer_event("up", 10)]);
+    }
+
+    #[test]
+    fn multiple_buttons_wheel_and_motion_keep_their_native_order() {
+        let mut queue = InputQueue::default();
+        let right = InputEvent::PointerButton {
+            gesture_id: 1,
+            button: remote_wire::MouseButton::Right,
+            down: true,
+        };
+        let wheel = InputEvent::Wheel {
+            horizontal: true,
+            delta: -30,
+            geometry_generation: 1,
+            x: 20,
+            y: 100,
+            width: 624,
+            height: 361,
+        };
+        for event in [
+            pointer_event("down", 10),
+            pointer_event("move", 20),
+            right.clone(),
+            pointer_event("move", 30),
+            wheel.clone(),
+            pointer_event("up", 30),
+        ] {
+            push_test_event(&mut queue, event);
+        }
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("down", 10)]
+        );
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("move", 20), right]
+        );
+        assert_eq!(
+            take_test_events(&mut queue),
+            vec![pointer_event("move", 30), wheel, pointer_event("up", 30)]
+        );
+    }
+
+    #[test]
+    fn layout_change_keeps_releases_but_discards_new_button_presses() {
+        let mut queue = synchronized_queue();
+        let id = test_identity();
+        for down in [true, false] {
+            push_test_event(
+                &mut queue,
+                InputEvent::PointerButton {
+                    gesture_id: 1,
+                    button: remote_wire::MouseButton::X2,
+                    down,
+                },
+            );
+        }
+        queue.current_frame = None;
+        let (events, _, dropped) = queue.next_request(None);
+        assert!(events.is_empty());
+        assert_eq!(dropped, 1);
+        let (events, _, dropped) = queue.next_request(None);
+        assert!(matches!(
+            events.as_slice(),
+            [InputEvent::PointerButton { down: false, .. }]
+        ));
+        assert_eq!(dropped, 0);
+        assert!(!queue.frame_is_current(id, None));
     }
 
     #[test]
@@ -5173,6 +5388,34 @@ mod tests {
         queue.observe_update(&moved, None);
         assert!(queue.keyboard.reset_pending);
         assert!(!queue.frame_is_current(auxiliary, Some(root)));
+    }
+
+    #[test]
+    fn key_release_can_follow_focus_from_root_to_dialog() {
+        let mut queue = synchronized_queue();
+        let root = test_identity();
+        let dialog = FrameIdentity {
+            surface: Some(remote_wire::SurfaceKey {
+                id: 7,
+                generation: 1,
+            }),
+            hwnd: 789,
+            ..root
+        };
+        queue.surface_frames.insert(7, dialog);
+        assert!(queue.raw_key(raw_control(true), Some(root), false));
+        assert!(queue.raw_key(raw_control(false), Some(dialog), false));
+        assert!(!queue.keyboard.reset_pending);
+        let (events, _, dropped) = queue.next_request(Some(root));
+        assert_eq!(dropped, 0);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                InputEvent::KeyEvent { down: true, .. },
+                InputEvent::KeyEvent { down: false, .. }
+            ]
+        ));
+        assert_eq!(queue.request_targets, [None, dialog.surface]);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
 pub use anyremote_probe::frame_limits::{MAX_DIMENSION, MAX_FRAME_BYTES};
+pub use anyremote_probe::pointer_model::MouseButton;
 pub use anyremote_probe::surface_model::{MAX_SURFACES, SurfaceInfo, SurfaceKey};
 pub use anyremote_probe::window_model::{WindowInfo, WindowMode};
 pub const MAX_EVENTS: usize = 64;
@@ -12,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v16";
+const PROTOCOL: &str = "anyremote-app-demo-v17";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +38,8 @@ pub enum InputEvent {
     },
     /// A real button transition. The matching up is sent separately, so native
     /// pressed/drag states exist for the duration of the user's gesture.
-    LeftDown {
+    PointerBegin {
+        button: MouseButton,
         gesture_id: u64,
         geometry_generation: u64,
         x: u32,
@@ -45,15 +47,22 @@ pub enum InputEvent {
         width: u32,
         height: u32,
     },
-    LeftUp {
+    PointerButton {
         gesture_id: u64,
+        button: MouseButton,
+        down: bool,
+    },
+    /// Signed wheel deltas are preserved, including partial WHEEL_DELTA units.
+    Wheel {
+        horizontal: bool,
+        delta: i16,
         geometry_generation: u64,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
     },
-    /// Release only the left-button press owned by this connection, if any.
+    /// Release only buttons owned by this connection, if any.
     CancelPointer,
     /// Cumulative physical displacement from this press's fixed remote anchor.
     PointerMotion {
@@ -219,6 +228,7 @@ pub struct Response {
 pub struct PointerState {
     pub gesture_id: u64,
     pub held: bool,
+    pub buttons: u8,
     /// HTCAPTION or a sizing hit code, only after a real native loop is observed.
     pub system_hit: Option<i32>,
     /// Actual APP translation since DOWN, in remote physical pixels.
@@ -408,11 +418,11 @@ fn validate_request(request: &Request) -> io::Result<()> {
                 geometry_generation,
                 ..
             }
-            | InputEvent::LeftDown {
+            | InputEvent::PointerBegin {
                 geometry_generation,
                 ..
             }
-            | InputEvent::LeftUp {
+            | InputEvent::Wheel {
                 geometry_generation,
                 ..
             } = **event
@@ -429,8 +439,8 @@ fn validate_request(request: &Request) -> io::Result<()> {
             continue;
         }
         match event {
-            InputEvent::LeftDown { gesture_id, .. }
-            | InputEvent::LeftUp { gesture_id, .. }
+            InputEvent::PointerBegin { gesture_id, .. }
+            | InputEvent::PointerButton { gesture_id, .. }
             | InputEvent::PointerMotion { gesture_id, .. }
             | InputEvent::PointerFinish { gesture_id, .. }
                 if *gesture_id == 0 =>
@@ -473,7 +483,7 @@ fn validate_request(request: &Request) -> io::Result<()> {
                 height,
                 geometry_generation,
             }
-            | InputEvent::LeftDown {
+            | InputEvent::PointerBegin {
                 x,
                 y,
                 width,
@@ -481,7 +491,7 @@ fn validate_request(request: &Request) -> io::Result<()> {
                 geometry_generation,
                 ..
             }
-            | InputEvent::LeftUp {
+            | InputEvent::Wheel {
                 x,
                 y,
                 width,
@@ -498,6 +508,7 @@ fn validate_request(request: &Request) -> io::Result<()> {
             {
                 return Err(invalid("Click coordinates exceed frame limits"));
             }
+            InputEvent::Wheel { delta: 0, .. } => return Err(invalid("empty wheel delta")),
             InputEvent::Key { virtual_key } if *virtual_key == 0 || *virtual_key > 255 => {
                 return Err(invalid("Virtual key is outside the Windows key range"));
             }
@@ -589,6 +600,8 @@ fn frame_size(response: &Response) -> io::Result<usize> {
             .iter()
             .any(|v| v.unsigned_abs() > 65536)
         || (response.pointer_state.held && response.pointer_state.gesture_id == 0)
+        || response.pointer_state.buttons & !31 != 0
+        || response.pointer_state.held != (response.pointer_state.buttons != 0)
     {
         return Err(invalid("Invalid pointer gesture metadata"));
     }
@@ -1076,7 +1089,8 @@ mod tests {
     #[test]
     fn button_transitions_and_cancellation_preserve_order_across_messages() {
         let events = [
-            InputEvent::LeftDown {
+            InputEvent::PointerBegin {
+                button: MouseButton::Left,
                 gesture_id: 1,
                 geometry_generation: 1,
                 x: 30,
@@ -1091,13 +1105,10 @@ mod tests {
                 width: 640,
                 height: 400,
             },
-            InputEvent::LeftUp {
+            InputEvent::PointerButton {
                 gesture_id: 1,
-                geometry_generation: 1,
-                x: 70,
-                y: 10,
-                width: 640,
-                height: 400,
+                button: MouseButton::Left,
+                down: false,
             },
             InputEvent::CancelPointer,
         ];

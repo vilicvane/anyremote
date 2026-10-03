@@ -46,6 +46,7 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
             scene: scene.clone(),
             children: RefCell::new(vec![]),
             paint_buffer: RefCell::new(None),
+            layered_buffer: RefCell::new(None),
             lab_loopback_input: false,
             remote_title: RefCell::new(String::new()),
             frame_hidden: Cell::new(false),
@@ -57,6 +58,7 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
             events: events.clone(),
             stop: stop.clone(),
             mouse_down: Cell::new(None),
+            mouse_buttons: Cell::new(Default::default()),
             mouse_tracking: Cell::new(false),
             composition_caret: Cell::new(None),
             composition_font: RefCell::new(None),
@@ -146,6 +148,18 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
             sync_auxiliary_windows(root, &ui).unwrap();
             let popup = ui.children.borrow()[0].hwnd;
             assert_eq!(GetWindow(popup, GW_OWNER).unwrap(), root);
+            assert_ne!(
+                GetWindowLongW(popup, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0,
+                0
+            );
+            let mut client = RECT::default();
+            GetClientRect(popup, &mut client).unwrap();
+            paint_layered(
+                popup,
+                &ui.children.borrow()[0].ui,
+                [client.right, client.bottom],
+            )
+            .unwrap();
             assert_ne!(
                 GetWindowLongW(popup, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
                 0

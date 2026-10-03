@@ -296,6 +296,25 @@ impl Surfaces {
     }
 }
 
+pub fn validate_foreground_family(root: &Target, foreground: HWND) -> Result<()> {
+    unsafe {
+        // GetForegroundWindow may be null while Windows switches activation.
+        // Holding ownership in this interval permits only cleanup; DOWN still
+        // requires a live, enabled target with verified focus.
+        if foreground.0.is_null() || !IsWindow(Some(foreground)).as_bool() {
+            return Ok(());
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        ensure!(
+            pid == root.pid || GetAncestor(foreground, GA_ROOTOWNER) == root.hwnd,
+            "foreground left the selected APP family: hwnd={} pid={pid}",
+            foreground.0 as usize
+        );
+    }
+    Ok(())
+}
+
 fn enumerate(root: &Target) -> Result<Vec<(HWND, u32, HWND, bool)>> {
     struct Found {
         root: HWND,

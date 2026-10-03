@@ -422,44 +422,36 @@ impl Target {
             keyboard.synchronized || keyboard.owned.is_empty(),
             "previous key cleanup is still pending"
         );
-        if let InputEvent::LeftUp {
-            geometry_generation,
-            x,
-            y,
-            width,
-            height,
+        // UP only ends ownership acquired by this connection. It must remain
+        // deliverable when DOWN has opened a modal window or destroyed its target.
+        if let InputEvent::KeyEvent {
+            epoch,
+            key,
+            down: false,
+            repeat,
+            repeat_count,
             ..
         } = *event
         {
-            ensure!(
-                pointer.state.held,
-                "this connection has no left-button press to release"
+            return keyboard.transition_with(
+                epoch,
+                key,
+                false,
+                repeat,
+                repeat_count,
+                &mut NativeKeyboard::new(self.hwnd),
             );
-            // Release takes priority over stale geometry, lost focus, or a closed
-            // target. Only a valid target point may move the pointer beforehand.
-            let move_event = InputEvent::Move {
-                geometry_generation,
-                x,
-                y,
-                width,
-                height,
-            };
-            if let Err(error) = self.apply(&move_event, pointer, keyboard) {
-                pointer
-                    .cancel(self)
-                    .context("cancel owned pointer after invalid release position")?;
-                return Err(error).context(
-                    "pointer gesture cancelled because release position is no longer valid",
-                );
-            }
-            return pointer.release();
         }
         let moving = matches!(event, InputEvent::Move { .. });
+        let wheel = matches!(event, InputEvent::Wheel { .. });
         // Keyboard input needs established focus. A real mouse click establishes
         // that focus itself; hover never activates or raises a background APP.
         if matches!(
             event,
-            InputEvent::Move { .. } | InputEvent::Click { .. } | InputEvent::LeftDown { .. }
+            InputEvent::Move { .. }
+                | InputEvent::Click { .. }
+                | InputEvent::PointerBegin { .. }
+                | InputEvent::Wheel { .. }
         ) {
             self.input_environment(keyboard)?;
         } else {
@@ -480,21 +472,28 @@ impl Target {
                 height: displayed_height,
                 ..
             }
-            | InputEvent::LeftDown {
+            | InputEvent::PointerBegin {
+                x,
+                y,
+                width: displayed_width,
+                height: displayed_height,
+                ..
+            }
+            | InputEvent::Wheel {
                 x,
                 y,
                 width: displayed_width,
                 height: displayed_height,
                 ..
             } => {
-                if !moving {
+                if !moving && !wheel {
                     ensure!(
-                        !pointer.state.held,
-                        "this connection already holds the left button"
+                        !pointer.state.any(),
+                        "this connection already holds a pointer gesture"
                     );
                 }
                 for button in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
-                    if button == VK_LBUTTON && pointer.state.held {
+                    if pointer.owns_vk(button.0) {
                         continue;
                     }
                     ensure!(
@@ -517,7 +516,7 @@ impl Target {
                 };
                 let mut foreground_request = None;
                 let mut raised = false;
-                if !moving && self.focus_owner.is_none() {
+                if !moving && !wheel && self.focus_owner.is_none() {
                     // Windows may deny programmatic foreground activation.
                     // An explicit click can still target this one known window:
                     // raise it without activation, then let the actual click
@@ -595,15 +594,42 @@ impl Target {
                     unsafe { SendInput(&[movement], size_of::<INPUT>() as i32) } == 1,
                     "SendInput did not accept the pointer movement"
                 );
-                if !moving {
+                if let InputEvent::Wheel {
+                    horizontal, delta, ..
+                } = *event
+                {
+                    ensure!(delta != 0, "empty wheel event");
+                    let event = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                mouseData: i32::from(delta) as u32,
+                                dwFlags: if horizontal {
+                                    MOUSEEVENTF_HWHEEL
+                                } else {
+                                    MOUSEEVENTF_WHEEL
+                                },
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    ensure!(
+                        unsafe { SendInput(&[event], size_of::<INPUT>() as i32) } == 1,
+                        "wheel input rejected"
+                    );
+                } else if !moving {
                     self.input_environment(keyboard)?;
                     ensure!(
                         self.owns(unsafe { WindowFromPoint(point) }),
                         "pointer target changed after movement and before button down"
                     );
-                    pointer.press()?;
+                    let button = match event {
+                        InputEvent::PointerBegin { button, .. } => *button,
+                        _ => remote_wire::MouseButton::Left,
+                    };
+                    pointer.press(button)?;
                     if matches!(event, InputEvent::Click { .. }) {
-                        pointer.release()?;
+                        pointer.release_button(button)?;
                     }
                 }
             }
@@ -656,7 +682,7 @@ impl Target {
             InputEvent::Text { .. } => {
                 unreachable!("Text is processed through the owned Unicode batch path")
             }
-            InputEvent::LeftUp { .. }
+            InputEvent::PointerButton { .. }
             | InputEvent::CancelPointer
             | InputEvent::KeyboardReset { .. } => {
                 unreachable!("handled before target validation")
@@ -1174,119 +1200,55 @@ impl KeyboardLease {
 }
 
 #[derive(Default)]
-struct LeftButtonState {
-    held: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ReleaseAction {
-    None,
-    SendUp,
-    Defer,
-}
-
-impl LeftButtonState {
-    fn down_result(&mut self, inserted: u32) -> bool {
-        if self.held || inserted != 1 {
-            return false;
-        }
-        self.held = true;
-        true
-    }
-
-    fn release_action(&self, default_available: bool) -> ReleaseAction {
-        if !self.held {
-            ReleaseAction::None
-        } else if !default_available {
-            ReleaseAction::Defer
-        } else {
-            ReleaseAction::SendUp
-        }
-    }
-
-    fn up_result(&mut self, inserted: u32) -> bool {
-        if inserted != 1 {
-            return false;
-        }
-        self.held = false;
-        true
-    }
-}
-
-/// The only authority to release a remote left-button press. It persists beyond
-/// a disconnected socket when the desktop is secure, and blocks another client
-/// until the old press can be released on the unlocked Default desktop.
-#[derive(Default)]
 struct PointerLease {
-    state: LeftButtonState,
+    state: anyremote_probe::pointer_model::Buttons,
 }
-
+struct NativePointer;
+impl anyremote_probe::pointer_model::Backend for NativePointer {
+    fn ensure_default(&self) -> Result<()> {
+        ensure_unlocked()
+    }
+    fn is_down(&self, button: remote_wire::MouseButton) -> bool {
+        unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) < 0 }
+    }
+    fn insert(&mut self, button: remote_wire::MouseButton, down: bool) -> u32 {
+        let (flags, data) = button.native(down);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSE_EVENT_FLAGS(flags),
+                    mouseData: data,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
+    }
+}
 impl PointerLease {
-    fn press(&mut self) -> Result<()> {
-        ensure!(
-            !self.state.held,
-            "left button is already owned by this connection"
-        );
-        ensure_unlocked()?;
-        ensure!(
-            unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0,
-            "left button is already held outside this connection"
-        );
-        let inserted = send_left_transition(MOUSEEVENTF_LEFTDOWN);
-        ensure!(
-            self.state.down_result(inserted),
-            "SendInput did not accept left-button down"
-        );
-        Ok(())
+    fn owns_vk(&self, vk: u16) -> bool {
+        remote_wire::MouseButton::ALL
+            .into_iter()
+            .any(|b| b.virtual_key() == vk && self.state.contains(b))
     }
-
+    fn press(&mut self, button: remote_wire::MouseButton) -> Result<()> {
+        self.state.press_with(button, &mut NativePointer)
+    }
+    fn release_button(&mut self, button: remote_wire::MouseButton) -> Result<()> {
+        self.state.release_with(button, &mut NativePointer)
+    }
     fn release(&mut self) -> Result<()> {
-        if !self.state.held {
-            return Ok(());
-        }
-        let default_available = ensure_unlocked().is_ok();
-        // Accepted DOWN may still be queued when GetAsyncKeyState is sampled.
-        // Always pair an owned DOWN with UP rather than trusting that snapshot.
-        match self.state.release_action(default_available) {
-            ReleaseAction::None => {}
-            ReleaseAction::SendUp => {
-                let inserted = send_left_transition(MOUSEEVENTF_LEFTUP);
-                ensure!(
-                    self.state.up_result(inserted),
-                    "owned left-button release failed; cleanup remains pending"
-                );
-            }
-            ReleaseAction::Defer => anyhow::bail!(
-                "owned left-button release deferred until unlocked Default desktop is available"
-            ),
-        }
-        Ok(())
+        self.state.release_all_with(&mut NativePointer)
     }
-
     fn cancel(&mut self, target: &Target) -> Result<()> {
-        if !self.state.held {
+        if !self.state.any() {
             return Ok(());
         }
-        // Native controls must cancel their pressed/capture state before LEFTUP;
-        // otherwise disconnecting over a button would execute the click.
         target.cancel_owned_capture()?;
         self.release()
     }
 }
-
-fn send_left_transition(flags: MOUSE_EVENT_FLAGS) -> u32 {
-    let event = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-    unsafe { SendInput(&[event], size_of::<INPUT>() as i32) }
-}
-
 fn bounded_input_detail(detail: &str) -> String {
     let mut end = detail.len().min(1024);
     while !detail.is_char_boundary(end) {
@@ -1771,9 +1733,7 @@ impl Host {
         let target = key.map(|key| self.surfaces.target(key)).transpose()?;
         if self.active_surface != key {
             ensure!(
-                !self.pointer.state.held
-                    && self.keyboard.owned.is_empty()
-                    && self.unicode.pending.is_none(),
+                !self.pointer.state.any() && self.unicode.pending.is_none(),
                 "finish owned input before switching windows"
             );
             self.input_target = target;
@@ -1891,6 +1851,7 @@ impl Host {
         let caption =
             unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYCAPTION, g.dpi) };
         Ok(WindowInfo {
+            enabled: unsafe { IsWindowEnabled(self.target.hwnd).as_bool() },
             mode: if g.minimized {
                 WindowMode::Minimized
             } else if g.maximized {
@@ -1930,7 +1891,7 @@ impl Host {
                 .is_ok()
             } && gui.flags.contains(GUI_INMOVESIZE)
                 && gui.hwndMoveSize == self.input_target.as_ref().unwrap_or(&self.target).hwnd;
-            if native_loop {
+            if native_loop && self.pointer.state.bits() == remote_wire::MouseButton::Left.bit() {
                 if g.hit == HTCAPTION as i32 || (g.hit == HTCLIENT as i32 && origin != g.origin) {
                     g.system_hit = Some(HTCAPTION as i32);
                 } else if (HTLEFT as i32..=HTBOTTOMRIGHT as i32).contains(&g.hit) {
@@ -1938,12 +1899,15 @@ impl Host {
                 }
             }
         }
-        self.gestures.snapshot(origin)
+        let mut state = self.gestures.snapshot(origin);
+        state.buttons = self.pointer.state.bits();
+        state.held = self.pointer.state.any();
+        state
     }
 
     fn pointer_motion(&mut self, id: u64, dx: i32, dy: i32) -> Result<()> {
         ensure!(
-            self.gestures.matches(id) && self.pointer.state.held,
+            self.gestures.matches(id) && self.pointer.state.any(),
             "pointer gesture is no longer active"
         );
         self.input_target
@@ -2038,7 +2002,7 @@ impl Host {
         let pointer = self
             .pointer
             .cancel(self.input_target.as_ref().unwrap_or(&self.target));
-        if !self.pointer.state.held {
+        if !self.pointer.state.any() {
             self.gestures.finish();
         }
         let unicode = self.unicode.release();
@@ -2062,11 +2026,7 @@ impl Host {
                 .context("finish pending keyboard releases before accepting new events")?;
         }
         if !self.keyboard.owned.is_empty()
-            && let Err(error) = self
-                .input_target
-                .as_ref()
-                .unwrap_or(&self.target)
-                .input_context(&self.keyboard)
+            && let Err(error) = self.keyboard_family_context()
         {
             self.cleanup_owned_input()
                 .context("release owned input after keyboard context changed")?;
@@ -2076,7 +2036,7 @@ impl Host {
                 json!({"reason":format!("{error:#}"),"keyboard_state":self.keyboard.snapshot()}),
             )?;
         }
-        if self.pointer.state.held
+        if self.pointer.state.any()
             && let Err(error) = self
                 .input_target
                 .as_ref()
@@ -2092,6 +2052,22 @@ impl Host {
             )?;
         }
         Ok(())
+    }
+
+    fn keyboard_family_context(&self) -> Result<()> {
+        // Opening a modal can disable its owner before discovery or WGC publishes
+        // the new surface. Keyboard ownership belongs to this APP connection.
+        // Check native membership now; never wait for a captured image to send UP.
+        self.target.validate_identity()?;
+        ensure_unlocked()?;
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground == self.target.hwnd {
+            // Windows disables a modal's owner before activating the dialog.
+            // Keep ownership through that interval; new DOWN still validates
+            // enabled state and focus independently in Target::apply.
+            return Ok(());
+        }
+        app_surfaces::validate_foreground_family(&self.target, foreground)
     }
 
     fn serve(&mut self, stream: HyperVStream, token: &str) -> Result<()> {
@@ -2163,13 +2139,13 @@ impl Host {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v8"}),
+                json!({"protocol":"event-driven v17"}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();
             self.publish_update(&io.outbox, 0, None, true)?;
             loop {
-                let held = self.pointer.state.held
+                let held = self.pointer.state.any()
                     || !self.keyboard.owned.is_empty()
                     || self.unicode.pending.is_some();
                 let deadline = if held {
@@ -2259,9 +2235,29 @@ impl Host {
                 json!({"restored":restored.as_ref().ok(),"error":restored.err().map(|error|format!("{error:#}"))}),
             )?;
         }
+        log(
+            &mut self.log,
+            "connection_cleanup",
+            json!({"stage":"transport"}),
+        )?;
         drop(io);
+        log(
+            &mut self.log,
+            "connection_cleanup",
+            json!({"stage":"auxiliary_captures"}),
+        )?;
         self.surfaces.clear();
+        log(
+            &mut self.log,
+            "connection_cleanup",
+            json!({"stage":"root_capture"}),
+        )?;
         drop(capture);
+        log(
+            &mut self.log,
+            "connection_cleanup",
+            json!({"stage":"complete"}),
+        )?;
         result.and(cleanup)
     }
 
@@ -2313,7 +2309,7 @@ impl Host {
                 if let Some(geometry) = &mut self.geometry {
                     geometry.info.pending_frame = true;
                 }
-                if self.pointer.state.held
+                if self.pointer.state.any()
                     || !self.keyboard.owned.is_empty()
                     || self.unicode.pending.is_some()
                 {
@@ -2332,7 +2328,7 @@ impl Host {
         if !changed {
             return Ok(false);
         }
-        if self.pointer.state.held
+        if self.pointer.state.any()
             && self.gestures.active.is_some()
             && let Some(geometry) = &mut self.geometry
             && geometry.native.same_surface(&native)
@@ -2345,7 +2341,7 @@ impl Host {
             return Ok(true);
         }
         // A source reflow invalidates any gesture tied to the old pixel geometry.
-        if self.pointer.state.held
+        if self.pointer.state.any()
             || !self.keyboard.owned.is_empty()
             || self.unicode.pending.is_some()
         {
@@ -2394,7 +2390,7 @@ impl Host {
             "stale viewport request generation ignored"
         );
         ensure!(
-            !self.pointer.state.held
+            !self.pointer.state.any()
                 && self.keyboard.owned.is_empty()
                 && self.unicode.pending.is_none(),
             "release owned input before changing viewport"
@@ -2472,13 +2468,13 @@ impl Host {
                 height,
                 ..
             }
-            | InputEvent::LeftDown {
+            | InputEvent::PointerBegin {
                 geometry_generation,
                 width,
                 height,
                 ..
             }
-            | InputEvent::LeftUp {
+            | InputEvent::Wheel {
                 geometry_generation,
                 width,
                 height,
@@ -2534,6 +2530,8 @@ impl Host {
                 InputEvent::CancelPointer
                     | InputEvent::KeyboardReset { .. }
                     | InputEvent::PointerFinish { .. }
+                    | InputEvent::PointerButton { .. }
+                    | InputEvent::KeyEvent { down: false, .. }
             ) && !(matches!(event, InputEvent::PointerMotion { .. })
                 && surface.map(|s| s.id) == self.active_surface.map(|s| s.id))
                 && let Err(error) = self.select_input_surface(surface)
@@ -2602,9 +2600,24 @@ impl Host {
             let gesture_id = match event {
                 InputEvent::PointerMotion { gesture_id, .. }
                 | InputEvent::PointerFinish { gesture_id, .. }
-                | InputEvent::LeftUp { gesture_id, .. } => Some(*gesture_id),
+                | InputEvent::PointerButton { gesture_id, .. } => Some(*gesture_id),
                 _ => None,
             };
+            if let InputEvent::PointerButton {
+                gesture_id,
+                down: false,
+                ..
+            } = *event
+                && self.gestures.already_finished(gesture_id)
+                && !self.pointer.state.any()
+            {
+                input_results.push(InputResult {
+                    accepted: true,
+                    detail: "gesture was already released".into(),
+                });
+                self.input_accepted += 1;
+                continue;
+            }
             if gesture_id.is_some_and(|id| self.gestures.stale(id)) {
                 input_results.push(InputResult {
                     accepted: false,
@@ -2620,6 +2633,21 @@ impl Host {
                 if let InputEvent::PointerFinish { gesture_id, cancel } = *event {
                     return self.finish_pointer(gesture_id, cancel);
                 }
+                if let InputEvent::PointerButton { button, down, .. } = *event {
+                    if down {
+                        self.input_target
+                            .as_ref()
+                            .unwrap_or(&self.target)
+                            .held_pointer_context(&self.keyboard)?;
+                        self.pointer.press(button)?;
+                    } else {
+                        self.pointer.release_button(button)?;
+                    }
+                    if !self.pointer.state.any() {
+                        self.gestures.finish();
+                    }
+                    return Ok(());
+                }
                 if let InputEvent::Viewport { spec } = *event {
                     return self.apply_viewport(spec, placement, capture);
                 }
@@ -2627,8 +2655,8 @@ impl Host {
                     event,
                     InputEvent::Move { .. }
                         | InputEvent::Click { .. }
-                        | InputEvent::LeftDown { .. }
-                        | InputEvent::LeftUp { .. }
+                        | InputEvent::PointerBegin { .. }
+                        | InputEvent::Wheel { .. }
                 ) {
                     if let Some(key) = surface {
                         self.surfaces.target(key)?;
@@ -2637,7 +2665,7 @@ impl Host {
                         self.validate_pointer_geometry(event)?;
                     }
                 }
-                if let InputEvent::LeftDown {
+                if let InputEvent::PointerBegin {
                     x,
                     y,
                     width,
@@ -2651,7 +2679,7 @@ impl Host {
                     height,
                     ..
                 } = *event
-                    && !self.pointer.state.held
+                    && !self.pointer.state.any()
                 {
                     self.input_target
                         .as_ref()
@@ -2675,7 +2703,7 @@ impl Host {
                         );
                     }
                 }
-                let gesture = if let InputEvent::LeftDown {
+                let gesture = if let InputEvent::PointerBegin {
                     gesture_id, x, y, ..
                 } = *event
                 {
@@ -2719,7 +2747,7 @@ impl Host {
                 if let Some(g) = gesture {
                     ensure!(self.gestures.begin(g), "pointer begin state changed");
                 }
-                if !self.pointer.state.held {
+                if !self.pointer.state.any() {
                     self.gestures.finish();
                 }
                 Ok(())
@@ -2988,7 +3016,7 @@ fn run(args: Arguments) -> Result<()> {
     };
     log(&mut host.log, "ready", metadata)?;
     while Instant::now() < host.deadline {
-        if (host.pointer.state.held
+        if (host.pointer.state.any()
             || !host.keyboard.owned.is_empty()
             || host.unicode.pending.is_some())
             && host.cleanup_owned_input().is_err()
@@ -3016,7 +3044,7 @@ fn run(args: Arguments) -> Result<()> {
         .as_ref()
         .err()
         .map(|error| format!("{error:#}"));
-    let summary = json!({ "requests": host.requests, "frames": host.frame_id, "input_accepted": host.input_accepted, "source_pid": args.pid, "source_hwnd": args.hwnd, "session": session::snapshot(), "pointer_cleanup_pending":host.pointer.state.held, "unicode_cleanup_pending":host.unicode.pending.is_some(), "keyboard_cleanup_pending":host.keyboard.snapshot().pressed, "keyboard_state":host.keyboard.snapshot(), "cleanup_error":cleanup_error });
+    let summary = json!({ "requests": host.requests, "frames": host.frame_id, "input_accepted": host.input_accepted, "source_pid": args.pid, "source_hwnd": args.hwnd, "session": session::snapshot(), "pointer_cleanup_pending":host.pointer.state.any(), "unicode_cleanup_pending":host.unicode.pending.is_some(), "keyboard_cleanup_pending":host.keyboard.snapshot().pressed, "keyboard_state":host.keyboard.snapshot(), "cleanup_error":cleanup_error });
     fs::write(
         host.out.join("summary.json"),
         serde_json::to_vec_pretty(&summary)?,
@@ -3118,32 +3146,6 @@ mod tests {
         assert!(caret_rectangle(POINT { x: -401, y: 54 }, rect, origin, 400, 200).is_none());
         assert!(caret_rectangle(POINT { x: -1, y: 54 }, rect, origin, 400, 200).is_none());
         assert!(caret_rectangle(POINT { x: -390, y: 240 }, rect, origin, 400, 200).is_none());
-    }
-
-    #[test]
-    fn button_cleanup_never_releases_a_press_this_connection_did_not_insert() {
-        let mut state = LeftButtonState::default();
-        assert_eq!(state.release_action(true), ReleaseAction::None);
-        assert!(!state.down_result(0));
-        assert_eq!(state.release_action(true), ReleaseAction::None);
-        assert!(state.down_result(1));
-        assert_eq!(state.release_action(true), ReleaseAction::SendUp);
-        assert!(!state.down_result(1));
-        assert!(state.held);
-        assert!(state.up_result(1));
-        assert_eq!(state.release_action(true), ReleaseAction::None);
-    }
-
-    #[test]
-    fn failed_release_and_secure_desktop_keep_owned_cleanup_pending() {
-        let mut state = LeftButtonState::default();
-        assert!(state.down_result(1));
-        assert_eq!(state.release_action(false), ReleaseAction::Defer);
-        assert!(state.held);
-        assert!(!state.up_result(0));
-        assert_eq!(state.release_action(true), ReleaseAction::SendUp);
-        assert!(state.up_result(1));
-        assert!(!state.held);
     }
 
     #[derive(Default)]

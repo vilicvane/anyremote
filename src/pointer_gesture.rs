@@ -35,6 +35,9 @@ impl Gestures {
     pub fn stale(&self, id: u64) -> bool {
         !self.matches(id)
     }
+    pub fn already_finished(&self, id: u64) -> bool {
+        self.active.is_none() && self.finished.is_some_and(|g| g.id == id)
+    }
     pub fn finish(&mut self) {
         self.finished = self.active.take().or(self.finished);
     }
@@ -47,6 +50,7 @@ impl Gestures {
             |g| PointerState {
                 gesture_id: g.id,
                 held: self.active.is_some(),
+                buttons: if self.active.is_some() { 1 } else { 0 },
                 system_hit: g.system_hit,
                 offset: [
                     origin[0].saturating_sub(g.origin[0]),
@@ -85,6 +89,12 @@ mod tests {
         assert!(state.begin(gesture(2)));
         assert!(state.stale(1));
         assert!(state.matches(2));
+        assert!(!state.already_finished(1));
+        state.finish();
+        assert!(state.already_finished(2));
+        assert!(!state.already_finished(1));
+        assert!(state.begin(gesture(3)));
+        assert!(!state.already_finished(2));
     }
     #[test]
     fn displacement_does_not_accumulate_window_motion() {

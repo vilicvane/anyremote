@@ -12,6 +12,7 @@ pub enum WindowMode {
 #[serde(deny_unknown_fields)]
 pub struct WindowInfo {
     pub mode: WindowMode,
+    pub enabled: bool,
     pub applied_layout_generation: u64,
     pub title: String,
     pub system_caption: bool,

@@ -1,0 +1,42 @@
+# Native automation restricted to a never-activated test desktop. No SwitchDesktop or SendInput.
+if(-not ('IsolatedViewer' -as [type])){
+Add-Type @'
+using System;using System.ComponentModel;using System.Text;using System.Runtime.InteropServices;
+public sealed class IsolatedViewer:IDisposable {
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct Startup {public int size; public string reserved,desktop,title;public uint x,y,w,h,cx,cy,fill,flags;public ushort show,reserved2;public IntPtr reservedPtr,input,output,error;}
+ [StructLayout(LayoutKind.Sequential)] struct Info {public IntPtr process,thread;public uint pid,tid;}
+ [StructLayout(LayoutKind.Sequential)] public struct Rect {public int Left,Top,Right,Bottom;}
+ delegate bool EnumProc(IntPtr h,IntPtr p);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateDesktopW(string n,IntPtr d,IntPtr m,uint f,uint access,IntPtr sa);
+ [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr d);
+ [DllImport("user32.dll",SetLastError=true)] static extern bool SetThreadDesktop(IntPtr d);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenDesktopW(string n,uint f,bool inherit,uint access);
+ [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr d,EnumProc p,IntPtr arg);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h,StringBuilder s,int n);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcessW(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string dir,ref Startup s,out Info p);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+ [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SendMessageTimeoutW(IntPtr h,uint m,UIntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
+ [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+ [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Rect r);
+ [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+ IntPtr desktop;public uint Pid;public string Name;
+ public IsolatedViewer(string exe,string args,string dir){Name="AnyRemoteValidation-"+Guid.NewGuid().ToString("N");desktop=CreateDesktopW(Name,IntPtr.Zero,IntPtr.Zero,0,0x10000000,IntPtr.Zero);if(desktop==IntPtr.Zero)throw new Win32Exception();var s=new Startup{size=Marshal.SizeOf<Startup>(),desktop="winsta0\\"+Name};Info p;if(!CreateProcessW(exe,new StringBuilder("\""+exe+"\" "+args),IntPtr.Zero,IntPtr.Zero,false,0x08000000,IntPtr.Zero,dir,ref s,out p)){Dispose();throw new Win32Exception();}Pid=p.pid;CloseHandle(p.thread);CloseHandle(p.process);}
+ public static long Find(string name,uint pid){var d=OpenDesktopW(name,0,false,0x0041);if(d==IntPtr.Zero)throw new Win32Exception();long result=0;try{EnumDesktopWindows(d,(h,p)=>{uint actual;GetWindowThreadProcessId(h,out actual);var c=new StringBuilder(128);GetClassNameW(h,c,128);if(actual==pid&&c.ToString()=="AnyRemoteAppClient"){result=h.ToInt64();return false;}return true;},IntPtr.Zero);}finally{CloseDesktop(d);}return result;}
+ static Rect Client(long hwnd){var old=SetThreadDpiAwarenessContext(new IntPtr(-4));try{Rect r;if(!GetClientRect(new IntPtr(hwnd),out r))throw new Win32Exception();return r;}finally{SetThreadDpiAwarenessContext(old);}}
+ static long Send(long hwnd,uint message,ulong wp,long lp){UIntPtr r;if(SendMessageTimeoutW(new IntPtr(hwnd),message,new UIntPtr(wp),new IntPtr(lp),3,3000,out r)==IntPtr.Zero)throw new Win32Exception();return (long)r.ToUInt64();}
+ static void Click(long hwnd,int x,int y){long pt=(long)((uint)(ushort)x|((uint)(ushort)y<<16));Send(hwnd,0x200,0,pt);Send(hwnd,0x201,1,pt);Send(hwnd,0x202,0,pt);}
+ static T On<T>(string name,Func<T> action){if(!name.StartsWith("AnyRemoteValidation-"))throw new ArgumentException("Isolated test desktop required");T result=default(T);Exception error=null;var thread=new System.Threading.Thread(()=>{var d=OpenDesktopW(name,0,false,0x10000000);try{if(d==IntPtr.Zero||!SetThreadDesktop(d))throw new Win32Exception();SetThreadDpiAwarenessContext(new IntPtr(-4));result=action();}catch(Exception e){error=e;}finally{if(d!=IntPtr.Zero)CloseDesktop(d);}});thread.Start();thread.Join();if(error!=null)throw error;return result;}
+ public static long SendOn(string name,long h,uint m,ulong w,long l)=>On(name,()=>Send(h,m,w,l));
+ [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
+ [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
+ public static long PointOn(string name,long h,int x,int y)=>On(name,()=>{var p=new Point{X=x,Y=y};if(!ClientToScreen(new IntPtr(h),ref p))throw new Win32Exception();return (long)((uint)(ushort)p.X|((uint)(ushort)p.Y<<16));});
+ public static Rect ClientOn(string name,long h)=>On(name,()=>Client(h));
+ public static string ModeOn(string name,long h)=>On(name,()=>IsIconic(new IntPtr(h))?"minimized":IsZoomed(new IntPtr(h))?"maximized":"normal");
+ public static bool ClickOn(string name,long h,int x,int y)=>On(name,()=>{Click(h,x,y);return true;});
+ public void Dispose(){if(desktop!=IntPtr.Zero){CloseDesktop(desktop);desktop=IntPtr.Zero;}}
+}
+'@
+}

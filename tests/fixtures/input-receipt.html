@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>AnyRemote input receipt</title>
+<style>body{margin:0;font:24px Segoe UI;background:#dcfce7}#input{height:480px;background:#e0f2fe;padding:20px}#normal{height:900px;padding:20px}pre{white-space:pre-wrap;font:16px monospace}</style>
+<div id="input" tabindex="0">Mouse and wheel receipt area. Context menu suppressed in this area.<pre id="receipt"></pre></div>
+<div id="normal">Native context menu area. Right-click here.</div>
+<script>
+let events=[];const input=document.querySelector('#input'),receipt=document.querySelector('#receipt');
+for(const type of ['mousedown','mouseup','wheel','dblclick','contextmenu','keydown','keyup']){
+input.addEventListener(type,e=>{
+ if(e.type==='wheel'||e.type==='contextmenu')e.preventDefault();
+ const row={type:e.type,button:e.button,buttons:e.buttons,dx:e.deltaX,dy:e.deltaY,key:e.key,trusted:e.isTrusted};
+ events.push(row);receipt.textContent=JSON.stringify(events.slice(-12),null,1);document.title='Receipt '+JSON.stringify(row);
+},{passive:false});
+}
+</script>

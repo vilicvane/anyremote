@@ -5,7 +5,7 @@ param(
  [string[]]$AdditionalRecords=@(),
  [ValidatePattern('^[a-zA-Z0-9 .+-]+$')][string]$Title='Third-party APP',
  [ValidateRange(100,500)][int]$ContentScalePercent,
- [string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v16\release')
+ [string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v17\release')
 )
 # Prepare a selected, already-running lab APP. Showing the host GUI is a separate step.
 $ErrorActionPreference='Stop'

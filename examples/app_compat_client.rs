@@ -51,6 +51,21 @@ enum Action {
         x: f64,
         y: f64,
     },
+    PointerBegin {
+        button: remote_wire::MouseButton,
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        button: remote_wire::MouseButton,
+        down: bool,
+    },
+    Wheel {
+        horizontal: bool,
+        delta: i16,
+        x: f64,
+        y: f64,
+    },
     Text {
         value: String,
     },
@@ -241,10 +256,21 @@ impl Client {
                     .is_some_and(|t| t >= after_us)
         })?;
         let (r, p) = self.current_image().unwrap();
+        let mut alpha = [0usize; 3];
         let mut rgba = p.clone();
         for px in rgba.as_chunks_mut::<4>().0 {
+            alpha[match px[3] {
+                0 => 0,
+                255 => 2,
+                _ => 1,
+            }] += 1;
             px.swap(0, 2);
-            px[3] = 255;
+            // PNG uses straight alpha; WGC and native composition use premultiplied BGRA.
+            if px[3] > 0 && px[3] < 255 {
+                for i in 0..3 {
+                    px[i] = (u32::from(px[i]) * 255 / u32::from(px[3])).min(255) as u8;
+                }
+            }
         }
         let mut encoder = png::Encoder::new(
             fs::File::create(self.out.join(format!("{name}.png")))?,
@@ -254,7 +280,7 @@ impl Client {
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header()?.write_image_data(&rgba)?;
-        let record = json!({"image":format!("{name}.png"),"frame":r});
+        let record = json!({"image":format!("{name}.png"),"frame":r,"alpha":{"transparent":alpha[0],"partial":alpha[1],"opaque":alpha[2]}});
         self.snapshot_frame = r.frame_id;
         self.records.push(record);
         Ok(())
@@ -295,6 +321,7 @@ impl Client {
         self.snapshot("initial", false)?;
         self.command(vec![InputEvent::KeyboardReset { epoch: 1 }], true)?;
         let mut viewport_generation = 0;
+        let mut gesture_id = 0;
         for action in actions {
             match action {
                 Action::Tap { virtual_key } => {
@@ -347,6 +374,60 @@ impl Client {
                             y: (y * f64::from(r.height)) as u32,
                             width: r.width,
                             height: r.height,
+                        }],
+                        true,
+                    )?;
+                }
+                Action::PointerBegin { button, x, y } => {
+                    ensure!(
+                        (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
+                        "invalid pointer fraction"
+                    );
+                    let r = &self.current_image().context("missing image")?.0;
+                    gesture_id += 1;
+                    self.command(
+                        vec![InputEvent::PointerBegin {
+                            button,
+                            gesture_id,
+                            x: (x * f64::from(r.width)) as u32,
+                            y: (y * f64::from(r.height)) as u32,
+                            width: r.width,
+                            height: r.height,
+                            geometry_generation: r.geometry.as_ref().unwrap().generation,
+                        }],
+                        true,
+                    )?;
+                }
+                Action::PointerButton { button, down } => {
+                    self.command(
+                        vec![InputEvent::PointerButton {
+                            button,
+                            down,
+                            gesture_id,
+                        }],
+                        true,
+                    )?;
+                }
+                Action::Wheel {
+                    horizontal,
+                    delta,
+                    x,
+                    y,
+                } => {
+                    ensure!(
+                        (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
+                        "invalid wheel fraction"
+                    );
+                    let r = &self.current_image().context("missing image")?.0;
+                    self.command(
+                        vec![InputEvent::Wheel {
+                            horizontal,
+                            delta,
+                            x: (x * f64::from(r.width)) as u32,
+                            y: (y * f64::from(r.height)) as u32,
+                            width: r.width,
+                            height: r.height,
+                            geometry_generation: r.geometry.as_ref().unwrap().generation,
                         }],
                         true,
                     )?;

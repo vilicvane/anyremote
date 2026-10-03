@@ -796,13 +796,39 @@ impl PlacementLease {
         }
         unsafe { SetWindowPlacement(self.hwnd, &saved.placement) }
             .context("restore source placement")?;
+        // Geometry and showCmd alone do not prove the window is visible. Some
+        // APP transitions restore the rectangle while leaving WS_VISIBLE clear.
+        // We already verified that no later local change superseded this lease.
+        let was_visible = saved.original.style & WS_VISIBLE.0 != 0;
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } != was_visible {
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | if was_visible {
+                            SWP_SHOWWINDOW
+                        } else {
+                            SWP_HIDEWINDOW
+                        },
+                )
+            }?;
+        }
         let restored = geometry(self.hwnd, self.pid)?;
         ensure!(
             restored.window == saved.original.window
                 && restored.client == saved.original.client
                 && restored.dpi == saved.original.dpi
                 && restored.minimized == saved.original.minimized
-                && restored.maximized == saved.original.maximized,
+                && restored.maximized == saved.original.maximized
+                && (restored.style & WS_VISIBLE.0 != 0) == was_visible,
             "native placement restoration did not reproduce original geometry/DPI"
         );
         self.saved = None;

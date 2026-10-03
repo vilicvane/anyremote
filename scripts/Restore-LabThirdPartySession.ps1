@@ -18,7 +18,7 @@ public static class AppRestore {
  [DllImport("user32.dll",SetLastError=true)] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int hgt,uint flags);
 }
 "@
-$held=@(1,2,4,16,17,18,91,92,160,161,162,163,164,165|Where-Object {([int][LabWindows]::GetAsyncKeyState($_)-band 32768)-ne 0})
+$held=@(1,2,4,5,6,16,17,18,91,92,160,161,162,163,164,165|Where-Object {([int][LabWindows]::GetAsyncKeyState($_)-band 32768)-ne 0})
 if($held.Count){throw 'Input remains held; leaving host alive for cleanup'}
 $hostProcess=Get-Process -Id $record.host.pid -ErrorAction SilentlyContinue
 if($hostProcess){if($hostProcess.Path -cne $record.host.exe){throw 'Host PID was reused'};Stop-Process -Id $hostProcess.Id;$hostProcess.WaitForExit()}
@@ -30,9 +30,10 @@ foreach($app in $record.apps){
   if((Get-Process -Id $before.Pid).SessionId -ne [AppRestore]::WTSGetActiveConsoleSessionId()){throw 'APP session is not the console'}
   $null=[LabWindows]::Restore($before.Hwnd,$before.Pid,$app.placement)
   $b=$before.Bounds
-  if(-not [AppRestore]::SetWindowPos([IntPtr]$before.Hwnd,[IntPtr]::Zero,$b.Left,$b.Top,($b.Right-$b.Left),($b.Bottom-$b.Top),0x14)){throw 'Restore original outer bounds failed'}
+  $flags=0x14 -bor $(if($before.Visible){0x40}else{0x80})
+  if(-not [AppRestore]::SetWindowPos([IntPtr]$before.Hwnd,[IntPtr]::Zero,$b.Left,$b.Top,($b.Right-$b.Left),($b.Bottom-$b.Top),$flags)){throw 'Restore original outer bounds failed'}
   $after=[LabWindows]::Read($before.Hwnd)
-  $verified=$after.Dpi -eq $before.Dpi -and $after.Client.Right -eq $before.Client.Right -and $after.Client.Bottom -eq $before.Client.Bottom -and $after.Bounds.Left -eq $before.Bounds.Left -and $after.Bounds.Top -eq $before.Bounds.Top -and $after.Bounds.Right -eq $before.Bounds.Right -and $after.Bounds.Bottom -eq $before.Bounds.Bottom
+  $verified=$after.Visible -eq $before.Visible -and $after.Dpi -eq $before.Dpi -and $after.Client.Right -eq $before.Client.Right -and $after.Client.Bottom -eq $before.Client.Bottom -and $after.Bounds.Left -eq $before.Bounds.Left -and $after.Bounds.Top -eq $before.Bounds.Top -and $after.Bounds.Right -eq $before.Bounds.Right -and $after.Bounds.Bottom -eq $before.Bounds.Bottom
   $results+=@{before=$before;after=$after;verified=$verified}
  }catch{$results+=@{hwnd=$app.window.Hwnd;error=$_.Exception.Message}}
 }
