@@ -44,6 +44,7 @@ pub const CONTEXT: u32 = 4;
 pub const CLOSED: u32 = 8;
 pub const STYLE: u32 = 16;
 pub const SURFACES: u32 = 32;
+pub const IME: u32 = 64;
 
 #[derive(Default)]
 pub struct WindowRevisions {

@@ -1,52 +1,104 @@
-# 本地输入法与远端 TSF 代理预研
+# 本地输入法与通用远端 TSF 代理
 
-2026-10-03。目标是保留客户端自己的输入法和候选栏，让远端 APP 提供编辑上下文并绘制组词。当前完成了 Rust 只读探针和 VM 初测，尚未注册 TIP，也未接入客户端的组合、提交或取消通道。
+2026-10-03。Rust 代理输入法已接入测试客户端和 APP host。客户端继续使用用户自己的输入法和候选栏；远端只有一个通用 TSF TIP，把收到的组词更新应用到 APP 的原生 composition。远端不包含拼音、日文或韩文转换器，也不需要安装客户端使用的输入法。
 
-## 已有产品的对应机制
+## 分工与协议
 
-| 产品 | 官方资料能确认的内容 | 不能据此断言的内容 |
-|---|---|---|
-| Citrix Generic Client IME | 本地处理输入法，远端 VDA 切到 Citrix IME 作为代理 | 具体 COM 类、内部协议和实现细节没有在这份资料中公开 |
-| Horizon 本地 IME 扩展 | 本地 IME 可用于发布应用，服务端不必安装用户的输入法，启用后忽略原有服务端 IME | 用户手册不足以证明其内部与本项目拟议的 TSF TIP 完全相同 |
-| Microsoft MS-RDPETXT | 远端编辑控件通过 EditBuffer 在客户端维护文本副本，供本地输入法快速同步查询 | 不能脱离 RDP，直接把 Windows 内置的服务端实现当成通用接口使用 |
-
-来源：[Citrix IME proxy](https://support.citrix.com/external/article/CTX696545/citrix-virtual-app-and-desktop-new-micr.html)、[Horizon 发布应用使用本地 IME](https://docs.omnissa.com/HorizonClient-WindowsGuide-V2312/UseaLocalIMEwithPublishedApplicationsonHorizonWindowsClient)、[MS-RDPETXT EditBuffers](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/e671754f-653f-4cdc-a3f7-67275ba96cde)。这些资料支持采用同类思路；本项目仍使用自己的通信协议。
-
-## Rust 探针与实测
-
-代码在 `crates/tsf-probe/`。`anyremote-tsf-probe.exe` 为指定 PID/HWND 的 GUI 线程安装一次 WH_CALLWNDPROC 钩子，加载 `anyremote_tsf_agent.dll`。DLL 在 APP 线程通过 TF_GetThreadMgr 取得现有管理器，读取焦点文档与顶层上下文，在同步只读 edit session 内查询选区、文字范围和布局。结束后配对 Deactivate、撤销钩子并关闭共享内存。不创建替代文档，不修改文字、选区、组合或输入法配置。
-
-两端均限制为 `ANYREMOTE-LAB`，要求位数匹配；请求校验 PID/TID，共享响应限 32 KiB。默认不返回正文，`--include-test-text` 只用于专门构造的测试文字，读取插入点附近的有限范围。3 秒 SendMessageTimeout 是故障期限，不用于采样、等待文字布局或输入节奏。同步 edit session 被拒绝时直接记录结果，不能把拒绝解释成 APP 不支持 TSF。此探针不是生产环境的安全边界，也不是正式的输入法安装器。
-
-```powershell
-cargo build --release -p anyremote-tsf-probe
-# 在专用 VM 的交互用户会话中运行；输出路径必须可写。
-anyremote-tsf-probe.exe --pid <PID> --hwnd <HWND> `
-  --dll C:\AnyRemoteLab\scripts\anyremote_tsf_agent.dll `
-  --out "$env:TEMP\tsf-context.json" --include-test-text
+```mermaid
+sequenceDiagram
+    participant I as 客户端系统输入法
+    participant C as AnyRemote 客户端
+    participant T as 远端通用 TSF TIP
+    participant A as 远端 APP
+    A->>T: 焦点、编辑、布局事件
+    T->>C: 上下文代次、插入点、周边文本、输入提示
+    I->>C: 开始、组词文本、光标、显示属性
+    C->>T: Begin / Update
+    T->>A: 异步 edit session 更新原生 composition
+    A-->>C: APP 画面
+    I->>C: 提交或取消
+    C->>T: Commit / Abort
+    T->>A: 提交或清理 composition
 ```
 
-VM 中使用单独的 Edge 测试窗口，保留用户原浏览器的标签页。测试通过 VM 内的 SendInput 写入专门的中英文文字，探针本身保持只读。
+Windows 的输入配置文件需要关联 LANGID，因此注册器为已安装语言和常见中日韩语言注册同一个 COM 实现。语言配置文件不是不同的转换算法。生产路径只为目标 UI 线程临时激活代理，断开时恢复该线程原配置；不设置系统默认输入法。
 
-| 实测对象 | 读到的信息 | 观察到的限制 |
+普通按键继续走原始键盘协议。客户端通过 IMM 兼容接口读取系统输入法事件；只有输入法处理的组词和提交走文本事务。IME On/Off、转换键、韩文/日文模式键由本地输入法处理，非组词状态的 Escape 保持原始按键语义。
+
+线协议版本为 **18**。`Begin` 绑定焦点 epoch 和唯一 composition ID；`Update/Commit/Cancel` 使用严格连续序号。文字、光标和属性位置均以 UTF-16 单元计数。拒绝损坏的代理对、越界位置、超长文本、重复提交、序号缺口和旧上下文操作。每次最多 4096 UTF-16 单元；IPC 映射和响应也有独立上限。
+
+韩文等输入法可以在一次组词过程中提交前一段并立即开始下一段。客户端先处理 RESULTSTR，再处理新 COMPSTR；已提交事务的迟到结束通知不能取消下一段。网络或 IPC 超时具有未知结果时，不重发文字。
+
+## 生命周期与位置
+
+远端通过 TSF 焦点、上下文栈、编辑和布局通知更新信息。edit session 使用异步写锁，APP UI 线程不等待网络。连接独立拥有租约事件；即使 host 进程还活着，连接退出也会清理对应 composition。额外监视 owner 进程退出，避免崩溃留下代理状态。Windows 切换输入配置并停用代理后，事件触发的快照会在连接租约仍有效时重新激活它，同时分配新的上下文代次，拒绝旧请求。
+
+取消只清理本事务实际写入的内容。如果 APP 在此期间外部改写文档，保留 APP 的改动。客户端失焦、最小化、源窗口切换、队列溢出和连接结束会释放输入状态并取消自己拥有的事务。清理消息带 composition ID，不能误取消后来的事务。
+
+插入点来自远端 GetTextExt 的物理屏幕坐标，按当前窗口/画面几何代次映射到客户端。布局暂不可用、范围被裁剪或 APP 返回整段矩形时，不把它当成精确插入点；继续使用既有原生/UIA 定位能力。远端 APP 绘制组词，因此字体、换行和富文本继承由 APP 决定。候选栏仍由本机输入法绘制。
+
+本地 IMR_DOCUMENTFEED 只读取已经验证的缓存，不同步查询网络。周边文字有界，并避开被截断的 UTF-16 代理对。密码和敏感字段不发送周边正文。输入范围提示通过 SetInputScopes 传给本机输入法；常规诊断日志仅记录正文长度和位置，不复制正文。IMR_QUERYCHARPOSITION 只回答当前已知光标位置，不猜测其他字符的位置。
+
+整个新增运行路径没有采样定时器或周期轮询。内核事件、窗口消息和条件变量驱动工作；3 秒 IPC 故障期限用于终止无响应请求，不用于输入节奏。测试脚本同样使用事件与有界故障等待。
+
+## 能力回退
+
+| 场景 | 当前行为 |
+|---|---|
+| 可用的 TSF 编辑上下文、折叠插入点 | 远端原生 composition |
+| 选中非空文本，尤其混合富文本 | 保留远端选区，本地组词，提交时通过原有 Unicode 输入替换选区 |
+| 标准 Win32 EDIT、没有启用 TSF 的 RichEdit、自绘控件无可靠上下文 | 本地组词和既有 Unicode 提交路径 |
+| 只读、密码或敏感字段 | 不发布可写 TSF 能力；敏感字段不发布正文或几何信息 |
+| APP 主动终止、焦点变更、旧请求、超时 | 结束对应事务或明确拒绝，不能自动重放文字 |
+
+非空选区回退是实测后的保护措施：把混合粗体/斜体选区先替换成组词，取消时仅恢复字符串，无法恢复 APP 内部全部格式结构。当前代理不声称能够通用地序列化任意编辑器的格式。
+
+RichEdit 还暴露出 CRLF 写入后 composition 范围收缩的问题。适配层先把逻辑换行统一成单个 LF，再按 APP 实际返回的 CR/LF 表示映射光标和属性；保留传输层的原始 UTF-16 内容。只允许等价换行变换，其他截断或替换明确报错。
+
+## 验证结果
+
+环境：Windows 11 x64 VM，Edge Chromium、启用 TSF 的 RICHEDIT50W、标准 EDIT；当前控制台会话，96 DPI。主机自动测试客户端运行在从未切换到前台的独立桌面，实际输入法按键只在 VM 中注入。用户原完整 Edge 的进程与标签页保留。
+
+| 层次 | 已验证内容 | 证据 |
 |---|---|---|
-| Edge Chromium textarea，96 DPI | 非空中英文上下文；UTF-16 选区位置 31、长度 0；屏幕插入范围 `[420,179,420,210]`；view HWND 与目标一致 | 查询的字体名称、point 字号和字重属性均未提供。一次立即读取仍看到旧的空文本，说明还必须处理渲染器异步更新 |
-| 标准 Win32 EDIT，96 DPI | 焦点上下文、布局、Segoe UI 字体名称 | 即使测试设置了非空正文与选区，TSF 快照仍给出位置 0、长度 0、空正文；字号和字重未提供。不能把这个适配上下文的 ACP 偏移当成原控件文档偏移 |
+| 远端控件 | 13 项：EDIT 回退、原生组词、Unicode/emoji/组合字符、取消、选区保护、重复/缺序拒绝、空文本、换行和 RTL、只读/密码、外部改写、detach | Test-NativeControls-final24.json |
+| Edge 基础 | 9 项：真实 DOM composition 事件、选区回退和替换、多行/RTL/emoji、分段提交、焦点变化、只读/密码、detach | Test-Edge-final24.json |
+| Edge 编辑行为 | 7 项：混合格式保护、17px Georgia 斜体与光标位置、原生撤销/重做、RTL、富文本字体继承、周边文本边界、owner 崩溃清理 | Test-EdgeExtended-final24.json |
+| 本机系统输入法 | 微软拼音 5 项、日文 3 项、韩文 2 项；选词、取消、退格、光标/分节、连续提交、韩文部分结果与后续组词 | local-ime-pinyin-final23.json、local-ime-japanese-final23.json、local-ime-korean-final24.json |
+| 完整客户端/host/TIP/Edge 链路 | 提交、取消、客户端崩溃清理、重连；重放上述真实中日韩组词事件，APP 最终文字与预期逐字一致，零拒绝/丢弃 | client-final23-*.json、client-reconnect23-replay*.json |
+| 窗口状态 | 组词期间最小化、还原后保持已提交正文，清理未提交内容 | client-minimize23*.json、client-restore23.json |
+| 输入配置切换 | 会话切换到其他 IME 后，重新激活通用代理；旧 epoch 的开始请求被拒绝，新输入成功 | profile-recovery24.json |
+| 单元与接口 | 事务生命周期、序号溢出、UTF-16/属性边界、IPC 身份/长度/取消、COM 枚举、换行映射、同步查询缓冲区、输入提示、键盘路由 | 203 项工作区 Rust tests |
 
-这些是当前控件和系统配置下的观察，不代表所有版本或所有输入法的行为。标准 EDIT 的适配结果仍需用正式 TIP 激活后的行为继续核对，不能先宣称它绝不支持完整上下文。Edge 中字体属性缺失，也不意味着 APP 无法按其自身字体渲染 composition。
+证据位于本地 artifacts/ime-native-20261003/；可重复的脚本与页面在 scripts/ime/。validation-summary.json 保留简短、无用户正文的结果索引。录制器验证的是本机输入法到客户端事务的转换，单独不算远端 APP 端到端证据；表中完整链路重放补上了这一层。
 
-证据在 `artifacts/tsf-probe-20261003/contexts-unicode.json`、`contexts-final.json` 和 `probe-contexts-final.ps1`。初测修正了 windows-rs 的一个诊断陷阱：成功返回空 COM 接口时，便利方法可能表现为 HRESULT 为 S_OK 的 Error；现在显式区分“无焦点文档/无属性”和真正的失败。IPC 测试覆盖错误目标身份、重名映射、超长响应和恶意长度；工作区测试、Clippy、格式检查通过。
+日文测试最初连续切换输入配置后立即发键，仍处于字母模式。分开配置激活阶段与按键阶段，再发送原生 IME On 键，确认得到“日本語”和“今日はいい天気です”。没有在产品路径增加等待或按语言转换逻辑。
 
-## 下一阶段实现边界
+## 尚未覆盖的边界
 
-正式方案应由远端 TSF TIP 维护 APP 中的 composition，客户端 text store 连接本机输入法。客户端继续展示本机候选栏，组合文字与显示属性交给远端 APP 绘制，这样换行、字体、富文本和选区替换由编辑器处理。[TSF compositions](https://learn.microsoft.com/en-us/windows/win32/tsf/compositions)
+- 任意选中文字的再转换：IMR_RECONVERTSTRING/IMR_CONFIRMRECONVERTSTRING 明确返回不支持。需要带文档 revision 的选区协议，不能把旧缓存直接写回。
+- 客户端是 IMM 接口接入，尚未实现完整 TSF text store；本轮实测不能代表所有第三方输入法、手写、语音或触摸键盘。
+- 尚未验证 x86/ARM64、提权 APP、安全桌面、锁屏期间的 TSF 编辑，以及 Office、Electron、自绘编辑器和跨 UI 线程子窗口的完整兼容性。当前桥接要求进程位数匹配；不同 UI 线程需要独立上下文适配。
+- 本轮字体与光标位置实测在 96 DPI 控制台环境完成。现有 DPI/窗口几何管理继续参与映射，但本轮不能替代带活跃 composition 的跨显示器 DPI 和 RDP 重连实测。
+- 桥接 hook 与注册器目前仅允许专用实验 VM；安装失败回滚、签名、按用户安装及正式产品卸载器尚不属于这套实验安装工具。
 
-需要先把下列行为做完整，再替换现有客户端的本地预编辑覆盖层：
+## 代码与使用
 
-1. **上下文生命周期。** 用焦点、文档/上下文栈、编辑和布局事件通知更新状态。焦点 epoch、文档 revision、composition ID 与已有窗口几何 generation 分开管理；焦点或窗口改变后拒绝旧操作。无有效上下文时明确回退。
-2. **事务与取消。** 开始、更新、提交、取消都有唯一序号和确认。断连、远端点击换焦点、APP 主动终止 composition，以及延迟到达的提交必须有确定结果，不能重复写入或删除已经提交的文字。
-3. **本地同步查询。** TSF 同步回调只读取本地文本副本，不等待网络；远端 edit session 内不等待 IPC。网络回复通过事件唤醒 GUI 线程申请异步编辑锁，处理异步 grant、布局暂不可用和文档变更冲突。[RequestEditSession](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession)
-4. **信息有效性。** GetTextExt 返回屏幕坐标，可能被裁剪或因布局尚未就绪而失败；候选栏需要按源窗口及图像的同一几何代次映射。字体属性属于可选能力，不能用猜测值标成精确数据。[GetTextExt](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextview-gettextext)、[字体属性](https://learn.microsoft.com/en-us/windows/win32/tsf/predefined-font-attributes)
-5. **兼容与恢复。** 优先验证 Edge 和 RichEdit，再覆盖 Win32 EDIT、Electron、自绘编辑器；对受保护/密码字段不复制周边正文。连接时仅为目标线程/上下文启用代理，断开恢复用户原输入配置；不修改系统默认输入法。x64 实验不能替代 x86/ARM64 安装与加载验证。
+crates/ime-bridge/ 提供通用 TSF TIP、异步 edit session、显示属性、进程内桥接、受限 IPC 与 VM 注册器。src/client_ime.rs 管理客户端事务；src/remote_ime.rs 管理连接租约；src/ime_document.rs 和 src/ime_scope.rs 提供本机同步查询与输入提示。src/lab_ime*.rs 仅用于显式开启的 VM 测试模式。
 
-下一项具体实验是 VM 内可卸载的最小 TIP：先验证远端 APP 能原生绘制、更新、提交和取消 composition，再接本地输入法和正式状态协议。当前客户端仍走既有 IMM32/Unicode 提交通路，没有把单次探针读数直接用于生产输入。
+```powershell
+cargo build --release --workspace
+# 以下安装/卸载只在 ANYREMOTE-LAB VM 中以管理员运行。
+anyremote-ime-lab.exe install --dll C:\AnyRemoteLab\ime\anyremote_ime_bridge.dll
+anyremote-ime-lab.exe uninstall
+# APP host 增加参数；客户端无需安装代理输入法。
+anyremote-app-host.exe <既有参数> --ime-agent-dll C:\AnyRemoteLab\ime\anyremote_ime_bridge.dll
+```
+
+详细复现方法见 scripts/ime/README.md。既有只读探针仍保留在 crates/tsf-probe/；新通路不会把只读探针的偶然快照当作编辑授权。
+
+## 对应机制与资料
+
+已有产品采用相近分工：[Citrix Generic Client IME](https://support.citrix.com/external/article/CTX696545/citrix-virtual-app-and-desktop-new-micr.html) 明确有远端 IME 代理；[Horizon 本地 IME 扩展](https://docs.omnissa.com/HorizonClient-WindowsGuide-V2312/UseaLocalIMEwithPublishedApplicationsonHorizonWindowsClient) 支持客户端处理输入法；[MS-RDPETXT EditBuffers](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/e671754f-653f-4cdc-a3f7-67275ba96cde) 描述本地编辑缓存。这些资料不能证明各产品内部实现完全一致，本项目继续使用自己的协议。
+
+实现依据：[TSF compositions](https://learn.microsoft.com/en-us/windows/win32/tsf/compositions)、[异步 RequestEditSession](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession)、[线程/会话配置激活](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfinputprocessorprofilemgr-activateprofile)、[GetTextExt](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontextview-gettextext)、[SetText](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfrange-settext)、[SetInputScopes](https://learn.microsoft.com/en-us/windows/win32/api/inputscope/nf-inputscope-setinputscopes)、[IMR_DOCUMENTFEED](https://learn.microsoft.com/en-us/windows/win32/intl/imr-documentfeed)。

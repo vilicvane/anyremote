@@ -1,0 +1,120 @@
+{
+  "date": "2026-10-03",
+  "environment": "Windows 11 x64 VM; Edge Chromium, TSF RichEdit, legacy EDIT; console 96 DPI",
+  "suites": [
+    {
+      "evidence": "Test-NativeControls-final24.json",
+      "passed": 13,
+      "cases": [
+        "legacy-capability-refused",
+        "legacy-begin-cannot-modify-selection",
+        "preedit-update-commit-unicode",
+        "selected-text-safe-fallback",
+        "cancel-preserves-surrounding",
+        "ordered-and-duplicate-rejection",
+        "empty-composition-cancel",
+        "empty-commit-preserves-surrounding",
+        "multiline-and-rtl",
+        "read-only-refusal",
+        "password-refusal",
+        "external-edit-preserved",
+        "detach-cancels-preedit"
+      ]
+    },
+    {
+      "evidence": "Test-Edge-final24.json",
+      "passed": 9,
+      "cases": [
+        "preedit-is-renderer-composition",
+        "selected-text-safe-fallback",
+        "unicode-fallback-replaces-selection",
+        "multiline-rtl-emoji",
+        "partial-commit-and-continue",
+        "focus-change-terminates-old-composition",
+        "read-only-refusal",
+        "password-refusal",
+        "detach-cancels-preedit"
+      ]
+    },
+    {
+      "evidence": "Test-EdgeExtended-final24.json",
+      "passed": 7,
+      "cases": [
+        "selected-rich-range-safe-fallback",
+        "small-font-caret-position",
+        "native-undo-redo",
+        "rtl-caret-and-text",
+        "rich-font-inheritance",
+        "bounded-surrogate-document-feed",
+        "owner-process-crash-cleanup"
+      ]
+    },
+    {
+      "evidence": "local-ime-pinyin-final23.json",
+      "passed": 5,
+      "cases": [
+        "pinyin-select-native-candidate",
+        "pinyin-escape-cancels",
+        "pinyin-backspace-and-enter",
+        "pinyin-cursor-movement",
+        "pinyin-consecutive-commits"
+      ]
+    },
+    {
+      "evidence": "local-ime-japanese-final23.json",
+      "passed": 3,
+      "cases": [
+        "japanese-convert-and-commit",
+        "japanese-escape-cancels",
+        "japanese-segment-navigation"
+      ]
+    },
+    {
+      "evidence": "local-ime-korean-final24.json",
+      "passed": 2,
+      "cases": [
+        "korean-partial-result-and-next-composition",
+        "korean-backspace-and-finish"
+      ]
+    },
+    {
+      "passed": 1,
+      "evidence": "profile-recovery24.json",
+      "cases": [
+        "profile-reactivation-rejects-old-context"
+      ]
+    }
+  ],
+  "transport_checks": [
+    "native composition commit",
+    "cancel preserves committed document",
+    "client crash cancels preedit",
+    "reconnect",
+    "real CJK event replay, exact DOM text, zero input rejected/dropped",
+    "minimize/restore cancels preedit",
+    "client selection fallback cancellation/commit, exact DOM text",
+    "latest DLL/client native commit and disconnect cleanup"
+  ],
+  "unit_tests": 203,
+  "clippy": "workspace all targets, -D warnings",
+  "format": "cargo fmt --all --check",
+  "tested_vm_dll_sha256": "C581470155009974E33FB6D3DB15AFAFED339FB25827233C464DFAA02473F7D6",
+  "limitations": [
+    "nonempty selection uses local composition plus Unicode commit",
+    "reconversion explicitly unsupported",
+    "client uses IMM compatibility, not a full TSF text store",
+    "x86/ARM64/elevated/secure desktop and other UI threads not verified",
+    "live composition across host DPI/RDP changes not verified"
+  ],
+  "registration_roundtrip": {
+    "uninstalled": true,
+    "evidence": "registration-roundtrip24.json",
+    "reinstalled": true
+  },
+  "cleanup": {
+    "evidence": "cleanup24.json",
+    "held_input": [],
+    "language_list": "en-US / 0409:00000409",
+    "original_browser_preserved": true
+  }
+}

@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>AnyRemote IME Matrix</title>
+<style>body{font:20px 'Segoe UI';background:#eef6ff;margin:24px}textarea,input,[contenteditable]{display:block;margin:10px 0;font:24px 'Segoe UI';width:800px;height:80px}#small{font:italic 17px Georgia;width:300px}#rtl{direction:rtl}</style>
+<h2>AnyRemote native IME validation</h2><p>F8: next test. All input uses Windows' normal input path.</p><textarea id="plain" autofocus></textarea><textarea id="small"></textarea><textarea id="rtl"></textarea><div id="rich" contenteditable></div><input id="password" type="password"><input id="readonly" readonly value="read only"><button id="other">Other focus</button>
+<script>
+let events=[],step=0,serial=0;
+function state(){return {step,serial:++serial,active:document.activeElement.id,fields:Object.fromEntries(['plain','small','rtl','rich','readonly'].map(id=>{let e=document.getElementById(id);return [id,{value:(e.value??e.textContent).slice(0,256),length:(e.value??e.textContent).length,start:e.selectionStart,end:e.selectionEnd,html:id==='rich'?e.innerHTML:undefined,font:getComputedStyle(e).font,direction:getComputedStyle(e).direction}]})),events:events.slice(-10)}}
+function report(){requestAnimationFrame(()=>document.title='AnyRemoteIME:'+btoa(unescape(encodeURIComponent(JSON.stringify(state())))))}
+const cases=[['plain','',0,0],['plain','ABC输入😀XYZ',3,7],['plain','ABC输入😀XYZ',3,7],['plain','',0,0],['plain','',0,0],['plain','first',0,0],['small','second',0,0],['readonly','read only',0,0],['password','',0,0],['plain','original',0,0],['rich','<b>Bold</b><i>Italic</i>',2,7],['small','small ',6,6],['plain','original',0,0],['rtl','مرحبا',5,5],['rich','<b>Bold</b><i>Italic</i>',7,7],['plain','😀'.repeat(800)+'这里'+'😀'.repeat(800),1602,1602]];
+function selectRich(el,start,end){let walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT),node,offset=0,range=document.createRange();while(node=walker.nextNode()){let n=node.length;if(start>=offset&&start<=offset+n)range.setStart(node,start-offset);if(end>=offset&&end<=offset+n){range.setEnd(node,end-offset);break}offset+=n}let s=getSelection();s.removeAllRanges();s.addRange(range)}
+document.addEventListener('keydown',e=>{if(e.key==='F8'){e.preventDefault();events=[];let [id,text,start,end]=cases[step++%cases.length];let el=document.getElementById(id);el.focus();if(!el.readOnly){if(el.isContentEditable){el.innerHTML=text;selectRich(el,start,end)}else{el.value=text;el.setSelectionRange(start,end)}}report()}},true);
+for(const name of ['compositionstart','compositionupdate','compositionend','beforeinput','input'])document.addEventListener(name,e=>{if(e.target.type==='password')return;events.push({type:e.type,id:e.target.id,data:e.data,inputType:e.inputType,composing:e.isComposing,value:e.target.value??e.target.textContent});report()});
+document.addEventListener("selectionchange",report);
+report();
+</script>

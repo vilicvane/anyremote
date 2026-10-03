@@ -62,6 +62,14 @@ mod client_keyboard;
 mod hyperv_socket;
 #[path = "../ime_composition.rs"]
 mod ime_composition;
+#[path = "../ime_document.rs"]
+mod ime_document;
+#[path = "../ime_scope.rs"]
+mod ime_scope;
+#[path = "../lab_ime.rs"]
+mod lab_ime;
+#[path = "../lab_ime_recorder.rs"]
+mod lab_ime_recorder;
 #[path = "../paint_buffer.rs"]
 mod paint_buffer;
 #[path = "../remote_wire.rs"]
@@ -77,6 +85,8 @@ const STALE_AFTER: Duration = Duration::from_secs(2);
 const MAX_QUEUED_INPUTS: usize = 256;
 const NORMAL_QUEUE_LIMIT: usize = MAX_QUEUED_INPUTS - 2;
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02a3;
+#[path = "../client_ime.rs"]
+mod client_ime;
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const DIAGNOSTIC_COPYDATA: usize = 0x41524337;
 
@@ -101,6 +111,10 @@ struct Arguments {
     /// resulting local focus/capture transfers, which do not occur across PCs.
     #[arg(long, hide = true)]
     lab_loopback_input: bool,
+    /// VM-only: record real local IME output against a deterministic document.
+    /// This mode does not open a network connection and is not a remote APP test.
+    #[arg(long, hide = true)]
+    lab_ime_record: bool,
     /// APP content scale; 100 requests 96 DPI and starts at 800x500 physical pixels.
     /// Omit to follow the local monitor. Window chrome keeps the monitor's DPI.
     #[arg(long, value_parser = clap::value_parser!(u32).range(50..=800))]
@@ -251,6 +265,7 @@ impl Connection {
     }
 }
 
+#[derive(Clone)]
 struct QueuedInput {
     event: InputEvent,
     identity: FrameIdentity,
@@ -259,6 +274,7 @@ struct QueuedInput {
 
 #[derive(Default)]
 struct InputQueue {
+    ime_failed: Option<u64>,
     surface_frames: HashMap<u64, FrameIdentity>,
     request_targets: Vec<Option<remote_wire::SurfaceKey>>,
     ordered: VecDeque<QueuedInput>,
@@ -416,7 +432,8 @@ impl InputQueue {
         {
             pointer_boundary = matches!(
                 input.event,
-                InputEvent::PointerBegin { .. }
+                InputEvent::Ime { .. }
+                    | InputEvent::PointerBegin { .. }
                     | InputEvent::PointerButton { .. }
                     | InputEvent::PointerFinish { .. }
                     | InputEvent::CancelPointer
@@ -719,6 +736,7 @@ fn is_keyboard_event(event: &InputEvent) -> bool {
             | InputEvent::KeyboardReset { .. }
             | InputEvent::Key { .. }
             | InputEvent::Text { .. }
+            | InputEvent::Ime { .. }
     )
 }
 
@@ -783,6 +801,7 @@ fn preedit_flags(flags: isize) -> bool {
 
 #[derive(Clone)]
 struct Shared {
+    ime: Option<anyremote_ime_bridge::model::Context>,
     surfaces: Vec<remote_wire::SurfaceInfo>,
     window: Option<WindowInfo>,
     frame: Option<Arc<Frame>>,
@@ -800,6 +819,7 @@ struct Shared {
     ime_units: u64,
     ime_echoes_suppressed: u64,
     ime_composing: bool,
+    ime_remote_rendering: bool,
     ime_anchor: Option<[i32; 4]>,
     ime_anchor_source: &'static str,
     pointer_release: Option<String>,
@@ -889,11 +909,13 @@ impl Default for Shared {
             ime_units: 0,
             ime_echoes_suppressed: 0,
             ime_composing: false,
+            ime_remote_rendering: false,
             ime_anchor: None,
             ime_anchor_source: "unavailable",
             pointer_release: None,
             pointer_state: Default::default(),
             text_style: None,
+            ime: None,
             ime_font_status: serde_json::Value::Null,
             preedit_units: 0,
             keyboard_state: serde_json::Value::Null,
@@ -922,6 +944,19 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     let shared = &snapshot.shared;
     let running = snapshot.running;
     let frame = snapshot.frame.as_ref();
+    let ime = shared.ime.as_ref().map(|context| {
+        let mut metadata = json!(context);
+        // The synchronous IME cache needs nearby text, but diagnostics do not.
+        metadata["surrounding"] =
+            context
+                .surrounding
+                .as_ref()
+                .map_or(serde_json::Value::Null, |text| {
+                    json!({"utf16_units":text.text.len(),"selection":text.selection,
+                "composition":text.composition})
+                });
+        metadata
+    });
     json!({
         "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,
@@ -938,13 +973,14 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "last_live_response_age_ms": shared.last_live_response.map(|at| at.elapsed().as_millis()),
         "cursor": shared.cursor, "caret": shared.caret,
         "text_style":shared.text_style,
+        "remote_ime":ime,
         "pointer_release":shared.pointer_release,"pointer_state":shared.pointer_state,
         "keyboard_state":shared.keyboard_state,"keyboard_client":shared.keyboard_client,
         "keyboard_release":shared.keyboard_release,
         "local_ime": {"starts":shared.ime_starts,"commits":shared.ime_commits,
             "committed_utf16_units":shared.ime_units,"echoes_suppressed":shared.ime_echoes_suppressed,
             "composing":shared.ime_composing,"anchor_client_rect":shared.ime_anchor,"anchor_source":shared.ime_anchor_source,
-            "font":shared.ime_font_status,"preedit_utf16_units":shared.preedit_units,"preedit_rendering":"local inline overlay"},
+            "font":shared.ime_font_status,"preedit_utf16_units":shared.preedit_units,"preedit_rendering":if shared.ime_remote_rendering {"remote APP composition"} else {"local inline overlay"}},
     })
 }
 
@@ -1044,7 +1080,11 @@ impl Telemetry {
                         json!(control.status_coalesced.load(Ordering::Relaxed));
                     if let Err(error) = serde_json::to_vec_pretty(&value)
                         .map_err(std::io::Error::other)
-                        .and_then(|bytes| fs::write(out.join("client-status.json"), bytes))
+                        .and_then(|bytes| {
+                            let pending = out.join("client-status.pending");
+                            fs::write(&pending, bytes)?;
+                            fs::rename(pending, out.join("client-status.json"))
+                        })
                     {
                         let _ = writeln!(
                             trace,
@@ -1248,6 +1288,28 @@ fn worker(
                             let (sent, keyboard_client, last_error) = {
                                 let mut queue = reader_events.lock().unwrap();
                                 let (sent, error) = queue.accept_ack(&response)?;
+                                for (event, ack) in sent.events.iter().zip(&response.input_results)
+                                {
+                                    let event = match event {
+                                        InputEvent::Surface { event, .. } => event.as_ref(),
+                                        event => event,
+                                    };
+                                    if !ack.accepted
+                                        && let InputEvent::Ime { operation } = event
+                                    {
+                                        use anyremote_ime_bridge::model::Operation;
+                                        queue.ime_failed = match operation {
+                                            Operation::Begin { composition, .. }
+                                            | Operation::Update { composition, .. }
+                                            | Operation::Commit { composition, .. }
+                                            | Operation::Cancel { composition, .. }
+                                            | Operation::Abort { composition } => {
+                                                Some(*composition)
+                                            }
+                                            Operation::Snapshot => None,
+                                        };
+                                    }
+                                }
                                 let mut evidence = queue.keyboard.evidence();
                                 evidence["reset_discarded_events"] =
                                     json!(queue.reset_discarded_events);
@@ -1320,6 +1382,7 @@ fn worker(
                                 state.cursor = frame.response.cursor;
                                 state.caret = frame.response.caret;
                                 state.text_style = frame.response.text_style.clone();
+                                state.ime = frame.response.ime.clone();
                                 state.geometry = frame.response.geometry.clone();
                                 state.window = frame.response.window.clone();
                                 state.surfaces = frame.response.surfaces.clone();
@@ -1332,6 +1395,7 @@ fn worker(
                                     state.cursor = None;
                                     state.caret = None;
                                     state.text_style = None;
+                                    state.ime = None;
                                 }
                                 let current = state.usable_frame().map(|frame| frame.identity());
                                 if frame_response.surface.is_none() {
@@ -1456,6 +1520,7 @@ fn worker(
     state.cursor = None;
     state.caret = None;
     state.text_style = None;
+    state.ime = None;
     state.geometry = None;
     state.message = match result {
         Ok(()) => "Connection closed. The host releases this connection's owned input.".into(),
@@ -1713,6 +1778,7 @@ impl ClientScene {
                     state.geometry = None;
                     state.caret = None;
                     state.text_style = None;
+                    state.ime = None;
                 }
             }
         }
@@ -1765,6 +1831,9 @@ struct Ui {
     last_paint: RefCell<Option<PaintSnapshot>>,
     preedit: RefCell<ime_composition::Composition>,
     ime_font: RefCell<Option<ime_composition::FontStyle>>,
+    remote_ime: RefCell<client_ime::Session>,
+    ime_scopes: RefCell<Vec<i32>>,
+    next_composition: Arc<std::sync::atomic::AtomicU64>,
     ime_target: Cell<Option<FrameIdentity>>,
     ime_canceling: Cell<bool>,
     ime_accepting: Cell<bool>,
@@ -1832,6 +1901,9 @@ impl Ui {
             last_paint: RefCell::new(None),
             preedit: RefCell::new(ime_composition::Composition::default()),
             ime_font: RefCell::new(None),
+            remote_ime: RefCell::new(client_ime::Session::default()),
+            ime_scopes: RefCell::new(vec![]),
+            next_composition: self.next_composition.clone(),
             ime_target: Cell::new(None),
             ime_canceling: Cell::new(false),
             ime_accepting: Cell::new(true),
@@ -1890,6 +1962,63 @@ impl Ui {
             state.message = "Input queue full; complete text commit refused.".into();
         }
         accepted
+    }
+    fn start_remote_ime(&self, identity: FrameIdentity) -> bool {
+        let context = self.shared.lock().unwrap().ime.clone();
+        let Some(context) = context.filter(|c| c.supported) else {
+            return false;
+        };
+        let id = self.next_composition.fetch_add(1, Ordering::Relaxed);
+        let mut next = self.remote_ime.borrow().clone();
+        let operation = next.start(&context, id);
+        if operation.is_some_and(|operation| self.queue(InputEvent::Ime { operation }, identity)) {
+            self.remote_ime.replace(next);
+            self.shared.lock().unwrap().ime_remote_rendering = true;
+            true
+        } else {
+            false
+        }
+    }
+    fn update_remote_ime(
+        &self,
+        composition: &ime_composition::Composition,
+        identity: FrameIdentity,
+    ) -> bool {
+        if !self.remote_ime.borrow().remote {
+            return true;
+        }
+        if self.remote_ime.borrow().active.is_none() && !self.start_remote_ime(identity) {
+            return false;
+        }
+        let preedit = anyremote_ime_bridge::model::Preedit {
+            text: composition.text.clone(),
+            cursor: composition.cursor.unwrap_or(composition.text.len()) as u32,
+            attributes: composition.attributes.clone(),
+        };
+        let mut next = self.remote_ime.borrow().clone();
+        let operation = next.update(preedit);
+        if operation.is_some_and(|operation| self.queue(InputEvent::Ime { operation }, identity)) {
+            self.remote_ime.replace(next);
+            true
+        } else {
+            false
+        }
+    }
+    fn commit_ime(&self, text: &[u16], identity: FrameIdentity) -> bool {
+        if !self.remote_ime.borrow().remote {
+            return self.queue_text(text, identity);
+        }
+        if self.remote_ime.borrow().active.is_none() && !self.start_remote_ime(identity) {
+            return false;
+        }
+        let mut next = self.remote_ime.borrow().clone();
+        let operation = next.commit(text.to_vec());
+        if operation.is_some_and(|operation| self.queue(InputEvent::Ime { operation }, identity)) {
+            self.remote_ime.replace(next);
+            true
+        } else {
+            false
+        }
     }
     fn finish_diagnostic(&self, id: &str) -> bool {
         let finished = self.diagnostic_capture.borrow_mut().finish(id);
@@ -2529,6 +2658,24 @@ unsafe fn invalidate_preedit(hwnd: HWND, ui: &Ui) {
 }
 
 unsafe fn clear_preedit(hwnd: HWND, ui: &Ui, cancel_system: bool) {
+    let abort = ui.remote_ime.borrow_mut().end();
+    if let Some(operation) = abort
+        && let Some(identity) = ui.ime_target.get()
+    {
+        let mut queue = ui.events.lock().unwrap();
+        let input = QueuedInput {
+            event: InputEvent::Ime { operation },
+            identity,
+            created: Instant::now(),
+        };
+        if !queue.push(input.clone()) {
+            // Reserve cancellation even when updates have filled the queue.
+            // Reset drops unsent IME edits and releases remote keyboard ownership.
+            queue.reset_keyboard("IME cancellation reserved queue capacity");
+            queue.ordered.clear();
+            queue.ordered.push_back(input);
+        }
+    }
     ui.composing.set(false);
     ui.ime_target.set(None);
     ui.composition_caret.set(None);
@@ -2541,6 +2688,7 @@ unsafe fn clear_preedit(hwnd: HWND, ui: &Ui, cancel_system: bool) {
     {
         let mut state = ui.shared.lock().unwrap();
         state.ime_composing = false;
+        state.ime_remote_rendering = false;
         state.preedit_units = 0;
     }
     unsafe {
@@ -2581,7 +2729,7 @@ unsafe fn update_ime_position(hwnd: HWND, ui: &Ui, force: bool) {
             }
         }
     }
-    if !ui.preedit.borrow().text.is_empty() {
+    if !ui.remote_ime.borrow().remote && !ui.preedit.borrow().text.is_empty() {
         unsafe {
             let dc = GetDC(Some(hwnd));
             if !dc.0.is_null() {
@@ -2732,7 +2880,10 @@ impl KeyRoute {
 
 fn key_route(message: u32, key: u16, flags: isize, composing: bool) -> KeyRoute {
     let raw = client_keyboard::RawKey::from_message(message, key, flags);
-    if composing || matches!(key, 0xe5 | 0xe7) {
+    // Conversion and mode keys belong to the client's IME even before its first
+    // composition. Forwarding IME_ON / Hangul / Convert to the remote APP leaves
+    // Japanese and Korean input modes unable to start locally.
+    if composing || matches!(key, 0x15..=0x1a | 0x1c..=0x1f | 0xe5 | 0xe7 | 0xf0..=0xf5) {
         KeyRoute::LocalIme(raw)
     } else {
         KeyRoute::Raw(raw)
@@ -2966,6 +3117,7 @@ unsafe fn paint_layered(hwnd: HWND, ui: &Ui, size: [i32; 2]) -> Result<()> {
     let buffer = buffer.as_mut().unwrap();
     buffer.update(&frame.bgra, [frame.response.width, frame.response.height])?;
     if ui.composing.get()
+        && !ui.remote_ime.borrow().remote
         && !ui.preedit.borrow().text.is_empty()
         && let Some(placement) = unsafe { overlay_placement(hwnd, ui) }
     {
@@ -3086,6 +3238,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 SRCCOPY,
             );
             if ui.composing.get()
+                && !ui.remote_ime.borrow().remote
                 && !ui.preedit.borrow().text.is_empty()
                 && let Some(placement) = overlay_placement(hwnd, ui)
                 && let Err(error) = ime_composition::render(
@@ -3319,6 +3472,22 @@ unsafe extern "system" fn window_proc(
                 {
                     clear_preedit(hwnd, ui, true);
                 }
+                let ime_context = ui.shared.lock().unwrap().ime.clone();
+                let invalid_ime = ui.remote_ime.borrow().invalidated(ime_context.as_ref());
+                let rejected = ui
+                    .remote_ime
+                    .borrow()
+                    .last_transaction
+                    .is_some_and(|id| ui.events.lock().unwrap().ime_failed == Some(id));
+                if invalid_ime || rejected {
+                    clear_preedit(hwnd, ui, true);
+                }
+                let scopes = ime_scope::hints(ime_context.as_ref());
+                if *ui.ime_scopes.borrow() != scopes {
+                    ui.ime_scopes.replace(scopes.clone());
+                    let result = ime_scope::apply(hwnd, &scopes);
+                    ui.telemetry.trace("ime_scope",json!({"scopes":scopes,"accepted":result.is_ok(),"error":result.err().map(|e|e.to_string())}));
+                }
                 if ui.composing.get() {
                     update_ime_position(hwnd, ui, message == WM_SIZE);
                 }
@@ -3372,8 +3541,69 @@ unsafe extern "system" fn window_proc(
                     return LRESULT(0);
                 }
                 ui.expire_diagnostic();
+                if commit.action.starts_with("system_ime_") {
+                    let result = match commit.action.as_str() {
+                        "system_ime_activate" => commit
+                            .language
+                            .ok_or_else(|| anyhow::anyhow!("language missing"))
+                            .and_then(|language| lab_ime::activate(hwnd, language)),
+                        "system_ime_key" => commit
+                            .key
+                            .ok_or_else(|| anyhow::anyhow!("key missing"))
+                            .and_then(|key| lab_ime::key(hwnd, key))
+                            .map(|eaten| format!("key consumed: {eaten}")),
+                        "system_ime_finish" => lab_ime::finish(hwnd).map(|_| "restored".into()),
+                        "system_ime_open" => lab_ime::open(hwnd),
+                        _ => Err(anyhow::anyhow!("unknown system IME test")),
+                    };
+                    let accepted = result.is_ok();
+                    ui.telemetry.trace("system_ime_test",json!({"action":commit.action,"accepted":accepted,"detail":result.unwrap_or_else(|e|format!("{e:#}"))}));
+                    return LRESULT(isize::from(accepted));
+                }
                 if commit.action == "finish" && commit.utf16.is_empty() {
                     return LRESULT(isize::from(ui.finish_diagnostic(&commit.commit_id)));
+                }
+                if commit.action.starts_with("ime_") {
+                    let identity = frame.identity();
+                    let accepted = match commit.action.as_str() {
+                        "ime_begin" if !ui.composing.get() => {
+                            begin_local_keyboard(ui);
+                            ui.ime_target.set(Some(identity));
+                            ui.composing.set(true);
+                            ui.ime_accepting.set(true);
+                            ui.start_remote_ime(identity)
+                        }
+                        "ime_update" if ui.composing.get() => {
+                            match ime_composition::Composition::new(
+                                commit.utf16,
+                                commit.attributes,
+                                vec![],
+                                commit.cursor.unwrap_or(-1),
+                            ) {
+                                Ok(c) => {
+                                    let accepted = ui.update_remote_ime(&c, identity);
+                                    if accepted {
+                                        ui.preedit.replace(c);
+                                    } else {
+                                        clear_preedit(hwnd, ui, true);
+                                    }
+                                    accepted
+                                }
+                                Err(_) => false,
+                            }
+                        }
+                        "ime_commit" if ui.composing.get() => {
+                            ui.commit_ime(&commit.utf16, identity)
+                        }
+                        "ime_end" => {
+                            clear_preedit(hwnd, ui, false);
+                            true
+                        }
+                        _ => false,
+                    };
+                    update_ime_position(hwnd, ui, true);
+                    invalidate_preedit(hwnd, ui);
+                    return LRESULT(isize::from(accepted));
                 }
                 if ui.diagnostic_capture.borrow().active.is_some() {
                     return LRESULT(0);
@@ -3778,6 +4008,7 @@ unsafe extern "system" fn window_proc(
                 ui.composition_font.borrow_mut().take();
                 ui.preedit.replace(ime_composition::Composition::default());
                 ui.ime_echo.borrow_mut().new_key();
+                ui.start_remote_ime(frame.identity());
                 {
                     let mut state = ui.shared.lock().unwrap();
                     state.ime_starts += 1;
@@ -3806,12 +4037,14 @@ unsafe extern "system" fn window_proc(
                         Ok(text) => {
                             let delivered = ui.ime_target.get() == Some(identity)
                                 && ui.current().is_some_and(|frame| {
-                                    frame.identity() == identity && ui.queue_text(&text, identity)
+                                    frame.identity() == identity && ui.commit_ime(&text, identity)
                                 });
                             if delivered {
                                 let mut state = ui.shared.lock().unwrap();
                                 state.ime_commits += 1;
                                 state.ime_units += text.len() as u64;
+                            } else {
+                                clear_preedit(hwnd, ui, true);
                             }
                             ui.ime_echo.borrow_mut().committed(&text);
                         }
@@ -3827,7 +4060,11 @@ unsafe extern "system" fn window_proc(
                     match ime_composition::read(hwnd) {
                         Ok(composition) => {
                             ui.shared.lock().unwrap().preedit_units = composition.text.len();
-                            ui.preedit.replace(composition);
+                            if ui.update_remote_ime(&composition, identity) {
+                                ui.preedit.replace(composition);
+                            } else {
+                                clear_preedit(hwnd, ui, true);
+                            }
                         }
                         Err(error) => {
                             ui.preedit.replace(ime_composition::Composition::default());
@@ -3890,6 +4127,68 @@ unsafe extern "system" fn window_proc(
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
             }
+            WM_IME_REQUEST if wparam.0 == IMR_DOCUMENTFEED as usize => {
+                let state = ui.shared.lock().unwrap();
+                let context = state.ime.as_ref().filter(|c| c.supported && !c.sensitive);
+                LRESULT(
+                    context
+                        .and_then(|c| c.surrounding.as_ref())
+                        .map_or(0, |text| ime_document::write_feed(text, lparam.0)),
+                )
+            }
+            WM_IME_REQUEST if wparam.0 == IMR_QUERYCHARPOSITION as usize => {
+                if lparam.0 == 0 {
+                    return LRESULT(0);
+                }
+                let query = &mut *(lparam.0 as *mut IMECHARPOSITION);
+                let position = ui.preedit.borrow().cursor.unwrap_or(0) as u32;
+                if query.dwSize < size_of::<IMECHARPOSITION>() as u32 || query.dwCharPos != position
+                {
+                    return LRESULT(0);
+                }
+                let Some(placement) =
+                    overlay_placement(hwnd, ui).filter(|p| p.anchor_source == "remote_caret")
+                else {
+                    return LRESULT(0);
+                };
+                let [left, top, _, bottom] = placement.anchor;
+                let mut point = POINT { x: left, y: top };
+                if !ClientToScreen(hwnd, &mut point).as_bool() {
+                    return LRESULT(0);
+                }
+                let mut a = POINT {
+                    x: placement.clip.left,
+                    y: placement.clip.top,
+                };
+                let mut b = POINT {
+                    x: placement.clip.right,
+                    y: placement.clip.bottom,
+                };
+                if !ClientToScreen(hwnd, &mut a).as_bool()
+                    || !ClientToScreen(hwnd, &mut b).as_bool()
+                {
+                    return LRESULT(0);
+                }
+                query.pt = point;
+                query.cLineHeight = (bottom - top).max(1) as u32;
+                query.rcDocument = RECT {
+                    left: a.x,
+                    top: a.y,
+                    right: b.x,
+                    bottom: b.y,
+                };
+                LRESULT(1)
+            }
+            WM_IME_REQUEST
+                if matches!(
+                    wparam.0 as u32,
+                    IMR_RECONVERTSTRING | IMR_CONFIRMRECONVERTSTRING
+                ) =>
+            {
+                // Reconversion requires a revision-checked remote selection edit.
+                // Returning zero is an explicit capability refusal, never guessed text.
+                LRESULT(0)
+            }
             WM_CLOSE if ui.surface_id.is_some() => {
                 if let Some(frame) = ui.current() {
                     ui.queue(InputEvent::Key { virtual_key: 0x1b }, frame.identity());
@@ -3899,12 +4198,16 @@ unsafe extern "system" fn window_proc(
             WM_CLOSE => {
                 ui.events.lock().unwrap().reset_keyboard("viewer closing");
                 clear_preedit(hwnd, ui, true);
+                if std::env::args().any(|v| v == "--lab-ime-record") {
+                    let _ = lab_ime::finish(hwnd);
+                }
                 cancel_capture(hwnd, ui, true);
                 ui.stop.store(true, Ordering::Relaxed);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = ime_scope::apply(hwnd, &[0]);
                 clear_preedit(hwnd, ui, true);
                 cancel_capture(hwnd, ui, ui.surface_id.is_none());
                 if ui.surface_id.is_none() {
@@ -3932,6 +4235,14 @@ struct DiagnosticCommit {
     source_hwnd: u64,
     #[serde(default)]
     utf16: Vec<u16>,
+    #[serde(default)]
+    attributes: Vec<u8>,
+    #[serde(default)]
+    cursor: Option<i32>,
+    #[serde(default)]
+    language: Option<u16>,
+    #[serde(default)]
+    key: Option<u16>,
 }
 fn diagnostic_commit_action() -> String {
     "commit".into()
@@ -4073,6 +4384,9 @@ fn viewer(args: Arguments) -> Result<()> {
         last_paint: RefCell::new(None),
         preedit: RefCell::new(ime_composition::Composition::default()),
         ime_font: RefCell::new(None),
+        remote_ime: RefCell::new(client_ime::Session::default()),
+        ime_scopes: RefCell::new(vec![]),
+        next_composition: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         ime_target: Cell::new(None),
         ime_canceling: Cell::new(false),
         ime_accepting: Cell::new(true),
@@ -4129,6 +4443,17 @@ fn viewer(args: Arguments) -> Result<()> {
         let worker_telemetry = telemetry.clone();
         let hwnd_value = hwnd.0 as usize;
         let handle = thread::spawn(move || {
+            if args.lab_ime_record {
+                return lab_ime_recorder::record_local_ime(
+                    args,
+                    shared,
+                    events,
+                    worker_stop,
+                    hwnd_value,
+                    notification,
+                    worker_telemetry,
+                );
+            }
             worker(
                 args,
                 shared,
@@ -4502,6 +4827,10 @@ fn main() {
     let args = Arguments::parse();
     let result = (|| -> Result<()> {
         ensure!(
+            !args.lab_ime_record || std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
+            "IME recorder is restricted to the lab VM"
+        );
+        ensure!(
             !args.lab_loopback_input
                 || (std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB")
                     && args.vm.as_deref().is_some_and(
@@ -4536,6 +4865,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ime_diagnostics_do_not_copy_document_text() {
+        let shared = Shared {
+            ime: Some(anyremote_ime_bridge::model::Context {
+                surrounding: Some(anyremote_ime_bridge::model::Surrounding {
+                    text: "private text".encode_utf16().collect(),
+                    selection: [4, 0],
+                    composition: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let snapshot = StatusSnapshot {
+            shared,
+            frame: None,
+            running: true,
+            viewport_ready: false,
+        };
+        let status = status_snapshot(&snapshot);
+        assert_eq!(status["remote_ime"]["surrounding"]["utf16_units"], 12);
+        assert!(status["remote_ime"]["surrounding"].get("text").is_none());
+        assert_eq!(
+            snapshot.shared.ime.unwrap().surrounding.unwrap().text.len(),
+            12
+        );
+    }
     #[test]
     fn letterbox_excludes_status_and_maps_corner_pixels() {
         let view = letterbox(800, 654, 640, 400, 96).unwrap();
@@ -4575,7 +4931,7 @@ mod tests {
     #[test]
     fn ordinary_and_system_keys_are_raw_and_never_translated_to_duplicate_text() {
         for message in [WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP] {
-            for key in [0x41, 0x56, 0x09, 0x0d, 0x11, 0x12, 0x5b, 0x70, 0x87] {
+            for key in [0x41, 0x56, 0x09, 0x0d, 0x1b, 0x11, 0x12, 0x5b, 0x70, 0x87] {
                 let route = key_route(message, key, 1 | (0x1e << 16), false);
                 assert!(matches!(route, KeyRoute::Raw(_)));
                 assert!(!route.translate());
@@ -4587,7 +4943,9 @@ mod tests {
         for key in [0x41, 0x25, 0x0d, 0x08, 0x1b] {
             assert!(key_route(WM_KEYDOWN, key, 1, true).translate());
         }
-        for key in [0xe5, 0xe7] {
+        for key in [
+            0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1d, 0x1f, 0xe5, 0xe7, 0xf0, 0xf5,
+        ] {
             assert!(key_route(WM_KEYDOWN, key, 1, false).translate());
         }
     }
@@ -4636,6 +4994,7 @@ mod tests {
             cursor: None,
             caret: None,
             text_style: None,
+            ime: None,
             keyboard_state: remote_wire::KeyboardState::default(),
         };
         assert!(retain_unchanged_image(&response, previous));
@@ -5386,6 +5745,7 @@ mod tests {
             cursor: None,
             caret: None,
             text_style: None,
+            ime: None,
         }
     }
     fn stage_request(queue: &mut InputQueue, seq: u64) {

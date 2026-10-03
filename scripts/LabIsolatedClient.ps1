@@ -30,6 +30,14 @@ public sealed class IsolatedViewer:IDisposable {
  static void Click(long hwnd,int x,int y){long pt=(long)((uint)(ushort)x|((uint)(ushort)y<<16));Send(hwnd,0x200,0,pt);Send(hwnd,0x201,1,pt);Send(hwnd,0x202,0,pt);}
  static T On<T>(string name,Func<T> action){if(!name.StartsWith("AnyRemoteValidation-"))throw new ArgumentException("Isolated test desktop required");T result=default(T);Exception error=null;var thread=new System.Threading.Thread(()=>{var d=OpenDesktopW(name,0,false,0x10000000);try{if(d==IntPtr.Zero||!SetThreadDesktop(d))throw new Win32Exception();SetThreadDpiAwarenessContext(new IntPtr(-4));result=action();}catch(Exception e){error=e;}finally{if(d!=IntPtr.Zero)CloseDesktop(d);}});thread.Start();thread.Join();if(error!=null)throw error;return result;}
  public static long SendOn(string name,long h,uint m,ulong w,long l)=>On(name,()=>Send(h,m,w,l));
+ [StructLayout(LayoutKind.Sequential)] struct CopyData {public UIntPtr Kind;public uint Size;public IntPtr Bytes;}
+ public static long ImeOn(string name,uint pid,long hwnd,string json)=>On(name,()=>{
+  if(Find(name,pid)!=hwnd)throw new ArgumentException("Isolated client identity changed");
+  var bytes=Encoding.UTF8.GetBytes(json);if(bytes.Length>16384)throw new ArgumentException("Diagnostic too large");
+  var data=Marshal.AllocHGlobal(bytes.Length);var packet=Marshal.AllocHGlobal(Marshal.SizeOf<CopyData>());
+  try{Marshal.Copy(bytes,0,data,bytes.Length);Marshal.StructureToPtr(new CopyData{Kind=new UIntPtr(0x41524337),Size=(uint)bytes.Length,Bytes=data},packet,false);return Send(hwnd,0x4a,0,packet.ToInt64());}
+  finally{Marshal.FreeHGlobal(packet);Marshal.FreeHGlobal(data);}
+ });
  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
  public static long PointOn(string name,long h,int x,int y)=>On(name,()=>{var p=new Point{X=x,Y=y};if(!ClientToScreen(new IntPtr(h),ref p))throw new Win32Exception();return (long)((uint)(ushort)p.X|((uint)(ushort)p.Y<<16));});

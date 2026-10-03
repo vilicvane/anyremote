@@ -65,10 +65,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "anyremote-ime-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "anyremote-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyremote-ime-bridge",
  "clap",
  "lz4_flex",
  "png",

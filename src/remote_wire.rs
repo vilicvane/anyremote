@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v17";
+const PROTOCOL: &str = "anyremote-app-demo-v18";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +25,9 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
+    Ime {
+        operation: anyremote_ime_bridge::model::Operation,
+    },
     /// Input bound to a discovered auxiliary window and its displayed geometry.
     /// Nesting, viewport changes and reset events are not permitted inside it.
     Surface {
@@ -192,6 +195,7 @@ pub fn validate_key_identity(key: KeyIdentity) -> io::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
+    pub ime: Option<anyremote_ime_bridge::model::Context>,
     /// A complete front-to-back roster, with a monotonically increasing revision.
     pub scene_revision: u64,
     pub surfaces: Vec<SurfaceInfo>,
@@ -508,6 +512,7 @@ fn validate_request(request: &Request) -> io::Result<()> {
             {
                 return Err(invalid("Click coordinates exceed frame limits"));
             }
+            InputEvent::Ime { operation } => operation.validate().map_err(io::Error::other)?,
             InputEvent::Wheel { delta: 0, .. } => return Err(invalid("empty wheel delta")),
             InputEvent::Key { virtual_key } if *virtual_key == 0 || *virtual_key > 255 => {
                 return Err(invalid("Virtual key is outside the Windows key range"));
@@ -545,6 +550,9 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
 }
 
 fn frame_size(response: &Response) -> io::Result<usize> {
+    if let Some(context) = &response.ime {
+        context.validate().map_err(io::Error::other)?;
+    }
     if response.surfaces.len() > MAX_SURFACES {
         return Err(invalid("Too many auxiliary windows"));
     }
@@ -764,6 +772,7 @@ mod tests {
 
     fn response() -> Response {
         Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,
@@ -848,6 +857,7 @@ mod tests {
     fn rejects_untrusted_frame_dimensions_before_allocation() {
         for (width, height) in [(4097, 1), (1, 4097), (1, 0), (u32::MAX, u32::MAX)] {
             let frame = Response {
+                ime: None,
                 scene_revision: 0,
                 surfaces: vec![],
                 surface: None,
@@ -867,6 +877,7 @@ mod tests {
     #[test]
     fn maximized_4k_frame_and_far_edge_input_preserve_wire_boundaries() {
         let frame = Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,
@@ -939,6 +950,7 @@ mod tests {
     #[test]
     fn zero_frame_is_valid_but_mismatched_payload_is_not() {
         let empty = Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,
@@ -1006,6 +1018,7 @@ mod tests {
             }],
         };
         let metadata = Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,
@@ -1073,6 +1086,7 @@ mod tests {
             write_json(
                 &mut wire,
                 &Response {
+                    ime: None,
                     scene_revision: 0,
                     surfaces: vec![],
                     surface: None,
@@ -1146,6 +1160,7 @@ mod tests {
             background_rgb: None,
         };
         let frame = Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,
@@ -1238,6 +1253,7 @@ mod tests {
             ],
         };
         let frame = Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,
@@ -1326,6 +1342,7 @@ mod tests {
     #[test]
     fn keyboard_ack_rejects_duplicate_physical_keys_even_when_vk_changes() {
         let frame = Response {
+            ime: None,
             scene_revision: 0,
             surfaces: vec![],
             surface: None,

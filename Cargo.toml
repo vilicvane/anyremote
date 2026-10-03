@@ -6,7 +6,7 @@ publish = false
 default-run = "anyremote-probe"
 
 [workspace]
-members = ["crates/rds-provider", "crates/window-agent", "crates/tsf-probe"]
+members = ["crates/rds-provider", "crates/window-agent", "crates/tsf-probe", "crates/ime-bridge"]
 resolver = "3"
 
 [[bin]]
@@ -42,6 +42,7 @@ name = "anyremote-text-fixture"
 path = "src/bin/text_fixture.rs"
 
 [dependencies]
+anyremote-ime-bridge = { path = "crates/ime-bridge" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 png = "0.18"

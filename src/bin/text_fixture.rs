@@ -61,6 +61,9 @@ const MIN_CLIENT_DIP: [i32; 2] = [480, 280];
 
 #[derive(Parser)]
 struct Arguments {
+    /// Exercise the Windows RichEdit TSF implementation.
+    #[arg(long)]
+    rich_edit: bool,
     /// Three event-driven frameless-window examples, selectable in the APP.
     #[arg(long)]
     frameless_drag_demo: bool,
@@ -1029,9 +1032,20 @@ fn run(args: &Arguments) -> Result<()> {
                 Some(instance),
                 None,
             )?;
+            if args.rich_edit {
+                windows::Win32::System::LibraryLoader::LoadLibraryExW(
+                    w!("Msftedit.dll"),
+                    None,
+                    windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )?;
+            }
             (*state).edit = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
-                w!("EDIT"),
+                if args.rich_edit {
+                    w!("RICHEDIT50W")
+                } else {
+                    w!("EDIT")
+                },
                 w!(""),
                 WS_CHILD
                     | WS_VISIBLE
@@ -1047,6 +1061,14 @@ fn run(args: &Arguments) -> Result<()> {
                 Some(instance),
                 None,
             )?;
+            if args.rich_edit {
+                SendMessageW(
+                    (*state).edit,
+                    1228,
+                    Some(WPARAM(0x10000)),
+                    Some(LPARAM(0x10000)),
+                ); // EM_SETEDITSTYLE / SES_USECTF.
+            }
             (*state).status = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),

@@ -222,6 +222,7 @@ mod tests {
     fn item(kind: ResponseKind, seq: u64, pixels: bool) -> Outbound {
         Outbound {
             response: Response {
+                ime: None,
                 scene_revision: 0,
                 surfaces: vec![],
                 surface: None,

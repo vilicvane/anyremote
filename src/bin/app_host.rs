@@ -75,6 +75,8 @@ mod window_agent;
 #[path = "../window_placement.rs"]
 mod window_placement;
 
+#[path = "../remote_ime.rs"]
+mod remote_ime;
 use capture::{CapturedFrame, WindowCapture};
 use host_events::{CLOSED, CONTEXT, DesktopWatch, FRAME, INPUT, STYLE, Signal};
 use host_pipeline::{AsyncLog, Outbound, Outbox, elapsed_us};
@@ -88,6 +90,8 @@ use text_style::TextStyleReader;
 
 #[derive(Parser)]
 struct Arguments {
+    #[arg(long)]
+    ime_agent_dll: Option<PathBuf>,
     /// Benchmark the original uncompressed image transport.
     #[arg(long)]
     raw_frames: bool,
@@ -675,6 +679,7 @@ impl Target {
             InputEvent::Viewport { .. } => {
                 unreachable!("viewport is processed by the host geometry lease")
             }
+            InputEvent::Ime { .. } => unreachable!("IME is dispatched by the host"),
             InputEvent::Surface { .. } => unreachable!("surface input is dispatched by the host"),
             InputEvent::PointerMotion { .. } | InputEvent::PointerFinish { .. } => {
                 unreachable!("owned pointer gesture is processed by the host")
@@ -1687,6 +1692,8 @@ impl Drop for CapturePump {
 }
 
 struct Host {
+    ime_path: Option<PathBuf>,
+    ime: Option<remote_ime::RemoteIme>,
     compress: bool,
     surfaces: app_surfaces::Surfaces,
     input_target: Option<Target>,
@@ -1813,6 +1820,7 @@ impl Host {
             geometry.pending_frame = !entry.ready;
             outbox.push(Outbound {
                 response: Response {
+                    ime: self.ime.as_ref().and_then(|ime| ime.context.clone()),
                     scene_revision: self.surfaces.revision,
                     surfaces: roster.clone(),
                     surface: Some(entry.info.key),
@@ -2010,7 +2018,8 @@ impl Host {
         }
         let unicode = self.unicode.release();
         let keyboard = self.keyboard.release();
-        pointer.and(unicode).and(keyboard)
+        let ime = self.ime.as_mut().map(|ime| ime.cancel()).transpose();
+        pointer.and(unicode).and(keyboard).and(ime.map(|_| ()))
     }
     fn guard_owned_pointer(&mut self) -> Result<()> {
         if !self.watch_alive.load(Ordering::Acquire) {
@@ -2133,6 +2142,22 @@ impl Host {
                 path,
             )?);
         }
+        if let Some(path) = &self.ime_path {
+            let wake = self.wake.clone();
+            match remote_ime::RemoteIme::attach(
+                self.target.hwnd,
+                self.target.pid,
+                path,
+                Arc::new(move || wake.notify(host_events::IME)),
+            ) {
+                Ok(ime) => self.ime = Some(ime),
+                Err(error) => log(
+                    &mut self.log,
+                    "ime_unavailable",
+                    json!({"error":format!("{error:#}")}),
+                )?,
+            }
+        }
         let mut placement =
             window_placement::PlacementLease::new(self.target.hwnd, self.target.pid);
         self.refresh_geometry(&capture, &mut placement, true)?;
@@ -2192,6 +2217,11 @@ impl Host {
                     self.requests += 1;
                     inputs_processed |= had_events;
                 }
+                if (events & (host_events::IME | CONTEXT) != 0 || inputs_processed)
+                    && let Some(ime) = &mut self.ime
+                {
+                    ime.refresh();
+                }
                 let auxiliary_frames = self.surfaces.take_frames();
                 let auxiliary_changed = !auxiliary_frames.is_empty();
                 let frame = capture.take();
@@ -2200,7 +2230,7 @@ impl Host {
                     || scene_changed
                     || auxiliary_changed
                     || frame.is_some()
-                    || events & (CONTEXT | STYLE) != 0
+                    || events & (CONTEXT | STYLE | host_events::IME) != 0
                 {
                     self.publish_update(
                         &io.outbox,
@@ -2216,7 +2246,7 @@ impl Host {
                     inputs_processed
                         || geometry_changed
                         || scene_changed
-                        || events & (CONTEXT | STYLE) != 0,
+                        || events & (CONTEXT | STYLE | host_events::IME) != 0,
                     inputs_processed || events & CONTEXT != 0,
                 )?;
             }
@@ -2224,6 +2254,7 @@ impl Host {
         // Always release before joining capture/transport threads. In particular,
         // a stalled GPU readback must not delay releasing this connection's keys.
         let cleanup = self.cleanup_owned_input();
+        drop(self.ime.take());
         drop(self.agent.take());
         if cleanup.is_ok() && self.sync_remote_display {
             // The lab session owner saved placement before the OS attached the
@@ -2633,7 +2664,55 @@ impl Host {
                 });
                 continue;
             }
+            if let InputEvent::Ime { operation } = event {
+                use anyremote_ime_bridge::model::Operation;
+                let current = self
+                    .ime
+                    .as_ref()
+                    .and_then(|ime| ime.context.as_ref())
+                    .and_then(|c| c.composition);
+                let stale = match operation {
+                    Operation::Begin { composition, .. } => {
+                        current.is_some_and(|id| id != *composition)
+                    }
+                    Operation::Update { composition, .. }
+                    | Operation::Commit { composition, .. }
+                    | Operation::Cancel { composition, .. } => current != Some(*composition),
+                    _ => false,
+                };
+                if stale {
+                    input_results.push(InputResult {
+                        accepted: false,
+                        detail: "stale IME transaction ignored".into(),
+                    });
+                    continue;
+                }
+            }
             let result = (|| -> Result<()> {
+                if matches!(
+                    event,
+                    InputEvent::CancelPointer | InputEvent::KeyboardReset { .. }
+                ) && let Some(ime) = &mut self.ime
+                {
+                    ime.cancel()?;
+                }
+                if let InputEvent::Ime { operation } = event {
+                    if !matches!(
+                        operation,
+                        anyremote_ime_bridge::model::Operation::Cancel { .. }
+                            | anyremote_ime_bridge::model::Operation::Abort { .. }
+                    ) {
+                        self.input_target
+                            .as_ref()
+                            .unwrap_or(&self.target)
+                            .input_context(&self.keyboard)?;
+                    }
+                    return self
+                        .ime
+                        .as_mut()
+                        .context("remote IME unavailable")?
+                        .apply(operation.clone());
+                }
                 if let InputEvent::PointerMotion { gesture_id, dx, dy } = *event {
                     return self.pointer_motion(gesture_id, dx, dy);
                 }
@@ -2788,6 +2867,7 @@ impl Host {
         }
         let input_completed_us = elapsed_us(self.origin);
         Ok(Response {
+            ime: self.ime.as_ref().and_then(|ime| ime.context.clone()),
             scene_revision: self.surfaces.revision,
             surfaces: self.surfaces.roster(),
             surface: None,
@@ -2896,7 +2976,33 @@ impl Host {
             (None, None)
         };
         let text_style = self.text_style.sample_event(healthy, refresh_style);
-        let caret = caret.or_else(|| self.text_style.caret());
+        let tsf_caret = self
+            .ime
+            .as_ref()
+            .and_then(|i| i.context.as_ref())
+            .filter(|c| c.supported && !c.clipped)
+            .and_then(|c| c.caret)
+            .and_then(|r| {
+                let (origin, w, h) = self.target.client_geometry().ok()?;
+                let width = (r[2] - r[0]).max(1);
+                let height = r[3] - r[1];
+                if width > 4 || height <= 0 {
+                    return None;
+                }
+                caret_rectangle(
+                    POINT { x: r[0], y: r[1] },
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    },
+                    origin,
+                    w,
+                    h,
+                )
+            });
+        let caret = tsf_caret.or(caret).or_else(|| self.text_style.caret());
         if self.text_style.status() != self.text_style_status {
             self.text_style_status = self.text_style.status().to_owned();
             log(
@@ -2907,6 +3013,7 @@ impl Host {
         }
         timing.queued_us = elapsed_us(self.origin);
         let response = Response {
+            ime: self.ime.as_ref().and_then(|ime| ime.context.clone()),
             scene_revision: self.surfaces.revision,
             surfaces: self.surfaces.roster(),
             surface: None,
@@ -2991,6 +3098,8 @@ fn run(args: Arguments) -> Result<()> {
     )?;
     drop(capture);
     let mut host = Host {
+        ime_path: args.ime_agent_dll,
+        ime: None,
         compress: !args.raw_frames,
         surfaces: app_surfaces::Surfaces::new(_desktop_watch.window_revisions()),
         input_target: None,
