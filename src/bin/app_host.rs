@@ -1749,7 +1749,8 @@ impl Host {
         outbox: &Outbox,
         seq: u64,
         frames: Vec<(remote_wire::SurfaceKey, CapturedUpdate)>,
-        refresh: bool,
+        publish_metadata: bool,
+        refresh_style: bool,
     ) -> Result<()> {
         let mut frames = frames
             .into_iter()
@@ -1758,10 +1759,12 @@ impl Host {
         let pointer_state = self.pointer_snapshot();
         for entry in self.surfaces.entries.values_mut() {
             let captured = frames.remove(&entry.info.key);
-            if captured.is_none() && !refresh {
+            if captured.is_none() && !publish_metadata {
                 continue;
             }
-            let style = entry.style.sample_event(entry.ready, refresh);
+            // A STYLE wake is a completed asynchronous query. Drain it without
+            // invalidating the result and starting that same query again.
+            let style = entry.style.sample_event(entry.ready, refresh_style);
             let (cursor, native_caret) = if entry.ready {
                 Target::new(entry.info.hwnd as usize, entry.info.pid)
                     .and_then(|mut target| {
@@ -2210,7 +2213,11 @@ impl Host {
                     &io.outbox,
                     sequence.unwrap_or(0),
                     auxiliary_frames,
-                    inputs_processed || events & (CONTEXT | STYLE) != 0,
+                    inputs_processed
+                        || geometry_changed
+                        || scene_changed
+                        || events & (CONTEXT | STYLE) != 0,
+                    inputs_processed || events & CONTEXT != 0,
                 )?;
             }
         })();

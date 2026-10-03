@@ -50,7 +50,9 @@ $script=$script.Replace('__PID__',[string]$TargetPid).Replace('__HWND__',[string
 $script=$script.Replace('__AGENT__',$agentLeaf).Replace('__AGENTHASH__',$agentHash)
 $script=$script.Replace('__LOOPBACK__',$(if($LabLoopback){'--lab-loopback'}else{''}))
 $script=$script.Replace('__AGENT_ENABLED__',[string](-not $DisableWindowAgent))
-$r=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script
+# Allow cold PowerShell/Add-Type startup on the small lab VM. The host's own
+# ready-file wait remains bounded; this adds no pacing to capture or input.
+$r=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script -TimeoutSeconds 90
 $r|Add-Member binary_sha256 $hash
 $record=Join-Path $repo "artifacts\selected-host-$id.json"
 $r|ConvertTo-Json -Depth 8|Set-Content $record

@@ -2806,7 +2806,10 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
         let scale_y = f64::from(view.height) / f64::from(frame.response.height);
         let foreground = GetForegroundWindow();
         let local_active = foreground == root || children.iter().any(|c| c.hwnd == foreground);
-        // Create back-to-front; each carrier owns a complete independent image.
+        // Create back-to-front, then reconcile the whole family's Z order once.
+        // Raising each carrier on every metadata update briefly reverses overlaps
+        // and can produce mouse-enter/leave feedback even with a stationary mouse.
+        let mut desired_order = Vec::new();
         for info in roster.iter().rev() {
             let Some(state) = states.get(&info.key.id) else {
                 continue;
@@ -2871,28 +2874,20 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
                 && old.top == y
                 && old.right - old.left == w
                 && old.bottom - old.top == h;
-            // Keep carriers above their local owner but never use global topmost.
-            SetWindowPos(
-                child.hwnd,
-                Some(HWND_TOP),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE
-                    | SWP_SHOWWINDOW
-                    | SWP_NOOWNERZORDER
-                    | if local_active {
-                        SET_WINDOW_POS_FLAGS(0)
-                    } else {
-                        SWP_NOZORDER
-                    }
-                    | if same {
-                        SWP_NOMOVE | SWP_NOSIZE
-                    } else {
-                        SET_WINDOW_POS_FLAGS(0)
-                    },
-            )?;
+            // Stable metadata must not cause even a no-op window placement.
+            // Creation/geometry/visibility and stacking are separate operations.
+            if !same || !IsWindowVisible(child.hwnd).as_bool() {
+                SetWindowPos(
+                    child.hwnd,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_NOZORDER,
+                )?;
+            }
+            desired_order.push(child.hwnd);
             SendMessageW(child.hwnd, WM_APP_UPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
             if info.focused
                 && !info.no_activate
@@ -2903,7 +2898,55 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
                 let _ = SetFocus(Some(child.hwnd));
             }
         }
+        desired_order.reverse();
+        reconcile_auxiliary_order(&desired_order, local_active)?;
         Ok(())
+    }
+}
+
+/// Match front-to-back order without transiently raising every popup. Never
+/// reorder a background application above another local application.
+unsafe fn reconcile_auxiliary_order(desired: &[HWND], local_active: bool) -> Result<bool> {
+    unsafe {
+        if !local_active || desired.len() < 2 {
+            return Ok(false);
+        }
+        let mut actual = Vec::new();
+        let mut current = GetTopWindow(None).unwrap_or_default();
+        // A bounded native walk also avoids looping if windows change meanwhile.
+        for _ in 0..8192 {
+            if current.0.is_null() {
+                break;
+            }
+            if desired.contains(&current) {
+                actual.push(current);
+            }
+            current = GetWindow(current, GW_HWNDNEXT).unwrap_or_default();
+        }
+        if actual == desired {
+            return Ok(false);
+        }
+        ensure!(
+            actual.len() == desired.len(),
+            "auxiliary window disappeared during stacking"
+        );
+        let mut batch = BeginDeferWindowPos(desired.len() as i32)?;
+        let mut previous = HWND_TOP;
+        for &hwnd in desired {
+            batch = DeferWindowPos(
+                batch,
+                hwnd,
+                Some(previous),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )?;
+            previous = hwnd;
+        }
+        EndDeferWindowPos(batch)?;
+        Ok(true)
     }
 }
 

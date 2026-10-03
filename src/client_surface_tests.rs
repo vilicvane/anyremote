@@ -1,6 +1,24 @@
 //! Native carrier tests run on a never-activated desktop; they send no input.
 use super::*;
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+
+unsafe extern "system" fn count_placements(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_WINDOWPOSCHANGING {
+            let count = &*(data as *const Cell<u32>);
+            count.set(count.get() + 1);
+        }
+        DefSubclassProc(hwnd, message, wp, lp)
+    }
+}
 
 fn fixture_frame(surface: Option<remote_wire::SurfaceKey>, width: u32, height: u32) -> Arc<Frame> {
     let mut response = tests::response_for_test(ResponseKind::Update, 0);
@@ -188,6 +206,83 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
                 [after.left - before.left, after.top - before.top],
                 [100, 60]
             );
+            // A tooltip overlapping another popup must remain in native scene
+            // order across metadata-only updates, with no transient placements.
+            let key2 = remote_wire::SurfaceKey {
+                id: 8,
+                generation: 1,
+            };
+            let image2 = fixture_frame(Some(key2), 200, 100);
+            {
+                let mut s = scene.lock().unwrap();
+                let mut info2 = s.roster[0].clone();
+                info2.key = key2;
+                info2.hwnd = 790;
+                info2.rect = [800, 40, 1000, 140];
+                s.roster.insert(0, info2);
+                s.states.insert(
+                    8,
+                    Arc::new(Mutex::new(Shared {
+                        connected: true,
+                        geometry: image2.response.geometry.clone(),
+                        frame: Some(image2),
+                        ..Default::default()
+                    })),
+                );
+            }
+            sync_auxiliary_windows(root, &ui).unwrap();
+            let tooltip = ui
+                .children
+                .borrow()
+                .iter()
+                .find(|c| c.ui.surface_id == Some(8))
+                .unwrap()
+                .hwnd;
+            SetWindowPos(
+                popup,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+            .unwrap();
+            assert!(reconcile_auxiliary_order(&[tooltip, popup], true).unwrap());
+            assert_eq!(GetWindow(tooltip, GW_HWNDNEXT).unwrap(), popup);
+            let count = Cell::new(0u32);
+            for h in [popup, tooltip] {
+                assert!(
+                    SetWindowSubclass(
+                        h,
+                        Some(count_placements),
+                        91,
+                        (&count as *const Cell<u32>) as usize
+                    )
+                    .as_bool()
+                );
+            }
+            for _ in 0..32 {
+                sync_auxiliary_windows(root, &ui).unwrap();
+                assert!(!reconcile_auxiliary_order(&[tooltip, popup], true).unwrap());
+                assert_eq!(GetWindow(tooltip, GW_HWNDNEXT).unwrap(), popup);
+            }
+            assert_eq!(
+                count.get(),
+                0,
+                "stable metadata moved or restacked a native popup"
+            );
+            assert!(!reconcile_auxiliary_order(&[popup, tooltip], false).unwrap());
+            assert_eq!(
+                count.get(),
+                0,
+                "background updates must not raise the application"
+            );
+            assert!(reconcile_auxiliary_order(&[popup, tooltip], true).unwrap());
+            assert_eq!(GetWindow(popup, GW_HWNDNEXT).unwrap(), tooltip);
+            for h in [popup, tooltip] {
+                assert!(RemoveWindowSubclass(h, Some(count_placements), 91).as_bool());
+            }
             {
                 let mut s = scene.lock().unwrap();
                 s.roster.clear();
