@@ -99,5 +99,7 @@ try{
 }
 $records|Group-Object width|ForEach-Object{
  $values=@($_.Group.input_to_present_ms|Sort-Object)
- [pscustomobject]@{width=$_.Name;samples=$values.Count;median_ms=$values[[int][Math]::Floor($values.Count/2)];p95_ms=$values[[int][Math]::Ceiling($values.Count*0.95)-1];maximum_ms=$values[-1]}
+ $middle=[int][Math]::Floor($values.Count/2)
+ $median=if($values.Count%2){$values[$middle]}else{($values[$middle-1]+$values[$middle])/2}
+ [pscustomobject]@{width=$_.Name;samples=$values.Count;median_ms=$median;p95_ms=$values[[int][Math]::Ceiling($values.Count*0.95)-1];maximum_ms=$values[-1]}
 }
