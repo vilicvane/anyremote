@@ -5,10 +5,12 @@ param([string] $ExerciseFile, [ValidateRange(0,2000)][int] $ExercisePauseMs = 0,
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$lab=Get-LabConfiguration
 $repo = Split-Path $PSScriptRoot -Parent
 $exe = Join-Path $repo 'target\iteration8\debug\anyremote-app-client.exe'
 $evidence = Join-Path $repo 'artifacts\app-demo-20261001-08'
-$token = Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt'
+$token = $lab.token_file
 foreach ($path in @($exe,$token)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required demo file is missing: $path" }
 }
@@ -16,7 +18,7 @@ $id = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [Guid]::NewGuid
 $exercise = -not [string]::IsNullOrWhiteSpace($ExerciseFile)
 if ($exercise) { $ExerciseFile = (Resolve-Path -LiteralPath $ExerciseFile).Path }
 $out = Join-Path $evidence ($(if ($exercise) { 'exercise-' } else { 'viewer-' }) + $id)
-$arguments = @('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
+$arguments = @('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
     '--token-file',('"'+$token+'"'),'--out',('"'+$out+'"'),'--seconds',$(if ($exercise) { '45' } else { '3600' }))
 if ($exercise) { $arguments += @('--exercise-file',('"'+$ExerciseFile+'"'),'--exercise-pause-ms',[string]$ExercisePauseMs) }
 if ($PSBoundParameters.ContainsKey('ContentScalePercent')) { $arguments += @('--content-scale-percent',[string]$ContentScalePercent) }

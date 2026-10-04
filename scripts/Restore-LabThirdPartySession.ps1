@@ -3,6 +3,8 @@
 param([Parameter(Mandatory)][string]$Record)
 $ErrorActionPreference='Stop'
 $run=Get-Content -LiteralPath $Record -Raw|ConvertFrom-Json
+. "$PSScriptRoot/LabEnvironment.ps1"
+Use-LabRecord $run
 $sessionResult=& "$PSScriptRoot\Stop-LabSessionClient.ps1" -RunName $run.session.run
 $sessionResult|Set-Content (Join-Path (Split-Path $Record) 'session-restoration.json')
 $sessionResult=$sessionResult|ConvertFrom-Json

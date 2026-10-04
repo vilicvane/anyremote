@@ -5,12 +5,14 @@ param(
 )
 # Real remote APP connection, with all host window actions on an inactive desktop.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 if(Test-Path $Out){throw 'Use a fresh result directory'}
 $null=New-Item -ItemType Directory $Out
 $Out=(Resolve-Path $Out).Path
 $repo=Split-Path $PSScriptRoot
-$args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$Out+'" --enable-diagnostic-commit'
+$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $records=[Collections.Generic.List[object]]::new();$h=0
 function ReadState{Get-Content (Join-Path $Out 'client-status.json') -Raw|ConvertFrom-Json}

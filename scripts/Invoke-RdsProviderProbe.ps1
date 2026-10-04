@@ -92,10 +92,12 @@ public static class AnyRemoteRdsProbeNative {
     [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool QueryServiceConfig2W(IntPtr service, uint level, IntPtr config, uint size, out uint needed);
     [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool ChangeServiceConfigW(IntPtr service, uint type, uint start, uint error, string binary, string group, IntPtr tag, string dependencies, string account, string password, string display);
     public sealed class StartConfig { public uint StartType; public bool DelayedAutoStart; }
-    public static StartConfig UmRdpConfig() {
+    public static StartConfig UmRdpConfig() { return StartupConfig("UmRdpService"); }
+    public static StartConfig StartupConfig(string name) {
+        if(name!="TermService" && name!="UmRdpService") throw new ArgumentException("Service out of scope");
         IntPtr scm=OpenSCManagerW(null,null,1); if (scm==IntPtr.Zero) throw new Win32Exception();
         try {
-            IntPtr service=OpenServiceW(scm,"UmRdpService",1); if (service==IntPtr.Zero) throw new Win32Exception();
+            IntPtr service=OpenServiceW(scm,name,1); if (service==IntPtr.Zero) throw new Win32Exception();
             try {
                 uint needed; QueryServiceConfigW(service,IntPtr.Zero,0,out needed);
                 if (Marshal.GetLastWin32Error()!=122 || needed<12 || needed>65536) throw new Win32Exception();
@@ -110,11 +112,13 @@ public static class AnyRemoteRdsProbeNative {
             } finally { CloseServiceHandle(service); }
         } finally { CloseServiceHandle(scm); }
     }
-    public static void SetUmRdpStartType(uint start) {
+    public static void SetUmRdpStartType(uint start) {SetStartupType("UmRdpService",start);}
+    public static void SetStartupType(string name,uint start) {
+        if(name!="TermService" && name!="UmRdpService") throw new ArgumentException("Service out of scope");
         if (start<2 || start>4) throw new ArgumentOutOfRangeException("start");
         IntPtr scm=OpenSCManagerW(null,null,1); if (scm==IntPtr.Zero) throw new Win32Exception();
         try {
-            IntPtr service=OpenServiceW(scm,"UmRdpService",2); if (service==IntPtr.Zero) throw new Win32Exception();
+            IntPtr service=OpenServiceW(scm,name,2); if (service==IntPtr.Zero) throw new Win32Exception();
             try {
                 // Only StartType changes. Delayed start, triggers, account and
                 // every other configuration field remain under SCM ownership.
@@ -416,12 +420,28 @@ function Suspend-LabTriggerDependent([string[]] $Running) {
     }
     Write-Evidence 'lab_dependent_restart_suppressed' @{ name='UmRdpService'; original_start_type=$original.StartType; delayed_auto=$original.DelayedAutoStart }
 }
-function Restart-ProbeTermService([string] $Phase) {
-    Restore-LabTriggerDependent
-    try { Restart-ProbeTermServiceCore $Phase }
-    finally { Restore-LabTriggerDependent -RestoreRunning }
+function Restore-LabTermServiceStartup {
+    if (-not $script:Manifest.Contains('lab_termservice_restore') -or -not $script:Manifest.lab_termservice_restore.pending) {return}
+    Assert-LabServiceScope
+    $saved=$script:Manifest.lab_termservice_restore
+    if ($saved.start_type -notin @(2,3) -or $saved.delayed_auto -isnot [bool]) {throw 'Invalid saved TermService startup configuration'}
+    [AnyRemoteRdsProbeNative]::SetStartupType('TermService',[uint32]$saved.start_type)
+    $restored=[AnyRemoteRdsProbeNative]::StartupConfig('TermService')
+    if ($restored.StartType -ne $saved.start_type -or $restored.DelayedAutoStart -ne $saved.delayed_auto) {throw 'TermService startup configuration was not restored'}
+    $saved.pending=$false
+    Save-Manifest
+    Write-Evidence 'lab_termservice_startup_restored' @{start_type=$restored.StartType;delayed_auto=$restored.DelayedAutoStart}
 }
-function Restart-ProbeTermServiceCore([string] $Phase) {
+function Restart-ProbeTermService([string] $Phase, [scriptblock] $BeforeStart) {
+    Restore-LabTermServiceStartup
+    Restore-LabTriggerDependent
+    try { Restart-ProbeTermServiceCore $Phase $BeforeStart }
+    finally {
+        try { Restore-LabTermServiceStartup }
+        finally { Restore-LabTriggerDependent -RestoreRunning }
+    }
+}
+function Restart-ProbeTermServiceCore([string] $Phase, [scriptblock] $BeforeStart) {
     $before = Remember-ServiceHost
     $stoppedRecovery = $Phase -eq 'remove_probe' -and $before.State -eq 1
     if ($stoppedRecovery) {
@@ -443,6 +463,19 @@ function Restart-ProbeTermServiceCore([string] $Phase) {
         Save-Manifest
         Write-Evidence 'service_restart_begin' @{ phase = $Phase; before = $before; dependents = $dependencies; running_dependents = $running }
         Suspend-LabTriggerDependent $running
+        if ($null -ne $BeforeStart -and $LabConnectionSequence) {
+            Assert-LabServiceScope
+            $original=[AnyRemoteRdsProbeNative]::StartupConfig('TermService')
+            if ($original.StartType -notin @(2,3)) {throw 'Unexpected TermService startup type'}
+            $script:Manifest.lab_termservice_restore=@{pending=$true;start_type=[uint32]$original.StartType;delayed_auto=[bool]$original.DelayedAutoStart}
+            Save-Manifest
+            [AnyRemoteRdsProbeNative]::SetStartupType('TermService',4)
+            $disabled=[AnyRemoteRdsProbeNative]::StartupConfig('TermService')
+            if ($disabled.StartType -ne 4 -or $disabled.DelayedAutoStart -ne $original.DelayedAutoStart) {
+                throw 'Temporary TermService suppression did not preserve the expected configuration'
+            }
+            Write-Evidence 'lab_termservice_restart_suppressed' @{start_type=$original.StartType;delayed_auto=$original.DelayedAutoStart}
+        }
         $stopOrder = @($running)
         [Array]::Reverse($stopOrder)
         foreach ($name in $stopOrder) {
@@ -484,6 +517,12 @@ function Restart-ProbeTermServiceCore([string] $Phase) {
                     $automaticRestart = $stopOutcome.process_replacement_observed
                 }
             }
+        }
+        if ($null -ne $BeforeStart) {
+            if ($automaticRestart -or [AnyRemoteRdsProbeNative]::Service().State -ne 1) {throw 'TermService restarted before offline registration'}
+            & $BeforeStart
+            if ([AnyRemoteRdsProbeNative]::Service().State -ne 1) {throw 'TermService started during offline registration'}
+            Restore-LabTermServiceStartup
         }
         if (-not $automaticRestart) {
             try { $service.Start() } catch {
@@ -745,29 +784,38 @@ public static class AnyRemoteConnectionEvents {
 }
 try {
     if ($PSCmdlet.ParameterSetName -eq 'Probe') {
-        foreach ($path in @($script:ClsidKey, $script:ListenerKey)) {
-            [AnyRemoteRdsProbeNative]::CreateUniqueRegistryKey($path, $keySddl)
-            $key = $script:Registry.OpenSubKey($path, $true)
-            try {
-                $key.SetValue('AnyRemoteProbeRunId', $script:Manifest.run_id, [Microsoft.Win32.RegistryValueKind]::String)
-                if ($path -eq $script:ClsidKey) {
-                    $key.SetValue('', 'AnyRemote temporary callback-only RDS probe')
-                    $inproc = $key.CreateSubKey('InprocServer32', $true)
-                    try {
-                        $inproc.SetValue('', (Join-Path $script:Stage $script:DllName), [Microsoft.Win32.RegistryValueKind]::String)
-                        $inproc.SetValue('ThreadingModel', 'Free', [Microsoft.Win32.RegistryValueKind]::String)
-                    } finally { $inproc.Dispose() }
-                } else {
-                    $key.SetValue('LoadableProtocol_Object', $script:Clsid, [Microsoft.Win32.RegistryValueKind]::String)
-                    $key.SetValue('fEnableWinStation', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
-                }
-                $key.Flush()
-            } finally { $key.Dispose() }
-            Write-Evidence 'registration_created' @{ path = $path }
+        $registerProbe = {
+            foreach ($path in @($script:ClsidKey, $script:ListenerKey)) {
+                [AnyRemoteRdsProbeNative]::CreateUniqueRegistryKey($path, $keySddl)
+                $key = $script:Registry.OpenSubKey($path, $true)
+                try {
+                    $key.SetValue('AnyRemoteProbeRunId', $script:Manifest.run_id, [Microsoft.Win32.RegistryValueKind]::String)
+                    if ($path -eq $script:ClsidKey) {
+                        $key.SetValue('', 'AnyRemote temporary callback-only RDS probe')
+                        $inproc = $key.CreateSubKey('InprocServer32', $true)
+                        try {
+                            $inproc.SetValue('', (Join-Path $script:Stage $script:DllName), [Microsoft.Win32.RegistryValueKind]::String)
+                            $inproc.SetValue('ThreadingModel', 'Free', [Microsoft.Win32.RegistryValueKind]::String)
+                        } finally { $inproc.Dispose() }
+                    } else {
+                        $key.SetValue('LoadableProtocol_Object', $script:Clsid, [Microsoft.Win32.RegistryValueKind]::String)
+                        $key.SetValue('fEnableWinStation', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                    }
+                    $key.Flush()
+                } finally { $key.Dispose() }
+                Write-Evidence 'registration_created' @{ path = $path }
+            }
         }
         $script:Manifest.activation_restart_attempted = $true
         Save-Manifest
-        $observedHost = Restart-ProbeTermService 'activate_probe'
+        if ($LabConnectionSequence) {
+            $observedHost = Restart-ProbeTermService 'activate_probe' $registerProbe
+        } else {
+            # Preserve the passive host probe's original registration sequence;
+            # startup suppression is limited to the disposable connection lab.
+            & $registerProbe
+            $observedHost = Restart-ProbeTermService 'activate_probe'
+        }
         Write-Evidence 'observation_begin' @{ termservice_host_pid = $observedHost.ProcessId; connection_sequence = [bool]$LabConnectionSequence }
         if ($LabConnectionSequence) {
             if ($LabAuthenticate) { $handoffAttempted = $true }

@@ -7,6 +7,8 @@ param(
 # Real VM -> Hyper-V socket -> hidden host client -> WASAPI process-loopback.
 # Never switches the host desktop or sends host keyboard/mouse input.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
 if(-not ('PlaybackSpectrum' -as [type])){
@@ -28,7 +30,7 @@ public static class PlaybackSpectrum {
 $app=Get-Content $ApplicationRecord -Raw|ConvertFrom-Json
 if(Test-Path $Out){throw 'Fresh test output required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
-$args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$Out+'\client" --frameless'
+$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'\client" --frameless'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0;$capture=$null;$results=[Collections.Generic.List[object]]::new()
 function State { Get-Content "$Out/client/client-status.json" -Raw|ConvertFrom-Json }

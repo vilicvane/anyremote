@@ -35,9 +35,32 @@ impl Drop for Event {
     }
 }
 static WORKERS: Mutex<BTreeMap<u64, Arc<Event>>> = Mutex::new(BTreeMap::new());
-const LAB_USER_SID: &str = "S-1-5-21-2021229005-4121690276-505559181-1000";
 
-fn verify_lab_token(token: HANDLE) -> Result<()> {
+// SCM's Running status can precede the protocol manager's own START callback.
+// Scope readiness to this manager instance, so a previous service generation
+// cannot release a new listener early.
+pub(super) struct ServiceReady(Event);
+impl ServiceReady {
+    pub(super) fn new() -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(Event(unsafe {
+            CreateEventW(None, true, false, None)?
+        }))))
+    }
+    pub(super) fn update(&self, state: WTS_RCM_SERVICE_STATE) -> Result<()> {
+        unsafe {
+            if state == WTS_SERVICE_START {
+                SetEvent(self.0.0)
+            } else {
+                ResetEvent(self.0.0)
+            }
+        }
+    }
+    fn wait(&self, stop: &Event, deadline_ms: u32) -> bool {
+        (unsafe { WaitForMultipleObjects(&[stop.0, self.0.0], false, deadline_ms) })
+            == WAIT_EVENT(WAIT_OBJECT_0.0 + 1)
+    }
+}
+fn token_user_sid(token: HANDLE) -> Result<String> {
     let mut bytes = 0;
     unsafe {
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut bytes);
@@ -59,14 +82,13 @@ fn verify_lab_token(token: HANDLE) -> Result<()> {
         ConvertSidToStringSidW(user.User.Sid, &mut sid)?;
         let result = sid.to_string();
         let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
-        if result? != LAB_USER_SID {
-            return Err(E_ACCESSDENIED.into());
-        }
+        Ok(result?)
     }
-    Ok(())
 }
 
-struct Credentials(WTS_USER_CREDENTIAL);
+// Bind reconnect and subsequent logon tokens to the SID returned by the real
+// Windows authentication below. A freshly provisioned lab has a different SID.
+struct Credentials(WTS_USER_CREDENTIAL, String);
 struct ConnectionSettings(WRDS_CONNECTION_SETTINGS);
 impl Drop for ConnectionSettings {
     fn drop(&mut self) {
@@ -122,7 +144,7 @@ fn credentials() -> Result<Credentials> {
         }
     }
     let clear = Decrypted(output);
-    let mut value = Credentials(WTS_USER_CREDENTIAL::default());
+    let mut value = Credentials(WTS_USER_CREDENTIAL::default(), String::new());
     if clear.0.cbData == 0
         || !clear.0.cbData.is_multiple_of(2)
         || clear.0.cbData as usize >= value.0.Password.len() * 2
@@ -149,7 +171,7 @@ fn credentials() -> Result<Credentials> {
         )?;
     }
     let _token = Event(token);
-    verify_lab_token(token)?;
+    value.1 = token_user_sid(token)?;
     Ok(value)
 }
 struct WorkerGuard(u64);
@@ -221,6 +243,9 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                 .ok_or_else(|| Error::from(E_POINTER))?;
             callback.clone()
         };
+        let service_ready = unsafe { &*listener.cast::<Listener>() }
+            .service_ready
+            .clone();
         let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
         if workers.contains_key(&id) {
             return Err(E_UNEXPECTED.into());
@@ -257,6 +282,9 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                     let wait =
                         unsafe { WaitForMultipleObjects(&[stop.0, trigger.0], false, 45_000) };
                     if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                        return Ok(());
+                    }
+                    if !service_ready.wait(&stop, 45_000) {
                         return Ok(());
                     }
                     let closed = Arc::new(Event(unsafe { CreateEventW(None, true, false, None) }?));
@@ -576,7 +604,11 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         if self.credential.is_none() || token.0 == 0 || domain.is_null() || user.is_null() {
             return Err(E_ACCESSDENIED.into());
         }
-        verify_lab_token(HANDLE(token.0 as *mut _))?;
+        if token_user_sid(HANDLE(token.0 as *mut _))?
+            != self.credential.as_ref().ok_or(E_ACCESSDENIED)?.1
+        {
+            return Err(E_ACCESSDENIED.into());
+        }
         // Windows authenticated this token. Restrict this VM-only prototype to
         // the one deliberately provisioned lab account.
         if !unsafe { domain.to_string()? }.eq_ignore_ascii_case("ANYREMOTE-LAB")
@@ -686,7 +718,14 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
                 value.u.ulVal = 2;
             } else {
                 self.event("Connection.EnhancedReconnect.UserSid");
-                let sid: Vec<u16> = LAB_USER_SID.encode_utf16().chain(Some(0)).collect();
+                let sid: Vec<u16> = self
+                    .credential
+                    .as_ref()
+                    .ok_or(E_ACCESSDENIED)?
+                    .1
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
                 let allocation = unsafe { LocalAlloc(LMEM_FIXED, sid.len() * 2)? };
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -921,6 +960,22 @@ impl IWRdsWddmIddProps1_Impl for Connection_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_readiness_and_cancellation_are_scoped_to_one_manager() {
+        let ready = ServiceReady::new().unwrap();
+        let next_manager = ServiceReady::new().unwrap();
+        let stop = Event(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        assert!(!ready.wait(&stop, 0));
+        ready.update(WTS_SERVICE_START).unwrap();
+        assert!(ready.wait(&stop, 0));
+        assert!(!next_manager.wait(&stop, 0));
+        ready.update(WTS_SERVICE_STOP).unwrap();
+        assert!(!ready.wait(&stop, 0));
+        ready.update(WTS_SERVICE_START).unwrap();
+        unsafe { SetEvent(stop.0).unwrap() };
+        assert!(!ready.wait(&stop, 0));
+    }
+
     fn connection() -> (IWRdsProtocolConnection, Arc<Event>) {
         let closed = Arc::new(Event(
             unsafe { CreateEventW(None, true, false, None) }.unwrap(),
@@ -1047,12 +1102,16 @@ mod tests {
             );
         }
         OBJECTS.fetch_add(1, Ordering::SeqCst);
+        let expected_sid = "S-1-5-21-100-200-300-1001";
         let authenticated: IWRdsProtocolConnection = Connection {
             id: 0,
             closed: Arc::new(Event(
                 unsafe { CreateEventW(None, true, false, None) }.unwrap(),
             )),
-            credential: Some(Arc::new(Credentials(WTS_USER_CREDENTIAL::default()))),
+            credential: Some(Arc::new(Credentials(
+                WTS_USER_CREDENTIAL::default(),
+                expected_sid.into(),
+            ))),
         }
         .into();
         let arbitrator: IWRdsEnhancedFastReconnectArbitrator = authenticated.cast().unwrap();
@@ -1087,10 +1146,10 @@ mod tests {
                 .unwrap();
             assert_eq!(property[0].Type, WTS_VALUE_TYPE_STRING as u16);
             let string = property[0].u.strVal;
-            assert_eq!(string.pstrVal.to_string().unwrap(), LAB_USER_SID);
+            assert_eq!(string.pstrVal.to_string().unwrap(), expected_sid);
             assert_eq!(
                 string.size as usize,
-                LAB_USER_SID.encode_utf16().count() + 1
+                expected_sid.encode_utf16().count() + 1
             );
             assert!(LocalFree(Some(HLOCAL(string.pstrVal.0.cast()))).is_invalid());
         }

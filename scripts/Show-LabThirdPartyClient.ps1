@@ -2,14 +2,17 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Record,[switch]$Frameless)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
 $repo=Split-Path $PSScriptRoot -Parent
 $run=Get-Content -LiteralPath $Record -Raw|ConvertFrom-Json
+Use-LabRecord $run
+$lab=Get-LabConfiguration
 if(Get-Process anyremote-app-client -ErrorAction SilentlyContinue){throw 'Close the existing client before showing this APP'}
 $exe=$run.client_binary
 if(-not $exe -or (Get-FileHash -LiteralPath $exe).Hash -cne $run.client_sha256){throw 'Prepare a new demo with its matching, verified client binary'}
 $out=Join-Path (Split-Path $Record) 'client'
 if(Test-Path $out){throw 'Client output exists; prepare a new demo run'}
-$args=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',(Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt'),'--out',$out,'--window-title',('AnyRemote - '+$run.title))
+$args=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',($lab.token_file),'--out',$out,'--window-title',('AnyRemote - '+$run.title))
 if($run.content_scale_percent){$args+=@('--content-scale-percent',[string]$run.content_scale_percent)}
 if($Frameless){$args+='--frameless'}
 . "$PSScriptRoot/LabClientLauncher.ps1"

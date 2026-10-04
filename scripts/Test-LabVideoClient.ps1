@@ -9,6 +9,8 @@ param(
 # Run against Start-LabAudioDemo -AnimateVideo. All host actions stay on an
 # inactive desktop; never uses host SendInput, SwitchDesktop, or pacing sleeps.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
 if(Test-Path $Out){throw 'Fresh output directory required'}
@@ -17,7 +19,7 @@ $records=[Collections.Generic.List[object]]::new()
 foreach($codec in $Codecs){
  $dir=Join-Path $Out $codec
  $null=New-Item -ItemType Directory $dir
- $args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
+ $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
  $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
  $h=0
  function WaitState([scriptblock]$condition){

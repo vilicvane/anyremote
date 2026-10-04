@@ -24,7 +24,7 @@ foreach($name in @('anyremote-text-fixture.exe','anyremote-app-host.exe')){
 $script=@'
 $ErrorActionPreference='Stop'
 if($env:COMPUTERNAME -cne 'ANYREMOTE-LAB'){throw 'Dedicated VM only'}
-$sid='S-1-5-21-2021229005-4121690276-505559181-1000'
+$sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value
 $user=Get-LocalUser AnyRemoteLab
 if($user.SID.Value -ne $sid){throw 'Unexpected lab identity'}
 $files=ConvertFrom-Json '__FILES__'

@@ -19,7 +19,7 @@ try {
  $w=New-Object IO.FileSystemWatcher $out,'ready.json';$eventId='BaselineHost-__ID__'
  $null=Register-ObjectEvent $w Created -SourceIdentifier $eventId;$w.EnableRaisingEvents=$true
  $s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\AnyRemoteLab');$d=$s.NewTask(0)
- $sid='S-1-5-21-2021229005-4121690276-505559181-1000';$d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
+ $sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value;$d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
  $d.Settings.ExecutionTimeLimit='PT30M';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
  $a=$d.Actions.Create(0);$a.Path=$exe;$a.Arguments='--hwnd __HWND__ --pid __PID__ --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file C:\AnyRemoteLab\app-demo-b8f17f92\session-token.txt --out "'+$out+'" --seconds 1500 --sync-remote-display'
  $task=$f.RegisterTaskDefinition($eventId,$d,0x12,$sid,$null,3)

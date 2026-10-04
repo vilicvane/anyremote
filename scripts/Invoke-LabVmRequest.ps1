@@ -6,6 +6,10 @@ param(
     [ValidateRange(1,600)][int]$TimeoutSeconds = 45
 )
 $ErrorActionPreference = 'Stop'
+if($env:ANYREMOTE_LAB_CONFIG){
+    & "$PSScriptRoot/Invoke-LabAppSandboxRequest.ps1" -Action $Action -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    return
+}
 $exchange = Join-Path (Split-Path $PSScriptRoot -Parent) 'artifacts\lab-vm\exchange'
 if (-not ('AnyRemoteResponseWatcher' -as [type])) {
     Add-Type @'

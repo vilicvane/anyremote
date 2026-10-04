@@ -26,7 +26,7 @@ Needs=WUDFRD.NT.HW
 AddReg=Hardware
 [Hardware]
 HKR,,UpperFilters,0x00010000,"IndirectKmd"
-HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-2021229005-4121690276-505559181-1000)"
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;__LAB_USER_SID__)"
 [Install.NT.Services]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT.Services

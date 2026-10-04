@@ -283,8 +283,15 @@ unsafe extern "system" fn create_instance(
         if !outer.is_null() {
             return CLASS_E_NOAGGREGATION;
         }
+        #[cfg(feature = "lab-connection")]
+        let service_ready = match lab_connection::ServiceReady::new() {
+            Ok(ready) => ready,
+            Err(error) => return error.code(),
+        };
         let manager = Box::new(Manager {
             header: Header::new((&MANAGER_VTABLE as *const IWRdsProtocolManager_Vtbl).cast()),
+            #[cfg(feature = "lab-connection")]
+            service_ready,
         });
         log_event("Manager.Created", manager.header.id, None, None);
         let raw = Box::into_raw(manager).cast();
@@ -326,6 +333,8 @@ unsafe extern "system" fn lock_server(this: *mut c_void, lock: BOOL) -> HRESULT 
 #[repr(C)]
 struct Manager {
     header: Header,
+    #[cfg(feature = "lab-connection")]
+    service_ready: std::sync::Arc<lab_connection::ServiceReady>,
 }
 unsafe impl ComObject for Manager {
     const IID: GUID = IWRdsProtocolManager::IID;
@@ -386,6 +395,8 @@ unsafe extern "system" fn create_listener(
         let listener = Box::new(Listener {
             header: Header::new((&LISTENER_VTABLE as *const IWRdsProtocolListener_Vtbl).cast()),
             callback: Mutex::new(None),
+            #[cfg(feature = "lab-connection")]
+            service_ready: unsafe { &*this.cast::<Manager>() }.service_ready.clone(),
         });
         log_event(
             "Manager.CreateListener",
@@ -413,6 +424,13 @@ unsafe extern "system" fn notify_service_state(
             None,
             Some(unsafe { (*state).RcmServiceState.0 } as i64),
         );
+        #[cfg(feature = "lab-connection")]
+        if let Err(error) = unsafe { &*this.cast::<Manager>() }
+            .service_ready
+            .update(unsafe { (*state).RcmServiceState })
+        {
+            return error.code();
+        }
         S_OK
     })
 }
@@ -515,6 +533,8 @@ impl Drop for CallbackReference {
 struct Listener {
     header: Header,
     callback: Mutex<Option<CallbackReference>>,
+    #[cfg(feature = "lab-connection")]
+    service_ready: std::sync::Arc<lab_connection::ServiceReady>,
 }
 unsafe impl ComObject for Listener {
     const IID: GUID = IWRdsProtocolListener::IID;

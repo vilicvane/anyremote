@@ -3,6 +3,7 @@
 param([string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot) 'target/release'),[switch]$AnimateVideo)
 # Requires the VM's lab audio endpoint. Uses a fresh full Edge browser profile.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
 $repo=Split-Path $PSScriptRoot
 $id=[guid]::NewGuid().ToString('N')
 $leaf="audio-fixture-$id.html"
@@ -21,6 +22,7 @@ $window=[LabWindows]::Wait($p.Id,'Chrome_WidgetWin_1','AnyRemote audio',15000)
 @{pid=$p.Id;exe=$edge;window=$window;profile=$profile;fixture=$uri}
 '@
 $app=& "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script $guest.Replace('__ID__',$id).Replace('__LEAF__',$leaf).Replace('__ANIMATE__',$(if($AnimateVideo){'yes'}else{'no'})) -TimeoutSeconds 30
+$app|Add-Member -NotePropertyName lab_config -NotePropertyValue $env:ANYREMOTE_LAB_CONFIG
 $record=Join-Path $repo "artifacts/audio-demo-$id.json"
 $app|ConvertTo-Json -Depth 6|Set-Content $record
 & "$PSScriptRoot/Start-LabThirdPartyDemo.ps1" -ApplicationRecord $record -ImeAgentDll 'C:\AnyRemoteLab\scripts\ime-native-28-anyremote_ime_bridge.dll' -Title 'Edge Audio' -BinaryDirectory $BinaryDirectory

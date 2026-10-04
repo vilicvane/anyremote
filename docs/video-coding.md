@@ -12,7 +12,7 @@ CPU 颜色转换使用 `yuv` 的运行时 SIMD 分派。透明窗口只在需要
 
 没有添加固定采样周期、补帧计时器或人为等待。编码使用低延迟模式、Baseline profile、无 B 帧；名义帧率 30 只用于媒体类型和默认帧时长，不限制事件到达频率。硬件 MFT 的异步事件通过回调唤醒线程，5 秒期限仅用于终止失效的编码器。
 
-优先尝试系统枚举的硬件 MFT，不可用时使用 Microsoft 软件 H.264。硬件运行失败也会重新建立软件编码链。软件编码不可用或图像超过当前 4096×2304 限制时，明确回退 LZ4；客户端会显示 `H.264 unavailable`，详细原因保存在 host 日志。当前 VM 实测使用软件编码；宿主 NVIDIA 硬件编码已单独完成真实编解码回验。
+优先尝试系统枚举的硬件 MFT，不可用时使用 Microsoft 软件 H.264。硬件运行失败也会重新建立软件编码链。软件编码不可用或图像超过当前 4096×2304 限制时，明确回退 LZ4；客户端会显示 `H.264 unavailable`，详细原因保存在 host 日志。原 Hyper-V VM 实测使用软件编码；后续 App Sandbox GPU VM 已接通 NVIDIA 硬件编码与完整客户端，见 [迁移实测](appsandbox-migration.md)。
 
 当前仍有 WGC 的 GPU → CPU 读回、CPU 色彩转换和软件解码。接入硬件编码器不等于零拷贝。尤其 VM 未暴露硬件编码器时，4K 的软件编码成本依然明显。
 
@@ -79,7 +79,7 @@ VM 为 Windows build 26300；客户端与 VM 的图像经 Hyper-V socket 传输�
 
 新版通过待确认额度、错误确认和关闭唤醒测试；SIMD 的范围、透明度及奇数边缘测试；真实 H.264 包与代际测试；以及 VM 的窗口/DPI、辅助菜单、音频和输入法组合回归。证据在 `artifacts/video-quality-20261004/`：`latency-before-03`、`latency-after-02`、`stream-test-02`、`stream-cbr-02`、`text-*.json`、`window-test-01`、`audio-test-01` 和 `ime-results.json`。早期完整测试暴露整张透明图像临时复制的性能回退，已改为分段缓冲；延迟测试驱动也改为等待鼠标手势释放，避免假定移动事件一定产生一次输入确认。失败记录保留。
 
-4K 的主要剩余工作是 GPU 图像转换、编码与解码的完整路径，特别是 VM 目前未提供硬件编码器。精确音画同步、自适应码率和 4:4:4 文字质量模式尚未实现。
+4K 的主要剩余工作是 GPU 图像转换、编码与解码的完整路径。后续 GPU VM 迁移已提供硬件编码器，但 CPU 转换与软件解码仍有明显开销。精确音画同步、自适应码率和 4:4:4 文字质量模式尚未实现。
 
 实现入口：`src/video_codec.rs` 管理 Media Foundation；`src/video_color.rs` 负责像素转换；`src/video_wire.rs` 管理流代际、编码封装与边界；`src/remote_wire.rs` 处理协商与解码确认；`src/host_pipeline.rs` 管理待发送图像与额度。
 

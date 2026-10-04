@@ -24,7 +24,7 @@ try {
  $w=New-Object IO.FileSystemWatcher (Split-Path $state),'fixture.json'
  $eventId='Baseline-__ID__';$null=Register-ObjectEvent $w Renamed -SourceIdentifier $eventId;$w.EnableRaisingEvents=$true
  $s=New-Object -ComObject Schedule.Service;$s.Connect();$folder=$s.GetFolder('\AnyRemoteLab');$d=$s.NewTask(0)
- $sid='S-1-5-21-2021229005-4121690276-505559181-1000';$d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
+ $sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value;$d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
  $d.Settings.ExecutionTimeLimit='PT2H';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
  $a=$d.Actions.Create(0);$a.Path=$exe;$a.Arguments='--state-file "'+$state+'" --activate';$a.WorkingDirectory=$dir
  $task=$folder.RegisterTaskDefinition($eventId,$d,0x12,$sid,$null,3)

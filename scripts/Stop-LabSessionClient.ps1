@@ -2,6 +2,9 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][ValidatePattern('^connection-v10-[a-z0-9-]+$')][string]$RunName)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$launch=Join-Path (Split-Path $PSScriptRoot) "artifacts/session-demo-v11/$RunName/launch.json"
+if(Test-Path -LiteralPath $launch){Use-LabRecord (Get-Content -LiteralPath $launch -Raw|ConvertFrom-Json)}
 $guest = @'
 $ErrorActionPreference='Stop'
 if($env:COMPUTERNAME -cne 'ANYREMOTE-LAB'){throw 'Dedicated VM only'}

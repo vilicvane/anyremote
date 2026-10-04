@@ -21,7 +21,7 @@ if (-not [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Securit
 $computer = Get-CimInstance Win32_ComputerSystem
 if ($env:COMPUTERNAME -ne 'ANYREMOTE-LAB' -or $computer.Model -ne 'Virtual Machine' -or $computer.Manufacturer -ne 'Microsoft Corporation') { throw 'Dedicated lab VM required.' }
 $user = Get-LocalUser -Name 'AnyRemoteLab'
-if ($user.SID.Value -ne 'S-1-5-21-2021229005-4121690276-505559181-1000' -or $identity.User.Value -ne $user.SID.Value) { throw 'Unexpected lab identity.' }
+if ($identity.User.Value -ne $user.SID.Value) { throw 'Unexpected lab identity.' }
 function Assert-Protected([string] $Path) {
     $item = Get-Item -LiteralPath $Path -Force
     $walk = $item

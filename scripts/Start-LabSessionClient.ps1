@@ -5,10 +5,13 @@ param(
     [switch]$ValidationProbe,
     [switch]$SessionOnly,
     [string]$ClientPath,
+    [string]$ProviderPath,
     [ValidatePattern('^[a-zA-Z0-9 .-]+$')][string]$WindowTitle = 'AnyRemote - Remote Session'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$lab=Get-LabConfiguration
 $repo=Split-Path $PSScriptRoot -Parent
 $request=Join-Path $PSScriptRoot 'Invoke-LabVmRequest.ps1'
 $id=[Guid]::NewGuid().ToString('N').Substring(0,12)
@@ -18,7 +21,9 @@ $client=Join-Path $repo 'target\iteration8\debug\anyremote-app-client.exe'
 if($ClientPath){$client=(Resolve-Path -LiteralPath $ClientPath).Path}
 if($ValidationProbe){$client=Join-Path $repo 'target\iteration12\debug\examples\viewport_probe.exe'}
 $provider=Join-Path $repo 'target\iteration11\debug\anyremote_rds_provider.dll'
-$token=Join-Path $repo 'artifacts\app-demo-20261001-01\session-token.txt'
+if($lab.PSObject.Properties.Name -contains 'provider_binary'){$provider=$lab.provider_binary}
+if($ProviderPath){$provider=(Resolve-Path -LiteralPath $ProviderPath).Path}
+$token=$lab.token_file
 if($SessionOnly -and $ValidationProbe){throw 'SessionOnly and ValidationProbe are mutually exclusive'}
 $dependencies=if($SessionOnly){@($provider)}else{@($client,$provider,$token)}
 foreach($file in $dependencies){if(-not (Test-Path -LiteralPath $file)){throw "Missing lab dependency: $file"}}
@@ -70,7 +75,7 @@ public static class SessionReady {
 if([SessionReady]::WTSGetActiveConsoleSessionId() -ne $app.SessionId){throw 'Original APP must start in the console session'}
 $ready=[SessionReady]::Create()
 try{
- $sid='S-1-5-21-2021229005-4121690276-505559181-1000'
+ $sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value
  $service=New-Object -ComObject Schedule.Service;$service.Connect();$folder=$service.GetFolder('\AnyRemoteLab')
  $definition=$service.NewTask(0)
  $definition.Principal.UserId=$sid;$definition.Principal.LogonType=3;$definition.Principal.RunLevel=1
@@ -87,6 +92,9 @@ try{
 '@
 $guest=$guest.Replace('__RUN__',$run).Replace('__FILES__',($files|ConvertTo-Json -Depth 5 -Compress).Replace("'","''")).Replace('__SEQUENCE__',$files[2].leaf).Replace('__SHA__',$files[0].hash).Replace('__SESSION_ONLY__',[string][bool]$SessionOnly)
 $launchFile=Join-Path $out 'launch.json'
+# Persist the destination before dispatch: a lost response must still be
+# restored against the same VM by a later process.
+@{run=$run;lab_config=$env:ANYREMOTE_LAB_CONFIG}|ConvertTo-Json|Set-Content $launchFile
 $started=$false
 try{
     $started=$true # The guest task can start even if its response is lost.
@@ -94,23 +102,23 @@ try{
     $remoteInfo=$remote.output | ConvertFrom-Json
     if(-not $remoteInfo.ready){throw 'Remote readiness was not verified'}
     if($SessionOnly){
-        $record=@{run=$run;out=$out;remote=$remoteInfo;session_only=$true;provider_sha256=$files[0].hash}
+        $record=@{run=$run;out=$out;remote=$remoteInfo;session_only=$true;provider_sha256=$files[0].hash;lab_config=$env:ANYREMOTE_LAB_CONFIG}
         $record|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $launchFile
         $record|ConvertTo-Json -Depth 8
         return # The caller must stop this run in its finally block.
     }
-    $arguments=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
+    $arguments=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
         '--token-file',('"'+$token+'"'),'--out',('"'+(Join-Path $out 'client')+'"'),'--seconds','3600',
         '--window-title',('"'+$WindowTitle+'"'))
     $windowStyle='Normal'
     if($ValidationProbe){
-        $arguments=@('--vm','027e6e7d-f556-4fe7-8f75-f117f18c4428','--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
+        $arguments=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276',
             '--token-file',('"'+$token+'"'),'--out',('"'+(Join-Path $out 'client')+'"'),
             '--pid',[string]$remoteInfo.app_pid,'--hwnd',[string]$remoteInfo.app_hwnd,'--remote-display')
         $windowStyle='Hidden'
     }elseif($PSBoundParameters.ContainsKey('ContentScalePercent')){$arguments+=@('--content-scale-percent',[string]$ContentScalePercent)}
     $p=Start-Process -FilePath $client -WorkingDirectory $repo -ArgumentList $arguments -PassThru -WindowStyle $windowStyle
-    $record=@{run=$run;client_pid=$p.Id;client_start_ticks=$p.StartTime.ToUniversalTime().Ticks;out=$out;remote=$remoteInfo;provider_sha256=$files[0].hash;client_sha256=(Get-FileHash $client).Hash}
+    $record=@{run=$run;client_pid=$p.Id;client_start_ticks=$p.StartTime.ToUniversalTime().Ticks;out=$out;remote=$remoteInfo;provider_sha256=$files[0].hash;client_sha256=(Get-FileHash $client).Hash;lab_config=$env:ANYREMOTE_LAB_CONFIG}
     $record|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $launchFile
     $watcher=Start-Process -FilePath (Get-Process -Id $PID).Path -WorkingDirectory $repo -ArgumentList @('-NoProfile','-File',('"'+$PSScriptRoot+'\Watch-LabSessionClient.ps1"'),'-LaunchFile',('"'+$launchFile+'"')) -WindowStyle Hidden -PassThru
     $record.watcher_pid=$watcher.Id

@@ -44,7 +44,7 @@ $null=Register-ObjectEvent $watcher -EventName Renamed -SourceIdentifier $eventI
 $watcher.EnableRaisingEvents=$true
 $scheduler=New-Object -ComObject Schedule.Service;$scheduler.Connect();$folder=$scheduler.GetFolder('\AnyRemoteLab')
 $d=$scheduler.NewTask(0)
-$d.Principal.UserId='S-1-5-21-2021229005-4121690276-505559181-1000';$d.Principal.LogonType=3;$d.Principal.RunLevel=0
+$d.Principal.UserId=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
 $d.Settings.ExecutionTimeLimit='PT1M';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
 $a=$d.Actions.Create(0);$a.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$a.Arguments='-NoProfile -WindowStyle Hidden -EncodedCommand __ENCODED__'
 $name='FramelessFocus-__ID__'

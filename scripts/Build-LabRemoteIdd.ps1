@@ -1,6 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([string]$OutDirectory='target/remote-idd-v11', [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SignThumbprint)
+param([string]$OutDirectory='target/remote-idd-v11', [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SignThumbprint,
+ [Parameter(Mandatory)][ValidatePattern('^S-1-5-21-\d+-\d+-\d+-\d+$')][string]$LabUserSid)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
 $wdk=Join-Path $repo 'artifacts/toolchains/wdk-26100.6584/package/c'
@@ -23,7 +24,8 @@ if($SignThumbprint) {
     & "$sdk/bin/10.0.26100.0/x64/signtool.exe" sign /s My /sha1 $SignThumbprint /fd SHA256 "$out/AnyRemoteLabIdd.dll"
     if($LASTEXITCODE -ne 0){throw 'Remote IDD signing failed'}
 }
-Copy-Item (Join-Path $repo 'drivers/remote-idd/AnyRemoteLabIdd.inf') $out -Force
+$inf=Get-Content (Join-Path $repo 'drivers/remote-idd/AnyRemoteLabIdd.inf') -Raw
+[IO.File]::WriteAllText((Join-Path $out 'AnyRemoteLabIdd.inf'),$inf.Replace('__LAB_USER_SID__',$LabUserSid))
 & "$wdk/bin/10.0.26100.0/x86/Inf2Cat.exe" "/driver:$out" '/os:10_GE_X64' /uselocaltime
 if($LASTEXITCODE -ne 0){throw 'Remote IDD catalog validation failed'}
 if($SignThumbprint) {

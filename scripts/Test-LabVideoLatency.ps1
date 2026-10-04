@@ -9,11 +9,13 @@ param(
 # The oracle measures committed input to DirectComposition submission of the
 # matching pixels. It excludes monitor scanout and physical keyboard/IME time.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
+$lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
 if(Test-Path $Out){throw 'Fresh evidence directory required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
-$args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$Out+'" --enable-diagnostic-commit --frameless'
+$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit --frameless'
 $args+=' '+$ClientArguments
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0

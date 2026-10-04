@@ -35,7 +35,7 @@ try {
  $watcher.EnableRaisingEvents=$true
  $scheduler=New-Object -ComObject Schedule.Service;$scheduler.Connect()
  $folder=$scheduler.GetFolder('\AnyRemoteLab');$d=$scheduler.NewTask(0)
- $sid='S-1-5-21-2021229005-4121690276-505559181-1000'
+ $sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value
  $d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=__RUNLEVEL__
  $d.Settings.ExecutionTimeLimit='PT2M';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
  $a=$d.Actions.Create(0);$a.Path=$exe;$a.Arguments='--out "'+$out+'" __EXTRA__'

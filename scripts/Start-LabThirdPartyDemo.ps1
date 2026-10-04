@@ -10,14 +10,22 @@ param(
 )
 # Prepare a selected, already-running lab APP. Showing the host GUI is a separate step.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabEnvironment.ps1"
 $repo=Split-Path $PSScriptRoot -Parent
 $hostBinary=(Resolve-Path (Join-Path $BinaryDirectory 'anyremote-app-host.exe')).Path
 $clientBinary=(Resolve-Path (Join-Path $BinaryDirectory 'anyremote-app-client.exe')).Path
 $clientHash=(Get-FileHash $clientBinary).Hash
 $null=Resolve-Path (Join-Path $BinaryDirectory 'anyremote_window_agent.dll')
 $selected=Get-Content -LiteralPath $ApplicationRecord -Raw|ConvertFrom-Json
+# New APP records carry their own VM selection. Legacy records keep the caller's
+# explicitly selected backend, matching the other lab entry points.
+if($selected.PSObject.Properties.Name -contains 'lab_config'){Use-LabRecord $selected}
 $apps=@($selected)
-foreach($file in $AdditionalRecords){$apps+=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json}
+foreach($file in $AdditionalRecords){
+ $additional=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
+ if($additional.PSObject.Properties.Name -contains 'lab_config' -and [string]$additional.lab_config -cne [string]$env:ANYREMOTE_LAB_CONFIG){throw 'APP records belong to different lab configurations'}
+ $apps+=$additional
+}
 $identities=@($apps|ForEach-Object {@{pid=$_.pid;exe=$_.exe;hwnd=$_.window.Hwnd}})
 $data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $identities -Depth 3 -Compress)))
 $script=@'
@@ -38,7 +46,7 @@ $record=Join-Path $out 'run.json'
 $session=& "$PSScriptRoot\Start-LabSessionClient.ps1" -SessionOnly|ConvertFrom-Json
 try {
  $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay -ImeAgentDll $ImeAgentDll -Binary $hostBinary
- $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record;client_binary=$clientBinary;client_sha256=$clientHash;ime_agent_dll=$ImeAgentDll;remote_display=$true}
+ $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record;client_binary=$clientBinary;client_sha256=$clientHash;ime_agent_dll=$ImeAgentDll;remote_display=$true;lab_config=$env:ANYREMOTE_LAB_CONFIG}
  $run|ConvertTo-Json -Depth 14|Set-Content $record
  $run
 }catch{

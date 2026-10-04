@@ -33,7 +33,7 @@ try {
  $w=New-Object IO.FileSystemWatcher (Split-Path $report),(Split-Path $report -Leaf)
  $null=Register-ObjectEvent $w Renamed -SourceIdentifier $name;$w.EnableRaisingEvents=$true
  $s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\AnyRemoteLab');$d=$s.NewTask(0)
- $sid='S-1-5-21-2021229005-4121690276-505559181-1000'
+ $sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value
  $d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
  $d.Settings.ExecutionTimeLimit='PT3M';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
  $a=$d.Actions.Create(0);$a.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$a.Arguments='-NoProfile -WindowStyle Hidden -File "'+$scriptPath+'"'
