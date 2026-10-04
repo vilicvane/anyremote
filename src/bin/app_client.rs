@@ -26,11 +26,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, ClientToScreen,
-            CreateFontIndirectW, CreateSolidBrush, DIB_RGB_COLORS, DeleteObject, EndPaint,
-            FillRect, GetDC, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-            MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SRCCOPY, ScreenToClient,
-            SelectObject, SetBkMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
+            BeginPaint, ClientToScreen, CreateFontIndirectW, CreateSolidBrush, DeleteObject,
+            EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject,
+            SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
         },
         System::{
             DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW,
@@ -38,8 +37,8 @@ use windows::{
         },
         UI::{
             HiDpi::{
-                AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-                GetDpiForWindow, SetProcessDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                SetProcessDpiAwarenessContext,
             },
             Input::{
                 Ime::*,
@@ -54,6 +53,8 @@ use windows::{
     core::{GUID, PCWSTR, w},
 };
 
+#[path = "../client_compositor.rs"]
+mod client_compositor;
 #[path = "../client_frame.rs"]
 mod client_frame;
 #[path = "../client_keyboard.rs"]
@@ -104,7 +105,7 @@ struct Arguments {
     seconds: u64,
     #[arg(long, default_value = "AnyRemote — App Demo")]
     window_title: String,
-    /// Hide this viewer's local title bar and border; its bottom strip restores them.
+    /// Hide the local caption, retaining the native border, shadow and resize edges.
     #[arg(long)]
     frameless: bool,
     /// VM-only input test: sender and receiver share a desktop. Ignore the
@@ -1552,9 +1553,21 @@ fn letterbox(
     if client_width <= 0 || available_height <= 0 || width == 0 || height == 0 {
         return None;
     }
-    let scale = (client_width as f64 / width as f64).min(available_height as f64 / height as f64);
-    let w = (width as f64 * scale).floor().max(1.0) as i32;
-    let h = (height as f64 * scale).floor().max(1.0) as i32;
+    // Fill the limiting axis exactly. Floating point division/multiplication
+    // can otherwise turn an exact edge into n-1 before floor().
+    let (w, h) = if i64::from(client_width) * i64::from(height)
+        <= i64::from(available_height) * i64::from(width)
+    {
+        (
+            client_width,
+            (i64::from(client_width) * i64::from(height) / i64::from(width)).max(1) as i32,
+        )
+    } else {
+        (
+            (i64::from(available_height) * i64::from(width) / i64::from(height)).max(1) as i32,
+            available_height,
+        )
+    };
     Some(ViewRect {
         x: (client_width - w) / 2,
         y: (available_height - h) / 2,
@@ -1796,7 +1809,8 @@ struct Ui {
     passive: Cell<bool>,
     scene: Arc<Mutex<ClientScene>>,
     children: RefCell<Vec<AuxiliaryWindow>>,
-    paint_buffer: RefCell<Option<paint_buffer::BackBuffer>>,
+    paint_buffer: RefCell<Option<paint_buffer::LayeredBuffer>>,
+    compositor: RefCell<Option<client_compositor::Compositor>>,
     layered_buffer: RefCell<Option<paint_buffer::LayeredBuffer>>,
 
     lab_loopback_input: bool,
@@ -1868,6 +1882,7 @@ impl Ui {
             scene: self.scene.clone(),
             children: RefCell::new(vec![]),
             paint_buffer: RefCell::new(None),
+            compositor: RefCell::new(None),
             layered_buffer: RefCell::new(None),
             lab_loopback_input: self.lab_loopback_input,
             remote_title: RefCell::new(String::new()),
@@ -2175,7 +2190,7 @@ unsafe fn sync_remote_window(hwnd: HWND, ui: &Ui) {
     };
     let Some(info) = info else { return };
     unsafe {
-        if info.system_caption {
+        {
             let _ = client_frame::capabilities(
                 hwnd,
                 ui.frame_hidden.get(),
@@ -3137,7 +3152,7 @@ unsafe fn paint_layered(hwnd: HWND, ui: &Ui, size: [i32; 2]) -> Result<()> {
 unsafe fn paint(hwnd: HWND, ui: &Ui) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
-        let target = BeginPaint(hwnd, &mut ps);
+        let _target = BeginPaint(hwnd, &mut ps);
         let mut rect = RECT::default();
         let _ = GetClientRect(hwnd, &mut rect);
         if rect.right <= 0 || rect.bottom <= 0 {
@@ -3162,7 +3177,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             .as_ref()
             .is_none_or(|b| b.size != [rect.right, rect.bottom])
         {
-            match paint_buffer::BackBuffer::new(target, [rect.right, rect.bottom]) {
+            match paint_buffer::LayeredBuffer::new([rect.right, rect.bottom]) {
                 Ok(new) => *buffer = Some(new),
                 Err(error) => {
                     let _ = EndPaint(hwnd, &ps);
@@ -3171,10 +3186,9 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 }
             }
         }
-        let dc = buffer.as_ref().unwrap().dc;
-        let brush = CreateSolidBrush(COLORREF(0x00231b18));
-        FillRect(dc, &ps.rcPaint, brush);
-        let _ = DeleteObject(brush.into());
+        let pixels = buffer.as_mut().unwrap();
+        pixels.fill([0x23, 0x1b, 0x18, 255]);
+        let dc = pixels.dc;
         let (frame, summary, message, connected, snapshot) = {
             let state = ui.shared.lock().unwrap();
             let latency = state.input_rtt_ms.unwrap_or_default();
@@ -3190,8 +3204,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             )
         };
         let painted_frame = frame.clone();
-        if ps.rcPaint.top < rect.bottom - ui.strip_height()
-            && let Some(frame) = frame
+        if let Some(frame) = frame
             && let Some(view) = ui.image_view(
                 rect.right,
                 rect.bottom,
@@ -3199,47 +3212,31 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 frame.response.height,
             )
         {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: frame.response.width as i32,
-                    biHeight: -(frame.response.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            StretchDIBits(
-                dc,
-                view.x,
-                view.y,
-                view.width,
-                view.height,
-                0,
-                0,
-                frame.response.width as i32,
-                frame.response.height as i32,
-                Some(frame.bgra.as_ptr().cast()),
-                &info,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
+            if let Err(e) = pixels.image(
+                &frame.bgra,
+                [frame.response.width, frame.response.height],
+                [view.x, view.y, view.width, view.height],
+            ) {
+                ui.shared.lock().unwrap().message = format!("Image placement: {e:#}");
+            }
             if ui.composing.get()
                 && !ui.remote_ime.borrow().remote
                 && !ui.preedit.borrow().text.is_empty()
                 && let Some(placement) = overlay_placement(hwnd, ui)
-                && let Err(error) = ime_composition::render(
+            {
+                match ime_composition::render(
                     dc,
                     &placement.style,
                     &ui.preedit.borrow(),
                     placement.anchor,
                     placement.clip,
-                )
-            {
-                ui.shared.lock().unwrap().ime_font_status["render_error"] =
-                    json!(format!("{error:#}"));
+                ) {
+                    Ok(layout) => pixels.opaque(layout.bounds),
+                    Err(error) => {
+                        ui.shared.lock().unwrap().ime_font_status["render_error"] =
+                            json!(format!("{error:#}"))
+                    }
+                }
             }
         }
         if ui.surface_id.is_none() {
@@ -3295,33 +3292,35 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 let _ = DeleteObject(status_font.into());
             }
         }
-        // Compose off screen; one copy presents the complete invalidated area.
-        let copied = BitBlt(
-            target,
-            ps.rcPaint.left,
-            ps.rcPaint.top,
-            ps.rcPaint.right - ps.rcPaint.left,
-            ps.rcPaint.bottom - ps.rcPaint.top,
-            Some(dc),
-            ps.rcPaint.left,
-            ps.rcPaint.top,
-            SRCCOPY,
-        );
+        pixels.opaque([0, rect.bottom - ui.strip_height(), rect.right, rect.bottom]);
+        let copied = (|| -> Result<()> {
+            let mut compositor = ui.compositor.borrow_mut();
+            if compositor.is_none() {
+                *compositor = Some(client_compositor::Compositor::new(hwnd, pixels.size)?);
+            }
+            let result = compositor
+                .as_mut()
+                .unwrap()
+                .present(pixels.pixels(), pixels.size);
+            if result.as_ref().is_err_and(client_compositor::device_lost) {
+                // Display/RDP transitions may replace the graphics device. Rebuild
+                // once for this image; never start a timer or a repaint retry loop.
+                *compositor = None;
+                *compositor = Some(client_compositor::Compositor::new(hwnd, pixels.size)?);
+                ui.telemetry
+                    .trace("composition_device_recreated", json!({}));
+                return compositor
+                    .as_mut()
+                    .unwrap()
+                    .present(pixels.pixels(), pixels.size);
+            }
+            result
+        })();
         let paint_completed_us = ui.telemetry.now_us();
         drop(buffer);
         let _ = EndPaint(hwnd, &ps);
         if copied.is_ok() {
-            let complete_image = ps.rcPaint.left <= 0
-                && ps.rcPaint.top <= 0
-                && ps.rcPaint.right >= rect.right
-                && ps.rcPaint.bottom >= (rect.bottom - ui.strip_height()).max(0);
-            let mut presented = snapshot;
-            if !complete_image {
-                // The worker may publish a new frame after a status-only invalidation.
-                // Do not mark that unseen image as presented. Recheck after this paint.
-                presented.image = ui.last_paint.borrow().as_ref().and_then(|last| last.image);
-            }
-            if complete_image && let Some(frame) = painted_frame {
+            if let Some(frame) = painted_frame {
                 let diagnostic_id = ui.diagnostic_paint_id();
                 let value = json!({"event":"frame_painted","t_us":paint_completed_us,"paint_started_us":paint_started_us,"paint_duration_us":paint_completed_us-paint_started_us,"frame_id":frame.response.frame_id,
                     "seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
@@ -3332,10 +3331,13 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                     frame: save.then_some(frame),
                 });
             }
-            ui.last_paint.replace(Some(presented));
-            // A frame can arrive after a strip-only invalidation but before paint.
-            // Explicitly schedule its image damage; no periodic timer repairs races.
+            ui.last_paint.replace(Some(snapshot));
+            // Schedule a newer frame that arrived during this complete-image paint.
             invalidate_changed_content(hwnd, ui);
+        } else if let Err(error) = copied {
+            ui.shared.lock().unwrap().message = format!("Client composition: {error:#}");
+            ui.telemetry
+                .trace("composition_error", json!({"error":format!("{error:#}")}));
         }
     }
 }
@@ -3357,11 +3359,19 @@ unsafe extern "system" fn window_proc(
         }
         let ui = &*pointer;
         match message {
+            WM_NCCALCSIZE if ui.surface_id.is_none() && ui.frame_hidden.get() => {
+                client_frame::nonclient(hwnd, wparam, lparam)
+            }
             WM_NCHITTEST if ui.frame_hidden.get() => {
                 let mut point = POINT {
                     x: lparam.0 as u16 as i16 as i32,
                     y: (lparam.0 >> 16) as u16 as i16 as i32,
                 };
+                if ui.surface_id.is_none()
+                    && let Some(hit) = client_frame::hit_test(hwnd, point)
+                {
+                    return hit;
+                }
                 let mut rect = RECT::default();
                 let _ = ScreenToClient(hwnd, &mut point);
                 let _ = GetClientRect(hwnd, &mut rect);
@@ -3372,7 +3382,7 @@ unsafe extern "system" fn window_proc(
                 {
                     return LRESULT(HTCAPTION as isize);
                 }
-                DefWindowProcW(hwnd, message, wparam, lparam)
+                LRESULT(HTCLIENT as isize)
             }
             WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
                 ui.native_size_move.set(message == WM_ENTERSIZEMOVE);
@@ -4324,12 +4334,12 @@ unsafe fn size_initial_window(hwnd: HWND, ui: &Ui) -> Result<()> {
             right: width,
             bottom: height,
         };
-        AdjustWindowRectExForDpi(
+        client_frame::adjust_rect(
             &mut desired,
             client_frame::style(ui.frame_hidden.get()),
-            false,
             WINDOW_EX_STYLE::default(),
             dpi,
+            ui.frame_hidden.get(),
         )
         .context("measure initial window frame")?;
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -4391,6 +4401,7 @@ fn viewer(args: Arguments) -> Result<()> {
         scene: scene.clone(),
         children: RefCell::new(vec![]),
         paint_buffer: RefCell::new(None),
+        compositor: RefCell::new(None),
         layered_buffer: RefCell::new(None),
         lab_loopback_input: args.lab_loopback_input,
         remote_title: RefCell::new(String::new()),
@@ -4449,7 +4460,7 @@ fn viewer(args: Arguments) -> Result<()> {
         );
         let title: Vec<u16> = args.window_title.encode_utf16().chain(Some(0)).collect();
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            WS_EX_NOREDIRECTIONBITMAP,
             w!("AnyRemoteAppClient"),
             PCWSTR(title.as_ptr()),
             client_frame::style(ui.frame_hidden.get()),
@@ -4462,6 +4473,7 @@ fn viewer(args: Arguments) -> Result<()> {
             Some(instance),
             Some((&mut *ui as *mut Ui).cast()),
         )?;
+        client_frame::configure(hwnd);
         if let Err(error) = size_initial_window(hwnd, &ui) {
             let _ = DestroyWindow(hwnd);
             return Err(error);
@@ -4945,6 +4957,17 @@ mod tests {
         assert_eq!(map_point(view, 0, 49, 640, 400), None);
         assert_eq!(map_point(view, 799, 550, 640, 400), None);
         assert_eq!(map_point(view, 800, 549, 640, 400), None);
+    }
+    #[test]
+    fn fitting_axis_never_loses_a_pixel_to_floating_point_rounding() {
+        for (source, width) in [(300, 1001), (302, 1599), (305, 800)] {
+            let v = letterbox(width, width + 54, source, source, 96).unwrap();
+            assert_eq!([v.x, v.y, v.width, v.height], [0, 0, width, width]);
+            assert_eq!(
+                map_point(v, width - 1, width - 1, source, source),
+                Some((source - 1, source - 1))
+            );
+        }
     }
     #[test]
     fn narrow_view_maps_horizontal_letterboxing_without_overflow() {

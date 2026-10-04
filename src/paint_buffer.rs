@@ -6,53 +6,90 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
 };
 
-pub struct BackBuffer {
-    pub dc: HDC,
-    pub size: [i32; 2],
-    bitmap: HBITMAP,
-    original: HGDIOBJ,
-}
-impl BackBuffer {
-    pub fn new(target: HDC, size: [i32; 2]) -> Result<Self> {
-        unsafe {
-            ensure!(size[0] > 0 && size[1] > 0, "empty presentation buffer");
-            let dc = CreateCompatibleDC(Some(target));
-            ensure!(!dc.0.is_null(), "create presentation DC");
-            let bitmap = CreateCompatibleBitmap(target, size[0], size[1]);
-            if bitmap.0.is_null() {
-                let _ = DeleteDC(dc);
-                anyhow::bail!("create presentation bitmap");
-            }
-            let original = SelectObject(dc, bitmap.into());
-            Ok(Self {
-                dc,
-                size,
-                bitmap,
-                original,
-            })
-        }
-    }
-}
-impl Drop for BackBuffer {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SelectObject(self.dc, self.original);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
 /// A top-down premultiplied BGRA bitmap. Unlike a compatible GDI bitmap,
 /// this preserves the surface's alpha channel all the way to the compositor.
 pub struct LayeredBuffer {
-    dc: HDC,
+    pub dc: HDC,
     bitmap: HBITMAP,
     original: HGDIOBJ,
     pixels: *mut u8,
     pub size: [i32; 2],
 }
 impl LayeredBuffer {
+    pub fn pixels(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                self.pixels,
+                self.size[0] as usize * self.size[1] as usize * 4,
+            )
+        }
+    }
+    pub fn fill(&mut self, pixel: [u8; 4]) {
+        unsafe {
+            let _ = GdiFlush();
+            let bytes = std::slice::from_raw_parts_mut(
+                self.pixels,
+                self.size[0] as usize * self.size[1] as usize * 4,
+            );
+            for p in bytes.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&pixel);
+            }
+        }
+    }
+    /// Copy a complete premultiplied image into a physical client rectangle.
+    /// Coordinates are half-open; an exact-size copy retains every edge pixel.
+    pub fn image(&mut self, bgra: &[u8], source: [u32; 2], rect: [i32; 4]) -> Result<()> {
+        ensure!(
+            bgra.len() == byte_len(source[0], source[1])?,
+            "image byte count differs"
+        );
+        let [x, y, w, h] = rect;
+        ensure!(
+            x >= 0
+                && y >= 0
+                && w > 0
+                && h > 0
+                && i64::from(x) + i64::from(w) <= i64::from(self.size[0])
+                && i64::from(y) + i64::from(h) <= i64::from(self.size[1]),
+            "image rectangle outside presentation"
+        );
+        unsafe {
+            let _ = GdiFlush();
+            let target = std::slice::from_raw_parts_mut(
+                self.pixels,
+                self.size[0] as usize * self.size[1] as usize * 4,
+            );
+            for row in 0..h as usize {
+                let from = row * source[1] as usize / h as usize * source[0] as usize * 4;
+                let to = ((y as usize + row) * self.size[0] as usize + x as usize) * 4;
+                if w as u32 == source[0] {
+                    target[to..to + w as usize * 4]
+                        .copy_from_slice(&bgra[from..from + w as usize * 4]);
+                } else {
+                    for col in 0..w as usize {
+                        let a = from + col * source[0] as usize / w as usize * 4;
+                        let b = to + col * 4;
+                        target[b..b + 4].copy_from_slice(&bgra[a..a + 4]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn opaque(&mut self, bounds: [i32; 4]) {
+        unsafe {
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(
+                self.pixels,
+                self.size[0] as usize * self.size[1] as usize * 4,
+            );
+            for y in bounds[1].max(0)..bounds[3].min(self.size[1]) {
+                for x in bounds[0].max(0)..bounds[2].min(self.size[0]) {
+                    pixels[(y as usize * self.size[0] as usize + x as usize) * 4 + 3] = 255;
+                }
+            }
+        }
+    }
     pub fn new(size: [i32; 2]) -> Result<Self> {
         ensure!(size[0] > 0 && size[1] > 0, "empty layered surface");
         byte_len(size[0] as u32, size[1] as u32)?;
@@ -119,20 +156,8 @@ impl LayeredBuffer {
     }
     pub fn draw_opaque(&mut self, draw: impl FnOnce(HDC) -> Result<[i32; 4]>) -> Result<()> {
         let bounds = draw(self.dc)?;
-        unsafe {
-            // GDI text does not write alpha. Only the filled IME overlay is opaque;
-            // preserve every other source pixel, including transparent shadows.
-            let _ = GdiFlush();
-            let pixels = std::slice::from_raw_parts_mut(
-                self.pixels,
-                self.size[0] as usize * self.size[1] as usize * 4,
-            );
-            for y in bounds[1].max(0)..bounds[3].min(self.size[1]) {
-                for x in bounds[0].max(0)..bounds[2].min(self.size[0]) {
-                    pixels[(y as usize * self.size[0] as usize + x as usize) * 4 + 3] = 255;
-                }
-            }
-        }
+        // GDI text has no alpha; repair only the opaque overlay it filled.
+        self.opaque(bounds);
         Ok(())
     }
     pub fn present(&self, hwnd: HWND) -> Result<()> {
@@ -181,6 +206,24 @@ impl Drop for LayeredBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn main_image_retains_all_four_edges_and_alpha_beside_opaque_status() {
+        let mut b = LayeredBuffer::new([7, 6]).unwrap();
+        b.fill([24, 27, 35, 255]);
+        let image: Vec<u8> = (0u8..60).collect();
+        b.image(&image, [5, 3], [1, 1, 5, 3]).unwrap();
+        // Status drawing must not turn the image's transparent edge opaque.
+        b.opaque([0, 4, 7, 6]);
+        for y in 0..3usize {
+            for x in 0..5usize {
+                let to = ((y + 1) * 7 + x + 1) * 4;
+                let from = (y * 5 + x) * 4;
+                assert_eq!(&b.pixels()[to..to + 4], &image[from..from + 4]);
+            }
+        }
+        assert_eq!(&b.pixels()[..4], &[24, 27, 35, 255]);
+        assert!(b.image(&image, [5, 3], [3, 0, 5, 3]).is_err());
+    }
     #[test]
     fn alpha_survives_resize_and_gdi_overlay_without_old_pixels() {
         let mut buffer = LayeredBuffer::new([4, 2]).unwrap();

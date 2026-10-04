@@ -64,6 +64,7 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
             scene: scene.clone(),
             children: RefCell::new(vec![]),
             paint_buffer: RefCell::new(None),
+            compositor: RefCell::new(None),
             layered_buffer: RefCell::new(None),
             lab_loopback_input: false,
             remote_title: RefCell::new(String::new()),
