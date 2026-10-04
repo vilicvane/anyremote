@@ -9,6 +9,22 @@ param(
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
+if(-not ('PlaybackSpectrum' -as [type])){
+ Add-Type @'
+using System;
+public static class PlaybackSpectrum {
+ public static double[] Measure(byte[] pcm) {
+  int frames=pcm.Length/4;double energy=0,re=0,im=0;
+  for(int i=0;i<frames;i++){
+   double l=BitConverter.ToInt16(pcm,i*4),r=BitConverter.ToInt16(pcm,i*4+2);
+   energy+=l*l+r*r;
+   double p=i*440*2*Math.PI/48000;re+=l*Math.Cos(p);im-=l*Math.Sin(p);
+  }
+  return new[]{Math.Sqrt(energy/Math.Max(1,frames*2)),2*Math.Sqrt(re*re+im*im)/Math.Max(1,frames)};
+ }
+}
+'@
+}
 $app=Get-Content $ApplicationRecord -Raw|ConvertFrom-Json
 if(Test-Path $Out){throw 'Fresh test output required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
@@ -49,12 +65,15 @@ function Listen([string]$name,[bool]$expectSound,[bool]$play) {
   if(-not $capture.WaitForExit(10000)){throw 'Capture did not finish'}
   if($capture.ExitCode-ne0){throw (Get-Content "$Out/$name.err" -Raw)}
   $summary=Get-Content "$dir/summary.json" -Raw|ConvertFrom-Json
-  $passed=if($expectSound){$summary.peak_i16-gt100}else{$summary.peak_i16-le2}
+  $spectrum=[PlaybackSpectrum]::Measure([IO.File]::ReadAllBytes("$dir/audio.s16le"))
+  # Bound both the noise floor and the known 440 Hz signal. PCM conversion and
+  # lossy coding need not produce exact zero; 8 PCM units is below -72 dBFS.
+  $passed=if($expectSound){$summary.peak_i16-gt100 -and $spectrum[1]-gt100}else{$summary.peak_i16-le8 -and $spectrum[0]-le2 -and $spectrum[1]-lt0.1}
   $state=State
   if($state.input_rejected-ne0 -or $state.input_dropped-ne0){throw 'Test pointer input was rejected or dropped'}
   if($state.audio.codec-eq'pcm'){$expectedBitrate=1536}else{$expectedBitrate=128}
   if([Math]::Abs($state.audio.payload_kbps-$expectedBitrate)-gt0.01){throw 'Audio payload bitrate differs from selected format'}
-  $results.Add(@{case=$name;passed=$passed;expected_sound=$expectSound;capture=$summary;client=$state.audio})
+  $results.Add(@{case=$name;passed=$passed;expected_sound=$expectSound;capture=$summary;rms_i16=$spectrum[0];tone_440_amplitude=$spectrum[1];client=$state.audio})
   $results|ConvertTo-Json -Depth 7|Set-Content "$Out/results.json"
   if(-not $passed){throw "Unexpected audio in case $name"}
  }finally{$gate.Dispose();if($capture -and -not $capture.HasExited){$capture.Kill();$capture.WaitForExit()}}

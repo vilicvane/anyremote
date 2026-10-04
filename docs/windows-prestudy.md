@@ -65,7 +65,7 @@ RDP 兼容性验收以最终产品保留用户使用 RDP 的能力为目标，�
 
 最终交付构建再次通过四项声音检查，见 `client-e2e-final-02/results.json`（有声峰值 658/657，静音 1/2，无输入拒绝、音频队列丢帧或源序号断续）。此前 `client-e2e-final` 的窗口适配请求遇到 window-agent message failed，紧接的点击因源窗口尺寸变化被拒绝，录到静音；不能把它归为音频采集失败。测试已明确等待本次 viewport 请求成功应用，失败不当作可点击就绪，没有加入固定延时。工作区 216 项测试执行与全部目标 Clippy 通过。
 
-### Opus 接入：本地验证完成，VM 试听待切换（2026-10-04）
+### Opus 接入与真实客户端验证（2026-10-04）
 
 现已实现 PCM / Opus 5 ms / Opus 10 ms 在线切换，默认 Opus 5 ms。使用 libopus 1.6.1、48 kHz 双声道、128 kbps CBR、`OPUS_APPLICATION_RESTRICTED_LOWDELAY`。选择短帧和关闭 VBR 是为了先得到可复现的带宽与延迟基线，不代表音乐质量或网络适应性已经最优。原生库通过 Rust 绑定静态链接，版本在 Cargo.lock 锁定，许可在 `third-party/opus/`。[Opus encoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__encoder.html)
 
@@ -85,13 +85,15 @@ WASAPI 数据块可以跨多个编码帧或不足一帧。`audio_codec.rs` 仅�
 
 这些是编解码功能与计算成本结果，没有经过 VM、网络和音频设备。单元验证覆盖不规则采样边界、时间戳/采样序号、固定码率、补偿 lookahead 后的测试音 SNR、格式/时长不符、截断/过大包、重复配置、快速配置合并和静音队列清理。工作区 224 项测试执行通过，随后新增的 framing 边界测试与 9 项音频相关测试通过，全部目标 Clippy 通过。静态链接的 Windows host/client 已构建到 `target/opus-client/release/`。
 
-当前用户仍在使用上一个 PCM 客户端；已通过问题协调关闭/切换时机，尚未收回其会话。新版 `Test-LabAudioClient.ps1` 已准备逐档验证三种模式的播放、静音、不补播、恢复，以及静音期间快速切换后恢复，但**这一轮尚未执行**。前节四项端到端通过记录属于 PCM 版本，不能当作 Opus 的 VM 验收。
+`Test-LabAudioClient.ps1` 已在真实 VM Edge → Hyper-V socket → 未激活的主机测试桌面 → WASAPI 输出回采链路完成 14 项检查，见 `artifacts/audio-20261004/opus-e2e-03/results.json`。Opus 5 ms、10 ms、PCM 各自的播放、静音、取消静音不补播、重新播放均通过；静音期间连续切换七次，最终模式/revision 保持正确，恢复后的静音与新声音检查也通过。全过程快照没有音频队列丢帧、源断续或输入拒绝。最后配置为 Opus 10 ms / revision 10 / generation 11，载荷 128 kbps、含数据包头 160 kbps，按经过时间计算的实际带宽约 159.75 kbps。10 项窗口、边框、最大化/最小化/还原和 96/144/192 DPI 回归也通过，见 `opus-window-01/results.json`。测试关闭后进程正常退出，VM 会话恢复、按键全部释放，测试专用浏览器关闭；用户已有浏览器实例和标签保留。
 
-客户端采用 WASAPI 共享模式事件驱动播放，检查 `IAudioClient3` 提供的设备周期后再决定缓冲；使用音频时钟驱动消耗，长期运行要处理两端时钟偏差与重采样。设备切换/失效由设备通知触发重建。防抖、抖动缓冲和低水位应服务于已测量的抖动，不添加无依据的固定等待。[低延迟音频 API](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio)
+保留两个未通过的前序记录：`opus-e2e-01` 沿用 PCM 静音峰值 ≤2 的判据，Opus 恢复后的峰值为 3；该录音 RMS 约 0.694、440 Hz 分量约 0.00114，而有声分量约 318，未发现测试音补播。判据改为同时约束峰值 ≤8（低于 −72 dBFS）、RMS ≤2 和 440 Hz 分量 <0.1；有声则要求峰值和测试音分量均 >100。`opus-e2e-02` 在第七项后出现一次输入确认超时而断开，音频当时无丢帧或格式错误；随后重连、窗口回归和完整 14 项复跑通过，但超时根因尚未确认，不能据此宣称稳定性问题已解决。新版通过记录属于 Opus 的端到端功能验证，仍不是物理扬声器延迟、音乐质量或长时间同步的验收。
+
+客户端已采用 WASAPI 共享模式事件驱动播放。下一步需要检查 `IAudioClient3` 提供的设备周期再决定缓冲，并处理长期运行的两端时钟偏差与重采样；设备切换/失效的通知与自动重建也尚待实现。防抖、抖动缓冲和低水位应服务于已测量的抖动，不添加无依据的固定等待。[低延迟音频 API](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio)
 
 无实体声卡时需要给 APP 一个可用的播放端点，这与进程音频捕获是两项能力。VB-CABLE 只用于验证；产品可评估自有虚拟音频驱动或正式授权组件，不能把实验安装包当作可直接随产品分发的依赖。[SysVAD 官方样例](https://learn.microsoft.com/en-us/samples/microsoft/windows-driver-samples/sysvad-virtual-audio-device-driver-sample/) · [VB-CABLE 官方下载](https://vb-audio.com/Cable/) · [许可说明](https://vb-audio.com/Services/licensing.htm)
 
-仍需验证：Opus、音画同步/漂移、慢网络与丢包、设备热插拔、APP 改输出设备、锁屏/UAC/会话切换、RDP 交接后设备变化、独占模式及受保护内容。单 APP 输出和客户端麦克风回传是不同方向，本轮没有采集麦克风。后续每阶段仍需提供测试客户端可观察的结果，例如编码开关与带宽、换设备后的自动恢复，而不仅提供探针报告。
+仍需验证：Opus 的实际音乐质量、音画同步/漂移、慢网络与丢包、设备热插拔、APP 改输出设备、锁屏/UAC/会话切换、RDP 交接后设备变化、独占模式及受保护内容。单 APP 输出和客户端麦克风回传是不同方向，本轮没有采集麦克风。后续每阶段仍需提供测试客户端可观察的结果，例如换设备后的自动恢复，而不仅提供探针报告。
 
 ## 环境和证据
 
