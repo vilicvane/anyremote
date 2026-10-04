@@ -48,6 +48,8 @@ use windows::{
 mod app_surfaces;
 #[path = "../audio_capture.rs"]
 mod audio_capture;
+#[path = "../audio_codec.rs"]
+mod audio_codec;
 #[path = "../audio_stream.rs"]
 mod audio_stream;
 #[path = "../audio_wire.rs"]
@@ -2218,7 +2220,7 @@ impl Host {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v18"}),
+                json!({"protocol":"event-driven v19"}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();

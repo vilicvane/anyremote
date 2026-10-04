@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v18";
+const PROTOCOL: &str = "anyremote-app-demo-v19";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

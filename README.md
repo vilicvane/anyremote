@@ -66,11 +66,20 @@ Edge 输入法定位现通过异步 MSAA caret 补充原生光标接口，移除
 
 ## 构建
 
-2026-10-04 音频已接入 GUI 客户端：远端 APP 进程树的 PCM 音频通过独立 Hyper-V socket 实时传输，本机 WASAPI 播放；右下角 `Mute / Unmute` 控制本机静音。真实 Edge → 隐藏客户端 → 本机输出回采的播放、静音、无旧声音补播和恢复播放验证通过，DPI/窗口操作继续可用。`scripts/Start-LabAudioDemo.ps1` 准备完整 Edge 测试，`scripts/Test-LabAudioClient.ps1` 重跑端到端验证。当前仍需虚拟机播放端点，尚未接入 Opus、自动设备切换和精确音画同步。普通 Windows 10 的 API 支持、浏览器进程隔离边界及证据见 [音频验证记录](docs/windows-prestudy.md#单-app-音频首轮验证2026-10-04)。
+2026-10-04 音频已接入 GUI 客户端：远端 APP 进程树的音频通过独立 Hyper-V socket 实时传输，本机 WASAPI 播放；右下角 `Mute / Unmute` 控制本机静音。PCM 的真实 Edge → 隐藏客户端 → 本机输出回采验证通过，用户实听有声，DPI/窗口操作继续可用。新代码已加入 PCM / Opus 5 ms / Opus 10 ms 切换、带宽和缓冲统计，本地编解码检查通过，**Opus 的 VM 端到端验证尚待切换当前试听会话后执行**。`scripts/Start-LabAudioDemo.ps1` 准备完整 Edge 测试，`scripts/Test-LabAudioClient.ps1` 验证三档声音及快速切换。当前仍需虚拟机播放端点，自动设备切换和精确音画同步尚未完成。普通 Windows 10 的 API 支持、浏览器进程隔离边界及证据见 [音频验证记录](docs/windows-prestudy.md#单-app-音频首轮验证2026-10-04)。
 
 多窗口重叠实验已在控制台和自建 remote IDD 会话中分别通过 17 项检查，包括遮挡后刷新、独立弹窗、原生菜单/MessageBox、最小化恢复、置顶状态和持键保护。Settings 前台遮挡时的显式点击激活、WGC 关闭通知的原生消息处理已修正并接入 host；实际协议客户端的 29 步验证通过。隐藏窗口断开后的 DPI 恢复也已复现并修正，普通和最大化恢复均通过。多窗口流尚未接入客户端，第三方 APP 与更多 Windows 版本仍需验收。[实测结果、证据与运行方法](docs/window-placement-dpi.md#多窗口重叠实测2026-10-02)
 
 已验证环境：Windows build 26300、Rust/Cargo 1.98.1、`x86_64-pc-windows-msvc`、Visual Studio 2022 Build Tools 与 Windows SDK。
+
+Opus 通过 `opus 0.4.0` / `opusic-sys 0.7.5` 从源码静态链接 libopus 1.6.1，需要 CMake。安装 Visual Studio 的 C++ CMake tools 后，可在当前 PowerShell 中指定其路径；不需要修改全局 Cargo 配置或 PATH：
+
+```powershell
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+$env:CMAKE = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+```
+
+绑定与原生库的许可文本位于 `third-party/opus/`，分发已链接的程序时应保留。运行时不依赖另外安装 Opus DLL。
 
 ```powershell
 cargo build --locked --bins

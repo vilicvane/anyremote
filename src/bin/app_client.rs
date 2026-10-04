@@ -55,6 +55,8 @@ use windows::{
 
 #[path = "../audio_capture.rs"]
 mod audio_capture;
+#[path = "../audio_codec.rs"]
+mod audio_codec;
 #[path = "../audio_stream.rs"]
 mod audio_stream;
 #[path = "../audio_wire.rs"]
@@ -3225,14 +3227,14 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             let latency = state.input_rtt_ms.unwrap_or_default();
             (
                 state.frame.clone(),
+                state.audio.label(),
                 format!(
-                    "Frames: {}    Input: {}    RTT: {:.0} ms    {}",
+                    "Frames: {}  Input: {}  RTT: {:.0} ms  {}",
                     state.received,
                     state.accepted,
                     latency,
-                    state.audio.label()
+                    paint_status(&state)
                 ),
-                paint_status(&state),
                 state.connected,
                 PaintSnapshot::new(&state),
             )
@@ -3313,6 +3315,24 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             }
             .encode_utf16()
             .collect();
+            let _ = TextOutW(
+                dc,
+                button.left + scale_dip(8, ui.dpi.get()),
+                button.top + scale_dip(3, ui.dpi.get()),
+                &label,
+            );
+            let button = codec_button(rect, ui.dpi.get());
+            let brush = CreateSolidBrush(COLORREF(0x004b4540));
+            FillRect(dc, &button, brush);
+            let _ = DeleteObject(brush.into());
+            let label: Vec<u16> = ui
+                .shared
+                .lock()
+                .unwrap()
+                .audio
+                .profile_label()
+                .encode_utf16()
+                .collect();
             let _ = TextOutW(
                 dc,
                 button.left + scale_dip(8, ui.dpi.get()),
@@ -3431,6 +3451,7 @@ unsafe extern "system" fn window_proc(
                     && point.y >= rect.bottom - ui.strip_height()
                     && !point_in_rect(button, point.x, point.y)
                     && !point_in_rect(audio_button(rect, ui.dpi.get()), point.x, point.y)
+                    && !point_in_rect(codec_button(rect, ui.dpi.get()), point.x, point.y)
                 {
                     return LRESULT(HTCAPTION as isize);
                 }
@@ -3824,6 +3845,15 @@ unsafe extern "system" fn window_proc(
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
+                if ui.surface_id.is_none()
+                    && button == remote_wire::MouseButton::Left
+                    && point_in_rect(codec_button(client, ui.dpi.get()), x, y)
+                {
+                    ui.shared.lock().unwrap().audio.cycle_profile();
+                    ui.telemetry.status(&ui.shared.lock().unwrap(), true);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if ui.surface_id.is_none()
                     && button == remote_wire::MouseButton::Left
                     && point_in_rect(audio_button(client, ui.dpi.get()), x, y)
@@ -4365,6 +4395,13 @@ fn frame_button(client: RECT, dpi: u32) -> RECT {
 }
 fn audio_button(client: RECT, dpi: u32) -> RECT {
     let mut rect = frame_button(client, dpi);
+    let offset = scale_dip(116, dpi);
+    rect.right = rect.left - scale_dip(6, dpi);
+    rect.left = (rect.left - offset).max(0);
+    rect
+}
+fn codec_button(client: RECT, dpi: u32) -> RECT {
+    let mut rect = audio_button(client, dpi);
     let offset = scale_dip(116, dpi);
     rect.right = rect.left - scale_dip(6, dpi);
     rect.left = (rect.left - offset).max(0);

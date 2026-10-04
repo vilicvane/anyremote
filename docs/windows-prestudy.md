@@ -65,7 +65,27 @@ RDP 兼容性验收以最终产品保留用户使用 RDP 的能力为目标，�
 
 最终交付构建再次通过四项声音检查，见 `client-e2e-final-02/results.json`（有声峰值 658/657，静音 1/2，无输入拒绝、音频队列丢帧或源序号断续）。此前 `client-e2e-final` 的窗口适配请求遇到 window-agent message failed，紧接的点击因源窗口尺寸变化被拒绝，录到静音；不能把它归为音频采集失败。测试已明确等待本次 viewport 请求成功应用，失败不当作可点击就绪，没有加入固定延时。工作区 216 项测试执行与全部目标 Clippy 通过。
 
-随后评估 Opus，先比较 5/10 ms 帧长和语音/音乐质量；帧长与 lookahead 必须计入延迟。Opus 支持从 2.5 ms 起的帧长，但不能由此推导端到端只有 2.5 ms。最终以测量选择码率和缓冲大小。[Opus encoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__encoder.html)
+### Opus 接入：本地验证完成，VM 试听待切换（2026-10-04）
+
+现已实现 PCM / Opus 5 ms / Opus 10 ms 在线切换，默认 Opus 5 ms。使用 libopus 1.6.1、48 kHz 双声道、128 kbps CBR、`OPUS_APPLICATION_RESTRICTED_LOWDELAY`。选择短帧和关闭 VBR 是为了先得到可复现的带宽与延迟基线，不代表音乐质量或网络适应性已经最优。原生库通过 Rust 绑定静态链接，版本在 Cargo.lock 锁定，许可在 `third-party/opus/`。[Opus encoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__encoder.html)
+
+客户端新增模式按钮（Opus 5 ms → Opus 10 ms → PCM 循环），左侧显示实际接收字节/经过时间计算的平均 kbps，以及软件队列和设备 padding 合计的缓冲时长。kbps 包含音频数据包头，不包含底层 Hyper-V 开销、格式公告和控制消息；缓冲值不是端到端延迟。统计由音频采样到达驱动，每累积一秒采样更新 UI，没有周期定时器，也不影响采样提交时机。详细 JSON 另有 payload kbps、分包后 kbps、编码前瞻量、丢帧和流代际。
+
+主协议升为 v19、音频 framing 升为 v2。模式控制携带严格递增的 request revision，并合并尚未处理的选择；服务器给每次重建编码器分配新 generation 并先声明格式。客户端在选择变化时立即清除软件/设备缓冲，丢弃旧配置音频直到对应格式确认，随后创建新解码器。静音期间仍解码以保持 Opus 状态，但不排入播放队列。源采样断续或发送队列丢包也重建代际；收到未声明代际、乱序/缺失采样、格式不符或不受支持的包长会停止音频，不继续沿用错误解码状态。
+
+WASAPI 数据块可以跨多个编码帧或不足一帧。`audio_codec.rs` 仅累积到所选帧长就立即编码，不用固定 sleep 等待；配置切换/断续丢弃不足一帧的旧余量。128 kbps 的低延迟模式查询到 lookahead 120 个采样，即 2.5 ms，仍需另外计算采集、成帧、网络与设备缓冲，不能宣称端到端只有 2.5 ms。
+
+可复现入口：`cargo run --release --example audio_codec_probe`。`artifacts/audio-20261004/opus-codec-cost.json` 记录 5 秒确定性双声道测试音的本机 Release 测量：
+
+| 模式 | 音频载荷 | 含数据包头 | 每 10 ms 输入编码耗时 p95 | 每包解码耗时 p95 | lookahead |
+|---|---:|---:|---:|---:|---:|
+| PCM | 1,536 kbps | 1,568 kbps | <1 μs | <1 μs | 0 |
+| Opus 5 ms | 128 kbps | 192 kbps | 219 μs | 30 μs | 2.5 ms |
+| Opus 10 ms | 128 kbps | 160 kbps | 156 μs | 46 μs | 2.5 ms |
+
+这些是编解码功能与计算成本结果，没有经过 VM、网络和音频设备。单元验证覆盖不规则采样边界、时间戳/采样序号、固定码率、补偿 lookahead 后的测试音 SNR、格式/时长不符、截断/过大包、重复配置、快速配置合并和静音队列清理。工作区 224 项测试执行通过，随后新增的 framing 边界测试与 9 项音频相关测试通过，全部目标 Clippy 通过。静态链接的 Windows host/client 已构建到 `target/opus-client/release/`。
+
+当前用户仍在使用上一个 PCM 客户端；已通过问题协调关闭/切换时机，尚未收回其会话。新版 `Test-LabAudioClient.ps1` 已准备逐档验证三种模式的播放、静音、不补播、恢复，以及静音期间快速切换后恢复，但**这一轮尚未执行**。前节四项端到端通过记录属于 PCM 版本，不能当作 Opus 的 VM 验收。
 
 客户端采用 WASAPI 共享模式事件驱动播放，检查 `IAudioClient3` 提供的设备周期后再决定缓冲；使用音频时钟驱动消耗，长期运行要处理两端时钟偏差与重采样。设备切换/失效由设备通知触发重建。防抖、抖动缓冲和低水位应服务于已测量的抖动，不添加无依据的固定等待。[低延迟音频 API](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio)
 
