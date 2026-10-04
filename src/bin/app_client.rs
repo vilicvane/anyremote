@@ -53,6 +53,12 @@ use windows::{
     core::{GUID, PCWSTR, w},
 };
 
+#[path = "../audio_capture.rs"]
+mod audio_capture;
+#[path = "../audio_stream.rs"]
+mod audio_stream;
+#[path = "../audio_wire.rs"]
+mod audio_wire;
 #[path = "../client_compositor.rs"]
 mod client_compositor;
 #[path = "../client_frame.rs"]
@@ -189,6 +195,9 @@ struct Connection {
 
 impl Connection {
     fn connect(args: &Arguments) -> Result<Self> {
+        Self::connect_session(args, None)
+    }
+    fn connect_session(args: &Arguments, audio_session: Option<String>) -> Result<Self> {
         let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
             .context("Read session token file")?;
         let mut stream = HyperVStream::connect(
@@ -198,7 +207,7 @@ impl Connection {
         )
         .context("Connect to VM app host")?;
         stream.set_timeouts(Duration::from_secs(3))?;
-        remote_wire::write_hello(&mut stream, token.trim())?;
+        remote_wire::write_session_hello(&mut stream, token.trim(), audio_session)?;
         Ok(Self {
             stream,
             seq: 0,
@@ -802,6 +811,7 @@ fn preedit_flags(flags: isize) -> bool {
 
 #[derive(Clone)]
 struct Shared {
+    audio: Arc<audio_stream::Playback>,
     ime: Option<anyremote_ime_bridge::model::Context>,
     surfaces: Vec<remote_wire::SurfaceInfo>,
     window: Option<WindowInfo>,
@@ -893,6 +903,7 @@ impl Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            audio: Arc::default(),
             surfaces: vec![],
             window: None,
             frame: None,
@@ -948,6 +959,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     // The synchronous IME cache needs nearby text, but diagnostics do not.
     let ime = shared.ime.as_ref().map(|context| context.diagnostic());
     json!({
+        "audio": shared.audio.snapshot(),
         "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
@@ -1206,7 +1218,25 @@ fn worker(
     scene: Arc<Mutex<ClientScene>>,
 ) {
     let result = (|| -> Result<()> {
-        let mut stream = Connection::connect(&args)?.stream;
+        let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
+        let nonce = format!("{:032x}", nonce.to_u128());
+        let mut stream = Connection::connect_session(&args, Some(nonce.clone()))?.stream;
+        let mut accepted = [0];
+        std::io::Read::read_exact(&mut stream, &mut accepted)?;
+        ensure!(accepted == *b"A", "Audio pairing was not acknowledged");
+        let audio_stream = Connection::connect_session(&args, Some(nonce))?.stream;
+        let playback = shared.lock().unwrap().audio.clone();
+        let audio_notification = notification.clone();
+        let audio_shared = shared.clone();
+        let audio_telemetry = telemetry.clone();
+        let _audio = audio_stream::client(
+            audio_stream,
+            playback.clone(),
+            Arc::new(move || {
+                audio_telemetry.status(&audio_shared.lock().unwrap(), true);
+                post_ui_update(hwnd, &audio_notification);
+            }),
+        )?;
         stream.set_read_timeout(None)?;
         let control = stream.control_handle();
         let (mut reader, mut writer) = stream.split();
@@ -1246,6 +1276,7 @@ fn worker(
                     let (mut response, bgra) = remote_wire::read_response(&mut reader)?;
                     let received = Instant::now();
                     let identity = (response.source_pid, response.source_hwnd);
+                    playback.validate_source(identity)?;
                     ensure!(
                         source.is_none_or(|known| known == identity),
                         "Remote app identity changed"
@@ -3195,8 +3226,11 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             (
                 state.frame.clone(),
                 format!(
-                    "Frames: {}    Input accepted: {}    RTT: {:.0} ms    Click or type in the app",
-                    state.received, state.accepted, latency
+                    "Frames: {}    Input: {}    RTT: {:.0} ms    {}",
+                    state.received,
+                    state.accepted,
+                    latency,
+                    state.audio.label()
                 ),
                 paint_status(&state),
                 state.connected,
@@ -3276,6 +3310,23 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 "Show frame"
             } else {
                 "Hide frame"
+            }
+            .encode_utf16()
+            .collect();
+            let _ = TextOutW(
+                dc,
+                button.left + scale_dip(8, ui.dpi.get()),
+                button.top + scale_dip(3, ui.dpi.get()),
+                &label,
+            );
+            let button = audio_button(rect, ui.dpi.get());
+            let brush = CreateSolidBrush(COLORREF(0x004b4540));
+            FillRect(dc, &button, brush);
+            let _ = DeleteObject(brush.into());
+            let label: Vec<u16> = if ui.shared.lock().unwrap().audio.muted() {
+                "Unmute"
+            } else {
+                "Mute"
             }
             .encode_utf16()
             .collect();
@@ -3379,6 +3430,7 @@ unsafe extern "system" fn window_proc(
                 if point_in_rect(rect, point.x, point.y)
                     && point.y >= rect.bottom - ui.strip_height()
                     && !point_in_rect(button, point.x, point.y)
+                    && !point_in_rect(audio_button(rect, ui.dpi.get()), point.x, point.y)
                 {
                     return LRESULT(HTCAPTION as isize);
                 }
@@ -3772,6 +3824,15 @@ unsafe extern "system" fn window_proc(
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
+                if ui.surface_id.is_none()
+                    && button == remote_wire::MouseButton::Left
+                    && point_in_rect(audio_button(client, ui.dpi.get()), x, y)
+                {
+                    ui.shared.lock().unwrap().audio.toggle_mute();
+                    ui.telemetry.status(&ui.shared.lock().unwrap(), true);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if ui.surface_id.is_none()
                     && button == remote_wire::MouseButton::Left
                     && point_in_rect(frame_button(client, ui.dpi.get()), x, y)
@@ -4301,6 +4362,13 @@ fn frame_button(client: RECT, dpi: u32) -> RECT {
         right: (client.right - scale_dip(6, dpi)).max(0),
         bottom: (client.bottom - strip_height(dpi) + scale_dip(29, dpi)).max(0),
     }
+}
+fn audio_button(client: RECT, dpi: u32) -> RECT {
+    let mut rect = frame_button(client, dpi);
+    let offset = scale_dip(116, dpi);
+    rect.right = rect.left - scale_dip(6, dpi);
+    rect.left = (rect.left - offset).max(0);
+    rect
 }
 fn point_in_rect(rect: RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom

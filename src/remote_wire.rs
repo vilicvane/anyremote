@@ -333,9 +333,11 @@ pub struct InputResult {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Hello {
+pub struct Hello {
     protocol: String,
-    token: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_session: Option<String>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -376,12 +378,22 @@ fn validate_token(token: &str) -> io::Result<()> {
 }
 
 pub fn write_hello(writer: &mut impl Write, token: &str) -> io::Result<()> {
+    write_session_hello(writer, token, None)
+}
+
+pub fn write_session_hello(
+    writer: &mut impl Write,
+    token: &str,
+    audio_session: Option<String>,
+) -> io::Result<()> {
     validate_token(token)?;
+    validate_audio_session(audio_session.as_deref())?;
     write_json(
         writer,
         &Hello {
             protocol: PROTOCOL.into(),
             token: token.into(),
+            audio_session,
         },
         MAX_HELLO_BYTES,
     )?;
@@ -389,12 +401,28 @@ pub fn write_hello(writer: &mut impl Write, token: &str) -> io::Result<()> {
 }
 
 pub fn read_hello(reader: &mut impl Read) -> io::Result<String> {
+    let hello = read_session_hello(reader)?;
+    if hello.audio_session.is_some() {
+        return Err(invalid("Audio requires a paired session"));
+    }
+    Ok(hello.token)
+}
+
+fn validate_audio_session(session: Option<&str>) -> io::Result<()> {
+    if session.is_some_and(|s| s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return Err(invalid("Invalid audio session identity"));
+    }
+    Ok(())
+}
+
+pub fn read_session_hello(reader: &mut impl Read) -> io::Result<Hello> {
     let hello: Hello = read_json(reader, MAX_HELLO_BYTES)?;
     if hello.protocol != PROTOCOL {
         return Err(invalid("Unsupported APP demo protocol"));
     }
     validate_token(&hello.token)?;
-    Ok(hello.token)
+    validate_audio_session(hello.audio_session.as_deref())?;
+    Ok(hello)
 }
 
 fn validate_request(request: &Request) -> io::Result<()> {
@@ -978,12 +1006,26 @@ mod tests {
             &Hello {
                 protocol: "other".into(),
                 token: "a".into(),
+                audio_session: None,
             },
             MAX_HELLO_BYTES,
         )
         .unwrap();
         assert!(read_hello(&mut Cursor::new(wire)).is_err());
         assert!(write_hello(&mut Vec::new(), &"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn audio_session_is_explicit_bounded_and_cannot_enter_a_visual_only_reader() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut wire = Vec::new();
+        write_session_hello(&mut wire, "token", Some(nonce.into())).unwrap();
+        let hello = read_session_hello(&mut &wire[..]).unwrap();
+        assert_eq!(hello.audio_session.as_deref(), Some(nonce));
+        assert!(read_hello(&mut &wire[..]).is_err());
+        for value in ["", "too-short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            assert!(write_session_hello(&mut Vec::new(), "token", Some(value.into())).is_err());
+        }
     }
 
     #[test]

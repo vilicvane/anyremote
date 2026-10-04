@@ -1,5 +1,6 @@
 //! Process-tree WASAPI capture. The caller owns the MTA and stop deadline.
 //! Capture is independent of a render endpoint; applications may still need one.
+#![allow(dead_code)]
 use anyhow::{Context, Result, ensure};
 use std::{
     mem::{ManuallyDrop, size_of},
@@ -34,12 +35,24 @@ pub fn format() -> WAVEFORMATEX {
 }
 
 pub struct Event(HANDLE);
+// Kernel events are thread-safe synchronization objects. Ownership stays with
+// this wrapper; shared users retain an Arc until their waits have ended.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
 impl Event {
     pub fn new() -> Result<Self> {
         Ok(Self(unsafe { CreateEventW(None, false, false, None)? }))
     }
     pub fn handle(&self) -> HANDLE {
         self.0
+    }
+    pub fn manual() -> Result<Self> {
+        Ok(Self(unsafe { CreateEventW(None, true, false, None)? }))
+    }
+    pub fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
     }
 }
 impl Drop for Event {
@@ -183,29 +196,42 @@ impl Capture {
         result
     }
     /// A probe lifetime/failure deadline, not a capture timer. Packets follow WASAPI events.
-    pub fn run(
+    pub fn run(&self, duration: Duration, consume: impl FnMut(Packet) -> Result<()>) -> Result<()> {
+        self.run_inner(Some(Instant::now() + duration), None, consume)
+    }
+    pub fn run_until(&self, stop: HANDLE, consume: impl FnMut(Packet) -> Result<()>) -> Result<()> {
+        self.run_inner(None, Some(stop), consume)
+    }
+    fn run_inner(
         &self,
-        duration: Duration,
+        deadline: Option<Instant>,
+        stop: Option<HANDLE>,
         mut consume: impl FnMut(Packet) -> Result<()>,
     ) -> Result<()> {
-        let deadline = Instant::now() + duration;
         unsafe {
             loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                if remaining.is_some_and(|r| r.is_zero()) {
                     return Ok(());
+                }
+                let mut handles = vec![self.target, self.ready.handle()];
+                if let Some(stop) = stop {
+                    handles.insert(0, stop);
                 }
                 let wait = WaitForMultipleObjects(
-                    &[self.target, self.ready.handle()],
+                    &handles,
                     false,
-                    remaining.as_millis().max(1).min(u32::MAX as u128 - 1) as u32,
+                    remaining.map_or(INFINITE, |r| {
+                        r.as_millis().max(1).min(u32::MAX as u128 - 1) as u32
+                    }),
                 );
-                if wait == WAIT_TIMEOUT {
+                if wait == WAIT_TIMEOUT || (stop.is_some() && wait == WAIT_OBJECT_0) {
                     return Ok(());
                 }
-                let exited = wait == WAIT_OBJECT_0;
+                let target_index = u32::from(stop.is_some());
+                let exited = wait.0 == WAIT_OBJECT_0.0 + target_index;
                 ensure!(
-                    exited || wait.0 == WAIT_OBJECT_0.0 + 1,
+                    exited || wait.0 == WAIT_OBJECT_0.0 + target_index + 1,
                     "audio wait failed: {wait:?}"
                 );
                 // Drain packets already available at process exit, then stop.
@@ -238,7 +264,9 @@ impl Capture {
                     })();
                     self.capture.ReleaseBuffer(frames)?;
                     consume(result?)?;
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| Instant::now() >= d)
+                        || stop.is_some_and(|s| WaitForSingleObject(s, 0) == WAIT_OBJECT_0)
+                    {
                         return Ok(());
                     }
                 }

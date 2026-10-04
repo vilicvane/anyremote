@@ -46,6 +46,12 @@ use windows::{
 
 #[path = "../app_surfaces.rs"]
 mod app_surfaces;
+#[path = "../audio_capture.rs"]
+mod audio_capture;
+#[path = "../audio_stream.rs"]
+mod audio_stream;
+#[path = "../audio_wire.rs"]
+mod audio_wire;
 #[allow(dead_code)]
 #[path = "../capture.rs"]
 mod capture;
@@ -2095,14 +2101,19 @@ impl Host {
         app_surfaces::validate_foreground_family(&self.target, foreground)
     }
 
-    fn serve(&mut self, stream: HyperVStream, token: &str) -> Result<()> {
+    fn serve(
+        &mut self,
+        stream: HyperVStream,
+        token: &str,
+        listener: &HyperVListener,
+    ) -> Result<()> {
         self.cleanup_owned_input()
             .context("finish owned input cleanup before accepting another client")?;
         ensure!(
             self.watch_alive.load(Ordering::Acquire),
             "native event observer is unavailable"
         );
-        let result = self.serve_connection(stream, token);
+        let result = self.serve_connection(stream, token, listener);
         let cleanup = self.cleanup_owned_input();
         if let Err(error) = &cleanup {
             log(
@@ -2114,14 +2125,41 @@ impl Host {
         result.and(cleanup)
     }
 
-    fn serve_connection(&mut self, mut stream: HyperVStream, token: &str) -> Result<()> {
+    fn serve_connection(
+        &mut self,
+        mut stream: HyperVStream,
+        token: &str,
+        listener: &HyperVListener,
+    ) -> Result<()> {
         stream.set_timeouts(Duration::from_secs(5))?;
-        ensure!(
-            remote_wire::read_hello(&mut stream)? == token,
-            "client authentication failed"
-        );
+        let hello = remote_wire::read_session_hello(&mut stream)?;
+        ensure!(hello.token == token, "client authentication failed");
         self.target.validate()?;
         ensure_unlocked()?;
+        // Pair a second socket on the already registered service. A fresh
+        // connection nonce prevents attaching a stale audio socket to a new
+        // visual lease. The audio worker cannot outlive this visual connection.
+        let _audio = if let Some(session) = hello.audio_session {
+            // Hyper-V's small connection backlog must be consumed before the
+            // client opens its next socket. Confirm acceptance explicitly.
+            std::io::Write::write_all(&mut stream, b"A")?;
+            let mut audio = listener
+                .accept_timeout(Duration::from_secs(5))?
+                .context("Audio channel pairing deadline")?;
+            let pair = remote_wire::read_session_hello(&mut audio)?;
+            ensure!(
+                pair.token == token && pair.audio_session.as_deref() == Some(&session),
+                "Audio channel authentication or session mismatch"
+            );
+            self.target.validate()?;
+            Some(audio_stream::host(
+                audio,
+                self.target.pid,
+                self.target.hwnd.0 as u64,
+            )?)
+        } else {
+            None
+        };
         self.keyboard = KeyboardLease::default();
         self.gestures = pointer_gesture::Gestures::default();
         // Old connection worker threads are joined before their pending wake bits
@@ -3161,7 +3199,7 @@ fn run(args: Arguments) -> Result<()> {
             break;
         };
         if let Some(stream) = listener.accept_timeout(remaining)?
-            && let Err(error) = host.serve(stream, token)
+            && let Err(error) = host.serve(stream, token, &listener)
         {
             log(
                 &mut host.log,
