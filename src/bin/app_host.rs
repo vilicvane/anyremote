@@ -247,7 +247,7 @@ impl Target {
         ))
     }
 
-    fn crop(&self, frame: CapturedFrame) -> Result<CapturedFrame> {
+    fn crop(&self, mut frame: CapturedFrame) -> Result<CapturedFrame> {
         let (origin, width, height) = self.client_geometry()?;
         ensure!(
             width <= remote_wire::MAX_DIMENSION && height <= remote_wire::MAX_DIMENSION,
@@ -289,15 +289,19 @@ impl Target {
         }
         let stride = frame.width as usize * 4;
         let row = width as usize * 4;
-        let mut pixels = Vec::with_capacity(row * height as usize);
-        for offset in y..y + height {
+        // The frame already owns writable storage. Compact its rows in place
+        // instead of allocating and committing another full image every frame.
+        for (destination, offset) in (y..y + height).enumerate() {
             let start = offset as usize * stride + x as usize * 4;
-            pixels.extend_from_slice(&frame.bgra[start..start + row]);
+            frame
+                .bgra
+                .copy_within(start..start + row, destination * row);
         }
+        frame.bgra.truncate(row * height as usize);
         Ok(CapturedFrame {
             width,
             height,
-            bgra: pixels,
+            bgra: frame.bgra,
             timestamp_100ns: frame.timestamp_100ns,
         })
     }
@@ -1431,6 +1435,8 @@ impl ConnectionIo {
         let (requests_tx, requests) = mpsc::sync_channel(32);
         let failed = Arc::new(Mutex::new(None));
         let outbox = Outbox::new(64);
+        outbox.set_frame_window(video.max_in_flight);
+        let frame_credits = outbox.clone();
         let fail = failed.clone();
         let signal = wake.clone();
         let shutdown = control.control_handle();
@@ -1439,7 +1445,13 @@ impl ConnectionIo {
             .spawn(move || {
                 let result = (|| -> Result<()> {
                     loop {
-                        let request = remote_wire::read_request(&mut reader)?;
+                        let request = match remote_wire::read_client_message(&mut reader)? {
+                            remote_wire::ClientMessage::Input(request) => request,
+                            remote_wire::ClientMessage::FrameAck(ack) => {
+                                frame_credits.acknowledge_frame(ack.decoded_frame)?;
+                                continue;
+                            }
+                        };
                         requests_tx
                             .try_send(ReceivedRequest {
                                 request,
@@ -2225,7 +2237,7 @@ impl Host {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v20","video":hello.video}),
+                json!({"protocol":"event-driven v21","video":hello.video}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();

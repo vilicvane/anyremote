@@ -1,7 +1,10 @@
 #Requires -Version 7.0
 param(
  [string]$Binary=(Join-Path (Split-Path $PSScriptRoot) 'target/release/anyremote-app-client.exe'),
- [Parameter(Mandatory)][string]$Out
+ [Parameter(Mandatory)][string]$Out,
+ [ValidateSet('h264','lz4')][string[]]$Codecs=@('h264','lz4'),
+ [ValidateScript({$_ -eq 0 -or ($_ -ge 16 -and $_ -le 51)})][int]$VideoQp=18,
+ [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000
 )
 # Run against Start-LabAudioDemo -AnimateVideo. All host actions stay on an
 # inactive desktop; never uses host SendInput, SwitchDesktop, or pacing sleeps.
@@ -11,10 +14,10 @@ $repo=Split-Path $PSScriptRoot
 if(Test-Path $Out){throw 'Fresh output directory required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
 $records=[Collections.Generic.List[object]]::new()
-foreach($codec in @('h264','lz4')){
+foreach($codec in $Codecs){
  $dir=Join-Path $Out $codec
  $null=New-Item -ItemType Directory $dir
- $args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$dir+'" --video-codec '+$codec+' --frameless'
+ $args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
  $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
  $h=0
  function WaitState([scriptblock]$condition){

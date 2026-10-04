@@ -23,6 +23,8 @@ struct QueueState {
     updates: HashMap<u64, Outbound>,
     update_order: VecDeque<u64>,
     closed: bool,
+    frame_window: usize,
+    frames_in_flight: VecDeque<u64>,
 }
 pub struct Outbox {
     state: Mutex<QueueState>,
@@ -38,10 +40,25 @@ impl Outbox {
                 updates: HashMap::new(),
                 update_order: VecDeque::new(),
                 closed: false,
+                frame_window: 0,
+                frames_in_flight: VecDeque::new(),
             }),
             changed: Condvar::new(),
             ack_capacity,
         })
+    }
+    pub fn set_frame_window(&self, limit: u8) {
+        self.state.lock().unwrap().frame_window = usize::from(limit);
+    }
+    pub fn acknowledge_frame(&self, frame: u64) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            state.frame_window > 0 && state.frames_in_flight.front() == Some(&frame),
+            "Unexpected decoded-frame acknowledgement"
+        );
+        state.frames_in_flight.pop_front();
+        self.changed.notify_one();
+        Ok(())
     }
     pub fn push(&self, mut item: Outbound) -> Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -125,9 +142,20 @@ impl Outbox {
             if let Some(ack) = state.acknowledgements.pop_front() {
                 return Some(ack);
             }
-            if let Some(id) = state.update_order.pop_front()
-                && let Some(update) = state.updates.remove(&id)
-            {
+            let available =
+                state.frame_window == 0 || state.frames_in_flight.len() < state.frame_window;
+            // Input acknowledgements, standalone metadata and auxiliary surfaces
+            // bypass video credit. The pending main image keeps coalescing.
+            if let Some(position) = state.update_order.iter().position(|id| {
+                *id != 0 || available || state.updates.get(id).is_none_or(|u| u.pixels.is_empty())
+            }) {
+                let id = state.update_order.remove(position).unwrap();
+                let Some(update) = state.updates.remove(&id) else {
+                    continue;
+                };
+                if id == 0 && !update.pixels.is_empty() && state.frame_window > 0 {
+                    state.frames_in_flight.push_back(update.response.frame_id);
+                }
                 return Some(update);
             }
             state = self.changed.wait(state).unwrap();
@@ -139,6 +167,7 @@ impl Outbox {
         state.updates.clear();
         state.update_order.clear();
         state.acknowledgements.clear();
+        state.frames_in_flight.clear();
         self.changed.notify_all();
     }
 }
@@ -219,6 +248,61 @@ pub fn elapsed_us(origin: Instant) -> u64 {
 mod tests {
     use super::*;
     use crate::remote_wire::KeyboardState;
+    #[test]
+    fn decoded_credit_bounds_images_without_blocking_input_and_rejects_stale_acks() {
+        let queue = Outbox::new(4);
+        queue.set_frame_window(2);
+        for id in 1..=2 {
+            queue.push(item(ResponseKind::Update, id, true)).unwrap();
+            assert_eq!(queue.take().unwrap().response.frame_id, id);
+        }
+        for id in 3..=8 {
+            queue.push(item(ResponseKind::Update, id, true)).unwrap();
+        }
+        queue.push(item(ResponseKind::Ack, 9, false)).unwrap();
+        assert_eq!(queue.take().unwrap().response.seq, 9);
+        assert!(queue.acknowledge_frame(2).is_err());
+        assert!(queue.acknowledge_frame(0).is_err());
+        queue.acknowledge_frame(1).unwrap();
+        assert_eq!(queue.take().unwrap().response.frame_id, 8);
+        assert!(queue.acknowledge_frame(1).is_err());
+        queue.acknowledge_frame(2).unwrap();
+        queue.acknowledge_frame(8).unwrap();
+        assert!(queue.acknowledge_frame(8).is_err());
+    }
+
+    #[test]
+    fn credit_wait_wakes_on_disconnect() {
+        let queue = Outbox::new(4);
+        queue.set_frame_window(1);
+        queue.push(item(ResponseKind::Update, 1, true)).unwrap();
+        queue.take().unwrap();
+        queue.push(item(ResponseKind::Update, 2, true)).unwrap();
+        let waiting = queue.clone();
+        let worker = std::thread::spawn(move || waiting.take().is_none());
+        queue.close();
+        assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn auxiliary_images_and_suspended_metadata_bypass_exhausted_credit() {
+        let queue = Outbox::new(4);
+        queue.set_frame_window(1);
+        queue.push(item(ResponseKind::Update, 1, true)).unwrap();
+        queue.take().unwrap();
+        queue.push(item(ResponseKind::Update, 2, true)).unwrap();
+        let menu = surface(1, 1);
+        let mut popup = item(ResponseKind::Update, 3, true);
+        popup.response.surfaces = vec![menu.clone()];
+        popup.response.surface = Some(menu.key);
+        queue.push(popup).unwrap();
+        assert_eq!(queue.take().unwrap().response.surface, Some(menu.key));
+        let mut suspended = item(ResponseKind::Update, 4, false);
+        suspended.response.status = "suspended".into();
+        queue.push(suspended).unwrap();
+        assert!(queue.take().unwrap().pixels.is_empty());
+        queue.close();
+    }
     fn item(kind: ResponseKind, seq: u64, pixels: bool) -> Outbound {
         Outbound {
             response: Response {

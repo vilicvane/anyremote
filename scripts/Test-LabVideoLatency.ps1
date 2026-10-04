@@ -1,0 +1,103 @@
+#Requires -Version 7.0
+param(
+ [Parameter(Mandatory)][string]$Binary,
+ [Parameter(Mandatory)][string]$Out,
+ [ValidateRange(1,64)][int]$Samples=12,
+ [string]$ClientArguments=''
+)
+# Dedicated video-latency-fixture.html only. Never activates the host desktop.
+# The oracle measures committed input to DirectComposition submission of the
+# matching pixels. It excludes monitor scanout and physical keyboard/IME time.
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabIsolatedClient.ps1"
+$repo=Split-Path $PSScriptRoot
+if(Test-Path $Out){throw 'Fresh evidence directory required'}
+$Out=(New-Item -ItemType Directory $Out).FullName
+$args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$Out+'" --enable-diagnostic-commit --frameless'
+$args+=' '+$ClientArguments
+$viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
+$h=0
+$records=[Collections.Generic.List[object]]::new()
+function ReadShared([string]$path){
+ $f=[IO.File]::Open($path,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ $r=[IO.StreamReader]::new($f);try{$r.ReadToEnd()}finally{$r.Dispose()}
+}
+function State {ReadShared "$Out/client-status.json"|ConvertFrom-Json}
+function WaitFor([scriptblock]$predicate){
+ $watch=[IO.FileSystemWatcher]::new($Out);$watch.EnableRaisingEvents=$true
+ $deadline=[DateTime]::UtcNow.AddSeconds(30)
+ try{while($true){
+  $result=& $predicate;if($result){return $result}
+  $left=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds
+  if($left-le0){throw 'Video latency observation timed out'}
+  $null=$watch.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
+ }}finally{$watch.Dispose()}
+}
+function Diagnostic([string]$action,[string]$id,[string]$text=''){
+ $s=State
+ $data=@{action=$action;source_pid=$s.source_pid;source_hwnd=$s.source_hwnd;commit_id=$id;utf16=@($text.ToCharArray()|ForEach-Object{[int]$_})}|ConvertTo-Json -Compress
+ if([IsolatedViewer]::ImeOn($viewer.Name,$viewer.Pid,$h,$data)-ne1){throw "Diagnostic $action was refused"}
+}
+function MatchesPixels($paint,[bool]$black){
+ if(-not $paint.image -or -not(Test-Path "$Out/$($paint.image)")){return $false}
+ $f=[IO.File]::OpenRead("$Out/$($paint.image)")
+ try{
+  if($f.Length-ne([long]$paint.width*$paint.height*4)){throw 'Incomplete pixel evidence'}
+  $b=[byte[]]::new(4)
+  foreach($dy in @(-8,0,8)){foreach($dx in @(-8,0,8)){
+   $x=[int]($paint.width/2)+$dx;$y=[int]($paint.height/2)+$dy
+   $null=$f.Seek(([long]$y*$paint.width+$x)*4,'Begin');$f.ReadExactly($b)
+   if($b[3]-ne255){return $false}
+   foreach($c in $b[0..2]){if(($black-and$c-gt12)-or(-not$black-and$c-lt243)){return $false}}
+  }}
+  return $true
+ }finally{$f.Dispose()}
+}
+function CommitAndObserve([string]$action,[string]$text,[bool]$black){
+ $id=[guid]::NewGuid().ToString('N')
+ Diagnostic $action $id $text
+ $answer=WaitFor {
+  if(-not(Test-Path "$Out/client-trace.jsonl")){return}
+  $lines=(ReadShared "$Out/client-trace.jsonl").Split("`n")
+  $events=@($lines|Select-Object -SkipLast 1|Where-Object{$_}|ForEach-Object{$_|ConvertFrom-Json})
+  $commit=$events|Where-Object{ $_.event-eq'commit_enqueue'-and$_.commit_id-eq$id }|Select-Object -First 1
+  if(-not $commit){return}
+  if(-not $commit.accepted){throw 'Commit rejected'}
+  foreach($paint in @($events|Where-Object{$_.event-eq'frame_painted'-and$_.commit_id-eq$id}|Sort-Object t_us)){
+   if($paint.image_dropped-or$paint.image_error-or$paint.evidence_dropped_before-gt$commit.evidence_dropped_start){throw 'Pixel evidence lost'}
+   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image}}
+  }
+ }
+ Diagnostic finish $id
+ return $answer
+}
+try{
+ $null=WaitFor {if(Test-Path "$Out/client-status.json"){$s=State;if($s.connected-and$s.viewport_ready-and$s.window.title-like'*AnyRemote video latency*'){$s}}}
+ $h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)
+ foreach($size in @(@(1600,1000),@(3840,1956))){
+  $frame=[IsolatedViewer]::FrameOn($viewer.Name,$viewer.Pid,$h)
+  $width=$size[0]+($frame.Window.Right-$frame.Window.Left)-$frame.Client.Right
+  $height=$size[1]+[int](78*$frame.Dpi/96)+($frame.Window.Bottom-$frame.Window.Top)-$frame.Client.Bottom
+  $null=[IsolatedViewer]::ResizeOn($viewer.Name,$viewer.Pid,$h,$width,$height)
+  $null=WaitFor {$s=State;if($s.viewport_ready-and$s.viewport.physical_width-eq$size[0]-and$s.geometry.applied_viewport_request_generation-ge$s.viewport.request_generation){$s}}
+  $beforeClick=State
+  $null=[IsolatedViewer]::ClickOn($viewer.Name,$h,300,250)
+  $null=WaitFor {$s=State;if($s.input_accepted-ge($beforeClick.input_accepted+2)-and$s.pointer_state.gesture_id-gt$beforeClick.pointer_state.gesture_id-and-not$s.pointer_state.held-and$s.viewport_ready-and$s.remote_ime.supported-and$s.keyboard_client.synchronized-and-not$s.keyboard_client.reset_pending){$s}}
+  $null=CommitAndObserve clear '' $false
+  for($i=1;$i-le$Samples;$i++){
+   $result=CommitAndObserve commit 'x' (($i%2)-eq1)
+   $records.Add($result)
+   $records|ConvertTo-Json -Depth 5|Set-Content "$Out/results.json"
+  }
+ }
+}finally{
+ if(-not$h){$h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)}
+ if($h){$null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x10,0,0)}
+ $p=Get-Process -Id $viewer.Pid -ErrorAction SilentlyContinue
+ if($p-and-not$p.WaitForExit(10000)){throw 'Latency client did not exit'}
+ $viewer.Dispose()
+}
+$records|Group-Object width|ForEach-Object{
+ $values=@($_.Group.input_to_present_ms|Sort-Object)
+ [pscustomobject]@{width=$_.Name;samples=$values.Count;median_ms=$values[[int][Math]::Floor($values.Count/2)];p95_ms=$values[[int][Math]::Ceiling($values.Count*0.95)-1];maximum_ms=$values[-1]}
+}

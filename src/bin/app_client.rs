@@ -107,6 +107,9 @@ struct Arguments {
     video_bitrate: u32,
     #[arg(long)]
     software_video: bool,
+    /// 0 uses the bitrate target; 16..51 uses quality VBR (lower is sharper).
+    #[arg(long, default_value_t = 18)]
+    video_qp: u8,
     #[arg(long, required_unless_present = "ime_style_preview")]
     vm: Option<String>,
     #[arg(long, required_unless_present = "ime_style_preview")]
@@ -1239,6 +1242,8 @@ fn worker(
         let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
         let nonce = format!("{:032x}", nonce.to_u128());
         let video = anyremote_probe::video_wire::Config {
+            max_in_flight: 2,
+            qp: args.video_qp,
             mode: args.video_codec,
             bitrate: args.video_bitrate,
             software: args.software_video,
@@ -1263,7 +1268,9 @@ fn worker(
         )?;
         stream.set_read_timeout(None)?;
         let control = stream.control_handle();
-        let (mut reader, mut writer) = stream.split();
+        let (mut reader, writer) = stream.split();
+        let writer = Arc::new(Mutex::new(writer));
+        let frame_ack_writer = writer.clone();
         events.lock().unwrap().reset_keyboard("new connection");
         let deadline_done = Arc::new((Mutex::new(false), Condvar::new()));
         let deadline_signal = deadline_done.clone();
@@ -1305,6 +1312,12 @@ fn worker(
                         remote_wire::read_video_response(&mut video_decoder, &mut reader)?;
                     let received = Instant::now();
                     if response.surface.is_none() && !bgra.is_empty() {
+                        // Share only the byte writer with input. No input-state
+                        // lock is held while returning a decoded-frame credit.
+                        remote_wire::write_frame_ack(
+                            &mut *frame_ack_writer.lock().unwrap(),
+                            response.frame_id,
+                        )?;
                         let start = *video_started.get_or_insert(received);
                         video_bytes += video.wire_bytes as u64;
                         video_frames += 1;
@@ -1319,14 +1332,21 @@ fn worker(
                             && video.codec != "h264";
                         state.video_label = if video.codec == "h264" {
                             format!(
-                                "H.264 {}  |  {:.1} Mbps / target {:.1} Mbps",
+                                "H.264 {}  |  avg {:.1} Mbps  |  {}",
                                 if video.backend.starts_with("hardware:") {
                                     "HW"
                                 } else {
                                     "SW"
                                 },
                                 rate,
-                                video.target_bitrate as f64 / 1_000_000.0
+                                if video.qp > 0 {
+                                    format!("Quality QP {}", video.qp)
+                                } else {
+                                    format!(
+                                        "target {:.1} Mbps",
+                                        video.target_bitrate as f64 / 1_000_000.0
+                                    )
+                                }
                             )
                         } else {
                             format!(
@@ -1569,7 +1589,7 @@ fn worker(
                     shared.lock().unwrap().dropped += dropped;
                 }
                 telemetry.trace("input_send_started",json!({"seq":request.seq,"commit_ids":commits,"input_count":request.events.len()}));
-                remote_wire::write_request(&mut writer, &request)?;
+                remote_wire::write_request(&mut *writer.lock().unwrap(), &request)?;
                 last_sent = Instant::now();
                 telemetry.trace("input_send_completed", json!({"seq":request.seq}));
             }

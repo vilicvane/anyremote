@@ -193,13 +193,19 @@ pub struct Encoder {
     pub backend: String,
     pub size: [u32; 2],
     pub bitrate: u32,
+    pub qp: u8,
     time: Option<i64>,
     index: u64,
     _runtime: Runtime,
 }
 impl Encoder {
     pub fn new(size: [u32; 2], bitrate: u32, hardware: bool) -> Result<Self> {
+        Self::with_quality(size, bitrate, hardware, 0)
+    }
+    /// qp=0 selects CBR; 16..=51 selects quality-based VBR (lower is sharper).
+    pub fn with_quality(size: [u32; 2], bitrate: u32, hardware: bool, qp: u8) -> Result<Self> {
         let runtime = Runtime::new()?;
+        ensure!(qp == 0 || (16..=51).contains(&qp), "Invalid H.264 quality");
         ensure!(size == coded_size(size[0], size[1])?, "Invalid coded size");
         ensure!(
             (100_000..=100_000_000).contains(&bitrate),
@@ -217,7 +223,7 @@ impl Encoder {
             for a in candidates {
                 match unsafe { a.ActivateObject::<IMFTransform>() }
                     .map_err(anyhow::Error::from)
-                    .and_then(|t| Self::configure(t, Some(a.clone()), size, bitrate))
+                    .and_then(|t| Self::configure(t, Some(a.clone()), size, bitrate, qp))
                 {
                     Ok(mut e) => {
                         e._runtime = runtime;
@@ -233,7 +239,7 @@ impl Encoder {
             }
         }
         let t = unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) }?;
-        let mut e = Self::configure(t, None, size, bitrate).with_context(|| {
+        let mut e = Self::configure(t, None, size, bitrate, qp).with_context(|| {
             format!("Software H.264 configuration; hardware failures: {failures:?}")
         })?;
         e._runtime = runtime;
@@ -244,6 +250,7 @@ impl Encoder {
         activation: Option<IMFActivate>,
         size: [u32; 2],
         bitrate: u32,
+        qp: u8,
     ) -> Result<Self> {
         // Retain an apartment/MF reference after every COM field has been released.
         let runtime = Runtime::new()?;
@@ -259,9 +266,20 @@ impl Encoder {
         set(
             &t,
             &CODECAPI_AVEncCommonRateControlMode,
-            VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+            VARIANT::from(if qp == 0 {
+                eAVEncCommonRateControlMode_CBR.0
+            } else {
+                eAVEncCommonRateControlMode_Quality.0
+            } as u32),
         )?;
         set(&t, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate))?;
+        if qp != 0 {
+            set(
+                &t,
+                &CODECAPI_AVEncVideoEncodeQP,
+                VARIANT::from(u64::from(qp)),
+            )?;
+        }
         let _ = set(&t, &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32));
         let _ = set(
             &t,
@@ -310,6 +328,7 @@ impl Encoder {
             backend,
             size,
             bitrate,
+            qp,
             time: None,
             index: 0,
             _runtime: runtime,
@@ -673,84 +692,4 @@ pub fn nal_types(bytes: &[u8]) -> Vec<u8> {
     v
 }
 
-// BT.709 limited-range NV12, straight color in H.264 and exact alpha separately.
-pub fn to_nv12(bgra: &[u8], w: u32, h: u32, size: [u32; 2]) -> Result<Vec<u8>> {
-    ensure!(
-        size == coded_size(w, h)? && bgra.len() == w as usize * h as usize * 4,
-        "Invalid BGRA conversion geometry"
-    );
-    let [cw, ch] = size.map(|n| n as usize);
-    let w = w as usize;
-    let h = h as usize;
-    let mut out = vec![0; cw * ch * 3 / 2];
-    let rgb = |x: usize, y: usize| {
-        let p = &bgra[(y.min(h - 1) * w + x.min(w - 1)) * 4..];
-        let a = i32::from(p[3]);
-        let c = |v: u8| {
-            if a == 0 {
-                0
-            } else if a == 255 {
-                i32::from(v)
-            } else {
-                (i32::from(v) * 255 / a).min(255)
-            }
-        };
-        [c(p[2]), c(p[1]), c(p[0])]
-    };
-    for y in (0..ch).step_by(2) {
-        for x in (0..cw).step_by(2) {
-            let (mut r, mut g, mut b) = (0, 0, 0);
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let [rr, gg, bb] = rgb(x + dx, y + dy);
-                    out[(y + dy) * cw + x + dx] =
-                        ((47 * rr + 157 * gg + 16 * bb + 128) / 256 + 16).clamp(16, 235) as u8;
-                    r += rr;
-                    g += gg;
-                    b += bb;
-                }
-            }
-            let at = cw * ch + y / 2 * cw + x;
-            out[at] = ((-26 * r - 87 * g + 112 * b + 512) / 1024 + 128).clamp(16, 240) as u8;
-            out[at + 1] = ((112 * r - 102 * g - 10 * b + 512) / 1024 + 128).clamp(16, 240) as u8;
-        }
-    }
-    Ok(out)
-}
-pub fn from_nv12(
-    nv12: &[u8],
-    w: u32,
-    h: u32,
-    size: [u32; 2],
-    alpha: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    ensure!(
-        size == coded_size(w, h)?,
-        "Invalid NV12 conversion geometry"
-    );
-    let [cw, ch] = size.map(|n| n as usize);
-    let (w, h) = (w as usize, h as usize);
-    ensure!(
-        w > 0 && h > 0 && w <= cw && h <= ch && nv12.len() == cw * ch * 3 / 2,
-        "Invalid NV12 image"
-    );
-    ensure!(alpha.is_none_or(|a| a.len() == w * h), "Invalid alpha size");
-    let mut out = vec![0; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let yy = (i32::from(nv12[y * cw + x]) - 16) * 298;
-            let uv = cw * ch + y / 2 * cw + (x & !1);
-            let u = i32::from(nv12[uv]) - 128;
-            let v = i32::from(nv12[uv + 1]) - 128;
-            let at = (y * w + x) * 4;
-            let a = alpha.map_or(255, |p| p[y * w + x]);
-            let premul =
-                |c: i32| ((((c + 128) >> 8).clamp(0, 255) * i32::from(a) + 127) / 255) as u8;
-            out[at] = premul(yy + 541 * u);
-            out[at + 1] = premul(yy - 55 * u - 136 * v);
-            out[at + 2] = premul(yy + 459 * v);
-            out[at + 3] = a;
-        }
-    }
-    Ok(out)
-}
+pub use crate::video_color::{from_nv12, to_nv12};

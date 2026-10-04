@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v20";
+const PROTOCOL: &str = "anyremote-app-demo-v21";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -591,6 +591,31 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
     Ok(request)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameAck {
+    pub decoded_frame: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ClientMessage {
+    Input(Request),
+    FrameAck(FrameAck),
+}
+
+pub fn read_client_message(reader: &mut impl Read) -> io::Result<ClientMessage> {
+    let message = read_json(reader, MAX_JSON_BYTES)?;
+    if let ClientMessage::Input(request) = &message {
+        validate_request(request)?;
+    }
+    Ok(message)
+}
+pub fn write_frame_ack(writer: &mut impl Write, decoded_frame: u64) -> io::Result<()> {
+    write_json(writer, &FrameAck { decoded_frame }, MAX_JSON_BYTES)?;
+    writer.flush()
+}
+
 fn frame_size(response: &Response) -> io::Result<usize> {
     if let Some(context) = &response.ime {
         context.validate().map_err(io::Error::other)?;
@@ -791,6 +816,37 @@ pub fn read_video_response(
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn frame_credit_and_keyboard_messages_preserve_boundaries() {
+        let request = Request {
+            seq: 7,
+            events: vec![InputEvent::Key { virtual_key: 65 }],
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request).unwrap();
+        write_frame_ack(&mut wire, 100).unwrap();
+        write_request(&mut wire, &request).unwrap();
+        let mut reader = Cursor::new(wire);
+        assert!(
+            matches!(read_client_message(&mut reader).unwrap(), ClientMessage::Input(r) if r == request)
+        );
+        assert!(matches!(
+            read_client_message(&mut reader).unwrap(),
+            ClientMessage::FrameAck(FrameAck { decoded_frame: 100 })
+        ));
+        assert!(
+            matches!(read_client_message(&mut reader).unwrap(), ClientMessage::Input(r) if r == request)
+        );
+        assert_eq!(reader.position(), reader.get_ref().len() as u64);
+        let mut invalid = Vec::new();
+        write_json(
+            &mut invalid,
+            &serde_json::json!({"decoded_frame":100,"events":[]}),
+            MAX_JSON_BYTES,
+        )
+        .unwrap();
+        assert!(read_client_message(&mut Cursor::new(invalid)).is_err());
+    }
     #[test]
     fn auxiliary_input_rejects_missing_identity_nested_targets_and_viewport_mutation() {
         let key = SurfaceKey {

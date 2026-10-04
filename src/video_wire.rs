@@ -25,6 +25,8 @@ pub struct Config {
     pub mode: Mode,
     pub bitrate: u32,
     pub software: bool,
+    pub qp: u8,
+    pub max_in_flight: u8,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -32,11 +34,18 @@ impl Default for Config {
             mode: Mode::Lz4,
             bitrate: 12_000_000,
             software: false,
+            qp: 18,
+            max_in_flight: 0,
         }
     }
 }
 impl Config {
     pub fn validate(self) -> Result<()> {
+        ensure!(self.max_in_flight <= 4, "Invalid decoded frame window");
+        ensure!(
+            self.qp == 0 || (16..=51).contains(&self.qp),
+            "Invalid H.264 quality"
+        );
         ensure!(
             (100_000..=100_000_000).contains(&self.bitrate),
             "Video bitrate out of bounds"
@@ -68,6 +77,7 @@ impl Image {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
+    qp: u8,
     generation: u64,
     index: u64,
     geometry: u64,
@@ -80,6 +90,7 @@ struct Header {
 }
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Stats {
+    pub qp: u8,
     pub codec: String,
     pub backend: String,
     pub target_bitrate: u32,
@@ -137,9 +148,14 @@ impl Writer {
                 .generation
                 .checked_add(1)
                 .context("Video generation exhausted")?;
-            match video_codec::coded_size(image.width, image.height)
-                .and_then(|s| Encoder::new(s, self.config.bitrate, !self.config.software))
-            {
+            match video_codec::coded_size(image.width, image.height).and_then(|s| {
+                Encoder::with_quality(
+                    s,
+                    self.config.bitrate,
+                    !self.config.software,
+                    self.config.qp,
+                )
+            }) {
                 Ok(e) => self.encoder = Some(e),
                 Err(e) => self.failed = Some(format!("{e:#}")),
             }
@@ -169,6 +185,7 @@ impl Writer {
                 .checked_add(1)
                 .context("Video sequence exhausted")?;
             let header = Header {
+                qp: enc.qp,
                 generation: self.generation,
                 index: self.index,
                 geometry: image.geometry,
@@ -200,8 +217,10 @@ impl Writer {
                 // A hardware failure may occur after successful negotiation.
                 // Restart from an IDR in software before falling back to LZ4.
                 if hardware
-                    && let Ok(enc) = video_codec::coded_size(image.width, image.height)
-                        .and_then(|size| Encoder::new(size, self.config.bitrate, false))
+                    && let Ok(enc) =
+                        video_codec::coded_size(image.width, image.height).and_then(|size| {
+                            Encoder::with_quality(size, self.config.bitrate, false, self.config.qp)
+                        })
                 {
                     self.encoder = Some(enc);
                     self.generation = self
@@ -219,6 +238,7 @@ impl Writer {
         out.write_all(&payload)?;
         Ok(Stats {
             codec: "h264".into(),
+            qp: h.qp,
             backend: h.backend,
             target_bitrate: h.bitrate,
             raw_bytes: pixels.len(),
@@ -308,6 +328,7 @@ impl Reader {
         );
         ensure!(
             h.size == video_codec::coded_size(image.width, image.height)?
+                && (h.qp == 0 || (16..=51).contains(&h.qp))
                 && h.backend.len() <= 256
                 && (100_000..=100_000_000).contains(&h.bitrate),
             "Invalid video format"
@@ -339,6 +360,7 @@ impl Reader {
                     && old.geometry == h.geometry
                     && old.backend == h.backend
                     && old.bitrate == h.bitrate
+                    && old.qp == h.qp
                     && h.time >= old.time,
                 "Video reference chain or format changed"
             );
@@ -376,6 +398,7 @@ impl Reader {
             video_codec::from_nv12(&nv12, image.width, image.height, h.size, alpha.as_deref())?;
         let stats = Stats {
             codec: "h264".into(),
+            qp: h.qp,
             backend: h.backend.clone(),
             target_bitrate: h.bitrate,
             raw_bytes: expected,
