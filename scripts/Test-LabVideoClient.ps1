@@ -4,7 +4,9 @@ param(
  [Parameter(Mandatory)][string]$Out,
  [ValidateSet('h264','lz4')][string[]]$Codecs=@('h264','lz4'),
  [ValidateScript({$_ -eq 0 -or ($_ -ge 16 -and $_ -le 51)})][int]$VideoQp=18,
- [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000
+ [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000,
+ [switch]$SoftwareDecode,
+ [ValidateRange(1,4)][int]$VideoInFlight=2
 )
 # Run against Start-LabAudioDemo -AnimateVideo. All host actions stay on an
 # inactive desktop; never uses host SendInput, SwitchDesktop, or pacing sleeps.
@@ -20,6 +22,8 @@ foreach($codec in $Codecs){
  $dir=Join-Path $Out $codec
  $null=New-Item -ItemType Directory $dir
  $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
+ if($SoftwareDecode){$args+=' --software-decode'}
+ $args+=' --video-in-flight '+$VideoInFlight
  $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
  $h=0
  function WaitState([scriptblock]$condition){
@@ -54,6 +58,7 @@ foreach($codec in $Codecs){
    $end=WaitState {param($s) $s.video.frames-ge($first.frames+60)}
    $last=$end.video
    if($last.frame.codec-ne$codec -or $last.fallback){throw 'Video codec fell back'}
+   if($codec-eq'h264'-and$SoftwareDecode-and$last.frame.decoder_backend-notlike'software:*'){throw 'Software decoder override was ignored'}
    if($end.input_rejected-ne0 -or $end.input_dropped-ne0){throw 'Video resize rejected input'}
    $seconds=$last.elapsed_seconds-$first.elapsed_seconds
    $record=@{case="$codec-$($size[0])x$($size[1])";passed=$true;seconds=$seconds;frames=($last.frames-$first.frames);fps=(($last.frames-$first.frames)/$seconds);mbps=(($last.bytes-$first.bytes)*8/$seconds/1000000);video=$last.frame;geometry=$end.geometry}

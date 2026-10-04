@@ -16,6 +16,8 @@ struct Args {
     bitrate: u32,
     #[arg(long)]
     software: bool,
+    #[arg(long)]
+    software_decode: bool,
     #[arg(long, default_value_t = 0)]
     qp: u8,
     /// Optional representative RGBA/RGB test image, cycled horizontally per frame.
@@ -61,7 +63,7 @@ fn main() -> Result<()> {
     ensure!((1..=300).contains(&args.frames), "Frames outside bound");
     let size = video_codec::coded_size(args.width, args.height)?;
     let mut encoder = Encoder::with_quality(size, args.bitrate, !args.software, args.qp)?;
-    let mut decoder = Decoder::new(size)?;
+    let mut decoder = Decoder::with_hardware(size, !args.software_decode)?;
     let mut records = vec![];
     for frame in 0..args.frames {
         let mut bgra = vec![0; args.width as usize * args.height as usize * 4];
@@ -130,7 +132,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(
-            &json!({"backend":encoder.backend,"width":args.width,"height":args.height,"coded_size":size,"bitrate":args.bitrate,"qp":args.qp,"frames":records,"passed":true})
+            &json!({"backend":encoder.backend,"decoder_backend":decoder.backend,"decoder_fallback":decoder.fallback,"width":args.width,"height":args.height,"coded_size":size,"bitrate":args.bitrate,"qp":args.qp,"frames":records,"passed":true})
         )?
     );
     Ok(())

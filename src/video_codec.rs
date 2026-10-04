@@ -11,7 +11,16 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_NOTIMPL, E_OUTOFMEMORY},
+        Foundation::{E_NOTIMPL, E_OUTOFMEMORY, HMODULE},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D10::ID3D10Multithread,
+            Direct3D11::{
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_SDK_VERSION, D3D11CreateDevice,
+            },
+            Dxgi::IDXGIAdapter,
+        },
         Media::MediaFoundation::*,
         System::{Com::*, Variant::VARIANT},
     },
@@ -425,10 +434,30 @@ pub struct Decoder {
     input: u32,
     output: u32,
     size: [u32; 2],
+    device_manager: Option<IMFDXGIDeviceManager>,
+    decoded: bool,
+    pub backend: String,
+    pub fallback: Option<String>,
     _runtime: Runtime,
 }
 impl Decoder {
     pub fn new(size: [u32; 2]) -> Result<Self> {
+        Self::with_hardware(size, true)
+    }
+    pub fn with_hardware(size: [u32; 2], hardware: bool) -> Result<Self> {
+        if hardware {
+            match Self::configure(size, true) {
+                Ok(decoder) => return Ok(decoder),
+                Err(error) => {
+                    let mut decoder = Self::configure(size, false)?;
+                    decoder.fallback = Some(format!("D3D11 decoder initialization: {error:#}"));
+                    return Ok(decoder);
+                }
+            }
+        }
+        Self::configure(size, false)
+    }
+    fn configure(size: [u32; 2], hardware: bool) -> Result<Self> {
         let runtime = Runtime::new()?;
         ensure!(
             size == coded_size(size[0], size[1])?,
@@ -439,10 +468,44 @@ impl Decoder {
         unsafe {
             let a = t.GetAttributes()?;
             a.SetUINT32(&MF_LOW_LATENCY, 1)?;
-            a.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, 0)?;
+            a.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, u32::from(hardware))?;
             a.SetUINT32(&CODECAPI_AVDecVideoMaxCodedWidth, size[0])?;
             a.SetUINT32(&CODECAPI_AVDecVideoMaxCodedHeight, size[1])?;
         }
+        let device_manager = if hardware {
+            unsafe {
+                ensure!(
+                    t.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE)? != 0,
+                    "Decoder is not D3D11 aware"
+                );
+                let mut device = None;
+                D3D11CreateDevice(
+                    None::<&IDXGIAdapter>,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )?;
+                let device = device.context("D3D11 decoder device missing")?;
+                // The MFT uses its own worker threads. Protect the shared immediate
+                // context, even though this Decoder itself stays on one MTA thread.
+                let multithread: ID3D10Multithread = device.cast()?;
+                let _ = multithread.SetMultithreadProtected(true);
+                let mut token = 0;
+                let mut manager = None;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+                let manager = manager.context("DXGI device manager missing")?;
+                manager.ResetDevice(&device, token)?;
+                t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+                Some(manager)
+            }
+        } else {
+            None
+        };
         let (input, output) = ids(&t)?;
         unsafe {
             t.SetInputType(input, &media_type(&MFVideoFormat_H264, size)?, 0)?;
@@ -454,10 +517,44 @@ impl Decoder {
             input,
             output,
             size,
+            device_manager,
+            decoded: false,
+            backend: if hardware {
+                "d3d11: awaiting first decoded surface"
+            } else {
+                "software: Microsoft H.264"
+            }
+            .into(),
+            fallback: None,
             _runtime: runtime,
         })
     }
     pub fn decode(&mut self, encoded: &[u8], time: i64) -> Result<Vec<u8>> {
+        match self.decode_sample(encoded, time) {
+            Ok(data) => {
+                self.decoded = true;
+                Ok(data)
+            }
+            Err(error) if !self.decoded && self.device_manager.is_some() => {
+                // Only the initial IDR can be replayed into a fresh decoder.
+                // A later device failure closes this stream; never silently lose
+                // reference pictures by feeding a P frame to a software decoder.
+                let nals = nal_types(encoded);
+                ensure!(
+                    nals.contains(&5) && nals.contains(&7) && nals.contains(&8),
+                    "D3D11 decoder failed without an initial IDR: {error:#}"
+                );
+                let mut software = Self::configure(self.size, false)?;
+                software.fallback = Some(format!("D3D11 first frame: {error:#}"));
+                let data = software.decode_sample(encoded, time)?;
+                software.decoded = true;
+                *self = software;
+                Ok(data)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    fn decode_sample(&mut self, encoded: &[u8], time: i64) -> Result<Vec<u8>> {
         ensure!(
             !encoded.is_empty() && encoded.len() <= MAX_PACKET_BYTES,
             "Invalid coded sample length"
@@ -478,6 +575,14 @@ impl Decoder {
                         "Unexpected H.264 output size"
                     );
                     let buffer = unsafe { out.ConvertToContiguousBuffer() }?;
+                    self.backend = if self.device_manager.is_some()
+                        && buffer.cast::<IMFDXGIBuffer>().is_ok()
+                    {
+                        "d3d11: Microsoft H.264"
+                    } else {
+                        "software: Microsoft H.264"
+                    }
+                    .into();
                     if let Ok(two) = buffer.cast::<IMF2DBuffer>() {
                         let n = unsafe { two.GetContiguousLength() }? as usize;
                         ensure!(

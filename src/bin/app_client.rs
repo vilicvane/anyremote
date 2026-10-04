@@ -107,6 +107,12 @@ struct Arguments {
     video_bitrate: u32,
     #[arg(long)]
     software_video: bool,
+    /// Disable D3D11 decoding for comparisons or a driver compatibility issue.
+    #[arg(long)]
+    software_decode: bool,
+    /// Bound encoded frames awaiting a decoder acknowledgement; no pacing timer.
+    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=4))]
+    video_in_flight: u8,
     /// 0 uses the bitrate target; 16..51 uses quality VBR (lower is sharper).
     #[arg(long, default_value_t = 18)]
     video_qp: u8,
@@ -152,6 +158,9 @@ struct Arguments {
     /// Explicit local benchmark endpoint; commits still require exact remote PID/HWND.
     #[arg(long)]
     enable_diagnostic_commit: bool,
+    /// Latency fixture: record nine center pixels instead of writing entire images.
+    #[arg(long, requires = "enable_diagnostic_commit")]
+    diagnostic_pixel_samples: bool,
 }
 
 fn parse_guid(value: &str) -> Result<GUID> {
@@ -1024,10 +1033,15 @@ struct Telemetry {
     status_coalesced: AtomicU64,
     stopping: AtomicBool,
     capture_paints: bool,
+    pixel_samples: bool,
     images_pending: AtomicU64,
 }
 impl Telemetry {
-    fn new(out: PathBuf, capture_paints: bool) -> Result<(Arc<Self>, thread::JoinHandle<()>)> {
+    fn new(
+        out: PathBuf,
+        capture_paints: bool,
+        pixel_samples: bool,
+    ) -> Result<(Arc<Self>, thread::JoinHandle<()>)> {
         let trace = fs::File::create(out.join("client-trace.jsonl"))?;
         let this = Arc::new(Self {
             started: Instant::now(),
@@ -1037,6 +1051,7 @@ impl Telemetry {
             status_coalesced: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             capture_paints,
+            pixel_samples,
             images_pending: AtomicU64::new(0),
         });
         let control = this.clone();
@@ -1064,6 +1079,8 @@ impl Telemetry {
                 };
                 for mut record in records {
                     if let Some(frame) = record.frame.take() {
+                        record.value["width"] = json!(frame.response.width);
+                        record.value["height"] = json!(frame.response.height);
                         let name = format!(
                             "paint-{}-{}.bgra",
                             frame.response.frame_id,
@@ -1072,19 +1089,17 @@ impl Telemetry {
                         // Raw diagnostic pixels avoid PNG compression delaying
                         // subsequent evidence. The offline reporter may encode PNG.
                         let saved = fs::write(out.join(&name), &frame.bgra);
-                        control.images_pending.fetch_sub(1, Ordering::Relaxed);
                         match saved {
                             Ok(()) => {
                                 record.value["image"] = json!(name);
                                 record.value["image_format"] = json!("bgra8");
-                                record.value["width"] = json!(frame.response.width);
-                                record.value["height"] = json!(frame.response.height);
                             }
                             Err(error) => {
                                 control.dropped.fetch_add(1, Ordering::Relaxed);
                                 record.value["image_error"] = json!(format!("{error:#}"));
                             }
                         }
+                        control.images_pending.fetch_sub(1, Ordering::Relaxed);
                     }
                     if serde_json::to_writer(&mut trace, &record.value).is_err()
                         || trace.write_all(b"\n").is_err()
@@ -1130,6 +1145,32 @@ impl Telemetry {
     fn offer(&self, mut record: DiagnosticRecord) {
         if !self.capture_paints || record.value["commit_id"].as_str().is_none() {
             record.frame = None;
+        }
+        if self.pixel_samples
+            && let Some(frame) = record.frame.take()
+        {
+            // Sample the owned image actually submitted by the compositor. Nine
+            // pixels fit the bounded trace queue; retaining a whole image here
+            // would needlessly consume the independent full-image budget.
+            let w = frame.response.width as usize;
+            let h = frame.response.height as usize;
+            record.value["width"] = json!(w);
+            record.value["height"] = json!(h);
+            if w >= 17 && h >= 17 && frame.bgra.len() == w * h * 4 {
+                let mut points = Vec::with_capacity(9);
+                for dy in [-8isize, 0, 8] {
+                    for dx in [-8isize, 0, 8] {
+                        let x = (w / 2).checked_add_signed(dx).unwrap();
+                        let y = (h / 2).checked_add_signed(dy).unwrap();
+                        let at = (y * w + x) * 4;
+                        points.push(json!({"x":x,"y":y,"bgra":&frame.bgra[at..at + 4]}));
+                    }
+                }
+                record.value["pixel_samples"] = json!(points);
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                record.value["image_error"] = json!("Invalid sampled image size");
+            }
         }
         // Explicit diagnostic evidence is bounded independently of status.
         // A latest-status replacement can never consume a trace/image slot.
@@ -1242,7 +1283,7 @@ fn worker(
         let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
         let nonce = format!("{:032x}", nonce.to_u128());
         let video = anyremote_probe::video_wire::Config {
-            max_in_flight: 2,
+            max_in_flight: args.video_in_flight,
             qp: args.video_qp,
             mode: args.video_codec,
             bitrate: args.video_bitrate,
@@ -1300,9 +1341,11 @@ fn worker(
         let reader_control = control.control_handle();
         let reader_notification = notification.clone();
         let reader_telemetry = telemetry.clone();
+        let hardware_decode = !args.software_decode;
         let read_handle = thread::spawn(move || -> Result<()> {
             let result = (|| -> Result<()> {
-                let mut video_decoder = anyremote_probe::video_wire::Reader::default();
+                let mut video_decoder =
+                    anyremote_probe::video_wire::Reader::with_hardware(hardware_decode);
                 let mut video_started = None;
                 let mut video_bytes = 0u64;
                 let mut video_frames = 0u64;
@@ -1332,11 +1375,16 @@ fn worker(
                             && video.codec != "h264";
                         state.video_label = if video.codec == "h264" {
                             format!(
-                                "H.264 {}  |  avg {:.1} Mbps  |  {}",
+                                "H.264 {} / decode {}  |  avg {:.1} Mbps  |  {}",
                                 if video.backend.starts_with("hardware:") {
                                     "HW"
                                 } else {
                                     "SW"
+                                },
+                                if video.decoder_backend.starts_with("d3d11:") {
+                                    "GPU"
+                                } else {
+                                    "CPU"
                                 },
                                 rate,
                                 if video.qp > 0 {
@@ -1356,7 +1404,7 @@ fn worker(
                                 rate
                             )
                         };
-                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"fallback":fallback});
+                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"max_in_flight":args.video_in_flight,"fallback":fallback});
                     }
                     let identity = (response.source_pid, response.source_hwnd);
                     playback.validate_source(identity)?;
@@ -4583,8 +4631,11 @@ fn viewer(args: Arguments) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let events = Arc::new(InputSignal::default());
     let notification = Arc::new(AtomicBool::new(false));
-    let (telemetry, diagnostic_writer) =
-        Telemetry::new(args.out.clone(), args.enable_diagnostic_commit)?;
+    let (telemetry, diagnostic_writer) = Telemetry::new(
+        args.out.clone(),
+        args.enable_diagnostic_commit,
+        args.diagnostic_pixel_samples,
+    )?;
     let _diagnostic_cleanup = TelemetryCleanup {
         telemetry: telemetry.clone(),
         handle: Some(diagnostic_writer),
@@ -6313,6 +6364,7 @@ mod tests {
             status_coalesced: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             capture_paints,
+            pixel_samples: false,
             images_pending: AtomicU64::new(0),
         }
     }

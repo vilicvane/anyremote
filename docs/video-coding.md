@@ -14,7 +14,9 @@ CPU 颜色转换使用 `yuv` 的运行时 SIMD 分派。透明窗口只在需要
 
 优先尝试系统枚举的硬件 MFT，不可用时使用 Microsoft 软件 H.264。硬件运行失败也会重新建立软件编码链。软件编码不可用或图像超过当前 4096×2304 限制时，明确回退 LZ4；客户端会显示 `H.264 unavailable`，详细原因保存在 host 日志。原 Hyper-V VM 实测使用软件编码；后续 App Sandbox GPU VM 已接通 NVIDIA 硬件编码与完整客户端，见 [迁移实测](appsandbox-migration.md)。
 
-当前仍有 WGC 的 GPU → CPU 读回、CPU 色彩转换和软件解码。接入硬件编码器不等于零拷贝。尤其 VM 未暴露硬件编码器时，4K 的软件编码成本依然明显。
+客户端现已优先使用 Microsoft H.264 MFT 的 D3D11 解码；初始化或首个 IDR 解码失败时回退软件并记录原因。中途失败会关闭当前流，不把缺少参考图像的 P 帧交给新解码器。`--software-decode` 可强制使用软件解码作兼容性排查或对比。编码和解码后端分别显示在客户端和诊断数据中。
+
+当前仍有 WGC 的 GPU → CPU 读回、CPU 色彩转换，以及硬件解码后 NV12 回读、BGRA 上传。接入硬件编解码不等于零拷贝。参数对比、硬件解码的实际收益与 RustDesk 源码调研见 [GPU 视频与延迟实测](video-gpu-latency.md)。
 
 ## 图像与协议完整性
 
@@ -42,7 +44,7 @@ cargo build --release --bin anyremote-app-host --bin anyremote-app-client --exam
 ./scripts/Test-LabAudioClient.ps1 -ApplicationRecord <APP记录> -Out artifacts/video-audio-new
 ```
 
-GUI 客户端支持 `--video-codec h264|lz4`、`--video-qp 18`、`--video-bitrate 12000000` 和 `--software-video`。QP 可设为 16–51，越小越清晰；设为 0 才使用 CBR 和 `--video-bitrate`。固定质量模式不以该码率为上限。界面显示实际编码器类别、质量模式及从连接开始累计的图像平均码率；`client-status.json` 的 `video` 包含帧数、字节数、平均 fps、每帧编解码耗时和回退状态。码率包含图像包头与 alpha，不包含外层响应 JSON、辅助窗口、音频或传输层开销。`encode_us` 包含颜色转换、编码和 alpha 压缩，不包含编码器首次初始化；`decode_us` 包含解码和颜色恢复，排除网络读取等待。
+GUI 客户端支持 `--video-codec h264|lz4`、`--video-qp 18`、`--video-bitrate 12000000`、`--software-video` 和 `--software-decode`。`--video-in-flight 1..4` 可比较等待解码确认的帧数，默认仍为 2。QP 可设为 16–51，越小越清晰；设为 0 才使用 CBR 和 `--video-bitrate`。固定质量模式不以该码率为上限。界面显示实际编解码器类别、质量模式及从连接开始累计的图像平均码率；`client-status.json` 的 `video` 包含帧数、字节数、平均 fps、每帧编解码耗时和回退状态。码率包含图像包头与 alpha，不包含外层响应 JSON、辅助窗口、音频或传输层开销。`encode_us` 包含颜色转换、编码和 alpha 压缩，不包含编码器首次初始化；`decode_us` 包含解码和颜色恢复，排除网络读取等待。
 
 测试用浏览器页面通过 requestAnimationFrame 产生持续动画，不使用外部网页或网络资源。自动客户端运行在从不激活的宿主隐藏桌面。测试发送窗口消息，不占用宿主鼠标键盘。
 
@@ -79,7 +81,7 @@ VM 为 Windows build 26300；客户端与 VM 的图像经 Hyper-V socket 传输�
 
 新版通过待确认额度、错误确认和关闭唤醒测试；SIMD 的范围、透明度及奇数边缘测试；真实 H.264 包与代际测试；以及 VM 的窗口/DPI、辅助菜单、音频和输入法组合回归。证据在 `artifacts/video-quality-20261004/`：`latency-before-03`、`latency-after-02`、`stream-test-02`、`stream-cbr-02`、`text-*.json`、`window-test-01`、`audio-test-01` 和 `ime-results.json`。早期完整测试暴露整张透明图像临时复制的性能回退，已改为分段缓冲；延迟测试驱动也改为等待鼠标手势释放，避免假定移动事件一定产生一次输入确认。失败记录保留。
 
-4K 的主要剩余工作是 GPU 图像转换、编码与解码的完整路径。后续 GPU VM 迁移已提供硬件编码器，但 CPU 转换与软件解码仍有明显开销。精确音画同步、自适应码率和 4:4:4 文字质量模式尚未实现。
+4K 的主要剩余工作是 GPU 图像转换、编码与解码的完整路径。后续 GPU VM 迁移和 D3D11 解码已提供硬件编解码器，但 CPU 转换与 GPU/CPU 复制仍有明显开销。精确音画同步、自适应码率和 4:4:4 文字质量模式尚未实现。
 
 实现入口：`src/video_codec.rs` 管理 Media Foundation；`src/video_color.rs` 负责像素转换；`src/video_wire.rs` 管理流代际、编码封装与边界；`src/remote_wire.rs` 处理协商与解码确认；`src/host_pipeline.rs` 管理待发送图像与额度。
 

@@ -16,7 +16,7 @@ $repo=Split-Path $PSScriptRoot
 if(Test-Path $Out){throw 'Fresh evidence directory required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
 $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit --frameless'
-$args+=' '+$ClientArguments
+$args+=' --diagnostic-pixel-samples '+$ClientArguments
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0
 $records=[Collections.Generic.List[object]]::new()
@@ -41,6 +41,17 @@ function Diagnostic([string]$action,[string]$id,[string]$text=''){
  if([IsolatedViewer]::ImeOn($viewer.Name,$viewer.Pid,$h,$data)-ne1){throw "Diagnostic $action was refused"}
 }
 function MatchesPixels($paint,[bool]$black){
+ if($paint.pixel_samples){
+  if($paint.pixel_samples.Count-ne9){throw 'Incomplete sampled pixel evidence'}
+  $i=0
+  foreach($dy in @(-8,0,8)){foreach($dx in @(-8,0,8)){
+   $p=$paint.pixel_samples[$i++]
+   if($p.x-ne([int][Math]::Floor($paint.width/2)+$dx)-or$p.y-ne([int][Math]::Floor($paint.height/2)+$dy)-or$p.bgra.Count-ne4){throw 'Incorrect sampled pixel coordinates'}
+   if($p.bgra[3]-ne255){return $false}
+   foreach($c in $p.bgra[0..2]){if(($black-and$c-gt12)-or(-not$black-and$c-lt243)){return $false}}
+  }}
+  return $true
+ }
  if(-not $paint.image -or -not(Test-Path "$Out/$($paint.image)")){return $false}
  $f=[IO.File]::OpenRead("$Out/$($paint.image)")
  try{
@@ -67,7 +78,7 @@ function CommitAndObserve([string]$action,[string]$text,[bool]$black){
   if(-not $commit.accepted){throw 'Commit rejected'}
   foreach($paint in @($events|Where-Object{$_.event-eq'frame_painted'-and$_.commit_id-eq$id}|Sort-Object t_us)){
    if($paint.image_dropped-or$paint.image_error-or$paint.evidence_dropped_before-gt$commit.evidence_dropped_start){throw 'Pixel evidence lost'}
-   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image}}
+   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image;pixel_samples=$paint.pixel_samples}}
   }
  }
  Diagnostic finish $id

@@ -93,6 +93,8 @@ pub struct Stats {
     pub qp: u8,
     pub codec: String,
     pub backend: String,
+    pub decoder_backend: String,
+    pub decoder_fallback: Option<String>,
     pub target_bitrate: u32,
     pub raw_bytes: usize,
     pub wire_bytes: usize,
@@ -272,8 +274,15 @@ pub struct Reader {
     decoder: Option<Decoder>,
     header: Option<Header>,
     last_generation: u64,
+    software_decode: bool,
 }
 impl Reader {
+    pub fn with_hardware(hardware: bool) -> Self {
+        Self {
+            software_decode: !hardware,
+            ..Self::default()
+        }
+    }
     pub fn read(&mut self, input: &mut impl Read, image: Image) -> Result<(Vec<u8>, Stats)> {
         let expected = image.bytes()?;
         let mut prefix = [0; 5];
@@ -386,7 +395,7 @@ impl Reader {
                 n.contains(&5) && n.contains(&7) && n.contains(&8),
                 "New video stream lacks IDR/SPS/PPS"
             );
-            self.decoder = Some(Decoder::new(h.size)?);
+            self.decoder = Some(Decoder::with_hardware(h.size, !self.software_decode)?);
             self.last_generation = h.generation;
         }
         let nv12 = self
@@ -400,6 +409,8 @@ impl Reader {
             codec: "h264".into(),
             qp: h.qp,
             backend: h.backend.clone(),
+            decoder_backend: self.decoder.as_ref().unwrap().backend.clone(),
+            decoder_fallback: self.decoder.as_ref().unwrap().fallback.clone(),
             target_bitrate: h.bitrate,
             raw_bytes: expected,
             wire_bytes: length + 5,
@@ -525,6 +536,20 @@ mod tests {
         let resumed = packet(&mut writer, image, 160);
         let stats = receive(&mut reader, &resumed, image, 160);
         assert_eq!((stats.generation, stats.index), (2, 1));
+    }
+
+    #[test]
+    fn software_decoder_override_survives_stream_recreation() {
+        let mut writer = Writer::new(config()).unwrap();
+        let mut reader = Reader::with_hardware(false);
+        for (index, width) in [65, 97, 65].into_iter().enumerate() {
+            let image = image(width, 49, index as u64 + 1, index as i64 * 333333);
+            let wire = packet(&mut writer, image, 120);
+            let stats = receive(&mut reader, &wire, image, 120);
+            assert_eq!(stats.decoder_backend, "software: Microsoft H.264");
+            assert!(stats.decoder_fallback.is_none());
+            assert_eq!(stats.index, 1);
+        }
     }
 
     #[test]
