@@ -16,6 +16,53 @@ RDP 兼容性验收以最终产品保留用户使用 RDP 的能力为目标，�
 
 “采集一个 HWND”也不足以代表一个 APP：独立弹窗需要单独 surface，显式传送父子/owner 关系、位置、尺寸和生命周期。`IncludeSecondaryWindows` 在本机生效，但会裁掉主窗口边界之外的弹窗部分，无法单独承担完整 APP 界面传输。
 
+## 单 APP 音频首轮验证（2026-10-04）
+
+音频先按“远端 APP 播放、客户端收听”处理。主机的进程树采集和普通 WASAPI 播放已用 Rust 实测；无声卡 VM 补充虚拟播放设备后也能捕获原生 APP 和 Edge 的声音。**测试客户端尚未接入音频通道**，以下是采集与播放设备的验证，不是远端到客户端实时播放、音画同步或低延迟的完整验收。
+
+### 捕获边界
+
+首选 `ActivateAudioInterfaceAsync` 的 `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`，明确指定目标 PID 并包含其子进程。它采集该进程树提交的声音，不依赖选定物理输出设备，也不需要捕获整个桌面的混音。OBS 的 Application Audio Capture 使用相同的官方激活方式。[微软样例](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) · [OBS 实现](https://github.com/obsproject/obs-studio/blob/master/plugins/win-wasapi/win-wasapi.cpp)
+
+这里的隔离单位是**进程树**，不是 HWND。多个 Edge 窗口/标签页共用浏览器及音频服务进程时，不能承诺只传一个窗口的声音。产品需要公开这个范围；要求严格独立声音时，可以为远程应用建立独立进程实例/浏览器 profile，或探索应用自身提供的音频分流。不能为了补采而静默退回全系统混音。通过启动器拉起 APP 时，也应解析实际承载窗口的进程，不能直接把启动器 PID 当作音频目标。
+
+微软声明接口最低为 build 20348；普通 Windows 10 22H2 属于 19045 分支，因此“文档写 Windows 10”不能作为普通 Windows 10 兼容证据。Windows 11 可优先走该接口；Windows 10 需要另外验证专用虚拟设备、APP 输出路由或专用会话混音，且明确隔离范围。[API 要求](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-audioclient_activation_type) · [Windows 10 build 信息](https://learn.microsoft.com/en-us/windows/release-health/release-information)
+
+### 实现与实测
+
+`src/audio_capture.rs` 和 `examples/audio_probe.rs` 使用 MTA 异步激活、WASAPI event callback、48 kHz / 双声道 / PCM16，记录每包帧数、flags 和 QPC 时间。固定格式是实验约定，后续需要协商。每次就绪事件排空可用包；先复制并释放系统 buffer，再交给实验文件输出。绑定目标进程句柄，退出时排空已到包并停止，不追随复用 PID。激活、实验和测试设备等待只有失败/结束期限，没有周期轮询或固定 sleep。播放探针使用共享模式，不改设备或用户音量。
+
+通过 `scripts/Test-ProcessAudio.ps1`，两个进程同时播放 440 Hz 与 880 Hz，只采集指定目标，并分析频率分量。测试使用命名事件等两端音频设备都就绪后，再在 capture 已启动时放行。`-ChildProcess` 的目标父进程自身不播放，只有其子进程发声。脚本会关闭自己创建的测试进程。
+
+证据根目录：`artifacts/audio-20261004/`。
+
+| 场景 | 结果 |
+| --- | --- |
+| 主机直接进程、子进程 | `isolation-02/result.json`、`child-01/result.json` 均通过；目标约 640/574 PCM 幅度，880 Hz 分量约低 68 dB。这是本轮测试信号的频谱结果，不是普遍串音指标 |
+| 无声卡 VM | 音频服务运行、播放端点为零。采集成功启动，但测试音播放返回 `0x80070490`，见 `vm-no-endpoint-02.json`。采到的 PCM 峰值仅 1，不能当作有声音；本轮未把转换后的 PCM 要求为每个采样严格等于零 |
+| 增加虚拟端点 | 使用官方 VB-CABLE Pack45 实验包，SHA-256 `B950E39F01AF1D04EA623C8F6D8EB9B6EA5C477C637295FABF20631C85116BFB`。安装程序签名有效，驱动 catalog 为 Microsoft Windows Hardware Compatibility Publisher；VM 内安装后端点立即出现，无需为本轮实验重启。见 `vm-endpoint-install.json` |
+| VM 自建 remote IDD 会话 | Session 2 中的原生直接进程和子进程检查通过；880 Hz 分量约低 70 dB，见 `vm-with-endpoint-03.json`。音频经过虚拟播放设备与进程采集 API，没有使用 RDP 音频通道 |
+| 真实 Edge | `vm-edge-02.json` 选定浏览器 PID 7732；Web Audio 产生的 440 Hz 信号被采到，峰值 657。完整 PCM 的 440 Hz 分量约 163、880 Hz 约 0.035，见 `edge-spectrum.json`；采样文件为 `edge-capture.wav`。文件通过 VM 管理通道取回，不是实时音频传输 |
+| 同一 Edge 进程打开两路 APP 页面 | `vm-final.json` 中 PID 9844 同时打开 440/880 Hz 页面，采集结果包含两种频率，分量均约 164，见 `edge-two-spectrum.json`。证实进程树采集不能按页面窗口排除另一段声音；可通过 `scripts/Test-LabBrowserAudio.ps1 -TwoWindows` 复验 |
+
+最终版本另跑子进程隔离与 Edge 两路声音验证通过，工作区 208 项测试执行及全部目标 Clippy 检查通过。实验结束移除 VM 的 `ROOT\MEDIA\0000` 和本次新增的 `oem3.inf`，PnP 返回成功、INF 已不存在；再次从普通用户 Session 2 枚举，播放端点恢复为空，没有测试进程残留。见 `vm-driver-cleanup.json`、`vm-restored-endpoints.json`。没有更改主机音频设备、默认输出或音量，也没有重启 VM；浏览器测试只关闭自己新建的专用实例。
+
+测试通常得到每包 480 帧，也就是 10 ms 音频；这是本轮音频引擎交付粒度，不是程序用定时器主动等待。`device_position` 在本轮 process loopback 中一直为零，不能据此建立时间线。正式协议应维护自己的采样序号，并保留 QPC 与时间戳有效性标记。[捕获 buffer 的时间戳与 flags](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer)
+
+保留失败记录：初版 Rust 激活参数中的 `PROPVARIANT` 自动释放了借用的 blob，导致堆错误；已改为显式借用生命周期，随回调保留底层参数。VM 第一轮子进程实验有部分声音但启动过慢，超出实验窗口；加入 renderer-ready 事件后通过。等待双方的脚本又遇到 STA 不支持 `WaitAll`，已改为在同一失败期限内等待各个手动复位事件。首次以启动器为目标的 Edge 实验只有静音，改为实际浏览器 PID 后成功；尚未断言该负例的所有进程归属原因。
+
+### 传输、播放与后续验收
+
+建议先用 PCM 建立实时基线：当前格式带宽为 1.536 Mbit/s，不含协议头。声音使用独立队列/通道，避免被大视频帧阻塞；每包携带流代际、序号、首采样时间、帧数、格式及不连续标记。控制请求负责启停，不能用视频是否到帧来决定音频是否前进。断连、换 APP、换设备应丢弃旧代际音频，队列按时长限制，不能不断堆积延迟。
+
+随后评估 Opus，先比较 5/10 ms 帧长和语音/音乐质量；帧长与 lookahead 必须计入延迟。Opus 支持从 2.5 ms 起的帧长，但不能由此推导端到端只有 2.5 ms。最终以测量选择码率和缓冲大小。[Opus encoder API](https://opus-codec.org/docs/opus_api-1.5/group__opus__encoder.html)
+
+客户端采用 WASAPI 共享模式事件驱动播放，检查 `IAudioClient3` 提供的设备周期后再决定缓冲；使用音频时钟驱动消耗，长期运行要处理两端时钟偏差与重采样。设备切换/失效由设备通知触发重建。防抖、抖动缓冲和低水位应服务于已测量的抖动，不添加无依据的固定等待。[低延迟音频 API](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio)
+
+无实体声卡时需要给 APP 一个可用的播放端点，这与进程音频捕获是两项能力。VB-CABLE 只用于验证；产品可评估自有虚拟音频驱动或正式授权组件，不能把实验安装包当作可直接随产品分发的依赖。[SysVAD 官方样例](https://learn.microsoft.com/en-us/samples/microsoft/windows-driver-samples/sysvad-virtual-audio-device-driver-sample/) · [VB-CABLE 官方下载](https://vb-audio.com/Cable/) · [许可说明](https://vb-audio.com/Services/licensing.htm)
+
+仍需验证：客户端实时播放与 Opus、音画同步/漂移、慢网络与丢包、设备热插拔、APP 改输出设备、静音/恢复、锁屏/UAC/会话切换、RDP 交接后设备变化、独占模式及受保护内容。单 APP 输出和客户端麦克风回传是不同方向，本轮没有采集麦克风。
+
 ## 环境和证据
 
 - Rust/Cargo 已更新至 1.98.1，MSVC x64 工具链实际完成编译与链接。

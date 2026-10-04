@@ -66,6 +66,8 @@ Edge 输入法定位现通过异步 MSAA caret 补充原生光标接口，移除
 
 ## 构建
 
+2026-10-04 音频首轮验证已完成原生进程/子进程的声音隔离，以及无声卡 VM 添加虚拟播放端点后捕获 Edge Web Audio。Rust 探针为 `cargo run --release --example audio_probe -- inventory`；采集与播放均由 WASAPI 事件驱动。普通 Windows 10 的 API 支持、浏览器共用进程的隔离边界和后续实时播放设计见 [音频验证记录](docs/windows-prestudy.md#单-app-音频首轮验证2026-10-04)。当前 GUI 测试客户端尚未接入音频。
+
 多窗口重叠实验已在控制台和自建 remote IDD 会话中分别通过 17 项检查，包括遮挡后刷新、独立弹窗、原生菜单/MessageBox、最小化恢复、置顶状态和持键保护。Settings 前台遮挡时的显式点击激活、WGC 关闭通知的原生消息处理已修正并接入 host；实际协议客户端的 29 步验证通过。隐藏窗口断开后的 DPI 恢复也已复现并修正，普通和最大化恢复均通过。多窗口流尚未接入客户端，第三方 APP 与更多 Windows 版本仍需验收。[实测结果、证据与运行方法](docs/window-placement-dpi.md#多窗口重叠实测2026-10-02)
 
 已验证环境：Windows build 26300、Rust/Cargo 1.98.1、`x86_64-pc-windows-msvc`、Visual Studio 2022 Build Tools 与 Windows SDK。

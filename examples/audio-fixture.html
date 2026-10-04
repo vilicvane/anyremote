@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AnyRemote audio fixture</title>
+<style>body{font:20px system-ui;margin:32px}button{font:inherit;padding:12px}</style>
+<h1>AnyRemote audio fixture</h1>
+<button id="play">Play a quiet 440 Hz tone for 2 seconds</button>
+<p id="state">Ready</p>
+<script>
+const frequency = new URLSearchParams(location.search).get('frequency') === '880' ? 880 : 440;
+document.getElementById('play').textContent = `Play a quiet ${frequency} Hz tone for 2 seconds`;
+async function play() {
+  const button = document.getElementById('play');
+  button.disabled = true;
+  const state = document.getElementById('state');
+  try {
+    const audio = new AudioContext({ sampleRate: 48000 });
+    await audio.resume();
+    const oscillator = audio.createOscillator();
+    const gain = audio.createGain();
+    oscillator.frequency.value = frequency;
+    gain.gain.value = 0.02;
+    oscillator.connect(gain).connect(audio.destination);
+    state.textContent = document.title = `Playing ${frequency} Hz`;
+    oscillator.onended = async () => {
+      await audio.close();
+      state.textContent = document.title = 'Audio fixture finished';
+      button.disabled = false;
+    };
+    oscillator.start();
+    oscillator.stop(audio.currentTime + 2); // Audio clock, not a UI timer.
+  } catch (error) {
+    state.textContent = document.title = String(error);
+    button.disabled = false;
+  }
+}
+document.getElementById('play').onclick = play;
+// Used only with a fresh lab browser profile and explicit autoplay permission.
+if (new URLSearchParams(location.search).has('autoplay')) play();
+</script>
