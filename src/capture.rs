@@ -1,5 +1,4 @@
-//! Window capture for the research harness. This intentionally reads pixels back
-//! to the CPU; a production encoder should consume the D3D11 surface directly.
+//! Owned WGC frames: GPU surfaces for streaming, explicit CPU copies for probes.
 
 use std::{
     cell::RefCell,
@@ -81,6 +80,7 @@ pub struct CapturedFrame {
     pub height: u32,
     /// Tightly packed, top-down BGRA8 pixels. Alpha is preserved.
     pub bgra: Vec<u8>,
+    pub gpu: Option<anyremote_probe::gpu_video::Image>,
     /// WGC SystemRelativeTime: QPC-based time in 100 ns units, not UTC.
     pub timestamp_100ns: i64,
 }
@@ -95,15 +95,28 @@ pub struct WindowCapture {
     frame_token: Option<i64>,
     closed: Arc<AtomicBool>,
     device: ID3D11Device,
+    gpu_device: Arc<anyremote_probe::gpu_video::Device>,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
     pool_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     device_kind: &'static str,
+    gpu_output: bool,
+    acquire_staging: Option<ID3D11Texture2D>,
+    minimum_update_interval_100ns: Option<i64>,
     timing: anyremote_probe::capture_timing::CaptureTiming,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
+impl CapturedFrame {
+    #[allow(dead_code)]
+    pub fn into_pixels(self) -> anyremote_probe::gpu_video::Pixels {
+        match self.gpu {
+            Some(image) => anyremote_probe::gpu_video::Pixels::Gpu(image),
+            None => self.bgra.into(),
+        }
+    }
+}
 impl WindowCapture {
     #[allow(dead_code)] // Only the streaming host reports per-stage timing.
     pub fn last_timing(&self) -> anyremote_probe::capture_timing::CaptureTiming {
@@ -194,7 +207,8 @@ impl WindowCapture {
                 None::<&IDXGIAdapter>,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -229,6 +243,7 @@ impl WindowCapture {
             "warp"
         };
         let device = device.context("D3D11CreateDevice returned no device")?;
+        let gpu_device = anyremote_probe::gpu_video::Device::from_raw(device.clone())?;
         let context = context.context("D3D11CreateDevice returned no immediate context")?;
         let dxgi_device: IDXGIDevice = device.cast().context("query IDXGIDevice")?;
         let winrt_device: IDirect3DDevice =
@@ -272,11 +287,15 @@ impl WindowCapture {
             frame_token: None,
             closed: Arc::new(AtomicBool::new(false)),
             device,
+            gpu_device,
             context,
             winrt_device,
             pool_size: size,
             staging: None,
             device_kind,
+            gpu_output: false,
+            acquire_staging: None,
+            minimum_update_interval_100ns: None,
             timing: Default::default(),
             _thread_bound: PhantomData,
         };
@@ -320,6 +339,19 @@ impl WindowCapture {
         if let Some(enabled) = cursor_enabled {
             capture.set_cursor_capture_enabled(enabled)?;
         }
+        // Request updates as soon as WGC makes them available. Older Windows
+        // lacks this optional interface and retains its OS capture cadence.
+        match capture
+            .session
+            .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 })
+        {
+            Ok(()) => {
+                capture.minimum_update_interval_100ns =
+                    Some(capture.session.MinUpdateInterval()?.Duration);
+            }
+            Err(error) if error.code() == windows::Win32::Foundation::E_NOINTERFACE => {}
+            Err(error) => return Err(error).context("request immediate WGC updates"),
+        }
         capture
             .session
             .StartCapture()
@@ -341,9 +373,15 @@ impl WindowCapture {
     /// buffers are consumed, so a continuously painting APP cannot starve input.
     #[allow(dead_code)]
     pub fn try_latest_frame(&mut self) -> Result<Option<CapturedFrame>> {
+        self.try_latest_image(false)
+    }
+    #[allow(dead_code)]
+    pub fn try_latest_image(&mut self, gpu: bool) -> Result<Option<CapturedFrame>> {
+        self.gpu_output = gpu;
         let began = Instant::now();
         self.timing = anyremote_probe::capture_timing::CaptureTiming {
             device: self.device_kind.into(),
+            minimum_update_interval_100ns: self.minimum_update_interval_100ns,
             ..Default::default()
         };
         let mut newest = None;
@@ -450,6 +488,84 @@ impl WindowCapture {
             // recreates the pool; do not advertise an incomplete image.
             return Ok(None);
         }
+        if self.gpu_output {
+            let began = Instant::now();
+            // GPU-PV shared WGC surfaces can expose old pixels to an immediate
+            // GPU-to-GPU copy. Complete a source read before taking ownership.
+            // This is a GPU dependency wait, not a frame pacing delay: only one
+            // texel is staged and no color plane passes through the CPU.
+            if source_desc.MiscFlags
+                & windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_SHARED.0 as u32
+                != 0
+            {
+                if self.acquire_staging.is_none() {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: 1,
+                        Height: 1,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: source_desc.Format,
+                        SampleDesc: source_desc.SampleDesc,
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        self.device.CreateTexture2D(
+                            &desc,
+                            None,
+                            Some(&mut self.acquire_staging),
+                        )?;
+                    }
+                }
+                let staging = self
+                    .acquire_staging
+                    .as_ref()
+                    .context("Missing capture acquire surface")?;
+                let region = D3D11_BOX {
+                    left: width / 2,
+                    top: height / 2,
+                    right: width / 2 + 1,
+                    bottom: height / 2 + 1,
+                    back: 1,
+                    ..Default::default()
+                };
+                let _guard = self.gpu_device.lock();
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &texture,
+                        0,
+                        Some(&region),
+                    );
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.context
+                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .context("Acquire shared capture pixels")?;
+                    self.context.Unmap(staging, 0);
+                }
+            }
+            self.timing.map_wait_us = began.elapsed().as_micros() as u64;
+            let began = Instant::now();
+            let image = anyremote_probe::gpu_video::Image::copy_from(
+                self.gpu_device.clone(),
+                &texture,
+                0,
+                [width, height],
+            )?;
+            self.timing.copy_submit_us = began.elapsed().as_micros() as u64;
+            return Ok(Some(CapturedFrame {
+                width,
+                height,
+                bgra: vec![],
+                gpu: Some(image),
+                timestamp_100ns,
+            }));
+        }
         let row_bytes = (width as usize)
             .checked_mul(4)
             .context("capture row size overflow")?;
@@ -537,6 +653,7 @@ impl WindowCapture {
             width,
             height,
             bgra,
+            gpu: None,
             timestamp_100ns,
         }))
     }

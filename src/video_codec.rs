@@ -6,21 +6,12 @@ use std::{
     mem::ManuallyDrop,
     ptr,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{E_NOTIMPL, E_OUTOFMEMORY, HMODULE},
-        Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
-            Direct3D10::ID3D10Multithread,
-            Direct3D11::{
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                D3D11_SDK_VERSION, D3D11CreateDevice,
-            },
-            Dxgi::IDXGIAdapter,
-        },
+        Foundation::{E_NOTIMPL, E_OUTOFMEMORY},
         Media::MediaFoundation::*,
         System::{Com::*, Variant::VARIANT},
     },
@@ -29,7 +20,8 @@ use windows::{
 
 const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
-pub const FPS: u32 = 30;
+// Nominal codec rate only; capture and presentation have no pacing timer.
+pub const FPS: u32 = 60;
 
 pub struct Runtime {
     _thread: PhantomData<Rc<()>>,
@@ -205,6 +197,8 @@ pub struct Encoder {
     pub qp: u8,
     time: Option<i64>,
     index: u64,
+    gpu_device: Option<Arc<crate::gpu_video::Device>>,
+    _device_manager: Option<IMFDXGIDeviceManager>,
     _runtime: Runtime,
 }
 impl Encoder {
@@ -213,6 +207,23 @@ impl Encoder {
     }
     /// qp=0 selects CBR; 16..=51 selects quality-based VBR (lower is sharper).
     pub fn with_quality(size: [u32; 2], bitrate: u32, hardware: bool, qp: u8) -> Result<Self> {
+        Self::create(size, bitrate, hardware, qp, None)
+    }
+    pub fn with_gpu(
+        size: [u32; 2],
+        bitrate: u32,
+        qp: u8,
+        device: Arc<crate::gpu_video::Device>,
+    ) -> Result<Self> {
+        Self::create(size, bitrate, true, qp, Some(device))
+    }
+    fn create(
+        size: [u32; 2],
+        bitrate: u32,
+        hardware: bool,
+        qp: u8,
+        gpu: Option<Arc<crate::gpu_video::Device>>,
+    ) -> Result<Self> {
         let runtime = Runtime::new()?;
         ensure!(qp == 0 || (16..=51).contains(&qp), "Invalid H.264 quality");
         ensure!(size == coded_size(size[0], size[1])?, "Invalid coded size");
@@ -232,8 +243,9 @@ impl Encoder {
             for a in candidates {
                 match unsafe { a.ActivateObject::<IMFTransform>() }
                     .map_err(anyhow::Error::from)
-                    .and_then(|t| Self::configure(t, Some(a.clone()), size, bitrate, qp))
-                {
+                    .and_then(|t| {
+                        Self::configure(t, Some(a.clone()), size, bitrate, qp, gpu.clone())
+                    }) {
                     Ok(mut e) => {
                         e._runtime = runtime;
                         return Ok(e);
@@ -247,8 +259,12 @@ impl Encoder {
                 }
             }
         }
+        ensure!(
+            gpu.is_none(),
+            "D3D11 texture encoding unavailable: {failures:?}"
+        );
         let t = unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) }?;
-        let mut e = Self::configure(t, None, size, bitrate, qp).with_context(|| {
+        let mut e = Self::configure(t, None, size, bitrate, qp, None).with_context(|| {
             format!("Software H.264 configuration; hardware failures: {failures:?}")
         })?;
         e._runtime = runtime;
@@ -260,6 +276,7 @@ impl Encoder {
         size: [u32; 2],
         bitrate: u32,
         qp: u8,
+        gpu_device: Option<Arc<crate::gpu_video::Device>>,
     ) -> Result<Self> {
         // Retain an apartment/MF reference after every COM field has been released.
         let runtime = Runtime::new()?;
@@ -270,6 +287,23 @@ impl Encoder {
                 attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             }
         }
+        let device_manager = if let Some(device) = &gpu_device {
+            unsafe {
+                ensure!(
+                    attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
+                    "Encoder is not D3D11 aware"
+                );
+                let mut token = 0;
+                let mut manager = None;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+                let manager = manager.context("Missing encoder device manager")?;
+                manager.ResetDevice(&device.raw, token)?;
+                t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+                Some(manager)
+            }
+        } else {
+            None
+        };
         set(&t, &CODECAPI_AVLowLatencyMode, VARIANT::from(true))
             .context("Enable low-latency encoding")?;
         set(
@@ -340,6 +374,8 @@ impl Encoder {
             qp,
             time: None,
             index: 0,
+            gpu_device,
+            _device_manager: device_manager,
             _runtime: runtime,
         })
     }
@@ -348,6 +384,29 @@ impl Encoder {
             nv12.len() == (self.size[0] * self.size[1] * 3 / 2) as usize,
             "NV12 length differs"
         );
+        self.encode_input(Some(nv12), None, timestamp)
+    }
+    pub fn encode_gpu(
+        &mut self,
+        image: &crate::gpu_video::Image,
+        timestamp: i64,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            self.gpu_device
+                .as_ref()
+                .is_some_and(|d| d.raw == image.device.raw)
+                && image.size == self.size
+                && image.origin == [0, 0],
+            "Encoder GPU input mismatch"
+        );
+        self.encode_input(None, Some(image), timestamp)
+    }
+    fn encode_input(
+        &mut self,
+        nv12: Option<&[u8]>,
+        gpu: Option<&crate::gpu_video::Image>,
+        timestamp: i64,
+    ) -> Result<Vec<u8>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         if let Some(events) = &mut self.events {
             events.input(deadline)?;
@@ -365,7 +424,30 @@ impl Encoder {
         unsafe {
             self.transform.GetInputStreamInfo(self.input, &mut info)?;
         }
-        let sample = sample(nv12, time, duration, info.cbAlignment, info.cbSize)?;
+        let sample = if let Some(image) = gpu {
+            unsafe {
+                let buffer = MFCreateDXGISurfaceBuffer(
+                    &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D::IID,
+                    &image.texture,
+                    image.subresource,
+                    false,
+                )?;
+                buffer.SetCurrentLength(self.size[0] * self.size[1] * 3 / 2)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buffer)?;
+                sample.SetSampleTime(time)?;
+                sample.SetSampleDuration(duration)?;
+                sample
+            }
+        } else {
+            sample(
+                nv12.context("Missing encoder input")?,
+                time,
+                duration,
+                info.cbAlignment,
+                info.cbSize,
+            )?
+        };
         if self.index == 0 {
             unsafe {
                 sample.SetUINT32(&MFSampleExtension_Discontinuity, 1)?;
@@ -435,6 +517,7 @@ pub struct Decoder {
     output: u32,
     size: [u32; 2],
     device_manager: Option<IMFDXGIDeviceManager>,
+    gpu_output: Option<crate::gpu_video::DecoderOutput>,
     decoded: bool,
     pub backend: String,
     pub fallback: Option<String>,
@@ -472,34 +555,20 @@ impl Decoder {
             a.SetUINT32(&CODECAPI_AVDecVideoMaxCodedWidth, size[0])?;
             a.SetUINT32(&CODECAPI_AVDecVideoMaxCodedHeight, size[1])?;
         }
+        let mut gpu_output = None;
         let device_manager = if hardware {
             unsafe {
                 ensure!(
                     t.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE)? != 0,
                     "Decoder is not D3D11 aware"
                 );
-                let mut device = None;
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    None,
-                )?;
-                let device = device.context("D3D11 decoder device missing")?;
-                // The MFT uses its own worker threads. Protect the shared immediate
-                // context, even though this Decoder itself stays on one MTA thread.
-                let multithread: ID3D10Multithread = device.cast()?;
-                let _ = multithread.SetMultithreadProtected(true);
+                let device = crate::gpu_video::Device::new()?;
+                gpu_output = Some(crate::gpu_video::DecoderOutput::new(device.clone(), size)?);
                 let mut token = 0;
                 let mut manager = None;
                 MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
                 let manager = manager.context("DXGI device manager missing")?;
-                manager.ResetDevice(&device, token)?;
+                manager.ResetDevice(&device.raw, token)?;
                 t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
                 Some(manager)
             }
@@ -518,6 +587,7 @@ impl Decoder {
             output,
             size,
             device_manager,
+            gpu_output,
             decoded: false,
             backend: if hardware {
                 "d3d11: awaiting first decoded surface"
@@ -530,6 +600,64 @@ impl Decoder {
         })
     }
     pub fn decode(&mut self, encoded: &[u8], time: i64) -> Result<Vec<u8>> {
+        let out = self.next_sample(encoded, time)?;
+        self.read_sample(&out)
+    }
+    pub fn decode_image(
+        &mut self,
+        encoded: &[u8],
+        time: i64,
+        size: [u32; 2],
+        alpha: &crate::video_alpha::Alpha,
+    ) -> Result<crate::gpu_video::Pixels> {
+        ensure!(
+            size[0] > 0 && size[1] > 0 && size[0] <= self.size[0] && size[1] <= self.size[1],
+            "Invalid decoded image size"
+        );
+        alpha.validate(size)?;
+        let out = self.next_sample(encoded, time)?;
+        if let Some(gpu) = &self.gpu_output {
+            let result = (|| -> Result<crate::gpu_video::Image> {
+                let b = unsafe { out.GetBufferByIndex(0) }?;
+                let dxgi: IMFDXGIBuffer = b.cast()?;
+                let mut raw = std::ptr::null_mut();
+                unsafe {
+                    dxgi.GetResource(
+                        &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D::IID,
+                        &mut raw,
+                    )?;
+                }
+                ensure!(!raw.is_null(), "Missing decoded texture");
+                let texture =
+                    unsafe { windows::Win32::Graphics::Direct3D11::ID3D11Texture2D::from_raw(raw) };
+                gpu.restore(
+                    &texture,
+                    unsafe { dxgi.GetSubresourceIndex() }?,
+                    size,
+                    alpha,
+                )
+            })();
+            match result {
+                Ok(image) => {
+                    self.backend = "d3d11: GPU surface".into();
+                    return Ok(crate::gpu_video::Pixels::Gpu(image));
+                }
+                Err(error) => {
+                    self.fallback = Some(format!("GPU presentation conversion: {error:#}"));
+                    self.gpu_output = None;
+                }
+            }
+        }
+        let nv12 = self.read_sample(&out)?;
+        Ok(crate::gpu_video::Pixels::Cpu(from_nv12(
+            &nv12,
+            size[0],
+            size[1],
+            self.size,
+            alpha.full(size)?.as_deref(),
+        )?))
+    }
+    fn next_sample(&mut self, encoded: &[u8], time: i64) -> Result<IMFSample> {
         match self.decode_sample(encoded, time) {
             Ok(data) => {
                 self.decoded = true;
@@ -554,7 +682,7 @@ impl Decoder {
             Err(error) => Err(error),
         }
     }
-    fn decode_sample(&mut self, encoded: &[u8], time: i64) -> Result<Vec<u8>> {
+    fn decode_sample(&mut self, encoded: &[u8], time: i64) -> Result<IMFSample> {
         ensure!(
             !encoded.is_empty() && encoded.len() <= MAX_PACKET_BYTES,
             "Invalid coded sample length"
@@ -574,40 +702,7 @@ impl Decoder {
                         [(size >> 32) as u32, size as u32] == self.size,
                         "Unexpected H.264 output size"
                     );
-                    let buffer = unsafe { out.ConvertToContiguousBuffer() }?;
-                    self.backend = if self.device_manager.is_some()
-                        && buffer.cast::<IMFDXGIBuffer>().is_ok()
-                    {
-                        "d3d11: Microsoft H.264"
-                    } else {
-                        "software: Microsoft H.264"
-                    }
-                    .into();
-                    if let Ok(two) = buffer.cast::<IMF2DBuffer>() {
-                        let n = unsafe { two.GetContiguousLength() }? as usize;
-                        ensure!(
-                            n == self.size[0] as usize * self.size[1] as usize * 3 / 2,
-                            "Unexpected NV12 contiguous layout"
-                        );
-                        let mut data = vec![0; n];
-                        unsafe {
-                            two.ContiguousCopyTo(&mut data)?;
-                        }
-                        return Ok(data);
-                    }
-                    let data = bytes(&out)?;
-                    let stride = unsafe { ty.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-                        .unwrap_or(self.size[0]) as usize;
-                    let [w, h] = self.size.map(|x| x as usize);
-                    ensure!(
-                        stride >= w && stride <= 16384 && data.len() >= stride * h * 3 / 2,
-                        "NV12 output buffer layout invalid"
-                    );
-                    let mut packed = Vec::with_capacity(w * h * 3 / 2);
-                    for row in 0..h * 3 / 2 {
-                        packed.extend_from_slice(&data[row * stride..row * stride + w]);
-                    }
-                    return Ok(packed);
+                    return Ok(out);
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     select_nv12(&self.transform, self.output, self.size)?
@@ -620,6 +715,41 @@ impl Decoder {
             }
         }
         bail!("Too many H.264 format changes")
+    }
+    fn read_sample(&mut self, out: &IMFSample) -> Result<Vec<u8>> {
+        let ty = unsafe { self.transform.GetOutputCurrentType(self.output) }?;
+        let buffer = unsafe { out.ConvertToContiguousBuffer() }?;
+        self.backend = if self.device_manager.is_some() && buffer.cast::<IMFDXGIBuffer>().is_ok() {
+            "d3d11: Microsoft H.264"
+        } else {
+            "software: Microsoft H.264"
+        }
+        .into();
+        if let Ok(two) = buffer.cast::<IMF2DBuffer>() {
+            let n = unsafe { two.GetContiguousLength() }? as usize;
+            ensure!(
+                n == self.size[0] as usize * self.size[1] as usize * 3 / 2,
+                "Unexpected NV12 contiguous layout"
+            );
+            let mut data = vec![0; n];
+            unsafe {
+                two.ContiguousCopyTo(&mut data)?;
+            }
+            return Ok(data);
+        }
+        let data = bytes(out)?;
+        let stride =
+            unsafe { ty.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(self.size[0]) as usize;
+        let [w, h] = self.size.map(|x| x as usize);
+        ensure!(
+            stride >= w && stride <= 16384 && data.len() >= stride * h * 3 / 2,
+            "NV12 output buffer layout invalid"
+        );
+        let mut packed = Vec::with_capacity(w * h * 3 / 2);
+        for row in 0..h * 3 / 2 {
+            packed.extend_from_slice(&data[row * stride..row * stride + w]);
+        }
+        Ok(packed)
     }
 }
 impl Drop for Decoder {

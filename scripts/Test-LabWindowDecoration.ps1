@@ -15,7 +15,11 @@ $repo=Split-Path $PSScriptRoot
 $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $records=[Collections.Generic.List[object]]::new();$h=0
-function ReadState{Get-Content (Join-Path $Out 'client-status.json') -Raw|ConvertFrom-Json}
+function ReadState {
+ $f=[IO.File]::Open((Join-Path $Out 'client-status.json'),'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ $r=[IO.StreamReader]::new($f)
+ try{$r.ReadToEnd()|ConvertFrom-Json}finally{$r.Dispose()}
+}
 function WaitState([scriptblock]$condition){
  $w=[IO.FileSystemWatcher]::new($Out,'client-status.json');$w.EnableRaisingEvents=$true;$end=[DateTime]::UtcNow.AddSeconds(15)
  try {while($true){if(Test-Path (Join-Path $Out 'client-status.json')){$s=ReadState;if(& $condition $s){return $s}};$left=[int]($end-[DateTime]::UtcNow).TotalMilliseconds;if($left-le0){throw ('State deadline: '+($s|ConvertTo-Json -Depth 4 -Compress))};$null=$w.WaitForChanged([IO.WatcherChangeTypes]::All,$left)}}finally{$w.Dispose()}

@@ -1,6 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param([string]$OutDirectory='target/remote-idd-v11', [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SignThumbprint,
+ [ValidateRange(30,240)][int]$RefreshRate=120,
  [Parameter(Mandatory)][ValidatePattern('^S-1-5-21-\d+-\d+-\d+-\d+$')][string]$LabUserSid)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
@@ -13,6 +14,7 @@ $includes=@("$vc/include","$sdk/Include/10.0.26100.0/um","$sdk/Include/10.0.2610
 $libraries=@("$vc/lib/x64","$sdk/Lib/10.0.26100.0/um/x64","$sdk/Lib/10.0.26100.0/ucrt/x64","$wdk/Lib/wdf/umdf/x64/2.25","$wdk/Lib/10.0.26100.0/um/x64/iddcx/1.4")
 $compile=@('/nologo','/c','/std:c++17','/W4','/WX','/EHsc','/MT','/O2','/DUNICODE','/D_UNICODE','/DUMDF_DRIVER','/DUMDF_USING_NTSTATUS','/DUMDF_VERSION_MAJOR=2','/DUMDF_VERSION_MINOR=25','/DIDDCX_VERSION_MAJOR=1','/DIDDCX_VERSION_MINOR=4','/D_WIN32_WINNT=0x0A00')
 $compile+=@($includes|ForEach-Object {'/I'+$_})
+$compile+=('/DANYREMOTE_REFRESH_RATE='+$RefreshRate)
 & "$vc/bin/Hostx64/x64/cl.exe" @compile (Join-Path $repo 'drivers/remote-idd/Driver.cpp') "/Fo$out/Driver.obj"
 if($LASTEXITCODE -ne 0){throw 'Remote IDD compilation failed'}
 $link=@('/nologo','/DLL','/MACHINE:X64','/SUBSYSTEM:WINDOWS','/DYNAMICBASE','/NXCOMPAT',"/OUT:$out/AnyRemoteLabIdd.dll","$out/Driver.obj")

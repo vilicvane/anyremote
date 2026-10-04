@@ -28,7 +28,7 @@ fn fixture_frame(surface: Option<remote_wire::SurfaceKey>, width: u32, height: u
     response.geometry = Some(tests::geometry_for_test(1, 0, width, height));
     Arc::new(Frame {
         response,
-        bgra: vec![255; width as usize * height as usize * 4],
+        bgra: vec![255; width as usize * height as usize * 4].into(),
         received: Instant::now(),
         round_trip_ms: 0.0,
     })

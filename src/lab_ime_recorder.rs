@@ -69,7 +69,7 @@ pub(super) fn record_local_ime(
         };
         let frame = Arc::new(Frame {
             response,
-            bgra: vec![255; 800 * 500 * 4],
+            bgra: vec![255; 800 * 500 * 4].into(),
             received: Instant::now(),
             round_trip_ms: 0.0,
         });

@@ -6,7 +6,8 @@ param(
  [ValidateScript({$_ -eq 0 -or ($_ -ge 16 -and $_ -le 51)})][int]$VideoQp=18,
  [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000,
  [switch]$SoftwareDecode,
- [ValidateRange(1,4)][int]$VideoInFlight=2
+ [ValidateRange(1,4)][int]$VideoInFlight=2,
+ [ValidateRange(60,3600)][int]$ObservationFrames=600
 )
 # Run against Start-LabAudioDemo -AnimateVideo. All host actions stay on an
 # inactive desktop; never uses host SendInput, SwitchDesktop, or pacing sleeps.
@@ -28,7 +29,7 @@ foreach($codec in $Codecs){
  $h=0
  function WaitState([scriptblock]$condition){
   $watch=[IO.FileSystemWatcher]::new($dir);$watch.EnableRaisingEvents=$true
-  $deadline=[DateTime]::UtcNow.AddSeconds(30)
+  $deadline=[DateTime]::UtcNow.AddSeconds([Math]::Max(30,$ObservationFrames/10+20))
   try{while($true){
    if(Test-Path "$dir/client-status.json"){
     try {
@@ -55,7 +56,7 @@ foreach($codec in $Codecs){
    $null=[IsolatedViewer]::ResizeOn($viewer.Name,$viewer.Pid,$h,$width,$height)
    $ready=WaitState {param($s) $s.viewport_ready -and $s.viewport.physical_width-eq$size[0] -and $s.viewport.physical_height-eq$size[1] -and $s.geometry.applied_viewport_request_generation-ge$s.viewport.request_generation}
    $first=$ready.video
-   $end=WaitState {param($s) $s.video.frames-ge($first.frames+60)}
+   $end=WaitState {param($s) $s.video.frames-ge($first.frames+$ObservationFrames)}
    $last=$end.video
    if($last.frame.codec-ne$codec -or $last.fallback){throw 'Video codec fell back'}
    if($codec-eq'h264'-and$SoftwareDecode-and$last.frame.decoder_backend-notlike'software:*'){throw 'Software decoder override was ignored'}

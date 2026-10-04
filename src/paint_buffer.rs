@@ -36,6 +36,17 @@ impl LayeredBuffer {
             }
         }
     }
+    pub fn fill_rows(&mut self, pixel: [u8; 4], start: i32) {
+        unsafe {
+            let _ = GdiFlush();
+            let offset = start.clamp(0, self.size[1]) as usize * self.size[0] as usize * 4;
+            let n = self.size[0] as usize * self.size[1] as usize * 4;
+            let bytes = std::slice::from_raw_parts_mut(self.pixels.add(offset), n - offset);
+            for p in bytes.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&pixel);
+            }
+        }
+    }
     /// Copy a complete premultiplied image into a physical client rectangle.
     /// Coordinates are half-open; an exact-size copy retains every edge pixel.
     pub fn image(&mut self, bgra: &[u8], source: [u32; 2], rect: [i32; 4]) -> Result<()> {

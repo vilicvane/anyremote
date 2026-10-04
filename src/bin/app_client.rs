@@ -174,7 +174,7 @@ fn parse_guid(value: &str) -> Result<GUID> {
 
 struct Frame {
     response: Response,
-    bgra: Vec<u8>,
+    bgra: anyremote_probe::gpu_video::Pixels,
     received: Instant,
     round_trip_ms: f64,
 }
@@ -277,7 +277,7 @@ impl Connection {
             );
             let frame = Frame {
                 response,
-                bgra,
+                bgra: bgra.into(),
                 received: Instant::now(),
                 round_trip_ms: started.elapsed().as_secs_f64() * 1000.0,
             };
@@ -1088,7 +1088,9 @@ impl Telemetry {
                         );
                         // Raw diagnostic pixels avoid PNG compression delaying
                         // subsequent evidence. The offline reporter may encode PNG.
-                        let saved = fs::write(out.join(&name), &frame.bgra);
+                        let saved = frame.bgra.read().and_then(|pixels| {
+                            fs::write(out.join(&name), &pixels).map_err(Into::into)
+                        });
                         match saved {
                             Ok(()) => {
                                 record.value["image"] = json!(name);
@@ -1156,14 +1158,22 @@ impl Telemetry {
             let h = frame.response.height as usize;
             record.value["width"] = json!(w);
             record.value["height"] = json!(h);
-            if w >= 17 && h >= 17 && frame.bgra.len() == w * h * 4 {
+            if w >= 17
+                && h >= 17
+                && frame.bgra.len() == w * h * 4
+                && let Ok(sampled) = frame.bgra.region(
+                    [w as u32, h as u32],
+                    [(w / 2 - 8) as u32, (h / 2 - 8) as u32],
+                    [17, 17],
+                )
+            {
                 let mut points = Vec::with_capacity(9);
                 for dy in [-8isize, 0, 8] {
                     for dx in [-8isize, 0, 8] {
                         let x = (w / 2).checked_add_signed(dx).unwrap();
                         let y = (h / 2).checked_add_signed(dy).unwrap();
-                        let at = (y * w + x) * 4;
-                        points.push(json!({"x":x,"y":y,"bgra":&frame.bgra[at..at + 4]}));
+                        let at = ((dy + 8) as usize * 17 + (dx + 8) as usize) * 4;
+                        points.push(json!({"x":x,"y":y,"bgra":&sampled[at..at+4]}));
                     }
                 }
                 record.value["pixel_samples"] = json!(points);
@@ -1288,6 +1298,7 @@ fn worker(
             mode: args.video_codec,
             bitrate: args.video_bitrate,
             software: args.software_video,
+            diagnostic_pixels: args.diagnostic_pixel_samples,
         };
         let mut stream = Connection::connect_session(&args, Some(nonce.clone()), video)?.stream;
         let mut accepted = [0];
@@ -3281,7 +3292,10 @@ unsafe fn paint_layered(hwnd: HWND, ui: &Ui, size: [i32; 2]) -> Result<()> {
         *buffer = Some(paint_buffer::LayeredBuffer::new(size)?);
     }
     let buffer = buffer.as_mut().unwrap();
-    buffer.update(&frame.bgra, [frame.response.width, frame.response.height])?;
+    buffer.update(
+        &frame.bgra.read()?,
+        [frame.response.width, frame.response.height],
+    )?;
     if ui.composing.get()
         && !ui.remote_ime.borrow().remote
         && !ui.preedit.borrow().text.is_empty()
@@ -3349,7 +3363,6 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             }
         }
         let pixels = buffer.as_mut().unwrap();
-        pixels.fill([0x23, 0x1b, 0x18, 255]);
         let dc = pixels.dc;
         let (frame, summary, message, connected, snapshot, video_label) = {
             let state = ui.shared.lock().unwrap();
@@ -3369,6 +3382,17 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 state.video_label.clone(),
             )
         };
+        let gpu_paint = frame
+            .as_ref()
+            .is_some_and(|f| matches!(f.bgra, anyremote_probe::gpu_video::Pixels::Gpu(_)))
+            && !(ui.composing.get()
+                && !ui.remote_ime.borrow().remote
+                && !ui.preedit.borrow().text.is_empty());
+        if gpu_paint {
+            pixels.fill_rows([0x23, 0x1b, 0x18, 255], rect.bottom - ui.strip_height());
+        } else {
+            pixels.fill([0x23, 0x1b, 0x18, 255]);
+        }
         let painted_frame = frame.clone();
         if let Some(frame) = frame
             && let Some(view) = ui.image_view(
@@ -3378,12 +3402,17 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 frame.response.height,
             )
         {
-            if let Err(e) = pixels.image(
-                &frame.bgra,
-                [frame.response.width, frame.response.height],
-                [view.x, view.y, view.width, view.height],
-            ) {
-                ui.shared.lock().unwrap().message = format!("Image placement: {e:#}");
+            if !gpu_paint {
+                let result = frame.bgra.read().and_then(|bytes| {
+                    pixels.image(
+                        &bytes,
+                        [frame.response.width, frame.response.height],
+                        [view.x, view.y, view.width, view.height],
+                    )
+                });
+                if let Err(e) = result {
+                    ui.shared.lock().unwrap().message = format!("Image placement: {e:#}");
+                }
             }
             if ui.composing.get()
                 && !ui.remote_ime.borrow().remote
@@ -3503,6 +3532,34 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
         pixels.opaque([0, rect.bottom - ui.strip_height(), rect.right, rect.bottom]);
         let copied = (|| -> Result<()> {
             let mut compositor = ui.compositor.borrow_mut();
+            if gpu_paint
+                && let Some(frame) = &painted_frame
+                && let anyremote_probe::gpu_video::Pixels::Gpu(image) = &frame.bgra
+                && let Some(view) = ui.image_view(
+                    rect.right,
+                    rect.bottom,
+                    frame.response.width,
+                    frame.response.height,
+                )
+            {
+                if compositor.as_ref().is_none_or(|c| !c.uses(image)) {
+                    *compositor = None;
+                    *compositor = Some(client_compositor::Compositor::with_device(
+                        hwnd,
+                        pixels.size,
+                        image.device.clone(),
+                    )?);
+                }
+                let strip_y = (rect.bottom - ui.strip_height()).max(0);
+                let offset = strip_y as usize * rect.right as usize * 4;
+                return compositor.as_mut().unwrap().present_gpu(
+                    image,
+                    pixels.size,
+                    [view.x, view.y, view.width, view.height],
+                    strip_y,
+                    &pixels.pixels()[offset..],
+                );
+            }
             if compositor.is_none() {
                 *compositor = Some(client_compositor::Compositor::new(hwnd, pixels.size)?);
             }
@@ -4832,12 +4889,13 @@ fn viewer(args: Arguments) -> Result<()> {
 }
 
 fn marker(frame: &Frame, y: u32) -> Option<u32> {
+    let bytes = frame.bgra.read().ok()?;
     let pixel = |x: u32, y: u32| -> Option<&[u8]> {
         if x >= frame.response.width || y >= frame.response.height {
             return None;
         }
         let at = (y as usize * frame.response.width as usize + x as usize) * 4;
-        frame.bgra.get(at..at + 3)
+        bytes.get(at..at + 3)
     };
     let sync = pixel(296, y + 8)?;
     if !(sync[0] > 220 && sync[1] < 35 && sync[2] > 220) {
@@ -4857,7 +4915,7 @@ fn marker(frame: &Frame, y: u32) -> Option<u32> {
 }
 
 fn save_png(path: &Path, frame: &Frame) -> Result<()> {
-    let mut rgba = frame.bgra.clone();
+    let mut rgba = frame.bgra.read()?.into_owned();
     for p in rgba.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
         p[3] = 255;
@@ -5850,7 +5908,7 @@ mod tests {
         response.geometry = Some(geometry);
         Frame {
             response,
-            bgra: vec![],
+            bgra: vec![].into(),
             received: Instant::now(),
             round_trip_ms: 0.0,
         }
@@ -6258,7 +6316,7 @@ mod tests {
             connected: true,
             frame: Some(Arc::new(Frame {
                 response,
-                bgra: vec![0; 4],
+                bgra: vec![0; 4].into(),
                 received: Instant::now() - Duration::from_secs(3600),
                 round_trip_ms: 0.0,
             })),
@@ -6414,7 +6472,7 @@ mod tests {
         response.height = 1;
         let frame = Arc::new(Frame {
             response,
-            bgra: vec![1, 2, 3, 4],
+            bgra: vec![1, 2, 3, 4].into(),
             received: Instant::now(),
             round_trip_ms: 0.0,
         });

@@ -33,7 +33,11 @@ $Out=(New-Item -ItemType Directory $Out).FullName
 $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'\client" --frameless'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0;$capture=$null;$results=[Collections.Generic.List[object]]::new()
-function State { Get-Content "$Out/client/client-status.json" -Raw|ConvertFrom-Json }
+function State {
+ $f=[IO.File]::Open("$Out/client/client-status.json",'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ $r=[IO.StreamReader]::new($f)
+ try{$r.ReadToEnd()|ConvertFrom-Json}finally{$r.Dispose()}
+}
 function WaitReady {
  $w=[IO.FileSystemWatcher]::new($Out);$w.IncludeSubdirectories=$true;$w.EnableRaisingEvents=$true;$deadline=[DateTime]::UtcNow.AddSeconds(20)
  try { while($true){

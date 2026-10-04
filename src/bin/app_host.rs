@@ -287,6 +287,12 @@ impl Target {
         if x == 0 && y == 0 && width == frame.width && height == frame.height {
             return Ok(frame);
         }
+        if let Some(image) = frame.gpu.take() {
+            frame.gpu = Some(image.crop([x, y], [width, height])?);
+            frame.width = width;
+            frame.height = height;
+            return Ok(frame);
+        }
         let stride = frame.width as usize * 4;
         let row = width as usize * 4;
         // The frame already owns writable storage. Compact its rows in place
@@ -302,6 +308,7 @@ impl Target {
             width,
             height,
             bgra: frame.bgra,
+            gpu: None,
             timestamp_100ns: frame.timestamp_100ns,
         })
     }
@@ -1652,7 +1659,7 @@ impl CapturePump {
                             host_wake.notify(CONTEXT);
                             return Ok(None);
                         }
-                        let Some(frame) = capture.try_latest_frame()? else {
+                        let Some(frame) = capture.try_latest_image(!full_window)? else {
                             return Ok(None);
                         };
                         let crop_started = Instant::now();
@@ -1838,7 +1845,12 @@ impl Host {
                     match captured.frame {
                         Ok(frame) => {
                             self.frame_id += 1;
-                            (frame.width, frame.height, frame.timestamp_100ns, frame.bgra)
+                            (
+                                frame.width,
+                                frame.height,
+                                frame.timestamp_100ns,
+                                frame.into_pixels(),
+                            )
                         }
                         Err(error) => {
                             log(
@@ -1846,11 +1858,11 @@ impl Host {
                                 "auxiliary_capture_error",
                                 json!({"key":entry.info.key,"error":error}),
                             )?;
-                            (0, 0, 0, vec![])
+                            (0, 0, 0, Default::default())
                         }
                     }
                 }
-                None => (0, 0, 0, vec![]),
+                None => (0, 0, 0, Default::default()),
             };
             timing.queued_us = elapsed_us(self.origin);
             let mut geometry = entry.geometry.info.clone();
@@ -2282,7 +2294,7 @@ impl Host {
                     let ack = self.process_request(received, &mut placement, &capture)?;
                     io.outbox.push(Outbound {
                         response: ack,
-                        pixels: vec![],
+                        pixels: Default::default(),
                     })?;
                     self.requests += 1;
                     inputs_processed |= had_events;
@@ -3110,7 +3122,7 @@ impl Host {
         };
         outbox.push(Outbound {
             response,
-            pixels: frame.map_or_else(Vec::new, |frame| frame.bgra),
+            pixels: frame.map_or_else(Default::default, |frame| frame.into_pixels()),
         })
     }
 }

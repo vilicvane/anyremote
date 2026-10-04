@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v21";
+const PROTOCOL: &str = "anyremote-app-demo-v22";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -790,7 +790,7 @@ pub fn write_video_response(
     codec: &mut anyremote_probe::video_wire::Writer,
     writer: &mut impl Write,
     response: &Response,
-    bgra: &[u8],
+    bgra: &anyremote_probe::gpu_video::Pixels,
     compress: bool,
 ) -> anyhow::Result<anyremote_probe::video_wire::Stats> {
     anyhow::ensure!(
@@ -798,17 +798,21 @@ pub fn write_video_response(
         "Invalid video response size"
     );
     write_json(writer, response, MAX_JSON_BYTES)?;
-    let stats = codec.write(writer, video_image(response), bgra, compress)?;
+    let stats = codec.write_pixels(writer, video_image(response), bgra, compress)?;
     writer.flush()?;
     Ok(stats)
 }
 pub fn read_video_response(
     codec: &mut anyremote_probe::video_wire::Reader,
     reader: &mut impl Read,
-) -> anyhow::Result<(Response, Vec<u8>, anyremote_probe::video_wire::Stats)> {
+) -> anyhow::Result<(
+    Response,
+    anyremote_probe::gpu_video::Pixels,
+    anyremote_probe::video_wire::Stats,
+)> {
     let response: Response = read_json(reader, MAX_JSON_BYTES)?;
     frame_size(&response)?;
-    let (pixels, stats) = codec.read(reader, video_image(&response))?;
+    let (pixels, stats) = codec.read_pixels(reader, video_image(&response))?;
     Ok((response, pixels, stats))
 }
 

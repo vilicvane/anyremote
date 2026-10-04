@@ -1,6 +1,8 @@
 //! Premultiplied client pixels composed by DWM, underneath its native frame.
 //! No presentation timer: each invalidation uploads one complete current image.
 use anyhow::{Context, Result};
+use anyremote_probe::gpu_video::{Device, Image, Renderer};
+use std::sync::Arc;
 use windows::{
     Win32::{
         Foundation::{HMODULE, HWND},
@@ -16,6 +18,8 @@ use windows::{
 
 pub struct Compositor {
     context: ID3D11DeviceContext,
+    gpu: Arc<Device>,
+    renderer: Renderer,
     swap: IDXGISwapChain1,
     // Retain the tree for the entire HWND lifetime.
     _device: IDCompositionDevice,
@@ -48,7 +52,14 @@ impl Compositor {
                     .context("create composition device")?;
             }
             let device = device.context("missing composition device")?;
-            let context = context.context("missing composition context")?;
+            let _context = context.context("missing composition context")?;
+            Self::with_device(hwnd, size, Device::from_raw(device)?)
+        }
+    }
+    pub fn with_device(hwnd: HWND, size: [i32; 2], gpu: Arc<Device>) -> Result<Self> {
+        unsafe {
+            let device = &gpu.raw;
+            let context = gpu.context.clone();
             let dxgi: IDXGIDevice = device.cast()?;
             dxgi.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
@@ -67,7 +78,7 @@ impl Compositor {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForComposition(&device, &desc, None)?;
+            let swap = factory.CreateSwapChainForComposition(device, &desc, None)?;
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
@@ -76,6 +87,8 @@ impl Compositor {
             composition.Commit()?;
             Ok(Self {
                 context,
+                renderer: Renderer::new(gpu.clone(), COMPOSITE)?,
+                gpu,
                 swap,
                 _device: composition,
                 _target: target,
@@ -84,12 +97,92 @@ impl Compositor {
             })
         }
     }
+    pub fn uses(&self, image: &Image) -> bool {
+        self.gpu.raw == image.device.raw
+    }
+    pub fn present_gpu(
+        &mut self,
+        image: &Image,
+        size: [i32; 2],
+        view: [i32; 4],
+        strip_y: i32,
+        status: &[u8],
+    ) -> Result<()> {
+        let _buffer = self.compose_gpu(image, size, view, strip_y, status)?;
+        unsafe {
+            self.swap
+                .Present(0, DXGI_PRESENT(0))
+                .ok()
+                .context("present GPU client image")?;
+        }
+        Ok(())
+    }
+    fn compose_gpu(
+        &mut self,
+        image: &Image,
+        size: [i32; 2],
+        view: [i32; 4],
+        strip_y: i32,
+        status: &[u8],
+    ) -> Result<ID3D11Texture2D> {
+        anyhow::ensure!(
+            self.uses(image)
+                && size[0] > 0
+                && size[1] > 0
+                && strip_y >= 0
+                && strip_y < size[1]
+                && view[0] >= 0
+                && view[1] >= 0
+                && view[2] > 0
+                && view[3] > 0
+                && i64::from(view[0]) + i64::from(view[2]) <= i64::from(size[0])
+                && i64::from(view[1]) + i64::from(view[3]) <= i64::from(size[1]),
+            "Invalid GPU composition"
+        );
+        let _guard = self.gpu.lock();
+        unsafe {
+            if size != self.size {
+                self.swap.ResizeBuffers(
+                    0,
+                    size[0] as u32,
+                    size[1] as u32,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+                self.size = size;
+            }
+            let strip = self.gpu.upload(
+                status,
+                [size[0] as u32, (size[1] - strip_y) as u32],
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                size[0] as u32 * 4,
+            )?;
+            let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            self.renderer.draw(
+                &[image.clone(), strip],
+                std::slice::from_ref(&buffer),
+                size.map(|v| v as u32),
+                [
+                    view[0] as u32,
+                    view[1] as u32,
+                    view[2] as u32,
+                    view[3] as u32,
+                    image.size[0],
+                    image.size[1],
+                    strip_y as u32,
+                    image.origin[0] | image.origin[1] << 16,
+                ],
+            )?;
+            Ok(buffer)
+        }
+    }
     fn upload(&mut self, pixels: &[u8], size: [i32; 2]) -> Result<ID3D11Texture2D> {
         anyhow::ensure!(size[0] > 0 && size[1] > 0, "empty composition image");
         anyhow::ensure!(
             pixels.len() == size[0] as usize * size[1] as usize * 4,
             "composition byte count differs from dimensions"
         );
+        let _guard = self.gpu.lock();
         unsafe {
             if size != self.size {
                 self.swap.ResizeBuffers(
@@ -133,10 +226,98 @@ pub fn device_lost(error: &anyhow::Error) -> bool {
         .any(|e| e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET)
 }
 
+const COMPOSITE: &str = r#"
+Texture2D<float4> image:register(t0); Texture2D<float4> status:register(t1);
+cbuffer Params:register(b0){uint4 view;uint4 source;};
+float4 main(float4 pos:SV_Position):SV_Target {
+ uint2 p=uint2(pos.xy);
+ if(p.y>=source.z)return status.Load(int3(p.x,p.y-source.z,0));
+ if(all(p>=view.xy)&&all(p<view.xy+view.zw)) {
+  uint2 origin=uint2(source.w&65535,source.w>>16);
+  uint2 q=origin+(p-view.xy)*source.xy/view.zw;
+  return image.Load(int3(q,0));
+ }
+ return float4(24.0/255,27.0/255,35.0/255,1);
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+    #[test]
+    fn gpu_image_crop_alpha_status_and_resize_retain_every_pixel() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!("Hidden GPU composition"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                80,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let mut c = Compositor::new(hwnd, [3, 3]).unwrap();
+                let source: Vec<u8> = (0..16)
+                    .flat_map(|i| [i * 3, i * 2, i, if i % 2 == 0 { 128 } else { 255 }])
+                    .collect();
+                let uploaded = c
+                    .gpu
+                    .upload(&source, [4, 4], DXGI_FORMAT_B8G8R8A8_UNORM, 16)
+                    .unwrap();
+                assert!(
+                    c.gpu
+                        .upload(&source, [4, 16], DXGI_FORMAT_B8G8R8A8_UNORM, 4)
+                        .is_err()
+                );
+                assert!(uploaded.crop([3, 3], [2, 2]).is_err());
+                let image = uploaded.crop([1, 1], [2, 2]).unwrap();
+                for scale in [1, 2, 1] {
+                    let size = [2 * scale, 2 * scale + 1];
+                    let status = [19u8, 23, 29, 255].repeat(size[0] as usize);
+                    let rendered = c
+                        .compose_gpu(
+                            &image,
+                            size,
+                            [0, 0, 2 * scale, 2 * scale],
+                            2 * scale,
+                            &status,
+                        )
+                        .unwrap();
+                    let owned =
+                        Image::copy_from(c.gpu.clone(), &rendered, 0, size.map(|n| n as u32))
+                            .unwrap();
+                    let actual = owned.read().unwrap();
+                    for y in 0..2 * scale {
+                        for x in 0..2 * scale {
+                            let a = ((y * size[0] + x) * 4) as usize;
+                            let b = (((y / scale + 1) * 4 + x / scale + 1) * 4) as usize;
+                            assert_eq!(&actual[a..a + 4], &source[b..b + 4]);
+                        }
+                    }
+                    assert_eq!(&actual[actual.len() - status.len()..], &status);
+                    drop(rendered);
+                    c.present_gpu(
+                        &image,
+                        size,
+                        [0, 0, 2 * scale, 2 * scale],
+                        2 * scale,
+                        &status,
+                    )
+                    .unwrap();
+                }
+            });
+            DestroyWindow(hwnd).unwrap();
+            result.unwrap();
+        }
+    }
     #[test]
     fn native_composition_upload_keeps_alpha_edges_and_resizes() {
         unsafe {

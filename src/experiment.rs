@@ -769,6 +769,7 @@ mod tests {
     fn uniform_frames_cannot_confirm_input() {
         for fill in [0, 255] {
             let frame = CapturedFrame {
+                gpu: None,
                 width: 600,
                 height: 180,
                 bgra: vec![fill; 600 * 180 * 4],
@@ -782,6 +783,7 @@ mod tests {
     fn marker_requires_both_sync_and_inverse_bits() {
         for value in [0u32, 1, 0x13579BDF, u32::MAX] {
             let mut frame = CapturedFrame {
+                gpu: None,
                 width: 600,
                 height: 180,
                 bgra: vec![0; 600 * 180 * 4],

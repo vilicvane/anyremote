@@ -16,7 +16,7 @@ use std::{
 
 pub struct Outbound {
     pub response: Response,
-    pub pixels: Vec<u8>,
+    pub pixels: anyremote_probe::gpu_video::Pixels,
 }
 struct QueueState {
     acknowledgements: VecDeque<Outbound>,
@@ -329,7 +329,7 @@ mod tests {
                 caret: None,
                 text_style: None,
             },
-            pixels: if pixels { vec![seq as u8; 4] } else { vec![] },
+            pixels: (if pixels { vec![seq as u8; 4] } else { vec![] }).into(),
         }
     }
     fn surface(id: u64, generation: u64) -> crate::remote_wire::SurfaceInfo {
@@ -364,8 +364,14 @@ mod tests {
         metadata.response.scene_revision = 1;
         metadata.response.surfaces = vec![menu.clone()];
         queue.push(metadata).unwrap();
-        assert_eq!(queue.take().unwrap().pixels, vec![1; 4]);
-        assert_eq!(queue.take().unwrap().pixels, vec![2; 4]);
+        assert_eq!(
+            queue.take().unwrap().pixels.read().unwrap().as_ref(),
+            vec![1; 4]
+        );
+        assert_eq!(
+            queue.take().unwrap().pixels.read().unwrap().as_ref(),
+            vec![2; 4]
+        );
         let mut old = item(ResponseKind::Update, 4, true);
         old.response.scene_revision = 1;
         old.response.surfaces = vec![menu.clone()];
@@ -401,7 +407,10 @@ mod tests {
         assert!(queue.push(item(ResponseKind::Ack, 3, false)).is_err());
         assert_eq!(queue.take().unwrap().response.seq, 1);
         assert_eq!(queue.take().unwrap().response.seq, 2);
-        assert_eq!(queue.take().unwrap().pixels, vec![50; 4]);
+        assert_eq!(
+            queue.take().unwrap().pixels.read().unwrap().as_ref(),
+            vec![50; 4]
+        );
         queue.close();
         assert!(queue.take().is_none());
     }
@@ -413,7 +422,7 @@ mod tests {
         let merged = queue.take().unwrap();
         assert_eq!(merged.response.seq, 2);
         assert_eq!(merged.response.frame_id, 1);
-        assert_eq!(merged.pixels, vec![1; 4]);
+        assert_eq!(merged.pixels.read().unwrap().as_ref(), vec![1; 4]);
         queue.push(item(ResponseKind::Update, 3, true)).unwrap();
         let mut paused = item(ResponseKind::Update, 4, false);
         paused.response.status = "capture paused: locked".into();
@@ -472,7 +481,7 @@ mod tests {
         });
         queue.push(metadata).unwrap();
         let update = queue.take().unwrap();
-        assert_eq!(update.pixels, vec![3; 4]);
+        assert_eq!(update.pixels.read().unwrap().as_ref(), vec![3; 4]);
         assert_eq!(update.response.geometry.unwrap().generation, 2);
     }
 }

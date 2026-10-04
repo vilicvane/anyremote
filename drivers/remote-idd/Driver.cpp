@@ -20,6 +20,11 @@
 
 using Microsoft::WRL::ComPtr;
 static constexpr UINT Width = 3840, Height = 2160;
+#ifndef ANYREMOTE_REFRESH_RATE
+#define ANYREMOTE_REFRESH_RATE 120
+#endif
+static constexpr UINT RefreshRate = ANYREMOTE_REFRESH_RATE;
+static_assert(RefreshRate >= 30 && RefreshRate <= 240, "Invalid lab refresh rate");
 // Shared with src/remote_display.rs. Only the fixed lab account can open it,
 // and requests must originate from the session owning this remote device.
 static const GUID ControlInterface = {0x6728b82e,0x105e,0x4fa7,{0xb6,0x94,0x24,0x9d,0xd4,0x8b,0xf1,0x20}};
@@ -151,8 +156,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MonitorContext, MonitorData);
 
 static void Signal(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& s, bool monitor) {
     s.totalSize = s.activeSize = {Width, Height};
-    s.vSyncFreq = {60, 1}; s.hSyncFreq = {60 * Height, 1};
-    s.pixelRate = (UINT64)Width * Height * 60;
+    s.vSyncFreq = {RefreshRate, 1}; s.hSyncFreq = {RefreshRate * Height, 1};
+    s.pixelRate = (UINT64)Width * Height * RefreshRate;
     s.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
     s.AdditionalSignalInfo.videoStandard = 255;
     s.AdditionalSignalInfo.vSyncFreqDivider = monitor ? 0 : 1;
@@ -200,7 +205,7 @@ static NTSTATUS Commit(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES* in) {
 static NTSTATUS Configure(IDDCX_ADAPTER adapter, IDDCX_MONITOR monitor, UINT scale) {
     IDDCX_DISPLAYCONFIGPATH path{}; path.Size = sizeof(path); path.MonitorObject = monitor;
     path.Resolution = {Width, Height}; path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-    path.RefreshRate = {60, 1}; path.VSyncFreqDivider = 1; path.MonitorScaleFactor = scale;
+    path.RefreshRate = {RefreshRate, 1}; path.VSyncFreqDivider = 1; path.MonitorScaleFactor = scale;
     IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE config{}; config.PathCount = 1; config.pPaths = &path;
     NTSTATUS status = IddCxAdapterDisplayConfigUpdate(adapter, &config);
     Log("Adapter.ScaleRequested", scale); Log("Adapter.DisplayConfig", status);

@@ -1,5 +1,7 @@
 //! A connection owns one H.264 reference chain for its main window. Auxiliary
 //! surfaces remain independent lossless blocks. Coalesce images BEFORE encoding.
+use crate::gpu_video::{EncoderInput, Pixels};
+use crate::video_alpha::{Alpha, MAX_TILES, TILE_BYTES};
 use crate::{
     frame_codec,
     frame_limits::MAX_FRAME_BYTES,
@@ -27,6 +29,7 @@ pub struct Config {
     pub software: bool,
     pub qp: u8,
     pub max_in_flight: u8,
+    pub diagnostic_pixels: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -36,6 +39,7 @@ impl Default for Config {
             software: false,
             qp: 18,
             max_in_flight: 0,
+            diagnostic_pixels: false,
         }
     }
 }
@@ -86,7 +90,10 @@ struct Header {
     backend: String,
     time: i64,
     alpha_bytes: u32,
+    alpha_layout: u8,
+    alpha_raw_bytes: u32,
     encode_us: u64,
+    source_center_bgra: Option<[u8; 4]>,
 }
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Stats {
@@ -103,12 +110,16 @@ pub struct Stats {
     pub generation: u64,
     pub index: u64,
     pub alpha_bytes: usize,
+    pub alpha_layout: u8,
+    pub alpha_raw_bytes: usize,
     pub compressed: bool,
     pub fallback: Option<String>,
+    pub source_center_bgra: Option<[u8; 4]>,
 }
 pub struct Writer {
     config: Config,
     encoder: Option<Encoder>,
+    gpu_input: Option<EncoderInput>,
     key: Option<(u32, u32, u64)>,
     failed: Option<String>,
     generation: u64,
@@ -120,6 +131,7 @@ impl Writer {
         Ok(Self {
             config,
             encoder: None,
+            gpu_input: None,
             key: None,
             failed: None,
             generation: 0,
@@ -133,16 +145,26 @@ impl Writer {
         pixels: &[u8],
         compress: bool,
     ) -> Result<Stats> {
+        self.write_pixels(out, image, &Pixels::Cpu(pixels.to_vec()), compress)
+    }
+    pub fn write_pixels(
+        &mut self,
+        out: &mut impl Write,
+        image: Image,
+        pixels: &Pixels,
+        compress: bool,
+    ) -> Result<Stats> {
         ensure!(pixels.len() == image.bytes()?, "Image byte count differs");
         if !image.main || pixels.is_empty() || self.config.mode == Mode::Lz4 || !compress {
             if image.main && !pixels.is_empty() {
                 self.encoder = None;
                 self.key = None;
             }
-            return self.lossless(out, pixels, compress);
+            return self.lossless(out, &pixels.read()?, compress);
         }
         if self.key != Some(image.key()) {
             self.encoder = None;
+            self.gpu_input = None;
             self.failed = None;
             self.key = Some(image.key());
             self.index = 0;
@@ -151,6 +173,21 @@ impl Writer {
                 .checked_add(1)
                 .context("Video generation exhausted")?;
             match video_codec::coded_size(image.width, image.height).and_then(|s| {
+                if !self.config.software
+                    && let Pixels::Gpu(gpu) = pixels
+                {
+                    match (|| -> Result<Encoder> {
+                        let device = gpu.device.clone();
+                        let prepare = EncoderInput::new(device.clone(), s)?;
+                        let encoder =
+                            Encoder::with_gpu(s, self.config.bitrate, self.config.qp, device)?;
+                        self.gpu_input = Some(prepare);
+                        Ok(encoder)
+                    })() {
+                        Ok(e) => return Ok(e),
+                        Err(e) => self.failed = Some(format!("GPU input: {e:#}")),
+                    }
+                }
                 Encoder::with_quality(
                     s,
                     self.config.bitrate,
@@ -163,25 +200,41 @@ impl Writer {
             }
         }
         if self.encoder.is_none() {
-            return self.lossless(out, pixels, compress);
+            return self.lossless(out, &pixels.read()?, compress);
         }
         let result = (|| -> Result<(Vec<u8>, Header)> {
-            let began = Instant::now();
-            let enc = self.encoder.as_mut().unwrap();
-            let nv12 = video_codec::to_nv12(pixels, image.width, image.height, enc.size)?;
-            let coded = enc.encode(&nv12, image.timestamp)?;
-            let alpha = if pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
-                lz4_flex::block::compress(
-                    &pixels
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|p| p[3])
-                        .collect::<Vec<_>>(),
+            // Explicit pixel-oracle mode only; normal streaming never reads
+            // color pixels back to the CPU.
+            let source_center_bgra = if self.config.diagnostic_pixels {
+                Some(
+                    pixels
+                        .region(
+                            [image.width, image.height],
+                            [image.width / 2, image.height / 2],
+                            [1, 1],
+                        )?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("Invalid diagnostic pixel"))?,
                 )
             } else {
-                vec![]
+                None
             };
+            let began = Instant::now();
+            let enc = self.encoder.as_mut().unwrap();
+            let (coded, alpha) =
+                if let (Some(prepare), Pixels::Gpu(gpu)) = (&self.gpu_input, pixels) {
+                    let (nv12, alpha) = prepare.prepare(gpu)?;
+                    (enc.encode_gpu(&nv12, image.timestamp)?, alpha)
+                } else {
+                    let cpu = pixels.read()?;
+                    let nv12 = video_codec::to_nv12(&cpu, image.width, image.height, enc.size)?;
+                    (
+                        enc.encode(&nv12, image.timestamp)?,
+                        Alpha::Full(cpu.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
+                    )
+                };
+            let (alpha_layout, alpha_raw_bytes, alpha) =
+                alpha.encode([image.width, image.height])?;
             self.index = self
                 .index
                 .checked_add(1)
@@ -196,7 +249,10 @@ impl Writer {
                 backend: enc.backend.clone(),
                 time: image.timestamp,
                 alpha_bytes: alpha.len() as u32,
+                alpha_layout,
+                alpha_raw_bytes,
                 encode_us: began.elapsed().as_micros() as u64,
+                source_center_bgra,
             };
             let meta = serde_json::to_vec(&header)?;
             ensure!(meta.len() <= 2048, "Video header too large");
@@ -216,6 +272,7 @@ impl Writer {
                     .as_ref()
                     .is_some_and(|e| e.backend.starts_with("hardware:"));
                 self.encoder = None;
+                self.gpu_input = None;
                 // A hardware failure may occur after successful negotiation.
                 // Restart from an IDR in software before falling back to LZ4.
                 if hardware
@@ -230,9 +287,9 @@ impl Writer {
                         .checked_add(1)
                         .context("Video generation exhausted")?;
                     self.index = 0;
-                    return self.write(out, image, pixels, compress);
+                    return self.write_pixels(out, image, pixels, compress);
                 }
-                return self.lossless(out, pixels, compress);
+                return self.lossless(out, &pixels.read()?, compress);
             }
         };
         out.write_all(&[2])?;
@@ -249,6 +306,9 @@ impl Writer {
             generation: h.generation,
             index: h.index,
             alpha_bytes: h.alpha_bytes as usize,
+            alpha_layout: h.alpha_layout,
+            alpha_raw_bytes: h.alpha_raw_bytes as usize,
+            source_center_bgra: h.source_center_bgra,
             compressed: true,
             fallback: self.failed.clone(),
             ..Default::default()
@@ -284,6 +344,10 @@ impl Reader {
         }
     }
     pub fn read(&mut self, input: &mut impl Read, image: Image) -> Result<(Vec<u8>, Stats)> {
+        let (pixels, stats) = self.read_pixels(input, image)?;
+        Ok((pixels.read()?.into_owned(), stats))
+    }
+    pub fn read_pixels(&mut self, input: &mut impl Read, image: Image) -> Result<(Pixels, Stats)> {
         let expected = image.bytes()?;
         let mut prefix = [0; 5];
         input.read_exact(&mut prefix)?;
@@ -296,7 +360,7 @@ impl Reader {
                 self.header = None;
             }
             return Ok((
-                pixels,
+                Pixels::Cpu(pixels),
                 Stats {
                     codec: if prefix[0] == 1 { "lz4" } else { "bgra" }.into(),
                     backend: "lossless".into(),
@@ -313,7 +377,9 @@ impl Reader {
             "Unexpected video codec/surface"
         );
         // The encoded alpha block can be a little larger than its source bytes.
-        let alpha_limit = lz4_flex::block::get_maximum_output_size(expected / 4);
+        let alpha_limit = lz4_flex::block::get_maximum_output_size(
+            (expected / 4).max(MAX_TILES * (TILE_BYTES + 4)),
+        );
         ensure!(
             (5..=video_codec::MAX_PACKET_BYTES + alpha_limit + 2052).contains(&length),
             "Video payload exceeds bounds"
@@ -379,16 +445,12 @@ impl Reader {
         let mut encoded_alpha = vec![0; alpha_len];
         input.read_exact(&mut encoded_alpha)?;
         let began = Instant::now();
-        let alpha = if alpha_len > 0 {
-            let mut a = vec![0; expected / 4];
-            ensure!(
-                lz4_flex::block::decompress_into(&encoded_alpha, &mut a)? == a.len(),
-                "Alpha length mismatch"
-            );
-            Some(a)
-        } else {
-            None
-        };
+        let alpha = Alpha::decode(
+            h.alpha_layout,
+            h.alpha_raw_bytes,
+            &encoded_alpha,
+            [image.width, image.height],
+        )?;
         if new {
             let n = video_codec::nal_types(&encoded);
             ensure!(
@@ -398,13 +460,11 @@ impl Reader {
             self.decoder = Some(Decoder::with_hardware(h.size, !self.software_decode)?);
             self.last_generation = h.generation;
         }
-        let nv12 = self
+        let pixels = self
             .decoder
             .as_mut()
             .context("Missing H.264 decoder")?
-            .decode(&encoded, h.time)?;
-        let pixels =
-            video_codec::from_nv12(&nv12, image.width, image.height, h.size, alpha.as_deref())?;
+            .decode_image(&encoded, h.time, [image.width, image.height], &alpha)?;
         let stats = Stats {
             codec: "h264".into(),
             qp: h.qp,
@@ -419,6 +479,9 @@ impl Reader {
             generation: h.generation,
             index: h.index,
             alpha_bytes: alpha_len,
+            alpha_layout: h.alpha_layout,
+            alpha_raw_bytes: h.alpha_raw_bytes as usize,
+            source_center_bgra: h.source_center_bgra,
             compressed: true,
             fallback: None,
         };

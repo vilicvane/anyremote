@@ -10,4 +10,5 @@ pub struct CaptureTiming {
     pub map_wait_us: u64,
     pub cpu_copy_us: u64,
     pub crop_us: u64,
+    pub minimum_update_interval_100ns: Option<i64>,
 }

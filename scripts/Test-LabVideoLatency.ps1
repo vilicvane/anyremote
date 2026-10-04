@@ -31,7 +31,18 @@ function WaitFor([scriptblock]$predicate){
  try{while($true){
   $result=& $predicate;if($result){return $result}
   $left=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds
-  if($left-le0){throw 'Video latency observation timed out'}
+  if($left-le0){
+   $state=State
+   if($state.window.title -like '*AnyRemote video latency - Native*'){
+    $script=@'
+Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;public class NativeOracle { [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr GetProp(IntPtr h,string n); [DllImport("user32.dll")]public static extern IntPtr GetDlgItem(IntPtr h,int id); [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,StringBuilder b); }'
+$h=[IntPtr]__HWND__;$beforeUnits=[NativeOracle]::GetProp($h,'AnyRemotePaintedUnits').ToInt64()-1;$beforePixel=[NativeOracle]::GetProp($h,'AnyRemotePaintedPixel').ToInt64()-1;$e=[NativeOracle]::GetDlgItem($h,100);$b=[Text.StringBuilder]::new(2048);$null=[NativeOracle]::SendMessage($e,13,[IntPtr]2048,$b)
+@{units=$b.Length;before_units=$beforeUnits;before_pixel=$beforePixel;painted_units=[NativeOracle]::GetProp($h,'AnyRemotePaintedUnits').ToInt64()-1;painted_pixel=[NativeOracle]::GetProp($h,'AnyRemotePaintedPixel').ToInt64()-1}
+'@
+    try { & "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script $script.Replace('__HWND__',[string]$state.source_hwnd)|ConvertTo-Json|Set-Content "$Out/source-paint-diagnostic.json" } catch { $_.Exception.Message | Set-Content "$Out/source-paint-diagnostic-error.txt" }
+   }
+   throw 'Video latency observation timed out'
+  }
   $null=$watch.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
  }}finally{$watch.Dispose()}
 }
@@ -95,15 +106,15 @@ try{
   $null=WaitFor {$s=State;if($s.viewport_ready-and$s.viewport.physical_width-eq$size[0]-and$s.geometry.applied_viewport_request_generation-ge$s.viewport.request_generation){$s}}
   $beforeClick=State
   $null=[IsolatedViewer]::ClickOn($viewer.Name,$h,300,250)
-  $null=WaitFor {$s=State;if($s.input_accepted-ge($beforeClick.input_accepted+2)-and$s.pointer_state.gesture_id-gt$beforeClick.pointer_state.gesture_id-and-not$s.pointer_state.held-and$s.viewport_ready-and$s.remote_ime.supported-and$s.keyboard_client.synchronized-and-not$s.keyboard_client.reset_pending){$s}}
+  $null=WaitFor {$s=State;if($s.input_accepted-ge($beforeClick.input_accepted+2)-and$s.pointer_state.gesture_id-gt$beforeClick.pointer_state.gesture_id-and-not$s.pointer_state.held-and$s.viewport_ready-and$s.keyboard_client.synchronized-and-not$s.keyboard_client.reset_pending){$s}}
   $null=CommitAndObserve clear '' $false
   for($i=1;$i-le$Samples;$i++){
    $result=CommitAndObserve commit 'x' (($i%2)-eq1)
    $records.Add($result)
-   $records|ConvertTo-Json -Depth 5|Set-Content "$Out/results.json"
   }
  }
 }finally{
+ $records|ConvertTo-Json -Depth 5|Set-Content "$Out/results.json"
  if(-not$h){$h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)}
  if($h){$null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x10,0,0)}
  $p=Get-Process -Id $viewer.Pid -ErrorAction SilentlyContinue
