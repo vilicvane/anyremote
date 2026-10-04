@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v19";
+const PROTOCOL: &str = "anyremote-app-demo-v20";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -338,6 +338,8 @@ pub struct Hello {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_session: Option<String>,
+    #[serde(default)]
+    pub video: anyremote_probe::video_wire::Config,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -386,6 +388,16 @@ pub fn write_session_hello(
     token: &str,
     audio_session: Option<String>,
 ) -> io::Result<()> {
+    write_media_hello(writer, token, audio_session, Default::default())
+}
+
+pub fn write_media_hello(
+    writer: &mut impl Write,
+    token: &str,
+    audio_session: Option<String>,
+    video: anyremote_probe::video_wire::Config,
+) -> io::Result<()> {
+    video.validate().map_err(io::Error::other)?;
     validate_token(token)?;
     validate_audio_session(audio_session.as_deref())?;
     write_json(
@@ -394,6 +406,7 @@ pub fn write_session_hello(
             protocol: PROTOCOL.into(),
             token: token.into(),
             audio_session,
+            video,
         },
         MAX_HELLO_BYTES,
     )?;
@@ -422,6 +435,7 @@ pub fn read_session_hello(reader: &mut impl Read) -> io::Result<Hello> {
     }
     validate_token(&hello.token)?;
     validate_audio_session(hello.audio_session.as_deref())?;
+    hello.video.validate().map_err(io::Error::other)?;
     Ok(hello)
 }
 
@@ -738,6 +752,41 @@ pub fn read_response(reader: &mut impl Read) -> io::Result<(Response, Vec<u8>)> 
     Ok((response, bgra))
 }
 
+fn video_image(response: &Response) -> anyremote_probe::video_wire::Image {
+    anyremote_probe::video_wire::Image {
+        width: response.width,
+        height: response.height,
+        geometry: response.geometry.as_ref().map_or(0, |g| g.generation),
+        timestamp: response.timestamp_100ns,
+        main: response.surface.is_none(),
+    }
+}
+pub fn write_video_response(
+    codec: &mut anyremote_probe::video_wire::Writer,
+    writer: &mut impl Write,
+    response: &Response,
+    bgra: &[u8],
+    compress: bool,
+) -> anyhow::Result<anyremote_probe::video_wire::Stats> {
+    anyhow::ensure!(
+        frame_size(response)? == bgra.len(),
+        "Invalid video response size"
+    );
+    write_json(writer, response, MAX_JSON_BYTES)?;
+    let stats = codec.write(writer, video_image(response), bgra, compress)?;
+    writer.flush()?;
+    Ok(stats)
+}
+pub fn read_video_response(
+    codec: &mut anyremote_probe::video_wire::Reader,
+    reader: &mut impl Read,
+) -> anyhow::Result<(Response, Vec<u8>, anyremote_probe::video_wire::Stats)> {
+    let response: Response = read_json(reader, MAX_JSON_BYTES)?;
+    frame_size(&response)?;
+    let (pixels, stats) = codec.read(reader, video_image(&response))?;
+    Ok((response, pixels, stats))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,6 +1056,7 @@ mod tests {
                 protocol: "other".into(),
                 token: "a".into(),
                 audio_session: None,
+                video: Default::default(),
             },
             MAX_HELLO_BYTES,
         )

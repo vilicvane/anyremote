@@ -38,6 +38,11 @@ pub fn write(writer: &mut impl Write, bgra: &[u8], compress: bool) -> io::Result
 }
 
 pub fn read(reader: &mut impl Read, decoded_bytes: usize) -> io::Result<Vec<u8>> {
+    read_timed(reader, decoded_bytes).map(|(pixels, _)| pixels)
+}
+
+/// Reports codec work only, excluding time waiting for the transport.
+pub fn read_timed(reader: &mut impl Read, decoded_bytes: usize) -> io::Result<(Vec<u8>, u64)> {
     if decoded_bytes > MAX_FRAME_BYTES {
         return Err(invalid("image exceeds decoded size limit"));
     }
@@ -51,18 +56,19 @@ pub fn read(reader: &mut impl Read, decoded_bytes: usize) -> io::Result<Vec<u8>>
         0 if length == decoded_bytes => {
             let mut bgra = vec![0; length];
             reader.read_exact(&mut bgra)?;
-            Ok(bgra)
+            Ok((bgra, 0))
         }
         1 if length > 0 && length < decoded_bytes => {
             let mut encoded = vec![0; length];
             reader.read_exact(&mut encoded)?;
+            let began = Instant::now();
             let mut bgra = vec![0; decoded_bytes];
             let actual = lz4_flex::block::decompress_into(&encoded, &mut bgra)
                 .map_err(|_| invalid("invalid LZ4 image"))?;
             if actual != decoded_bytes {
                 return Err(invalid("decoded image length mismatch"));
             }
-            Ok(bgra)
+            Ok((bgra, began.elapsed().as_micros() as u64))
         }
         _ => Err(invalid("invalid image codec or payload length")),
     }

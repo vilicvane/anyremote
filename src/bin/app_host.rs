@@ -1423,6 +1423,7 @@ impl ConnectionIo {
         origin: Instant,
         log: &AsyncLog,
         compress: bool,
+        video: anyremote_probe::video_wire::Config,
     ) -> Result<Self> {
         let control = stream.control_handle();
         let (mut reader, mut writer) = stream.split();
@@ -1464,11 +1465,13 @@ impl ConnectionIo {
             .name("app-response-writer".into())
             .spawn(move || {
                 let result = (|| -> Result<()> {
+                    let mut codec=anyremote_probe::video_wire::Writer::new(video)?;
                     while let Some(mut message) = outgoing.take() {
                         if let Some(timing) = &mut message.response.host_timing {
                             timing.write_started_us = elapsed_us(origin);
                         }
-                        let stats=remote_wire::write_response_measured(
+                        let stats=remote_wire::write_video_response(
+                            &mut codec,
                             &mut writer,
                             &message.response,
                             &message.pixels,
@@ -1485,6 +1488,7 @@ impl ConnectionIo {
                                 "response":metadata,
                                 "write_completed_us":elapsed_us(origin),
                                 "pixel_bytes":stats.raw_bytes,"wire_bytes":stats.wire_bytes,"encode_us":stats.encode_us,"compressed":stats.compressed,
+                                "video":stats,
                             }),
                         )?;
                     }
@@ -2173,6 +2177,7 @@ impl Host {
             self.origin,
             &self.log,
             self.compress,
+            hello.video,
         )?;
         let capture = CapturePump::start(
             self.target.hwnd,
@@ -2220,7 +2225,7 @@ impl Host {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v19"}),
+                json!({"protocol":"event-driven v20","video":hello.video}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();

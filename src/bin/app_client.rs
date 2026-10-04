@@ -89,7 +89,7 @@ use remote_wire::{
     SourceGeometry, TextStyle, ViewportSpec, WindowInfo, WindowMode,
 };
 
-const STRIP_HEIGHT: i32 = 54;
+const STRIP_HEIGHT: i32 = 78;
 const STALE_AFTER: Duration = Duration::from_secs(2);
 const MAX_QUEUED_INPUTS: usize = 256;
 const NORMAL_QUEUE_LIMIT: usize = MAX_QUEUED_INPUTS - 2;
@@ -101,6 +101,12 @@ const DIAGNOSTIC_COPYDATA: usize = 0x41524337;
 
 #[derive(Clone, Parser)]
 struct Arguments {
+    #[arg(long,value_enum,default_value_t=anyremote_probe::video_wire::Mode::H264)]
+    video_codec: anyremote_probe::video_wire::Mode,
+    #[arg(long,default_value_t=12_000_000,value_parser=clap::value_parser!(u32).range(100_000..=100_000_000))]
+    video_bitrate: u32,
+    #[arg(long)]
+    software_video: bool,
     #[arg(long, required_unless_present = "ime_style_preview")]
     vm: Option<String>,
     #[arg(long, required_unless_present = "ime_style_preview")]
@@ -197,9 +203,14 @@ struct Connection {
 
 impl Connection {
     fn connect(args: &Arguments) -> Result<Self> {
-        Self::connect_session(args, None)
+        // Pixel-exact diagnostic exercises use lossless images.
+        Self::connect_session(args, None, Default::default())
     }
-    fn connect_session(args: &Arguments, audio_session: Option<String>) -> Result<Self> {
+    fn connect_session(
+        args: &Arguments,
+        audio_session: Option<String>,
+        video: anyremote_probe::video_wire::Config,
+    ) -> Result<Self> {
         let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
             .context("Read session token file")?;
         let mut stream = HyperVStream::connect(
@@ -209,7 +220,7 @@ impl Connection {
         )
         .context("Connect to VM app host")?;
         stream.set_timeouts(Duration::from_secs(3))?;
-        remote_wire::write_session_hello(&mut stream, token.trim(), audio_session)?;
+        remote_wire::write_media_hello(&mut stream, token.trim(), audio_session, video)?;
         Ok(Self {
             stream,
             seq: 0,
@@ -813,6 +824,8 @@ fn preedit_flags(flags: isize) -> bool {
 
 #[derive(Clone)]
 struct Shared {
+    video: serde_json::Value,
+    video_label: String,
     audio: Arc<audio_stream::Playback>,
     ime: Option<anyremote_ime_bridge::model::Context>,
     surfaces: Vec<remote_wire::SurfaceInfo>,
@@ -905,6 +918,8 @@ impl Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            video: serde_json::Value::Null,
+            video_label: "Video: connecting".into(),
             audio: Arc::default(),
             surfaces: vec![],
             window: None,
@@ -962,6 +977,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     let ime = shared.ime.as_ref().map(|context| context.diagnostic());
     json!({
         "audio": shared.audio.snapshot(),
+        "video": shared.video,
         "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
@@ -1222,11 +1238,17 @@ fn worker(
     let result = (|| -> Result<()> {
         let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
         let nonce = format!("{:032x}", nonce.to_u128());
-        let mut stream = Connection::connect_session(&args, Some(nonce.clone()))?.stream;
+        let video = anyremote_probe::video_wire::Config {
+            mode: args.video_codec,
+            bitrate: args.video_bitrate,
+            software: args.software_video,
+        };
+        let mut stream = Connection::connect_session(&args, Some(nonce.clone()), video)?.stream;
         let mut accepted = [0];
         std::io::Read::read_exact(&mut stream, &mut accepted)?;
         ensure!(accepted == *b"A", "Audio pairing was not acknowledged");
-        let audio_stream = Connection::connect_session(&args, Some(nonce))?.stream;
+        let audio_stream =
+            Connection::connect_session(&args, Some(nonce), Default::default())?.stream;
         let playback = shared.lock().unwrap().audio.clone();
         let audio_notification = notification.clone();
         let audio_shared = shared.clone();
@@ -1273,10 +1295,49 @@ fn worker(
         let reader_telemetry = telemetry.clone();
         let read_handle = thread::spawn(move || -> Result<()> {
             let result = (|| -> Result<()> {
+                let mut video_decoder = anyremote_probe::video_wire::Reader::default();
+                let mut video_started = None;
+                let mut video_bytes = 0u64;
+                let mut video_frames = 0u64;
                 let mut source = None;
                 loop {
-                    let (mut response, bgra) = remote_wire::read_response(&mut reader)?;
+                    let (mut response, bgra, video) =
+                        remote_wire::read_video_response(&mut video_decoder, &mut reader)?;
                     let received = Instant::now();
+                    if response.surface.is_none() && !bgra.is_empty() {
+                        let start = *video_started.get_or_insert(received);
+                        video_bytes += video.wire_bytes as u64;
+                        video_frames += 1;
+                        let seconds = received.duration_since(start).as_secs_f64();
+                        let rate = if seconds > 0.05 {
+                            video_bytes as f64 * 8.0 / seconds / 1_000_000.0
+                        } else {
+                            0.0
+                        };
+                        let mut state = reader_shared.lock().unwrap();
+                        let fallback = args.video_codec == anyremote_probe::video_wire::Mode::H264
+                            && video.codec != "h264";
+                        state.video_label = if video.codec == "h264" {
+                            format!(
+                                "H.264 {}  |  {:.1} Mbps / target {:.1} Mbps",
+                                if video.backend.starts_with("hardware:") {
+                                    "HW"
+                                } else {
+                                    "SW"
+                                },
+                                rate,
+                                video.target_bitrate as f64 / 1_000_000.0
+                            )
+                        } else {
+                            format!(
+                                "{}{}  |  {:.1} Mbps",
+                                video.codec.to_uppercase(),
+                                if fallback { " (H.264 unavailable)" } else { "" },
+                                rate
+                            )
+                        };
+                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"fallback":fallback});
+                    }
                     let identity = (response.source_pid, response.source_hwnd);
                     playback.validate_source(identity)?;
                     ensure!(
@@ -1385,7 +1446,7 @@ fn worker(
                                     == response.width as usize * response.height as usize * 4,
                                 "Frame byte count mismatch"
                             );
-                            reader_telemetry.trace("frame_received",json!({"frame_id":response.frame_id,"seq":response.seq,"width":response.width,"height":response.height,"timestamp_100ns":response.timestamp_100ns,"source_pid":response.source_pid,"source_hwnd":response.source_hwnd,"host_timing":response.host_timing,"status":response.status}));
+                            reader_telemetry.trace("frame_received",json!({"frame_id":response.frame_id,"seq":response.seq,"width":response.width,"height":response.height,"timestamp_100ns":response.timestamp_100ns,"source_pid":response.source_pid,"source_hwnd":response.source_hwnd,"host_timing":response.host_timing,"status":response.status,"video":video}));
                             let frame_response = response.clone();
                             let frame = Arc::new(Frame {
                                 response,
@@ -3222,7 +3283,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
         let pixels = buffer.as_mut().unwrap();
         pixels.fill([0x23, 0x1b, 0x18, 255]);
         let dc = pixels.dc;
-        let (frame, summary, message, connected, snapshot) = {
+        let (frame, summary, message, connected, snapshot, video_label) = {
             let state = ui.shared.lock().unwrap();
             let latency = state.input_rtt_ms.unwrap_or_default();
             (
@@ -3237,6 +3298,7 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 ),
                 state.connected,
                 PaintSnapshot::new(&state),
+                state.video_label.clone(),
             )
         };
         let painted_frame = frame.clone();
@@ -3291,16 +3353,23 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
             );
             let summary: Vec<_> = summary.encode_utf16().collect();
             let message: Vec<_> = message.encode_utf16().collect();
+            let video_label: Vec<_> = video_label.encode_utf16().collect();
             let _ = TextOutW(
                 dc,
                 scale_dip(10, ui.dpi.get()),
                 (rect.bottom - ui.strip_height() + scale_dip(7, ui.dpi.get())).max(0),
+                &video_label,
+            );
+            let _ = TextOutW(
+                dc,
+                scale_dip(10, ui.dpi.get()),
+                (rect.bottom - ui.strip_height() + scale_dip(31, ui.dpi.get())).max(0),
                 &summary,
             );
             let _ = TextOutW(
                 dc,
                 scale_dip(10, ui.dpi.get()),
-                (rect.bottom - ui.strip_height() + scale_dip(29, ui.dpi.get())).max(0),
+                (rect.bottom - ui.strip_height() + scale_dip(53, ui.dpi.get())).max(0),
                 &message,
             );
             let button = frame_button(rect, ui.dpi.get());
@@ -4388,9 +4457,9 @@ fn initial_client_size(dpi: u32, scale_percent: Option<u32>) -> [i32; 2] {
 fn frame_button(client: RECT, dpi: u32) -> RECT {
     RECT {
         left: (client.right - scale_dip(116, dpi)).max(0),
-        top: (client.bottom - strip_height(dpi) + scale_dip(5, dpi)).max(0),
+        top: (client.bottom - scale_dip(49, dpi)).max(0),
         right: (client.right - scale_dip(6, dpi)).max(0),
-        bottom: (client.bottom - strip_height(dpi) + scale_dip(29, dpi)).max(0),
+        bottom: (client.bottom - scale_dip(25, dpi)).max(0),
     }
 }
 fn audio_button(client: RECT, dpi: u32) -> RECT {
@@ -5046,7 +5115,7 @@ mod tests {
     }
     #[test]
     fn letterbox_excludes_status_and_maps_corner_pixels() {
-        let view = letterbox(800, 654, 640, 400, 96).unwrap();
+        let view = letterbox(800, 600 + strip_height(96), 640, 400, 96).unwrap();
         assert_eq!(
             view,
             ViewRect {
@@ -5066,7 +5135,7 @@ mod tests {
     #[test]
     fn fitting_axis_never_loses_a_pixel_to_floating_point_rounding() {
         for (source, width) in [(300, 1001), (302, 1599), (305, 800)] {
-            let v = letterbox(width, width + 54, source, source, 96).unwrap();
+            let v = letterbox(width, width + strip_height(96), source, source, 96).unwrap();
             assert_eq!([v.x, v.y, v.width, v.height], [0, 0, width, width]);
             assert_eq!(
                 map_point(v, width - 1, width - 1, source, source),
@@ -5076,7 +5145,7 @@ mod tests {
     }
     #[test]
     fn narrow_view_maps_horizontal_letterboxing_without_overflow() {
-        let view = letterbox(801, 454, 400, 800, 96).unwrap();
+        let view = letterbox(801, 400 + strip_height(96), 400, 800, 96).unwrap();
         assert_eq!(
             view,
             ViewRect {
@@ -5724,12 +5793,15 @@ mod tests {
                 Some((scale_dip(800, dpi) as u32, scale_dip(500, dpi) as u32))
             );
         }
-        assert_eq!(initial_client_size(192, None), [1600, 1108]);
+        assert_eq!(
+            initial_client_size(192, None),
+            [1600, 1000 + strip_height(192)]
+        );
     }
     #[test]
     fn fixed_content_scale_keeps_800x500_pixels_on_a_200_percent_monitor() {
         let [width, height] = initial_client_size(192, Some(100));
-        assert_eq!([width, height], [800, 608]);
+        assert_eq!([width, height], [800, 500 + strip_height(192)]);
         let spec = next_viewport(None, width, height, 192, Some(100)).unwrap();
         assert_eq!(spec, viewport_for_test(1, 800, 500, 96));
         assert!(next_viewport(Some(spec), width, height, 192, Some(100)).is_none());
@@ -5770,10 +5842,11 @@ mod tests {
 
     #[test]
     fn dpi_viewport_uses_available_pixels_and_duplicate_size_does_not_feedback() {
-        let normal = next_viewport(None, 800, 654, 96, None).unwrap();
+        let normal = next_viewport(None, 800, 600 + strip_height(96), 96, None).unwrap();
         assert_eq!(normal, viewport_for_test(1, 800, 600, 96));
-        assert!(next_viewport(Some(normal), 800, 654, 96, None).is_none());
-        let larger_dpi = next_viewport(Some(normal), 1200, 981, 144, None).unwrap();
+        assert!(next_viewport(Some(normal), 800, 600 + strip_height(96), 96, None).is_none());
+        let larger_dpi =
+            next_viewport(Some(normal), 1200, 900 + strip_height(144), 144, None).unwrap();
         assert_eq!(larger_dpi, viewport_for_test(2, 1200, 900, 144));
         // Both viewports describe exactly the same 800x600 DIPs.
         assert_eq!(normal.physical_width * 144, larger_dpi.physical_width * 96);
@@ -5781,9 +5854,11 @@ mod tests {
             normal.physical_height * 144,
             larger_dpi.physical_height * 96
         );
-        assert!(next_viewport(Some(larger_dpi), 1200, 981, 144, None).is_none());
+        assert!(
+            next_viewport(Some(larger_dpi), 1200, 900 + strip_height(144), 144, None).is_none()
+        );
         assert!(next_viewport(Some(larger_dpi), 0, 0, 144, None).is_none());
-        let view = letterbox(1200, 981, 800, 600, 144).unwrap();
+        let view = letterbox(1200, 900 + strip_height(144), 800, 600, 144).unwrap();
         assert_eq!(
             view,
             ViewRect {

@@ -1,0 +1,80 @@
+#Requires -Version 7.0
+param(
+ [string]$Binary=(Join-Path (Split-Path $PSScriptRoot) 'target/release/anyremote-app-client.exe'),
+ [Parameter(Mandatory)][string]$Out
+)
+# Run against Start-LabAudioDemo -AnimateVideo. All host actions stay on an
+# inactive desktop; never uses host SendInput, SwitchDesktop, or pacing sleeps.
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot/LabIsolatedClient.ps1"
+$repo=Split-Path $PSScriptRoot
+if(Test-Path $Out){throw 'Fresh output directory required'}
+$Out=(New-Item -ItemType Directory $Out).FullName
+$records=[Collections.Generic.List[object]]::new()
+foreach($codec in @('h264','lz4')){
+ $dir=Join-Path $Out $codec
+ $null=New-Item -ItemType Directory $dir
+ $args='--vm 027e6e7d-f556-4fe7-8f75-f117f18c4428 --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$repo+'\artifacts\app-demo-20261001-01\session-token.txt" --out "'+$dir+'" --video-codec '+$codec+' --frameless'
+ $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
+ $h=0
+ function WaitState([scriptblock]$condition){
+  $watch=[IO.FileSystemWatcher]::new($dir);$watch.EnableRaisingEvents=$true
+  $deadline=[DateTime]::UtcNow.AddSeconds(30)
+  try{while($true){
+   if(Test-Path "$dir/client-status.json"){
+    try {
+     $file=[IO.File]::Open("$dir/client-status.json",[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+     $reader=[IO.StreamReader]::new($file)
+     try {$s=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
+     if(-not $s.running){throw "Client stopped: $($s.message)"}
+     if(& $condition $s){return $s}
+    } catch [IO.IOException] { } # Atomic telemetry replacement; await the next file event.
+   }
+   $left=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds
+   if($left-le0){throw ('Video state deadline: '+($s|ConvertTo-Json -Depth 5 -Compress))}
+   $null=$watch.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
+  }}finally{$watch.Dispose()}
+ }
+ try{
+  $ready=WaitState {param($s) $s.connected -and $s.viewport_ready -and $s.video.frame.codec-eq$codec}
+  $h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)
+  if(-not $h){throw 'Missing client root'}
+  foreach($size in @(@(1600,1000),@(3840,1956),@(1001,1001))){
+   $frame=[IsolatedViewer]::FrameOn($viewer.Name,$viewer.Pid,$h)
+   $width=$size[0]+($frame.Window.Right-$frame.Window.Left)-$frame.Client.Right
+   $height=$size[1]+[int](78*$frame.Dpi/96)+($frame.Window.Bottom-$frame.Window.Top)-$frame.Client.Bottom
+   $null=[IsolatedViewer]::ResizeOn($viewer.Name,$viewer.Pid,$h,$width,$height)
+   $ready=WaitState {param($s) $s.viewport_ready -and $s.viewport.physical_width-eq$size[0] -and $s.viewport.physical_height-eq$size[1] -and $s.geometry.applied_viewport_request_generation-ge$s.viewport.request_generation}
+   $first=$ready.video
+   $end=WaitState {param($s) $s.video.frames-ge($first.frames+60)}
+   $last=$end.video
+   if($last.frame.codec-ne$codec -or $last.fallback){throw 'Video codec fell back'}
+   if($end.input_rejected-ne0 -or $end.input_dropped-ne0){throw 'Video resize rejected input'}
+   $seconds=$last.elapsed_seconds-$first.elapsed_seconds
+   $record=@{case="$codec-$($size[0])x$($size[1])";passed=$true;seconds=$seconds;frames=($last.frames-$first.frames);fps=(($last.frames-$first.frames)/$seconds);mbps=(($last.bytes-$first.bytes)*8/$seconds/1000000);video=$last.frame;geometry=$end.geometry}
+   $records.Add($record)
+   $records|ConvertTo-Json -Depth 9|Set-Content "$Out/results.json"
+  }
+  # A separate menu surface must remain usable without interrupting main H.264.
+  $before=$end.video.frames
+  $point=300 -bor (400 -shl 16)
+  $null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x204,2,$point)
+  $null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x205,0,$point)
+  $menu=WaitState {param($s) $s.surfaces.Count-gt0 -and $s.video.frames-gt$before}
+  $records.Add(@{case="$codec-context-menu";passed=$true;surfaces=$menu.surfaces;video=$menu.video.frame})
+  $null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x100,0x1b,1)
+  $null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x101,0x1b,0xc0000001)
+  $null=WaitState {param($s) $s.surfaces.Count-eq0}
+ }finally{
+  if(-not $h){$h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)}
+  if($h){$null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x10,0,0)}
+  $p=Get-Process -Id $viewer.Pid -ErrorAction SilentlyContinue
+  if($p -and -not $p.WaitForExit(10000)){throw 'Video client did not stop'}
+  $viewer.Dispose()
+ }
+ $trace=@(Get-Content "$dir/client-trace.jsonl"|ForEach-Object{$_|ConvertFrom-Json})
+ if(@($trace|Where-Object event -eq 'composition_error').Count){throw 'Client composition failed'}
+ if(-not @($trace|Where-Object event -eq 'frame_painted').Count){throw 'No presented video'}
+ $records|ConvertTo-Json -Depth 9|Set-Content "$Out/results.json"
+}
+$records|Select-Object case,passed,fps,mbps

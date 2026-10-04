@@ -36,4 +36,32 @@ async function play() {
 document.getElementById('play').onclick = play;
 // Used only with a fresh lab browser profile and explicit autoplay permission.
 if (new URLSearchParams(location.search).has('autoplay')) play();
+// Optional continuous video workload. Animation follows the browser's render
+// callbacks; the remote capture/codec pipeline never has a pacing timer.
+if (new URLSearchParams(location.search).has('animation')) {
+  const canvas = document.createElement('canvas');
+  canvas.style.cssText = 'display:block;width:100%;height:calc(100vh - 260px);min-height:160px';
+  document.body.append(canvas);
+  const ctx = canvas.getContext('2d');
+  const origin = performance.now();
+  function draw(now) {
+    const w = Math.round(canvas.clientWidth * devicePixelRatio);
+    const h = Math.round(canvas.clientHeight * devicePixelRatio);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const phase = (now - origin) / 1000;
+    const gradient = ctx.createLinearGradient(0, 0, w, h);
+    gradient.addColorStop(0, '#15294e'); gradient.addColorStop(1, '#b05333');
+    ctx.fillStyle = gradient; ctx.fillRect(0, 0, w, h);
+    for (let i = 0; i < 30; i++) {
+      const x = ((i * w / 15 + phase * w / 4) % (w + 100)) - 100;
+      const y = (i % 6) * h / 6;
+      ctx.fillStyle = ['#32deb2','#efbd31','#eee','#728cf6'][i % 4];
+      ctx.fillRect(x, y, w / 30, h / 8);
+    }
+    ctx.fillStyle = '#fff'; ctx.font = `${24 * devicePixelRatio}px system-ui`;
+    ctx.fillText(`Continuous video · ${phase.toFixed(2)} s · ${w}×${h}`, 24, 40 * devicePixelRatio);
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+}
 </script>
