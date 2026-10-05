@@ -21,6 +21,9 @@ struct Args {
     out: PathBuf,
     #[arg(long)]
     secondary: bool,
+    /// Save the first available frame without asserting the fixture's colors.
+    #[arg(long)]
+    snapshot: bool,
 }
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -59,11 +62,11 @@ fn main() -> Result<()> {
             passed = white as f64 / (total as f64) > 0.85;
             observations.push(json!({"width":frame.width,"height":frame.height,"white":white,"total":total,"timestamp":frame.timestamp_100ns}));
             latest = Some(frame);
-            if passed {
+            if passed || args.snapshot {
                 break;
             }
         }
-        if wake.wait_until(Some(deadline)).is_err() {
+        if Instant::now() >= deadline || wake.wait_until(Some(deadline)).is_err() {
             break;
         }
     }
@@ -86,6 +89,7 @@ fn main() -> Result<()> {
         args.out.join("report.json"),
         serde_json::to_vec_pretty(&json!({"passed":passed,"observations":observations}))?,
     )?;
-    ensure!(passed, "expected page pixels absent");
+    ensure!(args.out.join("surface.png").exists(), "no captured frame");
+    ensure!(passed || args.snapshot, "expected page pixels absent");
     Ok(())
 }
