@@ -25,6 +25,9 @@ static constexpr UINT Width = 3840, Height = 2160;
 #endif
 static constexpr UINT RefreshRate = ANYREMOTE_REFRESH_RATE;
 static_assert(RefreshRate >= 30 && RefreshRate <= 240, "Invalid lab refresh rate");
+#ifdef ANYREMOTE_PHASE_PROBE
+#include "PhaseProbe.h"
+#endif
 // Shared with src/remote_display.rs. Only the fixed lab account can open it,
 // and requests must originate from the session owning this remote device.
 static const GUID ControlInterface = {0x6728b82e,0x105e,0x4fa7,{0xb6,0x94,0x24,0x9d,0xd4,0x8b,0xf1,0x20}};
@@ -36,6 +39,9 @@ struct DeviceContext {
     IDDCX_MONITOR monitor;
     DWORD session;
     UINT scale;
+#ifdef ANYREMOTE_PHASE_PROBE
+    PhaseProbeState phase;
+#endif
 };
 struct AdapterContext { DeviceContext* device; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DeviceContext, DeviceData);
@@ -65,7 +71,8 @@ struct Processor {
     IDDCX_SWAPCHAIN swap;
     HANDLE available, stop = nullptr, thread = nullptr;
     LUID luid;
-    Processor(IDDCX_SWAPCHAIN s, HANDLE a, LUID l) : swap(s), available(a), luid(l) {}
+    DeviceContext* deviceData;
+    Processor(IDDCX_SWAPCHAIN s, HANDLE a, LUID l, DeviceContext* d) : swap(s), available(a), luid(l), deviceData(d) {}
     ~Processor() {
         if (stop) SetEvent(stop);
         if (thread) { WaitForSingleObject(thread, INFINITE); CloseHandle(thread); }
@@ -129,7 +136,15 @@ struct Processor {
         Log("Swapchain.SetDevice", hr);
         if (FAILED(hr)) return;
         UINT frames = 0;
+#ifdef ANYREMOTE_PHASE_PROBE
+        PhaseGate gate(&deviceData->phase);
+#endif
         while (WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
+#ifdef ANYREMOTE_PHASE_PROBE
+            auto experiment = gate.Config(); UINT waitError = 0;
+            UINT64 gateTarget = gate.Wait(experiment,2,stop,waitError);
+            if (waitError == ERROR_CANCELLED) break;
+#endif
             IDARG_OUT_RELEASEANDACQUIREBUFFER buffer{};
             hr = IddCxSwapChainReleaseAndAcquireBuffer(swap, &buffer);
             if (hr == E_PENDING) {
@@ -139,19 +154,29 @@ struct Processor {
                 break;
             }
             if (FAILED(hr)) break;
+#ifdef ANYREMOTE_PHASE_PROBE
+            const UINT64 acquired = PhaseQpc();
+#endif
             ComPtr<IDXGIResource> surface; surface.Attach(buffer.MetaData.pSurface);
             ++frames;
             if (frames == 1) Log("Frame.Acquired", frames);
             // WGC transports the selected APP. Do not read back or write desktop
             // diagnostic bitmaps on the interactive frame path.
             surface.Reset();
+#ifdef ANYREMOTE_PHASE_PROBE
+            if (experiment.Mode == 1) gateTarget = gate.Wait(experiment,1,stop,waitError);
+#endif
             hr = IddCxSwapChainFinishedProcessingFrame(swap);
+#ifdef ANYREMOTE_PHASE_PROBE
+            gate.Record(experiment,buffer.MetaData.PresentationFrameNumber,acquired,
+                buffer.MetaData.PresentDisplayQPCTime,PhaseQpc(),gateTarget,waitError);
+#endif
             if (FAILED(hr)) break;
         }
         Log("Swapchain.End", hr);
     }
 };
-struct MonitorContext { Processor* processor; };
+struct MonitorContext { Processor* processor; DeviceContext* device; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MonitorContext, MonitorData);
 
 static void Signal(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& s, bool monitor) {
@@ -190,7 +215,7 @@ static NTSTATUS Assign(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* in) {
     Log("Swapchain.Assign");
     auto data = MonitorData(monitor);
     delete data->processor; data->processor = nullptr;
-    auto p = new(std::nothrow) Processor(in->hSwapChain, in->hNextSurfaceAvailable, in->RenderAdapterLuid);
+    auto p = new(std::nothrow) Processor(in->hSwapChain, in->hNextSurfaceAvailable, in->RenderAdapterLuid, data->device);
     if (!p || !p->Start()) { delete p; return STATUS_INSUFFICIENT_RESOURCES; }
     data->processor = p; return STATUS_SUCCESS;
 }
@@ -228,6 +253,9 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
         }, &session);
     Log("Control.CallerSession", session);
     if (NT_SUCCESS(status) && session == data->session) {
+#ifdef ANYREMOTE_PHASE_PROBE
+        if (PhaseControl(data->phase,request,length,code)) return;
+#endif
         ScaleRequest* input = nullptr;
         status = WdfRequestRetrieveInputBuffer(request, sizeof(ScaleRequest), reinterpret_cast<void**>(&input), nullptr);
         if (NT_SUCCESS(status)) {
@@ -262,6 +290,7 @@ static NTSTATUS AdapterReady(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INIT_
     IDARG_OUT_MONITORCREATE created{};
     NTSTATUS status = IddCxMonitorCreate(adapter, &create, &created);
     Log("Monitor.Create", status); if (!NT_SUCCESS(status)) return status;
+    MonitorData(created.MonitorObject)->device = AdapterData(adapter)->device;
     IDARG_OUT_MONITORARRIVAL arrival{};
     status = IddCxMonitorArrival(created.MonitorObject, &arrival);
     Log("Monitor.Arrival", status); if (!NT_SUCCESS(status)) return status;
