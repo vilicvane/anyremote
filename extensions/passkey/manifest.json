@@ -1,0 +1,22 @@
+{
+  "action": {
+    "default_title": "Connect Passkey forwarding"
+  },
+  "name": "AnyRemote Passkey",
+  "manifest_version": 3,
+  "permissions": [
+    "webAuthenticationProxy",
+    "nativeMessaging"
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvtzE+t2zEK+dgCnX5uFnBZ4jccivu8y8K9J25Stotngyeqrz4nFgqZfokmqE8iEGRvFZBP95iECWmZXBflyYkS9/wRooTdvtrBCuokOsboBjuIHODemAlbwZq7eHIwnT5qeXxnYhKp4Ic9FVMNy+YEAuXI9mA7b115tANXdoLycaj05OfyivUAjikdt9A3eKU/LRCU1iwoQLpxlMdpB1dgbEEYs2IEmsDHA95lh4bNG/sZBxYKjN2GYqaok3EvQ2JxmCNDQcSMCQHUGcciyWrZU17Gnp+/TLfrjZdnS9aNfr6v2NfQ/OSqDEUW91Kn7h3vzMm1Nxe/bnTM1Mn+M+BQIDAQAB",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "description": "Use the connected client computer for Passkey requests.",
+  "version": "0.1.0",
+  "externally_connectable": {
+    "matches": [
+      "http://localhost/*"
+    ]
+  }
+}

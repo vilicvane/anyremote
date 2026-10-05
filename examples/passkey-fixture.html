@@ -1,0 +1,60 @@
+<!doctype html><meta charset="utf-8"><title>AnyRemote Passkey test</title>
+<style>body{font:18px system-ui;margin:40px;max-width:900px;background:#f4f7fa;color:#152636}button{font:inherit;padding:12px 20px;margin:8px 10px 8px 0}pre{white-space:pre-wrap;padding:20px;background:white}small{color:#465564}</style>
+<h1>Host Passkey 转发测试</h1>
+<p>此页面只使用 localhost 测试凭据，不会登录任何真实网站。认证时应在 Host 上出现系统认证选择器，可选择已安装的密码管理器或其他认证方式。</p>
+<p><small>创建的测试 Passkey 会保留在所选认证器中，之后可在密码管理器里删除。</small></p>
+<p><small>若尚未连接，点击 Edge 工具栏中的 AnyRemote Passkey 扩展图标，出现 ON 后再试。</small></p>
+<button onclick="capabilities()">检查连接</button><button onclick="register()">创建测试 Passkey</button><button onclick="authenticate()">使用测试 Passkey</button><button onclick="cancel()">取消当前请求</button>
+<pre id="status">先检查连接，再创建测试 Passkey。创建后可验证签名；测试信息只保存在此页面内存中。</pre>
+<script>window.addEventListener('error',e=>{document.title='AnyRemote Passkey selftest FAIL '+e.message;});</script>
+<script>
+const status=document.querySelector('#status');let saved=null,controller=null;
+const b64=bytes=>btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+function note(value){status.textContent=value;window.testResult=value;}
+function cancel(){controller?.abort();}
+async function connected(){const status=await chrome.runtime.sendMessage('ehghemfaehdccegdimlbipgihnbhfihc',{kind:'connect'});if(!status?.attached)throw new Error('尚未连接 Host，请点击 AnyRemote Passkey 扩展图标。');}
+async function capabilities(){try{await connected();note('已连接。'+'Host 平台认证器可用：'+await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable());}catch(e){note(e.name+': '+e.message);}}
+async function register(){
+ if(controller){note('已有认证请求，请先完成或取消。');return;}
+ controller=new AbortController();const challenge=crypto.getRandomValues(new Uint8Array(32));
+ try{
+  await connected();note('等待 Host 认证…');
+  const credential=await navigator.credentials.create({signal:controller.signal,publicKey:{rp:{id:location.hostname,name:'AnyRemote local test'},user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'AnyRemote test',displayName:'AnyRemote test'},challenge,pubKeyCredParams:[{type:'public-key',alg:-7}],authenticatorSelection:{residentKey:'preferred',userVerification:'required'},attestation:'none',timeout:60000,extensions:{credProps:true}}});
+  const client=JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON));
+  if(client.origin!==location.origin||client.type!=='webauthn.create'||client.challenge!==b64(challenge))throw new Error('创建响应的来源或挑战值不匹配');
+  saved={id:credential.rawId,key:await crypto.subtle.importKey('spki',credential.response.getPublicKey(),{name:'ECDSA',namedCurve:'P-256'},false,['verify'])};
+  note('测试 Passkey 已创建。点击“使用测试 Passkey”验证签名。');
+ }catch(e){note(e.name+': '+e.message);}finally{controller=null;}
+}
+function signatureRaw(der){let b=new Uint8Array(der),i=2;if(b[0]!==48)throw Error('Invalid DER');const out=new Uint8Array(64);for(let n=0;n<2;n++){if(b[i++]!==2)throw Error('Invalid integer');let len=b[i++],v=b.slice(i,i+len);i+=len;while(v.length>32&&v[0]===0)v=v.slice(1);if(v.length>32)throw Error('Oversized integer');out.set(v,n*32+32-v.length);}return out;}
+async function authenticate(){
+ if(controller){note('已有认证请求，请先完成或取消。');return;}
+ if(!saved){note('请先创建本页的测试 Passkey。');return;}
+ controller=new AbortController();const challenge=crypto.getRandomValues(new Uint8Array(32));
+ try{
+  await connected();note('等待 Host 认证…');
+  const credential=await navigator.credentials.get({signal:controller.signal,publicKey:{rpId:location.hostname,challenge,allowCredentials:[{type:'public-key',id:saved.id}],userVerification:'required',timeout:60000}});
+  const r=credential.response,client=JSON.parse(new TextDecoder().decode(r.clientDataJSON));
+  if(client.origin!==location.origin||client.type!=='webauthn.get'||client.challenge!==b64(challenge))throw Error('认证响应的来源或挑战值不匹配');
+  const auth=new Uint8Array(r.authenticatorData),rp=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(location.hostname)));
+  if(!rp.every((x,i)=>auth[i]===x)||(auth[32]&5)!==5)throw Error('RP、用户在场或用户验证标志不正确');
+  const hash=await crypto.subtle.digest('SHA-256',r.clientDataJSON),signed=new Uint8Array(auth.length+hash.byteLength);signed.set(auth);signed.set(new Uint8Array(hash),auth.length);
+  const valid=await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},saved.key,signatureRaw(r.signature),signed);
+  if(!valid)throw Error('签名校验失败');note('签名验证通过。来源、挑战值、RP 和用户验证标志均匹配。');
+ }catch(e){note(e.name+': '+e.message);}finally{controller=null;}
+}
+async function selftest(){try{
+ document.title='AnyRemote Passkey progress connecting';await connected();document.title='AnyRemote Passkey progress capabilities';const uvpaa=await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+ // The automated client rejects before calling any native authenticator.
+ // A wrong/missing guard must fail the test, never be counted as a rejection.
+ let guarded=false;
+ try{await navigator.credentials.get({publicKey:{rpId:location.hostname,challenge:crypto.getRandomValues(new Uint8Array(32)),timeout:1000}});}catch(e){guarded=e.name==='NotAllowedError'&&e.message.includes('disabled in this unattended probe');}
+ if(!guarded)throw Error('Host authentication guard was not confirmed');
+ const controller=new AbortController();controller.abort();let cancelled=false;
+ try{await navigator.credentials.get({signal:controller.signal,publicKey:{rpId:location.hostname,challenge:crypto.getRandomValues(new Uint8Array(32))}});}catch(e){cancelled=e.name==='AbortError';}
+ if(!cancelled)throw Error('Aborted browser request did not stop');
+ document.title='AnyRemote Passkey selftest '+new URLSearchParams(location.search).get('selftest')+' PASS uvpaa='+uvpaa;
+ note('自动检查通过：已连接 Host、系统能力查询及请求拒绝往返成功、浏览器取消正确。真实认证签名仍需手动测试。');
+}catch(e){document.title='AnyRemote Passkey selftest '+new URLSearchParams(location.search).get('selftest')+' FAIL '+e.name+': '+e.message;note(e.name+': '+e.message);}}
+if(new URLSearchParams(location.search).has('selftest'))void selftest();
+</script>

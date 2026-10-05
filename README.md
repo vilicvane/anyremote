@@ -8,6 +8,8 @@ RDP 兼容性目标是最终产品保留用户使用 RDP 的能力，允许通�
 
 ## 单 APP 客户端演示
 
+2026-10-05 已接入默认通信麦克风转发，启动时关闭，使用 Opus 发送到 VM 虚拟录音设备；确定信号、静音、重启和断连实测见 [麦克风](docs/microphone.md)。同日接入 Edge 官方 WebAuthn 代理与 Host Windows 认证入口；能力查询及错误返回已通过真实连接验证，真实认证器的签名验证仍待用户配合，范围见 [Passkey 转发](docs/passkey.md)。
+
 最新 v17 补齐五按钮、双向滚轮、透明弹窗和模态窗口间的输入交接；真实 Edge 的右键菜单、文件对话框、侧键导航与 remote IDD 下的 192 DPI／4K 交互已验证。[本轮实现与边界](docs/windows-prestudy.md#通用鼠标透明弹窗与模态交接v172026-10-03) 演示产物使用 `target/checkpoint-v17/release`；之前的一次断连清理停滞未在本轮复现，仍保留为未解决项。
 
 2026-10-01 已在 Windows 11 Pro 客机验证：WGC 捕获指定 HWND 的客户区，经过 Hyper-V Socket 传到宿主机原生客户端，再通过同一连接把点击、普通按键和 Unicode 输入事件交回客机的 SendInput。源 APP 始终为同一 PID/HWND；自动验收的画面输入计数为 `0 → 1 → 2 → 3`，用户也已实际确认客户端的鼠标和键盘可用。[自动验收](artifacts/app-demo-20261001-01/self-test-02/self-test.json)

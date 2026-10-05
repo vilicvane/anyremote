@@ -83,6 +83,12 @@ mod lab_ime_recorder;
 mod microphone;
 #[path = "../paint_buffer.rs"]
 mod paint_buffer;
+#[path = "../passkey.rs"]
+mod passkey;
+#[path = "../passkey_pipe.rs"]
+mod passkey_pipe;
+#[path = "../passkey_stream.rs"]
+mod passkey_stream;
 #[path = "../remote_wire.rs"]
 mod remote_wire;
 use hyperv_socket::HyperVStream;
@@ -122,6 +128,9 @@ struct Arguments {
     /// Deterministic diagnostic source; never captures ambient microphone audio.
     #[arg(long, hide = true, conflicts_with = "microphone_device")]
     microphone_test_process: Option<u32>,
+    /// Unattended diagnostics must never open an authenticator prompt.
+    #[arg(long, hide = true)]
+    passkey_capabilities_only: bool,
     /// Bound encoded frames awaiting a decoder acknowledgement; no pacing timer.
     #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=4))]
     video_in_flight: u8,
@@ -235,13 +244,14 @@ impl Connection {
         audio_session: Option<String>,
         video: anyremote_probe::video_wire::Config,
     ) -> Result<Self> {
-        Self::connect_channels(args, audio_session, video, false)
+        Self::connect_channels(args, audio_session, video, false, false)
     }
     fn connect_channels(
         args: &Arguments,
         audio_session: Option<String>,
         mut video: anyremote_probe::video_wire::Config,
         microphone: bool,
+        passkey: bool,
     ) -> Result<Self> {
         video.max_fps = args.max_fps;
         let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
@@ -259,6 +269,7 @@ impl Connection {
             audio_session,
             video,
             microphone,
+            passkey,
         )?;
         Ok(Self {
             stream,
@@ -1417,7 +1428,7 @@ fn worker(
             diagnostic_pixels: args.diagnostic_pixel_samples,
         };
         let mut stream =
-            Connection::connect_channels(&args, Some(nonce.clone()), video, true)?.stream;
+            Connection::connect_channels(&args, Some(nonce.clone()), video, true, true)?.stream;
         let mut accepted = [0];
         std::io::Read::read_exact(&mut stream, &mut accepted)?;
         ensure!(accepted == *b"A", "Audio pairing was not acknowledged");
@@ -1437,8 +1448,14 @@ fn worker(
         )?;
         std::io::Read::read_exact(&mut stream, &mut accepted)?;
         ensure!(accepted == *b"M", "Microphone pairing was not acknowledged");
-        let microphone_stream =
-            Connection::connect_channels(&args, Some(nonce), Default::default(), true)?.stream;
+        let microphone_stream = Connection::connect_channels(
+            &args,
+            Some(nonce.clone()),
+            Default::default(),
+            true,
+            false,
+        )?
+        .stream;
         let mic_control = shared.lock().unwrap().microphone.clone();
         let mic_shared = shared.clone();
         let mic_telemetry = telemetry.clone();
@@ -1452,6 +1469,20 @@ fn worker(
             Arc::new(move || {
                 mic_telemetry.status(&mic_shared.lock().unwrap(), true);
                 post_ui_update(hwnd, &mic_notification);
+            }),
+        )?;
+        std::io::Read::read_exact(&mut stream, &mut accepted)?;
+        ensure!(accepted == *b"P", "Passkey pairing was not acknowledged");
+        let passkey_socket =
+            Connection::connect_channels(&args, Some(nonce), Default::default(), false, true)?
+                .stream;
+        let passkey_telemetry = telemetry.clone();
+        let _passkeys = passkey_stream::client(
+            passkey_socket,
+            hwnd,
+            args.passkey_capabilities_only,
+            Arc::new(move |phase, id| {
+                passkey_telemetry.trace("passkey", json!({"phase":phase,"request_id":id}));
             }),
         )?;
         stream.set_read_timeout(None)?;

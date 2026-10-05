@@ -65,6 +65,12 @@ mod host_pipeline;
 mod hyperv_socket;
 #[path = "../microphone.rs"]
 mod microphone;
+#[path = "../passkey.rs"]
+mod passkey;
+#[path = "../passkey_pipe.rs"]
+mod passkey_pipe;
+#[path = "../passkey_stream.rs"]
+mod passkey_stream;
 #[path = "../pointer_gesture.rs"]
 mod pointer_gesture;
 #[path = "../remote_display.rs"]
@@ -2214,7 +2220,8 @@ impl Host {
             ensure!(
                 pair.token == token
                     && pair.audio_session.as_deref() == Some(session.as_str())
-                    && !pair.microphone,
+                    && !pair.microphone
+                    && !pair.passkey,
                 "Audio channel authentication or session mismatch"
             );
             self.target.validate()?;
@@ -2237,10 +2244,40 @@ impl Host {
                 .context("Microphone pairing deadline")?;
             let pair = remote_wire::read_session_hello(&mut mic)?;
             ensure!(
-                pair.token == token && pair.audio_session == hello.audio_session && pair.microphone,
+                pair.token == token
+                    && pair.audio_session == hello.audio_session
+                    && pair.microphone
+                    && !pair.passkey,
                 "Microphone channel authentication or session mismatch"
             );
             Some(microphone::receive(mic, self.microphone_endpoint.clone())?)
+        } else {
+            None
+        };
+        let _passkeys = if hello.passkey {
+            std::io::Write::write_all(&mut stream, b"P")?;
+            let mut socket = listener
+                .accept_timeout(Duration::from_secs(5))?
+                .context("Passkey pairing deadline")?;
+            let pair = remote_wire::read_session_hello(&mut socket)?;
+            ensure!(
+                pair.token == token
+                    && pair.audio_session == hello.audio_session
+                    && pair.passkey
+                    && !pair.microphone,
+                "Passkey channel authentication or session mismatch"
+            );
+            match passkey_stream::host(socket) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    log(
+                        &mut self.log,
+                        "passkey_unavailable",
+                        json!({"error":format!("{error:#}")}),
+                    )?;
+                    None
+                }
+            }
         } else {
             None
         };
