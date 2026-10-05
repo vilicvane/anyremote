@@ -7,6 +7,8 @@ param(
  [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000,
  [switch]$SoftwareDecode,
  [ValidateRange(1,4)][int]$VideoInFlight=2,
+ [ValidateRange(0,240)][int]$MaxFps=60,
+ [int[][]]$Sizes=@(@(1600,1000),@(3840,1956),@(1001,1001)),
  [ValidateRange(60,3600)][int]$ObservationFrames=600
 )
 # Run against Start-LabAudioDemo -AnimateVideo. All host actions stay on an
@@ -25,6 +27,7 @@ foreach($codec in $Codecs){
  $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
  if($SoftwareDecode){$args+=' --software-decode'}
  $args+=' --video-in-flight '+$VideoInFlight
+ $args+=' --max-fps '+$MaxFps
  $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
  $h=0
  function WaitState([scriptblock]$condition){
@@ -49,7 +52,7 @@ foreach($codec in $Codecs){
   $ready=WaitState {param($s) $s.connected -and $s.viewport_ready -and $s.video.frame.codec-eq$codec}
   $h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)
   if(-not $h){throw 'Missing client root'}
-  foreach($size in @(@(1600,1000),@(3840,1956),@(1001,1001))){
+  foreach($size in $Sizes){
    $frame=[IsolatedViewer]::FrameOn($viewer.Name,$viewer.Pid,$h)
    $width=$size[0]+($frame.Window.Right-$frame.Window.Left)-$frame.Client.Right
    $height=$size[1]+[int](78*$frame.Dpi/96)+($frame.Window.Bottom-$frame.Window.Top)-$frame.Client.Bottom
@@ -58,11 +61,14 @@ foreach($codec in $Codecs){
    $first=$ready.video
    $end=WaitState {param($s) $s.video.frames-ge($first.frames+$ObservationFrames)}
    $last=$end.video
+   if($last.requested_max_fps -ne $MaxFps){throw 'Client capture limit was not negotiated'}
    if($last.frame.codec-ne$codec -or $last.fallback){throw 'Video codec fell back'}
    if($codec-eq'h264'-and$SoftwareDecode-and$last.frame.decoder_backend-notlike'software:*'){throw 'Software decoder override was ignored'}
    if($end.input_rejected-ne0 -or $end.input_dropped-ne0){throw 'Video resize rejected input'}
+   if(-not $end.frame_latency -or $end.frame_latency.capture_to_submit_ms -le 0){throw 'Frame latency estimate is unavailable'}
    $seconds=$last.elapsed_seconds-$first.elapsed_seconds
-   $record=@{case="$codec-$($size[0])x$($size[1])";passed=$true;seconds=$seconds;frames=($last.frames-$first.frames);fps=(($last.frames-$first.frames)/$seconds);mbps=(($last.bytes-$first.bytes)*8/$seconds/1000000);video=$last.frame;geometry=$end.geometry}
+   if($MaxFps -gt 0 -and (($last.frames-$first.frames)/$seconds) -gt ($MaxFps*1.05)){throw 'Observed capture rate exceeds the configured limit'}
+   $record=@{case="$codec-$($size[0])x$($size[1])";passed=$true;max_fps=$MaxFps;frame_latency=$end.frame_latency;seconds=$seconds;frames=($last.frames-$first.frames);fps=(($last.frames-$first.frames)/$seconds);mbps=(($last.bytes-$first.bytes)*8/$seconds/1000000);video=$last.frame;geometry=$end.geometry}
    $records.Add($record)
    $records|ConvertTo-Json -Depth 9|Set-Content "$Out/results.json"
   }

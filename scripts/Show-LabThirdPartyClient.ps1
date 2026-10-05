@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Record,[switch]$Frameless)
+param([Parameter(Mandatory)][string]$Record,[switch]$Frameless,[ValidateRange(0,240)][int]$MaxFps=60)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
 $repo=Split-Path $PSScriptRoot -Parent
@@ -15,10 +15,12 @@ if(Test-Path $out){throw 'Client output exists; prepare a new demo run'}
 $args=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',($lab.token_file),'--out',$out,'--window-title',('AnyRemote - '+$run.title))
 if($run.content_scale_percent){$args+=@('--content-scale-percent',[string]$run.content_scale_percent)}
 if($Frameless){$args+='--frameless'}
+$args+=@('--max-fps',[string]$MaxFps)
 . "$PSScriptRoot/LabClientLauncher.ps1"
 $client=Get-Process -Id ([LabClientLauncher]::Start($exe,$args,$repo))
 $run|Add-Member client_pid $client.Id
 $run|Add-Member client_start_ticks $client.StartTime.ToUniversalTime().Ticks
+$run|Add-Member max_fps $MaxFps
 $run|ConvertTo-Json -Depth 14|Set-Content $Record
 $pwsh=(Get-Process -Id $PID).Path
 $watcher=Start-Process $pwsh -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-File',('"'+(Join-Path $PSScriptRoot 'Watch-LabThirdPartyClient.ps1')+'"'),'-Record',('"'+(Resolve-Path $Record).Path+'"')) -WindowStyle Hidden -PassThru

@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-const PROTOCOL: &str = "anyremote-app-demo-v22";
+pub const PROTOCOL: &str = "anyremote-app-demo-v23";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -255,6 +255,8 @@ pub enum ResponseKind {
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HostTiming {
+    pub wgc_timestamp_us: Option<i64>,
+    pub clock_reply: Option<anyremote_probe::frame_latency::ClockReply>,
     pub capture_stages: Option<anyremote_probe::capture_timing::CaptureTiming>,
     pub request_received_us: Option<u64>,
     pub input_started_us: Option<u64>,
@@ -595,6 +597,7 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Request> {
 #[serde(deny_unknown_fields)]
 pub struct FrameAck {
     pub decoded_frame: u64,
+    pub client_send_us: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,8 +614,19 @@ pub fn read_client_message(reader: &mut impl Read) -> io::Result<ClientMessage> 
     }
     Ok(message)
 }
-pub fn write_frame_ack(writer: &mut impl Write, decoded_frame: u64) -> io::Result<()> {
-    write_json(writer, &FrameAck { decoded_frame }, MAX_JSON_BYTES)?;
+pub fn write_frame_ack(
+    writer: &mut impl Write,
+    decoded_frame: u64,
+    client_send_us: u64,
+) -> io::Result<()> {
+    write_json(
+        writer,
+        &FrameAck {
+            decoded_frame,
+            client_send_us,
+        },
+        MAX_JSON_BYTES,
+    )?;
     writer.flush()
 }
 
@@ -810,10 +824,23 @@ pub fn read_video_response(
     anyremote_probe::gpu_video::Pixels,
     anyremote_probe::video_wire::Stats,
 )> {
+    let (response, pixels, stats, _) = read_video_response_timed(codec, reader)?;
+    Ok((response, pixels, stats))
+}
+pub fn read_video_response_timed(
+    codec: &mut anyremote_probe::video_wire::Reader,
+    reader: &mut impl Read,
+) -> anyhow::Result<(
+    Response,
+    anyremote_probe::gpu_video::Pixels,
+    anyremote_probe::video_wire::Stats,
+    std::time::Instant,
+)> {
     let response: Response = read_json(reader, MAX_JSON_BYTES)?;
+    let header_received = std::time::Instant::now();
     frame_size(&response)?;
     let (pixels, stats) = codec.read_pixels(reader, video_image(&response))?;
-    Ok((response, pixels, stats))
+    Ok((response, pixels, stats, header_received))
 }
 
 #[cfg(test)]
@@ -828,7 +855,7 @@ mod tests {
         };
         let mut wire = Vec::new();
         write_request(&mut wire, &request).unwrap();
-        write_frame_ack(&mut wire, 100).unwrap();
+        write_frame_ack(&mut wire, 100, 1234).unwrap();
         write_request(&mut wire, &request).unwrap();
         let mut reader = Cursor::new(wire);
         assert!(
@@ -836,7 +863,10 @@ mod tests {
         );
         assert!(matches!(
             read_client_message(&mut reader).unwrap(),
-            ClientMessage::FrameAck(FrameAck { decoded_frame: 100 })
+            ClientMessage::FrameAck(FrameAck {
+                decoded_frame: 100,
+                client_send_us: 1234
+            })
         ));
         assert!(
             matches!(read_client_message(&mut reader).unwrap(), ClientMessage::Input(r) if r == request)
@@ -1123,6 +1153,37 @@ mod tests {
         .unwrap();
         assert!(read_hello(&mut Cursor::new(wire)).is_err());
         assert!(write_hello(&mut Vec::new(), &"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn capture_limit_is_negotiated_and_untrusted_rates_are_rejected() {
+        for max_fps in [0, 30, 60, 120, 240] {
+            let config = anyremote_probe::video_wire::Config {
+                max_fps,
+                ..Default::default()
+            };
+            let mut wire = vec![];
+            write_media_hello(&mut wire, "token", None, config).unwrap();
+            assert_eq!(read_session_hello(&mut &wire[..]).unwrap().video, config);
+        }
+        let bad = anyremote_probe::video_wire::Config {
+            max_fps: 241,
+            ..Default::default()
+        };
+        assert!(write_media_hello(&mut vec![], "token", None, bad).is_err());
+        let mut wire = vec![];
+        write_json(
+            &mut wire,
+            &Hello {
+                protocol: PROTOCOL.into(),
+                token: "token".into(),
+                audio_session: None,
+                video: bad,
+            },
+            MAX_HELLO_BYTES,
+        )
+        .unwrap();
+        assert!(read_session_hello(&mut &wire[..]).is_err());
     }
 
     #[test]

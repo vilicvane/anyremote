@@ -145,7 +145,7 @@ impl WindowCapture {
     }
 
     pub fn new(hwnd: HWND, include_secondary: bool) -> Result<Self> {
-        Self::new_configured(hwnd, include_secondary, None, None)
+        Self::new_configured(hwnd, include_secondary, None, None, 0)
     }
 
     /// Choose the cursor policy before StartCapture, so even the first queued
@@ -156,7 +156,7 @@ impl WindowCapture {
         include_secondary: bool,
         cursor_enabled: bool,
     ) -> Result<Self> {
-        Self::new_configured(hwnd, include_secondary, Some(cursor_enabled), None)
+        Self::new_configured(hwnd, include_secondary, Some(cursor_enabled), None, 0)
     }
 
     /// WGC invokes this notification from its worker thread. The callback must
@@ -184,7 +184,22 @@ impl WindowCapture {
             include_secondary,
             Some(cursor_enabled),
             Some(Arc::new(wake)),
+            0,
         )
+    }
+
+    #[allow(dead_code)] // Streaming host only; observation probes remain uncapped.
+    pub fn new_rate_limited(
+        hwnd: HWND,
+        max_fps: u16,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::new_configured(hwnd, false, Some(false), Some(Arc::new(wake)), max_fps)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_native_rate_control(&self) -> bool {
+        self.minimum_update_interval_100ns.is_some()
     }
 
     fn new_configured(
@@ -192,7 +207,9 @@ impl WindowCapture {
         include_secondary: bool,
         cursor_enabled: Option<bool>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        max_fps: u16,
     ) -> Result<Self> {
+        let interval = anyremote_probe::frame_pacing::interval_100ns(max_fps)?;
         initialize()?;
         ensure!(!hwnd.0.is_null(), "capture HWND must not be null");
         ensure!(
@@ -339,18 +356,19 @@ impl WindowCapture {
         if let Some(enabled) = cursor_enabled {
             capture.set_cursor_capture_enabled(enabled)?;
         }
-        // Request updates as soon as WGC makes them available. Older Windows
-        // lacks this optional interface and retains its OS capture cadence.
+        // Let Windows limit capture production before copies and encoding.
+        // Older Windows lacks this interface; the host's capture worker uses
+        // a pending-frame deadline instead, never dropping the final update.
         match capture
             .session
-            .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 })
+            .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
         {
             Ok(()) => {
                 capture.minimum_update_interval_100ns =
                     Some(capture.session.MinUpdateInterval()?.Duration);
             }
             Err(error) if error.code() == windows::Win32::Foundation::E_NOINTERFACE => {}
-            Err(error) => return Err(error).context("request immediate WGC updates"),
+            Err(error) => return Err(error).context("set WGC capture interval"),
         }
         capture
             .session

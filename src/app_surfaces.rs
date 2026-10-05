@@ -69,6 +69,7 @@ pub struct Entry {
 }
 
 pub struct Surfaces {
+    pub max_fps: u16,
     pub entries: HashMap<u64, Entry>,
     pub order: Vec<u64>,
     pub revision: u64,
@@ -79,6 +80,7 @@ pub struct Surfaces {
 impl Surfaces {
     pub fn new(book: Arc<Mutex<WindowRevisions>>) -> Self {
         Self {
+            max_fps: anyremote_probe::frame_pacing::DEFAULT_MAX_FPS,
             entries: HashMap::new(),
             order: vec![],
             revision: 1,
@@ -157,6 +159,7 @@ impl Surfaces {
                         origin,
                         revision.clone(),
                         true,
+                        self.max_fps,
                     )?;
                     let geometry = CaptureGeometry::new(
                         native.clone(),

@@ -18,7 +18,8 @@ use anyhow::{Context, Result, ensure};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+            CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            WPARAM,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
@@ -96,10 +97,9 @@ impl MessageWake {
             let milliseconds = match deadline {
                 None => INFINITE,
                 Some(end) => end
-                    .checked_duration_since(Instant::now())
-                    .context("capture message wait deadline")?
-                    .as_millis()
-                    .max(1)
+                    .saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .div_ceil(1_000_000)
                     .min(u32::MAX as u128 - 1) as u32,
             };
             let result = MsgWaitForMultipleObjectsEx(
@@ -109,7 +109,9 @@ impl MessageWake {
                 MWMO_INPUTAVAILABLE,
             );
             ensure!(
-                result.0 == WAIT_OBJECT_0.0 || result.0 == WAIT_OBJECT_0.0 + 1,
+                result == WAIT_TIMEOUT
+                    || result.0 == WAIT_OBJECT_0.0
+                    || result.0 == WAIT_OBJECT_0.0 + 1,
                 "capture message wait failed: {}",
                 result.0
             );
@@ -572,6 +574,16 @@ mod tests {
         assert_ne!(book.get(123), reused);
     }
     use std::time::Duration;
+
+    #[test]
+    fn capture_deadline_expiry_is_a_normal_wakeup() {
+        let wake = MessageWake::new().unwrap();
+        wake.wait_until(Some(Instant::now())).unwrap();
+        wake.wait_until(Some(Instant::now() + Duration::from_millis(2)))
+            .unwrap();
+        wake.notify();
+        wake.wait().unwrap();
+    }
 
     #[test]
     fn capture_wake_dispatches_native_messages_and_keeps_pre_wait_notifications() {

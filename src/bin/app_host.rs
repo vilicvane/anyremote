@@ -1444,6 +1444,11 @@ impl ConnectionIo {
         let outbox = Outbox::new(64);
         outbox.set_frame_window(video.max_in_flight);
         let frame_credits = outbox.clone();
+        let clock_reply = Arc::new(Mutex::new(
+            None::<anyremote_probe::frame_latency::ClockReply>,
+        ));
+        let incoming_clock = clock_reply.clone();
+        let capture_clock = anyremote_probe::frame_latency::CaptureClock::new(origin)?;
         let fail = failed.clone();
         let signal = wake.clone();
         let shutdown = control.control_handle();
@@ -1455,7 +1460,13 @@ impl ConnectionIo {
                         let request = match remote_wire::read_client_message(&mut reader)? {
                             remote_wire::ClientMessage::Input(request) => request,
                             remote_wire::ClientMessage::FrameAck(ack) => {
+                                let server_receive_us = elapsed_us(origin);
                                 frame_credits.acknowledge_frame(ack.decoded_frame)?;
+                                *incoming_clock.lock().unwrap() =
+                                    Some(anyremote_probe::frame_latency::ClockReply {
+                                        client_send_us: ack.client_send_us,
+                                        server_receive_us,
+                                    });
                                 continue;
                             }
                         };
@@ -1487,6 +1498,8 @@ impl ConnectionIo {
                     let mut codec=anyremote_probe::video_wire::Writer::new(video)?;
                     while let Some(mut message) = outgoing.take() {
                         if let Some(timing) = &mut message.response.host_timing {
+                            timing.wgc_timestamp_us = capture_clock.source_us(message.response.timestamp_100ns);
+                            timing.clock_reply = clock_reply.lock().unwrap().take();
                             timing.write_started_us = elapsed_us(origin);
                         }
                         let stats=remote_wire::write_video_response(
@@ -1580,7 +1593,9 @@ impl CapturePump {
         origin: Instant,
         native_revision: Arc<AtomicU64>,
         full_window: bool,
+        max_fps: u16,
     ) -> Result<Self> {
+        let mut fallback_pacer = anyremote_probe::frame_pacing::FramePacer::new(max_fps)?;
         let hwnd_value = hwnd.0 as usize;
         let pending = Arc::new(Mutex::new(None));
         let requested = Arc::new(Mutex::new(None::<CaptureGeometry>));
@@ -1596,8 +1611,9 @@ impl CapturePump {
                 let hwnd = HWND(hwnd_value as *mut _);
                 let mut current: Option<CaptureGeometry> = None;
                 let mut capture: Option<WindowCapture> = None;
+                let mut pending_deadline = None;
                 loop {
-                    if let Err(error) = signal.wait() {
+                    if let Err(error) = signal.wait_until(pending_deadline.take()) {
                         if let Some(spec) = current.take() {
                             *slot.lock().unwrap() = Some(CapturedUpdate {
                                 stages: None,
@@ -1628,8 +1644,9 @@ impl CapturePump {
                         capture.take();
                         current = Some(spec.clone());
                         let arrived = signal.clone();
-                        match WindowCapture::new_event_driven(hwnd, false, move || arrived.notify())
-                        {
+                        match WindowCapture::new_rate_limited(hwnd, max_fps, move || {
+                            arrived.notify()
+                        }) {
                             Ok(session) => {
                                 capture = Some(session);
                                 signal.notify();
@@ -1650,6 +1667,16 @@ impl CapturePump {
                     let (Some(spec), Some(capture)) = (&current, &mut capture) else {
                         continue;
                     };
+                    // Only the unsupported-WGC fallback needs a timed wait.
+                    // Leave the newest frame in the pool until it is due; its
+                    // deadline survives even if the source becomes static.
+                    // Geometry/closure commands and native messages still wake us.
+                    if !capture.has_native_rate_control()
+                        && let Some(deadline) = fallback_pacer.deadline(Instant::now())
+                    {
+                        pending_deadline = Some(deadline);
+                        continue;
+                    }
                     let began_us = elapsed_us(origin);
                     let mut stages = None;
                     let result = (|| -> Result<Option<CapturedFrame>> {
@@ -1662,6 +1689,7 @@ impl CapturePump {
                         let Some(frame) = capture.try_latest_image(!full_window)? else {
                             return Ok(None);
                         };
+                        fallback_pacer.captured(Instant::now());
                         let crop_started = Instant::now();
                         let mut target = Target::new(hwnd_value, pid)?;
                         target.full_window = full_window;
@@ -2210,8 +2238,10 @@ impl Host {
             self.origin,
             self.native_geometry_revision.clone(),
             false,
+            hello.video.max_fps,
         )?;
         self.surfaces.clear();
+        self.surfaces.max_fps = hello.video.max_fps;
         self.input_target = None;
         self.active_surface = None;
         self.geometry = None;
@@ -2249,7 +2279,7 @@ impl Host {
             log(
                 &mut self.log,
                 "connected",
-                json!({"protocol":"event-driven v21","video":hello.video}),
+                json!({"protocol":remote_wire::PROTOCOL,"video":hello.video}),
             )?;
             let mut sequence = None;
             let mut last_request = Instant::now();

@@ -101,6 +101,9 @@ const DIAGNOSTIC_COPYDATA: usize = 0x41524337;
 
 #[derive(Clone, Parser)]
 struct Arguments {
+    /// Maximum remote capture frames per second, per window; 0 is unlimited.
+    #[arg(long, default_value_t = anyremote_probe::frame_pacing::DEFAULT_MAX_FPS, value_parser = clap::value_parser!(u16).range(0..=240))]
+    max_fps: u16,
     #[arg(long,value_enum,default_value_t=anyremote_probe::video_wire::Mode::H264)]
     video_codec: anyremote_probe::video_wire::Mode,
     #[arg(long,default_value_t=12_000_000,value_parser=clap::value_parser!(u32).range(100_000..=100_000_000))]
@@ -221,8 +224,9 @@ impl Connection {
     fn connect_session(
         args: &Arguments,
         audio_session: Option<String>,
-        video: anyremote_probe::video_wire::Config,
+        mut video: anyremote_probe::video_wire::Config,
     ) -> Result<Self> {
+        video.max_fps = args.max_fps;
         let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
             .context("Read session token file")?;
         let mut stream = HyperVStream::connect(
@@ -836,6 +840,9 @@ fn preedit_flags(flags: isize) -> bool {
 
 #[derive(Clone)]
 struct Shared {
+    clock: anyremote_probe::frame_latency::ClockEstimate,
+    frame_latency: Option<anyremote_probe::frame_latency::FrameLatency>,
+    last_submission: Option<(u64, i64, u64)>,
     video: serde_json::Value,
     video_label: String,
     audio: Arc<audio_stream::Playback>,
@@ -898,6 +905,37 @@ fn geometry_ready(
 }
 
 impl Shared {
+    fn record_submission(&mut self, frame: &Frame, submit_us: u64) {
+        if self
+            .last_submission
+            .is_none_or(|(id, _, _)| id != frame.response.frame_id)
+        {
+            self.frame_latency = None;
+            self.last_submission = frame
+                .response
+                .host_timing
+                .as_ref()
+                .and_then(|t| t.capture_started_us)
+                .and_then(|time| i64::try_from(time).ok())
+                .map(|source| (frame.response.frame_id, source, submit_us));
+        }
+        if let Some((id, source, submit)) = self.last_submission
+            && self.frame_latency.is_none()
+        {
+            self.frame_latency = self.clock.frame(id, source, submit);
+        }
+    }
+    fn frame_latency_label(&self) -> String {
+        self.frame_latency.as_ref().map_or_else(
+            || "Frame: measuring".into(),
+            |s| {
+                format!(
+                    "Frame ~{:.1} ms (+/-{:.1}, to submit)",
+                    s.capture_to_submit_ms, s.clock_uncertainty_ms
+                )
+            },
+        )
+    }
     fn pending_viewport(&self) -> Option<&ViewportSpec> {
         self.viewport
             .as_ref()
@@ -930,6 +968,9 @@ impl Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            clock: Default::default(),
+            frame_latency: None,
+            last_submission: None,
             video: serde_json::Value::Null,
             video_label: "Video: connecting".into(),
             audio: Arc::default(),
@@ -990,6 +1031,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     json!({
         "audio": shared.audio.snapshot(),
         "video": shared.video,
+        "frame_latency": shared.frame_latency,
         "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
@@ -1293,6 +1335,7 @@ fn worker(
         let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
         let nonce = format!("{:032x}", nonce.to_u128());
         let video = anyremote_probe::video_wire::Config {
+            max_fps: args.max_fps,
             max_in_flight: args.video_in_flight,
             qp: args.video_qp,
             mode: args.video_codec,
@@ -1362,15 +1405,27 @@ fn worker(
                 let mut video_frames = 0u64;
                 let mut source = None;
                 loop {
-                    let (mut response, bgra, video) =
-                        remote_wire::read_video_response(&mut video_decoder, &mut reader)?;
+                    let (mut response, bgra, video, header_received) =
+                        remote_wire::read_video_response_timed(&mut video_decoder, &mut reader)?;
                     let received = Instant::now();
+                    if let Some(timing) = &response.host_timing
+                        && let Some(reply) = timing.clock_reply
+                    {
+                        reader_shared.lock().unwrap().clock.observe(
+                            reply,
+                            timing.write_started_us,
+                            header_received
+                                .saturating_duration_since(reader_telemetry.started)
+                                .as_micros() as u64,
+                        );
+                    }
                     if response.surface.is_none() && !bgra.is_empty() {
                         // Share only the byte writer with input. No input-state
                         // lock is held while returning a decoded-frame credit.
                         remote_wire::write_frame_ack(
                             &mut *frame_ack_writer.lock().unwrap(),
                             response.frame_id,
+                            reader_telemetry.now_us(),
                         )?;
                         let start = *video_started.get_or_insert(received);
                         video_bytes += video.wire_bytes as u64;
@@ -1415,7 +1470,12 @@ fn worker(
                                 rate
                             )
                         };
-                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"max_in_flight":args.video_in_flight,"fallback":fallback});
+                        state.video_label.push_str(&if args.max_fps == 0 {
+                            "  |  Uncapped".into()
+                        } else {
+                            format!("  |  Max {} fps", args.max_fps)
+                        });
+                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"requested_max_fps":args.max_fps,"max_in_flight":args.video_in_flight,"fallback":fallback});
                     }
                     let identity = (response.source_pid, response.source_hwnd);
                     playback.validate_source(identity)?;
@@ -1490,6 +1550,24 @@ fn worker(
                                 );
                             let mut queue = reader_events.lock().unwrap();
                             let mut state = reader_shared.lock().unwrap();
+                            if let Some(timing) = &response.host_timing
+                                && let Some(server_receive_us) = timing.request_received_us
+                            {
+                                state.clock.observe(
+                                    anyremote_probe::frame_latency::ClockReply {
+                                        client_send_us: sent
+                                            .sent
+                                            .saturating_duration_since(reader_telemetry.started)
+                                            .as_micros()
+                                            as u64,
+                                        server_receive_us,
+                                    },
+                                    timing.write_started_us,
+                                    header_received
+                                        .saturating_duration_since(reader_telemetry.started)
+                                        .as_micros() as u64,
+                                );
+                            }
                             if let Some(generation) = failed_viewport
                                 && state.reject_viewport(generation)
                             {
@@ -3371,10 +3449,11 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 state.frame.clone(),
                 state.audio.label(),
                 format!(
-                    "Frames: {}  Input: {}  RTT: {:.0} ms  {}",
+                    "{}  RTT: {:.0} ms  Frames: {}  Input: {}  {}",
+                    state.frame_latency_label(),
+                    latency,
                     state.received,
                     state.accepted,
-                    latency,
                     paint_status(&state)
                 ),
                 state.connected,
@@ -3586,9 +3665,15 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
         let _ = EndPaint(hwnd, &ps);
         if copied.is_ok() {
             if let Some(frame) = painted_frame {
+                let frame_latency = {
+                    let mut state = ui.shared.lock().unwrap();
+                    state.record_submission(&frame, paint_completed_us);
+                    ui.telemetry.status(&state, true);
+                    state.frame_latency.clone()
+                };
                 let diagnostic_id = ui.diagnostic_paint_id();
                 let value = json!({"event":"frame_painted","t_us":paint_completed_us,"paint_started_us":paint_started_us,"paint_duration_us":paint_completed_us-paint_started_us,"frame_id":frame.response.frame_id,
-                    "seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
+                    "frame_latency":frame_latency,"seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
                     "commit_id":diagnostic_id,"source_pid":frame.response.source_pid,"source_hwnd":frame.response.source_hwnd,"geometry":frame.response.geometry});
                 let save = ui.telemetry.capture_paints && diagnostic_id.is_some();
                 ui.telemetry.offer(DiagnosticRecord {
@@ -6325,6 +6410,52 @@ mod tests {
         assert!(state.usable_frame().is_some());
         state.connected = false;
         assert!(state.usable_frame().is_none());
+    }
+    #[test]
+    fn repainting_a_static_frame_does_not_inflate_its_delivery_latency() {
+        let mut state = Shared::default();
+        state.clock.observe(
+            anyremote_probe::frame_latency::ClockReply {
+                client_send_us: 0,
+                server_receive_us: 100,
+            },
+            100,
+            200,
+        );
+        let mut response = response_for_test(ResponseKind::Update, 1);
+        response.frame_id = 10;
+        response.host_timing = Some(remote_wire::HostTiming {
+            capture_started_us: Some(1000),
+            ..Default::default()
+        });
+        let mut frame = Frame {
+            response,
+            bgra: vec![0; 4].into(),
+            received: Instant::now(),
+            round_trip_ms: 0.0,
+        };
+        state.record_submission(&frame, 6000);
+        assert_eq!(
+            state.frame_latency.as_ref().unwrap().capture_to_submit_ms,
+            5.0
+        );
+        state.record_submission(&frame, 1_000_000);
+        assert_eq!(
+            state.frame_latency.as_ref().unwrap().capture_to_submit_ms,
+            5.0
+        );
+        frame.response.frame_id += 1;
+        frame
+            .response
+            .host_timing
+            .as_mut()
+            .unwrap()
+            .capture_started_us = Some(1_000_000);
+        state.record_submission(&frame, 1_008_000);
+        assert_eq!(
+            state.frame_latency.as_ref().unwrap().capture_to_submit_ms,
+            8.0
+        );
     }
     #[test]
     fn queued_input_wakes_an_idle_sender_without_polling() {

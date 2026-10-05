@@ -3,6 +3,7 @@ param(
  [Parameter(Mandatory)][string]$Binary,
  [Parameter(Mandatory)][string]$Out,
  [ValidateRange(1,64)][int]$Samples=12,
+ [int[][]]$Sizes=@(@(1600,1000),@(3840,1956)),
  [string]$ClientArguments=''
 )
 # Dedicated video-latency-fixture.html only. Never activates the host desktop.
@@ -89,7 +90,7 @@ function CommitAndObserve([string]$action,[string]$text,[bool]$black){
   if(-not $commit.accepted){throw 'Commit rejected'}
   foreach($paint in @($events|Where-Object{$_.event-eq'frame_painted'-and$_.commit_id-eq$id}|Sort-Object t_us)){
    if($paint.image_dropped-or$paint.image_error-or$paint.evidence_dropped_before-gt$commit.evidence_dropped_start){throw 'Pixel evidence lost'}
-   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image;pixel_samples=$paint.pixel_samples}}
+   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;frame_latency=$paint.frame_latency;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image;pixel_samples=$paint.pixel_samples}}
   }
  }
  Diagnostic finish $id
@@ -98,7 +99,7 @@ function CommitAndObserve([string]$action,[string]$text,[bool]$black){
 try{
  $null=WaitFor {if(Test-Path "$Out/client-status.json"){$s=State;if($s.connected-and$s.viewport_ready-and$s.window.title-like'*AnyRemote video latency*'){$s}}}
  $h=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)
- foreach($size in @(@(1600,1000),@(3840,1956))){
+ foreach($size in $Sizes){
   $frame=[IsolatedViewer]::FrameOn($viewer.Name,$viewer.Pid,$h)
   $width=$size[0]+($frame.Window.Right-$frame.Window.Left)-$frame.Client.Right
   $height=$size[1]+[int](78*$frame.Dpi/96)+($frame.Window.Bottom-$frame.Window.Top)-$frame.Client.Bottom

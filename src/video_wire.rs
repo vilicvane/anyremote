@@ -24,6 +24,7 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub max_fps: u16,
     pub mode: Mode,
     pub bitrate: u32,
     pub software: bool,
@@ -34,6 +35,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            max_fps: crate::frame_pacing::DEFAULT_MAX_FPS,
             mode: Mode::Lz4,
             bitrate: 12_000_000,
             software: false,
@@ -45,6 +47,7 @@ impl Default for Config {
 }
 impl Config {
     pub fn validate(self) -> Result<()> {
+        crate::frame_pacing::interval_100ns(self.max_fps)?;
         ensure!(self.max_in_flight <= 4, "Invalid decoded frame window");
         ensure!(
             self.qp == 0 || (16..=51).contains(&self.qp),

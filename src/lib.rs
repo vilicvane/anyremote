@@ -1,6 +1,8 @@
 pub mod capture_timing;
 pub mod frame_codec;
+pub mod frame_latency;
 pub mod frame_limits;
+pub mod frame_pacing;
 pub mod gpu_video;
 pub mod pointer_model;
 pub mod surface_model;
