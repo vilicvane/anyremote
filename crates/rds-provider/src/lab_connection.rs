@@ -693,7 +693,30 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         log_event("Connection.SetErrorInfo", self.id, None, Some(e as i64));
         Ok(())
     }
-    fn CreateVirtualChannel(&self, _: &PCSTR, _: BOOL, _: u32) -> Result<usize> {
+    fn CreateVirtualChannel(
+        &self,
+        endpoint: &PCSTR,
+        is_static: BOOL,
+        priority: u32,
+    ) -> Result<usize> {
+        // Record only endpoint metadata, never channel traffic or credentials.
+        let name = if endpoint.is_null() {
+            "<null>".into()
+        } else {
+            let bytes = unsafe { endpoint.as_bytes() };
+            String::from_utf8_lossy(&bytes[..bytes.len().min(128)]).into_owned()
+        };
+        let callback = if is_static.as_bool() {
+            "Connection.CreateStaticVirtualChannel"
+        } else {
+            "Connection.CreateVirtualChannel"
+        };
+        log_event(
+            &format!("{callback}.{name}"),
+            self.id,
+            None,
+            Some(priority as i64),
+        );
         missing()
     }
     fn QueryProperty(
@@ -745,7 +768,12 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
             }
             return Ok(());
         }
-        self.event("Connection.QueryProperty.Unimplemented");
+        log_event(
+            &format!("Connection.QueryProperty.Unimplemented.{query:?}"),
+            self.id,
+            None,
+            None,
+        );
         missing()
     }
     fn GetShadowConnection(&self) -> Result<IWRdsProtocolShadowConnection> {

@@ -3,7 +3,71 @@
 这里的 Host 指运行 AnyRemote 客户端的物理电脑，远端指运行 APP 的 VM。
 目标是让远端 APP 使用 Host 上的认证器和密码管理器，私钥仍由原认证器保管。
 
-## 第一条已接入的路径
+## 系统级入口是产品主线
+
+AnyRemote 面向普通远程 APP。产品的 Passkey 入口应接在 Windows 系统层，
+不要求每个 APP、浏览器或浏览器配置安装扩展。原先先接 Edge 扩展，只验证了
+浏览器代理和 Host 认证后端，不能作为通用远程 APP 的实现。
+
+当前优先路线为：
+
+远端 APP → Windows WebAuthn API → Windows 自动打开 `WebAuthN_Channel`
+→ AnyRemote 会话 provider → 认证转发通道 → Host Windows WebAuthn API。
+
+使用微软公开的 MS-RDPEWA 请求格式，复用系统的 WebAuthn 调度；不引入 mstsc，
+也不把现有图像、输入或网络传输切换成 RDP。该格式同时传递 CTAP 请求、
+`clientDataJSON`、事务 ID 和 Windows 认证选项，适合保留请求的原始语义。
+Host 必须保留收到的 clientDataJSON 字节，不应重建并改变被签名数据。
+
+2026-10-05 在现有 Windows 11 实验 VM 中验证了**系统入口**：原生 Rust 程序
+只调用 WebAuthn API，就自动触发 provider 的 `CreateVirtualChannel`，端点为
+`WebAuthN_Channel`。不运行扩展、不手动打开 WTS 通道，也会发生该回调。
+当前 provider 仍返回 `E_NOTIMPL`，所以这里只证明 Windows 会分派到我们；
+系统请求收发、Host 能力返回和真实注册/认证尚未完成。不能把回调成功写成转发成功。
+
+原生验证程序为 `examples/system_webauthn_probe.rs`，仅查询 API 版本和认证器
+可用性，不创建、枚举或使用凭据。`--open-channel` 是额外的手动 WTS 诊断选项；
+主验证脚本不会使用它。可复现命令：
+
+```powershell
+cargo build --release --example system_webauthn_probe --target-dir target/gpu-pipeline
+cargo build --release -p anyremote-rds-provider --features lab-connection --target-dir target/system-webauthn
+$env:ANYREMOTE_LAB_CONFIG = Join-Path $PWD 'artifacts/appsandbox-migration/lab-config.json'
+./scripts/Test-LabSystemWebAuthn.ps1 `
+  -ProviderPath target/system-webauthn/release/anyremote_rds_provider.dll `
+  -ProbePath target/gpu-pipeline/release/examples/system_webauthn_probe.exe `
+  -Out artifacts/passkey-system-native-check
+```
+
+脚本先记录 console/Host 查询，再进入实验会话，只比较原生调用前后新增的通道
+回调，最后恢复原会话、provider DLL 和 DPI。输出目录必须全新。它需要已运行的
+VM 管理通道和原生测试窗口。证据保存在输出目录的 `result.json`、原生探针结果、
+`native-channel-callbacks.json` 和 `restoration.json`。
+
+本次 `artifacts/passkey-20261005/system-native-entry-v3/result.json` 记录了两次
+原生调用引发的通道回调，`forwarding_complete=false`，恢复验证通过。Host 原生
+能力为 true，VM 为 false；后者尚未获得 Host 的结果。provider 的 9 个单元测试通过。
+
+兼容性必须按实际系统接口确认：
+
+| APP 使用的入口 | 实现方向和验证状态 |
+| --- | --- |
+| Windows WebAuthn API，包括调用它的原生 APP 和浏览器 | 系统主线；已证明原生调用自动进入 provider，未完成请求往返 |
+| 自己直接操作 USB/HID 的 CTAP/FIDO 客户端 | 不经过上述 API，需要独立的设备/CTAP 重定向评估 |
+| SSH FIDO、智能卡、Windows 登录凭据 | 不是该 WebAuthn 接口的覆盖范围，不能据此承诺支持 |
+| Host 的 Windows Hello 或已注册到 Windows 的密码管理器 | 由 Host 原生选择器处理；各提供器仍需实测 |
+| 仅存在于 Host 浏览器扩展里的密码管理器 | 不会自动出现在 Windows 选择器中，需要另一种 Host 后端 |
+
+这些边界是验收矩阵，不改变“系统集成优先、APP 无须改造”的目标。微软对
+`IWRdsProtocolConnection` 的正式支持范围仍是 Windows Server；本轮是在普通
+Windows 11 上的实测，不能外推为所有 Windows 10/11 版本均获官方支持。
+
+下一阶段必须先补通虚拟通道的句柄、消息边界、关闭和取消，再转发能力查询，
+随后用原生程序及未装扩展的浏览器验证注册/签名。还需覆盖并发 APP、提升权限
+的 APP、会话隔离、认证中断线/重连、取消竞争，以及 Windows 10/11 和不同
+认证器。真实认证的验收依据是 RP、挑战、签名和 UV/UP 标志，不只是弹窗出现。
+
+## 已实现的浏览器诊断路径
 
 VM Edge → `webAuthenticationProxy` 扩展 → native messaging → 当前 Windows
 会话的命名管道 → 第四条 Hyper-V Socket → Host 客户端 → Windows WebAuthn。
@@ -21,11 +85,12 @@ Windows：系统认证器、硬件密钥、手机，以及已注册为 Windows P
 这部分需要另一种 Host 适配器，不能把本轮结果视为已经支持所有密码管理器。
 Windows 原生 APP 的 WebAuthn 调用也尚未接入。本轮支持的是远端 Edge 的代理。
 
-Windows Passkey Manager 插件接口适合让系统发现认证器，但其请求使用 CTAP 数据，
-不能直接替代接受 clientDataJSON 的 Host WebAuthn 入口。通用实现仍需保留浏览器
-请求来源、RP、挑战值和选项，不应降为转发认证结果文字或模拟按键。
+Windows Passkey Manager 插件接口是另一种系统扩展点，但已检查的插件请求以
+CTAP 数据为中心，不能假设它包含 Host WebAuthn 所需的原始 clientDataJSON。
+这项限制不能推广到 MS-RDPEWA：后者明确包含该字段。因此不能据此前提把通用
+实现锁定在浏览器扩展上。
 
-## 会话与请求约束
+## 浏览器诊断路径的会话与请求约束
 
 - 认证通道使用与画面连接相同的 token 和新会话 nonce，独立于视频、音频和麦克风。
 - 本地管道按 Windows 会话命名，拒绝网络客户端，并使用首次实例约束及系统默认 DACL。
@@ -45,7 +110,7 @@ Windows Passkey Manager 插件接口适合让系统发现认证器，但其请�
   需重连客户端后再次点击扩展图标或测试页的“检查连接”。尚无自动多浏览器重接管。
   管道建立失败只禁用 Passkey，不阻断画面连接。
 
-## 可复现验证
+## 浏览器路径的可复现验证
 
 构建 `anyremote-app-client`、`anyremote-app-host`、`anyremote-passkey-bridge`。
 VM 中 `Install-LabPasskey.ps1` 注册当前实验用户的 Edge native messaging host；
@@ -74,6 +139,10 @@ native bridge 单元测试通过，包括来源绑定、拒绝边界、管道双
 
 ## 资料
 
+- [MS-RDPEWA 请求格式](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/3012640f-f57a-45a4-aa87-e2afbad42a68)
+- [MS-RDPEWA Windows 认证选项](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/508c6afe-166c-4b4b-8a1f-8604d0d95c10)
+- [IWRdsProtocolConnection::CreateVirtualChannel](https://learn.microsoft.com/en-us/windows/win32/api/wtsprotocol/nf-wtsprotocol-iwrdsprotocolconnection-createvirtualchannel)
+- [Windows WebAuthn APIs 与 Passkey 提供器](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/webauthn-apis)
 - [Chrome Web Authentication Proxy](https://developer.chrome.com/docs/extensions/reference/api/webAuthenticationProxy)
 - [Edge 支持的扩展 API](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/api-support)
 - [Windows WebAuthn 头文件](https://github.com/microsoft/webauthn/blob/master/webauthn.h)

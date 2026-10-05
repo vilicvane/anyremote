@@ -60,8 +60,8 @@ static TEST_OBJECT_LOCK: Mutex<()> = Mutex::new(());
 mod lab_connection;
 
 #[derive(Serialize)]
-struct Event {
-    callback: &'static str,
+struct Event<'a> {
+    callback: &'a str,
     object_id: u64,
     pid: u32,
     unix_ms: u64,
@@ -98,7 +98,7 @@ fn record_fits(existing_bytes: u64, record_bytes: usize, events: u64) -> bool {
             .is_some_and(|total| total <= MAX_LOG_BYTES)
 }
 
-fn log_event(callback: &'static str, object_id: u64, session_id: Option<u32>, value: Option<i64>) {
+fn log_event(callback: &str, object_id: u64, session_id: Option<u32>, value: Option<i64>) {
     // Logging must not propagate a panic or alter the callback's HRESULT.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Ok(mut events) = LOG_EVENTS.try_lock() else {
