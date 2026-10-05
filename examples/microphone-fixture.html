@@ -11,7 +11,7 @@ pre {white-space:pre-wrap;font:14px system-ui;background:#e8eef4;padding:12px}
 <h1>麦克风转发测试</h1>
 <p>先点击客户端底部的 <b>Mic: off</b> 开启本机麦克风，再点“开始录音”。说几句话，停止后可以回放。</p>
 <p><small>浏览器询问权限时允许使用麦克风。远端设备应为 CABLE Output。录音只保存在这个页面的内存中，刷新页面即清除。</small></p>
-<p><small>本页请求关闭浏览器降噪、自动增益和回声消除，录音压缩仍保留。下方显示实际设置；设备自身的固定处理不在浏览器设置范围内。</small></p>
+<p><small>本机麦克风使用 Windows 和设备提供的语音处理。本页请求关闭浏览器降噪、自动增益和回声消除，避免重复处理；录音压缩仍保留。下方显示的是浏览器设置，不代表本机设备的处理状态。</small></p>
 <button id="start">开始录音</button><button id="stop" disabled>停止录音</button>
 <p id="status">尚未录音</p><meter id="level" min="0" max="1" value="0"></meter>
 <audio id="playback" controls></audio>

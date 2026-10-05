@@ -610,7 +610,12 @@ pub fn render(
         );
         // An explicit endpoint is the virtual microphone ingress. Keep its
         // PCM free of optional render effects; normal speakers keep user effects.
-        let (client, info) = audio_capture::open_endpoint(&endpoint, endpoint_id.is_some())?;
+        let processing = if endpoint_id.is_some() {
+            audio_capture::Processing::Raw
+        } else {
+            audio_capture::Processing::System
+        };
+        let (client, info) = audio_capture::open_endpoint(&endpoint, processing)?;
         playback.state.lock().unwrap().endpoint_info = Some(info);
         let ready = Event::new()?;
         client.SetEventHandle(ready.handle())?;

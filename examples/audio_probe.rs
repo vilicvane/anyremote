@@ -31,8 +31,8 @@ enum Command {
     InspectDevice {
         #[arg(long)]
         endpoint: Option<String>,
-        #[arg(long)]
-        system_processing: bool,
+        #[arg(long, default_value="communications", value_parser=["communications", "system", "raw"])]
+        processing: String,
     },
     Capture {
         #[arg(long)]
@@ -139,7 +139,7 @@ fn capture(
 ) -> Result<serde_json::Value> {
     std::fs::create_dir(&out).context("use a fresh capture directory")?;
     let capture = if let Some(id) = endpoint {
-        audio_capture::Capture::microphone(Some(id))?
+        audio_capture::Capture::capture_device(Some(id), audio_capture::Processing::Raw)?
     } else {
         audio_capture::Capture::start(pid)?
     };
@@ -255,7 +255,7 @@ fn main() -> Result<()> {
         Command::Inventory => inventory(),
         Command::InspectDevice {
             endpoint,
-            system_processing,
+            processing,
         } => unsafe {
             let devices = enumerator()?;
             let device = if let Some(id) = endpoint {
@@ -264,7 +264,13 @@ fn main() -> Result<()> {
             } else {
                 devices.GetDefaultAudioEndpoint(eCapture, eCommunications)?
             };
-            let (_client, info) = audio_capture::open_endpoint(&device, !system_processing)?;
+            let processing = match processing.as_str() {
+                "communications" => audio_capture::Processing::Communications,
+                "system" => audio_capture::Processing::System,
+                "raw" => audio_capture::Processing::Raw,
+                _ => unreachable!("validated processing option"),
+            };
+            let (_client, info) = audio_capture::open_endpoint(&device, processing)?;
             Ok(serde_json::to_value(info)?)
         },
         Command::Capture {

@@ -20,7 +20,7 @@ provider → 与图像连接配对的 Hyper-V Socket → Host Windows WebAuthn A
 图像、声音、输入仍走 AnyRemote 的传输。
 
 代码位于 `crates/virtual-channel`、`src/system_passkey.rs`、`src/rdpewa.rs`
-和 `src/passkey.rs`。应用协议为 **v27**，provider、服务端和客户端需一起部署。
+和 `src/passkey.rs`。应用协议为 **v28**，provider、服务端和客户端需一起部署。
 旧 Edge 扩展、native messaging bridge 和 `Test-LabPasskeyRelay.ps1` 只保留为
 历史诊断代码，不再是测试客户端的默认入口，也没有自动回退到扩展的逻辑。
 

@@ -61,9 +61,38 @@ pub struct EffectInfo {
     pub enabled: bool,
 }
 
+/// Local microphones use the platform's communication processing. RAW is for
+/// virtual ingress and diagnostics, not the default physical microphone policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Processing {
+    Communications,
+    System,
+    Raw,
+}
+impl Processing {
+    fn properties(self) -> AudioClientProperties {
+        AudioClientProperties {
+            cbSize: size_of::<AudioClientProperties>() as u32,
+            bIsOffload: false.into(),
+            eCategory: if self == Self::Communications {
+                AudioCategory_Communications
+            } else {
+                AudioCategory_Other
+            },
+            Options: if self == Self::Raw {
+                AUDCLNT_STREAMOPTIONS_RAW
+            } else {
+                AUDCLNT_STREAMOPTIONS_NONE
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointInfo {
+    pub processing: Processing,
     // Acceptance of RAW does not prove that hardware/always-on effects vanish.
     pub raw_requested: bool,
     pub raw_accepted: bool,
@@ -113,22 +142,19 @@ fn raw_unsupported(error: &windows::core::Error) -> bool {
 
 /// Initializes a shared stream without starting capture/playback or changing
 /// endpoint/global settings. Conversion is done by WASAPI at the device boundary.
-/// RAW is preferred for microphone transport; applications own voice processing.
-pub fn open_endpoint(device: &IMMDevice, prefer_raw: bool) -> Result<(IAudioClient, EndpointInfo)> {
+/// Communications processing belongs at the local physical microphone; RAW
+/// avoids adding a second processing stage at the remote virtual ingress.
+pub fn open_endpoint(
+    device: &IMMDevice,
+    processing: Processing,
+) -> Result<(IAudioClient, EndpointInfo)> {
     use windows::Win32::System::Com::*;
-    let initialize = |raw: bool| -> windows::core::Result<IAudioClient> {
+    let initialize = |processing: Processing| -> windows::core::Result<IAudioClient> {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
-            if raw {
-                client
-                    .cast::<IAudioClient2>()?
-                    .SetClientProperties(&AudioClientProperties {
-                        cbSize: size_of::<AudioClientProperties>() as u32,
-                        bIsOffload: false.into(),
-                        eCategory: AudioCategory_Other,
-                        Options: AUDCLNT_STREAMOPTIONS_RAW,
-                    })?;
-            }
+            client
+                .cast::<IAudioClient2>()?
+                .SetClientProperties(&processing.properties())?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -142,12 +168,13 @@ pub fn open_endpoint(device: &IMMDevice, prefer_raw: bool) -> Result<(IAudioClie
             Ok(client)
         }
     };
-    let (client, raw_accepted, fallback_reason) = match initialize(prefer_raw) {
+    let prefer_raw = processing == Processing::Raw;
+    let (client, raw_accepted, fallback_reason) = match initialize(processing) {
         Ok(client) => (client, prefer_raw, None),
         // Retry only an explicit RAW capability failure, on a fresh client.
         // Device loss, privacy denial and other errors must remain failures.
         Err(e) if prefer_raw && raw_unsupported(&e) => (
-            initialize(false).context("initialize endpoint without RAW support")?,
+            initialize(Processing::System).context("initialize endpoint without RAW support")?,
             false,
             Some(format!(
                 "RAW unsupported by endpoint (0x{:08X})",
@@ -167,6 +194,7 @@ pub fn open_endpoint(device: &IMMDevice, prefer_raw: bool) -> Result<(IAudioClie
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         let info = EndpointInfo {
+            processing,
             raw_requested: prefer_raw,
             raw_accepted,
             fallback_reason,
@@ -445,6 +473,11 @@ impl Capture {
     /// Opens an explicitly selected capture endpoint, or the current default
     /// communications microphone. Call only after the user enables forwarding.
     pub fn microphone(endpoint: Option<&str>) -> Result<Self> {
+        Self::capture_device(endpoint, Processing::Communications)
+    }
+    /// Explicit processing for scoped diagnostics, including RAW virtual-cable
+    /// recordings. Production local microphone capture goes through microphone().
+    pub fn capture_device(endpoint: Option<&str>, processing: Processing) -> Result<Self> {
         use windows::Win32::System::Com::*;
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -464,7 +497,7 @@ impl Capture {
             );
             let device_watch = DeviceWatch::new(enumerator, &device, endpoint.is_none())?;
             let (client, endpoint_info) =
-                open_endpoint(&device, true).context("initialize microphone capture")?;
+                open_endpoint(&device, processing).context("initialize microphone capture")?;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
             let capture = client.GetService()?;

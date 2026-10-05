@@ -36,22 +36,36 @@ virtual microphone driver or an appropriate redistribution agreement.
   device state, sample counts and peak level, never microphone samples.
 
 The current demo has one selected ingress device per host process. Device picker,
-per-session driver isolation, long-duration clock drift compensation and acoustic
-echo cancellation are not implemented. Browser applications may apply their own
-echo cancellation. The recording fixture stores audio in browser memory only.
+per-session driver isolation and long-duration clock drift compensation are not
+implemented. AnyRemote uses local Windows/driver voice processing where available;
+it does not yet supply its own software echo canceller when the device lacks one.
+Browser applications may apply additional processing. The recording fixture stores
+audio in browser memory only.
 
 ## Processing ownership
 
-Microphone capture and the server's virtual-microphone render stream request
-WASAPI RAW processing. AnyRemote adds no noise suppression, automatic gain or
-echo cancellation; the consuming application can select the processing it needs.
-Normal client speaker playback keeps the user's system effects. This does not
-change global device settings or configure third-party applications.
+The local microphone requests `AudioCategory_Communications` with system effects
+enabled (`AUDCLNT_STREAMOPTIONS_NONE`). Windows and the device driver choose their
+available voice processing, respecting the user's device settings. The default
+does not request RAW or disable local noise suppression, gain control, beamforming
+or echo cancellation. Selecting the category makes these capabilities available;
+it does not establish that every effect exists on every device. Windows may also
+apply its configured communications-volume behavior while the microphone is open.
+
+The remote virtual-microphone render stream still requests RAW to avoid adding
+another processing stage. Normal client speaker playback keeps system processing.
+AnyRemote does not stack its own voice filters over the local device's filters,
+change global device settings, or configure arbitrary third-party applications.
+The goal is to use local capabilities, with processing done close to the physical
+microphone and speakers. The remote test page disables its own voice effects so
+that the result of local processing can be evaluated.
 
 Only `AUDCLNT_E_RAW_MODE_UNSUPPORTED` permits a retry with system processing, on
 a new audio client. Privacy, device and format failures remain errors. The client
-shows `Mic: on (sys)` when either microphone endpoint used this fallback. The
-status JSON records `capture_info` and `remote.endpoint_info`, including RAW
+shows `Mic: on (sys)` only if the remote virtual ingress used this fallback.
+Local system processing is the intended default and displays `Mic: on`. The
+status JSON records `capture_info` and `remote.endpoint_info`, including the
+requested processing policy, RAW
 acceptance, fallback reason, stream/mix formats, rate/channel conversion, buffer
 capacity and the audio effects reported at open. An unavailable effects query is
 reported as unknown, never as an empty list. These are opening snapshots; they
@@ -74,17 +88,21 @@ and runs on a separate analysis branch; it does not feed the recorder or speaker
 MediaRecorder compression and audio-return compression are retained, so recorded
 playback still includes more codec generations than one-way microphone delivery.
 
-`audio_probe inspect-device [--endpoint ID]` initializes an endpoint and prints
-these diagnostics without starting it or reading microphone samples.
+`audio_probe inspect-device [--endpoint ID]` initializes an endpoint using the
+local communications policy and prints diagnostics without starting it or reading
+microphone samples. `--processing raw` inspects virtual ingress; `--processing
+system` inspects uncategorized system processing. `capture-device` records RAW
+diagnostic samples so the measurement tool does not add another voice filter.
 
 References: [RAW stream option](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/ne-audioclient-audclnt_streamoptions),
 [audio effects discovery](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioeffectsmanager-getaudioeffects),
-[shared-mode conversion](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants).
+[shared-mode conversion](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants),
+[Windows processing categories](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/audio-signal-processing-modes).
 
 ### Endpoint inspection (2026-10-06)
 
-The current host communications microphone uses a 44.1 kHz stereo engine format.
-It explicitly rejects RAW; the fallback succeeds and reports an empty Windows
+The earlier RAW-policy inspection found a 44.1 kHz stereo engine format for the
+host communications microphone. It rejected RAW; the fallback reported an empty Windows
 effects list. Its stream requires one rate conversion to 48 kHz. Both VM VB-CABLE
 endpoints use 48 kHz stereo, accept RAW and report empty effects lists; no rate
 or channel conversion is needed at those two WASAPI boundaries. Evidence is in
@@ -99,6 +117,15 @@ fixture checks passed device switching, explicit effect constraints, rejected
 constraints, missing cable, unknown settings and meter-failure cleanup. Those
 checks exercise the page logic with mocked browser APIs; actual browser settings
 and physical voice quality remain visible for the user's recording test.
+
+The subsequent local-processing build uses the communications category by default.
+`artifacts/microphone-20261006/host-communications.json` confirms that the physical
+default endpoint accepts it without a RAW request or fallback. Windows still
+reports an empty effects list on this device; this is not evidence that software
+noise suppression or AEC is active. The build passed the same 223 Rust tests and
+all six transport cases in `communications-test/result.json` (tone peak 664,
+re-enable peak 3, disconnected peak 1). This deterministic transport test uses a
+process tone; the physical endpoint check initializes without recording samples.
 
 ## Reproduction and evidence (2026-10-05)
 

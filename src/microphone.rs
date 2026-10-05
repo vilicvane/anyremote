@@ -130,10 +130,10 @@ impl Control {
         } else if s.enabled && (!s.capture_open || s.remote.epoch != s.epoch) {
             "Mic: opening"
         } else if s.enabled
-            && s.capture_info
-                .iter()
-                .chain(s.remote.endpoint_info.iter())
-                .any(|info| info.fallback_reason.is_some())
+            && s.remote
+                .endpoint_info
+                .as_ref()
+                .is_some_and(|info| info.fallback_reason.is_some())
         {
             "Mic: on (sys)"
         } else if s.enabled {
