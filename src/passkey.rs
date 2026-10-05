@@ -79,6 +79,14 @@ pub struct Prepared {
     pub origin: String,
     pub client_data: Vec<u8>,
     pub timeout: u32,
+    pub native: Option<NativeOptions>,
+}
+pub struct NativeOptions {
+    pub attachment: u32,
+    pub verification: u32,
+    pub attestation: u32,
+    pub enterprise_attestation: u32,
+    pub cred_protect: Option<u32>,
 }
 impl Prepared {
     pub fn new(request: &Request) -> Result<Self> {
@@ -151,6 +159,7 @@ impl Prepared {
             origin,
             client_data,
             timeout,
+            native: None,
         })
     }
 }
@@ -190,7 +199,11 @@ impl CredentialList {
     fn ffi(&mut self) -> WEBAUTHN_CREDENTIALS {
         WEBAUTHN_CREDENTIALS {
             cCredentials: self.credentials.len() as u32,
-            pCredentials: self.credentials.as_mut_ptr(),
+            pCredentials: if self.credentials.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                self.credentials.as_mut_ptr()
+            },
         }
     }
 }
@@ -372,15 +385,60 @@ pub fn invoke(mut request: Prepared, hwnd: usize, cancellation: GUID) -> Result<
                 _ => anyhow::bail!("Unsupported attestation request"),
             };
             let mut exclude = CredentialList::new(options, "excludeCredentials")?;
+            let mut protection = WEBAUTHN_CRED_PROTECT_EXTENSION_IN {
+                dwCredProtect: request
+                    .native
+                    .as_ref()
+                    .and_then(|n| n.cred_protect)
+                    .unwrap_or(1),
+                // Preserve the CTAP policy request. The remote Windows caller
+                // still checks its original enforcement policy on the reply.
+                bRequireCredProtect: false.into(),
+            };
+            let mut native_extensions = Vec::new();
+            if request
+                .native
+                .as_ref()
+                .is_some_and(|n| n.cred_protect.is_some())
+            {
+                native_extensions.push(WEBAUTHN_EXTENSION {
+                    pwszExtensionIdentifier: WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT,
+                    cbExtension: std::mem::size_of_val(&protection) as u32,
+                    pvExtension: (&mut protection as *mut WEBAUTHN_CRED_PROTECT_EXTENSION_IN)
+                        .cast(),
+                });
+            }
             let opts = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
                 dwVersion: 4,
                 dwTimeoutMilliseconds: request.timeout,
                 CredentialList: exclude.ffi(),
-                dwAuthenticatorAttachment: attachment,
+                Extensions: WEBAUTHN_EXTENSIONS {
+                    cExtensions: native_extensions.len() as u32,
+                    pExtensions: if native_extensions.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        native_extensions.as_mut_ptr()
+                    },
+                },
+                dwAuthenticatorAttachment: request
+                    .native
+                    .as_ref()
+                    .map_or(attachment, |n| n.attachment),
                 bRequireResidentKey: (resident == "required").into(),
                 bPreferResidentKey: (resident == "preferred").into(),
-                dwUserVerificationRequirement: uv(selection["userVerification"].as_str())?,
-                dwAttestationConveyancePreference: attestation,
+                dwUserVerificationRequirement: request
+                    .native
+                    .as_ref()
+                    .map(|n| n.verification)
+                    .unwrap_or(uv(selection["userVerification"].as_str())?),
+                dwAttestationConveyancePreference: request
+                    .native
+                    .as_ref()
+                    .map_or(attestation, |n| n.attestation),
+                dwEnterpriseAttestation: request
+                    .native
+                    .as_ref()
+                    .map_or(0, |n| n.enterprise_attestation),
                 pCancellationId: &mut cancellation,
                 ..Default::default()
             };
@@ -404,14 +462,19 @@ pub fn invoke(mut request: Prepared, hwnd: usize, cancellation: GUID) -> Result<
             if options["extensions"]["credProps"] == true && result.dwVersion >= 4 {
                 extensions = json!({"credProps":{"rk":result.bResidentKey.as_bool()}});
             }
-            json!({"id":id,"rawId":id,"type":"public-key","response":{"clientDataJSON":B64.encode(&request.client_data),"attestationObject":B64.encode(copy(result.pbAttestationObject,result.cbAttestationObject)?),"authenticatorData":B64.encode(auth),"publicKeyAlgorithm":algorithm,"publicKey":public.map(|v|B64.encode(v)),"transports":[]},"clientExtensionResults":extensions})
+            json!({"id":id,"rawId":id,"type":"public-key","response":{"clientDataJSON":B64.encode(&request.client_data),"attestationObject":B64.encode(copy(result.pbAttestationObject,result.cbAttestationObject)?),"authenticatorData":B64.encode(auth),"publicKeyAlgorithm":algorithm,"publicKey":public.map(|v|B64.encode(v)),"transports":[]},"clientExtensionResults":extensions,"native":{"transports":if result.dwVersion>=2{result.dwUsedTransport}else{0},"residentKey":result.dwVersion>=4&&result.bResidentKey.as_bool()}})
         } else {
             let mut allow = CredentialList::new(options, "allowCredentials")?;
             let opts = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
                 dwVersion: 3,
                 dwTimeoutMilliseconds: request.timeout,
                 CredentialList: allow.ffi(),
-                dwUserVerificationRequirement: uv(options["userVerification"].as_str())?,
+                dwAuthenticatorAttachment: request.native.as_ref().map_or(0, |n| n.attachment),
+                dwUserVerificationRequirement: request
+                    .native
+                    .as_ref()
+                    .map(|n| n.verification)
+                    .unwrap_or(uv(options["userVerification"].as_str())?),
                 pCancellationId: &mut cancellation,
                 ..Default::default()
             };
@@ -428,7 +491,7 @@ pub fn invoke(mut request: Prepared, hwnd: usize, cancellation: GUID) -> Result<
             } else {
                 Value::String(B64.encode(copy(result.pbUserId, result.cbUserId)?))
             };
-            json!({"id":id,"rawId":id,"type":"public-key","response":{"clientDataJSON":B64.encode(&request.client_data),"authenticatorData":B64.encode(copy(result.pbAuthenticatorData,result.cbAuthenticatorData)?),"signature":B64.encode(copy(result.pbSignature,result.cbSignature)?),"userHandle":user},"clientExtensionResults":extensions})
+            json!({"id":id,"rawId":id,"type":"public-key","response":{"clientDataJSON":B64.encode(&request.client_data),"authenticatorData":B64.encode(copy(result.pbAuthenticatorData,result.cbAuthenticatorData)?),"signature":B64.encode(copy(result.pbSignature,result.cbSignature)?),"userHandle":user},"clientExtensionResults":extensions,"native":{"transports":if result.dwVersion>=4{result.dwUsedTransport}else{0}}})
         }
     };
     Ok(response)

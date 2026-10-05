@@ -28,7 +28,7 @@ struct State {
     closed: bool,
     active: Option<Pending>,
 }
-fn watch_cancellation(id: GUID, cancel: &Event, done: &Event) {
+pub(crate) fn watch_cancellation(id: GUID, cancel: &Event, done: &Event) {
     cancellation_loop(cancel, done, || passkey::cancel(&id));
 }
 fn cancellation_loop(cancel: &Event, done: &Event, cancel_native: impl Fn()) {

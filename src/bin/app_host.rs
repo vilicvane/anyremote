@@ -73,6 +73,8 @@ mod passkey_pipe;
 mod passkey_stream;
 #[path = "../pointer_gesture.rs"]
 mod pointer_gesture;
+#[path = "../rdpewa.rs"]
+mod rdpewa;
 #[path = "../remote_display.rs"]
 mod remote_display;
 #[path = "../remote_wire.rs"]
@@ -82,6 +84,8 @@ mod remote_wire;
 mod session;
 #[path = "../source_geometry.rs"]
 mod source_geometry;
+#[path = "../system_passkey.rs"]
+mod system_passkey;
 #[path = "../text_style.rs"]
 mod text_style;
 #[path = "../window_activation.rs"]
@@ -2267,7 +2271,7 @@ impl Host {
                     && !pair.microphone,
                 "Passkey channel authentication or session mismatch"
             );
-            match passkey_stream::host(socket) {
+            match system_passkey::host(socket) {
                 Ok(session) => Some(session),
                 Err(error) => {
                     log(

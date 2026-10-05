@@ -5,7 +5,10 @@
 use super::{Listener, OBJECTS, log_event};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::Cryptography::{
@@ -325,6 +328,7 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                         id,
                         closed: closed.clone(),
                         credential: credential.clone(),
+                        session_id: AtomicU32::new(u32::MAX),
                     }
                     .into();
                     let mut settings = ConnectionSettings(WRDS_CONNECTION_SETTINGS {
@@ -450,6 +454,7 @@ struct Connection {
     id: u64,
     closed: Arc<Event>,
     credential: Option<Arc<Credentials>>,
+    session_id: AtomicU32,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -651,6 +656,10 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
             },
             None,
         );
+        if !p.is_null() {
+            self.session_id
+                .store(unsafe { (*p).SessionId }, Ordering::Release);
+        }
         unsafe {
             if let Ok(handle) = OpenEventW(
                 EVENT_MODIFY_STATE,
@@ -664,6 +673,7 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         Ok(())
     }
     fn PreDisconnect(&self, r: u32) -> Result<()> {
+        self.session_id.store(u32::MAX, Ordering::Release);
         log_event("Connection.PreDisconnect", self.id, None, Some(r as i64));
         Ok(())
     }
@@ -672,6 +682,7 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         Ok(())
     }
     fn Close(&self) -> Result<()> {
+        self.session_id.store(u32::MAX, Ordering::Release);
         self.event("Connection.Close");
         unsafe { SetEvent(self.closed.0) }
     }
@@ -717,6 +728,29 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
             None,
             Some(priority as i64),
         );
+        if name == "WebAuthN_Channel" && !is_static.as_bool() {
+            let session = self.session_id.load(Ordering::Acquire);
+            let Some(credentials) = &self.credential else {
+                return Err(E_ACCESSDENIED.into());
+            };
+            if session == u32::MAX {
+                return Err(E_ACCESSDENIED.into());
+            }
+            let result = anyremote_virtual_channel::open_for_wts(session, &credentials.1);
+            log_event(
+                "Connection.WebAuthn.OpenResult",
+                self.id,
+                Some(session),
+                Some(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(|e| e.code().0 as i64)
+                        .unwrap_or(0),
+                ),
+            );
+            return result.map(|h| h.0 as usize);
+        }
         missing()
     }
     fn QueryProperty(
@@ -1014,6 +1048,7 @@ mod tests {
                 id: 0,
                 closed: closed.clone(),
                 credential: None,
+                session_id: AtomicU32::new(u32::MAX),
             }
             .into(),
             closed,
@@ -1133,6 +1168,7 @@ mod tests {
         let expected_sid = "S-1-5-21-100-200-300-1001";
         let authenticated: IWRdsProtocolConnection = Connection {
             id: 0,
+            session_id: AtomicU32::new(u32::MAX),
             closed: Arc::new(Event(
                 unsafe { CreateEventW(None, true, false, None) }.unwrap(),
             )),

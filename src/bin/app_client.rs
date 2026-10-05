@@ -89,8 +89,12 @@ mod passkey;
 mod passkey_pipe;
 #[path = "../passkey_stream.rs"]
 mod passkey_stream;
+#[path = "../rdpewa.rs"]
+mod rdpewa;
 #[path = "../remote_wire.rs"]
 mod remote_wire;
+#[path = "../system_passkey.rs"]
+mod system_passkey;
 use hyperv_socket::HyperVStream;
 use remote_wire::{
     CaretRect, CursorInfo, CursorShape, InputEvent, Request, Response, ResponseKind,
@@ -1477,7 +1481,7 @@ fn worker(
             Connection::connect_channels(&args, Some(nonce), Default::default(), false, true)?
                 .stream;
         let passkey_telemetry = telemetry.clone();
-        let _passkeys = passkey_stream::client(
+        let _passkeys = system_passkey::client(
             passkey_socket,
             hwnd,
             args.passkey_capabilities_only,

@@ -82,6 +82,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "anyremote-ime-bridge",
+ "anyremote-virtual-channel",
  "base64",
  "ciborium",
  "clap",
@@ -101,6 +102,7 @@ dependencies = [
 name = "anyremote-rds-provider"
 version = "0.1.0"
 dependencies = [
+ "anyremote-virtual-channel",
  "serde",
  "serde_json",
  "windows",
@@ -116,6 +118,13 @@ dependencies = [
  "serde_json",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "anyremote-virtual-channel"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

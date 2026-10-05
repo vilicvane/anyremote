@@ -44,7 +44,7 @@ try {
  $mic=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__MIC__'))
  if($mic){if($mic -notmatch '^\{0\.0\.0\.00000000\}\.\{[a-fA-F0-9-]{36}\}$'){throw 'Invalid microphone ingress endpoint ID'};$imeArgs+=' --microphone-endpoint "'+$mic+'"'}
  $args='--hwnd __HWND__ --pid __PID__ --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file C:\AnyRemoteLab\app-demo-b8f17f92\session-token.txt --out "'+$out+'"'+$agentArgs+$imeArgs+' --seconds 7200 __REMOTE__ __LOOPBACK__'
- $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru
+ $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $out 'host.stderr.log')
  $deadline=[DateTime]::UtcNow.AddSeconds(15)
  while($true){
   if(Test-Path $ready){try{$r=Get-Content $ready -Raw|ConvertFrom-Json;if($r.host_pid){break}}catch{}}
