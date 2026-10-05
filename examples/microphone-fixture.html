@@ -6,30 +6,43 @@ body {font: 18px system-ui; margin: 40px; background:#f4f7fa; color:#152636; max
 button {font:inherit; padding:12px 22px; margin:8px 12px 8px 0}
 meter {width:100%;height:34px} audio {width:100%;margin:20px 0}
 #status {min-height:3em} small {color:#465564}
+pre {white-space:pre-wrap;font:14px system-ui;background:#e8eef4;padding:12px}
 </style>
 <h1>麦克风转发测试</h1>
 <p>先点击客户端底部的 <b>Mic: off</b> 开启本机麦克风，再点“开始录音”。说几句话，停止后可以回放。</p>
 <p><small>浏览器询问权限时允许使用麦克风。远端设备应为 CABLE Output。录音只保存在这个页面的内存中，刷新页面即清除。</small></p>
+<p><small>本页请求关闭浏览器降噪、自动增益和回声消除，录音压缩仍保留。下方显示实际设置；设备自身的固定处理不在浏览器设置范围内。</small></p>
 <button id="start">开始录音</button><button id="stop" disabled>停止录音</button>
 <p id="status">尚未录音</p><meter id="level" min="0" max="1" value="0"></meter>
 <audio id="playback" controls></audio>
+<pre id="details">开始录音后显示实际音轨格式和音效设置。</pre>
 <script>
-const start=document.querySelector('#start'), stop=document.querySelector('#stop'), status=document.querySelector('#status'), level=document.querySelector('#level');
+const start=document.querySelector('#start'), stop=document.querySelector('#stop'), status=document.querySelector('#status'), level=document.querySelector('#level'), details=document.querySelector('#details');
+function constraints(deviceId) {
+ return {audio:{echoCancellation:{exact:false},noiseSuppression:{exact:false},autoGainControl:{exact:false},sampleRate:{ideal:48000},channelCount:{ideal:2},...(deviceId?{deviceId:{exact:deviceId}}:{})}};
+}
 let stream, context, recorder, url, meterFrame=0;
 async function release() { cancelAnimationFrame(meterFrame);meterFrame=0;stream?.getTracks().forEach(t=>t.stop());stream=null;const oldContext=context;context=null;level.value=0;start.disabled=false;stop.disabled=true;await oldContext?.close(); }
 start.onclick=async()=>{
  start.disabled=true;
  try {
-  stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  stream=await navigator.mediaDevices.getUserMedia(constraints());
   const devices=await navigator.mediaDevices.enumerateDevices();
   const cable=devices.find(d=>d.kind==='audioinput'&&d.label.includes('CABLE Output'));
-  if(cable&&stream.getAudioTracks()[0].getSettings().deviceId!==cable.deviceId){stream.getTracks().forEach(t=>t.stop());stream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:{exact:cable.deviceId}}});}
+  if(!cable)throw new Error('未找到 CABLE Output；请检查远端虚拟麦克风。');
+  if(stream.getAudioTracks()[0].getSettings().deviceId!==cable.deviceId){stream.getTracks().forEach(t=>t.stop());stream=await navigator.mediaDevices.getUserMedia(constraints(cable.deviceId));}
+  const track=stream.getAudioTracks()[0], settings=track.getSettings();
+  for(const name of ['echoCancellation','noiseSuppression','autoGainControl']){
+   if(settings[name]===true)throw new Error('浏览器未关闭 '+name+'，已停止本次录音。');
+  }
   const chunks=[];recorder=new MediaRecorder(stream);
   recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
   recorder.onstop=async()=>{if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(new Blob(chunks,{type:recorder.mimeType}));document.querySelector('#playback').src=url;await release();status.textContent='录音已停止，可以回放。';};
   recorder.start();stop.disabled=false;status.textContent='正在录音：'+stream.getAudioTracks()[0].label;
+  const effect=value=>value===false?'关闭':value===true?'开启':'浏览器未报告';
+  details.textContent=`设备：${track.label}\n采样率：${settings.sampleRate??'未报告'} Hz；声道：${settings.channelCount??'未报告'}；采样位数：${settings.sampleSize??'未报告'}\n回声消除：${effect(settings.echoCancellation)}；降噪：${effect(settings.noiseSuppression)}；自动增益：${effect(settings.autoGainControl)}\n录音格式：${recorder.mimeType||'浏览器未报告'}；录音码率：${recorder.audioBitsPerSecond??'未报告'} bit/s\nAnyRemote 传输：Opus 128 kbit/s，5 ms/包。回放还会经过远端 APP 音频回传链路。`;
   try {
-   context=new AudioContext();
+   context=new AudioContext(settings.sampleRate?{sampleRate:settings.sampleRate}:{});
    const analyser=context.createAnalyser();analyser.fftSize=1024;
    context.createMediaStreamSource(stream).connect(analyser);
    // Built-in analysis also works from file URLs. There is no fetched module

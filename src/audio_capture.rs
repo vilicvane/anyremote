@@ -2,6 +2,7 @@
 //! Capture is independent of a render endpoint; applications may still need one.
 #![allow(dead_code)]
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     mem::{ManuallyDrop, size_of},
     sync::{Arc, Mutex, mpsc},
@@ -31,6 +32,154 @@ pub fn format() -> WAVEFORMATEX {
         nBlockAlign: 4,
         wBitsPerSample: 16,
         cbSize: 0,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormatInfo {
+    pub rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+    pub format_tag: u16,
+}
+impl From<&WAVEFORMATEX> for FormatInfo {
+    fn from(f: &WAVEFORMATEX) -> Self {
+        Self {
+            rate: f.nSamplesPerSec,
+            channels: f.nChannels,
+            bits: f.wBitsPerSample,
+            format_tag: f.wFormatTag,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectInfo {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointInfo {
+    // Acceptance of RAW does not prove that hardware/always-on effects vanish.
+    pub raw_requested: bool,
+    pub raw_accepted: bool,
+    pub fallback_reason: Option<String>,
+    pub stream_format: FormatInfo,
+    pub mix_format: FormatInfo,
+    pub sample_rate_conversion: bool,
+    pub channel_conversion: bool,
+    pub buffer_frames: u32,
+    pub stream_latency_100ns: i64,
+    // A snapshot, not a claim about later driver setting changes or hidden DSP.
+    pub effects_at_open: Option<Vec<EffectInfo>>,
+    pub effects_query_error: Option<String>,
+}
+
+fn inspect_effects(client: &IAudioClient) -> Result<Vec<EffectInfo>> {
+    unsafe {
+        let manager: IAudioEffectsManager = client.GetService()?;
+        let mut ptr = std::ptr::null_mut();
+        let mut count = 0;
+        manager.GetAudioEffects(&mut ptr, &mut count)?;
+        let result = (|| {
+            ensure!(count <= 32, "Audio effects exceed diagnostic limit");
+            ensure!(count == 0 || !ptr.is_null(), "Missing audio effects array");
+            // A null pointer is legal for an empty array, but not for from_raw_parts.
+            let effects = if count == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(ptr, count as usize)
+            };
+            Ok(effects
+                .iter()
+                .map(|effect| EffectInfo {
+                    id: format!("{:?}", effect.id),
+                    enabled: effect.state == AUDIO_EFFECT_STATE_ON,
+                })
+                .collect())
+        })();
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.cast()));
+        result
+    }
+}
+
+fn raw_unsupported(error: &windows::core::Error) -> bool {
+    error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED
+}
+
+/// Initializes a shared stream without starting capture/playback or changing
+/// endpoint/global settings. Conversion is done by WASAPI at the device boundary.
+/// RAW is preferred for microphone transport; applications own voice processing.
+pub fn open_endpoint(device: &IMMDevice, prefer_raw: bool) -> Result<(IAudioClient, EndpointInfo)> {
+    use windows::Win32::System::Com::*;
+    let initialize = |raw: bool| -> windows::core::Result<IAudioClient> {
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
+            if raw {
+                client
+                    .cast::<IAudioClient2>()?
+                    .SetClientProperties(&AudioClientProperties {
+                        cbSize: size_of::<AudioClientProperties>() as u32,
+                        bIsOffload: false.into(),
+                        eCategory: AudioCategory_Other,
+                        Options: AUDCLNT_STREAMOPTIONS_RAW,
+                    })?;
+            }
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                0,
+                0,
+                &format(),
+                None,
+            )?;
+            Ok(client)
+        }
+    };
+    let (client, raw_accepted, fallback_reason) = match initialize(prefer_raw) {
+        Ok(client) => (client, prefer_raw, None),
+        // Retry only an explicit RAW capability failure, on a fresh client.
+        // Device loss, privacy denial and other errors must remain failures.
+        Err(e) if prefer_raw && raw_unsupported(&e) => (
+            initialize(false).context("initialize endpoint without RAW support")?,
+            false,
+            Some(format!(
+                "RAW unsupported by endpoint (0x{:08X})",
+                e.code().0 as u32
+            )),
+        ),
+        Err(e) => return Err(e).context("initialize audio endpoint"),
+    };
+    unsafe {
+        let mix = client.GetMixFormat()?;
+        ensure!(!mix.is_null(), "Missing audio engine format");
+        let mix_format = FormatInfo::from(&*mix);
+        CoTaskMemFree(Some(mix.cast()));
+        let stream_format = FormatInfo::from(&format());
+        let (effects_at_open, effects_query_error) = match inspect_effects(&client) {
+            Ok(effects) => (Some(effects), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        let info = EndpointInfo {
+            raw_requested: prefer_raw,
+            raw_accepted,
+            fallback_reason,
+            sample_rate_conversion: stream_format.rate != mix_format.rate,
+            channel_conversion: stream_format.channels != mix_format.channels,
+            stream_format,
+            mix_format,
+            buffer_frames: client.GetBufferSize()?,
+            stream_latency_100ns: client.GetStreamLatency()?,
+            effects_at_open,
+            effects_query_error,
+        };
+        Ok((client, info))
     }
 }
 
@@ -244,6 +393,7 @@ pub struct Capture {
     ready: Event,
     target: Option<HANDLE>,
     device_watch: Option<DeviceWatch>,
+    pub endpoint_info: Option<EndpointInfo>,
 }
 impl Capture {
     pub fn start(pid: u32) -> Result<Self> {
@@ -282,6 +432,7 @@ impl Capture {
                 ready,
                 target: Some(target),
                 device_watch: None,
+                endpoint_info: None,
             })
         })();
         if result.is_err() {
@@ -312,17 +463,8 @@ impl Capture {
                 "Selected device is not a microphone"
             );
             let device_watch = DeviceWatch::new(enumerator, &device, endpoint.is_none())?;
-            let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
-            client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                    0,
-                    0,
-                    &format(),
-                    None,
-                )
-                .context("initialize microphone capture")?;
+            let (client, endpoint_info) =
+                open_endpoint(&device, true).context("initialize microphone capture")?;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
             let capture = client.GetService()?;
@@ -333,6 +475,7 @@ impl Capture {
                 ready,
                 target: None,
                 device_watch: Some(device_watch),
+                endpoint_info: Some(endpoint_info),
             })
         }
     }
@@ -437,6 +580,25 @@ impl Drop for Capture {
             if let Some(target) = self.target {
                 let _ = CloseHandle(target);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn raw_fallback_does_not_mask_privacy_device_or_format_errors() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        assert!(raw_unsupported(&windows::core::Error::from_hresult(
+            AUDCLNT_E_RAW_MODE_UNSUPPORTED
+        )));
+        for code in [
+            E_ACCESSDENIED,
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_UNSUPPORTED_FORMAT,
+        ] {
+            assert!(!raw_unsupported(&windows::core::Error::from_hresult(code)));
         }
     }
 }

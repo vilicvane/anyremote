@@ -281,6 +281,7 @@ pub fn host(mut stream: HyperVStream, pid: u32, hwnd: u64) -> Result<Session> {
 
 #[derive(Default)]
 struct PlaybackState {
+    endpoint_info: Option<audio_capture::EndpointInfo>,
     queue: Queue,
     muted: bool,
     epoch: u64,
@@ -315,6 +316,9 @@ pub struct Playback {
     commands: Condvar,
 }
 impl Playback {
+    pub fn endpoint_info(&self) -> Option<audio_capture::EndpointInfo> {
+        self.state.lock().unwrap().endpoint_info.clone()
+    }
     /// Microphone ingress shares the bounded renderer, but never falls back to
     /// the default speaker. Resets discard both software and WASAPI buffers.
     pub fn reset_ingress(&self, enabled: bool) {
@@ -604,15 +608,10 @@ pub fn render(
             direction.GetDataFlow()? == eRender,
             "Configured ingress is not a render endpoint"
         );
-        let client: IAudioClient = endpoint.Activate(CLSCTX_INPROC_SERVER, None)?;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            0,
-            0,
-            &audio_capture::format(),
-            None,
-        )?;
+        // An explicit endpoint is the virtual microphone ingress. Keep its
+        // PCM free of optional render effects; normal speakers keep user effects.
+        let (client, info) = audio_capture::open_endpoint(&endpoint, endpoint_id.is_some())?;
+        playback.state.lock().unwrap().endpoint_info = Some(info);
         let ready = Event::new()?;
         client.SetEventHandle(ready.handle())?;
         let sink: IAudioRenderClient = client.GetService()?;

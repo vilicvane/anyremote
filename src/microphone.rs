@@ -30,6 +30,7 @@ pub struct Status {
     pub received_frames: u64,
     pub peak: u32,
     pub error: Option<String>,
+    pub endpoint_info: Option<crate::audio_capture::EndpointInfo>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +68,7 @@ struct State {
     remote: Status,
     error: Option<String>,
     captured_frames: u64,
+    capture_info: Option<crate::audio_capture::EndpointInfo>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -80,6 +82,7 @@ impl Default for State {
             remote: Status::default(),
             error: None,
             captured_frames: 0,
+            capture_info: None,
         }
     }
 }
@@ -104,6 +107,7 @@ impl Control {
         s.epoch = s.epoch.checked_add(1).expect("microphone epoch exhausted");
         s.enabled = !s.enabled;
         s.error = None;
+        s.capture_info = None;
         s.queue.clear();
         self.changed.signal();
         self.work.notify_one();
@@ -125,6 +129,13 @@ impl Control {
             "Mic: unavailable"
         } else if s.enabled && (!s.capture_open || s.remote.epoch != s.epoch) {
             "Mic: opening"
+        } else if s.enabled
+            && s.capture_info
+                .iter()
+                .chain(s.remote.endpoint_info.iter())
+                .any(|info| info.fallback_reason.is_some())
+        {
+            "Mic: on (sys)"
         } else if s.enabled {
             "Mic: on"
         } else if s.capture_open || s.remote.enabled {
@@ -135,7 +146,7 @@ impl Control {
     }
     pub fn snapshot(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap();
-        serde_json::json!({"enabled":s.enabled,"epoch":s.epoch,"capture_open":s.capture_open,"closed":s.closed,"error":s.error,"remote":s.remote,"captured_frames":s.captured_frames,"queued_frames":s.queue.frames,"dropped_frames":s.queue.dropped})
+        serde_json::json!({"enabled":s.enabled,"epoch":s.epoch,"capture_open":s.capture_open,"closed":s.closed,"error":s.error,"remote":s.remote,"capture_info":s.capture_info,"captured_frames":s.captured_frames,"queued_frames":s.queue.frames,"dropped_frames":s.queue.dropped})
     }
 }
 pub struct Session {
@@ -272,6 +283,7 @@ pub fn send(
                                 continue;
                             }
                             s.capture_open = true;
+                            s.capture_info = capture.endpoint_info.clone();
                             s.published = Some((epoch, true));
                             s.queue.clear();
                             c.work.notify_one();
@@ -494,6 +506,7 @@ pub fn receive(mut stream: HyperVStream, endpoint: Option<String>) -> Result<Ses
             let mut status = Status {
                 available: readiness.is_ok(),
                 error: readiness.err(),
+                endpoint_info: playback.endpoint_info(),
                 ..Default::default()
             };
             write_json(&mut writer, &status)?;

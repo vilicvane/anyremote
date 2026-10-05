@@ -27,6 +27,13 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Inventory,
+    /// Initialize only: report negotiated formats/RAW support without reading samples.
+    InspectDevice {
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        system_processing: bool,
+    },
     Capture {
         #[arg(long)]
         pid: u32,
@@ -153,7 +160,7 @@ fn capture(
         raw.write_all(&p.pcm)?;
         Ok(())
     })?;
-    let summary = json!({"pid":pid,"rate":audio_capture::RATE,"channels":audio_capture::CHANNELS,
+    let summary = json!({"pid":pid,"rate":audio_capture::RATE,"channels":audio_capture::CHANNELS,"endpoint_info":capture.endpoint_info,
         "packets":count,"frames":frames,"nonzero_samples":nonzero,"peak_i16":peak,"elapsed_ms":started.elapsed().as_millis()});
     std::fs::write(
         out.join("summary.json"),
@@ -246,6 +253,20 @@ fn main() -> Result<()> {
     let _com = Com;
     let result = match args.command {
         Command::Inventory => inventory(),
+        Command::InspectDevice {
+            endpoint,
+            system_processing,
+        } => unsafe {
+            let devices = enumerator()?;
+            let device = if let Some(id) = endpoint {
+                let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+                devices.GetDevice(PCWSTR(wide.as_ptr()))?
+            } else {
+                devices.GetDefaultAudioEndpoint(eCapture, eCommunications)?
+            };
+            let (_client, info) = audio_capture::open_endpoint(&device, !system_processing)?;
+            Ok(serde_json::to_value(info)?)
+        },
         Command::Capture {
             pid,
             seconds,

@@ -40,6 +40,66 @@ per-session driver isolation, long-duration clock drift compensation and acousti
 echo cancellation are not implemented. Browser applications may apply their own
 echo cancellation. The recording fixture stores audio in browser memory only.
 
+## Processing ownership
+
+Microphone capture and the server's virtual-microphone render stream request
+WASAPI RAW processing. AnyRemote adds no noise suppression, automatic gain or
+echo cancellation; the consuming application can select the processing it needs.
+Normal client speaker playback keeps the user's system effects. This does not
+change global device settings or configure third-party applications.
+
+Only `AUDCLNT_E_RAW_MODE_UNSUPPORTED` permits a retry with system processing, on
+a new audio client. Privacy, device and format failures remain errors. The client
+shows `Mic: on (sys)` when either microphone endpoint used this fallback. The
+status JSON records `capture_info` and `remote.endpoint_info`, including RAW
+acceptance, fallback reason, stream/mix formats, rate/channel conversion, buffer
+capacity and the audio effects reported at open. An unavailable effects query is
+reported as unknown, never as an empty list. These are opening snapshots; they
+do not establish the absence of fixed hardware processing or track later changes
+in driver settings. RAW itself can retain endpoint-specific always-on processing.
+
+The transport remains 48 kHz stereo PCM16 encoded as 128 kbit/s Opus, 5 ms per
+packet. WASAPI performs any necessary format conversion at the device boundary;
+AnyRemote does not insert a second software resampler. Shared streams request
+the higher-quality Windows resampler when conversion is needed. Buffer capacity
+is not a prebuffer target or a measured end-to-end latency.
+
+The browser fixture explicitly requests `echoCancellation`, `noiseSuppression`
+and `autoGainControl` off, including when switching to CABLE Output. It requests
+48 kHz stereo and displays the actual track settings and recording codec. If the
+browser reports an effect still enabled, recording stops. Missing settings remain
+explicitly unknown. Failure to find CABLE Output also stops recording, instead of
+silently testing another microphone. The meter requests the track's sample rate
+and runs on a separate analysis branch; it does not feed the recorder or speakers.
+MediaRecorder compression and audio-return compression are retained, so recorded
+playback still includes more codec generations than one-way microphone delivery.
+
+`audio_probe inspect-device [--endpoint ID]` initializes an endpoint and prints
+these diagnostics without starting it or reading microphone samples.
+
+References: [RAW stream option](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/ne-audioclient-audclnt_streamoptions),
+[audio effects discovery](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioeffectsmanager-getaudioeffects),
+[shared-mode conversion](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants).
+
+### Endpoint inspection (2026-10-06)
+
+The current host communications microphone uses a 44.1 kHz stereo engine format.
+It explicitly rejects RAW; the fallback succeeds and reports an empty Windows
+effects list. Its stream requires one rate conversion to 48 kHz. Both VM VB-CABLE
+endpoints use 48 kHz stereo, accept RAW and report empty effects lists; no rate
+or channel conversion is needed at those two WASAPI boundaries. Evidence is in
+`artifacts/microphone-20261006/{host-endpoint,vm-endpoints}.json`. This does not
+inspect VB-CABLE's internal processing or prove physical microphone voice quality.
+
+The 2026-10-06 build passed 123 client, 99 host and one probe unit test.
+`artifacts/microphone-20261006/transport-test/result.json` passed all six existing
+end-to-end cases with the RAW virtual-cable path (forwarded peak 670 PCM16 units;
+re-enable without backlog peak 3; disconnected peak 1). Seven isolated JavaScript
+fixture checks passed device switching, explicit effect constraints, rejected
+constraints, missing cable, unknown settings and meter-failure cleanup. Those
+checks exercise the page logic with mocked browser APIs; actual browser settings
+and physical voice quality remain visible for the user's recording test.
+
 ## Reproduction and evidence (2026-10-05)
 
 Build `anyremote-app-client`, `anyremote-app-host`, and `audio_probe` in
