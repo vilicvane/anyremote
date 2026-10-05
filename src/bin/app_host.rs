@@ -63,6 +63,8 @@ mod host_events;
 mod host_pipeline;
 #[path = "../hyperv_socket.rs"]
 mod hyperv_socket;
+#[path = "../microphone.rs"]
+mod microphone;
 #[path = "../pointer_gesture.rs"]
 mod pointer_gesture;
 #[path = "../remote_display.rs"]
@@ -134,6 +136,9 @@ struct Arguments {
     /// Follow client DPI using the dedicated VM remote IDD control interface.
     #[arg(long)]
     sync_remote_display: bool,
+    /// Explicit virtual cable render endpoint used only for microphone ingress.
+    #[arg(long)]
+    microphone_endpoint: Option<String>,
 }
 
 fn parse_hwnd(value: &str) -> std::result::Result<usize, String> {
@@ -1790,6 +1795,7 @@ struct Host {
     latest_viewport: Option<ViewportSpec>,
     reconcile_first_surface: bool,
     sync_remote_display: bool,
+    microphone_endpoint: Option<String>,
     pointer: PointerLease,
     keyboard: KeyboardLease,
     unicode: UnicodeLease,
@@ -2197,7 +2203,7 @@ impl Host {
         // Pair a second socket on the already registered service. A fresh
         // connection nonce prevents attaching a stale audio socket to a new
         // visual lease. The audio worker cannot outlive this visual connection.
-        let _audio = if let Some(session) = hello.audio_session {
+        let _audio = if let Some(session) = hello.audio_session.as_ref() {
             // Hyper-V's small connection backlog must be consumed before the
             // client opens its next socket. Confirm acceptance explicitly.
             std::io::Write::write_all(&mut stream, b"A")?;
@@ -2206,7 +2212,9 @@ impl Host {
                 .context("Audio channel pairing deadline")?;
             let pair = remote_wire::read_session_hello(&mut audio)?;
             ensure!(
-                pair.token == token && pair.audio_session.as_deref() == Some(&session),
+                pair.token == token
+                    && pair.audio_session.as_deref() == Some(session.as_str())
+                    && !pair.microphone,
                 "Audio channel authentication or session mismatch"
             );
             self.target.validate()?;
@@ -2215,6 +2223,24 @@ impl Host {
                 self.target.pid,
                 self.target.hwnd.0 as u64,
             )?)
+        } else {
+            None
+        };
+        let _microphone = if hello.microphone {
+            ensure!(
+                hello.audio_session.is_some(),
+                "Microphone requires a paired visual session"
+            );
+            std::io::Write::write_all(&mut stream, b"M")?;
+            let mut mic = listener
+                .accept_timeout(Duration::from_secs(5))?
+                .context("Microphone pairing deadline")?;
+            let pair = remote_wire::read_session_hello(&mut mic)?;
+            ensure!(
+                pair.token == token && pair.audio_session == hello.audio_session && pair.microphone,
+                "Microphone channel authentication or session mismatch"
+            );
+            Some(microphone::receive(mic, self.microphone_endpoint.clone())?)
         } else {
             None
         };
@@ -3238,6 +3264,7 @@ fn run(args: Arguments) -> Result<()> {
         latest_viewport: None,
         reconcile_first_surface: false,
         sync_remote_display: args.sync_remote_display,
+        microphone_endpoint: args.microphone_endpoint.clone(),
         pointer: PointerLease::default(),
         keyboard: KeyboardLease::default(),
         unicode: UnicodeLease::default(),

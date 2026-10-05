@@ -1,4 +1,4 @@
-//! Narrow WASAPI experiments; never captures the microphone or all system audio.
+//! Scoped WASAPI experiments: process loopback or an explicitly named test device.
 #[path = "../src/audio_capture.rs"]
 mod audio_capture;
 use anyhow::{Context, Result, ensure};
@@ -37,6 +37,16 @@ enum Command {
         #[arg(long)]
         signal_event: Option<String>,
     },
+    CaptureDevice {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long, default_value_t = 3)]
+        seconds: u32,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        signal_event: Option<String>,
+    },
     Tone {
         #[arg(long, default_value_t = 440.0)]
         frequency: f64,
@@ -46,6 +56,8 @@ enum Command {
         wait_event: Option<String>,
         #[arg(long)]
         ready_event: Option<String>,
+        #[arg(long)]
+        finish_event: Option<String>,
     },
 }
 struct Com;
@@ -62,19 +74,26 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
 fn inventory() -> Result<serde_json::Value> {
     unsafe {
         let e = enumerator()?;
-        let devices = e.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATEMASK_ALL))?;
+        let devices = e.EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATEMASK_ALL))?;
         let mut list = vec![];
         for i in 0..devices.GetCount()? {
             let d = devices.Item(i)?;
             let id = d.GetId()?;
             let text = id.to_string()?;
             CoTaskMemFree(Some(id.0.cast()));
-            list.push(json!({"id":text,"state":d.GetState()?.0}));
+            let direction: IMMEndpoint = windows::core::Interface::cast(&d)?;
+            list.push(json!({"id":text,"state":d.GetState()?.0,"capture":direction.GetDataFlow()? == eCapture}));
         }
         let default = e.GetDefaultAudioEndpoint(eRender, eConsole);
+        let default_id = default.as_ref().ok().and_then(|d| {
+            let id = d.GetId().ok()?;
+            let text = id.to_string().ok();
+            CoTaskMemFree(Some(id.0.cast()));
+            text
+        });
         Ok(
-            json!({"render_endpoints":list,"default_render_available":default.is_ok(),
-            "default_error":default.err().map(|e|format!("{e:?}"))}),
+            json!({"endpoints":list,"default_render_available":default.is_ok(),
+            "default_render_id":default_id,"default_error":default.err().map(|e|format!("{e:?}"))}),
         )
     }
 }
@@ -93,7 +112,7 @@ fn named_event(name: &str, signal: bool) -> Result<()> {
         let result = if signal {
             SetEvent(event).map_err(Into::into)
         } else {
-            let wait = WaitForSingleObject(event, 20_000);
+            let wait = WaitForSingleObject(event, 120_000);
             if wait == WAIT_OBJECT_0 {
                 Ok(())
             } else {
@@ -106,12 +125,17 @@ fn named_event(name: &str, signal: bool) -> Result<()> {
 }
 fn capture(
     pid: u32,
+    endpoint: Option<&str>,
     seconds: u32,
     out: PathBuf,
     signal: Option<String>,
 ) -> Result<serde_json::Value> {
     std::fs::create_dir(&out).context("use a fresh capture directory")?;
-    let capture = audio_capture::Capture::start(pid)?;
+    let capture = if let Some(id) = endpoint {
+        audio_capture::Capture::microphone(Some(id))?
+    } else {
+        audio_capture::Capture::start(pid)?
+    };
     let mut raw = File::create(out.join("audio.s16le"))?;
     let mut packets = File::create(out.join("packets.jsonl"))?;
     let (mut count, mut frames, mut nonzero, mut peak) = (0u64, 0u64, 0u64, 0i32);
@@ -232,19 +256,36 @@ fn main() -> Result<()> {
                 (1..=30).contains(&seconds),
                 "probe duration must be 1..30 seconds"
             );
-            capture(pid, seconds, out, signal_event)
+            capture(pid, None, seconds, out, signal_event)
+        }
+        Command::CaptureDevice {
+            endpoint,
+            seconds,
+            out,
+            signal_event,
+        } => {
+            ensure!(
+                (1..=30).contains(&seconds),
+                "probe duration must be 1..30 seconds"
+            );
+            capture(0, Some(&endpoint), seconds, out, signal_event)
         }
         Command::Tone {
             frequency,
             seconds,
             wait_event,
             ready_event,
+            finish_event,
         } => {
             ensure!(
                 (1..=10).contains(&seconds),
                 "tone duration must be 1..10 seconds"
             );
-            tone(frequency, seconds, wait_event, ready_event)
+            let result = tone(frequency, seconds, wait_event, ready_event)?;
+            if let Some(name) = finish_event {
+                named_event(&name, false)?;
+            }
+            Ok(result)
         }
     };
     match result {

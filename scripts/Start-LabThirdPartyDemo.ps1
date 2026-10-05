@@ -3,6 +3,7 @@
 param(
  [Parameter(Mandatory)][string]$ApplicationRecord,
  [Parameter(Mandatory)][string]$ImeAgentDll,
+ [string]$MicrophoneEndpoint,
  [string[]]$AdditionalRecords=@(),
  [ValidatePattern('^[a-zA-Z0-9 .+-]+$')][string]$Title='Third-party APP',
  [ValidateRange(100,500)][int]$ContentScalePercent,
@@ -45,7 +46,7 @@ $null=New-Item -ItemType Directory $out
 $record=Join-Path $out 'run.json'
 $session=& "$PSScriptRoot\Start-LabSessionClient.ps1" -SessionOnly|ConvertFrom-Json
 try {
- $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay -ImeAgentDll $ImeAgentDll -Binary $hostBinary
+ $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay -ImeAgentDll $ImeAgentDll -Binary $hostBinary -MicrophoneEndpoint $MicrophoneEndpoint
  $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record;client_binary=$clientBinary;client_sha256=$clientHash;ime_agent_dll=$ImeAgentDll;remote_display=$true;lab_config=$env:ANYREMOTE_LAB_CONFIG}
  $run|ConvertTo-Json -Depth 14|Set-Content $record
  $run

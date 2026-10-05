@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-pub const PROTOCOL: &str = "anyremote-app-demo-v23";
+pub const PROTOCOL: &str = "anyremote-app-demo-v24";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -341,6 +341,8 @@ pub struct Hello {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_session: Option<String>,
     #[serde(default)]
+    pub microphone: bool,
+    #[serde(default)]
     pub video: anyremote_probe::video_wire::Config,
 }
 
@@ -399,6 +401,16 @@ pub fn write_media_hello(
     audio_session: Option<String>,
     video: anyremote_probe::video_wire::Config,
 ) -> io::Result<()> {
+    write_channels_hello(writer, token, audio_session, video, false)
+}
+
+pub fn write_channels_hello(
+    writer: &mut impl Write,
+    token: &str,
+    audio_session: Option<String>,
+    video: anyremote_probe::video_wire::Config,
+    microphone: bool,
+) -> io::Result<()> {
     video.validate().map_err(io::Error::other)?;
     validate_token(token)?;
     validate_audio_session(audio_session.as_deref())?;
@@ -408,6 +420,7 @@ pub fn write_media_hello(
             protocol: PROTOCOL.into(),
             token: token.into(),
             audio_session,
+            microphone,
             video,
         },
         MAX_HELLO_BYTES,
@@ -437,6 +450,9 @@ pub fn read_session_hello(reader: &mut impl Read) -> io::Result<Hello> {
     }
     validate_token(&hello.token)?;
     validate_audio_session(hello.audio_session.as_deref())?;
+    if hello.microphone && hello.audio_session.is_none() {
+        return Err(invalid("Microphone requires a paired session"));
+    }
     hello.video.validate().map_err(io::Error::other)?;
     Ok(hello)
 }
@@ -1146,6 +1162,7 @@ mod tests {
                 protocol: "other".into(),
                 token: "a".into(),
                 audio_session: None,
+                microphone: false,
                 video: Default::default(),
             },
             MAX_HELLO_BYTES,
@@ -1178,6 +1195,7 @@ mod tests {
                 protocol: PROTOCOL.into(),
                 token: "token".into(),
                 audio_session: None,
+                microphone: false,
                 video: bad,
             },
             MAX_HELLO_BYTES,

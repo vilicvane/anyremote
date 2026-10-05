@@ -315,6 +315,20 @@ pub struct Playback {
     commands: Condvar,
 }
 impl Playback {
+    /// Microphone ingress shares the bounded renderer, but never falls back to
+    /// the default speaker. Resets discard both software and WASAPI buffers.
+    pub fn reset_ingress(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.muted = !enabled;
+        s.epoch += 1;
+        s.queue.clear();
+    }
+    pub fn push_ingress(&self, packet: Packet) {
+        let mut s = self.state.lock().unwrap();
+        if !s.muted {
+            s.queue.push(packet);
+        }
+    }
     pub fn cycle_profile(&self) {
         let mut s = self.state.lock().unwrap();
         if s.terminal || s.control_closed {
@@ -553,7 +567,7 @@ pub fn client(
     }));
     let control = session.control.control_handle();
     session.threads.push(thread::spawn(move || {
-        let result = render(&playback, &stop, &changed, &*notify);
+        let result = render(&playback, &stop, &changed, &*notify, None);
         if let Err(error) = result {
             playback.status(format!("output unavailable ({error:#})"), true, &*notify);
             stop.signal();
@@ -564,14 +578,32 @@ pub fn client(
     Ok(session)
 }
 
-fn render(playback: &Playback, stop: &Event, changed: &Event, notify: &dyn Fn()) -> Result<()> {
+pub fn render(
+    playback: &Playback,
+    stop: &Event,
+    changed: &Event,
+    notify: &dyn Fn(),
+    endpoint_id: Option<&str>,
+) -> Result<()> {
     let _com = Com::new()?;
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-        let endpoint = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .context("default output device")?;
+        let endpoint = if let Some(id) = endpoint_id {
+            let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+            enumerator
+                .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                .context("configured virtual microphone ingress")?
+        } else {
+            enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .context("default output device")?
+        };
+        let direction: IMMEndpoint = windows::core::Interface::cast(&endpoint)?;
+        ensure!(
+            direction.GetDataFlow()? == eRender,
+            "Configured ingress is not a render endpoint"
+        );
         let client: IAudioClient = endpoint.Activate(CLSCTX_INPROC_SERVER, None)?;
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,

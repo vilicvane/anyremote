@@ -6,6 +6,7 @@ param(
  [Parameter(Mandatory)][string]$ExpectedExecutable,
  [string]$Binary=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v12\debug\anyremote-app-host.exe'),
  [string]$ImeAgentDll,
+ [string]$MicrophoneEndpoint,
  [switch]$RemoteDisplay,
  [switch]$LabLoopback,
  [switch]$DisableWindowAgent
@@ -22,6 +23,7 @@ $agentHash=(Get-FileHash $agentBinary).Hash
 Copy-Item $agentBinary (Join-Path $repo "artifacts\lab-vm\exchange\files\$agentLeaf")
 $null=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action copyToGuest -Arguments @{hostFile=$agentLeaf;guestPath="C:\AnyRemoteLab\scripts\$agentLeaf"}
 $imeEncoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$ImeAgentDll))
+$micEncoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$MicrophoneEndpoint))
 $expected=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ExpectedExecutable))
 $script=@'
 . C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v1.ps1
@@ -39,6 +41,8 @@ try {
  $agentArgs=if('__AGENT_ENABLED__' -eq 'True'){' --window-agent-dll "'+$agent+'"'}else{''}
  $ime=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__IME__'))
  $imeArgs=if($ime){if(-not (Test-Path -LiteralPath $ime)){throw 'IME bridge DLL missing'};' --ime-agent-dll "'+$ime+'"'}else{''}
+ $mic=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__MIC__'))
+ if($mic){if($mic -notmatch '^\{0\.0\.0\.00000000\}\.\{[a-fA-F0-9-]{36}\}$'){throw 'Invalid microphone ingress endpoint ID'};$imeArgs+=' --microphone-endpoint "'+$mic+'"'}
  $args='--hwnd __HWND__ --pid __PID__ --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file C:\AnyRemoteLab\app-demo-b8f17f92\session-token.txt --out "'+$out+'"'+$agentArgs+$imeArgs+' --seconds 7200 __REMOTE__ __LOOPBACK__'
  $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru
  $deadline=[DateTime]::UtcNow.AddSeconds(15)
@@ -52,6 +56,7 @@ try {
 '@
 $script=$script.Replace('__PID__',[string]$TargetPid).Replace('__HWND__',[string]$TargetWindow).Replace('__EXPECTED__',$expected).Replace('__ID__',$id).Replace('__LEAF__',$leaf).Replace('__HASH__',$hash).Replace('__REMOTE__',$(if($RemoteDisplay){'--sync-remote-display'}else{''}))
 $script=$script.Replace('__IME__',$imeEncoded)
+$script=$script.Replace('__MIC__',$micEncoded)
 $script=$script.Replace('__AGENT__',$agentLeaf).Replace('__AGENTHASH__',$agentHash)
 $script=$script.Replace('__LOOPBACK__',$(if($LabLoopback){'--lab-loopback'}else{''}))
 $script=$script.Replace('__AGENT_ENABLED__',[string](-not $DisableWindowAgent))

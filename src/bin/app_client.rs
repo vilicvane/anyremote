@@ -79,6 +79,8 @@ mod ime_scope;
 mod lab_ime;
 #[path = "../lab_ime_recorder.rs"]
 mod lab_ime_recorder;
+#[path = "../microphone.rs"]
+mod microphone;
 #[path = "../paint_buffer.rs"]
 mod paint_buffer;
 #[path = "../remote_wire.rs"]
@@ -114,6 +116,12 @@ struct Arguments {
     /// Disable D3D11 decoding for comparisons or a driver compatibility issue.
     #[arg(long)]
     software_decode: bool,
+    /// Explicit local capture endpoint; otherwise uses the communications microphone.
+    #[arg(long)]
+    microphone_device: Option<String>,
+    /// Deterministic diagnostic source; never captures ambient microphone audio.
+    #[arg(long, hide = true, conflicts_with = "microphone_device")]
+    microphone_test_process: Option<u32>,
     /// Bound encoded frames awaiting a decoder acknowledgement; no pacing timer.
     #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=4))]
     video_in_flight: u8,
@@ -225,7 +233,15 @@ impl Connection {
     fn connect_session(
         args: &Arguments,
         audio_session: Option<String>,
+        video: anyremote_probe::video_wire::Config,
+    ) -> Result<Self> {
+        Self::connect_channels(args, audio_session, video, false)
+    }
+    fn connect_channels(
+        args: &Arguments,
+        audio_session: Option<String>,
         mut video: anyremote_probe::video_wire::Config,
+        microphone: bool,
     ) -> Result<Self> {
         video.max_fps = args.max_fps;
         let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
@@ -237,7 +253,13 @@ impl Connection {
         )
         .context("Connect to VM app host")?;
         stream.set_timeouts(Duration::from_secs(3))?;
-        remote_wire::write_media_hello(&mut stream, token.trim(), audio_session, video)?;
+        remote_wire::write_channels_hello(
+            &mut stream,
+            token.trim(),
+            audio_session,
+            video,
+            microphone,
+        )?;
         Ok(Self {
             stream,
             seq: 0,
@@ -850,6 +872,7 @@ struct Shared {
     video: serde_json::Value,
     video_label: String,
     audio: Arc<audio_stream::Playback>,
+    microphone: Arc<microphone::Control>,
     ime: Option<anyremote_ime_bridge::model::Context>,
     surfaces: Vec<remote_wire::SurfaceInfo>,
     window: Option<WindowInfo>,
@@ -1020,6 +1043,7 @@ impl Default for Shared {
             video: serde_json::Value::Null,
             video_label: "Video: connecting".into(),
             audio: Arc::default(),
+            microphone: Arc::new(microphone::Control::new().expect("microphone control event")),
             surfaces: vec![],
             window: None,
             frame: None,
@@ -1076,6 +1100,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
     let ime = shared.ime.as_ref().map(|context| context.diagnostic());
     json!({
         "audio": shared.audio.snapshot(),
+        "microphone": shared.microphone.snapshot(),
         "video": shared.video,
         "frame_latency": shared.frame_latency,
         "frame_latency_status": shared.frame_latency_status,
@@ -1391,12 +1416,13 @@ fn worker(
             software: args.software_video,
             diagnostic_pixels: args.diagnostic_pixel_samples,
         };
-        let mut stream = Connection::connect_session(&args, Some(nonce.clone()), video)?.stream;
+        let mut stream =
+            Connection::connect_channels(&args, Some(nonce.clone()), video, true)?.stream;
         let mut accepted = [0];
         std::io::Read::read_exact(&mut stream, &mut accepted)?;
         ensure!(accepted == *b"A", "Audio pairing was not acknowledged");
         let audio_stream =
-            Connection::connect_session(&args, Some(nonce), Default::default())?.stream;
+            Connection::connect_session(&args, Some(nonce.clone()), Default::default())?.stream;
         let playback = shared.lock().unwrap().audio.clone();
         let audio_notification = notification.clone();
         let audio_shared = shared.clone();
@@ -1407,6 +1433,25 @@ fn worker(
             Arc::new(move || {
                 audio_telemetry.status(&audio_shared.lock().unwrap(), true);
                 post_ui_update(hwnd, &audio_notification);
+            }),
+        )?;
+        std::io::Read::read_exact(&mut stream, &mut accepted)?;
+        ensure!(accepted == *b"M", "Microphone pairing was not acknowledged");
+        let microphone_stream =
+            Connection::connect_channels(&args, Some(nonce), Default::default(), true)?.stream;
+        let mic_control = shared.lock().unwrap().microphone.clone();
+        let mic_shared = shared.clone();
+        let mic_telemetry = telemetry.clone();
+        let mic_notification = notification.clone();
+        let _microphone = microphone::send(
+            microphone_stream,
+            mic_control,
+            args.microphone_test_process
+                .map(microphone::Source::ProcessLoopback)
+                .unwrap_or_else(|| microphone::Source::Device(args.microphone_device.clone())),
+            Arc::new(move || {
+                mic_telemetry.status(&mic_shared.lock().unwrap(), true);
+                post_ui_update(hwnd, &mic_notification);
             }),
         )?;
         stream.set_read_timeout(None)?;
@@ -3649,6 +3694,24 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 button.top + scale_dip(3, ui.dpi.get()),
                 &label,
             );
+            let button = microphone_button(rect, ui.dpi.get());
+            let brush = CreateSolidBrush(COLORREF(0x004b4540));
+            FillRect(dc, &button, brush);
+            let _ = DeleteObject(brush.into());
+            let label: Vec<u16> = ui
+                .shared
+                .lock()
+                .unwrap()
+                .microphone
+                .label()
+                .encode_utf16()
+                .collect();
+            let _ = TextOutW(
+                dc,
+                button.left + scale_dip(5, ui.dpi.get()),
+                button.top + scale_dip(3, ui.dpi.get()),
+                &label,
+            );
             if let Some(font) = original_font {
                 let _ = SelectObject(dc, font);
             }
@@ -3829,6 +3892,7 @@ unsafe extern "system" fn window_proc(
                     && point.y >= rect.bottom - ui.strip_height()
                     && !point_in_rect(button, point.x, point.y)
                     && !point_in_rect(audio_button(rect, ui.dpi.get()), point.x, point.y)
+                    && !point_in_rect(microphone_button(rect, ui.dpi.get()), point.x, point.y)
                     && !point_in_rect(codec_button(rect, ui.dpi.get()), point.x, point.y)
                 {
                     return LRESULT(HTCAPTION as isize);
@@ -4239,6 +4303,15 @@ unsafe extern "system" fn window_proc(
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
+                if ui.surface_id.is_none()
+                    && button == remote_wire::MouseButton::Left
+                    && point_in_rect(microphone_button(client, ui.dpi.get()), x, y)
+                {
+                    ui.shared.lock().unwrap().microphone.toggle();
+                    ui.telemetry.status(&ui.shared.lock().unwrap(), true);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if ui.surface_id.is_none()
                     && button == remote_wire::MouseButton::Left
                     && point_in_rect(codec_button(client, ui.dpi.get()), x, y)
@@ -4800,6 +4873,12 @@ fn codec_button(client: RECT, dpi: u32) -> RECT {
     let offset = scale_dip(116, dpi);
     rect.right = rect.left - scale_dip(6, dpi);
     rect.left = (rect.left - offset).max(0);
+    rect
+}
+fn microphone_button(client: RECT, dpi: u32) -> RECT {
+    let mut rect = codec_button(client, dpi);
+    rect.right = rect.left - scale_dip(6, dpi);
+    rect.left = (rect.left - scale_dip(116, dpi)).max(0);
     rect
 }
 fn point_in_rect(rect: RECT, x: i32, y: i32) -> bool {
