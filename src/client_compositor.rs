@@ -2,7 +2,9 @@
 //! No presentation timer: each invalidation uploads one complete current image.
 use anyhow::{Context, Result};
 use anyremote_probe::gpu_video::{Device, Image, Renderer};
+use anyremote_probe::presentation_feedback::{Feedback, Observer, Submission};
 use std::sync::Arc;
+use std::time::Instant;
 use windows::{
     Win32::{
         Foundation::{HMODULE, HWND},
@@ -26,6 +28,8 @@ pub struct Compositor {
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     size: [i32; 2],
+    observer: Option<Observer>,
+    present_started: Instant,
 }
 impl Compositor {
     pub fn new(hwnd: HWND, size: [i32; 2]) -> Result<Self> {
@@ -94,11 +98,34 @@ impl Compositor {
                 _target: target,
                 _visual: visual,
                 size,
+                observer: None,
+                present_started: Instant::now(),
             })
         }
     }
     pub fn uses(&self, image: &Image) -> bool {
         self.gpu.raw == image.device.raw
+    }
+    pub fn observe(
+        &mut self,
+        mut submission: Submission,
+        origin: Instant,
+        sink: Arc<dyn Fn(Feedback) + Send + Sync>,
+    ) -> Result<()> {
+        if self.observer.is_none() {
+            self.observer = Some(Observer::new(self.swap.clone(), origin, sink)?);
+        }
+        submission.submit_us = self
+            .present_started
+            .saturating_duration_since(origin)
+            .as_micros() as u64;
+        self.observer.as_ref().unwrap().submit(submission);
+        Ok(())
+    }
+    pub fn reset_feedback(&self) {
+        if let Some(observer) = &self.observer {
+            observer.reset();
+        }
     }
     pub fn present_gpu(
         &mut self,
@@ -109,6 +136,7 @@ impl Compositor {
         status: &[u8],
     ) -> Result<()> {
         let _buffer = self.compose_gpu(image, size, view, strip_y, status)?;
+        self.present_started = Instant::now();
         unsafe {
             self.swap
                 .Present(0, DXGI_PRESENT(0))
@@ -142,6 +170,7 @@ impl Compositor {
         let _guard = self.gpu.lock();
         unsafe {
             if size != self.size {
+                self.reset_feedback();
                 self.swap.ResizeBuffers(
                     0,
                     size[0] as u32,
@@ -185,6 +214,7 @@ impl Compositor {
         let _guard = self.gpu.lock();
         unsafe {
             if size != self.size {
+                self.reset_feedback();
                 self.swap.ResizeBuffers(
                     0,
                     size[0] as u32,
@@ -208,6 +238,7 @@ impl Compositor {
     }
     pub fn present(&mut self, pixels: &[u8], size: [i32; 2]) -> Result<()> {
         let _buffer = self.upload(pixels, size)?;
+        self.present_started = Instant::now();
         unsafe {
             // No added vsync wait or fixed frame pacing.
             self.swap

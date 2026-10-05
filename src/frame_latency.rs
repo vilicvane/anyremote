@@ -1,5 +1,5 @@
 //! Four-timestamp clock estimates from existing input/frame acknowledgements.
-//! No UTC assumptions or periodic probes. Results end at compositor submission.
+//! No UTC assumptions or periodic probes. Submission and display are separate endpoints.
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -31,7 +31,35 @@ pub struct FrameLatency {
     pub clock_sample_age_ms: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DisplayLatency {
+    pub frame_id: u64,
+    pub source_to_display_ms: f64,
+    pub submit_to_display_ms: f64,
+    pub server_source_us: i64,
+    pub client_display_us: u64,
+    pub clock_uncertainty_ms: f64,
+}
+
 impl ClockEstimate {
+    pub fn display(
+        &self,
+        frame_id: u64,
+        server_source_us: i64,
+        client_submit_us: u64,
+        client_display_us: u64,
+    ) -> Option<DisplayLatency> {
+        let display_wait = client_display_us.checked_sub(client_submit_us)?;
+        let sample = self.frame(frame_id, server_source_us, client_display_us)?;
+        Some(DisplayLatency {
+            frame_id,
+            source_to_display_ms: sample.capture_to_submit_ms,
+            submit_to_display_ms: display_wait as f64 / 1000.,
+            server_source_us,
+            client_display_us,
+            clock_uncertainty_ms: sample.clock_uncertainty_ms,
+        })
+    }
     pub fn observe(&mut self, reply: ClockReply, server_send_us: u64, client_receive_us: u64) {
         let Some(elapsed) = client_receive_us.checked_sub(reply.client_send_us) else {
             return;
@@ -97,6 +125,7 @@ impl ClockEstimate {
 /// Both clocks are local to this process/machine; remote clocks are never mixed.
 pub struct CaptureClock {
     offset_us: i128,
+    frequency: i64,
 }
 impl CaptureClock {
     pub fn new(origin: std::time::Instant) -> anyhow::Result<Self> {
@@ -115,9 +144,20 @@ impl CaptureClock {
         }
         let after = origin.elapsed().as_micros() as i128;
         Ok(Self {
+            frequency,
             offset_us: i128::from(counter) * 1_000_000 / i128::from(frequency)
                 - (before + after) / 2,
         })
+    }
+    pub fn counter_us(&self, counter: i64) -> Option<i64> {
+        (counter > 0)
+            .then(|| {
+                i64::try_from(
+                    i128::from(counter) * 1_000_000 / i128::from(self.frequency) - self.offset_us,
+                )
+                .ok()
+            })
+            .flatten()
     }
     pub fn source_us(&self, timestamp_100ns: i64) -> Option<i64> {
         (timestamp_100ns > 0)
@@ -129,6 +169,23 @@ impl CaptureClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_latency_includes_refresh_wait_and_uses_source_frame_time() {
+        let mut clock = ClockEstimate::default();
+        clock.observe(
+            ClockReply {
+                client_send_us: 0,
+                server_receive_us: 1_000_100,
+            },
+            1_000_100,
+            200,
+        );
+        let result = clock.display(3, 1_001_000, 6000, 16000).unwrap();
+        assert_eq!(result.source_to_display_ms, 15.0);
+        assert_eq!(result.submit_to_display_ms, 10.0);
+        assert!(clock.display(3, 1_020_000, 6000, 16000).is_none());
+        assert!(clock.display(3, 1_001_000, 17000, 16000).is_none());
+    }
     #[test]
     fn offset_and_server_residence_do_not_become_frame_latency() {
         let mut clock = ClockEstimate::default();

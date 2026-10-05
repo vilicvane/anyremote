@@ -5,6 +5,7 @@ pub mod frame_limits;
 pub mod frame_pacing;
 pub mod gpu_video;
 pub mod pointer_model;
+pub mod presentation_feedback;
 pub mod surface_model;
 pub mod video_alpha;
 pub mod video_codec;

@@ -65,10 +65,10 @@ foreach($codec in $Codecs){
    if($last.frame.codec-ne$codec -or $last.fallback){throw 'Video codec fell back'}
    if($codec-eq'h264'-and$SoftwareDecode-and$last.frame.decoder_backend-notlike'software:*'){throw 'Software decoder override was ignored'}
    if($end.input_rejected-ne0 -or $end.input_dropped-ne0){throw 'Video resize rejected input'}
-   if(-not $end.frame_latency -or $end.frame_latency.capture_to_submit_ms -le 0){throw 'Frame latency estimate is unavailable'}
+   if(-not $end.submission_latency -or $end.submission_latency.capture_to_submit_ms -le 0){throw 'Submission latency estimate is unavailable'}
    $seconds=$last.elapsed_seconds-$first.elapsed_seconds
    if($MaxFps -gt 0 -and (($last.frames-$first.frames)/$seconds) -gt ($MaxFps*1.05)){throw 'Observed capture rate exceeds the configured limit'}
-   $record=@{case="$codec-$($size[0])x$($size[1])";passed=$true;max_fps=$MaxFps;frame_latency=$end.frame_latency;seconds=$seconds;frames=($last.frames-$first.frames);fps=(($last.frames-$first.frames)/$seconds);mbps=(($last.bytes-$first.bytes)*8/$seconds/1000000);video=$last.frame;geometry=$end.geometry}
+   $record=@{case="$codec-$($size[0])x$($size[1])";passed=$true;max_fps=$MaxFps;frame_latency=$end.frame_latency;submission_latency=$end.submission_latency;frame_latency_status=$end.frame_latency_status;seconds=$seconds;frames=($last.frames-$first.frames);fps=(($last.frames-$first.frames)/$seconds);mbps=(($last.bytes-$first.bytes)*8/$seconds/1000000);video=$last.frame;geometry=$end.geometry}
    $records.Add($record)
    $records|ConvertTo-Json -Depth 9|Set-Content "$Out/results.json"
   }

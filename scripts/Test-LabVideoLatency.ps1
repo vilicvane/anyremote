@@ -90,7 +90,7 @@ function CommitAndObserve([string]$action,[string]$text,[bool]$black){
   if(-not $commit.accepted){throw 'Commit rejected'}
   foreach($paint in @($events|Where-Object{$_.event-eq'frame_painted'-and$_.commit_id-eq$id}|Sort-Object t_us)){
    if($paint.image_dropped-or$paint.image_error-or$paint.evidence_dropped_before-gt$commit.evidence_dropped_start){throw 'Pixel evidence lost'}
-   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;frame_latency=$paint.frame_latency;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image;pixel_samples=$paint.pixel_samples}}
+   if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;submission_latency=$paint.submission_latency;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image;pixel_samples=$paint.pixel_samples}}
   }
  }
  Diagnostic finish $id

@@ -97,6 +97,7 @@ const WM_MOUSELEAVE_MESSAGE: u32 = 0x02a3;
 #[path = "../client_ime.rs"]
 mod client_ime;
 const WM_APP_UPDATE: u32 = WM_APP + 1;
+const WM_APP_DISPLAY_FEEDBACK: u32 = WM_APP + 2;
 const DIAGNOSTIC_COPYDATA: usize = 0x41524337;
 
 #[derive(Clone, Parser)]
@@ -841,7 +842,10 @@ fn preedit_flags(flags: isize) -> bool {
 #[derive(Clone)]
 struct Shared {
     clock: anyremote_probe::frame_latency::ClockEstimate,
-    frame_latency: Option<anyremote_probe::frame_latency::FrameLatency>,
+    submission_latency: Option<anyremote_probe::frame_latency::FrameLatency>,
+    frame_latency: Option<anyremote_probe::frame_latency::DisplayLatency>,
+    frame_latency_status: String,
+    last_displayed_frame: Option<u64>,
     last_submission: Option<(u64, i64, u64)>,
     video: serde_json::Value,
     video_label: String,
@@ -905,12 +909,48 @@ fn geometry_ready(
 }
 
 impl Shared {
+    fn display_feedback(&mut self, feedback: anyremote_probe::presentation_feedback::Feedback) {
+        use anyremote_probe::presentation_feedback::Feedback;
+        match feedback {
+            Feedback::Displayed {
+                submission,
+                display_us,
+                ..
+            } => {
+                if self
+                    .last_displayed_frame
+                    .is_some_and(|id| id >= submission.frame_id)
+                {
+                    return;
+                }
+                self.last_displayed_frame = Some(submission.frame_id);
+                self.frame_latency = submission.source_us.and_then(|source| {
+                    self.clock.display(
+                        submission.frame_id,
+                        source,
+                        submission.submit_us,
+                        display_us,
+                    )
+                });
+                self.frame_latency_status = if self.frame_latency.is_some() {
+                    "WGC compositor timestamp to DXGI display refresh"
+                } else {
+                    "source timestamp or clock estimate unavailable"
+                }
+                .into();
+            }
+            Feedback::Unavailable(reason) => {
+                self.frame_latency = None;
+                self.frame_latency_status = reason.into();
+            }
+        }
+    }
     fn record_submission(&mut self, frame: &Frame, submit_us: u64) {
         if self
             .last_submission
             .is_none_or(|(id, _, _)| id != frame.response.frame_id)
         {
-            self.frame_latency = None;
+            self.submission_latency = None;
             self.last_submission = frame
                 .response
                 .host_timing
@@ -920,18 +960,21 @@ impl Shared {
                 .map(|source| (frame.response.frame_id, source, submit_us));
         }
         if let Some((id, source, submit)) = self.last_submission
-            && self.frame_latency.is_none()
+            && self.submission_latency.is_none()
         {
-            self.frame_latency = self.clock.frame(id, source, submit);
+            self.submission_latency = self.clock.frame(id, source, submit);
         }
     }
     fn frame_latency_label(&self) -> String {
+        if !self.connected {
+            return "Frame: unavailable".into();
+        }
         self.frame_latency.as_ref().map_or_else(
-            || "Frame: measuring".into(),
+            || "Frame: unavailable".into(),
             |s| {
                 format!(
-                    "Frame ~{:.1} ms (+/-{:.1}, to submit)",
-                    s.capture_to_submit_ms, s.clock_uncertainty_ms
+                    "Frame ~{:.1} ms (clock +/-{:.1})",
+                    s.source_to_display_ms, s.clock_uncertainty_ms
                 )
             },
         )
@@ -969,7 +1012,10 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             clock: Default::default(),
+            submission_latency: None,
             frame_latency: None,
+            frame_latency_status: "awaiting display feedback".into(),
+            last_displayed_frame: None,
             last_submission: None,
             video: serde_json::Value::Null,
             video_label: "Video: connecting".into(),
@@ -1032,6 +1078,8 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "audio": shared.audio.snapshot(),
         "video": shared.video,
         "frame_latency": shared.frame_latency,
+        "frame_latency_status": shared.frame_latency_status,
+        "submission_latency": shared.submission_latency,
         "schema_version": 1, "surfaces":shared.surfaces, "running": running, "connected": shared.connected,
         "client_pid": std::process::id(), "frames_received": shared.received,
         "input_accepted": shared.accepted, "input_rejected": shared.rejected,
@@ -3665,15 +3713,66 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
         let _ = EndPaint(hwnd, &ps);
         if copied.is_ok() {
             if let Some(frame) = painted_frame {
-                let frame_latency = {
+                let submission_latency = {
                     let mut state = ui.shared.lock().unwrap();
                     state.record_submission(&frame, paint_completed_us);
                     ui.telemetry.status(&state, true);
-                    state.frame_latency.clone()
+                    state.submission_latency.clone()
                 };
+                let shared = ui.shared.clone();
+                let telemetry = ui.telemetry.clone();
+                let window = hwnd.0 as usize;
+                let sink = Arc::new(
+                    move |feedback: anyremote_probe::presentation_feedback::Feedback| {
+                        let mut state = shared.lock().unwrap();
+                        let previous = (
+                            state.frame_latency.as_ref().map(|s| s.frame_id),
+                            state.frame_latency_status.clone(),
+                        );
+                        state.display_feedback(feedback);
+                        telemetry.status(&state, true);
+                        telemetry.trace("display_feedback", json!({
+                        "feedback":format!("{feedback:?}"), "frame_latency":state.frame_latency,
+                        "status":state.frame_latency_status,
+                    }));
+                        if previous
+                            != (
+                                state.frame_latency.as_ref().map(|s| s.frame_id),
+                                state.frame_latency_status.clone(),
+                            )
+                        {
+                            let _ = PostMessageW(
+                                Some(HWND(window as *mut _)),
+                                WM_APP_DISPLAY_FEEDBACK,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    },
+                );
+                if let Some(compositor) = ui.compositor.borrow_mut().as_mut()
+                    && let Err(error) = compositor.observe(
+                        anyremote_probe::presentation_feedback::Submission {
+                            frame_id: frame.response.frame_id,
+                            source_us: frame
+                                .response
+                                .host_timing
+                                .as_ref()
+                                .and_then(|t| t.wgc_timestamp_us),
+                            submit_us: paint_completed_us,
+                        },
+                        ui.telemetry.started,
+                        sink,
+                    )
+                {
+                    ui.telemetry.trace(
+                        "display_feedback_error",
+                        json!({"error":format!("{error:#}")}),
+                    );
+                }
                 let diagnostic_id = ui.diagnostic_paint_id();
                 let value = json!({"event":"frame_painted","t_us":paint_completed_us,"paint_started_us":paint_started_us,"paint_duration_us":paint_completed_us-paint_started_us,"frame_id":frame.response.frame_id,
-                    "frame_latency":frame_latency,"seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
+                    "submission_latency":submission_latency,"seq":frame.response.seq,"frame_received_us":frame.received.saturating_duration_since(ui.telemetry.started).as_micros(),
                     "commit_id":diagnostic_id,"source_pid":frame.response.source_pid,"source_hwnd":frame.response.source_hwnd,"geometry":frame.response.geometry});
                 let save = ui.telemetry.capture_paints && diagnostic_id.is_some();
                 ui.telemetry.offer(DiagnosticRecord {
@@ -3795,6 +3894,22 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE if ui.passive.get() => LRESULT(MA_NOACTIVATE as isize),
+            WM_APP_DISPLAY_FEEDBACK => {
+                // One HUD repaint per feedback. An already confirmed source
+                // frame is not observed again, so a static scene cannot loop.
+                let mut rect = RECT::default();
+                if GetClientRect(hwnd, &mut rect).is_ok() {
+                    rect.top = (rect.bottom - ui.strip_height()).max(0);
+                    let _ = InvalidateRect(Some(hwnd), Some(&rect), false);
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                if let Some(compositor) = ui.compositor.borrow().as_ref() {
+                    compositor.reset_feedback();
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
             WM_APP_UPDATE | WM_SIZE => {
                 if message == WM_SIZE && !ui.dpi_changing.get() {
                     ui.dpi.set(GetDpiForWindow(hwnd).max(96));
@@ -4616,6 +4731,7 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                ui.compositor.borrow_mut().take();
                 let _ = ime_scope::apply(hwnd, &[0]);
                 clear_preedit(hwnd, ui, true);
                 cancel_capture(hwnd, ui, ui.surface_id.is_none());
@@ -6436,12 +6552,20 @@ mod tests {
         };
         state.record_submission(&frame, 6000);
         assert_eq!(
-            state.frame_latency.as_ref().unwrap().capture_to_submit_ms,
+            state
+                .submission_latency
+                .as_ref()
+                .unwrap()
+                .capture_to_submit_ms,
             5.0
         );
         state.record_submission(&frame, 1_000_000);
         assert_eq!(
-            state.frame_latency.as_ref().unwrap().capture_to_submit_ms,
+            state
+                .submission_latency
+                .as_ref()
+                .unwrap()
+                .capture_to_submit_ms,
             5.0
         );
         frame.response.frame_id += 1;
@@ -6453,8 +6577,53 @@ mod tests {
             .capture_started_us = Some(1_000_000);
         state.record_submission(&frame, 1_008_000);
         assert_eq!(
-            state.frame_latency.as_ref().unwrap().capture_to_submit_ms,
+            state
+                .submission_latency
+                .as_ref()
+                .unwrap()
+                .capture_to_submit_ms,
             8.0
+        );
+    }
+    #[test]
+    fn display_metric_requires_confirmation_and_cannot_fall_back_to_submission() {
+        use anyremote_probe::presentation_feedback::{Feedback, Submission};
+        let mut state = Shared::default();
+        state.clock.observe(
+            anyremote_probe::frame_latency::ClockReply {
+                client_send_us: 0,
+                server_receive_us: 100,
+            },
+            100,
+            200,
+        );
+        state.display_feedback(Feedback::Displayed {
+            submission: Submission {
+                frame_id: 10,
+                source_us: Some(1000),
+                submit_us: 6000,
+            },
+            display_us: 16000,
+            present_count: 1,
+        });
+        assert_eq!(
+            state.frame_latency.as_ref().unwrap().source_to_display_ms,
+            15.0
+        );
+        state.display_feedback(Feedback::Unavailable("display geometry changed"));
+        assert!(state.frame_latency.is_none());
+        state.display_feedback(Feedback::Displayed {
+            submission: Submission {
+                frame_id: 10,
+                source_us: Some(1000),
+                submit_us: 600000,
+            },
+            display_us: 616000,
+            present_count: 1,
+        });
+        assert!(
+            state.frame_latency.is_none(),
+            "Device recreation must not resample the same old image"
         );
     }
     #[test]
