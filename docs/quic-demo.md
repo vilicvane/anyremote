@@ -72,6 +72,20 @@ anyremote-app-client.exe --connect <远端IP>:47990 --server-cert .\certificate.
 
 本轮 VM 中 NVIDIA 设备没有作为可用适配器出现，因此视频选择 Microsoft 软件 H.264；主机当前会话的 WASAPI 设备枚举为空。没有为测试重启或改动主机 GPU/音频设置。这是未解决的环境差异，本轮不能作为之前 GPU 低延迟结果的复验。1600×1000 两次短样本约 55–61 fps；本轮没有可信的显示刷新延迟统计。原来的 3840×1956 用例也受到当前主机工作区大小约束，没有把被钳制后的尺寸算作 4K 通过。
 
+### GPU 回退诊断
+
+2026-10-06 追加诊断：主机 RTX 5090 正常，VM 内 NVIDIA 设备是未连接的历史设备（Code 45），H.264 MFT 注册和驱动 DLL 仍在。App Sandbox 日志显示 10:28、13:18 的 GPU-PV 挂载均被 HCS 以 `0x80041001` 拒绝，随后 VM 继续启动。两次均伴随启动瞬间的虚拟固件错误及重置；这说明需要排查启动与挂载时序，但还不能据此确认底层原因。重启 VM 和管理进程后，客机仍未枚举到 GPU。
+
+App Sandbox 当前 `hcs_start_vm` 忽略 `hcs_apply_gpu` 的失败返回值。因此管理 API 的 `running=true`、`gpuMode=1` 只说明 VM 已启动且配置要求 GPU，不能作为实际硬件编码证据。诊断记录位于 `artifacts/gpu-recovery-20261006/`。
+
+客机启动完成后，直接重复同一挂载请求返回成功，但设备仍未出现，GPU 纹理编码探针仍失败。随后先将该 VM 的 GPU `AssignmentMode` 更新为 `Disabled`，再恢复原来的 `List` 与 NVIDIA 路径，设备恢复正常（Code 0）。同一探针随即通过 1600×1000、3840×1956 各 120 帧黑白交替检查，均使用 NVIDIA H.264 MFT 和 D3D11 GPU 解码，RGB 最大 MSE 为 0。证据分别是 `attachment-retry.json`、`probe-before-reset.json`、`attachment-reset.json`、`guest-after-reset.json`、`probe-after-reset.json`。这是已验证的恢复办法，尚未修复 App Sandbox 的启动故障。
+
+`Repair-LabAppSandboxGpu.ps1` 为管理员提供一次明确的挂载重试：要求客机代理已上线、核对 HCS 运行实例 ID、核对 VM 配置中的 GPU 路径与主机可分区设备，然后只更新 `ANYREMOTE-LAB` 的 GPU 资源并记录结果。`-ResetAttachment` 显式启用先解除再重建挂载，应在实验 APP 已停止且确认客机 GPU 缺失时使用。脚本不修改主机 GPU 驱动、全局分区数量或其他 VM；记录中的 `success` 只表示 HCS 请求成功，仍需检查客机设备和实际编码后端。失败记录保留 `detached`，以区分解除失败和重新挂载失败。使用的枚举值与资源定义见 [微软 HCS GPU 配置](https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference#gpuconfiguration)。
+
+硬件验收应给 `Test-LabVideoClient.ps1` 加 `-RequireHardwareEncode`：H.264 模式下会明确拒绝 `software:*` 后端。默认软件回退仍可用于传输功能测试，但应单独注明。
+
+恢复后，`video-hardware-01/results.json` 记录了 QUIC 下 1600×1000、1001×1001 各至少 600 帧持续动画，分别约 59.74、59.73 fps，独立右键菜单通过。两种尺寸全程使用 NVIDIA H.264 MFT 和 D3D11 GPU 解码，配置为 60 fps、12 Mbps CBR。可见客户端也已确认同一路径（`client-confirmed.json`）。3840×1956 此次只通过独立编解码探针，未重做该尺寸的完整客户端性能或显示刷新延迟验收。
+
 新增传输模块与诊断例子的严格 Clippy 检查通过。完整 host/client 的严格 Clippy 仍有已有的嵌套 if、回调类型复杂度警告；测试构建另有测试模块位置警告，均不属于本次传输接入新增代码。
 
 ## 下一阶段边界

@@ -6,6 +6,7 @@ param([string]$NetworkRecord,
  [ValidateScript({$_ -eq 0 -or ($_ -ge 16 -and $_ -le 51)})][int]$VideoQp=18,
  [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000,
  [switch]$SoftwareDecode,
+ [switch]$RequireHardwareEncode,
  [ValidateRange(1,16)][int]$VideoInFlight=2,
  [ValidateRange(0,240)][int]$MaxFps=60,
  [int[][]]$Sizes=@(@(1600,1000),@(3840,1956),@(1001,1001)),
@@ -65,6 +66,7 @@ foreach($codec in $Codecs){
    $last=$end.video
    if($last.requested_max_fps -ne $MaxFps){throw 'Client capture limit was not negotiated'}
    if($last.frame.codec-ne$codec -or $last.fallback){throw 'Video codec fell back'}
+   if($codec-eq'h264'-and$RequireHardwareEncode-and$last.frame.backend-notlike'hardware:*'){throw ('Hardware encoder required, selected: '+$last.frame.backend)}
    if($codec-eq'h264'-and$SoftwareDecode-and$last.frame.decoder_backend-notlike'software:*'){throw 'Software decoder override was ignored'}
    if($end.input_rejected-ne0 -or $end.input_dropped-ne0){throw 'Video resize rejected input'}
    if(-not $end.submission_latency -or $end.submission_latency.capture_to_submit_ms -le 0){throw 'Submission latency estimate is unavailable'}
