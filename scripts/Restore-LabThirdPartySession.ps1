@@ -24,6 +24,14 @@ $held=@(1,2,4,5,6,16,17,18,91,92,160,161,162,163,164,165|Where-Object {([int][La
 if($held.Count){throw 'Input remains held; leaving host alive for cleanup'}
 $hostProcess=Get-Process -Id $record.host.pid -ErrorAction SilentlyContinue
 if($hostProcess){if($hostProcess.Path -cne $record.host.exe){throw 'Host PID was reused'};Stop-Process -Id $hostProcess.Id;$hostProcess.WaitForExit()}
+$helperReport=$null
+if($record.host.PSObject.Properties.Name -contains 'input_helper'){
+ $helper=$record.host.input_helper
+ $p=Get-Process -Id $helper.pid -ErrorAction SilentlyContinue
+ if($p){if($p.Path-cne$helper.exe){throw 'Input helper PID was reused'};if(-not$p.WaitForExit(10000)){throw 'Input helper is still cleaning up'}}
+ $helperReport=Get-Content $helper.report -Raw|ConvertFrom-Json
+ if($helperReport.error-or$helperReport.pending_releases-ne0){throw ('Input helper cleanup: '+($helperReport|ConvertTo-Json -Compress))}
+}
 $results=@()
 foreach($app in $record.apps){
  try {
@@ -39,7 +47,7 @@ foreach($app in $record.apps){
   $results+=@{before=$before;after=$after;verified=$verified}
  }catch{$results+=@{hwnd=$app.window.Hwnd;error=$_.Exception.Message}}
 }
-@{apps=$results;held_keys=$held;host_stopped=$true}
+@{apps=$results;held_keys=$held;host_stopped=$true;input_helper=$helperReport}
 '@
 $result=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script.Replace('__RECORD__',$encoded)
 $result|ConvertTo-Json -Depth 12|Set-Content (Join-Path (Split-Path $Record) 'app-restoration.json')

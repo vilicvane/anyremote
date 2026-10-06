@@ -23,6 +23,12 @@ impl Drop for Owned {
 }
 pub struct Stop(Owned);
 impl Stop {
+    pub fn wait_for_process(&self, process: HANDLE) {
+        unsafe {
+            let _ = WaitForMultipleObjects(&[self.0.0, process], false, INFINITE);
+        }
+        self.signal();
+    }
     pub fn new() -> Result<Arc<Self>> {
         Ok(Arc::new(Self(Owned(unsafe {
             CreateEventW(None, true, false, None)?
@@ -103,19 +109,91 @@ pub struct Pipe {
     stop: Arc<Stop>,
 }
 impl Pipe {
+    /// Local, one-client privileged helper. The caller separately binds the
+    /// kernel-reported peer PID to a held process handle before serving requests.
+    pub fn create_scoped(
+        path: &str,
+        session: u32,
+        user_sid: &str,
+        stop: Arc<Stop>,
+    ) -> Result<Self> {
+        let caller = current_user_sid()?;
+        if caller != user_sid && caller != "S-1-5-18" {
+            return Err(E_ACCESSDENIED.into());
+        }
+        let mut parsed = PSID::default();
+        let text = wide(user_sid);
+        unsafe {
+            ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut parsed)?;
+        }
+        let canonical = sid_text(parsed);
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(parsed.0)));
+        }
+        if canonical? != user_sid {
+            return Err(E_INVALIDARG.into());
+        }
+        Self::create_with_security(
+            path,
+            session,
+            true,
+            stop,
+            1,
+            &format!("O:{caller}D:P(A;;GA;;;SY)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"),
+        )
+    }
+    pub fn connect_scoped(path: &str, session: u32, owner: &str, stop: Arc<Stop>) -> Result<Self> {
+        let handle = Owned(open_at(path, session, owner)?);
+        unsafe {
+            SetNamedPipeHandleState(handle.0, Some(&PIPE_READMODE_MESSAGE), None, None)?;
+        }
+        Ok(Self {
+            handle: Arc::new(handle),
+            stop,
+        })
+    }
+    pub fn client_pid(&self) -> Result<u32> {
+        let mut pid = 0;
+        unsafe {
+            GetNamedPipeClientProcessId(self.handle.0, &mut pid)?;
+        }
+        Ok(pid)
+    }
+    pub fn server_pid(&self) -> Result<u32> {
+        let mut pid = 0;
+        unsafe {
+            GetNamedPipeServerProcessId(self.handle.0, &mut pid)?;
+        }
+        Ok(pid)
+    }
     pub fn create(session: u32, first: bool, stop: Arc<Stop>) -> Result<Self> {
         Self::create_at(&name(session), session, first, stop)
     }
     fn create_at(path: &str, session: u32, first: bool, stop: Arc<Stop>) -> Result<Self> {
+        let sid = current_user_sid()?;
+        Self::create_with_security(
+            path,
+            session,
+            first,
+            stop,
+            32,
+            &format!("O:{sid}D:P(A;;GA;;;SY)(A;;GRGWRC;;;NS)(A;;GA;;;{sid})"),
+        )
+    }
+    fn create_with_security(
+        path: &str,
+        session: u32,
+        first: bool,
+        stop: Arc<Stop>,
+        instances: u32,
+        sddl: &str,
+    ) -> Result<Self> {
         if session != session_id()? {
             return Err(E_ACCESSDENIED.into());
         }
-        let sid = current_user_sid()?;
         // Network Service hosts the provider. Only it, SYSTEM, and this user
         // can open the endpoint; there is no network or cross-user access.
-        let sddl = wide(&format!(
-            "O:{sid}D:P(A;;GA;;;SY)(A;;GRGWRC;;;NS)(A;;GA;;;{sid})"
-        ));
+        let sddl = wide(sddl);
         let mut descriptor = Descriptor(PSECURITY_DESCRIPTOR::default());
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -140,7 +218,7 @@ impl Pipe {
                 PCWSTR(path.as_ptr()),
                 flags,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                32,
+                instances,
                 65536,
                 65536,
                 0,
@@ -156,6 +234,13 @@ impl Pipe {
         })
     }
     fn operation(&self, call: impl FnOnce(*mut OVERLAPPED) -> Result<()>) -> Result<usize> {
+        self.operation_timeout(INFINITE, call)
+    }
+    fn operation_timeout(
+        &self,
+        timeout: u32,
+        call: impl FnOnce(*mut OVERLAPPED) -> Result<()>,
+    ) -> Result<usize> {
         if self.stop.is_set() {
             return Err(ERROR_OPERATION_ABORTED.into());
         }
@@ -169,13 +254,17 @@ impl Pipe {
                 Ok(()) => {}
                 Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => return Ok(0),
                 Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                    if WaitForMultipleObjects(&[self.stop.0.0, event.0], false, INFINITE).0
-                        != WAIT_OBJECT_0.0 + 1
-                    {
+                    let wait = WaitForMultipleObjects(&[self.stop.0.0, event.0], false, timeout);
+                    if wait.0 != WAIT_OBJECT_0.0 + 1 {
                         let _ = CancelIoEx(self.handle.0, Some(&ov));
                         let mut count = 0;
                         let _ = GetOverlappedResult(self.handle.0, &ov, &mut count, true);
-                        return Err(ERROR_OPERATION_ABORTED.into());
+                        return Err(if wait == WAIT_TIMEOUT {
+                            ERROR_TIMEOUT
+                        } else {
+                            ERROR_OPERATION_ABORTED
+                        }
+                        .into());
                     }
                 }
                 Err(e) => return Err(e),
@@ -190,9 +279,13 @@ impl Pipe {
             .map(|_| ())
     }
     pub fn read_message(&self) -> Result<Vec<u8>> {
+        self.read_message_timeout(INFINITE)
+    }
+    pub fn read_message_timeout(&self, timeout: u32) -> Result<Vec<u8>> {
         let mut bytes = vec![0; MAX_MESSAGE];
-        let n = self
-            .operation(|ov| unsafe { ReadFile(self.handle.0, Some(&mut bytes), None, Some(ov)) })?;
+        let n = self.operation_timeout(timeout, |ov| unsafe {
+            ReadFile(self.handle.0, Some(&mut bytes), None, Some(ov))
+        })?;
         if n == 0 {
             return Err(ERROR_BROKEN_PIPE.into());
         }
@@ -200,11 +293,15 @@ impl Pipe {
         Ok(bytes)
     }
     pub fn write_message(&self, bytes: &[u8]) -> Result<()> {
+        self.write_message_timeout(bytes, INFINITE)
+    }
+    pub fn write_message_timeout(&self, bytes: &[u8], timeout: u32) -> Result<()> {
         if bytes.is_empty() || bytes.len() > MAX_MESSAGE {
             return Err(E_INVALIDARG.into());
         }
-        let n =
-            self.operation(|ov| unsafe { WriteFile(self.handle.0, Some(bytes), None, Some(ov)) })?;
+        let n = self.operation_timeout(timeout, |ov| unsafe {
+            WriteFile(self.handle.0, Some(bytes), None, Some(ov))
+        })?;
         if n != bytes.len() {
             return Err(E_UNEXPECTED.into());
         }
@@ -281,6 +378,36 @@ fn open_at(path: &str, session: u32, user_sid: &str) -> Result<HANDLE> {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn scoped_pipe_authenticates_kernel_pids_and_cancels_a_timed_out_read() {
+        let session = session_id().unwrap();
+        let owner = current_user_sid().unwrap();
+        let pid = unsafe { GetCurrentProcessId() };
+        let path = format!(r"\\.\pipe\AnyRemote.Input.Test.{pid}");
+        let server = Pipe::create_scoped(&path, session, &owner, Stop::new().unwrap()).unwrap();
+        assert!(Pipe::create_scoped(&path, session, &owner, Stop::new().unwrap()).is_err());
+        let client = Pipe::connect_scoped(&path, session, &owner, Stop::new().unwrap()).unwrap();
+        server.accept().unwrap();
+        assert_eq!(server.client_pid().unwrap(), pid);
+        assert_eq!(client.server_pid().unwrap(), pid);
+        assert_eq!(
+            client.read_message_timeout(5).unwrap_err().code(),
+            ERROR_TIMEOUT.to_hresult()
+        );
+        // The overlapped read was cancelled and drained, so it cannot consume a
+        // later reply or write through the already-freed receive buffer.
+        server.write_message(b"after cancellation").unwrap();
+        assert_eq!(
+            client.read_message_timeout(1000).unwrap(),
+            b"after cancellation"
+        );
+        drop(client);
+        assert_eq!(
+            server.read_message().unwrap_err().code(),
+            ERROR_BROKEN_PIPE.to_hresult()
+        );
+    }
 
     #[test]
     fn concurrent_channels_messages_identity_and_pending_read_cancellation() {

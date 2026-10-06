@@ -310,7 +310,7 @@ pub fn validate_foreground_family(root: &Target, foreground: HWND) -> Result<()>
         let mut pid = 0;
         GetWindowThreadProcessId(foreground, Some(&mut pid));
         ensure!(
-            pid == root.pid || GetAncestor(foreground, GA_ROOTOWNER) == root.hwnd,
+            pid == root.pid || anyremote_probe::window_family::owned_by(foreground, root.hwnd),
             "foreground left the selected APP family: hwnd={} pid={pid}",
             foreground.0 as usize
         );
@@ -335,7 +335,7 @@ fn enumerate(root: &Target) -> Result<Vec<(HWND, u32, HWND, bool)>> {
             let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
             // Same-process APP windows plus an explicit owner chain to the selected
             // root. Do not enroll unrelated windows merely because they overlap.
-            if pid != f.pid && GetAncestor(hwnd, GA_ROOTOWNER) != f.root {
+            if pid != f.pid && !anyremote_probe::window_family::owned_by(hwnd, f.root) {
                 return BOOL(1);
             }
             let mut cls = [0u16; 128];

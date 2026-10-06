@@ -46,6 +46,10 @@ use windows::{
 
 #[path = "../app_surfaces.rs"]
 mod app_surfaces;
+#[path = "../privileged_input.rs"]
+#[allow(dead_code)]
+mod privileged_input;
+use privileged_input::send_input as SendInput;
 #[path = "../audio_capture.rs"]
 mod audio_capture;
 #[path = "../audio_codec.rs"]
@@ -122,6 +126,9 @@ fn input_diagnostic(event: &InputEvent) -> serde_json::Value {
 
 #[derive(Parser)]
 struct Arguments {
+    /// Local elevated helper bound to this process and selected APP.
+    #[arg(long)]
+    privileged_input_pipe: Option<String>,
     #[arg(long)]
     ime_agent_dll: Option<PathBuf>,
     /// Benchmark the original uncompressed image transport.
@@ -2836,7 +2843,10 @@ impl Host {
                     Err(error) => {
                         batch_halted = true;
                         let cleanup = self.cleanup_owned_input();
-                        let detail = format!("{error:#}");
+                        let detail = match privileged_input::last_error() {
+                            Some(helper) => format!("{error:#}; input helper: {helper}"),
+                            None => format!("{error:#}"),
+                        };
                         log(
                             &mut self.log,
                             "unicode_batch_rejected",
@@ -3082,7 +3092,10 @@ impl Host {
                 Err(error) => {
                     batch_halted = true;
                     let cleanup = self.cleanup_owned_input();
-                    let detail = format!("{error:#}");
+                    let detail = match privileged_input::last_error() {
+                        Some(helper) => format!("{error:#}; input helper: {helper}"),
+                        None => format!("{error:#}"),
+                    };
                     log(
                         &mut self.log,
                         "input_rejected",
@@ -3284,6 +3297,9 @@ fn placement_spec(spec: ViewportSpec) -> window_placement::ViewportSpec {
 }
 
 fn run(args: Arguments) -> Result<()> {
+    if let Some(pipe) = &args.privileged_input_pipe {
+        privileged_input::initialize(pipe)?;
+    }
     ensure!(
         (1..=14400).contains(&args.seconds),
         "seconds must be 1..14400"
@@ -3302,6 +3318,12 @@ fn run(args: Arguments) -> Result<()> {
     let origin = Instant::now();
     let wake = Signal::new();
     let _desktop_watch = DesktopWatch::start_for_target(wake.clone(), target.hwnd)?;
+    let _privileged_observer = privileged_input::observe(
+        wake.clone(),
+        _desktop_watch.window_revisions(),
+        args.hwnd,
+        _desktop_watch.geometry_revision(),
+    )?;
     let style_wake = wake.clone();
     let text_style = TextStyleReader::new_with_notification(
         target.hwnd,
@@ -3333,7 +3355,7 @@ fn run(args: Arguments) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(args.out.join("host.jsonl"))?;
-    let metadata = json!({ "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "transport": listener.description(), "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo plus asynchronous MSAA OBJID_CARET; physical client coordinates", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
+    let metadata = json!({ "privileged_input": args.privileged_input_pipe.is_some(), "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "transport": listener.description(), "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo plus asynchronous MSAA OBJID_CARET; physical client coordinates", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
     fs::write(
         args.out.join("ready.json"),
         serde_json::to_vec_pretty(&metadata)?,

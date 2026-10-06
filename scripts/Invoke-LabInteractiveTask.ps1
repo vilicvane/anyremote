@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Script,
-    [ValidateRange(5,120)][int]$TimeoutSeconds = 30
+    [ValidateRange(5,120)][int]$TimeoutSeconds = 30,
+    [switch]$Elevated
 )
 # Run one ordinary-user diagnostic on the dedicated VM's interactive desktop.
 # Results use an atomic rename and FileSystemWatcher, never periodic polling.
@@ -34,7 +35,7 @@ try {
  $null=Register-ObjectEvent $w Renamed -SourceIdentifier $name;$w.EnableRaisingEvents=$true
  $s=New-Object -ComObject Schedule.Service;$s.Connect();$f=$s.GetFolder('\AnyRemoteLab');$d=$s.NewTask(0)
  $sid=(Get-LocalUser -Name 'AnyRemoteLab').SID.Value
- $d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=0
+ $d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=__RUNLEVEL__
  $d.Settings.ExecutionTimeLimit='PT3M';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
  $a=$d.Actions.Create(0);$a.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$a.Arguments='-NoProfile -WindowStyle Hidden -File "'+$scriptPath+'"'
  try {
@@ -54,6 +55,7 @@ try {
 }catch{@{ok=$false;error=$_.Exception.Message}|ConvertTo-Json -Compress}
 '@
 $guest=$guest.Replace('__ID__',$id).Replace('__ENCODED__',$encoded).Replace('__TIMEOUT__',[string]$TimeoutSeconds)
+$guest=$guest.Replace('__RUNLEVEL__',$(if($Elevated){'1'}else{'0'}))
 $reply=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action guestInvoke -Arguments @{script=$guest} -TimeoutSeconds ($TimeoutSeconds+10)
 $result=$reply.output|ConvertFrom-Json
 if($result.PSObject.Properties.Name -contains 'payload'){

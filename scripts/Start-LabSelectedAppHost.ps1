@@ -10,7 +10,8 @@ param(
  [string]$NetworkRecord,
  [switch]$RemoteDisplay,
  [switch]$LabLoopback,
- [switch]$DisableWindowAgent
+ [switch]$DisableWindowAgent,
+ [switch]$PrivilegedInput
 )
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
@@ -18,6 +19,13 @@ $id=[Guid]::NewGuid().ToString('N');$leaf="selected-host-$id.exe"
 $hash=(Get-FileHash $Binary).Hash
 Copy-Item $Binary (Join-Path $repo "artifacts\lab-vm\exchange\files\$leaf")
 $null=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action copyToGuest -Arguments @{hostFile=$leaf;guestPath="C:\AnyRemoteLab\scripts\$leaf"}
+$helperLeaf="input-helper-$id.exe"
+if($PrivilegedInput){
+ $helperBinary=Join-Path (Split-Path $Binary) 'anyremote-input-helper.exe'
+ $helperHash=(Get-FileHash $helperBinary).Hash
+ Copy-Item $helperBinary (Join-Path $repo "artifacts\lab-vm\exchange\files\$helperLeaf")
+ $null=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action copyToGuest -Arguments @{hostFile=$helperLeaf;guestPath="C:\AnyRemoteLab\scripts\$helperLeaf"}
+}
 $agentLeaf="window-agent-$id.dll"
 $agentBinary=Join-Path (Split-Path $Binary) 'anyremote_window_agent.dll'
 $agentHash=(Get-FileHash $agentBinary).Hash
@@ -47,6 +55,7 @@ try {
  $mic=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__MIC__'))
  if($mic){if($mic -notmatch '^\{0\.0\.0\.00000000\}\.\{[a-fA-F0-9-]{36}\}$'){throw 'Invalid microphone ingress endpoint ID'};$imeArgs+=' --microphone-endpoint "'+$mic+'"'}
  $args='--hwnd __HWND__ --pid __PID__ --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file C:\AnyRemoteLab\app-demo-b8f17f92\session-token.txt --out "'+$out+'"'+$agentArgs+$imeArgs+' --seconds 7200 __REMOTE__ __LOOPBACK__'
+ if('__PRIVILEGED__' -eq 'True'){$args+=' --privileged-input-pipe "\\.\pipe\AnyRemote.Input.__ID__"'}
  $network=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__NETWORK__'))|ConvertFrom-Json
  if($network){
   $args=$args.Replace('--service b8f17f92-eba9-4ed8-871f-93601ed34276','--listen '+$network.listen+' --tls-cert "'+$network.guest_certificate+'" --tls-key "'+$network.guest_key+'"')
@@ -56,6 +65,7 @@ try {
   }
  }
  $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $out 'host.stderr.log')
+ if('__PRIVILEGED__' -eq 'True'){return @{pid=$hostProcess.Id;exe=$exe;out=$out;app_before=$window}}
  $deadline=[DateTime]::UtcNow.AddSeconds(15)
  while($true){
   if(Test-Path $ready){try{$r=Get-Content $ready -Raw|ConvertFrom-Json;if($r.host_pid){break}}catch{}}
@@ -72,11 +82,43 @@ $script=$script.Replace('__NETWORK__',$networkEncoded)
 $script=$script.Replace('__AGENT__',$agentLeaf).Replace('__AGENTHASH__',$agentHash)
 $script=$script.Replace('__LOOPBACK__',$(if($LabLoopback){'--lab-loopback'}else{''}))
 $script=$script.Replace('__AGENT_ENABLED__',[string](-not $DisableWindowAgent))
+$script=$script.Replace('__PRIVILEGED__',[string][bool]$PrivilegedInput)
 # Allow cold PowerShell/Add-Type startup on the small lab VM. The host's own
 # ready-file wait remains bounded; this adds no pacing to capture or input.
 $r=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script -TimeoutSeconds 90
-$r|Add-Member binary_sha256 $hash
 $record=Join-Path $repo "artifacts\selected-host-$id.json"
+$r|ConvertTo-Json -Depth 10|Set-Content $record
+if($PrivilegedInput){
+ $helperScript=@'
+$exe='C:\AnyRemoteLab\scripts\__HELPER__'
+if((Get-FileHash $exe).Hash -cne '__HASH__'){throw 'Privileged input helper hash mismatch'}
+$out=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__OUT__'))
+$args='--pipe "\\.\pipe\AnyRemote.Input.__ID__" --client-pid __CLIENT__ --root-pid __ROOT__ --root-hwnd __HWND__ --out "'+$out+'\helper.json"'
+$p=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru
+@{pid=$p.Id;exe=$exe;report=($out+'\helper.json')}
+'@
+ $helperScript=$helperScript.Replace('__HELPER__',$helperLeaf).Replace('__HASH__',$helperHash).Replace('__ID__',$id).Replace('__CLIENT__',[string]$r.pid).Replace('__ROOT__',[string]$TargetPid).Replace('__HWND__',[string]$TargetWindow).Replace('__OUT__',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r.out)))
+ $helper=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $helperScript -Elevated -TimeoutSeconds 30
+ $r|Add-Member input_helper $helper
+ $r|ConvertTo-Json -Depth 10|Set-Content $record
+ $readyScript=@'
+$out=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__OUT__'))
+$ready=Join-Path $out 'ready.json'
+$w=[IO.FileSystemWatcher]::new($out);$w.EnableRaisingEvents=$true
+try{
+ $deadline=[DateTime]::UtcNow.AddSeconds(20)
+ while($true){
+  if(Test-Path $ready){try{$value=Get-Content $ready -Raw|ConvertFrom-Json;if($value.host_pid){$value;break}}catch{}}
+  $left=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds
+  if($left-le0){throw ('Host not ready: '+(Get-Content (Join-Path $out 'host.stderr.log') -Raw))}
+  $null=$w.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
+ }
+}finally{$w.Dispose()}
+'@
+ $ready=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $readyScript.Replace('__OUT__',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r.out))) -TimeoutSeconds 30
+ $r|Add-Member ready $ready
+}
+$r|Add-Member binary_sha256 $hash
 $r|ConvertTo-Json -Depth 8|Set-Content $record
 $r|Add-Member record $record
 $r

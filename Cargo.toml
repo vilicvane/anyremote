@@ -38,6 +38,14 @@ name = "anyremote-app-client"
 path = "src/bin/app_client.rs"
 
 [[bin]]
+name = "anyremote-input-helper"
+path = "src/bin/input_helper.rs"
+
+[[bin]]
+name = "anyremote-privilege-fixture"
+path = "src/bin/privilege_fixture.rs"
+
+[[bin]]
 name = "anyremote-text-fixture"
 path = "src/bin/text_fixture.rs"
 

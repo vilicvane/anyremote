@@ -54,6 +54,18 @@ pub struct WindowRevisions {
     base: u64,
 }
 impl WindowRevisions {
+    pub fn snapshot(&self) -> Vec<(usize, u64, u64)> {
+        self.entries
+            .keys()
+            .map(|&hwnd| {
+                let (life, geometry) = self.get(hwnd);
+                (hwnd, life, geometry)
+            })
+            .collect()
+    }
+    pub fn observe_privileged(&mut self, hwnd: usize, lifecycle: bool) {
+        self.record(hwnd, lifecycle);
+    }
     pub fn get(&self, hwnd: usize) -> (u64, u64) {
         self.entries
             .get(&hwnd)
