@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Record,[switch]$Frameless,[ValidateRange(0,240)][int]$MaxFps=60)
+param([Parameter(Mandatory)][string]$Record,[switch]$Frameless,[switch]$Exchange,[ValidateRange(0,240)][int]$MaxFps=60)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
 $repo=Split-Path $PSScriptRoot -Parent
@@ -16,9 +16,14 @@ $args=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--
 if($run.network_record){
  $network=Get-Content -LiteralPath $run.network_record -Raw|ConvertFrom-Json
  $args=@('--connect',$network.connect,'--server-cert',$network.certificate,'--token-file',$lab.token_file,'--out',$out,'--window-title',('AnyRemote - '+$run.title))
+ if($network.PSObject.Properties.Name -contains 'congestion'){
+  if($network.congestion -notin @('cubic','bbr')){throw 'Invalid QUIC congestion controller'}
+  $args+=@('--quic-congestion',$network.congestion)
+ }
 }
 if($run.content_scale_percent){$args+=@('--content-scale-percent',[string]$run.content_scale_percent)}
 if($Frameless){$args+='--frameless'}
+if($Exchange){$args+='--exchange'}
 $args+=@('--max-fps',[string]$MaxFps)
 . "$PSScriptRoot/LabClientLauncher.ps1"
 $client=Get-Process -Id ([LabClientLauncher]::Start($exe,$args,$repo))

@@ -4,6 +4,12 @@
 
 ## 当前实测结论
 
+2026-10-06 追加：在 App Sandbox / GPU-PV 与自定义远程会话 provider 同时启用时，APP 位于 **Session 1**，物理控制台标识为 **Session 7**。旧助手强制绑定控制台，无法用于这个组合。本轮改成管理员显式指定非零的活动会话，并在 bootstrap、服务启动助手前分别通过 WTS 校验；助手继续检查实际 Session ID、SYSTEM token、WinSta0/Winlogon、解锁状态与 consent PID。
+
+`Test-LabActiveSessionUac.ps1` 在 VM 中完成取消和固定目标批准。取消的发起端返回 1223；批准后目标 PID 与启动结果一致，记录 elevated=true 且退出码为 0。两轮临时服务均已移除，stage 已清理。证据为 `artifacts/network-multiwindow-20261006/uac-active-cancel-03-full.json`、`uac-active-approve-01-full.json`；`uac-active-prompt.png` 已目视确认真实提示。初次包装脚本的动作文件编号和普通用户结果目录权限错误已修正，失败轮次保留，未当作成功。
+
+这个显示驱动组合下 DXGI AcquireNextFrame 返回 0x887A0026，**实际图像来自 GDI 回退**，3840×2160 的采样/保存约 133–168 ms。不能把它算作正常低延迟视频路径成功，也没有验证连续安全桌面视频。当前仍是独立固定目标控制实验；通用 UAC 客户端呈现、网络授权交互和凭据输入型提示没有接入。这是进入正式开发前需要保留的明确缺口。
+
 **宿主机和 Windows 11 Pro Hyper-V 客机均已验证 UAC 安全桌面的捕获、取消和固定目标批准。** 客机最新两轮在 2026-10-01 09:41–09:43 UTC（17:41–17:43 UTC+8）完成。结论覆盖当前 build 26300、已登录且未锁定的原生控制台会话中的 UAC 提示；不代表真正锁屏时原 APP 的通用输入已打通，也未验证凭据输入型提示或网络端到端链路。
 
 ### Hyper-V 客机：取消与批准均通过
@@ -73,7 +79,7 @@
 
 1. 宿主机由用户通过 Windows UAC 启动 `anyremote-uac bootstrap`；上述客机实验由已授权的高权限计划任务启动。该程序复制助手及专用诊断目标到 SYSTEM 拥有的 ProgramData 临时目录；目录及 EXE 仅 SYSTEM/Administrators 可写，普通用户可读。目标的 SHA-256 与提权前计算值比较。
 2. Bootstrap 创建按需 LocalSystem 服务，启动后立即标记待删除。SCM 在服务停止及句柄关闭后删除注册。默认助手运行期限 240 秒，上限 300 秒。
-3. 服务复制自身 SYSTEM 主令牌，启用调用者权限、指定当前控制台 Session ID，以 `WinSta0\Winlogon` 为桌面启动助手。助手必须核对 SYSTEM 身份、system integrity、会话和桌面。
+3. 服务复制自身 SYSTEM 主令牌，启用调用者权限、指定管理员选定且经 WTS 校验的活动 Session ID，以 `WinSta0\Winlogon` 为桌面启动助手。助手必须核对 SYSTEM 身份、system integrity、会话和桌面。
 4. 提示出现后，在目标适配器上用 Desktop Duplication 保存安全桌面图像，并读取 consent.exe 的窗口和 UI Automation 结构。等待真实桌面更新、检查像素，并在失败时独立尝试 GDI；DXGI 已在宿主机和客机通过实测，GDI 回退已在客机取消 02 的初始截图中验证。
 5. 首次输入实验只发送一次 Escape 按下/释放。必须同时验证输入插入数、提示关闭、发起端收到取消结果，不能仅凭 API 成功认定控制成功。
 6. 批准实验只面向专用 `anyremote-uac-target.exe`。它忽略所有参数，只向自身目录创建一次 `target-result.json`，记录自身 token 后退出；没有启动其他程序或执行命令的功能。批准前须识别实际 UAC 程序位置字段，绑定受保护的固定目标，不能以 UIA 树里出现任意同名文本代替验证。

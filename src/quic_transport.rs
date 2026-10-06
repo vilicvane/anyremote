@@ -25,6 +25,15 @@ const ALPN: &[u8] = b"anyremote-demo-quic-1";
 const SERVER_NAME: &str = "anyremote-demo";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Default, Clone, Copy, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Congestion {
+    #[default]
+    Cubic,
+    /// Quinn's experimental BBR controller, exposed for explicit lab comparison.
+    Bbr,
+}
+
 /// Keep the propagation pipeline occupied without turning pending capture into
 /// a FIFO. Two additional frames allow encoding/decoding overlap.
 pub fn frame_window(base: u8, fps: u16, rtt: Duration) -> u8 {
@@ -47,8 +56,11 @@ fn runtime() -> &'static Runtime {
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
-fn config() -> TransportConfig {
+fn config(congestion: Congestion) -> TransportConfig {
     let mut t = TransportConfig::default();
+    if matches!(congestion, Congestion::Bbr) {
+        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     t.max_concurrent_bidi_streams(8u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .send_window(2 * 1024 * 1024)
@@ -72,12 +84,29 @@ async fn deadline<T>(
 
 pub struct Listener {
     endpoint: Endpoint,
+    congestion: Congestion,
 }
 impl Listener {
     pub fn bind(address: SocketAddr, certificate: &Path, key: &Path) -> io::Result<Self> {
         Self::with_identity(address, fs::read(certificate)?, fs::read(key)?)
     }
+    pub fn bind_with_congestion(
+        address: SocketAddr,
+        certificate: &Path,
+        key: &Path,
+        congestion: Congestion,
+    ) -> io::Result<Self> {
+        Self::identity_config(address, fs::read(certificate)?, fs::read(key)?, congestion)
+    }
     fn with_identity(address: SocketAddr, certificate: Vec<u8>, key: Vec<u8>) -> io::Result<Self> {
+        Self::identity_config(address, certificate, key, Congestion::default())
+    }
+    fn identity_config(
+        address: SocketAddr,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        congestion: Congestion,
+    ) -> io::Result<Self> {
         let mut tls = quinn::rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -88,14 +117,18 @@ impl Listener {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(error)?;
         let mut server = ServerConfig::with_crypto(Arc::new(crypto));
-        server.transport_config(Arc::new(config()));
+        server.transport_config(Arc::new(config(congestion)));
         let _guard = runtime().enter();
         Ok(Self {
             endpoint: Endpoint::server(server, address)?,
+            congestion,
         })
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
+    }
+    pub fn congestion(&self) -> Congestion {
+        self.congestion
     }
     pub fn accept_timeout(&self, timeout: Duration) -> io::Result<Option<Stream>> {
         runtime().block_on(async {
@@ -129,6 +162,7 @@ impl Listener {
                     let session = Arc::new(Session {
                         connection,
                         _endpoint: self.endpoint.clone(),
+                        congestion: self.congestion,
                     });
                     return Ok(Stream::new(session, pair, true));
                 }
@@ -150,6 +184,7 @@ impl Drop for Listener {
 struct Session {
     connection: Connection,
     _endpoint: Endpoint,
+    congestion: Congestion,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -163,10 +198,26 @@ impl Client {
     pub fn connect(address: SocketAddr, certificate: &Path, timeout: Duration) -> io::Result<Self> {
         Self::with_certificate(address, fs::read(certificate)?, timeout)
     }
+    pub fn connect_with_congestion(
+        address: SocketAddr,
+        certificate: &Path,
+        timeout: Duration,
+        congestion: Congestion,
+    ) -> io::Result<Self> {
+        Self::certificate_config(address, fs::read(certificate)?, timeout, congestion)
+    }
     fn with_certificate(
         address: SocketAddr,
         certificate: Vec<u8>,
         timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::certificate_config(address, certificate, timeout, Congestion::default())
+    }
+    fn certificate_config(
+        address: SocketAddr,
+        certificate: Vec<u8>,
+        timeout: Duration,
+        congestion: Congestion,
     ) -> io::Result<Self> {
         let mut roots = RootCertStore::empty();
         roots
@@ -178,7 +229,7 @@ impl Client {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(error)?;
         let mut client = ClientConfig::new(Arc::new(crypto));
-        let mut transport = config();
+        let mut transport = config(congestion);
         // Required to preserve a static window's authenticated UDP mapping and
         // detect a dead peer. This is QUIC liveness, never media pacing.
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
@@ -198,6 +249,7 @@ impl Client {
                 session: Arc::new(Session {
                     connection,
                     _endpoint: endpoint,
+                    congestion,
                 }),
             })
         })
@@ -254,9 +306,19 @@ impl Stream {
     pub fn rtt(&self) -> Duration {
         self.session.connection.rtt()
     }
+    pub fn set_priority(&self, priority: i32) -> io::Result<()> {
+        runtime().block_on(async {
+            self.channel
+                .send
+                .lock()
+                .await
+                .set_priority(priority)
+                .map_err(error)
+        })
+    }
     pub fn stats(&self) -> serde_json::Value {
         let s = self.session.connection.stats();
-        serde_json::json!({"kind":"quic", "peer":self.session.connection.remote_address(),
+        serde_json::json!({"kind":"quic", "congestion":self.session.congestion,"peer":self.session.connection.remote_address(),
             "rtt_ms":self.rtt().as_secs_f64()*1000.0, "sent_bytes":s.udp_tx.bytes,
             "received_bytes":s.udp_rx.bytes, "lost_packets":s.path.lost_packets,
             "congestion_window":s.path.cwnd, "stream_id":self.channel.send.try_lock().ok().map(|s|s.id().index())})

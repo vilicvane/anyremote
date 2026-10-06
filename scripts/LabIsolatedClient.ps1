@@ -15,6 +15,8 @@ public sealed class IsolatedViewer:IDisposable {
  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint command);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h,StringBuilder s,int n);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h,StringBuilder s,int n);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcessW(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string dir,ref Startup s,out Info p);
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
  [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SendMessageTimeoutW(IntPtr h,uint m,UIntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
@@ -39,6 +41,17 @@ public sealed class IsolatedViewer:IDisposable {
  static void Click(long hwnd,int x,int y){long pt=(long)((uint)(ushort)x|((uint)(ushort)y<<16));Send(hwnd,0x200,0,pt);Send(hwnd,0x201,1,pt);Send(hwnd,0x202,0,pt);}
  static T On<T>(string name,Func<T> action){if(!name.StartsWith("AnyRemoteValidation-"))throw new ArgumentException("Isolated test desktop required");T result=default(T);Exception error=null;var thread=new System.Threading.Thread(()=>{var d=OpenDesktopW(name,0,false,0x10000000);try{if(d==IntPtr.Zero||!SetThreadDesktop(d))throw new Win32Exception();SetThreadDpiAwarenessContext(new IntPtr(-4));result=action();}catch(Exception e){error=e;}finally{if(d!=IntPtr.Zero)CloseDesktop(d);}});thread.Start();thread.Join();if(error!=null)throw error;return result;}
  public static long SendOn(string name,long h,uint m,ulong w,long l)=>On(name,()=>Send(h,m,w,l));
+ public sealed class VisibleWindow {public long Hwnd,Owner;public string Title;public Rect Bounds,Client;}
+ public static VisibleWindow[] WindowsOn(string name,uint pid)=>On(name,()=>{
+  var d=OpenDesktopW(name,0,false,0x0041);if(d==IntPtr.Zero)throw new Win32Exception();
+  var found=new System.Collections.Generic.List<VisibleWindow>();
+  try{EnumDesktopWindows(d,(h,p)=>{uint actual;GetWindowThreadProcessId(h,out actual);
+   var cls=new StringBuilder(128);GetClassNameW(h,cls,128);
+   if(actual==pid&&IsWindowVisible(h)&&cls.ToString()=="AnyRemoteAppClient"){
+    var title=new StringBuilder(1024);GetWindowTextW(h,title,1024);Rect b,c;GetWindowRect(h,out b);GetClientRect(h,out c);
+    found.Add(new VisibleWindow{Hwnd=h.ToInt64(),Owner=GetWindow(h,4).ToInt64(),Title=title.ToString(),Bounds=b,Client=c});}
+   return true;},IntPtr.Zero);return found.ToArray();}finally{CloseDesktop(d);}
+ });
  [StructLayout(LayoutKind.Sequential)] struct CopyData {public UIntPtr Kind;public uint Size;public IntPtr Bytes;}
  public static long ImeOn(string name,uint pid,long hwnd,string json)=>On(name,()=>{
   if(Find(name,pid)!=hwnd)throw new ArgumentException("Isolated client identity changed");

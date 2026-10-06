@@ -2,8 +2,10 @@
 param(
  [Parameter(Mandatory)][string]$Binary,
  [Parameter(Mandatory)][string]$Out,
+ [string]$NetworkRecord,
  [ValidateRange(1,64)][int]$Samples=12,
  [int[][]]$Sizes=@(@(1600,1000),@(3840,1956)),
+ [int[]]$InputPoint=@(300,250),
  [string]$ClientArguments=''
 )
 # Dedicated video-latency-fixture.html only. Never activates the host desktop.
@@ -11,12 +13,13 @@ param(
 # matching pixels. It excludes monitor scanout and physical keyboard/IME time.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 $lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
 if(Test-Path $Out){throw 'Fresh evidence directory required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
-$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit --frameless'
+$args=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$Out+'" --enable-diagnostic-commit --frameless'
 $args+=' --diagnostic-pixel-samples '+$ClientArguments
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0
@@ -42,7 +45,8 @@ $h=[IntPtr]__HWND__;$beforeUnits=[NativeOracle]::GetProp($h,'AnyRemotePaintedUni
 '@
     try { & "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script $script.Replace('__HWND__',[string]$state.source_hwnd)|ConvertTo-Json|Set-Content "$Out/source-paint-diagnostic.json" } catch { $_.Exception.Message | Set-Content "$Out/source-paint-diagnostic-error.txt" }
    }
-   throw 'Video latency observation timed out'
+    $state|ConvertTo-Json -Depth 12|Set-Content "$Out/timeout-state.json"
+    throw "Video latency observation timed out: $predicate"
   }
   $null=$watch.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
  }}finally{$watch.Dispose()}
@@ -88,6 +92,9 @@ function CommitAndObserve([string]$action,[string]$text,[bool]$black){
   $commit=$events|Where-Object{ $_.event-eq'commit_enqueue'-and$_.commit_id-eq$id }|Select-Object -First 1
   if(-not $commit){return}
   if(-not $commit.accepted){throw 'Commit rejected'}
+  $ack=$events|Where-Object{$_.event-eq'input_ack'-and$_.commit_ids-contains$id}|Select-Object -First 1
+  if(-not$ack){return}
+  if(@($ack.accepted|Where-Object{-not$_.accepted}).Count){throw 'Remote commit rejected'}
   foreach($paint in @($events|Where-Object{$_.event-eq'frame_painted'-and$_.commit_id-eq$id}|Sort-Object t_us)){
    if($paint.image_dropped-or$paint.image_error-or$paint.evidence_dropped_before-gt$commit.evidence_dropped_start){throw 'Pixel evidence lost'}
    if(MatchesPixels $paint $black){return @{commit_id=$id;passed=$true;input_to_present_ms=($paint.t_us-$commit.entry_us)/1000;submission_latency=$paint.submission_latency;frame_id=$paint.frame_id;width=$paint.width;height=$paint.height;paint_us=$paint.paint_duration_us;image=$paint.image;pixel_samples=$paint.pixel_samples}}
@@ -106,7 +113,7 @@ try{
   $null=[IsolatedViewer]::ResizeOn($viewer.Name,$viewer.Pid,$h,$width,$height)
   $null=WaitFor {$s=State;if($s.viewport_ready-and$s.viewport.physical_width-eq$size[0]-and$s.geometry.applied_viewport_request_generation-ge$s.viewport.request_generation){$s}}
   $beforeClick=State
-  $null=[IsolatedViewer]::ClickOn($viewer.Name,$h,300,250)
+  $null=[IsolatedViewer]::ClickOn($viewer.Name,$h,$InputPoint[0],$InputPoint[1])
   $null=WaitFor {$s=State;if($s.input_accepted-ge($beforeClick.input_accepted+2)-and$s.pointer_state.gesture_id-gt$beforeClick.pointer_state.gesture_id-and-not$s.pointer_state.held-and$s.viewport_ready-and$s.keyboard_client.synchronized-and-not$s.keyboard_client.reset_pending){$s}}
   $null=CommitAndObserve clear '' $false
   for($i=1;$i-le$Samples;$i++){

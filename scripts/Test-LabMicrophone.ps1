@@ -98,8 +98,8 @@ try{
  Toggle
  $null=WaitState {param($s) $s.microphone.capture_open -and $s.microphone.remote.enabled}
  $null=[IsolatedViewer]::SendOn($viewer.Name,$h,0x10,0,0)
- $p=Get-Process -Id $viewer.Pid
- if(-not$p.WaitForExit(15000)){throw 'Client failed to release microphone on close'}
+ $p=Get-Process -Id $viewer.Pid -ErrorAction SilentlyContinue
+ if($p-and-not$p.WaitForExit(15000)){throw 'Client failed to release microphone on close'}
  $quiet=Collect (Record 'disconnected' 3) 'disconnected'
  if($quiet.peak_i16-gt8){throw 'Virtual microphone remained audible after disconnect'}
  @{passed=$true;cases=@('default-off','forwarded-tone','off-releases-capture','reenabled-no-backlog','rapid-toggle','disconnect-silence');source='process-loopback';on=$on;reenabled=$silence;disconnected=$quiet}|ConvertTo-Json -Depth 5|Set-Content "$Out/result.json"

@@ -88,6 +88,7 @@ fn run(args: &Args) -> Result<Value> {
     ensure!(ack == *b"A", "Audio pairing failed");
     let mut audio = client.open(false, 10)?;
     remote_wire::write_session_hello(&mut audio, token.trim(), Some(nonce.clone()))?;
+    remote_wire::read_pairing_ready(&mut audio)?;
     let mut microphone = if args.exercise_microphone {
         main.read_exact(&mut ack)?;
         ensure!(ack == *b"M", "Microphone pairing failed");
@@ -100,6 +101,7 @@ fn run(args: &Args) -> Result<Value> {
             true,
             false,
         )?;
+        remote_wire::read_pairing_ready(&mut mic)?;
         let status = mic_status(&mut mic)?;
         ensure!(
             status["available"] == true && status["enabled"] == false,

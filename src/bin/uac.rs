@@ -49,7 +49,14 @@ use windows::{
             CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_SHARE_READ,
         },
-        System::{RemoteDesktop::WTSGetActiveConsoleSessionId, Services::*, Threading::*},
+        System::{
+            RemoteDesktop::{
+                WTS_CURRENT_SERVER_HANDLE, WTSConnectState, WTSFreeMemory,
+                WTSQuerySessionInformationW,
+            },
+            Services::*,
+            Threading::*,
+        },
         UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
     },
     core::{PCWSTR, PWSTR, w},
@@ -291,10 +298,7 @@ fn bootstrap(
         snapshot["process_token"]["elevated"] == true,
         "Bootstrap needs explicit administrator elevation"
     );
-    ensure!(
-        unsafe { WTSGetActiveConsoleSessionId() } == target_session,
-        "target must be the current console session"
-    );
+    require_active_session(target_session)?;
     ensure!(
         inbox.is_dir(),
         "create the experiment inbox directory before elevation"
@@ -464,6 +468,33 @@ fn bootstrap(
     outcome
 }
 
+// A selected APP may live in an active remote-protocol session while the
+// physical console is the lock screen. Never redirect its UAC to that console.
+// The administrator explicitly supplies the session; the helper independently
+// validates its token, actual session, input desktop, lock state and consent PID.
+fn require_active_session(id: u32) -> Result<()> {
+    ensure!(
+        id > 0 && id != u32::MAX,
+        "Explicit nonzero UAC session required"
+    );
+    let mut data = PWSTR::null();
+    let mut bytes = 0;
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            id,
+            WTSConnectState,
+            &mut data,
+            &mut bytes,
+        )?;
+        let active =
+            bytes == 4 && !data.is_null() && std::ptr::read_unaligned(data.0.cast::<u32>()) == 0;
+        WTSFreeMemory(data.0.cast());
+        ensure!(active, "Selected UAC session is not active");
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ServiceConfig {
     out: PathBuf,
@@ -543,10 +574,7 @@ fn spawn_helper(config: &ServiceConfig) -> Result<Value> {
         (30..=300).contains(&config.seconds),
         "invalid helper deadline"
     );
-    ensure!(
-        unsafe { WTSGetActiveConsoleSessionId() } == config.session,
-        "console session changed"
-    );
+    require_active_session(config.session)?;
     let token = process_token(TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES)?;
     enable_privilege(token.0, SE_TCB_NAME).context("enable service SeTcbPrivilege")?;
     enable_privilege(token.0, SE_ASSIGNPRIMARYTOKEN_NAME)?;

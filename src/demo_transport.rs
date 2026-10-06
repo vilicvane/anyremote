@@ -26,11 +26,19 @@ impl Listener {
     pub fn description(&self) -> serde_json::Value {
         match self {
             Self::HyperV(_) => serde_json::json!({"kind":"hyperv"}),
-            Self::Quic(l) => serde_json::json!({"kind":"quic","listen":l.local_addr().ok()}),
+            Self::Quic(l) => {
+                serde_json::json!({"kind":"quic","listen":l.local_addr().ok(),"congestion":l.congestion()})
+            }
         }
     }
 }
 impl Stream {
+    pub fn set_priority(&self, priority: i32) -> io::Result<()> {
+        match self {
+            Self::Quic(s) => s.set_priority(priority),
+            Self::HyperV(_) => Ok(()),
+        }
+    }
     pub fn accept_peer(&self, listener: &Listener, timeout: Duration) -> io::Result<Self> {
         match self {
             Self::HyperV(_) => listener

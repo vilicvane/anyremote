@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>AnyRemote multiwindow</title>
+<style>body{font:20px system-ui;margin:24px;background:#ecf6ff}button,input{font:inherit;padding:12px;margin:8px 0}input{width:90%}</style>
+<h2></h2><button id="increment">Count</button><span id="count">0</span><br>
+<input id="text" aria-label="Window text"><br><button id="open">Open another window</button>
+<script>
+const label=new URLSearchParams(location.search).get('child')||'root';
+document.querySelector('h2').textContent='Window '+label;
+let clicks=0,children=0;
+function report(){document.title='AnyRemoteWindows:'+label+':'+btoa(unescape(encodeURIComponent(JSON.stringify({clicks,text:text.value}))));}
+increment.onclick=()=>{count.textContent=++clicks;report()};text.oninput=report;
+document.getElementById('open').onclick=()=>window.open(location.pathname+'?child='+String.fromCharCode(66+children++),'','width=560,height=440');
+report();
+</script>

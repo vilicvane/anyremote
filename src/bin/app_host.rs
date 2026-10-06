@@ -142,6 +142,8 @@ struct Arguments {
     /// Bind a network QUIC endpoint instead of the Hyper-V lab channel.
     #[arg(long, requires_all = ["tls_cert", "tls_key"], conflicts_with = "lab_loopback")]
     listen: Option<std::net::SocketAddr>,
+    #[arg(long, value_enum, default_value = "cubic")]
+    quic_congestion: quic_transport::Congestion,
     #[arg(long, requires = "listen")]
     tls_cert: Option<PathBuf>,
     #[arg(long, requires = "listen")]
@@ -584,6 +586,13 @@ impl Target {
                     raised |= activation.topmost_roundtrip;
                 }
                 let hit = unsafe { WindowFromPoint(point) };
+                // Hover is advisory and must not activate/raise a covered APP.
+                // A following click establishes native focus. Rejecting this
+                // harmless move would reset keyboard ownership and discard the
+                // shortcut queued immediately after that click.
+                if moving && !self.owns(hit) {
+                    return Ok(());
+                }
                 ensure!(
                     self.owns(hit),
                     "pointer point is obscured: {}",
@@ -2244,10 +2253,12 @@ impl Host {
                 pair.token == token
                     && pair.audio_session.as_deref() == Some(session.as_str())
                     && !pair.microphone
-                    && !pair.passkey,
+                    && !pair.passkey
+                    && !pair.exchange,
                 "Audio channel authentication or session mismatch"
             );
             self.target.validate()?;
+            remote_wire::write_pairing_ready(&mut audio)?;
             Some(audio_stream::host(
                 audio,
                 self.target.pid,
@@ -2268,9 +2279,11 @@ impl Host {
                 pair.token == token
                     && pair.audio_session == hello.audio_session
                     && pair.microphone
-                    && !pair.passkey,
+                    && !pair.passkey
+                    && !pair.exchange,
                 "Microphone channel authentication or session mismatch"
             );
+            remote_wire::write_pairing_ready(&mut mic)?;
             Some(microphone::receive(mic, self.microphone_endpoint.clone())?)
         } else {
             None
@@ -2283,9 +2296,11 @@ impl Host {
                 pair.token == token
                     && pair.audio_session == hello.audio_session
                     && pair.passkey
-                    && !pair.microphone,
+                    && !pair.microphone
+                    && !pair.exchange,
                 "Passkey channel authentication or session mismatch"
             );
+            remote_wire::write_pairing_ready(&mut socket)?;
             match system_passkey::host(socket) {
                 Ok(session) => Some(session),
                 Err(error) => {
@@ -2297,6 +2312,23 @@ impl Host {
                     None
                 }
             }
+        } else {
+            None
+        };
+        let _exchange = if hello.exchange {
+            std::io::Write::write_all(&mut stream, b"X")?;
+            let mut socket = stream.accept_peer(listener, Duration::from_secs(5))?;
+            let pair = remote_wire::read_session_hello(&mut socket)?;
+            ensure!(
+                pair.token == token
+                    && pair.audio_session == hello.audio_session
+                    && pair.exchange
+                    && !pair.passkey
+                    && !pair.microphone,
+                "Clipboard channel authentication or session mismatch"
+            );
+            remote_wire::write_pairing_ready(&mut socket)?;
+            Some(anyremote_probe::exchange_stream::host(socket)?)
         } else {
             None
         };
@@ -3043,6 +3075,8 @@ impl Host {
                         "viewport applied; pointer input waits for pixels from its new geometry generation".into()
                     } else if matches!(event, InputEvent::CancelPointer) {
                         "connection-owned pointer cancelled or already unheld".into()
+                    } else if matches!(event, InputEvent::Move { .. }) {
+                        "hover processed; an obscured target is left unchanged without activation".into()
                     } else { "SendInput accepted the event; APP receipt and painting are asynchronous".into() } });
                 }
                 Err(error) => {
@@ -3276,10 +3310,11 @@ fn run(args: Arguments) -> Result<()> {
     )?;
     let capture = WindowCapture::new_with_cursor_capture(target.hwnd, false, false)?;
     let listener = if let Some(address) = args.listen {
-        DemoListener::Quic(quic_transport::Listener::bind(
+        DemoListener::Quic(quic_transport::Listener::bind_with_congestion(
             address,
             args.tls_cert.as_deref().context("Missing --tls-cert")?,
             args.tls_key.as_deref().context("Missing --tls-key")?,
+            args.quic_congestion,
         )?)
     } else {
         let service = GUID::try_from(args.service.as_deref().context("Missing --service")?)

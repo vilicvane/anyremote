@@ -135,6 +135,9 @@ struct Arguments {
     /// Unattended diagnostics must never open an authenticator prompt.
     #[arg(long, hide = true)]
     passkey_capabilities_only: bool,
+    /// Enable explicit clipboard and file exchange (never automatic clipboard reads).
+    #[arg(long)]
+    exchange: bool,
     /// Override the frame window. Default: 2 locally, RTT-adaptive (2..16) on QUIC.
     #[arg(long,value_parser=clap::value_parser!(u8).range(1..=16))]
     video_in_flight: Option<u8>,
@@ -148,6 +151,8 @@ struct Arguments {
     /// Network endpoint, e.g. 192.168.1.10:47990.
     #[arg(long, requires = "server_cert")]
     connect: Option<std::net::SocketAddr>,
+    #[arg(long, value_enum, default_value = "cubic")]
+    quic_congestion: quic_transport::Congestion,
     /// Paired server certificate (DER). Normal TLS name/signature checks apply.
     #[arg(long, requires = "connect")]
     server_cert: Option<PathBuf>,
@@ -261,6 +266,7 @@ impl Connection {
             video,
             false,
             false,
+            false,
             network.as_ref(),
             true,
         )
@@ -268,12 +274,13 @@ impl Connection {
     fn network(args: &Arguments) -> Result<Option<quic_transport::Client>> {
         args.connect
             .map(|address| {
-                quic_transport::Client::connect(
+                quic_transport::Client::connect_with_congestion(
                     address,
                     args.server_cert
                         .as_deref()
                         .context("Missing --server-cert")?,
                     Duration::from_secs(5),
+                    args.quic_congestion,
                 )
                 .context("Connect authenticated QUIC endpoint")
             })
@@ -286,6 +293,7 @@ impl Connection {
         mut video: anyremote_probe::video_wire::Config,
         microphone: bool,
         passkey: bool,
+        exchange: bool,
         network: Option<&quic_transport::Client>,
         main: bool,
     ) -> Result<Self> {
@@ -305,14 +313,18 @@ impl Connection {
             )
         };
         stream.set_timeouts(Duration::from_secs(3))?;
-        remote_wire::write_channels_hello(
+        remote_wire::write_capabilities_hello(
             &mut stream,
             token.trim(),
             audio_session,
             video,
             microphone,
             passkey,
+            exchange,
         )?;
+        if !main {
+            remote_wire::read_pairing_ready(&mut stream)?;
+        }
         Ok(Self {
             stream,
             seq: 0,
@@ -927,6 +939,7 @@ struct Shared {
     video_label: String,
     audio: Arc<audio_stream::Playback>,
     microphone: Arc<microphone::Control>,
+    exchange: Arc<anyremote_probe::exchange_stream::Controller>,
     ime: Option<anyremote_ime_bridge::model::Context>,
     surfaces: Vec<remote_wire::SurfaceInfo>,
     window: Option<WindowInfo>,
@@ -1099,6 +1112,7 @@ impl Default for Shared {
             video_label: "Video: connecting".into(),
             audio: Arc::default(),
             microphone: Arc::new(microphone::Control::new().expect("microphone control event")),
+            exchange: Arc::default(),
             surfaces: vec![],
             window: None,
             frame: None,
@@ -1174,7 +1188,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "round_trip_ms": shared.input_rtt_ms,
         "image_age_ms": frame.map(|f| f.received.elapsed().as_millis()),
         "last_live_response_age_ms": shared.last_live_response.map(|at| at.elapsed().as_millis()),
-        "cursor": shared.cursor, "caret": shared.caret,
+        "cursor": shared.cursor, "caret": shared.caret, "exchange":shared.exchange.status(),
         "text_style":shared.text_style,
         "remote_ime":ime,
         "pointer_release":shared.pointer_release,"pointer_state":shared.pointer_state,
@@ -1482,6 +1496,7 @@ fn worker(
             video,
             true,
             true,
+            args.exchange,
             network.as_ref(),
             true,
         )?
@@ -1493,6 +1508,7 @@ fn worker(
             &args,
             Some(nonce.clone()),
             Default::default(),
+            false,
             false,
             false,
             network.as_ref(),
@@ -1519,6 +1535,7 @@ fn worker(
             Default::default(),
             true,
             false,
+            false,
             network.as_ref(),
             false,
         )?
@@ -1542,10 +1559,11 @@ fn worker(
         ensure!(accepted == *b"P", "Passkey pairing was not acknowledged");
         let passkey_socket = Connection::connect_channels(
             &args,
-            Some(nonce),
+            Some(nonce.clone()),
             Default::default(),
             false,
             true,
+            false,
             network.as_ref(),
             false,
         )?
@@ -1559,6 +1577,35 @@ fn worker(
                 passkey_telemetry.trace("passkey", json!({"phase":phase,"request_id":id}));
             }),
         )?;
+        let _exchange = if args.exchange {
+            std::io::Read::read_exact(&mut stream, &mut accepted)?;
+            ensure!(accepted == *b"X", "Clipboard pairing was not acknowledged");
+            let socket = Connection::connect_channels(
+                &args,
+                Some(nonce),
+                Default::default(),
+                false,
+                false,
+                true,
+                network.as_ref(),
+                false,
+            )?
+            .stream;
+            let control = shared.lock().unwrap().exchange.clone();
+            let report = shared.clone();
+            let metrics = telemetry.clone();
+            let pending = notification.clone();
+            Some(anyremote_probe::exchange_stream::client(
+                socket,
+                control,
+                Arc::new(move || {
+                    metrics.status(&report.lock().unwrap(), true);
+                    post_ui_update(hwnd, &pending);
+                }),
+            )?)
+        } else {
+            None
+        };
         stream.set_read_timeout(None)?;
         let control = stream.control_handle();
         let (mut reader, writer) = stream.split();
@@ -2087,6 +2134,16 @@ struct PaintSnapshot {
 }
 
 fn paint_status(state: &Shared) -> String {
+    let exchange = state.exchange.status();
+    if exchange.busy {
+        return format!("Transfer: {} bytes — {}", exchange.bytes, exchange.detail);
+    }
+    if !matches!(
+        exchange.detail.as_str(),
+        "Clipboard exchange disabled" | "Clipboard exchange ready"
+    ) {
+        return exchange.detail;
+    }
     if let Some(error) = &state.last_input_error {
         return format!("Last input error: {error}");
     }
@@ -3754,6 +3811,16 @@ unsafe fn paint(hwnd: HWND, ui: &Ui) {
                 &message,
             );
             let button = frame_button(rect, ui.dpi.get());
+            let transfer = exchange_button(rect, ui.dpi.get());
+            let brush = CreateSolidBrush(COLORREF(0x004b4540));
+            FillRect(dc, &transfer, brush);
+            let _ = DeleteObject(brush.into());
+            let _ = TextOutW(
+                dc,
+                transfer.left + scale_dip(8, ui.dpi.get()),
+                transfer.top + scale_dip(3, ui.dpi.get()),
+                &"Transfer".encode_utf16().collect::<Vec<_>>(),
+            );
             let brush = CreateSolidBrush(COLORREF(0x004b4540));
             FillRect(dc, &button, brush);
             let _ = DeleteObject(brush.into());
@@ -3983,6 +4050,59 @@ unsafe extern "system" fn window_proc(
         }
         let ui = &*pointer;
         match message {
+            WM_COMMAND
+                if ui.surface_id.is_none() && (0x6d01..=0x6d03).contains(&(wparam.0 as u16)) =>
+            {
+                use anyremote_probe::exchange_stream::Command;
+                let control = ui.shared.lock().unwrap().exchange.clone();
+                match wparam.0 as u16 {
+                    0x6d01 => {
+                        control.submit(Command::SendClipboard);
+                    }
+                    0x6d02 => {
+                        control.submit(Command::GetClipboard);
+                    }
+                    _ => control.cancel(),
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_DROPFILES if ui.surface_id.is_none() => {
+                use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+                let drop = HDROP(wparam.0 as *mut _);
+                let result = (|| -> Result<Vec<PathBuf>> {
+                    let count = DragQueryFileW(drop, u32::MAX, None);
+                    ensure!(
+                        (1..=anyremote_probe::data_transfer::MAX_FILES as u32).contains(&count),
+                        "Too many dropped files"
+                    );
+                    let mut paths = vec![];
+                    for i in 0..count {
+                        let len = DragQueryFileW(drop, i, None) as usize;
+                        ensure!((1..=32767).contains(&len), "Invalid dropped path");
+                        let mut value = vec![0; len + 1];
+                        ensure!(
+                            DragQueryFileW(drop, i, Some(&mut value)) as usize == len,
+                            "Dropped path changed"
+                        );
+                        paths.push(PathBuf::from(String::from_utf16(&value[..len])?));
+                    }
+                    Ok(paths)
+                })();
+                DragFinish(drop);
+                match result {
+                    Ok(paths) => {
+                        ui.shared
+                            .lock()
+                            .unwrap()
+                            .exchange
+                            .submit(anyremote_probe::exchange_stream::Command::Files(paths));
+                    }
+                    Err(e) => ui.shared.lock().unwrap().message = format!("File drop: {e:#}"),
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_NCCALCSIZE if ui.surface_id.is_none() && ui.frame_hidden.get() => {
                 client_frame::nonclient(hwnd, wparam, lparam)
             }
@@ -4006,6 +4126,7 @@ unsafe extern "system" fn window_proc(
                     && !point_in_rect(audio_button(rect, ui.dpi.get()), point.x, point.y)
                     && !point_in_rect(microphone_button(rect, ui.dpi.get()), point.x, point.y)
                     && !point_in_rect(codec_button(rect, ui.dpi.get()), point.x, point.y)
+                    && !point_in_rect(exchange_button(rect, ui.dpi.get()), point.x, point.y)
                 {
                     return LRESULT(HTCAPTION as isize);
                 }
@@ -4326,8 +4447,14 @@ unsafe extern "system" fn window_proc(
                     && let Some(identity) = ui.mouse_down.get()
                 {
                     if !g.native {
-                        let mut p = POINT::default();
-                        if GetCursorPos(&mut p).is_ok() {
+                        // Preserve this message's position, including captured
+                        // coordinates outside the window. A later cursor query
+                        // can skip input and is unavailable on an inactive desktop.
+                        let mut p = POINT {
+                            x: lparam.0 as u16 as i16 as i32,
+                            y: (lparam.0 >> 16) as u16 as i16 as i32,
+                        };
+                        if ClientToScreen(hwnd, &mut p).as_bool() {
                             ui.queue(
                                 InputEvent::PointerMotion {
                                     gesture_id: g.id,
@@ -4415,6 +4542,26 @@ unsafe extern "system" fn window_proc(
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
+                if ui.surface_id.is_none()
+                    && button == remote_wire::MouseButton::Left
+                    && point_in_rect(exchange_button(client, ui.dpi.get()), x, y)
+                {
+                    if let Ok(menu) = CreatePopupMenu() {
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            0x6d01,
+                            w!("Send local clipboard to remote"),
+                        );
+                        let _ = AppendMenuW(menu, MF_STRING, 0x6d02, w!("Get remote clipboard"));
+                        let _ = AppendMenuW(menu, MF_STRING, 0x6d03, w!("Cancel transfer"));
+                        let mut p = POINT { x, y };
+                        let _ = ClientToScreen(hwnd, &mut p);
+                        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN, p.x, p.y, Some(0), hwnd, None);
+                        let _ = DestroyMenu(menu);
+                    }
+                    return LRESULT(0);
+                }
                 if ui.surface_id.is_none()
                     && button == remote_wire::MouseButton::Left
                     && point_in_rect(microphone_button(client, ui.dpi.get()), x, y)
@@ -4996,6 +5143,12 @@ fn microphone_button(client: RECT, dpi: u32) -> RECT {
 fn point_in_rect(rect: RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
+fn exchange_button(client: RECT, dpi: u32) -> RECT {
+    let mut r = microphone_button(client, dpi);
+    r.right = r.left - scale_dip(6, dpi);
+    r.left = (r.left - scale_dip(116, dpi)).max(0);
+    r
+}
 fn fit_initial_outer(current: RECT, work: RECT, desired: [i32; 2]) -> Option<RECT> {
     let available_width = work.right.checked_sub(work.left)?;
     let available_height = work.bottom.checked_sub(work.top)?;
@@ -5176,6 +5329,9 @@ fn viewer(args: Arguments) -> Result<()> {
         publish_viewport(hwnd, &ui);
         let worker_stop = stop.clone();
         let worker_telemetry = telemetry.clone();
+        if args.exchange {
+            windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        }
         let hwnd_value = hwnd.0 as usize;
         let handle = thread::spawn(move || {
             if args.lab_ime_record {

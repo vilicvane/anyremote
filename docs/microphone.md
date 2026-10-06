@@ -129,6 +129,20 @@ process tone; the physical endpoint check initializes without recording samples.
 
 ## Reproduction and evidence (2026-10-05)
 
+The later QUIC impairment run in
+`artifacts/network-multiwindow-20261006/mic20b/result.json` passed all six cases
+with 20±5 ms delay, 0.1% random loss and 20 Mbps in each direction. The forwarded
+tone peaked at 661 PCM16 units; re-enable without backlog peaked at 3 and
+disconnect silence at 1. Remote ingress accepted RAW at 48 kHz stereo with no
+WASAPI rate/channel conversion or reported effects. The source was a process
+tone, not a physical microphone. Voice quality and real device removal/default
+device changes remain manual acceptance cases.
+
+An independent VM process-tree audio test used a 440 Hz child of the selected
+process while an unrelated process played 880 Hz. Measured components were
+630.74 and 0.178 (about 71 dB apart). This verifies process-tree selection,
+not two simultaneous real calls (`audio-isolation.json` in the same directory).
+
 Build `anyremote-app-client`, `anyremote-app-host`, and `audio_probe` in
 `target/gpu-pipeline`. Start the demo with `-MicrophoneEndpoint` identifying the
 virtual cable's **render** endpoint. `examples/microphone-fixture.html` provides

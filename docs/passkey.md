@@ -7,7 +7,7 @@
 ## 工作路径
 
 远端 APP → Windows WebAuthn API → `WebAuthN_Channel` → AnyRemote 会话
-provider → 与图像连接配对的 Hyper-V Socket → Host Windows WebAuthn API。
+provider → 与图像连接配对的 QUIC 辅助流或 Hyper-V Socket → Host Windows WebAuthn API。
 
 `IWRdsProtocolConnection::CreateVirtualChannel` 返回可供 WTS 使用的异步管道
 句柄。provider 核对管道的会话 ID 和所有者 SID；管道仅允许当前用户、SYSTEM
@@ -20,7 +20,7 @@ provider → 与图像连接配对的 Hyper-V Socket → Host Windows WebAuthn A
 图像、声音、输入仍走 AnyRemote 的传输。
 
 代码位于 `crates/virtual-channel`、`src/system_passkey.rs`、`src/rdpewa.rs`
-和 `src/passkey.rs`。应用协议为 **v28**，provider、服务端和客户端需一起部署。
+和 `src/passkey.rs`。APP 应用协议为 **v30**，服务端和客户端需一起部署；provider 的原生管道格式未因 QUIC/剪贴板接入改变。
 旧 Edge 扩展、native messaging bridge 和 `Test-LabPasskeyRelay.ps1` 只保留为
 历史诊断代码，不再是测试客户端的默认入口，也没有自动回退到扩展的逻辑。
 
@@ -72,6 +72,14 @@ Host 日志确认请求确实到达。它会关闭自己启动的隐藏客户端
 2026-10-05 的 `artifacts/passkey-20261005/system-browser-final/result.json`
 记录了原生创建和认证均获得 Host 的预期拒绝码、无扩展 Edge 请求往返成功；
 此前同一会话的客户端关闭后重连也已实测。自动验证不是实际签名成功的证明。
+
+2026-10-06 追加真实 QUIC 弱网测试：每方向 60±20 ms、1% 丢包、8 Mbps，
+原生 APP 和无扩展 Edge 的能力查询、创建/认证请求均到达 Host 的测试拦截器。
+原生三个调用合计约 2.03 秒。代理实测上行丢 12 包、下行丢 28 包，零队列丢包。
+配对确认修复后，另以 20±5 ms、0.1% 丢包、20 Mbps 重跑通过。
+证据是 `artifacts/network-multiwindow-20261006/passkey60` 与 `passkey-final`。
+实际 Windows Hello/密码管理器创建、签名、认证 UI 取消及进行中断线，仍需用户
+完成认证器交互；本轮没有把拦截器拒绝当成这些行为已通过。
 
 单元测试覆盖原始签名数据不被改变、CBOR 重复键/尾随数据/错误哈希拒绝、注册
 选项和响应、通道重放/关闭、并发管道连接、会话和所有者隔离、大消息双向收发、

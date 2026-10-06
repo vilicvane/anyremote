@@ -1,4 +1,7 @@
 pub mod capture_timing;
+pub mod data_transfer;
+pub mod clipboard_exchange;
+pub mod exchange_stream;
 pub mod demo_transport;
 pub mod frame_codec;
 pub mod frame_latency;

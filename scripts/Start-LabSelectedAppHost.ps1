@@ -50,6 +50,10 @@ try {
  $network=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__NETWORK__'))|ConvertFrom-Json
  if($network){
   $args=$args.Replace('--service b8f17f92-eba9-4ed8-871f-93601ed34276','--listen '+$network.listen+' --tls-cert "'+$network.guest_certificate+'" --tls-key "'+$network.guest_key+'"')
+  if($network.PSObject.Properties.Name -contains 'congestion'){
+   if($network.congestion -notin @('cubic','bbr')){throw 'Invalid QUIC congestion controller'}
+   $args+=' --quic-congestion '+$network.congestion
+  }
  }
  $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $out 'host.stderr.log')
  $deadline=[DateTime]::UtcNow.AddSeconds(15)

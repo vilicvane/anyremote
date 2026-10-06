@@ -13,7 +13,7 @@ pub const MAX_PRESSED_KEYS: usize = 256;
 pub const MAX_KEY_REPEATS: u16 = 32;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_HELLO_BYTES: usize = 512;
-pub const PROTOCOL: &str = "anyremote-app-demo-v29";
+pub const PROTOCOL: &str = "anyremote-app-demo-v30";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -345,6 +345,8 @@ pub struct Hello {
     #[serde(default)]
     pub passkey: bool,
     #[serde(default)]
+    pub exchange: bool,
+    #[serde(default)]
     pub video: anyremote_probe::video_wire::Config,
 }
 
@@ -414,6 +416,26 @@ pub fn write_channels_hello(
     microphone: bool,
     passkey: bool,
 ) -> io::Result<()> {
+    write_capabilities_hello(
+        writer,
+        token,
+        audio_session,
+        video,
+        microphone,
+        passkey,
+        false,
+    )
+}
+
+pub fn write_capabilities_hello(
+    writer: &mut impl Write,
+    token: &str,
+    audio_session: Option<String>,
+    video: anyremote_probe::video_wire::Config,
+    microphone: bool,
+    passkey: bool,
+    exchange: bool,
+) -> io::Result<()> {
     video.validate().map_err(io::Error::other)?;
     validate_token(token)?;
     validate_audio_session(audio_session.as_deref())?;
@@ -425,6 +447,7 @@ pub fn write_channels_hello(
             audio_session,
             microphone,
             passkey,
+            exchange,
             video,
         },
         MAX_HELLO_BYTES,
@@ -438,6 +461,23 @@ pub fn read_hello(reader: &mut impl Read) -> io::Result<String> {
         return Err(invalid("Audio requires a paired session"));
     }
     Ok(hello.token)
+}
+
+// Do not start a device worker until the peer has consumed and authenticated
+// its hello. A QUIC RESET can otherwise discard that still-buffered hello when
+// optional device initialization fails immediately (for example no speakers).
+pub fn write_pairing_ready(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(b"K")?;
+    writer.flush()
+}
+
+pub fn read_pairing_ready(reader: &mut impl Read) -> io::Result<()> {
+    let mut ready = [0];
+    reader.read_exact(&mut ready)?;
+    if ready != *b"K" {
+        return Err(invalid("Auxiliary channel pairing was not acknowledged"));
+    }
+    Ok(())
 }
 
 fn validate_audio_session(session: Option<&str>) -> io::Result<()> {
@@ -454,7 +494,7 @@ pub fn read_session_hello(reader: &mut impl Read) -> io::Result<Hello> {
     }
     validate_token(&hello.token)?;
     validate_audio_session(hello.audio_session.as_deref())?;
-    if (hello.microphone || hello.passkey) && hello.audio_session.is_none() {
+    if (hello.microphone || hello.passkey || hello.exchange) && hello.audio_session.is_none() {
         return Err(invalid("Auxiliary channels require a paired session"));
     }
     hello.video.validate().map_err(io::Error::other)?;
@@ -1168,6 +1208,7 @@ mod tests {
                 audio_session: None,
                 microphone: false,
                 passkey: false,
+                exchange: false,
                 video: Default::default(),
             },
             MAX_HELLO_BYTES,
@@ -1202,6 +1243,7 @@ mod tests {
                 audio_session: None,
                 microphone: false,
                 passkey: false,
+                exchange: false,
                 video: bad,
             },
             MAX_HELLO_BYTES,
