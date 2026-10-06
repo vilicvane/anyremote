@@ -10,6 +10,12 @@
 <script>
 const status=document.querySelector('#status');let saved=null,controller=null;
 const b64=bytes=>btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+const credentialAlgorithms=[{type:'public-key',alg:-7},{type:'public-key',alg:-257}];
+function keyAlgorithm(alg){
+ if(alg===-7)return {name:'ECDSA',namedCurve:'P-256'};
+ if(alg===-257)return {name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'};
+ throw Error('不支持的测试签名算法：'+alg);
+}
 function note(value){status.textContent=value;window.testResult=value;}
 function cancel(){controller?.abort();}
 async function connected(){if(!window.PublicKeyCredential)throw new Error('当前浏览器不支持 WebAuthn');}
@@ -19,12 +25,13 @@ async function register(){
  controller=new AbortController();const challenge=crypto.getRandomValues(new Uint8Array(32));
  try{
   await connected();note('等待 Host 认证…');
-  const credential=await navigator.credentials.create({signal:controller.signal,publicKey:{rp:{id:location.hostname,name:'AnyRemote local test'},user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'AnyRemote test',displayName:'AnyRemote test'},challenge,pubKeyCredParams:[{type:'public-key',alg:-7}],authenticatorSelection:{residentKey:'preferred',userVerification:'required'},attestation:'none',timeout:60000,extensions:{credProps:true}}});
+  const credential=await navigator.credentials.create({signal:controller.signal,publicKey:{rp:{id:location.hostname,name:'AnyRemote local test'},user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'AnyRemote test',displayName:'AnyRemote test'},challenge,pubKeyCredParams:credentialAlgorithms,authenticatorSelection:{residentKey:'preferred',userVerification:'required'},attestation:'none',timeout:60000,extensions:{credProps:true}}});
   const client=JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON));
   if(client.origin!==location.origin||client.type!=='webauthn.create'||client.challenge!==b64(challenge))throw new Error('创建响应的来源或挑战值不匹配');
   const auth=new Uint8Array(credential.response.getAuthenticatorData()),rp=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(location.hostname)));
   if(!rp.every((x,i)=>auth[i]===x)||(auth[32]&5)!==5)throw Error('创建响应的 RP、用户在场或用户验证标志不正确');
-  saved={id:credential.rawId,key:await crypto.subtle.importKey('spki',credential.response.getPublicKey(),{name:'ECDSA',namedCurve:'P-256'},false,['verify'])};
+  const alg=credential.response.getPublicKeyAlgorithm();
+  saved={id:credential.rawId,alg,key:await crypto.subtle.importKey('spki',credential.response.getPublicKey(),keyAlgorithm(alg),false,['verify'])};
   document.title='AnyRemote Passkey CREATED';
   note('测试 Passkey 已创建。点击“使用测试 Passkey”验证签名。');
  }catch(e){note(e.name+': '+e.message);}finally{controller=null;}
@@ -42,7 +49,7 @@ async function authenticate(){
   const auth=new Uint8Array(r.authenticatorData),rp=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(location.hostname)));
   if(!rp.every((x,i)=>auth[i]===x)||(auth[32]&5)!==5)throw Error('RP、用户在场或用户验证标志不正确');
   const hash=await crypto.subtle.digest('SHA-256',r.clientDataJSON),signed=new Uint8Array(auth.length+hash.byteLength);signed.set(auth);signed.set(new Uint8Array(hash),auth.length);
-  const valid=await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},saved.key,signatureRaw(r.signature),signed);
+  const valid=await crypto.subtle.verify(saved.alg===-7?{name:'ECDSA',hash:'SHA-256'}:{name:'RSASSA-PKCS1-v1_5'},saved.key,saved.alg===-7?signatureRaw(r.signature):r.signature,signed);
   if(!valid)throw Error('签名校验失败');document.title='AnyRemote Passkey VERIFIED';note('签名验证通过。来源、挑战值、RP 和用户验证标志均匹配。');
  }catch(e){note(e.name+': '+e.message);}finally{controller=null;}
 }
@@ -54,7 +61,7 @@ async function selftest(){try{
  try{await navigator.credentials.get({publicKey:{rpId:location.hostname,challenge:crypto.getRandomValues(new Uint8Array(32)),timeout:3000}});}catch(e){guarded=['NotAllowedError','UnknownError','NotSupportedError'].includes(e.name);errors.push('get='+e.name+': '+e.message);}
  if(!guarded)throw Error('Assertion was not rejected');
  let creationGuarded=false;
- try{await navigator.credentials.create({publicKey:{rp:{id:location.hostname,name:'AnyRemote unattended test'},user:{id:new Uint8Array([1,2,3]),name:'test',displayName:'test'},challenge:crypto.getRandomValues(new Uint8Array(32)),pubKeyCredParams:[{type:'public-key',alg:-7}],authenticatorSelection:{residentKey:'preferred',userVerification:'required'},attestation:'none',timeout:3000,extensions:{credProps:true}}});}catch(e){creationGuarded=['NotAllowedError','UnknownError','NotSupportedError'].includes(e.name);errors.push('create='+e.name+': '+e.message);}
+ try{await navigator.credentials.create({publicKey:{rp:{id:location.hostname,name:'AnyRemote unattended test'},user:{id:new Uint8Array([1,2,3]),name:'test',displayName:'test'},challenge:crypto.getRandomValues(new Uint8Array(32)),pubKeyCredParams:credentialAlgorithms,authenticatorSelection:{residentKey:'preferred',userVerification:'required'},attestation:'none',timeout:3000,extensions:{credProps:true}}});}catch(e){creationGuarded=['NotAllowedError','UnknownError','NotSupportedError'].includes(e.name);errors.push('create='+e.name+': '+e.message);}
  if(!creationGuarded)throw Error('Creation was not rejected');
  const controller=new AbortController();controller.abort();let cancelled=false;
  try{await navigator.credentials.get({signal:controller.signal,publicKey:{rpId:location.hostname,challenge:crypto.getRandomValues(new Uint8Array(32))}});}catch(e){cancelled=e.name==='AbortError';}

@@ -340,6 +340,9 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                     s.HRes = 1280;
                     s.VRes = 720;
                     s.ColorDepth = 32;
+                    // Zero disables smoothing for the remote session even when
+                    // the user's persistent desktop preference enables it.
+                    s.PerformanceFlags = WRDS_PERF_ENABLE_FONT_SMOOTHING;
                     s.fMouse = true;
                     // This is an experimental custom protocol, not a console
                     // connection (0), ICA (1), or the RDP wire protocol (2).
@@ -487,6 +490,9 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
             HRes: 1280,
             VRes: 720,
             ColorDepth: 32,
+            // Windows consumes this again during reconnect/logon, in addition
+            // to the initial WRDS connection settings.
+            PerformanceFlags: WRDS_PERF_ENABLE_FONT_SMOOTHING,
             fMouse: true,
             KeyboardLayout: 0x409,
             KeyboardType: 4,

@@ -97,6 +97,25 @@ provider 9 项、虚拟通道 1 项测试通过。
 可由用户在密码管理器里删除。实际签名、用户取消、认证过程中断线及不同密码
 管理器的结果应按实测记录，不能用自动拒绝测试代替。
 
+### 2026-10-06 验收修正
+
+首次人工验收只出现手机/安全密钥。Host 的只读认证器查询确认 Windows Hello
+可用，系统已注册 1Password，但当时报告 1Password 已锁定。原测试页只提供
+ES256（-7），漏掉 Windows 平台认证器需要兼容的 RS256（-257）；现同时提供
+两种算法，并按返回的算法导入公钥、验证签名。转发层不扩展实际 APP 的算法
+列表，也不改变它要求的认证器类型。
+
+`node --test tests/passkey-fixture.test.mjs` 使用生成的测试密钥，验证两种算法的
+创建/签名，以及签名和挑战值被篡改时的拒绝。它不访问实际认证器，不代替
+Windows Hello 和 1Password 的人工创建、签名验收。新版客户端记录操作类型、
+认证器筛选、用户验证要求和 HRESULT，不记录用户信息、挑战值或凭据 ID。
+
+同次验收的文字锯齿来自远端会话：用户配置启用字体平滑，但实际 SPI 查询为
+关闭。provider 现在在初始连接设置及 `GetClientData` 两处声明字体平滑能力；
+仅修改初始连接设置不足以生效。重连实测 `SPI_GETFONTSMOOTHING=1`、
+`SPI_GETFONTSMOOTHINGTYPE=2`，原 HKCU 偏好未改动。证据在
+`artifacts/passkey-font-20261006`。真实认证器的最终验收仍待用户确认。
+
 ## 资料
 
 - [MS-RDPEWA 请求](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/3012640f-f57a-45a4-aa87-e2afbad42a68)
@@ -106,3 +125,6 @@ provider 9 项、虚拟通道 1 项测试通过。
 - [WTSVirtualChannelRead 与动态通道分片](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsvirtualchannelread)
 - [Windows WebAuthn 与 Passkey 提供器](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/webauthn-apis)
 - [Windows WebAuthn 头文件](https://github.com/microsoft/webauthn/blob/master/webauthn.h)
+- [Chromium 关于 ES256 与 RS256 的兼容性说明](https://chromium.googlesource.com/chromium/src/+/main/content/browser/webauth/pub_key_cred_params.md)
+- [1Password Windows 系统 Passkey 设置](https://support.1password.com/save-use-passkeys-windows/)
+- [WRDS 字体平滑能力](https://learn.microsoft.com/en-us/windows/win32/api/wtsdefs/ns-wtsdefs-wrds_connection_settings_1)

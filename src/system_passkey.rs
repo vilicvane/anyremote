@@ -392,6 +392,21 @@ pub fn client(
                         continue;
                     }
                 };
+                // Scalars only: never log challenges, identities, credential
+                // IDs or signed data from an authentication request.
+                if let Some(n) = &prepared.native {
+                    notify(
+                        &format!(
+                            "system_native_options kind={} attachment={} uv={} resident={} api={}",
+                            prepared.kind,
+                            n.attachment,
+                            n.verification,
+                            prepared.options["authenticatorSelection"]["residentKey"],
+                            unsafe { WebAuthNGetApiVersionNumber() }
+                        ),
+                        channel as i32,
+                    );
+                }
                 if capabilities_only {
                     reply(&writer, channel, serial, rdpewa::result(0x800704ec, &[]))?;
                     notify("system_authentication_guard", channel as i32);
@@ -429,6 +444,17 @@ pub fn client(
                     notify("system_native_start", channel as i32);
                     let response = passkey::invoke(prepared, hwnd, cancellation)
                         .and_then(|v| rdpewa::auth_response(create, &v));
+                    if let Err(e) = &response {
+                        let code = e
+                            .chain()
+                            .find_map(|e| e.downcast_ref::<windows::core::Error>())
+                            .map(|e| e.code().0 as u32)
+                            .unwrap_or(rdpewa::NOT_SUPPORTED);
+                        notify(
+                            &format!("system_native_error hresult=0x{code:08X}"),
+                            channel as i32,
+                        );
+                    }
                     done.signal();
                     let _ = canceller.join();
                     let mut s = state.lock().unwrap();
