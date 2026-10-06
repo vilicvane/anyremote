@@ -354,27 +354,32 @@ pub fn auth_response(create: bool, value: &J) -> Result<Vec<u8>> {
     } else {
         "Platform"
     };
-    let mut outer = vec![
-        ("Response", C::Bytes(ctap)),
-        ("Status", ci(0)),
+    // The wire examples in MS-RDPEWA 4.4.1.2 / 4.4.2.2 use lowercase
+    // status/response and nest authenticator metadata under deviceInfo.
+    // The summary table's capitalization is not the Windows wire format.
+    let mut device = vec![
+        ("maxMsgSize", ci(MAX_PACKET as i64)),
         ("providerType", C::Text(provider.into())),
         ("providerName", C::Text("AnyRemote Host".into())),
-        (
-            "deviceInfo",
-            cm(vec![("maxMsgSize", ci(MAX_PACKET as i64))]),
-        ),
         ("uvStatus", ci(if auth[32] & 4 != 0 { 1 } else { 3 })),
         ("transports", ci(transports)),
     ];
     if create {
         ensure!(auth.len() >= 53, "Missing AAGUID");
-        outer.push(("aaGuid", C::Bytes(auth[37..53].to_vec())));
-        outer.push((
+        device.push(("aaGuid", C::Bytes(auth[37..53].to_vec())));
+        device.push((
             "residentKey",
             C::Bool(value["native"]["residentKey"] == true),
         ));
     }
-    Ok(result(0, &encode(&cm(outer))?))
+    Ok(result(
+        0,
+        &encode(&cm(vec![
+            ("deviceInfo", cm(device)),
+            ("status", ci(0)),
+            ("response", C::Bytes(ctap)),
+        ]))?,
+    ))
 }
 pub fn pack(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -465,12 +470,15 @@ mod tests {
         let wire = auth_response(false, &value).unwrap();
         assert_eq!(&wire[..4], &0u32.to_le_bytes());
         let outer = decode(&wire[4..]).unwrap();
-        let inner = blob(field(&outer, "Response")).unwrap();
+        let inner = blob(field(&outer, "response")).unwrap();
         assert_eq!(inner[0], 0);
         let ctap = decode(&inner[1..]).unwrap();
         assert_eq!(blob(num_field(&ctap, 2)).unwrap(), auth);
         assert_eq!(blob(num_field(&ctap, 3)).unwrap(), [1, 2, 3, 4]);
-        assert_eq!(uint(field(&outer, "uvStatus"), 0).unwrap(), 1);
+        let device = field(&outer, "deviceInfo").unwrap();
+        assert_eq!(uint(field(device, "uvStatus"), 0).unwrap(), 1);
+        assert_eq!(outer.as_map().unwrap().len(), 3);
+        assert_eq!(uint(field(&outer, "status"), 999).unwrap(), 0);
     }
     #[test]
     fn registration_preserves_resident_preference_and_credential_protection() {
@@ -543,10 +551,12 @@ mod tests {
         let response = json!({"response":{"authenticatorData":U.encode(&auth),"attestationObject":U.encode(&attestation)},"native":{"residentKey":true,"transports":16}});
         let wire = auth_response(true, &response).unwrap();
         let outer = decode(&wire[4..]).unwrap();
-        let packet = blob(field(&outer, "Response")).unwrap();
+        let packet = blob(field(&outer, "response")).unwrap();
         let ctap = decode(&packet[1..]).unwrap();
         assert_eq!(blob(num_field(&ctap, 2)).unwrap(), auth);
-        assert_eq!(blob(field(&outer, "aaGuid")).unwrap(), [7; 16]);
-        assert!(flag(field(&outer, "residentKey")).unwrap());
+        let device = field(&outer, "deviceInfo").unwrap();
+        assert_eq!(blob(field(device, "aaGuid")).unwrap(), [7; 16]);
+        assert!(flag(field(device, "residentKey")).unwrap());
+        assert_eq!(outer.as_map().unwrap().len(), 3);
     }
 }

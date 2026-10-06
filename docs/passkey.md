@@ -114,13 +114,30 @@ Windows Hello 和 1Password 的人工创建、签名验收。新版客户端记�
 关闭。provider 现在在初始连接设置及 `GetClientData` 两处声明字体平滑能力；
 仅修改初始连接设置不足以生效。重连实测 `SPI_GETFONTSMOOTHING=1`、
 `SPI_GETFONTSMOOTHINGTYPE=2`，原 HKCU 偏好未改动。证据在
-`artifacts/passkey-font-20261006`。真实认证器的最终验收仍待用户确认。
+`artifacts/passkey-font-20261006`。
+
+随后用户确认 Windows Hello 和 1Password 均已出现，但创建后浏览器报
+`NotAllowedError`。Host 两次原生创建成功返回；远端 WebAuthN 事件 1100 则在
+`CtapCborDecodeDeviceResponseInfo` 报 CBOR 错误 259，最终 HRESULT 为
+`0x8007070C`。原因是成功响应的字段大小写和嵌套层级不符合实际协议：外层
+必须为小写 `status`、`response`，提供器类型、UV、resident key 等信息必须在
+`deviceInfo` 内。此前按规范摘要表实现，未核对其完整报文示例，自动拒绝测试
+也没有覆盖成功返回路径。现在按 MS-RDPEWA 4.4.1.2 / 4.4.2.2 的报文修正。
+
+新增 `system_webauthn_response_probe` 在专用 VM 的远程会话中，直接通过
+Windows WebAuthn API 和会话通道送入合成响应，验证系统真实解码器能够接受
+ES256/RS256 的创建及签名响应，并核对原始 authenticator data、client data 和
+签名未变。四项通过，证据为 `artifacts/passkey-response-20261006/native-result.json`。
+探针只接受自身窗口和 `anyremote.test`，不调用真实认证器、不保存凭据；它
+验证响应解析，不把合成签名当成真实认证成功。实际创建及签名仍待用户复测。
 
 ## 资料
 
 - [MS-RDPEWA 请求](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/3012640f-f57a-45a4-aa87-e2afbad42a68)
 - [Windows 认证选项](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/508c6afe-166c-4b4b-8a1f-8604d0d95c10)
 - [原生认证响应](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/ef4bafb6-0801-4c17-9238-99e3efdc0798)
+- [创建响应完整报文示例](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/64b7cc30-4410-42d3-95a6-64e74631e4fe)
+- [签名响应完整报文示例](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpewa/78b04bbb-e512-4fc8-80b7-f60207e0f2ff)
 - [CreateVirtualChannel](https://learn.microsoft.com/en-us/windows/win32/api/wtsprotocol/nf-wtsprotocol-iwrdsprotocolconnection-createvirtualchannel)
 - [WTSVirtualChannelRead 与动态通道分片](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsvirtualchannelread)
 - [Windows WebAuthn 与 Passkey 提供器](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/webauthn-apis)
