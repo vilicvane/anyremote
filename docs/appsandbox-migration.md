@@ -76,6 +76,21 @@ $env:ANYREMOTE_LAB_CONFIG = '<实验配置文件>'
 
 ## 安装与主机问题的边界
 
+2026-10-06 检查远端网页缓慢：guest DNS 为 `192.168.42.1, 8.8.8.8`，前者是
+App Sandbox NAT 网关，本机测试未提供 DNS，定向查询各等约 7 秒超时；Google
+DNS 给 B 站和百度返回了与 Host 不同的节点。App Sandbox 此版本 `tools/agent/agent.c`
+的 `set_ip` 分支明确写入这两个 DNS，并非 AnyRemote 的 QUIC 弱网代理限速。
+guest 网卡错误/丢弃计数为零，客户端到 VM QUIC RTT 约 0.5 ms。
+
+已将本台实验 VM 的 DNS 改为实测可达的 `223.5.5.5, 223.6.6.6`，清除 guest DNS
+缓存，原配置留在 guest `C:\AnyRemoteLab\artifacts\dns-repair-20261006.json`，Host
+副本位于 `artifacts/font-cache-network-20261006/dns-repair.json`。相同 curl 请求，
+B 站首页总耗时 6.274→0.191 秒、百度 3.285→0.176 秒；微软首页反而从 1.490
+增至 2.682 秒。以上只说明本轮解析/节点选择及小响应延迟，不代表视频下载吞吐
+或所有网站都加速。Host 网络设置未变。重新执行 App Sandbox `set_ip` 会覆盖
+此修正，后续 VM 启动编排仍需显式应用合适的 guest DNS，不能把当前修正称为
+上游默认行为已改变。
+
 当前 VM 的安装并非原版 App Sandbox 一键成功。此 ISO 的 Pro 为 WIM index 6；本机 DISM 对目录挂载点应用镜像失败，实验安装器改用新虚拟卷的临时盘符。BCDBoot 又遇到主机已加载 BCD hive 的冲突，最终从隔离 guest 的 Windows 模板生成 BCD，并仅修复新虚拟磁盘的启动文件。没有修改主机 BCD/EFI。安装器改动与操作证据保存在实验 artifacts，尚未整理成通用无人值守安装器。
 
 20:58 主机出现 Chrome 到整个桌面冻结、鼠标仍可移动。Chrome GPU watchdog dump 指向 `win32u!NtGdiDdDDIGetDeviceState` 等待；RDP 可连接，未证实主机重启或系统 TDR。其时间靠近一次 VM 会话恢复，但不足以证明 GPU-PV 是原因。独立编码探针运行在 20:36–20:37，不是冻结当时。此问题仍需要与迁移功能成功分开评估。

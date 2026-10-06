@@ -42,7 +42,7 @@ if($LASTEXITCODE-ne0){throw "Native probe exited with $LASTEXITCODE"}
 . C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v2.ps1
 $process=Get-CimInstance Win32_Process -Filter 'ProcessId=__PID__'
 if($process.CommandLine -match '--load-extension'){throw 'Unexpected browser extension'}
-Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -ArgumentList @('--user-data-dir="__PROFILE__"','http://localhost:__PORT__/passkey?selftest=__NONCE__')
+Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -ArgumentList @('--user-data-dir="__PROFILE__"','http://localhost:__PORT__/passkey?selftest=__NONCE__&run=once')
 $window=[LabWindows]::Wait(__PID__,'Chrome_WidgetWin_1','AnyRemote Passkey selftest __NONCE__',20000)
 @{title=$window.Title;passed=$window.Title.Contains('__NONCE__ PASS')}
 '@

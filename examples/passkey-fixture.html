@@ -53,7 +53,7 @@ async function authenticate(){
   if(!valid)throw Error('签名校验失败');document.title='AnyRemote Passkey VERIFIED';note('签名验证通过。来源、挑战值、RP 和用户验证标志均匹配。');
  }catch(e){note(e.name+': '+e.message);}finally{controller=null;}
 }
-async function selftest(){try{
+async function selftest(nonce){try{
  document.title='AnyRemote Passkey progress connecting';await connected();document.title='AnyRemote Passkey progress capabilities';const uvpaa=await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
  // The test runner separately requires correlated Host guard events for both
  // operations. Browser exception text alone cannot prove remote forwarding.
@@ -66,8 +66,16 @@ async function selftest(){try{
  const controller=new AbortController();controller.abort();let cancelled=false;
  try{await navigator.credentials.get({signal:controller.signal,publicKey:{rpId:location.hostname,challenge:crypto.getRandomValues(new Uint8Array(32))}});}catch(e){cancelled=e.name==='AbortError';}
  if(!cancelled)throw Error('Aborted browser request did not stop');
- document.title='AnyRemote Passkey selftest '+new URLSearchParams(location.search).get('selftest')+' PASS uvpaa='+uvpaa+' '+errors.join(' | ');
+ document.title='AnyRemote Passkey selftest '+nonce+' PASS uvpaa='+uvpaa+' '+errors.join(' | ');
  note('浏览器检查完成：能力查询、注册/认证拒绝和预先取消。测试程序还须检查 Host 日志确认请求确实到达。真实签名请手动测试。');
-}catch(e){document.title='AnyRemote Passkey selftest '+new URLSearchParams(location.search).get('selftest')+' FAIL '+e.name+': '+e.message;note(e.name+': '+e.message);}}
-if(new URLSearchParams(location.search).has('selftest'))void selftest();
+}catch(e){document.title='AnyRemote Passkey selftest '+nonce+' FAIL '+e.name+': '+e.message;note(e.name+': '+e.message);}}
+const selftestQuery=new URLSearchParams(location.search);
+if(selftestQuery.has('selftest')){
+ // Consume the launch instruction before any asynchronous authentication.
+ // Restoring/reloading a test tab must never reopen an authenticator prompt.
+ const nonce=selftestQuery.get('selftest'),run=selftestQuery.get('run')==='once';
+ selftestQuery.delete('selftest');selftestQuery.delete('run');
+ history.replaceState(null,'',location.pathname+(selftestQuery.size?'?'+selftestQuery:'')+location.hash);
+ if(run)void selftest(nonce);
+}
 </script>

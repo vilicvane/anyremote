@@ -129,7 +129,28 @@ Windows WebAuthn API 和会话通道送入合成响应，验证系统真实解�
 ES256/RS256 的创建及签名响应，并核对原始 authenticator data、client data 和
 签名未变。四项通过，证据为 `artifacts/passkey-response-20261006/native-result.json`。
 探针只接受自身窗口和 `anyremote.test`，不调用真实认证器、不保存凭据；它
-验证响应解析，不把合成签名当成真实认证成功。实际创建及签名仍待用户复测。
+验证响应解析，不把合成签名当成真实认证成功。随后用户确认实际操作成功；
+远端 Edge 捕获中也出现 `AnyRemote Passkey VERIFIED` 标签。本次没有记录用户
+选用的是 Windows Hello 还是 1Password，因此不把两种认证器分别标记为已验收。
+
+继续检查文字锯齿时，实际 SPI 已为 1/2，但旧 Edge 进程仍输出没有平滑的文字。
+WGC 原始 PNG 中，纯文字区域仅有文字和背景两种颜色；编码尚未参与。
+广播 `WM_SETTINGCHANGE / SPI_SETFONTSMOOTHING` 后仍如此。保持 profile、恢复
+标签页，重启这个旧测试进程后，网页标题区域有 163 种颜色，标签文字 71 种，
+地址栏 808 种，原始画面恢复灰阶/子像素过渡。前后页面布局不同，颜色数量用于
+判断有无平滑边缘，不作为画质评分。证据在 `artifacts/font-cache-network-20261006`
+及 `artifacts/lab-vm/exchange/files/font-*-20261006.png`。
+
+因此连接能力修正需要在 APP 首次绘制前生效；更新客户端或只确认 SPI 值，
+不能证明已经运行的 APP 清掉了字体缓存。Chromium 的
+[缓存实现](https://raw.githubusercontent.com/chromium/chromium/main/ui/gfx/font_render_params_win.cc)
+也注明设置通知向 renderer/GPU 传播的缺口。本轮重启仅用于恢复旧实验进程；
+没有在产品连接流程中加入强制重启 APP，也没有修改 Host/guest 用户字体偏好。
+
+恢复旧自测标签页还会重放自动认证，可能在会话接入前打开 guest 原生认证窗口。
+自测入口现要求 `selftest=<nonce>&run=once`，且同步移除地址中的启动参数后才
+调用认证接口；旧 URL 只进入手动测试页。新增 Node 回归验证旧入口不弹认证、
+参数先被消费、结果仍关联 nonce、刷新/恢复后不再自动调用认证器；共 3 项通过。
 
 ## 资料
 

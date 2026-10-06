@@ -8,6 +8,41 @@ import test from 'node:test';
 
 const html = await readFile(new URL('../examples/passkey-fixture.html', import.meta.url), 'utf8');
 const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
+test('selftest launch is consumed before authentication and is inert on restore', { timeout: 5000 }, async () => {
+  let requests = 0, restoredUrl = '', finished;
+  const completion = new Promise(resolve => { finished = resolve; });
+  const run = search => {
+    const document = { title: '', querySelector: () => ({ set textContent(value) {
+      if (value.startsWith('浏览器检查完成')) finished();
+    } }) };
+    const credential = { async isUserVerifyingPlatformAuthenticatorAvailable() { return true; } };
+    const context = vm.createContext({
+      document, window: { addEventListener() {}, PublicKeyCredential: credential },
+      PublicKeyCredential: credential, URLSearchParams, crypto: webcrypto, Uint8Array, AbortController,
+      location: { search, pathname: '/passkey', hash: '#test', hostname: 'localhost' },
+      history: { replaceState(_state, _title, url) { restoredUrl = url; } },
+      navigator: { credentials: {
+        async get({ signal }) {
+          assert.ok(!restoredUrl.includes('selftest'), 'consume before calling the authenticator');
+          requests++;
+          throw { name: signal?.aborted ? 'AbortError' : 'NotAllowedError', message: 'test rejection' };
+        },
+        async create() { requests++; throw { name: 'NotAllowedError', message: 'test rejection' }; },
+      } },
+    });
+    vm.runInContext(source, context);
+    return document;
+  };
+  run('?selftest=legacy');
+  assert.equal(requests, 0, 'old saved test URLs do not authenticate automatically');
+  const document = run('?selftest=nonce123&run=once&keep=1');
+  assert.equal(restoredUrl, '/passkey?keep=1#test');
+  await completion;
+  assert.equal(requests, 3);
+  assert.match(document.title, /^AnyRemote Passkey selftest nonce123 PASS/);
+  run('?keep=1');
+  assert.equal(requests, 3, 'restoring the consumed URL opens no authentication UI');
+});
 for (const alg of [-7, -257]) {
   test(`fixture verifies ${alg} and rejects tampered signatures and client data`, async () => {
     const rsa = alg === -257;
