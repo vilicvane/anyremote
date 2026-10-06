@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param(
+param([string]$NetworkRecord,
  [Parameter(Mandatory)][string]$Out,
  [Parameter(Mandatory)][string]$CaptureEndpoint,
  [string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot) 'target/gpu-pipeline/release')
@@ -8,6 +8,7 @@ param(
 # is a quiet, known process tone, never an ambient microphone. No host input.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
 $lab=Get-LabConfiguration
@@ -72,7 +73,7 @@ Get-Content $path -Raw
 try{
  $tone=Start-Process "$BinaryDirectory/examples/audio_probe.exe" -ArgumentList "tone --seconds 3 --wait-event $gateName --ready-event $readyName --finish-event $finishName" -WindowStyle Hidden -PassThru -RedirectStandardError "$Out/tone.err" -RedirectStandardOutput "$Out/tone.json"
  if(-not $ready.WaitOne(15000)){throw 'Tone source readiness deadline'}
- $arguments='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'\client" --frameless --microphone-test-process '+$tone.Id
+ $arguments=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$Out+'\client" --frameless --microphone-test-process '+$tone.Id
  $viewer=[IsolatedViewer]::new((Resolve-Path "$BinaryDirectory/anyremote-app-client.exe"),$arguments,$repo)
  $s=WaitState {param($s) $s.connected -and $s.viewport_ready -and $s.microphone.remote.available -and $s.microphone.remote.epoch-ge1}
  if($s.microphone.enabled -or $s.microphone.capture_open -or $s.microphone.captured_frames){throw 'Microphone opened before opt-in'}

@@ -4,9 +4,11 @@
 
 RDP 兼容性目标是最终产品保留用户使用 RDP 的能力，允许通过交接或交替使用实现共存，不要求 RDP 与 AnyRemote 同时控制会话。具体交接和恢复行为仍需实测。
 
-当前实测、证据与方案判断见 [Windows 预研记录](docs/windows-prestudy.md)。已实现 Rust 单 APP 客户端，并在 Windows 11 Pro build 26300 用自定义 provider + remote IDD 接管原会话，验证锁屏接入、交互和正常断开后的本机恢复。跨机器网络传输及完整产品生命周期仍待实现。
+当前实测、证据与方案判断见 [Windows 预研记录](docs/windows-prestudy.md)。已实现 Rust 单 APP 客户端，并在 Windows 11 Pro build 26300 用自定义 provider + remote IDD 接管原会话，验证锁屏接入、交互和正常断开后的本机恢复。2026-10-06 已接入 [QUIC 网络 Demo](docs/quic-demo.md)，并完成主机与 VM 之间的 UDP 网络验证；真实公网和完整产品生命周期仍待验收。
 
 ## 单 APP 客户端演示
+
+QUIC 入口为服务端 `--listen / --tls-cert / --tls-key`、客户端 `--connect / --server-cert`，继续使用会话 token。网络模式默认 60 fps、H.264 目标 12 Mbps，以及按 RTT 调整的有限帧窗口。窗口、弹层、DPI、IME、原生认证转发均已通过网络回归，音频和麦克风另有确定信号验证。当前音频仍走可靠流；本轮主机没有音频端点，VM 也回退到软件编码，因此尚未验收本轮真人通话与 GPU 性能。[运行方法、证据与限制](docs/quic-demo.md)
 
 2026-10-05 已接入默认通信麦克风转发，启动时关闭，使用 Opus 发送到 VM 虚拟录音设备；确定信号、静音、重启和断连实测见 [麦克风](docs/microphone.md)。同日接入 Edge 官方 WebAuthn 代理与 Host Windows 认证入口；能力查询及错误返回已通过真实连接验证，真实认证器的签名验证仍待用户配合，范围见 [Passkey 转发](docs/passkey.md)。
 

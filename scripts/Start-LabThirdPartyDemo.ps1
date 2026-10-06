@@ -4,6 +4,7 @@ param(
  [Parameter(Mandatory)][string]$ApplicationRecord,
  [Parameter(Mandatory)][string]$ImeAgentDll,
  [string]$MicrophoneEndpoint,
+ [string]$NetworkRecord,
  [string]$ProviderPath,
  [string[]]$AdditionalRecords=@(),
  [ValidatePattern('^[a-zA-Z0-9 .+-]+$')][string]$Title='Third-party APP',
@@ -49,8 +50,9 @@ $sessionArgs=@{SessionOnly=$true}
 if($ProviderPath){$sessionArgs.ProviderPath=$ProviderPath}
 $session=& "$PSScriptRoot\Start-LabSessionClient.ps1" @sessionArgs|ConvertFrom-Json
 try {
- $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay -ImeAgentDll $ImeAgentDll -Binary $hostBinary -MicrophoneEndpoint $MicrophoneEndpoint
+ $appHost=& "$PSScriptRoot\Start-LabSelectedAppHost.ps1" -TargetPid $selected.pid -TargetWindow $selected.window.Hwnd -ExpectedExecutable $selected.exe -RemoteDisplay -ImeAgentDll $ImeAgentDll -Binary $hostBinary -MicrophoneEndpoint $MicrophoneEndpoint -NetworkRecord $NetworkRecord
  $run=@{session=$session;host=$appHost;apps=$before;title=$Title;content_scale_percent=$ContentScalePercent;record=$record;client_binary=$clientBinary;client_sha256=$clientHash;ime_agent_dll=$ImeAgentDll;remote_display=$true;lab_config=$env:ANYREMOTE_LAB_CONFIG;microphone_endpoint=$MicrophoneEndpoint}
+ if($NetworkRecord){$run.network_record=(Resolve-Path $NetworkRecord).Path}
  $run|ConvertTo-Json -Depth 14|Set-Content $record
  $run
 }catch{

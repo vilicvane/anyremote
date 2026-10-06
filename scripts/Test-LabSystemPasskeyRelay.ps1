@@ -1,14 +1,15 @@
 #Requires -Version 7.0
-param([Parameter(Mandatory)][string]$Record,[Parameter(Mandatory)][string]$Out,[string]$BrowserRecord)
+param([string]$NetworkRecord,[Parameter(Mandatory)][string]$Record,[Parameter(Mandatory)][string]$Out,[string]$BrowserRecord)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $demo=Get-Content -LiteralPath $Record -Raw|ConvertFrom-Json
 Use-LabRecord $demo
 $lab=Get-LabConfiguration
 if(Test-Path -LiteralPath $Out){throw 'Fresh output directory required'}
 $Out=(New-Item -ItemType Directory -Path $Out).FullName
-$arguments='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'\client" --frameless --passkey-capabilities-only'
+$arguments=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$Out+'\client" --frameless --passkey-capabilities-only'
 $viewer=[IsolatedViewer]::new($demo.client_binary,$arguments,(Split-Path $PSScriptRoot))
 $window=0
 try {

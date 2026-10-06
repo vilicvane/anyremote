@@ -1,8 +1,9 @@
 //! Native Windows WebAuthn channels share the authenticated visual connection.
 //! Channel IDs are never reused; pending replies belong to one exact request.
 #![allow(dead_code)]
-use crate::{audio_capture::Event, hyperv_socket::HyperVStream, passkey, passkey_stream, rdpewa};
+use crate::{audio_capture::Event, passkey, passkey_stream, rdpewa};
 use anyhow::{Context, Result, ensure};
+use anyremote_probe::demo_transport::Stream as DemoStream;
 use anyremote_virtual_channel::{Pipe, Stop, session_id};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -88,7 +89,7 @@ fn close(state: &Mutex<State>) {
     }
 }
 pub struct Session {
-    socket: HyperVStream,
+    socket: DemoStream,
     stop: Arc<Stop>,
     state: Arc<Mutex<State>>,
     jobs: Vec<JoinHandle<()>>,
@@ -103,7 +104,7 @@ impl Drop for Session {
         }
     }
 }
-fn session(mut socket: HyperVStream) -> Result<(Session, HyperVStream)> {
+fn session(mut socket: DemoStream) -> Result<(Session, DemoStream)> {
     socket.set_timeouts(Duration::from_secs(5))?;
     socket.set_read_timeout(None)?;
     Ok((
@@ -136,7 +137,7 @@ struct Route {
     pipe: Pipe,
     pending: Option<u64>,
 }
-pub fn host(socket: HyperVStream) -> Result<Session> {
+pub fn host(socket: DemoStream) -> Result<Session> {
     let (mut session, socket) = session(socket)?;
     let sid = session_id()?;
     let first = Pipe::create(sid, true, session.stop.clone())?;
@@ -271,7 +272,7 @@ pub fn host(socket: HyperVStream) -> Result<Session> {
     }));
     Ok(session)
 }
-fn reply(writer: &Mutex<HyperVStream>, channel: u64, serial: u64, bytes: Vec<u8>) -> Result<()> {
+fn reply(writer: &Mutex<DemoStream>, channel: u64, serial: u64, bytes: Vec<u8>) -> Result<()> {
     passkey::write(
         &mut *writer.lock().unwrap(),
         &Wire::Response {
@@ -282,7 +283,7 @@ fn reply(writer: &Mutex<HyperVStream>, channel: u64, serial: u64, bytes: Vec<u8>
     )
 }
 pub fn client(
-    socket: HyperVStream,
+    socket: DemoStream,
     hwnd: usize,
     capabilities_only: bool,
     notify: Arc<dyn Fn(&str, i32) + Send + Sync>,

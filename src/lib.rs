@@ -1,11 +1,14 @@
 pub mod capture_timing;
+pub mod demo_transport;
 pub mod frame_codec;
 pub mod frame_latency;
 pub mod frame_limits;
 pub mod frame_pacing;
 pub mod gpu_video;
+pub mod hyperv_socket;
 pub mod pointer_model;
 pub mod presentation_feedback;
+pub mod quic_transport;
 pub mod surface_model;
 pub mod video_alpha;
 pub mod video_codec;

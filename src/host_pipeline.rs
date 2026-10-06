@@ -49,6 +49,7 @@ impl Outbox {
     }
     pub fn set_frame_window(&self, limit: u8) {
         self.state.lock().unwrap().frame_window = usize::from(limit);
+        self.changed.notify_one();
     }
     pub fn acknowledge_frame(&self, frame: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();

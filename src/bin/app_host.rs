@@ -61,8 +61,6 @@ mod capture;
 mod host_events;
 #[path = "../host_pipeline.rs"]
 mod host_pipeline;
-#[path = "../hyperv_socket.rs"]
-mod hyperv_socket;
 #[path = "../microphone.rs"]
 mod microphone;
 #[path = "../passkey.rs"]
@@ -97,10 +95,14 @@ mod window_placement;
 
 #[path = "../remote_ime.rs"]
 mod remote_ime;
+use anyremote_probe::{
+    demo_transport::{Listener as DemoListener, Stream as DemoStream},
+    hyperv_socket::HyperVListener,
+    quic_transport,
+};
 use capture::{CapturedFrame, WindowCapture};
 use host_events::{CLOSED, CONTEXT, DesktopWatch, FRAME, INPUT, STYLE, Signal};
 use host_pipeline::{AsyncLog, Outbound, Outbox, elapsed_us};
-use hyperv_socket::{HyperVListener, HyperVStream};
 use remote_wire::{
     CaretRect, CursorInfo, CursorShape, HostTiming, InputEvent, InputResult, KeyIdentity,
     KeyboardState, Request, Response, ResponseKind, ViewportSpec, WindowInfo, WindowMode,
@@ -135,8 +137,15 @@ struct Arguments {
     hwnd: usize,
     #[arg(long)]
     pid: u32,
-    #[arg(long)]
-    service: String,
+    #[arg(long, required_unless_present = "listen", conflicts_with = "listen")]
+    service: Option<String>,
+    /// Bind a network QUIC endpoint instead of the Hyper-V lab channel.
+    #[arg(long, requires_all = ["tls_cert", "tls_key"], conflicts_with = "lab_loopback")]
+    listen: Option<std::net::SocketAddr>,
+    #[arg(long, requires = "listen")]
+    tls_cert: Option<PathBuf>,
+    #[arg(long, requires = "listen")]
+    tls_key: Option<PathBuf>,
     #[arg(long)]
     token_file: PathBuf,
     #[arg(long)]
@@ -1437,14 +1446,14 @@ struct ReceivedRequest {
 struct ConnectionIo {
     requests: Receiver<ReceivedRequest>,
     outbox: Arc<Outbox>,
-    control: HyperVStream,
+    control: DemoStream,
     failed: Arc<Mutex<Option<String>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 }
 impl ConnectionIo {
     fn start(
-        stream: HyperVStream,
+        stream: DemoStream,
         wake: Arc<Signal>,
         origin: Instant,
         log: &AsyncLog,
@@ -1457,7 +1466,13 @@ impl ConnectionIo {
         let (requests_tx, requests) = mpsc::sync_channel(32);
         let failed = Arc::new(Mutex::new(None));
         let outbox = Outbox::new(64);
-        outbox.set_frame_window(video.max_in_flight);
+        outbox.set_frame_window(if video.adaptive_in_flight {
+            control.rtt().map_or(video.max_in_flight, |rtt| {
+                quic_transport::frame_window(video.max_in_flight, video.max_fps, rtt)
+            })
+        } else {
+            video.max_in_flight
+        });
         let frame_credits = outbox.clone();
         let clock_reply = Arc::new(Mutex::new(
             None::<anyremote_probe::frame_latency::ClockReply>,
@@ -1476,6 +1491,15 @@ impl ConnectionIo {
                             remote_wire::ClientMessage::Input(request) => request,
                             remote_wire::ClientMessage::FrameAck(ack) => {
                                 let server_receive_us = elapsed_us(origin);
+                                if video.adaptive_in_flight
+                                    && let Some(rtt) = reader.rtt()
+                                {
+                                    frame_credits.set_frame_window(quic_transport::frame_window(
+                                        video.max_in_flight,
+                                        video.max_fps,
+                                        rtt,
+                                    ));
+                                }
                                 frame_credits.acknowledge_frame(ack.decoded_frame)?;
                                 *incoming_clock.lock().unwrap() =
                                     Some(anyremote_probe::frame_latency::ClockReply {
@@ -2175,19 +2199,16 @@ impl Host {
         app_surfaces::validate_foreground_family(&self.target, foreground)
     }
 
-    fn serve(
-        &mut self,
-        stream: HyperVStream,
-        token: &str,
-        listener: &HyperVListener,
-    ) -> Result<()> {
+    fn serve(&mut self, stream: DemoStream, token: &str, listener: &DemoListener) -> Result<()> {
         self.cleanup_owned_input()
             .context("finish owned input cleanup before accepting another client")?;
         ensure!(
             self.watch_alive.load(Ordering::Acquire),
             "native event observer is unavailable"
         );
+        let control = stream.control_handle();
         let result = self.serve_connection(stream, token, listener);
+        let _ = control.shutdown();
         let cleanup = self.cleanup_owned_input();
         if let Err(error) = &cleanup {
             log(
@@ -2201,9 +2222,9 @@ impl Host {
 
     fn serve_connection(
         &mut self,
-        mut stream: HyperVStream,
+        mut stream: DemoStream,
         token: &str,
-        listener: &HyperVListener,
+        listener: &DemoListener,
     ) -> Result<()> {
         stream.set_timeouts(Duration::from_secs(5))?;
         let hello = remote_wire::read_session_hello(&mut stream)?;
@@ -2217,9 +2238,7 @@ impl Host {
             // Hyper-V's small connection backlog must be consumed before the
             // client opens its next socket. Confirm acceptance explicitly.
             std::io::Write::write_all(&mut stream, b"A")?;
-            let mut audio = listener
-                .accept_timeout(Duration::from_secs(5))?
-                .context("Audio channel pairing deadline")?;
+            let mut audio = stream.accept_peer(listener, Duration::from_secs(5))?;
             let pair = remote_wire::read_session_hello(&mut audio)?;
             ensure!(
                 pair.token == token
@@ -2243,9 +2262,7 @@ impl Host {
                 "Microphone requires a paired visual session"
             );
             std::io::Write::write_all(&mut stream, b"M")?;
-            let mut mic = listener
-                .accept_timeout(Duration::from_secs(5))?
-                .context("Microphone pairing deadline")?;
+            let mut mic = stream.accept_peer(listener, Duration::from_secs(5))?;
             let pair = remote_wire::read_session_hello(&mut mic)?;
             ensure!(
                 pair.token == token
@@ -2260,9 +2277,7 @@ impl Host {
         };
         let _passkeys = if hello.passkey {
             std::io::Write::write_all(&mut stream, b"P")?;
-            let mut socket = listener
-                .accept_timeout(Duration::from_secs(5))?
-                .context("Passkey pairing deadline")?;
+            let mut socket = stream.accept_peer(listener, Duration::from_secs(5))?;
             let pair = remote_wire::read_session_hello(&mut socket)?;
             ensure!(
                 pair.token == token
@@ -3249,7 +3264,6 @@ fn run(args: Arguments) -> Result<()> {
         (32..=128).contains(&token.len()) && token.is_ascii(),
         "capability token has invalid length or encoding"
     );
-    let service = GUID::try_from(args.service.as_str()).context("parse Hyper-V service GUID")?;
     let target = Target::new(args.hwnd, args.pid)?;
     let origin = Instant::now();
     let wake = Signal::new();
@@ -3261,18 +3275,30 @@ fn run(args: Arguments) -> Result<()> {
         Some(Arc::new(move || style_wake.notify(STYLE))),
     )?;
     let capture = WindowCapture::new_with_cursor_capture(target.hwnd, false, false)?;
-    let listener = if args.lab_loopback {
-        HyperVListener::bind_lab_loopback(service)
+    let listener = if let Some(address) = args.listen {
+        DemoListener::Quic(quic_transport::Listener::bind(
+            address,
+            args.tls_cert.as_deref().context("Missing --tls-cert")?,
+            args.tls_key.as_deref().context("Missing --tls-key")?,
+        )?)
     } else {
-        HyperVListener::bind(service)
-    }
-    .context("bind guest Hyper-V socket")?;
+        let service = GUID::try_from(args.service.as_deref().context("Missing --service")?)
+            .context("parse Hyper-V service GUID")?;
+        DemoListener::HyperV(
+            if args.lab_loopback {
+                HyperVListener::bind_lab_loopback(service)
+            } else {
+                HyperVListener::bind(service)
+            }
+            .context("bind guest Hyper-V socket")?,
+        )
+    };
     fs::create_dir_all(&args.out)?;
     let logfile = File::options()
         .write(true)
         .create_new(true)
         .open(args.out.join("host.jsonl"))?;
-    let metadata = json!({ "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo plus asynchronous MSAA OBJID_CARET; physical client coordinates", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
+    let metadata = json!({ "host_pid": std::process::id(), "source_pid": args.pid, "source_hwnd": args.hwnd, "service": args.service, "transport": listener.description(), "capture": "WGC client-area BGRA", "cursor_capture_enabled": false, "cursor_transport": "standard shape metadata; custom shape reported as unsupported", "caret_transport": "native GetGUIThreadInfo plus asynchronous MSAA OBJID_CARET; physical client coordinates", "device_kind": capture.device_kind(), "scheduling": "event driven; no fixed pacing", "seconds": args.seconds, "session": session::snapshot() });
     fs::write(
         args.out.join("ready.json"),
         serde_json::to_vec_pretty(&metadata)?,

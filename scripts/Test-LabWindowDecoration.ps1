@@ -1,18 +1,19 @@
 #Requires -Version 7.0
-param(
+param([string]$NetworkRecord,
  [string]$Binary=(Join-Path (Split-Path $PSScriptRoot) 'target/release/anyremote-app-client.exe'),
  [Parameter(Mandatory)][string]$Out
 )
 # Real remote APP connection, with all host window actions on an inactive desktop.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 $lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 if(Test-Path $Out){throw 'Use a fresh result directory'}
 $null=New-Item -ItemType Directory $Out
 $Out=(Resolve-Path $Out).Path
 $repo=Split-Path $PSScriptRoot
-$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit'
+$args=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$Out+'" --enable-diagnostic-commit'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $records=[Collections.Generic.List[object]]::new();$h=0
 function ReadState {

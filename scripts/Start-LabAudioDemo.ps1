@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot) 'target/release'),[switch]$AnimateVideo)
+param([string]$BinaryDirectory=(Join-Path (Split-Path $PSScriptRoot) 'target/release'),[switch]$AnimateVideo,[string]$NetworkRecord,[string]$ProviderPath,[string]$MicrophoneEndpoint)
 # Requires the VM's lab audio endpoint. Uses a fresh full Edge browser profile.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
@@ -25,4 +25,4 @@ $app=& "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script $guest.Replace('__I
 $app|Add-Member -NotePropertyName lab_config -NotePropertyValue $env:ANYREMOTE_LAB_CONFIG
 $record=Join-Path $repo "artifacts/audio-demo-$id.json"
 $app|ConvertTo-Json -Depth 6|Set-Content $record
-& "$PSScriptRoot/Start-LabThirdPartyDemo.ps1" -ApplicationRecord $record -ImeAgentDll 'C:\AnyRemoteLab\scripts\ime-native-28-anyremote_ime_bridge.dll' -Title 'Edge Audio' -BinaryDirectory $BinaryDirectory
+& "$PSScriptRoot/Start-LabThirdPartyDemo.ps1" -ApplicationRecord $record -ImeAgentDll 'C:\AnyRemoteLab\scripts\ime-native-28-anyremote_ime_bridge.dll' -Title $(if($NetworkRecord){'Edge QUIC'}else{'Edge Audio'}) -BinaryDirectory $BinaryDirectory -NetworkRecord $NetworkRecord -ProviderPath $ProviderPath -MicrophoneEndpoint $MicrophoneEndpoint

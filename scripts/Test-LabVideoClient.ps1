@@ -1,12 +1,12 @@
 #Requires -Version 7.0
-param(
+param([string]$NetworkRecord,
  [string]$Binary=(Join-Path (Split-Path $PSScriptRoot) 'target/release/anyremote-app-client.exe'),
  [Parameter(Mandatory)][string]$Out,
  [ValidateSet('h264','lz4')][string[]]$Codecs=@('h264','lz4'),
  [ValidateScript({$_ -eq 0 -or ($_ -ge 16 -and $_ -le 51)})][int]$VideoQp=18,
  [ValidateRange(100000,100000000)][int]$VideoBitrate=12000000,
  [switch]$SoftwareDecode,
- [ValidateRange(1,4)][int]$VideoInFlight=2,
+ [ValidateRange(1,16)][int]$VideoInFlight=2,
  [ValidateRange(0,240)][int]$MaxFps=60,
  [int[][]]$Sizes=@(@(1600,1000),@(3840,1956),@(1001,1001)),
  [ValidateRange(60,3600)][int]$ObservationFrames=600
@@ -15,6 +15,7 @@ param(
 # inactive desktop; never uses host SendInput, SwitchDesktop, or pacing sleeps.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 $lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
@@ -24,9 +25,9 @@ $records=[Collections.Generic.List[object]]::new()
 foreach($codec in $Codecs){
  $dir=Join-Path $Out $codec
  $null=New-Item -ItemType Directory $dir
- $args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
+ $args=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$dir+'" --video-codec '+$codec+' --video-qp '+$VideoQp+' --video-bitrate '+$VideoBitrate+' --frameless'
  if($SoftwareDecode){$args+=' --software-decode'}
- $args+=' --video-in-flight '+$VideoInFlight
+ if($PSBoundParameters.ContainsKey('VideoInFlight') -or -not $NetworkRecord){$args+=' --video-in-flight '+$VideoInFlight}
  $args+=' --max-fps '+$MaxFps
  $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
  $h=0
@@ -57,6 +58,7 @@ foreach($codec in $Codecs){
    $width=$size[0]+($frame.Window.Right-$frame.Window.Left)-$frame.Client.Right
    $height=$size[1]+[int](78*$frame.Dpi/96)+($frame.Window.Bottom-$frame.Window.Top)-$frame.Client.Bottom
    $null=[IsolatedViewer]::ResizeOn($viewer.Name,$viewer.Pid,$h,$width,$height)
+   @{requested=@($width,$height);before=$frame;after=[IsolatedViewer]::FrameOn($viewer.Name,$viewer.Pid,$h);target=$size}|ConvertTo-Json -Depth 5|Set-Content "$dir/resize.json"
    $ready=WaitState {param($s) $s.viewport_ready -and $s.viewport.physical_width-eq$size[0] -and $s.viewport.physical_height-eq$size[1] -and $s.geometry.applied_viewport_request_generation-ge$s.viewport.request_generation}
    $first=$ready.video
    $end=WaitState {param($s) $s.video.frames-ge($first.frames+$ObservationFrames)}

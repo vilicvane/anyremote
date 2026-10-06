@@ -67,8 +67,6 @@ mod client_compositor;
 mod client_frame;
 #[path = "../client_keyboard.rs"]
 mod client_keyboard;
-#[path = "../hyperv_socket.rs"]
-mod hyperv_socket;
 #[path = "../ime_composition.rs"]
 mod ime_composition;
 #[path = "../ime_document.rs"]
@@ -95,7 +93,9 @@ mod rdpewa;
 mod remote_wire;
 #[path = "../system_passkey.rs"]
 mod system_passkey;
-use hyperv_socket::HyperVStream;
+use anyremote_probe::{
+    demo_transport::Stream as DemoStream, hyperv_socket::HyperVStream, quic_transport,
+};
 use remote_wire::{
     CaretRect, CursorInfo, CursorShape, InputEvent, Request, Response, ResponseKind,
     SourceGeometry, TextStyle, ViewportSpec, WindowInfo, WindowMode,
@@ -135,16 +135,22 @@ struct Arguments {
     /// Unattended diagnostics must never open an authenticator prompt.
     #[arg(long, hide = true)]
     passkey_capabilities_only: bool,
-    /// Bound encoded frames awaiting a decoder acknowledgement; no pacing timer.
-    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=4))]
-    video_in_flight: u8,
-    /// 0 uses the bitrate target; 16..51 uses quality VBR (lower is sharper).
-    #[arg(long, default_value_t = 18)]
-    video_qp: u8,
-    #[arg(long, required_unless_present = "ime_style_preview")]
+    /// Override the frame window. Default: 2 locally, RTT-adaptive (2..16) on QUIC.
+    #[arg(long,value_parser=clap::value_parser!(u8).range(1..=16))]
+    video_in_flight: Option<u8>,
+    /// 0 uses bitrate; 16..51 uses quality VBR. Default: QUIC 0, Hyper-V 18.
+    #[arg(long)]
+    video_qp: Option<u8>,
+    #[arg(long, required_unless_present_any = ["ime_style_preview", "connect"], conflicts_with = "connect")]
     vm: Option<String>,
-    #[arg(long, required_unless_present = "ime_style_preview")]
+    #[arg(long, required_unless_present_any = ["ime_style_preview", "connect"], conflicts_with = "connect")]
     service: Option<String>,
+    /// Network endpoint, e.g. 192.168.1.10:47990.
+    #[arg(long, requires = "server_cert")]
+    connect: Option<std::net::SocketAddr>,
+    /// Paired server certificate (DER). Normal TLS name/signature checks apply.
+    #[arg(long, requires = "connect")]
+    server_cert: Option<PathBuf>,
     #[arg(long, required_unless_present = "ime_style_preview")]
     token_file: Option<PathBuf>,
     #[arg(long)]
@@ -232,7 +238,7 @@ struct FrameIdentity {
 }
 
 struct Connection {
-    stream: HyperVStream,
+    stream: DemoStream,
     seq: u64,
     source: Option<(u32, u64)>,
     pending_update: Option<Frame>,
@@ -248,24 +254,56 @@ impl Connection {
         audio_session: Option<String>,
         video: anyremote_probe::video_wire::Config,
     ) -> Result<Self> {
-        Self::connect_channels(args, audio_session, video, false, false)
+        let network = Self::network(args)?;
+        Self::connect_channels(
+            args,
+            audio_session,
+            video,
+            false,
+            false,
+            network.as_ref(),
+            true,
+        )
     }
+    fn network(args: &Arguments) -> Result<Option<quic_transport::Client>> {
+        args.connect
+            .map(|address| {
+                quic_transport::Client::connect(
+                    address,
+                    args.server_cert
+                        .as_deref()
+                        .context("Missing --server-cert")?,
+                    Duration::from_secs(5),
+                )
+                .context("Connect authenticated QUIC endpoint")
+            })
+            .transpose()
+    }
+    #[allow(clippy::too_many_arguments)]
     fn connect_channels(
         args: &Arguments,
         audio_session: Option<String>,
         mut video: anyremote_probe::video_wire::Config,
         microphone: bool,
         passkey: bool,
+        network: Option<&quic_transport::Client>,
+        main: bool,
     ) -> Result<Self> {
         video.max_fps = args.max_fps;
         let token = fs::read_to_string(args.token_file.as_ref().context("Missing --token-file")?)
             .context("Read session token file")?;
-        let mut stream = HyperVStream::connect(
-            parse_guid(args.vm.as_deref().context("Missing --vm")?)?,
-            parse_guid(args.service.as_deref().context("Missing --service")?)?,
-            Duration::from_secs(5),
-        )
-        .context("Connect to VM app host")?;
+        let mut stream = if let Some(network) = network {
+            DemoStream::Quic(network.open(main, if main { 0 } else { 10 })?)
+        } else {
+            DemoStream::HyperV(
+                HyperVStream::connect(
+                    parse_guid(args.vm.as_deref().context("Missing --vm")?)?,
+                    parse_guid(args.service.as_deref().context("Missing --service")?)?,
+                    Duration::from_secs(5),
+                )
+                .context("Connect to VM app host")?,
+            )
+        };
         stream.set_timeouts(Duration::from_secs(3))?;
         remote_wire::write_channels_hello(
             &mut stream,
@@ -885,6 +923,7 @@ struct Shared {
     last_displayed_frame: Option<u64>,
     last_submission: Option<(u64, i64, u64)>,
     video: serde_json::Value,
+    transport: serde_json::Value,
     video_label: String,
     audio: Arc<audio_stream::Playback>,
     microphone: Arc<microphone::Control>,
@@ -1056,6 +1095,7 @@ impl Default for Shared {
             last_displayed_frame: None,
             last_submission: None,
             video: serde_json::Value::Null,
+            transport: serde_json::Value::Null,
             video_label: "Video: connecting".into(),
             audio: Arc::default(),
             microphone: Arc::new(microphone::Control::new().expect("microphone control event")),
@@ -1117,6 +1157,7 @@ fn status_snapshot(snapshot: &StatusSnapshot) -> serde_json::Value {
         "audio": shared.audio.snapshot(),
         "microphone": shared.microphone.snapshot(),
         "video": shared.video,
+        "transport": shared.transport,
         "frame_latency": shared.frame_latency,
         "frame_latency_status": shared.frame_latency_status,
         "submission_latency": shared.submission_latency,
@@ -1424,20 +1465,40 @@ fn worker(
         let nonce = format!("{:032x}", nonce.to_u128());
         let video = anyremote_probe::video_wire::Config {
             max_fps: args.max_fps,
-            max_in_flight: args.video_in_flight,
-            qp: args.video_qp,
+            max_in_flight: args.video_in_flight.unwrap_or(2),
+            adaptive_in_flight: args.connect.is_some() && args.video_in_flight.is_none(),
+            qp: args
+                .video_qp
+                .unwrap_or(if args.connect.is_some() { 0 } else { 18 }),
             mode: args.video_codec,
             bitrate: args.video_bitrate,
             software: args.software_video,
             diagnostic_pixels: args.diagnostic_pixel_samples,
         };
-        let mut stream =
-            Connection::connect_channels(&args, Some(nonce.clone()), video, true, true)?.stream;
+        let network = Connection::network(&args)?;
+        let mut stream = Connection::connect_channels(
+            &args,
+            Some(nonce.clone()),
+            video,
+            true,
+            true,
+            network.as_ref(),
+            true,
+        )?
+        .stream;
         let mut accepted = [0];
         std::io::Read::read_exact(&mut stream, &mut accepted)?;
         ensure!(accepted == *b"A", "Audio pairing was not acknowledged");
-        let audio_stream =
-            Connection::connect_session(&args, Some(nonce.clone()), Default::default())?.stream;
+        let audio_stream = Connection::connect_channels(
+            &args,
+            Some(nonce.clone()),
+            Default::default(),
+            false,
+            false,
+            network.as_ref(),
+            false,
+        )?
+        .stream;
         let playback = shared.lock().unwrap().audio.clone();
         let audio_notification = notification.clone();
         let audio_shared = shared.clone();
@@ -1458,6 +1519,8 @@ fn worker(
             Default::default(),
             true,
             false,
+            network.as_ref(),
+            false,
         )?
         .stream;
         let mic_control = shared.lock().unwrap().microphone.clone();
@@ -1477,9 +1540,16 @@ fn worker(
         )?;
         std::io::Read::read_exact(&mut stream, &mut accepted)?;
         ensure!(accepted == *b"P", "Passkey pairing was not acknowledged");
-        let passkey_socket =
-            Connection::connect_channels(&args, Some(nonce), Default::default(), false, true)?
-                .stream;
+        let passkey_socket = Connection::connect_channels(
+            &args,
+            Some(nonce),
+            Default::default(),
+            false,
+            true,
+            network.as_ref(),
+            false,
+        )?
+        .stream;
         let passkey_telemetry = telemetry.clone();
         let _passkeys = system_passkey::client(
             passkey_socket,
@@ -1536,6 +1606,7 @@ fn worker(
                     let (mut response, bgra, video, header_received) =
                         remote_wire::read_video_response_timed(&mut video_decoder, &mut reader)?;
                     let received = Instant::now();
+                    reader_shared.lock().unwrap().transport = reader_control.stats();
                     if let Some(timing) = &response.host_timing
                         && let Some(reply) = timing.clock_reply
                     {
@@ -1603,7 +1674,13 @@ fn worker(
                         } else {
                             format!("  |  Max {} fps", args.max_fps)
                         });
-                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"requested_max_fps":args.max_fps,"max_in_flight":args.video_in_flight,"fallback":fallback});
+                        if let Some(rtt) = reader_control.rtt() {
+                            state.video_label.push_str(&format!(
+                                "  |  QUIC {:.1} ms",
+                                rtt.as_secs_f64() * 1000.0
+                            ));
+                        }
+                        state.video = json!({"frame":video,"bytes":video_bytes,"frames":video_frames,"elapsed_seconds":seconds,"mbps":rate,"fps":if seconds>0.05 {video_frames as f64/seconds}else{0.0},"requested_codec":args.video_codec,"requested_max_fps":args.max_fps,"max_in_flight":args.video_in_flight.unwrap_or(2),"adaptive_in_flight":args.connect.is_some() && args.video_in_flight.is_none(),"fallback":fallback});
                     }
                     let identity = (response.source_pid, response.source_hwnd);
                     playback.validate_source(identity)?;
@@ -5367,7 +5444,7 @@ fn exercise(args: &Arguments, input_file: &Path) -> Result<()> {
 
 fn self_test(args: &Arguments) -> Result<()> {
     let mut report = json!({"schema_version":1,"kind":"single_app_round_trip",
-        "transport":"Hyper-V socket","capture_source":"remote app client area",
+        "transport":if args.connect.is_some(){"QUIC"}else{"Hyper-V socket"},"capture_source":"remote app client area",
         "success":false,"steps":[]});
     let result = (|| -> Result<()> {
         let mut connection = Connection::connect(args)?;

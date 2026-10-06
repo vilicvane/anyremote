@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param(
+param([string]$NetworkRecord,
     [Parameter(Mandatory)][string]$ApplicationRecord,
     [Parameter(Mandatory)][string]$Out,
     [string]$Binary=(Join-Path (Split-Path $PSScriptRoot) 'target/release/anyremote-app-client.exe')
@@ -9,6 +9,7 @@ param(
 # host desktop, through the real client transaction and guest TSF paths.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $app=Get-Content -LiteralPath $ApplicationRecord -Raw|ConvertFrom-Json
 if($app.PSObject.Properties.Name -contains 'lab_config'){Use-LabRecord $app}
@@ -16,7 +17,7 @@ $lab=Get-LabConfiguration
 $repo=Split-Path $PSScriptRoot
 if(Test-Path -LiteralPath $Out){throw 'Fresh evidence directory required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
-$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'" --enable-diagnostic-commit'
+$args=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$Out+'" --enable-diagnostic-commit'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0
 function State {

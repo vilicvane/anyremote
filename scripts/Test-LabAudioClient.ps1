@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param(
+param([string]$NetworkRecord,
  [Parameter(Mandatory)][string]$ApplicationRecord,
  [Parameter(Mandatory)][string]$Out,
  [string]$Binary=(Join-Path (Split-Path $PSScriptRoot) 'target/release/anyremote-app-client.exe')
@@ -8,6 +8,7 @@ param(
 # Never switches the host desktop or sends host keyboard/mouse input.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
+. "$PSScriptRoot/LabNetworkArguments.ps1"
 $lab=Get-LabConfiguration
 . "$PSScriptRoot/LabIsolatedClient.ps1"
 $repo=Split-Path $PSScriptRoot
@@ -30,7 +31,7 @@ public static class PlaybackSpectrum {
 $app=Get-Content $ApplicationRecord -Raw|ConvertFrom-Json
 if(Test-Path $Out){throw 'Fresh test output required'}
 $Out=(New-Item -ItemType Directory $Out).FullName
-$args='--vm '+$lab.vm_id+' --service b8f17f92-eba9-4ed8-871f-93601ed34276 --token-file "'+$lab.token_file+'" --out "'+$Out+'\client" --frameless'
+$args=(Get-LabClientTransportArguments $NetworkRecord)+' --out "'+$Out+'\client" --frameless'
 $viewer=[IsolatedViewer]::new((Resolve-Path $Binary),$args,$repo)
 $h=0;$capture=$null;$results=[Collections.Generic.List[object]]::new()
 function State {

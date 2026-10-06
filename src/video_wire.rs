@@ -30,6 +30,7 @@ pub struct Config {
     pub software: bool,
     pub qp: u8,
     pub max_in_flight: u8,
+    pub adaptive_in_flight: bool,
     pub diagnostic_pixels: bool,
 }
 impl Default for Config {
@@ -41,6 +42,7 @@ impl Default for Config {
             software: false,
             qp: 18,
             max_in_flight: 0,
+            adaptive_in_flight: false,
             diagnostic_pixels: false,
         }
     }
@@ -48,7 +50,11 @@ impl Default for Config {
 impl Config {
     pub fn validate(self) -> Result<()> {
         crate::frame_pacing::interval_100ns(self.max_fps)?;
-        ensure!(self.max_in_flight <= 4, "Invalid decoded frame window");
+        ensure!(self.max_in_flight <= 16, "Invalid decoded frame window");
+        ensure!(
+            !self.adaptive_in_flight || self.max_in_flight > 0,
+            "Adaptive frame window needs a finite base"
+        );
         ensure!(
             self.qp == 0 || (16..=51).contains(&self.qp),
             "Invalid H.264 quality"

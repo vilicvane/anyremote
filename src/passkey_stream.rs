@@ -3,11 +3,11 @@
 #![allow(dead_code)]
 use crate::{
     audio_capture::Event,
-    hyperv_socket::HyperVStream,
     passkey::{self, Request},
     passkey_pipe::Pipe,
 };
 use anyhow::{Result, ensure};
+use anyremote_probe::demo_transport::Stream as DemoStream;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -72,7 +72,7 @@ mod tests {
     }
 }
 pub struct Session {
-    socket: HyperVStream,
+    socket: DemoStream,
     stop: Arc<Event>,
     state: Arc<Mutex<State>>,
     workers: Vec<JoinHandle<()>>,
@@ -95,7 +95,7 @@ impl Drop for Session {
         }
     }
 }
-fn session(mut socket: HyperVStream) -> Result<(Session, HyperVStream)> {
+fn session(mut socket: DemoStream) -> Result<(Session, DemoStream)> {
     socket.set_timeouts(Duration::from_secs(5))?;
     socket.set_read_timeout(None)?;
     Ok((
@@ -108,7 +108,7 @@ fn session(mut socket: HyperVStream) -> Result<(Session, HyperVStream)> {
         socket,
     ))
 }
-pub fn host(socket: HyperVStream) -> Result<Session> {
+pub fn host(socket: DemoStream) -> Result<Session> {
     let (mut session, socket) = session(socket)?;
     let mut pipe = Pipe::create(session.stop.clone())?;
     let stop = session.stop.clone();
@@ -150,7 +150,7 @@ pub fn host(socket: HyperVStream) -> Result<Session> {
     Ok(session)
 }
 pub fn client(
-    socket: HyperVStream,
+    socket: DemoStream,
     hwnd: usize,
     capabilities_only: bool,
     notify: Arc<dyn Fn(&str, i32) + Send + Sync>,

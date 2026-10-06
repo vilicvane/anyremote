@@ -4,9 +4,9 @@ use crate::{
     audio_capture::{self, Capture, Event},
     audio_codec::{Decoder, Encoder},
     audio_wire::{self, Config, Message, Packet, Profile, Queue},
-    hyperv_socket::HyperVStream,
 };
 use anyhow::{Context, Result, ensure};
+use anyremote_probe::demo_transport::Stream as DemoStream;
 use std::{
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
@@ -96,7 +96,7 @@ impl Outbox {
     }
 }
 pub struct Session {
-    control: HyperVStream,
+    control: DemoStream,
     stop: Arc<Event>,
     outbox: Option<Arc<Outbox>>,
     changed: Option<Arc<Event>>,
@@ -131,7 +131,7 @@ impl Drop for Session {
         }
     }
 }
-pub fn host(mut stream: HyperVStream, pid: u32, hwnd: u64) -> Result<Session> {
+pub fn host(mut stream: DemoStream, pid: u32, hwnd: u64) -> Result<Session> {
     // This is a stalled peer deadline, not a pacing interval. Never keep old
     // audio queued behind a slow consumer for the socket's default five seconds.
     stream.set_timeouts(Duration::from_millis(500))?;
@@ -418,7 +418,7 @@ impl Playback {
 }
 
 pub fn client(
-    mut stream: HyperVStream,
+    mut stream: DemoStream,
     playback: Arc<Playback>,
     notify: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Session> {

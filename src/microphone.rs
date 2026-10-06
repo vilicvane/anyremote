@@ -6,9 +6,9 @@ use crate::{
     audio_codec::{Decoder, Encoder},
     audio_stream::{self, Playback},
     audio_wire::{self, Packet, Queue},
-    hyperv_socket::HyperVStream,
 };
 use anyhow::{Context, Result, ensure};
+use anyremote_probe::demo_transport::Stream as DemoStream;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -150,7 +150,7 @@ impl Control {
     }
 }
 pub struct Session {
-    socket: HyperVStream,
+    socket: DemoStream,
     stop: Arc<Event>,
     control: Option<Arc<Control>>,
     threads: Vec<JoinHandle<()>>,
@@ -197,7 +197,7 @@ impl Source {
     }
 }
 pub fn send(
-    mut stream: HyperVStream,
+    mut stream: DemoStream,
     control: Arc<Control>,
     source: Source,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -453,7 +453,7 @@ impl IngressGate {
 
 /// Server-selected ingress endpoint. None advertises unavailability; it never
 /// substitutes the server's speakers. The lease ends with the visual session.
-pub fn receive(mut stream: HyperVStream, endpoint: Option<String>) -> Result<Session> {
+pub fn receive(mut stream: DemoStream, endpoint: Option<String>) -> Result<Session> {
     stream.set_read_timeout(None)?;
     stream.set_timeouts(Duration::from_millis(500))?;
     stream.set_read_timeout(None)?;

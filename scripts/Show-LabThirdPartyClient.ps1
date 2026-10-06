@@ -13,6 +13,10 @@ if(-not $exe -or (Get-FileHash -LiteralPath $exe).Hash -cne $run.client_sha256){
 $out=Join-Path (Split-Path $Record) 'client'
 if(Test-Path $out){throw 'Client output exists; prepare a new demo run'}
 $args=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',($lab.token_file),'--out',$out,'--window-title',('AnyRemote - '+$run.title))
+if($run.network_record){
+ $network=Get-Content -LiteralPath $run.network_record -Raw|ConvertFrom-Json
+ $args=@('--connect',$network.connect,'--server-cert',$network.certificate,'--token-file',$lab.token_file,'--out',$out,'--window-title',('AnyRemote - '+$run.title))
+}
 if($run.content_scale_percent){$args+=@('--content-scale-percent',[string]$run.content_scale_percent)}
 if($Frameless){$args+='--frameless'}
 $args+=@('--max-fps',[string]$MaxFps)
