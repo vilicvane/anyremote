@@ -4,11 +4,15 @@
 客户端已接入系统 WebAuthn 通道；远端 APP 和浏览器不需要安装扩展。
 私钥由 Host 的认证器保管，AnyRemote 传递请求和认证结果。
 
-当前验收发现，Host 原生调用程序的签名信任会影响 1Password 是否出现在系统
+2026-10-07 已通过 1Password 的真实端到端验收：无扩展的远端 Edge 发起请求，
+经 AnyRemote QUIC 通道转发到 Host，由签名客户端调用系统认证器；用户确认
+创建、使用均成功，测试页签名验证通过。临时证书清理和 VM 会话恢复均已核验。
+正式客户端仍需采用可信代码签名部署。
+
+验收发现，Host 原生调用程序的签名信任会影响 1Password 是否出现在系统
 选择器中。2026-10-07 对同一个测试 EXE/DLL、同一普通用户 PowerShell、相同
 请求参数进行对照：签名受当前用户信任时显示 1Password，移除该信任后不再显示。
-临时证书已由用户终端确认移除。该结果验证了这台 Host 上的选择器行为；正式
-客户端仍需采用可信代码签名部署，并完成 1Password 创建和签名的端到端验收。
+临时证书已由用户终端确认移除。该对照验证了这台 Host 上的选择器行为。
 
 ## 签名客户端验收
 
@@ -32,7 +36,7 @@ PowerShell 打开；若终端被强制结束，重新运行同一命令并添加
 2026-10-07 已生成新版客户端的签名副本，并用实际 QUIC 会话验证原生及无扩展
 Edge 的能力、创建、签名请求往返。自动测试在调用 Host 认证器前明确拒绝请求，
 没有创建真实凭据。19:21 用户运行签名客户端后，确认 1Password 已出现在系统
-选择器中，但选择保存后出现 Windows Security 的保存失败提示，尚未通过真实验收。
+选择器中，但选择保存后出现 Windows Security 的保存失败提示，当时尚未通过真实验收。
 证据位于 `artifacts/passkey-signed-client-20261007/relay-validation`，签名记录为
 `signed/run.json`。本次还按原实验 manifest 恢复了 VM 停机遗留的会话接管注册及
 RDP 策略，再建立新会话；恢复证据为同目录的 `recovery-baseline.json`。
@@ -48,7 +52,7 @@ RDP 策略，再建立新会话；恢复证据为同目录的 `recovery-baseline
 随后本机 Edge 创建、使用均成功。19:44 同一只读公钥查询由 `NTE_NO_KEY` 变为
 `S_OK`，返回长度 104；没有输出或保存公钥内容。恢复前后的 API 状态和实际认证
 结果共同确认了 1Password 的用户验证密钥关联问题；该状态最初如何形成尚不清楚。
-没有重置 Hello、TPM 或修改长期信任，仍需完成恢复后的远端端到端验收。
+没有重置 Hello、TPM 或修改长期信任。
 19:32 签名验收期限结束，用户终端记录证书清理成功（新句柄匹配数 0，独立
 certutil 返回 `NTE_NOT_FOUND`）且 VM 会话恢复成功。
 
@@ -56,6 +60,15 @@ certutil 返回 `NTE_NOT_FOUND`）且 VM 会话恢复成功。
 `plugin-uv-operation-types.json`、`plugin-uv-key-state.json`、`plugin-uv-key-state-after.json` 和
 `signed/trust-lifecycle-*.json`。事件摘录只保留
 错误码、操作类型和时间，不记录认证请求、凭据或签名内容。
+
+19:50–19:51 用户通过恢复后的远端会话完成 1Password 创建、使用，并确认签名
+验证通过。客户端 trace 中请求 5（create）和 13（get）均完成原生调用，没有
+`system_native_error`；调用发生在 Host 控制台会话 6。用户关闭客户端后，生命周期
+记录显示 `deadline_expired=false`、`cleanup_confirmed=true`、`postcheck_count=0`、
+`postcheck_exit=NTE_NOT_FOUND`、`session_restored=true`，且客户端进程已退出。
+这是本机 1Password 系统提供器参与的远端端到端验收，不依赖浏览器扩展或外层
+RDP 认证重定向。测试凭据的创建和签名成功由用户实际页面结果确认；日志提供
+调用及清理的佐证。记录位于 `artifacts/passkey-signed-client-20261007/acceptance-retry`。
 
 ## 工作路径
 
