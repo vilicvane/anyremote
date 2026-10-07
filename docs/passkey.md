@@ -161,6 +161,38 @@ credProtect。因此上述单项变更均没有解决问题，正式客户端没
 选择器会展示它。当前进程为普通权限、非 AppContainer、非受限令牌，所属 Job
 也没有 UI 限制。未修改系统设置、提供器注册或证书信任。
 
+16:13 又将 v8、preferred resident key、不带 credProtect 合并进行对照，用户仍未看到
+1Password，随后取消。系统记录中，Edge 和这次原生请求的 attachment、resident key、
+UV、算法及扩展策略一致；两者均成功枚举已启用的 1Password。上述参数组合也没有
+解决选择器差异，不能把任一参数改动标记为修复。
+
+16:30 使用同一个 Rust DLL，在独立 EXE 和 PowerShell 7 进程内运行同一入口；
+两者使用相同的 v4 创建参数、preferred resident key、不带 credProtect，且认证线程
+均显式初始化 COM MTA。用户确认 PowerShell 中出现 1Password。第一次独立 EXE
+的窗口在用户观察前超时，因此该次没有人工结论；16:32 延长观察时间后重测，用户
+确认独立 EXE 仍未显示 1Password。两次有效观察均在控制台会话 6，用户随后取消，
+没有创建凭据。这将差异缩小到调用进程环境，尚不能单独归因为签名。
+
+系统事件将 PowerShell 识别为 `pwsh.exe` / Microsoft Corporation，而独立 EXE 的
+发布者为空，读取文件信息还出现 `NoImpersonateGetInfo / 0x80070005`。读取权限和
+签名身份仍需区分；PowerShell 仅作为诊断宿主，不是已接入的产品认证后端。
+
+16:36 将同一未签名 EXE/DLL 复制到系统服务可读的公共临时目录，并核对文件哈希。
+读取文件信息的 `0x80070005` 消失，但用户仍未看到 1Password，发布者仍为空。
+16:42 再给临时 EXE 添加仅用于本次诊断的自签名，未加入信任；签名校验返回不受信任，
+用户仍未看到 1Password。证书只包含代码签名用途，签名后已删除其私钥。这两项
+分别排除了目录读取错误，以及仅添加未经信任的签名便能解决问题的假设。
+
+随后用户授权了仅限当前用户、最长四分钟的临时证书信任对照。该对照没有进入
+认证阶段，不能计入提供器结果：PowerShell 导入/清理接口先出现 `UI is not allowed`；
+清理改用 Windows `certutil` 后，已确认测试证书和私钥均不存在。独立重试中，
+`certutil -user -addstore Root` 返回成功，但立即读取同一 SHA-1 返回 `NTE_NOT_FOUND`，
+注册表中也没有该证书，独立 SDK SignTool 验证仍为不受信任。交互式 PowerShell
+导入同一证书返回 `0x80092004`。这一证书导入异常尚未解释，未扩大到机器信任库，
+也未修改信任策略。相关日志为 `trust-diagnostic.json`、`trust-force-diagnostic.json`
+及 `caller-interactive-trusted-lifecycle.json`。后续须先获得有效的签名对照，才能判断
+是否需要受信任的调用程序签名；现阶段不能把签名要求当成已确认的根因。
+
 对照还发现一个独立的转发错误：Windows 的 `bPreferResidentKey` 优先于
 `bRequireResidentKey`，实际 Edge preferred 请求中两个标志都可以为 true。
 原转换顺序会把这种请求加强为 required，现已修正，并用六种标志组合验证优先级及
