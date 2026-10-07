@@ -27,6 +27,23 @@ function GuestState {
 '@
  & "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script $script.Replace('__ROOT__',$fixtureRecord.root.state_file).Replace('__CHILD__',$fixtureRecord.child.state_file).Replace('__HWND__',[string]$fixtureRecord.window.Hwnd)
 }
+function GuestPointer {
+ $script=@'
+Add-Type @"
+using System;using System.Runtime.InteropServices;
+public static class CaptureState {
+ [StructLayout(LayoutKind.Sequential)] struct Rect {public int L,T,R,B;}
+ [StructLayout(LayoutKind.Sequential)] struct Gui {public uint Size,Flags;public IntPtr Active,Focus,Capture,Menu,Move,Caret;public Rect Rect;}
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+ [DllImport("user32.dll",SetLastError=true)] static extern bool GetGUIThreadInfo(uint id,ref Gui info);
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+ public static object Read(long h,uint expected){uint pid;var tid=GetWindowThreadProcessId((IntPtr)h,out pid);if(pid!=expected)throw new Exception("Fixture identity changed");var g=new Gui{Size=(uint)Marshal.SizeOf<Gui>()};if(!GetGUIThreadInfo(tid,ref g))throw new System.ComponentModel.Win32Exception();return new{capture=g.Capture.ToInt64(),move=g.Move.ToInt64(),moving=(g.Flags&2)!=0,left=GetAsyncKeyState(1)&32768,control=GetAsyncKeyState(17)&32768};}
+}
+"@
+[CaptureState]::Read(__HWND__,__PID__)
+'@
+ & "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Elevated -Script $script.Replace('__HWND__',[string]$fixtureRecord.child.state.hwnd).Replace('__PID__',[string]$fixtureRecord.child.pid)
+}
 function ClickControl([long]$local,$rect,$guest,$surface){
  $s=State;$r=[IsolatedViewer]::ClientOn($viewer.Name,$local)
  $x=($rect[0]+$rect[2])/2-$guest.window.ClientX;$y=($rect[1]+$rect[3])/2-$guest.window.ClientY
@@ -68,10 +85,42 @@ try{
  $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x201,1,($x-bor($y-shl16)))
  $null=WaitState {param($s)$s.pointer_state.held}
  $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x200,1,(($x+60)-bor(($y+40)-shl16)))
- $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x202,0,(($x+60)-bor(($y+40)-shl16)))
+ # Leave the button down until a new geometry/frame has reached the client.
+ # An immediate UP used to miss the hide/focus-loss cancellation during dragging.
+ $s=WaitState {param($s)$s.pointer_state.held-and@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready-and($_.rect[0]-ne$before[0]-or$_.rect[1]-ne$before[1])}).Count-eq1}
+ $middle=@($s.surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0].rect
+ if(-not@([IsolatedViewer]::WindowsOn($viewer.Name,$viewer.Pid)|Where-Object Hwnd -eq $child).Count){throw 'Dragging carrier was hidden/recreated'}
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x200,1,(($x+35)-bor(($y+25)-shl16)))
+ $s=WaitState {param($s)$s.pointer_state.held-and@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready-and($_.rect[0]-ne$middle[0]-or$_.rect[1]-ne$middle[1])}).Count-eq1}
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x202,0,($x-bor($y-shl16)))
  $s=WaitState {param($s)-not$s.pointer_state.held-and@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready-and($_.rect[0]-ne$before[0]-or$_.rect[1]-ne$before[1])}).Count-eq1}
  $surface=@($s.surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0]
  Result 'admin-native-caption-drag' @{before=$before;after=$surface.rect;pointer=$s.pointer_state}
+ # A genuine focus-loss message must cancel the elevated native move loop and
+ # release its physical button, then permit another press on the same window.
+ $beforeCancel=$surface.rect
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x201,1,($x-bor($y-shl16)))
+ $null=WaitState {param($s)$s.pointer_state.held}
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x200,1,(($x+25)-bor(($y+20)-shl16)))
+ $null=WaitState {param($s)$s.pointer_state.held-and@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready-and($_.rect[0]-ne$beforeCancel[0]-or$_.rect[1]-ne$beforeCancel[1])}).Count-eq1}
+ # Read a report written by the fixture itself. Launching an interactive
+ # observer during the gesture can steal focus and cancel the very drag we test.
+ $reply=& "$PSScriptRoot/Invoke-LabVmRequest.ps1" -Action guestInvoke -Arguments @{script=("Get-Content '"+$fixtureRecord.child.state_file+"' -Raw")}
+ $captured=$reply.output|ConvertFrom-Json
+ $captured|ConvertTo-Json|Set-Content "$Out/capture-before-cancel.json"
+ if(-not$captured.left_down-or-not$captured.moving-or$captured.capture-ne$fixtureRecord.child.state.hwnd){throw 'Cancellation test did not reach the elevated native move loop'}
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x8,0,0)
+ $s=WaitState {param($s)-not$s.pointer_state.held-and$s.keyboard_state.synchronized}
+ $physical=GuestPointer
+ if($physical.left-or$physical.control-or$physical.capture-or$physical.moving){throw 'Cancelled elevated gesture left physical input/capture held'}
+ Result 'admin-drag-focus-loss-cancels-and-releases' @{pointer=$s.pointer_state;before=$captured;after=$physical}
+ $s=WaitState {param($s)@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready}).Count-eq1}
+ $surface=@($s.surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0]
+ $guest=GuestState;ClickControl $child $guest.child.edit $guest $surface
+ Key $child 0x11 0x1d $true;Key $child 0x41 0x1e $true;Key $child 0x41 0x1e $false;Key $child 0x11 0x1d $false
+ Key $child 0x5a 0x2c $true;Key $child 0x5a 0x2c $false
+ $guest=GuestState;if($guest.child.text-cne'z'){throw 'Elevated input did not recover after cancellation'}
+ Result 'admin-input-after-drag-cancellation' $guest.child
  # Close using the real native caption's pixels, not a privileged WM_CLOSE test hook.
  $r=[IsolatedViewer]::ClientOn($viewer.Name,$child)
  $null=[IsolatedViewer]::ClickOn($viewer.Name,$child,($r.Right-25*$surface.dpi/96),(16*$surface.dpi/96))

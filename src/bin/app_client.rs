@@ -3487,7 +3487,12 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
                     .iter()
                     .find(|c| c.ui.surface_id == Some(info.key.id))
                 {
-                    let _ = ShowWindow(child.hwnd, SW_HIDE);
+                    // A geometry revision does not end the native window's
+                    // lifetime. Keep its last pixels and capture while WGC
+                    // catches up; hiding here turns a drag into focus loss.
+                    if IsWindowVisible(child.hwnd).as_bool() {
+                        desired_order.push(child.hwnd);
+                    }
                     SendMessageW(child.hwnd, WM_APP_UPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
                 }
                 continue;
@@ -4230,6 +4235,15 @@ unsafe extern "system" fn window_proc(
                     && ui
                         .current()
                         .is_none_or(|frame| frame.identity() != identity)
+                    && !(ui.gesture.get().is_some()
+                        && identity.surface.is_some_and(|key| {
+                            ui.scene
+                                .lock()
+                                .unwrap()
+                                .roster
+                                .iter()
+                                .any(|info| info.key.id == key.id && info.enabled)
+                        }))
                 {
                     cancel_capture(hwnd, ui, false);
                 }

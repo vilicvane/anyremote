@@ -22,7 +22,7 @@ use clap::Parser;
 use serde_json::{Value, json};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT, WAIT_TIMEOUT},
         Graphics::{
             Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::ClientToScreen,
@@ -776,45 +776,11 @@ impl Target {
                 return Ok(());
             }
             let mut pid = 0;
-            let tid = GetWindowThreadProcessId(self.hwnd, Some(&mut pid));
+            GetWindowThreadProcessId(self.hwnd, Some(&mut pid));
             if pid != self.pid {
                 return Ok(());
             }
-            let mut info = GUITHREADINFO {
-                cbSize: size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            GetGUIThreadInfo(tid, &mut info)
-                .context("query owned capture before pointer cancellation")?;
-            if info.hwndCapture.0.is_null() || !self.owns(info.hwndCapture) {
-                return Ok(());
-            }
-            let capture = info.hwndCapture;
-            let mut capture_pid = 0;
-            GetWindowThreadProcessId(capture, Some(&mut capture_pid));
-            ensure!(
-                capture_pid == self.pid,
-                "capture owner is outside the selected process; cancellation deferred"
-            );
-            let mut result = 0;
-            ensure!(
-                SendMessageTimeoutW(
-                    capture,
-                    WM_CANCELMODE,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    100,
-                    Some(&mut result)
-                )
-                .0 != 0,
-                "owned control did not acknowledge WM_CANCELMODE within 100 ms; release deferred"
-            );
-            GetGUIThreadInfo(tid, &mut info).context("verify native capture cancellation")?;
-            ensure!(
-                info.hwndCapture != capture,
-                "control retained capture after WM_CANCELMODE; generic cancellation is unsupported"
-            );
+            privileged_input::cancel_capture(self.hwnd, self.pid)?;
         }
         Ok(())
     }
@@ -2015,7 +1981,9 @@ impl Host {
     }
     fn pointer_snapshot(&mut self) -> remote_wire::PointerState {
         let origin = self
-            .target
+            .input_target
+            .as_ref()
+            .unwrap_or(&self.target)
             .client_geometry()
             .map(|(p, _, _)| [p.x, p.y])
             .unwrap_or([0, 0]);
@@ -2035,7 +2003,13 @@ impl Host {
                 .is_ok()
             } && gui.flags.contains(GUI_INMOVESIZE)
                 && gui.hwndMoveSize == self.input_target.as_ref().unwrap_or(&self.target).hwnd;
-            if native_loop && self.pointer.state.bits() == remote_wire::MouseButton::Left.bit() {
+            // Only the root carrier hands native move/size to the client.
+            // Auxiliary carriers follow the remote window while retaining the
+            // same press across capture geometry revisions.
+            if self.active_surface.is_none()
+                && native_loop
+                && self.pointer.state.bits() == remote_wire::MouseButton::Left.bit()
+            {
                 if g.hit == HTCAPTION as i32 || (g.hit == HTCLIENT as i32 && origin != g.origin) {
                     g.system_hit = Some(HTCAPTION as i32);
                 } else if (HTLEFT as i32..=HTBOTTOMRIGHT as i32).contains(&g.hit) {
@@ -3038,26 +3012,19 @@ impl Host {
                     let input_target = self.input_target.as_ref().unwrap_or(&self.target);
                     let (p, _, _) = input_target.client_geometry()?;
                     let anchor = [p.x + x as i32, p.y + y as i32];
-                    let mut hit = HTCLIENT as usize;
-                    unsafe {
-                        SendMessageTimeoutW(
-                            input_target.hwnd,
-                            WM_NCHITTEST,
-                            WPARAM(0),
-                            LPARAM(
-                                ((anchor[0] as u16 as u32) | ((anchor[1] as u16 as u32) << 16))
-                                    as isize,
-                            ),
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                            100,
-                            Some(&mut hit),
-                        );
-                    }
+                    let hit = privileged_input::hit_test(
+                        input_target.hwnd,
+                        input_target.pid,
+                        POINT {
+                            x: anchor[0],
+                            y: anchor[1],
+                        },
+                    )?;
                     Some(pointer_gesture::Gesture {
                         id: gesture_id,
                         anchor,
                         origin: [p.x, p.y],
-                        hit: hit as i32,
+                        hit,
                         system_hit: None,
                     })
                 } else {

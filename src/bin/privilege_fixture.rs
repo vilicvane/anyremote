@@ -45,6 +45,7 @@ struct State {
     out: PathBuf,
     high: bool,
     commits: u64,
+    moving: bool,
     version: u64,
     font: HFONT,
 }
@@ -63,7 +64,7 @@ unsafe fn publish(s: &mut State) -> Result<()> {
         let mut button = RECT::default();
         GetWindowRect(s.button, &mut button)?;
         s.version += 1;
-        let report = serde_json::json!({"pid":std::process::id(),"integrity":privileged_input::integrity(GetCurrentProcess())?,"hwnd":s.hwnd.0 as usize,"owner":s.owner.0 as usize,"visible":IsWindowVisible(s.hwnd).as_bool(),"enabled":IsWindowEnabled(s.hwnd).as_bool(),"dpi":GetDpiForWindow(s.hwnd),"text":String::from_utf16_lossy(&text[..n]),"commits":s.commits,"version":s.version,"edit":[edit.left,edit.top,edit.right,edit.bottom],"button":[button.left,button.top,button.right,button.bottom]});
+        let report = serde_json::json!({"pid":std::process::id(),"integrity":privileged_input::integrity(GetCurrentProcess())?,"hwnd":s.hwnd.0 as usize,"owner":s.owner.0 as usize,"visible":IsWindowVisible(s.hwnd).as_bool(),"enabled":IsWindowEnabled(s.hwnd).as_bool(),"dpi":GetDpiForWindow(s.hwnd),"text":String::from_utf16_lossy(&text[..n]),"commits":s.commits,"version":s.version,"edit":[edit.left,edit.top,edit.right,edit.bottom],"button":[button.left,button.top,button.right,button.bottom],"moving":s.moving,"capture":GetCapture().0 as usize,"left_down":GetAsyncKeyState(1)<0});
         let pending = s.out.with_extension("pending");
         std::fs::write(&pending, serde_json::to_vec_pretty(&report)?)?;
         MoveFileExW(
@@ -143,6 +144,17 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         let s = &mut *ptr;
         match msg {
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                s.moving = msg == WM_ENTERSIZEMOVE;
+                let result = DefWindowProcW(hwnd, msg, wp, lp);
+                let _ = publish(s);
+                result
+            }
+            WM_MOVING | WM_SIZING => {
+                let result = DefWindowProcW(hwnd, msg, wp, lp);
+                let _ = publish(s);
+                result
+            }
             WM_SIZE => {
                 layout(s);
                 LRESULT(0)
@@ -272,6 +284,7 @@ fn run(a: Args) -> Result<()> {
             out: a.state_file,
             high,
             commits: 0,
+            moving: false,
             version: 0,
             font: HFONT::default(),
         });

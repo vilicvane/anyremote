@@ -11,6 +11,7 @@
 - 助手独立记录已注入的 DOWN。连接断开或普通输入进程退出时，只释放自己持有的键和按钮。不属于本连接的 UP、窗口范围外的 DOWN/指针移动会被拒绝。请求超时或应答不确定时关闭管道，不重试可能已经注入的输入。
 - 高权限观察器把窗口生命周期和几何变更通知给普通主进程。通知使用 WinEvent、内核事件和管道，没有定时扫描窗口或固定输入等待间隔。2 秒管道请求期限只负责故障退出；空闲连接等待事件。
 - 客户端退出后的实验会话恢复流程会等待助手退出，并检查 `pending_releases == 0`。
+- 窗口命中测试和取消捕获也通过助手执行，只提供 `HitTest` / `CancelCapture` 两种操作，不代理任意窗口消息。每次重新校验会话、目标进程和 APP 归属；取消操作还要求助手持有鼠标按键。100 ms 是无响应窗口的调用期限，不是输入等待间隔。
 
 发现窗口时改为沿 `GetWindow(GW_OWNER)` 的明确 owner 链查找。旧的 `GA_ROOTOWNER` 会沿 `GetParent` 返回的链查找；对于具有 owner 的 `WS_OVERLAPPED` 窗口，可能停在辅助窗口自身。这是本次测试最初未发现跨进程弹窗的直接原因。参见 [GetAncestor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getancestor) 和 [GetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getparent) 的定义。
 
@@ -56,3 +57,13 @@ $env:ANYREMOTE_LAB_CONFIG = Join-Path $PWD 'artifacts/appsandbox-migration/lab-c
 - 没有 owner 关系、也不属于已选进程的新进程窗口不会自动加入，以免误接管无关 APP。需要明确授权关联的场景仍需补关联协议。
 - 本轮验证了原始按键和 Unicode 提交；高权限 APP 内的 TSF 组合态、字体/光标辅助信息尚未完成同等覆盖。
 - 助手由实验 VM 的高权限任务启动。正式产品仍需把它接入受保护的安装、启动、恢复和升级机制。当前实现能处理普通输入进程崩溃；助手自身被强制终止后的未确认输入恢复尚未实现。
+
+## 2026-10-07：管理员窗口拖动回归
+
+用户实测暴露了先前立即发送 DOWN/MOVE/UP 的用例没有覆盖的路径。持续拖动产生新几何版本时，客户端曾隐藏等待新帧的辅助窗口，并把旧图像版本的按下状态取消；取消消息由 Medium host 直接发给 High 窗口，被 UIPI 拒绝，造成鼠标状态无法结束。普通权限和 High 对同一测试 HWND 分别调用 `WM_CANCELMODE`、`WM_NCHITTEST`，前者均返回错误 5，后者均成功。
+
+修复后，同一生命周期的辅助窗口在几何更新期间保留显示和已有拖动；新点击仍要求有效的新画面。辅助窗口继续由远端处理移动，主窗口才会触发本地原生拖动接管。命中测试失败会明确报错，避免误当成客户区。
+
+回归脚本在按住鼠标的情况下等待两次独立的几何和图像更新，再松开；另一路在原生移动循环中触发客户端失焦，检查远端捕获、鼠标和修饰键释放，并继续输入。测试窗口通过原生窗口消息记录 `moving`、`capture` 和 `left_down`，管理通道只读取记录，避免启动交互式观察进程改变焦点。取消后的实际按键状态另行检查。以上 8 项客户端回归均通过。
+
+证据目录：`artifacts/privileged-windows-reopen-20261007/`。`message-integrity-probe.json` 记录权限差异，`validation-instrumented/` 记录完整客户端回归。

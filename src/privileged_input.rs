@@ -38,8 +38,26 @@ pub enum Event {
 #[serde(deny_unknown_fields)]
 struct Request {
     sequence: u64,
-    events: Vec<Event>,
-    observe: bool,
+    action: Action,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Input {
+        events: Vec<Event>,
+    },
+    Observe,
+    Window {
+        hwnd: usize,
+        pid: u32,
+        operation: WindowOperation,
+    },
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WindowOperation {
+    HitTest { x: i32, y: i32 },
+    CancelCapture,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +66,7 @@ struct Reply {
     inserted: u32,
     error: Option<String>,
     windows: Vec<(usize, u64, u64)>,
+    value: Option<i32>,
 }
 
 pub struct Handle(pub HANDLE);
@@ -132,23 +151,19 @@ struct Client {
     changed: Arc<Handle>,
 }
 impl Client {
-    fn exchange(&mut self, events: Vec<Event>, observe: bool) -> Result<Reply> {
+    fn exchange(&mut self, action: Action) -> Result<Reply> {
         self.sequence += 1;
         let sequence = self.sequence;
-        let maximum = events.len() as u32;
+        let maximum = match &action {
+            Action::Input { events } => events.len() as u32,
+            _ => 0,
+        };
         let result = (|| -> Result<Reply> {
             let pipe = self
                 .pipe
                 .as_ref()
                 .context("privileged input connection is closed")?;
-            pipe.write_message_timeout(
-                &serde_json::to_vec(&Request {
-                    sequence,
-                    events,
-                    observe,
-                })?,
-                2000,
-            )?;
+            pipe.write_message_timeout(&serde_json::to_vec(&Request { sequence, action })?, 2000)?;
             let reply: Reply = serde_json::from_slice(&pipe.read_message_timeout(2000)?)?;
             ensure!(
                 reply.sequence == sequence
@@ -263,7 +278,7 @@ pub fn observe(
                 wake.notify(crate::host_events::CLOSED);
                 break;
             }
-            let result = client.lock().unwrap().exchange(vec![], true);
+            let result = client.lock().unwrap().exchange(Action::Observe);
             match result {
                 Ok(reply) => {
                     let mut book = book.lock().unwrap();
@@ -334,7 +349,7 @@ pub unsafe fn send_input(inputs: &[INPUT], cb: i32) -> u32 {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let reply = client.lock().unwrap().exchange(events, false)?;
+        let reply = client.lock().unwrap().exchange(Action::Input { events })?;
         *ERROR.lock().unwrap() = reply.error;
         Ok(reply.inserted)
     })();
@@ -343,6 +358,110 @@ pub unsafe fn send_input(inputs: &[INPUT], cb: i32) -> u32 {
         Err(e) => {
             *ERROR.lock().unwrap() = Some(format!("{e:#}"));
             0
+        }
+    }
+}
+// Only these two window operations cross the privilege boundary. There is no
+// arbitrary message proxy; the helper revalidates the APP family for each call.
+pub fn hit_test(hwnd: HWND, pid: u32, point: POINT) -> Result<i32> {
+    window_operation(
+        hwnd,
+        pid,
+        WindowOperation::HitTest {
+            x: point.x,
+            y: point.y,
+        },
+    )
+}
+pub fn cancel_capture(hwnd: HWND, pid: u32) -> Result<()> {
+    window_operation(hwnd, pid, WindowOperation::CancelCapture).map(|_| ())
+}
+fn window_operation(hwnd: HWND, pid: u32, operation: WindowOperation) -> Result<i32> {
+    let Some(client) = CLIENT.get() else {
+        return native_window_operation(hwnd, pid, operation);
+    };
+    let reply = client.lock().unwrap().exchange(Action::Window {
+        hwnd: hwnd.0 as usize,
+        pid,
+        operation,
+    })?;
+    if let Some(error) = reply.error {
+        anyhow::bail!("window helper: {error}");
+    }
+    reply.value.context("window helper omitted its result")
+}
+fn window_message(hwnd: HWND, message: u32, param: LPARAM) -> Result<i32> {
+    let mut result = 0;
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        if SendMessageTimeoutW(
+            hwnd,
+            message,
+            WPARAM(0),
+            param,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            100,
+            Some(&mut result),
+        )
+        .0 == 0
+        {
+            return Err(std::io::Error::last_os_error()).context(format!(
+                "window message 0x{message:x} failed or exceeded its 100 ms deadline"
+            ));
+        }
+    }
+    Ok(result as i32)
+}
+fn native_window_operation(hwnd: HWND, pid: u32, operation: WindowOperation) -> Result<i32> {
+    let mut actual = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut actual)) };
+    ensure!(
+        tid != 0 && actual == pid,
+        "window operation target identity changed"
+    );
+    match operation {
+        WindowOperation::HitTest { x, y } => {
+            ensure!(
+                i16::try_from(x).is_ok() && i16::try_from(y).is_ok(),
+                "hit-test point exceeds native coordinates"
+            );
+            window_message(
+                hwnd,
+                WM_NCHITTEST,
+                LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize),
+            )
+        }
+        WindowOperation::CancelCapture => {
+            let mut gui = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                GetGUIThreadInfo(tid, &mut gui)?;
+            }
+            let capture = gui.hwndCapture;
+            if capture.0.is_null()
+                || !(capture == hwnd || unsafe { IsChild(hwnd, capture).as_bool() })
+            {
+                return Ok(0);
+            }
+            let mut capture_pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(capture, Some(&mut capture_pid));
+            }
+            ensure!(
+                capture_pid == pid,
+                "capture owner is outside the selected process"
+            );
+            window_message(capture, WM_CANCELMODE, LPARAM(0))?;
+            unsafe {
+                GetGUIThreadInfo(tid, &mut gui)?;
+            }
+            ensure!(
+                gui.hwndCapture != capture,
+                "control retained capture after WM_CANCELMODE"
+            );
+            Ok(0)
         }
     }
 }
@@ -617,12 +736,14 @@ pub fn serve(path: &str, client_pid: u32, root: HWND, root_pid: u32) -> Result<s
             let request: Request = serde_json::from_slice(&bytes)?;
             ensure!(
                 request.sequence == sequence + 1
-                    && request.observe == request.events.is_empty()
-                    && request.events.len() <= 512,
+                    && match &request.action {
+                        Action::Input { events } => !events.is_empty() && events.len() <= 512,
+                        _ => true,
+                    },
                 "invalid helper request order or size"
             );
             sequence = request.sequence;
-            if request.observe {
+            if matches!(request.action, Action::Observe) {
                 let snapshot = revisions.lock().unwrap().snapshot();
                 let mut next = BTreeMap::new();
                 for (hwnd, life, geometry) in snapshot {
@@ -652,12 +773,14 @@ pub fn serve(path: &str, client_pid: u32, root: HWND, root_pid: u32) -> Result<s
                         inserted: 0,
                         error: None,
                         windows,
+                        value: None,
                     })?,
                     2000,
                 )?;
                 continue;
             }
             let mut inserted = 0;
+            let mut value = None;
             let applied = (|| -> Result<()> {
                 default_desktop()?;
                 ensure!(
@@ -678,13 +801,39 @@ pub fn serve(path: &str, client_pid: u32, root: HWND, root_pid: u32) -> Result<s
                     watch.health().load(std::sync::atomic::Ordering::Acquire),
                     "desktop watcher stopped"
                 );
+                if let Action::Window {
+                    hwnd,
+                    pid,
+                    operation,
+                } = request.action
+                {
+                    let target = HWND(hwnd as *mut _);
+                    same_session(pid)?;
+                    let pinned = process(pid)?;
+                    ensure!(
+                        unsafe { WaitForSingleObject(pinned.0, 0) } == WAIT_TIMEOUT
+                            && family(target, root, root_pid),
+                        "window operation is outside the selected APP"
+                    );
+                    if matches!(operation, WindowOperation::CancelCapture) {
+                        ensure!(
+                            lease.held.keys().any(|k| *k >= 0xf0000000),
+                            "capture cancellation requires an owned pointer press"
+                        );
+                    }
+                    value = Some(native_window_operation(target, pid, operation)?);
+                    return Ok(());
+                }
+                let Action::Input { events } = &request.action else {
+                    unreachable!()
+                };
                 let mut proposed = lease.clone();
                 let keyboard_allowed = family(unsafe { GetForegroundWindow() }, root, root_pid);
                 let mut point = POINT::default();
                 unsafe {
                     GetCursorPos(&mut point)?;
                 }
-                for &event in &request.events {
+                for &event in events {
                     if let Event::Mouse {
                         x,
                         y,
@@ -716,9 +865,9 @@ pub fn serve(path: &str, client_pid: u32, root: HWND, root_pid: u32) -> Result<s
                     }
                     proposed.record(event);
                 }
-                let native: Vec<_> = request.events.iter().map(|e| e.native()).collect();
+                let native: Vec<_> = events.iter().map(|e| e.native()).collect();
                 inserted = unsafe { SendInput(&native, size_of::<INPUT>() as i32) };
-                for &event in request.events.iter().take(inserted as usize) {
+                for &event in events.iter().take(inserted as usize) {
                     lease.record(event)
                 }
                 accepted += u64::from(inserted);
@@ -738,6 +887,7 @@ pub fn serve(path: &str, client_pid: u32, root: HWND, root_pid: u32) -> Result<s
                     inserted,
                     error: applied.err().map(|e| format!("{e:#}")),
                     windows: vec![],
+                    value,
                 })?,
                 2000,
             )?;
