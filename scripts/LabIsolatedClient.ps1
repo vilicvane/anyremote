@@ -41,6 +41,25 @@ public sealed class IsolatedViewer:IDisposable {
  static void Click(long hwnd,int x,int y){long pt=(long)((uint)(ushort)x|((uint)(ushort)y<<16));Send(hwnd,0x200,0,pt);Send(hwnd,0x201,1,pt);Send(hwnd,0x202,0,pt);}
  static T On<T>(string name,Func<T> action){if(!name.StartsWith("AnyRemoteValidation-"))throw new ArgumentException("Isolated test desktop required");T result=default(T);Exception error=null;var thread=new System.Threading.Thread(()=>{var d=OpenDesktopW(name,0,false,0x10000000);try{if(d==IntPtr.Zero||!SetThreadDesktop(d))throw new Win32Exception();SetThreadDpiAwarenessContext(new IntPtr(-4));result=action();}catch(Exception e){error=e;}finally{if(d!=IntPtr.Zero)CloseDesktop(d);}});thread.Start();thread.Join();if(error!=null)throw error;return result;}
  public static long SendOn(string name,long h,uint m,ulong w,long l)=>On(name,()=>Send(h,m,w,l));
+ [DllImport("dwmapi.dll")] static extern int DwmFlush();
+ [StructLayout(LayoutKind.Sequential)] struct Monitor {public int Size;public Rect Bounds,Work;public uint Flags;}
+ [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h,uint flags);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr m,ref Monitor info);
+ public static Rect WorkOn(string name,long h)=>On(name,()=>{var m=new Monitor{Size=Marshal.SizeOf<Monitor>()};if(!GetMonitorInfoW(MonitorFromWindow((IntPtr)h,2),ref m))throw new Win32Exception();return m.Work;});
+ public sealed class MotionSample {public double Milliseconds;public Rect Bounds;}
+ public static MotionSample[] MotionOn(string name,uint pid,long h,int x,int y,int frames)=>On(name,()=>{
+  uint actual;GetWindowThreadProcessId((IntPtr)h,out actual);if(actual!=pid||frames<1||frames>600)throw new ArgumentException("Invalid isolated motion target");
+  Rect first;if(!GetWindowRect((IntPtr)h,out first))throw new Win32Exception();
+  var samples=new System.Collections.Generic.List<MotionSample>();var time=System.Diagnostics.Stopwatch.StartNew();
+  for(int i=1;i<=frames;i++){
+   Rect current;GetWindowRect((IntPtr)h,out current);
+   int px=first.Left+x+i*2-current.Left,py=first.Top+y+i/2-current.Top;
+   Send(h,0x200,1,(long)((uint)(ushort)px|((uint)(ushort)py<<16)));
+   if(DwmFlush()<0)throw new Exception("DWM refresh wait failed");
+   GetWindowRect((IntPtr)h,out current);samples.Add(new MotionSample{Milliseconds=time.Elapsed.TotalMilliseconds,Bounds=current});
+  }
+  return samples.ToArray();
+ });
  public sealed class VisibleWindow {public long Hwnd,Owner;public string Title;public Rect Bounds,Client;}
  public static VisibleWindow[] WindowsOn(string name,uint pid)=>On(name,()=>{
   var d=OpenDesktopW(name,0,false,0x0041);if(d==IntPtr.Zero)throw new Win32Exception();

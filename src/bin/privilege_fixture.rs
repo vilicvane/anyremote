@@ -28,6 +28,8 @@ const EXIT: u32 = WM_APP + 52;
 const PUBLISH: u32 = WM_APP + 53;
 #[derive(Parser)]
 struct Args {
+    #[arg(long, requires = "root")]
+    medium_child: bool,
     #[arg(long)]
     root: Option<usize>,
     #[arg(long)]
@@ -251,7 +253,7 @@ fn run(a: Args) -> Result<()> {
         let high = a.root.is_some();
         let level = privileged_input::integrity(GetCurrentProcess())?;
         ensure!(
-            if high {
+            if high && !a.medium_child {
                 level >= 0x3000
             } else {
                 level == 0x2000
@@ -288,7 +290,9 @@ fn run(a: Args) -> Result<()> {
             version: 0,
             font: HFONT::default(),
         });
-        let title = if high {
+        let title = if a.medium_child {
+            w!("Medium helper - commits 0")
+        } else if high {
             w!("Administrator helper - commits 0")
         } else {
             w!("Ordinary APP - Medium integrity")
@@ -308,7 +312,9 @@ fn run(a: Args) -> Result<()> {
             Some((&mut *state as *mut State).cast()),
         )?;
         state.hwnd = hwnd;
-        let label = if high {
+        let label = if a.medium_child {
+            w!("Comparison window (Medium integrity). Type here and click Commit.")
+        } else if high {
             w!(
                 "Administrator window (High integrity).\nType here and click Commit; close to return to the ordinary APP."
             )

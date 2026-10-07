@@ -189,6 +189,7 @@ impl Surfaces {
                                 no_activate,
                                 focused: false,
                                 ready: false,
+                                maximized: false,
                             },
                             geometry,
                             capture,
@@ -204,7 +205,12 @@ impl Surfaces {
                 }
             };
             let entry = self.entries.get_mut(&id).unwrap();
-            if entry.geometry.changed(&native, revision) {
+            if entry.geometry.native_revision == revision
+                && entry.geometry.native.same_surface(&native)
+            {
+                // Placement metadata moves independently of the capture epoch.
+                entry.geometry.native = native.clone();
+            } else if entry.geometry.changed(&native, revision) {
                 entry.info.key.generation += 1;
                 entry.revision.store(revision, Ordering::Release);
                 entry.geometry =
@@ -236,6 +242,7 @@ impl Surfaces {
             entry.info.title = String::from_utf16_lossy(&title[..length]);
             entry.info.enabled = unsafe { IsWindowEnabled(hwnd).as_bool() };
             entry.info.focused = fg == hwnd;
+            entry.info.maximized = unsafe { IsZoomed(hwnd).as_bool() };
             entry.info.no_activate = no_activate;
             entry.no_activate = no_activate;
             order.push(id);

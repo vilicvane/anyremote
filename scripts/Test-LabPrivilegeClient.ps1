@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param([Parameter(Mandatory)][string]$Record,[Parameter(Mandatory)][string]$Fixture,[Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$Record,[Parameter(Mandatory)][string]$Fixture,[Parameter(Mandatory)][string]$Out,[switch]$Baseline)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/LabEnvironment.ps1"
 . "$PSScriptRoot/LabNetworkArguments.ps1"
@@ -63,7 +63,7 @@ try{
  $root=[IsolatedViewer]::Find($viewer.Name,$viewer.Pid)
  $guest=GuestState
  $initialCommits=$guest.child.commits
- if($guest.root.integrity-ne8192-or$guest.child.integrity-ne12288-or$run.host.ready.session.process_token.integrity.rid-ne8192){throw 'Expected Medium APP/host and High owned child'}
+ if($guest.root.integrity-ne8192-or$guest.child.integrity-ne$fixtureRecord.child.state.integrity-or$guest.child.integrity-notin@(8192,12288)-or$run.host.ready.session.process_token.integrity.rid-ne8192){throw 'Unexpected fixture integrity'}
  Result 'mixed-integrity-processes' @{root=$guest.root;child=$guest.child;host=$run.host.ready.session.process_token}
  ClickControl $root $guest.root.button $guest $null
  $s=WaitState {param($s)@($s.surfaces|Where-Object {$_.pid-eq$fixtureRecord.child.pid-and$_.ready}).Count-eq1-and-not$s.window.enabled}
@@ -80,6 +80,49 @@ try{
  $guest=GuestState
  if($guest.child.text-cne'abc'-or$guest.child.commits-ne($initialCommits+1)){throw ('High APP did not receive text/button: '+($guest.child|ConvertTo-Json -Compress))}
  Result 'raw-keys-and-click-reach-high-process' $guest.child
+ # A real stream of moves, paced by DWM refresh rather than waiting for a new
+ # remote image after every step. Record carrier movement before sending UP.
+ $surface=@((State).surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0]
+ $generation=$surface.key.generation
+ $x=[int](150*$surface.dpi/96);$y=[int](16*$surface.dpi/96)
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x201,1,($x-bor($y-shl16)))
+ $null=WaitState {param($s)$s.pointer_state.held}
+ $samples=[IsolatedViewer]::MotionOn($viewer.Name,$viewer.Pid,$child,$x,$y,180)
+ $samples|ConvertTo-Json -Depth 5|Set-Content "$Out/continuous-motion.json"
+ $during=State
+ $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x202,0,($x-bor($y-shl16)))
+ $s=WaitState {param($s)-not$s.pointer_state.held-and@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready}).Count-eq1}
+ $surface=@($s.surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0]
+ $positions=@($samples|ForEach-Object {"$($_.Bounds.Left),$($_.Bounds.Top)"}|Select-Object -Unique).Count
+ $lastChange=0.0;$longest=0.0;$previous=''
+ foreach($sample in $samples){$pos="$($sample.Bounds.Left),$($sample.Bounds.Top)";if($pos-ne$previous){$longest=[Math]::Max($longest,$sample.Milliseconds-$lastChange);$lastChange=$sample.Milliseconds;$previous=$pos}}
+ $longest=[Math]::Max($longest,$samples[-1].Milliseconds-$lastChange)
+ $measurement=@{positions_while_moving=$positions;duration_ms=$samples[-1].Milliseconds;longest_stationary_ms=$longest;before_generation=$generation;after_generation=$surface.key.generation;held_before_up=$during.pointer_state.held;integrity=$guest.child.integrity}
+ $measurement|ConvertTo-Json|Set-Content "$Out/motion-summary.json"
+ if(-not$Baseline-and($positions-lt20-or$longest-gt300-or$surface.key.generation-ne$generation-or-not$during.pointer_state.held)){throw ('Continuous movement failed: '+($measurement|ConvertTo-Json -Compress))}
+ Result $(if($Baseline){'baseline-motion-measurement'}else{'continuous-caption-motion'}) $measurement
+ if(-not$Baseline){
+  $normal=$surface.rect
+  $normalClient=[IsolatedViewer]::ClientOn($viewer.Name,$child)
+  foreach($iteration in 1..2){
+   $r=[IsolatedViewer]::ClientOn($viewer.Name,$child)
+   $scale=$r.Right/($surface.rect[2]-$surface.rect[0])
+   $null=[IsolatedViewer]::ClickOn($viewer.Name,$child,($r.Right-70*$surface.dpi/96*$scale),(16*$surface.dpi/96*$scale))
+   $s=WaitState {param($s)@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready-and$_.maximized}).Count-eq1}
+   $surface=@($s.surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0]
+   $work=[IsolatedViewer]::WorkOn($viewer.Name,$root)
+   $null=WaitState {param($s)$b=(@([IsolatedViewer]::WindowsOn($viewer.Name,$viewer.Pid)|Where-Object Hwnd -eq $child))[0].Bounds;$b.Left-ge$work.Left-and$b.Top-eq$work.Top-and$b.Right-le$work.Right-and$b.Bottom-le$work.Bottom-and($b.Right-$b.Left)-gt1000}
+   $bounds=(@([IsolatedViewer]::WindowsOn($viewer.Name,$viewer.Pid)|Where-Object Hwnd -eq $child))[0].Bounds
+   Result "maximize-contained-$iteration" @{work=$work;carrier=$bounds;surface=$surface}
+   $r=[IsolatedViewer]::ClientOn($viewer.Name,$child);$scale=$r.Right/($surface.rect[2]-$surface.rect[0])
+   $null=[IsolatedViewer]::ClickOn($viewer.Name,$child,($r.Right-70*$surface.dpi/96*$scale),(16*$surface.dpi/96*$scale))
+   $s=WaitState {param($s)@($s.surfaces|Where-Object{$_.pid-eq$fixtureRecord.child.pid-and$_.ready-and-not$_.maximized}).Count-eq1}
+   $surface=@($s.surfaces|Where-Object pid -eq $fixtureRecord.child.pid)[0]
+   if(($surface.rect-join',')-ne($normal-join',')){throw 'Restore did not preserve normal window placement'}
+   $null=WaitState {param($s)$r=[IsolatedViewer]::ClientOn($viewer.Name,$child);$r.Right-eq$normalClient.Right-and$r.Bottom-eq$normalClient.Bottom}
+   Result "restore-placement-$iteration" $surface
+  }
+ }
  $before=$surface.rect
  $x=[int](150*$surface.dpi/96);$y=[int](16*$surface.dpi/96)
  $null=[IsolatedViewer]::SendOn($viewer.Name,$child,0x201,1,($x-bor($y-shl16)))

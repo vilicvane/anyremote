@@ -50,6 +50,7 @@ pub const IME: u32 = 64;
 #[derive(Default)]
 pub struct WindowRevisions {
     entries: HashMap<usize, (u64, u64)>,
+    shapes: HashMap<usize, WindowShape>,
     clock: u64,
     base: u64,
 }
@@ -76,6 +77,7 @@ impl WindowRevisions {
         self.clock += 1;
         if self.entries.len() >= 4096 && !self.entries.contains_key(&hwnd) {
             self.entries.clear();
+            self.shapes.clear();
             self.base = self.clock;
         }
         let entry = self.entries.entry(hwnd).or_insert((self.base, self.base));
@@ -83,6 +85,66 @@ impl WindowRevisions {
             entry.0 = self.clock;
         }
         entry.1 = self.clock;
+    }
+    fn location(&mut self, hwnd: usize, shape: Option<WindowShape>) {
+        // LOCATIONCHANGE includes translation. Pixels are window-relative: a
+        // move must not retire WGC or invalidate an otherwise current image.
+        // Sample at the event boundary so a resize away and back still advances
+        // the image revision, even if the main loop observes only the final size.
+        if let Some(shape) = shape {
+            if self.shapes.insert(hwnd, shape) == Some(shape) {
+                return;
+            }
+        } else {
+            self.shapes.remove(&hwnd);
+        }
+        self.record(hwnd, false);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowShape([i32; 11]);
+impl WindowShape {
+    fn read(hwnd: HWND) -> Option<Self> {
+        use windows::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::{
+                Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+                Gdi::ClientToScreen,
+            },
+            UI::HiDpi::GetDpiForWindow,
+        };
+        unsafe {
+            let mut window = RECT::default();
+            let mut client = RECT::default();
+            let mut image = RECT::default();
+            let mut origin = POINT::default();
+            GetWindowRect(hwnd, &mut window).ok()?;
+            GetClientRect(hwnd, &mut client).ok()?;
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return None;
+            }
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut image as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .ok()?;
+            Some(Self([
+                window.right - window.left,
+                window.bottom - window.top,
+                client.right - client.left,
+                client.bottom - client.top,
+                origin.x - window.left,
+                origin.y - window.top,
+                image.left - window.left,
+                image.top - window.top,
+                image.right - image.left,
+                image.bottom - image.top,
+                GetDpiForWindow(hwnd) as i32,
+            ]))
+        }
     }
 }
 
@@ -241,10 +303,20 @@ unsafe extern "system" fn win_event(
     {
         WATCH_WINDOWS.with(|slot| {
             if let Some(book) = slot.borrow().as_ref() {
-                book.lock().unwrap().record(
-                    hwnd.0 as usize,
-                    matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY),
-                );
+                let mut book = book.lock().unwrap();
+                if event == EVENT_OBJECT_LOCATIONCHANGE {
+                    book.location(hwnd.0 as usize, WindowShape::read(hwnd));
+                } else {
+                    book.record(
+                        hwnd.0 as usize,
+                        matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY),
+                    );
+                    if let Some(shape) = WindowShape::read(hwnd) {
+                        book.shapes.insert(hwnd.0 as usize, shape);
+                    } else {
+                        book.shapes.remove(&(hwnd.0 as usize));
+                    }
+                }
             }
         });
     }
@@ -565,6 +637,26 @@ impl Drop for DesktopWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translation_retains_pixels_but_resize_aba_advances_revision() {
+        let mut book = WindowRevisions::default();
+        let a = WindowShape([100; 11]);
+        let mut b = a;
+        b.0[0] += 10;
+        book.record(123, true);
+        book.location(123, Some(a));
+        let before = book.get(123);
+        for _ in 0..100 {
+            book.location(123, Some(a));
+        }
+        assert_eq!(book.get(123), before);
+        book.location(123, Some(b));
+        book.location(123, Some(a));
+        assert_eq!(book.get(123).0, before.0);
+        assert!(book.get(123).1 > before.1);
+        book.record(123, true);
+        assert!(book.get(123).0 > before.0);
+    }
     #[test]
     fn auxiliary_lifetimes_and_aba_layout_events_remain_distinct() {
         let mut book = WindowRevisions::default();

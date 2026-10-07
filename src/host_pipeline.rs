@@ -346,6 +346,7 @@ mod tests {
             no_activate: true,
             focused: false,
             ready: true,
+            maximized: false,
         }
     }
     #[test]

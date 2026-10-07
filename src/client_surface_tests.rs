@@ -161,6 +161,7 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
                 no_activate: true,
                 focused: false,
                 ready: true,
+                maximized: false,
             };
             {
                 let mut s = scene.lock().unwrap();
@@ -287,6 +288,34 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
             for h in [popup, tooltip] {
                 assert!(RemoveWindowSubclass(h, Some(count_placements), 91).as_bool());
             }
+            // Translation is visible without a new image. Even a pending resize
+            // must place the existing carrier immediately without hiding it.
+            let mut before = RECT::default();
+            GetWindowRect(popup, &mut before).unwrap();
+            {
+                let mut s = scene.lock().unwrap();
+                let info = s.roster.iter_mut().find(|i| i.key.id == 7).unwrap();
+                info.rect[0] += 80;
+                info.rect[2] += 80;
+                info.ready = false;
+                s.states[&7]
+                    .lock()
+                    .unwrap()
+                    .geometry
+                    .as_mut()
+                    .unwrap()
+                    .pending_frame = true;
+            }
+            sync_auxiliary_windows(root, &ui).unwrap();
+            let mut moved = RECT::default();
+            GetWindowRect(popup, &mut moved).unwrap();
+            assert!(
+                ((moved.left - before.left) as f64
+                    - 80.0 * f64::from(before.right - before.left) / 300.0)
+                    .abs()
+                    <= 1.0
+            );
+            assert!(IsWindowVisible(popup).as_bool());
             {
                 let mut s = scene.lock().unwrap();
                 s.roster.clear();

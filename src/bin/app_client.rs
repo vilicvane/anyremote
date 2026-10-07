@@ -3027,6 +3027,11 @@ unsafe fn invalidate_changed_content(hwnd: HWND, ui: &Ui) {
     if last.as_ref() == Some(&next) {
         return;
     }
+    // Auxiliary carriers have no status strip. Input acknowledgements and
+    // geometry-only updates must not copy/present their entire BGRA image.
+    if ui.surface_id.is_some() && last.as_ref().is_some_and(|last| last.image == next.image) {
+        return;
+    }
     unsafe {
         if last.as_ref().is_some_and(|last| last.image == next.image) {
             let mut rect = RECT::default();
@@ -3470,8 +3475,19 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
             ClientToScreen(root, &mut origin).as_bool(),
             "read main client origin"
         );
-        let scale_x = f64::from(view.width) / f64::from(frame.response.width);
-        let scale_y = f64::from(view.height) / f64::from(frame.response.height);
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        ensure!(
+            GetMonitorInfoW(
+                MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST),
+                &mut monitor
+            )
+            .as_bool(),
+            "read client work area"
+        );
+        let work = monitor.rcWork;
         let foreground = GetForegroundWindow();
         let local_active = foreground == root || children.iter().any(|c| c.hwnd == foreground);
         // Create back-to-front, then reconcile the whole family's Z order once.
@@ -3482,29 +3498,25 @@ unsafe fn sync_auxiliary_windows(root: HWND, ui: &Ui) -> Result<()> {
             let Some(state) = states.get(&info.key.id) else {
                 continue;
             };
-            if state.lock().unwrap().usable_frame().is_none() || !info.ready {
-                if let Some(child) = children
-                    .iter()
-                    .find(|c| c.ui.surface_id == Some(info.key.id))
-                {
-                    // A geometry revision does not end the native window's
-                    // lifetime. Keep its last pixels and capture while WGC
-                    // catches up; hiding here turns a drag into focus loss.
-                    if IsWindowVisible(child.hwnd).as_bool() {
-                        desired_order.push(child.hwnd);
-                    }
-                    SendMessageW(child.hwnd, WM_APP_UPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
-                }
+            // Placement is not gated by image arrival. Keep the last pixels
+            // during reflow; input still requires usable_frame's geometry barrier.
+            if state.lock().unwrap().frame.is_none() {
                 continue;
             }
-            let x = origin.x + view.x + (f64::from(info.rect[0]) * scale_x).round() as i32;
-            let y = origin.y + view.y + (f64::from(info.rect[1]) * scale_y).round() as i32;
-            let w = (f64::from(info.rect[2] - info.rect[0]) * scale_x)
-                .round()
-                .max(1.0) as i32;
-            let h = (f64::from(info.rect[3] - info.rect[1]) * scale_y)
-                .round()
-                .max(1.0) as i32;
+            let [x, y, right, bottom] = anyremote_probe::surface_model::local_rect(
+                info,
+                &roster,
+                [
+                    origin.x + view.x,
+                    origin.y + view.y,
+                    origin.x + view.x + view.width,
+                    origin.y + view.y + view.height,
+                ],
+                [frame.response.width, frame.response.height],
+                [work.left, work.top, work.right, work.bottom],
+            );
+            let w = right - x;
+            let h = bottom - y;
             let index = if let Some(index) = children
                 .iter()
                 .position(|c| c.ui.surface_id == Some(info.key.id))
@@ -6776,6 +6788,7 @@ mod tests {
             no_activate: false,
             focused: true,
             ready: true,
+            maximized: false,
         }];
         scene.observe_roster(&update, &mut queue);
         scene

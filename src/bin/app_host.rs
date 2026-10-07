@@ -1703,7 +1703,12 @@ impl CapturePump {
                     let result = (|| -> Result<Option<CapturedFrame>> {
                         let before = app_surfaces::capture_geometry(hwnd, pid, full_window)?;
                         let revision = native_revision.load(Ordering::Acquire);
-                        if before != spec.native || revision != spec.native_revision {
+                        let same = if full_window {
+                            before.same_surface(&spec.native)
+                        } else {
+                            before == spec.native
+                        };
+                        if !same || revision != spec.native_revision {
                             host_wake.notify(CONTEXT);
                             return Ok(None);
                         }
@@ -1720,13 +1725,18 @@ impl CapturePump {
                         stages = Some(measured);
                         let after = app_surfaces::capture_geometry(hwnd, pid, full_window)?;
                         let revision = native_revision.load(Ordering::Acquire);
-                        if !spec.accepts(
-                            spec.info.generation,
-                            revision,
-                            &after,
-                            frame.width,
-                            frame.height,
-                        ) {
+                        let accepts = if full_window {
+                            spec.accepts_surface(revision, &after, frame.width, frame.height)
+                        } else {
+                            spec.accepts(
+                                spec.info.generation,
+                                revision,
+                                &after,
+                                frame.width,
+                                frame.height,
+                            )
+                        };
+                        if !accepts {
                             host_wake.notify(CONTEXT);
                             return Ok(None);
                         }

@@ -60,6 +60,18 @@ pub struct CaptureGeometry {
     pub info: SourceGeometry,
 }
 impl CaptureGeometry {
+    pub fn accepts_surface(
+        &self,
+        revision: u64,
+        native: &NativeGeometry,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.native_revision == revision
+            && self.native.same_surface(native)
+            && self.info.physical_width == width
+            && self.info.physical_height == height
+    }
     pub fn changed(&self, native: &NativeGeometry, revision: u64) -> bool {
         self.native != *native || self.native_revision != revision
     }
@@ -113,6 +125,22 @@ mod tests {
             client: [8, 32, 648, 432],
             dpi: 96,
         }
+    }
+    #[test]
+    fn window_relative_capture_survives_translation_not_resize_dpi_or_aba() {
+        let g = CaptureGeometry::new(native(), 4, 9, None);
+        let mut moved = native();
+        for i in [0, 2] {
+            moved.window[i] += 70;
+            moved.client[i] += 70;
+        }
+        assert!(g.accepts_surface(4, &moved, 640, 400));
+        assert!(!g.accepts_surface(5, &moved, 640, 400));
+        moved.client[2] += 1;
+        assert!(!g.accepts_surface(4, &moved, 640, 400));
+        moved = native();
+        moved.dpi = 144;
+        assert!(!g.accepts_surface(4, &moved, 640, 400));
     }
     #[test]
     fn same_size_aba_event_still_invalidates_old_image() {

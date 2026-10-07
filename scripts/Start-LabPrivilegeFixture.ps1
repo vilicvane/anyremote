@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param([string]$Binary=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target/quic-demo/release/anyremote-privilege-fixture.exe'))
+param([string]$Binary=(Join-Path (Split-Path $PSScriptRoot -Parent) 'target/quic-demo/release/anyremote-privilege-fixture.exe'),[switch]$MediumChild)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
 $id=[Guid]::NewGuid().ToString('N');$leaf="privilege-fixture-$id.exe"
@@ -24,7 +24,9 @@ try{
 '@
 $script=$script.Replace('__LEAF__',$leaf).Replace('__HASH__',$hash).Replace('__ID__',$id)
 $root=& "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script $script.Replace('__ROLE__','parent').Replace('__ROOT__','')
-$child=& "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Elevated -Script $script.Replace('__ROLE__','administrator').Replace('__ROOT__',('--root '+$root.state.hwnd))
+$childArgs='--root '+$root.state.hwnd
+if($MediumChild){$childArgs+=' --medium-child'}
+$child=& "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Elevated:(-not $MediumChild) -Script $script.Replace('__ROLE__','administrator').Replace('__ROOT__',$childArgs)
 $window=& "$PSScriptRoot/Invoke-LabInteractiveTask.ps1" -Script ('. C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v2.ps1;[LabWindows]::Read('+ $root.state.hwnd +')')
 $out=Join-Path $repo "artifacts/privilege-fixture-$id.json"
 $record=@{pid=$root.pid;exe=$root.exe;window=$window;root=$root;child=$child;lab_config=$env:ANYREMOTE_LAB_CONFIG;record=$out}
