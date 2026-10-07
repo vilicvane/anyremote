@@ -147,7 +147,25 @@ Host 系统选择器的最终认证设备可能是连接 Host 的 RDP 客户端�
 1Password 的系统注册及应用内 Show passkey suggestions 均已确认开启，安装包是
 MSIX 8.12.38.34，公开能力支持 ES256 和 discoverable credentials。用户解锁后仍
 未看到它。`WebAuthNGetAuthenticatorList` 仍报告 locked，但微软对此字段的说明是
-凭据缓存可能未更新，不能据此断言它导致创建选项被隐藏。1Password 本机验收仍未通过。
+凭据缓存可能未更新，不能据此断言它导致创建选项被隐藏。
+
+13:12 使用下述独立 Edge 对照页后，用户确认系统选择器中出现了 1Password，随后取消。
+Host 事件确认请求来自 `msedge.exe`，没有经过 AnyRemote；此时认证器查询仍报告
+1Password locked，因此不能把这个标志作为创建选项是否可见的判断依据。该对照只
+证明本机 Edge 的系统选择器可见，不是创建或签名通过。AnyRemote 原生调用的差异仍待定位。
+
+随后追加了三组人工对照，均由用户取消，均未显示 1Password：当前 v4 调用；
+只将创建选项结构升到 v8；v4 下改为 preferred resident key，分别保留和去掉
+credProtect。因此上述单项变更均没有解决问题，正式客户端没有因此升级结构版本。
+两条调用路径的系统事件都成功枚举到已启用的 1Password；枚举成功仍不等于
+选择器会展示它。当前进程为普通权限、非 AppContainer、非受限令牌，所属 Job
+也没有 UI 限制。未修改系统设置、提供器注册或证书信任。
+
+对照还发现一个独立的转发错误：Windows 的 `bPreferResidentKey` 优先于
+`bRequireResidentKey`，实际 Edge preferred 请求中两个标志都可以为 true。
+原转换顺序会把这种请求加强为 required，现已修正，并用六种标志组合验证优先级及
+CTAP 回退，同时检查 credProtect 和原始 client data 保持一致。这个语义修正
+不能作为 1Password 选择器问题已修复的证据。
 
 客户端日志现在记录实际调用时的会话协议（控制台 0、RDP 2）、控制台会话 ID、
 算法编号和 credProtect 策略。只记录有限的标量，不输出用户、挑战值、凭据 ID 或签名。
@@ -162,6 +180,11 @@ node ./scripts/show-host-passkey-comparison.mjs
 它在 Host 使用独立 Edge 配置、禁用浏览器扩展，并以 loopback 提供相同测试页；
 关闭对照 Edge 后服务退出。点击创建查看提供器后取消即可，不需要保存测试凭据。
 这个入口仅用于对照，不是转发后端，也不会自动触发认证。
+
+`examples/passkey_selector_probe.rs` 则复用 `src/passkey.rs` 的当前原生调用，供手动
+比较同一台 Host、同一系统状态下的选择器。默认参数对应转发后的 required resident
+key；可加 `--cred-protect 2` 对齐浏览器请求。它使用合成 localhost 数据，查看列表后
+取消即可，不记录凭据响应；60 秒取消截止时间仅用于约束手动诊断。
 
 继续检查文字锯齿时，实际 SPI 已为 1/2，但旧 Edge 进程仍输出没有平滑的文字。
 WGC 原始 PNG 中，纯文字区域仅有文字和背景两种颜色；编码尚未参与。

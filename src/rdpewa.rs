@@ -231,7 +231,11 @@ impl Request {
             } else {
                 flag(ctap_rk)?
             };
-            options["authenticatorSelection"] = json!({"residentKey":if required{"required"}else if flag(field(para,"preferResident"))?{"preferred"}else{"discouraged"}});
+            // Windows sets requireResident=true for a preferred resident CTAP
+            // attempt too. Its native bPreferResidentKey explicitly overrides
+            // bRequireResidentKey; choosing required first strengthens policy.
+            let preferred = flag(field(para, "preferResident"))?;
+            options["authenticatorSelection"] = json!({"residentKey":if preferred{"preferred"}else if required{"required"}else{"discouraged"}});
         } else {
             options["rpId"] = json!(rp);
             options["allowCredentials"] = num_field(&ctap, 3)
@@ -513,28 +517,36 @@ mod tests {
         ]);
         let mut raw = vec![1];
         raw.extend(encode(&ctap).unwrap());
-        let value = cm(vec![
-            ("command", ci(5)),
-            ("request", C::Bytes(raw)),
-            ("clientDataJSON", C::Bytes(data.to_vec())),
-            (
-                "webAuthNPara",
-                cm(vec![
-                    ("requireResident", C::Bool(false)),
-                    ("preferResident", C::Bool(true)),
-                ]),
-            ),
-        ]);
-        let prepared = Request::parse(&encode(&value).unwrap())
-            .unwrap()
-            .prepare()
-            .unwrap();
-        assert_eq!(
-            prepared.options["authenticatorSelection"]["residentKey"],
-            "preferred"
-        );
-        assert_eq!(prepared.native.unwrap().cred_protect, Some(2));
-        assert_eq!(prepared.client_data, data);
+        for (required, preferred, expected) in [
+            (Some(false), true, "preferred"),
+            // Real Windows/Edge preferred request: both native flags are true.
+            (Some(true), true, "preferred"),
+            (Some(true), false, "required"),
+            (Some(false), false, "discouraged"),
+            (None, true, "preferred"),
+            (None, false, "required"),
+        ] {
+            let mut para = vec![("preferResident", C::Bool(preferred))];
+            if let Some(required) = required {
+                para.push(("requireResident", C::Bool(required)));
+            }
+            let value = cm(vec![
+                ("command", ci(5)),
+                ("request", C::Bytes(raw.clone())),
+                ("clientDataJSON", C::Bytes(data.to_vec())),
+                ("webAuthNPara", cm(para)),
+            ]);
+            let prepared = Request::parse(&encode(&value).unwrap())
+                .unwrap()
+                .prepare()
+                .unwrap();
+            assert_eq!(
+                prepared.options["authenticatorSelection"]["residentKey"],
+                expected
+            );
+            assert_eq!(prepared.native.unwrap().cred_protect, Some(2));
+            assert_eq!(prepared.client_data, data);
+        }
     }
     #[test]
     fn creation_response_keeps_attestation_bytes_and_resident_result() {
