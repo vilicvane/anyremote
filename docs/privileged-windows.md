@@ -11,7 +11,7 @@
 - 助手独立记录已注入的 DOWN。连接断开或普通输入进程退出时，只释放自己持有的键和按钮。不属于本连接的 UP、窗口范围外的 DOWN/指针移动会被拒绝。请求超时或应答不确定时关闭管道，不重试可能已经注入的输入。
 - 高权限观察器把窗口生命周期和几何变更通知给普通主进程。通知使用 WinEvent、内核事件和管道，没有定时扫描窗口或固定输入等待间隔。2 秒管道请求期限只负责故障退出；空闲连接等待事件。
 - 客户端退出后的实验会话恢复流程会等待助手退出，并检查 `pending_releases == 0`。
-- 窗口命中测试和取消捕获也通过助手执行，只提供 `HitTest` / `CancelCapture` 两种操作，不代理任意窗口消息。每次重新校验会话、目标进程和 APP 归属；取消操作还要求助手持有鼠标按键。100 ms 是无响应窗口的调用期限，不是输入等待间隔。
+- 窗口命中测试、取消捕获和点击前激活通过助手执行，提供 `HitTest` / `CancelCapture` / `ActivateForClick`，不代理任意窗口消息。每次重新校验会话、目标进程和 APP 归属；取消操作还要求助手持有鼠标按键，激活要求点击坐标在目标窗口内且没有助手持有的鼠标按键。100 ms 是无响应窗口的调用期限，不是输入等待间隔。
 
 发现窗口时改为沿 `GetWindow(GW_OWNER)` 的明确 owner 链查找。旧的 `GA_ROOTOWNER` 会沿 `GetParent` 返回的链查找；对于具有 owner 的 `WS_OVERLAPPED` 窗口，可能停在辅助窗口自身。这是本次测试最初未发现跨进程弹窗的直接原因。参见 [GetAncestor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getancestor) 和 [GetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getparent) 的定义。
 

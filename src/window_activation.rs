@@ -158,9 +158,16 @@ pub fn for_click(hwnd: HWND, pid: u32, point: POINT) -> Result<Activation> {
             topmost_roundtrip = true;
         }
     }
+    let hit = unsafe { WindowFromPoint(point) };
     ensure!(
-        contains(hwnd, unsafe { WindowFromPoint(point) }),
-        "selected window remains obscured after activation; no input sent"
+        contains(hwnd, hit),
+        "selected window remains obscured after activation at ({},{}): target={} hit={} hit_pid={} foreground={}; no input sent",
+        point.x,
+        point.y,
+        hwnd.0 as usize,
+        hit.0 as usize,
+        identity(hit).0,
+        unsafe { GetForegroundWindow() }.0 as usize
     );
     Ok(Activation {
         foreground_requested,

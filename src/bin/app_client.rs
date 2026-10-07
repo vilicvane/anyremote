@@ -135,6 +135,9 @@ struct Arguments {
     /// Unattended diagnostics must never open an authenticator prompt.
     #[arg(long, hide = true)]
     passkey_capabilities_only: bool,
+    /// Another connection owns the session-wide Windows authentication channel.
+    #[arg(long)]
+    no_passkey: bool,
     /// Enable explicit clipboard and file exchange (never automatic clipboard reads).
     #[arg(long)]
     exchange: bool,
@@ -1495,7 +1498,7 @@ fn worker(
             Some(nonce.clone()),
             video,
             true,
-            true,
+            !args.no_passkey,
             args.exchange,
             network.as_ref(),
             true,
@@ -1555,28 +1558,32 @@ fn worker(
                 post_ui_update(hwnd, &mic_notification);
             }),
         )?;
-        std::io::Read::read_exact(&mut stream, &mut accepted)?;
-        ensure!(accepted == *b"P", "Passkey pairing was not acknowledged");
-        let passkey_socket = Connection::connect_channels(
-            &args,
-            Some(nonce.clone()),
-            Default::default(),
-            false,
-            true,
-            false,
-            network.as_ref(),
-            false,
-        )?
-        .stream;
-        let passkey_telemetry = telemetry.clone();
-        let _passkeys = system_passkey::client(
-            passkey_socket,
-            hwnd,
-            args.passkey_capabilities_only,
-            Arc::new(move |phase, id| {
-                passkey_telemetry.trace("passkey", json!({"phase":phase,"request_id":id}));
-            }),
-        )?;
+        let _passkeys = if args.no_passkey {
+            None
+        } else {
+            std::io::Read::read_exact(&mut stream, &mut accepted)?;
+            ensure!(accepted == *b"P", "Passkey pairing was not acknowledged");
+            let passkey_socket = Connection::connect_channels(
+                &args,
+                Some(nonce.clone()),
+                Default::default(),
+                false,
+                true,
+                false,
+                network.as_ref(),
+                false,
+            )?
+            .stream;
+            let passkey_telemetry = telemetry.clone();
+            Some(system_passkey::client(
+                passkey_socket,
+                hwnd,
+                args.passkey_capabilities_only,
+                Arc::new(move |phase, id| {
+                    passkey_telemetry.trace("passkey", json!({"phase":phase,"request_id":id}));
+                }),
+            )?)
+        };
         let _exchange = if args.exchange {
             std::io::Read::read_exact(&mut stream, &mut accepted)?;
             ensure!(accepted == *b"X", "Clipboard pairing was not acknowledged");

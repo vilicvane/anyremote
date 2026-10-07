@@ -90,8 +90,7 @@ mod source_geometry;
 mod system_passkey;
 #[path = "../text_style.rs"]
 mod text_style;
-#[path = "../window_activation.rs"]
-mod window_activation;
+use privileged_input::window_activation;
 #[path = "../window_agent.rs"]
 mod window_agent;
 #[path = "../window_placement.rs"]
@@ -588,9 +587,10 @@ impl Target {
                     // raise it without activation, then let the actual click
                     // perform normal Windows activation and child focus.
                     raised = !self.owns(unsafe { WindowFromPoint(point) });
-                    let activation = window_activation::for_click(self.hwnd, self.pid, point)?;
-                    foreground_request = activation.foreground_requested;
-                    raised |= activation.topmost_roundtrip;
+                    let (requested, reordered) =
+                        privileged_input::activate_for_click(self.hwnd, self.pid, point)?;
+                    foreground_request = requested;
+                    raised |= reordered;
                 }
                 let hit = unsafe { WindowFromPoint(point) };
                 // Hover is advisory and must not activate/raise a covered APP.

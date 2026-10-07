@@ -11,7 +11,7 @@ try{while($true){
   $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::ASCII,$false,1024,$true)
   $line=$reader.ReadLine();$size=$line.Length
   while($header=$reader.ReadLine()){$size+=$header.Length;if($size-gt8192){throw 'Header too large'}}
-  if($line-cmatch '^GET /(passkey|microphone)(?:\?[^ ]*)? HTTP/1\.[01]$'){
+  if($line-cmatch '^GET /(passkey|microphone|acceptance|audio)(?:\?[^ ]*)? HTTP/1\.[01]$'){
    $body=[IO.File]::ReadAllBytes((Join-Path $Root ($Matches[1]+'-fixture.html')));$code='200 OK';$type='text/html; charset=utf-8'
   }else{$body=[Text.Encoding]::UTF8.GetBytes('Not found');$code='404 Not Found';$type='text/plain'}
   $response=[Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $code`r`nContent-Type: $type`r`nContent-Length: $($body.Length)`r`nCache-Control: no-store`r`nConnection: close`r`n`r`n")

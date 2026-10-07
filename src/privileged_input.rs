@@ -2,6 +2,8 @@
 //! kernel-authenticated process. The network host keeps geometry/gesture leases;
 //! the helper independently checks desktop, APP ownership and injected key state.
 use anyhow::{Context, Result, ensure};
+#[path = "window_activation.rs"]
+pub(crate) mod window_activation;
 use anyremote_virtual_channel::{Pipe, Stop, current_user_sid, session_id};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,6 +60,7 @@ enum Action {
 enum WindowOperation {
     HitTest { x: i32, y: i32 },
     CancelCapture,
+    ActivateForClick { x: i32, y: i32 },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,6 +379,24 @@ pub fn hit_test(hwnd: HWND, pid: u32, point: POINT) -> Result<i32> {
 pub fn cancel_capture(hwnd: HWND, pid: u32) -> Result<()> {
     window_operation(hwnd, pid, WindowOperation::CancelCapture).map(|_| ())
 }
+pub fn activate_for_click(hwnd: HWND, pid: u32, point: POINT) -> Result<(Option<bool>, bool)> {
+    let result = window_operation(
+        hwnd,
+        pid,
+        WindowOperation::ActivateForClick {
+            x: point.x,
+            y: point.y,
+        },
+    )?;
+    Ok((
+        match result & 3 {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        },
+        result & 4 != 0,
+    ))
+}
 fn window_operation(hwnd: HWND, pid: u32, operation: WindowOperation) -> Result<i32> {
     let Some(client) = CLIENT.get() else {
         return native_window_operation(hwnd, pid, operation);
@@ -420,6 +441,22 @@ fn native_window_operation(hwnd: HWND, pid: u32, operation: WindowOperation) -> 
         "window operation target identity changed"
     );
     match operation {
+        WindowOperation::ActivateForClick { x, y } => {
+            let mut bounds = RECT::default();
+            unsafe {
+                GetWindowRect(hwnd, &mut bounds)?;
+            }
+            ensure!(
+                x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom,
+                "activation point is outside the selected window"
+            );
+            let result = window_activation::for_click(hwnd, pid, POINT { x, y })?;
+            Ok(match result.foreground_requested {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            } | if result.topmost_roundtrip { 4 } else { 0 })
+        }
         WindowOperation::HitTest { x, y } => {
             ensure!(
                 i16::try_from(x).is_ok() && i16::try_from(y).is_ok(),
@@ -819,6 +856,12 @@ pub fn serve(path: &str, client_pid: u32, root: HWND, root_pid: u32) -> Result<s
                         ensure!(
                             lease.held.keys().any(|k| *k >= 0xf0000000),
                             "capture cancellation requires an owned pointer press"
+                        );
+                    }
+                    if matches!(operation, WindowOperation::ActivateForClick { .. }) {
+                        ensure!(
+                            !lease.held.keys().any(|k| *k >= 0xf0000000),
+                            "activation cannot interrupt an owned pointer press"
                         );
                     }
                     value = Some(native_window_operation(target, pid, operation)?);
