@@ -4,6 +4,12 @@
 客户端已接入系统 WebAuthn 通道；远端 APP 和浏览器不需要安装扩展。
 私钥由 Host 的认证器保管，AnyRemote 传递请求和认证结果。
 
+当前验收发现，Host 原生调用程序的签名信任会影响 1Password 是否出现在系统
+选择器中。2026-10-07 对同一个测试 EXE/DLL、同一普通用户 PowerShell、相同
+请求参数进行对照：签名受当前用户信任时显示 1Password，移除该信任后不再显示。
+临时证书已由用户终端确认移除。该结果验证了这台 Host 上的选择器行为；正式
+客户端仍需采用可信代码签名部署，并完成 1Password 创建和签名的端到端验收。
+
 ## 工作路径
 
 远端 APP → Windows WebAuthn API → `WebAuthN_Channel` → AnyRemote 会话
@@ -185,13 +191,42 @@ UV、算法及扩展策略一致；两者均成功枚举已启用的 1Password�
 
 随后用户授权了仅限当前用户、最长四分钟的临时证书信任对照。该对照没有进入
 认证阶段，不能计入提供器结果：PowerShell 导入/清理接口先出现 `UI is not allowed`；
-清理改用 Windows `certutil` 后，已确认测试证书和私钥均不存在。独立重试中，
+清理改用 Windows `certutil` 后，Codex 启动的进程未再读到测试证书；这不足以确认
+用户真实信任库已清理，见下述独立终端对照。签名后私钥已执行删除。独立重试中，
 `certutil -user -addstore Root` 返回成功，但立即读取同一 SHA-1 返回 `NTE_NOT_FOUND`，
 注册表中也没有该证书，独立 SDK SignTool 验证仍为不受信任。交互式 PowerShell
 导入同一证书返回 `0x80092004`。这一证书导入异常尚未解释，未扩大到机器信任库，
 也未修改信任策略。相关日志为 `trust-diagnostic.json`、`trust-force-diagnostic.json`
 及 `caller-interactive-trusted-lifecycle.json`。后续须先获得有效的签名对照，才能判断
 是否需要受信任的调用程序签名；现阶段不能把签名要求当成已确认的根因。
+
+17:23–17:25 直接使用 Windows 证书接口追加对照：加入 Root 后，同一句柄能读到
+证书，关闭并重开后读不到；显式 `CertControlStore(COMMIT)` 返回成功也不改变结果。
+同一公开证书在 CurrentUser My 中则可以关闭后重新读取，随后已移除该控制项。
+这说明证书文件可以解析、写入，但还不能解释 Root 的访问差异。
+
+随后用户从 Windows 开始菜单独立打开 PowerShell，运行同一脚本时触发了
+`Pre-existing trust; stop`：该进程能读到我们这张测试证书，Codex 工具进程却读不到。
+因此此前“证书不存在”的判断只能描述工具进程所见，不能作为系统清理完成的证据。
+人工脚本只复用 DER 和指纹均匹配的本次测试证书，记录调用身份，在签名验证
+通过后运行原生选择器，并在同一用户终端中删除证书、用新句柄及独立 certutil 复查。
+
+17:42 用户终端的 SDK SignTool 验证返回成功，用户确认原生程序显示 1Password。
+随后取消，没有创建凭据；清理返回成功，新 X509Store 句柄的匹配数为 0，独立
+certutil 返回 `NTE_NOT_FOUND`，脚本记录 `cleanupConfirmed=true`。
+17:45 在同一个用户终端中再次运行完全相同的 EXE/DLL，不安装或修改证书。
+此时 SDK 验证明确返回不受信任的证书链，用户确认 1Password 不再显示，随后取消。
+两次均为会话 6、相同用户 SID、同一程序路径及文件哈希、v4 / preferred /
+无 credProtect；因而该对照验证了本机签名信任对选择器的影响，而非请求参数变化。
+用户终端为普通权限的 Microsoft Store PowerShell 7.6.6。
+
+证据为 `certificate-manual-result.json`、`certificate-manual-signature.log`、
+`certificate-manual-cleanup.log`、`certificate-manual-postcheck.log`，以及
+`certificate-manual-untrusted-result.json` 和对应的签名、选择器结果日志。
+WebAuthN 事件在成功展示时仍未填入 ImagePublisher，不能用该事件字段是否为空
+单独判断系统选择器可用性。Codex 工具进程与用户终端的 Root 访问差异尚未解释；
+后续证书安装和清理必须在实际用户调用环境验证，不能依赖工具进程的一侧结果。
+正式客户端未在本轮重新签名或部署，也没有修改 Host 的长期信任策略。
 
 对照还发现一个独立的转发错误：Windows 的 `bPreferResidentKey` 优先于
 `bRequireResidentKey`，实际 Edge preferred 请求中两个标志都可以为 true。
