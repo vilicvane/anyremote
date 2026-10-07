@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const complete = process.argv.includes('--complete');
+const instruction = complete
+  ? '请点“创建测试 Passkey”，选择 1Password 并完成保存，再点“使用测试 Passkey”。成功标准是“签名验证通过”。测试凭据会保存在 1Password 中。'
+  : '请点“创建测试 Passkey”，查看系统选择器是否有 1Password，再取消。';
 const edge = join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe');
 await access(edge);
 const run = join(root, 'artifacts', 'host-passkey-comparison', randomUUID());
@@ -16,7 +20,7 @@ const html = (await readFile(join(root, 'examples', 'passkey-fixture.html'), 'ut
   .replace('<title>AnyRemote Passkey test</title>', '<title>Host 本机 Edge 对照</title>')
   .replace('<h1>Host Passkey 转发测试</h1>', '<h1>Host 本机 Edge 对照</h1>')
   .replace('通过 Windows 系统认证接口连接 Host，无需浏览器扩展。请在 AnyRemote 客户端中操作此页面。',
-    '本页直接在 Host 本机 Edge 中运行，使用独立浏览器配置且禁用扩展。请点“创建测试 Passkey”，查看系统选择器是否有 1Password，再取消。');
+    '本页直接在 Host 本机 Edge 中运行，使用独立浏览器配置且禁用扩展。' + instruction);
 const server = createServer((req, res) => {
   if (req.method !== 'GET' || req.url !== '/') {
     res.writeHead(404).end();
@@ -43,7 +47,7 @@ process.once('SIGINT', close);
 process.once('SIGTERM', close);
 await writeFile(join(run, 'run.json'), JSON.stringify({
   time: new Date().toISOString(), browserPid: child.pid, url,
-  fixture: 'examples/passkey-fixture.html', extensions: false,
+  fixture: 'examples/passkey-fixture.html', extensions: false, complete,
 }, null, 2));
-console.log('Host 本机 Edge 对照已打开。点击“创建测试 Passkey”，查看是否有 1Password，再取消。');
+console.log('Host 本机 Edge 对照已打开。' + instruction);
 console.log('关闭这一个 Edge 窗口后，对照服务会自动退出。');

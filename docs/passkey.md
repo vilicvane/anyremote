@@ -10,6 +10,49 @@
 临时证书已由用户终端确认移除。该结果验证了这台 Host 上的选择器行为；正式
 客户端仍需采用可信代码签名部署，并完成 1Password 创建和签名的端到端验收。
 
+## 签名客户端验收
+
+`New-LabSignedClient.ps1 -Record <已准备的演示记录> -Out <新目录>` 为当前客户端
+生成独立签名副本，记录二进制及公开证书的哈希，随后删除临时签名私钥。它不安装
+信任证书。副本位于公共文档目录下的独立目录，系统服务可以读取，普通其他用户
+不能修改；原构建产物保持不变。证书只用于代码签名，一天后到期。
+
+由用户从开始菜单打开 PowerShell，再运行
+`Show-LabSignedClient.ps1 -Record <签名记录> -Frameless -Exchange`。脚本只临时
+信任记录中匹配哈希、指纹和主题的证书，关闭并重开证书库确认后，验证客户端签名
+再启动。`LabVisibleClient.ps1` 对声明了签名的记录也会检查信任，避免误用未受信任
+的启动路径造成提供器再次消失。它不会替未签名的普通演示自动安装证书。
+
+默认验收期为十分钟，可用 `-Minutes` 在 1–20 分钟内指定。等待使用进程退出事件；
+关闭客户端或到期后先退出客户端，再移除本次证书，用新证书库句柄和独立 certutil
+确认清理，最后恢复 VM 会话。VM 管理不可用不会跳过证书清理。测试期间应保持
+PowerShell 打开；若终端被强制结束，重新运行同一命令并添加 `-CleanupOnly`，
+从相同用户环境清理。代码签名和证书生命周期是验收脚本职责，不进入产品认证流程。
+
+2026-10-07 已生成新版客户端的签名副本，并用实际 QUIC 会话验证原生及无扩展
+Edge 的能力、创建、签名请求往返。自动测试在调用 Host 认证器前明确拒绝请求，
+没有创建真实凭据。19:21 用户运行签名客户端后，确认 1Password 已出现在系统
+选择器中，但选择保存后出现 Windows Security 的保存失败提示，尚未通过真实验收。
+证据位于 `artifacts/passkey-signed-client-20261007/relay-validation`，签名记录为
+`signed/run.json`。本次还按原实验 manifest 恢复了 VM 停机遗留的会话接管注册及
+RDP 策略，再建立新会话；恢复证据为同目录的 `recovery-baseline.json`。
+
+19:34 用户在 Host 独立 Edge 配置中禁用扩展，使用同一测试页直接调用本机系统
+认证，也复现保存失败。两次 WebAuthN 事件均在 `PerformPluginUv` 操作中返回
+`0x8009000D / NTE_NO_KEY`（密钥不存在），操作类型为 1，即执行插件用户验证；
+约三毫秒即失败。用户随后在同一本机 Edge 页选择 Windows Hello，确认创建和使用
+均成功。19:40 只读调用 `WebAuthNPluginGetAuthenticatorState` 返回启用状态，
+而 `WebAuthNPluginGetUserVerificationPublicKey` 返回同一个 `NTE_NO_KEY`，长度为 0。
+因此这次保存失败可在 Host 的 1Password 系统集成中独立复现；Windows Hello 自身
+已通过对照。关联密钥为何不可用仍需查明，未重置 Hello、TPM 或修改长期信任。
+19:32 签名验收期限结束，用户终端记录证书清理成功（新句柄匹配数 0，独立
+certutil 返回 `NTE_NOT_FOUND`）且 VM 会话恢复成功。
+
+证据为同目录的 `native-failure-events-final.json`、`host-edge-failure-events.json`、
+`plugin-uv-operation-types.json`、`plugin-uv-key-state.json` 和
+`signed/trust-lifecycle-*.json`。事件摘录只保留
+错误码、操作类型和时间，不记录认证请求、凭据或签名内容。
+
 ## 工作路径
 
 远端 APP → Windows WebAuthn API → `WebAuthN_Channel` → AnyRemote 会话
@@ -247,6 +290,8 @@ node ./scripts/show-host-passkey-comparison.mjs
 它在 Host 使用独立 Edge 配置、禁用浏览器扩展，并以 loopback 提供相同测试页；
 关闭对照 Edge 后服务退出。点击创建查看提供器后取消即可，不需要保存测试凭据。
 这个入口仅用于对照，不是转发后端，也不会自动触发认证。
+需要对照实际创建及签名时，加 `--complete`；页面会提示用户手动完成这两步，
+localhost 测试凭据会保存在所选认证器中。
 
 `examples/passkey_selector_probe.rs` 则复用 `src/passkey.rs` 的当前原生调用，供手动
 比较同一台 Host、同一系统状态下的选择器。默认参数对应转发后的 required resident
@@ -282,6 +327,8 @@ WGC 原始 PNG 中，纯文字区域仅有文字和背景两种颜色；编码�
 - [CreateVirtualChannel](https://learn.microsoft.com/en-us/windows/win32/api/wtsprotocol/nf-wtsprotocol-iwrdsprotocolconnection-createvirtualchannel)
 - [WTSVirtualChannelRead 与动态通道分片](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsvirtualchannelread)
 - [Windows WebAuthn 与 Passkey 提供器](https://learn.microsoft.com/en-us/windows/security/identity-protection/hello-for-business/webauthn-apis)
+- [插件用户验证公钥查询](https://learn.microsoft.com/en-us/windows/win32/api/webauthnplugin/nf-webauthnplugin-webauthnplugingetuserverificationpublickey)
+- [NTE_NO_KEY 错误码](https://learn.microsoft.com/en-us/windows/win32/com/com-error-codes-4)
 - [Windows WebAuthn 头文件](https://github.com/microsoft/webauthn/blob/master/webauthn.h)
 - [Chromium 关于 ES256 与 RS256 的兼容性说明](https://chromium.googlesource.com/chromium/src/+/main/content/browser/webauth/pub_key_cred_params.md)
 - [1Password Windows 系统 Passkey 设置](https://support.1password.com/save-use-passkeys-windows/)

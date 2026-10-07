@@ -5,6 +5,10 @@ function Start-LabVisibleClient {
  $lab=Get-LabConfiguration
  $exe=$Run.client_binary
  if(-not $exe -or (Get-FileHash -LiteralPath $exe).Hash -cne $Run.client_sha256){throw 'Client binary differs from the prepared demo'}
+ if($Run.PSObject.Properties.Name -contains 'client_signer_thumbprint'){
+  $signature=Get-AuthenticodeSignature -LiteralPath $exe
+  if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -cne $Run.client_signer_thumbprint){throw 'Signed client trust is unavailable in this process. Use Show-LabSignedClient.ps1 from your own PowerShell.'}
+ }
  if(Test-Path -LiteralPath $Out){throw 'Client output already exists; prepare a fresh run'}
  $clientArgs=@('--vm',$lab.vm_id,'--service','b8f17f92-eba9-4ed8-871f-93601ed34276','--token-file',$lab.token_file,'--out',$Out,'--window-title',('AnyRemote - '+$Run.title))
  if($Run.network_record){
