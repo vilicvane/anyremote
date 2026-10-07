@@ -44,12 +44,16 @@ RDP 策略，再建立新会话；恢复证据为同目录的 `recovery-baseline
 均成功。19:40 只读调用 `WebAuthNPluginGetAuthenticatorState` 返回启用状态，
 而 `WebAuthNPluginGetUserVerificationPublicKey` 返回同一个 `NTE_NO_KEY`，长度为 0。
 因此这次保存失败可在 Host 的 1Password 系统集成中独立复现；Windows Hello 自身
-已通过对照。关联密钥为何不可用仍需查明，未重置 Hello、TPM 或修改长期信任。
+已通过对照。用户在 1Password 的 Autofill 中关闭并重新开启 Show passkey suggestions，
+随后本机 Edge 创建、使用均成功。19:44 同一只读公钥查询由 `NTE_NO_KEY` 变为
+`S_OK`，返回长度 104；没有输出或保存公钥内容。恢复前后的 API 状态和实际认证
+结果共同确认了 1Password 的用户验证密钥关联问题；该状态最初如何形成尚不清楚。
+没有重置 Hello、TPM 或修改长期信任，仍需完成恢复后的远端端到端验收。
 19:32 签名验收期限结束，用户终端记录证书清理成功（新句柄匹配数 0，独立
 certutil 返回 `NTE_NOT_FOUND`）且 VM 会话恢复成功。
 
 证据为同目录的 `native-failure-events-final.json`、`host-edge-failure-events.json`、
-`plugin-uv-operation-types.json`、`plugin-uv-key-state.json` 和
+`plugin-uv-operation-types.json`、`plugin-uv-key-state.json`、`plugin-uv-key-state-after.json` 和
 `signed/trust-lifecycle-*.json`。事件摘录只保留
 错误码、操作类型和时间，不记录认证请求、凭据或签名内容。
 
