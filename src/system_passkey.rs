@@ -395,15 +395,37 @@ pub fn client(
                 // Scalars only: never log challenges, identities, credential
                 // IDs or signed data from an authentication request.
                 if let Some(n) = &prepared.native {
+                    // Capability presence alone does not mean that Windows will
+                    // offer a provider. Preserve enough policy/session evidence
+                    // to distinguish a local selector from nested RDP forwarding.
+                    let algorithms: Vec<i64> = prepared.options["pubKeyCredParams"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(64)
+                        .filter_map(|parameter| parameter["alg"].as_i64())
+                        .collect();
+                    let resident = match prepared.options["authenticatorSelection"]["residentKey"].as_str() {
+                        Some("required") => "required",
+                        Some("preferred") => "preferred",
+                        Some("discouraged") => "discouraged",
+                        _ => "unspecified",
+                    };
                     notify(
                         &format!(
-                            "system_native_options kind={} attachment={} uv={} resident={} api={}",
+                            "system_native_options kind={} attachment={} uv={} resident={} algorithms={:?} cred_protect={:?} api={}",
                             prepared.kind,
                             n.attachment,
                             n.verification,
-                            prepared.options["authenticatorSelection"]["residentKey"],
+                            resident,
+                            algorithms,
+                            n.cred_protect,
                             unsafe { WebAuthNGetApiVersionNumber() }
                         ),
+                        channel as i32,
+                    );
+                    notify(
+                        &format!("system_native_session {}", passkey::session_route()),
                         channel as i32,
                     );
                 }

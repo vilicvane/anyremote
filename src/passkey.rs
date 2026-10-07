@@ -294,6 +294,36 @@ fn public_key(auth: &[u8]) -> Result<(i64, Option<Vec<u8>>)> {
 pub fn available() -> Result<bool> {
     Ok(unsafe { WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable()? }.as_bool())
 }
+/// Record the authenticator's execution context, without enumerating credentials.
+/// A client running inside RDP may itself redirect this API to another device.
+pub fn session_route() -> Value {
+    use windows::Win32::System::{RemoteDesktop::*, Threading::GetCurrentProcessId};
+    use windows::core::PWSTR;
+    unsafe {
+        let mut session = 0;
+        if let Err(e) = ProcessIdToSessionId(GetCurrentProcessId(), &mut session) {
+            return json!({"error":format!("0x{:08X}", e.code().0 as u32)});
+        }
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0;
+        let result = WTSQuerySessionInformationW(
+            None,
+            session,
+            WTSClientProtocolType,
+            &mut buffer,
+            &mut bytes,
+        );
+        let protocol = if result.is_ok() && bytes >= 2 && !buffer.is_null() {
+            Some(buffer.as_ptr().read_unaligned())
+        } else {
+            None
+        };
+        if !buffer.is_null() {
+            WTSFreeMemory(buffer.as_ptr().cast());
+        }
+        json!({"session":session,"console":WTSGetActiveConsoleSessionId(),"protocol":protocol})
+    }
+}
 pub fn cancellation_id() -> Result<GUID> {
     Ok(unsafe { WebAuthNGetCancellationId()? })
 }

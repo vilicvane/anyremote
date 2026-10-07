@@ -20,7 +20,7 @@ provider → 与图像连接配对的 QUIC 辅助流或 Hyper-V Socket → Host 
 图像、声音、输入仍走 AnyRemote 的传输。
 
 代码位于 `crates/virtual-channel`、`src/system_passkey.rs`、`src/rdpewa.rs`
-和 `src/passkey.rs`。APP 应用协议为 **v30**，服务端和客户端需一起部署；provider 的原生管道格式未因 QUIC/剪贴板接入改变。
+和 `src/passkey.rs`。APP 应用协议为 **v31**，服务端和客户端需一起部署；provider 的原生管道格式未因 QUIC/剪贴板接入改变。
 旧 Edge 扩展、native messaging bridge 和 `Test-LabPasskeyRelay.ps1` 只保留为
 历史诊断代码，不再是测试客户端的默认入口，也没有自动回退到扩展的逻辑。
 
@@ -132,6 +132,36 @@ ES256/RS256 的创建及签名响应，并核对原始 authenticator data、clie
 验证响应解析，不把合成签名当成真实认证成功。随后用户确认实际操作成功；
 远端 Edge 捕获中也出现 `AnyRemote Passkey VERIFIED` 标签。本次没有记录用户
 选用的是 Windows Hello 还是 1Password，因此不把两种认证器分别标记为已验收。
+
+2026-10-07 回查 Host 系统事件后，进一步确认上述 21:58 的成功创建和签名经过了
+外层 RDP：Host 记录的是 WebAuthN 1050/1052 远程 RPC 调用及成功结果。该结果证明
+嵌套转发可以成功，不能作为 Host 本机 Windows Hello 或 1Password 分别通过的证据。
+Host 系统选择器的最终认证设备可能是连接 Host 的 RDP 客户端。
+
+同日回到 Host 控制台后，请求仍到达本机 API，但用户只看到手机和安全密钥。
+本机直接调用的对照程序也如此；将 resident key 从 required 改为 preferred、将
+创建选项结构从 v4 改为 v7 均没有恢复选项。用户随后开启 Windows 的
+“Save passkeys to this Windows device”，确认本机选项重新出现。因此这一项已定位
+到 Host 的保存偏好，而非 AnyRemote 未转发请求；这里只确认选项恢复，未追加真实签名验收。
+
+1Password 的系统注册及应用内 Show passkey suggestions 均已确认开启，安装包是
+MSIX 8.12.38.34，公开能力支持 ES256 和 discoverable credentials。用户解锁后仍
+未看到它。`WebAuthNGetAuthenticatorList` 仍报告 locked，但微软对此字段的说明是
+凭据缓存可能未更新，不能据此断言它导致创建选项被隐藏。1Password 本机验收仍未通过。
+
+客户端日志现在记录实际调用时的会话协议（控制台 0、RDP 2）、控制台会话 ID、
+算法编号和 credProtect 策略。只记录有限的标量，不输出用户、挑战值、凭据 ID 或签名。
+诊断证据保存在 `artifacts/passkey-regression-20261007`。
+
+需要排除 AnyRemote 调用代码时，可手动运行：
+
+```powershell
+node ./scripts/show-host-passkey-comparison.mjs
+```
+
+它在 Host 使用独立 Edge 配置、禁用浏览器扩展，并以 loopback 提供相同测试页；
+关闭对照 Edge 后服务退出。点击创建查看提供器后取消即可，不需要保存测试凭据。
+这个入口仅用于对照，不是转发后端，也不会自动触发认证。
 
 继续检查文字锯齿时，实际 SPI 已为 1/2，但旧 Edge 进程仍输出没有平滑的文字。
 WGC 原始 PNG 中，纯文字区域仅有文字和背景两种颜色；编码尚未参与。
