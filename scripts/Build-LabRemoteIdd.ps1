@@ -29,7 +29,7 @@ if($SignThumbprint) {
     if($LASTEXITCODE -ne 0){throw 'Remote IDD signing failed'}
 }
 $inf=Get-Content (Join-Path $repo 'drivers/remote-idd/AnyRemoteLabIdd.inf') -Raw
-if($PhaseProbe){$inf=$inf.Replace('0.13.0.0','0.14.0.0')}
+if($PhaseProbe){$inf=$inf.Replace('0.15.0.1','0.15.0.2')}
 [IO.File]::WriteAllText((Join-Path $out 'AnyRemoteLabIdd.inf'),$inf.Replace('__LAB_USER_SID__',$LabUserSid))
 & "$wdk/bin/10.0.26100.0/x86/Inf2Cat.exe" "/driver:$out" '/os:10_GE_X64' /uselocaltime
 if($LASTEXITCODE -ne 0){throw 'Remote IDD catalog validation failed'}

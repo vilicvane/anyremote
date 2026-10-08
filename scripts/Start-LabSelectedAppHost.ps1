@@ -9,11 +9,13 @@ param(
  [string]$MicrophoneEndpoint,
  [string]$NetworkRecord,
  [switch]$RemoteDisplay,
+ [ValidateRange(0,3)][Nullable[int]]$RemoteDisplayIndex,
  [switch]$LabLoopback,
  [switch]$DisableWindowAgent,
  [switch]$PrivilegedInput
 )
 $ErrorActionPreference='Stop'
+if($null -ne $RemoteDisplayIndex -and -not $RemoteDisplay){throw 'RemoteDisplayIndex requires RemoteDisplay'}
 $repo=Split-Path $PSScriptRoot -Parent
 $id=[Guid]::NewGuid().ToString('N');$leaf="selected-host-$id.exe"
 $hash=(Get-FileHash $Binary).Hash
@@ -76,6 +78,7 @@ try {
 }finally{$watcher.Dispose()}
 '@
 $script=$script.Replace('__PID__',[string]$TargetPid).Replace('__HWND__',[string]$TargetWindow).Replace('__EXPECTED__',$expected).Replace('__ID__',$id).Replace('__LEAF__',$leaf).Replace('__HASH__',$hash).Replace('__REMOTE__',$(if($RemoteDisplay){'--sync-remote-display'}else{''}))
+if($null -ne $RemoteDisplayIndex){$script=$script.Replace('--sync-remote-display',('--sync-remote-display --remote-display-index '+$RemoteDisplayIndex))}
 $script=$script.Replace('__IME__',$imeEncoded)
 $script=$script.Replace('__MIC__',$micEncoded)
 $script=$script.Replace('__NETWORK__',$networkEncoded)

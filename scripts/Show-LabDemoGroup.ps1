@@ -14,6 +14,7 @@ try{
  foreach($i in 0..($run.members.Count-1)){
   $member=$run.members[$i]
   $config=@{client_binary=$run.client_binary;client_sha256=$run.client_sha256;network_record=$member.network_record;title=$member.title;content_scale_percent=$run.content_scale_percent}
+  if($member.content_scale_percent){$config.content_scale_percent=$member.content_scale_percent}
   # Windows WebAuthn is a session-wide channel: one explicit owner, never a race
   # between APP connections to claim its exclusive named pipe.
   $clients+=@(Start-LabVisibleClient -Run $config -Out (Join-Path (Split-Path $Record) "client-$i") -Frameless:$Frameless -Exchange:$Exchange -NoPasskey:($i -ne 0) -MaxFps $MaxFps)

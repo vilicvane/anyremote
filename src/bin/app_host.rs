@@ -163,6 +163,9 @@ struct Arguments {
     /// Follow client DPI using the dedicated VM remote IDD control interface.
     #[arg(long)]
     sync_remote_display: bool,
+    /// Preallocated display owned by this APP in the lab's multi-display layout.
+    #[arg(long, requires = "sync_remote_display", value_parser = clap::value_parser!(u32).range(0..4))]
+    remote_display_index: Option<u32>,
     /// Explicit virtual cable render endpoint used only for microphone ingress.
     #[arg(long)]
     microphone_endpoint: Option<String>,
@@ -1821,6 +1824,7 @@ struct Host {
     latest_viewport: Option<ViewportSpec>,
     reconcile_first_surface: bool,
     sync_remote_display: bool,
+    remote_display_index: Option<u32>,
     microphone_endpoint: Option<String>,
     pointer: PointerLease,
     keyboard: KeyboardLease,
@@ -2673,11 +2677,27 @@ impl Host {
             && (self.latest_viewport.is_none()
                 || self.window_info()?.mode == WindowMode::Minimized);
         if self.sync_remote_display {
-            let scale = remote_display::request_dpi(spec.client_dpi)?;
+            let scale = if let Some(index) = self.remote_display_index {
+                let scale = remote_display::request_monitor_dpi(index, spec.client_dpi)?;
+                let monitor = window_placement::monitors()?
+                    .into_iter()
+                    .find(|m| m.monitor.left == index as i32 * 3840 && m.monitor.top == 0)
+                    .context("assigned remote display is unavailable")?;
+                let current = window_placement::geometry(self.target.hwnd, self.target.pid)?;
+                if current.minimized {
+                    placement.set_window_mode(WindowMode::Normal)?;
+                }
+                if current.monitor != monitor.monitor {
+                    placement.move_to_monitor(&monitor)?;
+                }
+                scale
+            } else {
+                remote_display::request_dpi(spec.client_dpi)?
+            };
             log(
                 &mut self.log,
                 "remote_display_scale_requested",
-                json!({"dpi":spec.client_dpi,"scale_percent":scale,"viewport_generation":spec.request_generation}),
+                json!({"dpi":spec.client_dpi,"scale_percent":scale,"display_index":self.remote_display_index,"viewport_generation":spec.request_generation}),
             )?;
         }
         let dpi = window_placement::geometry(self.target.hwnd, self.target.pid)?.dpi;
@@ -3365,6 +3385,7 @@ fn run(args: Arguments) -> Result<()> {
         latest_viewport: None,
         reconcile_first_surface: false,
         sync_remote_display: args.sync_remote_display,
+        remote_display_index: args.remote_display_index,
         microphone_endpoint: args.microphone_endpoint.clone(),
         pointer: PointerLease::default(),
         keyboard: KeyboardLease::default(),

@@ -32,13 +32,19 @@ static_assert(RefreshRate >= 30 && RefreshRate <= 240, "Invalid lab refresh rate
 // and requests must originate from the session owning this remote device.
 static const GUID ControlInterface = {0x6728b82e,0x105e,0x4fa7,{0xb6,0x94,0x24,0x9d,0xd4,0x8b,0xf1,0x20}};
 static constexpr ULONG SetScaleIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_WRITE_DATA);
+// 0x802/0x803 belong to the optional frame-phase diagnostic.
+static constexpr ULONG SetTopologyIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_WRITE_DATA);
+static constexpr ULONG SetMonitorScaleIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_WRITE_DATA);
+static constexpr UINT MaxMonitors = 4;
 struct ScaleRequest { UINT Version, ScalePercent; };
+struct TopologyRequest { UINT Version, Count, ScalePercent[MaxMonitors]; };
+struct MonitorScaleRequest { UINT Version, Index, ScalePercent; };
 struct DeviceContext {
     SRWLOCK lock;
     IDDCX_ADAPTER adapter;
-    IDDCX_MONITOR monitor;
+    IDDCX_MONITOR monitors[MaxMonitors];
     DWORD session;
-    UINT scale;
+    UINT count, scales[MaxMonitors];
 #ifdef ANYREMOTE_PHASE_PROBE
     PhaseProbeState phase;
 #endif
@@ -196,7 +202,7 @@ static NTSTATUS DefaultModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTION
     return STATUS_SUCCESS;
 }
 static NTSTATUS ParseDescription(const IDARG_IN_PARSEMONITORDESCRIPTION*, IDARG_OUT_PARSEMONITORDESCRIPTION* out) {
-    // Required callback even though this one monitor deliberately has no EDID.
+    // Required callback even though these monitors deliberately have no EDID.
     out->MonitorModeBufferOutputCount = 0; out->PreferredMonitorModeIdx = 0;
     return STATUS_INVALID_PARAMETER;
 }
@@ -227,13 +233,50 @@ static NTSTATUS Unassign(IDDCX_MONITOR monitor) {
 static NTSTATUS Commit(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES* in) {
     Log("Adapter.CommitModes", in->PathCount); return STATUS_SUCCESS;
 }
-static NTSTATUS Configure(IDDCX_ADAPTER adapter, IDDCX_MONITOR monitor, UINT scale) {
-    IDDCX_DISPLAYCONFIGPATH path{}; path.Size = sizeof(path); path.MonitorObject = monitor;
-    path.Resolution = {Width, Height}; path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-    path.RefreshRate = {RefreshRate, 1}; path.VSyncFreqDivider = 1; path.MonitorScaleFactor = scale;
-    IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE config{}; config.PathCount = 1; config.pPaths = &path;
-    NTSTATUS status = IddCxAdapterDisplayConfigUpdate(adapter, &config);
-    Log("Adapter.ScaleRequested", scale); Log("Adapter.DisplayConfig", status);
+static NTSTATUS CreateMonitor(DeviceContext* data, UINT index) {
+    WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MonitorContext);
+    attrs.EvtCleanupCallback = [](WDFOBJECT obj) { delete MonitorData(obj)->processor; MonitorData(obj)->processor = nullptr; };
+    IDDCX_MONITOR_INFO info{}; info.Size = sizeof(info);
+    info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
+    info.ConnectorIndex = index;
+    info.MonitorDescription.Size = sizeof(info.MonitorDescription);
+    info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+    info.MonitorContainerId = {0x3b4c80e6 + index,0x6e92,0x4ff4,{0xae,0x67,0x1c,0x4e,0x59,0x8d,0x77,0x19}};
+    IDARG_IN_MONITORCREATE create{}; create.ObjectAttributes = &attrs; create.pMonitorInfo = &info;
+    IDARG_OUT_MONITORCREATE created{};
+    NTSTATUS status = IddCxMonitorCreate(data->adapter, &create, &created);
+    Log("Monitor.Create", status); if (!NT_SUCCESS(status)) return status;
+    MonitorData(created.MonitorObject)->device = data;
+    IDARG_OUT_MONITORARRIVAL arrival{};
+    status = IddCxMonitorArrival(created.MonitorObject, &arrival);
+    Log("Monitor.Arrival", status);
+    if (!NT_SUCCESS(status)) { WdfObjectDelete(created.MonitorObject); return status; }
+    data->monitors[index] = created.MonitorObject;
+    return STATUS_SUCCESS;
+}
+// Caller holds the configuration lock. Each update describes the whole session;
+// independent APP hosts must not race to replace only their own display path.
+static NTSTATUS Configure(DeviceContext* data, UINT count, const UINT* scales) {
+    IDDCX_DISPLAYCONFIGPATH paths[MaxMonitors]{};
+    for (UINT i = 0; i < count; ++i) {
+        if (!data->monitors[i]) {
+            NTSTATUS status = CreateMonitor(data, i);
+            if (!NT_SUCCESS(status)) return status;
+        }
+        auto& path = paths[i]; path.Size = sizeof(path); path.MonitorObject = data->monitors[i];
+        path.Position = {static_cast<LONG>(i * Width), 0};
+        path.Resolution = {Width, Height}; path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.RefreshRate = {RefreshRate, 1}; path.VSyncFreqDivider = 1; path.MonitorScaleFactor = scales[i];
+    }
+    IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE config{}; config.PathCount = count; config.pPaths = paths;
+    NTSTATUS status = IddCxAdapterDisplayConfigUpdate(data->adapter, &config);
+    if (NT_SUCCESS(status)) {
+        data->count = count;
+        for (UINT i = 0; i < count; ++i) data->scales[i] = scales[i];
+    }
+    // Omitted paths are disabled by IddCx. Keep monitor identities until device
+    // teardown, so a subsequent topology update reuses the same monitor objects.
+    Log("Adapter.PathCountRequested", count); Log("Adapter.DisplayConfig", status);
     return status;
 }
 static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t length, ULONG code) {
@@ -256,6 +299,48 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
 #ifdef ANYREMOTE_PHASE_PROBE
         if (PhaseControl(data->phase,request,length,code)) return;
 #endif
+        if (code == SetMonitorScaleIoctl) {
+            MonitorScaleRequest* input = nullptr;
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(MonitorScaleRequest), reinterpret_cast<void**>(&input), nullptr);
+            if (NT_SUCCESS(status)) {
+                if (length != sizeof(MonitorScaleRequest) || input->Version != 1 || input->ScalePercent < 100 || input->ScalePercent > 500)
+                    status = STATUS_INVALID_PARAMETER;
+                else {
+                    AcquireSRWLockExclusive(&data->lock);
+                    if (!data->adapter) status = STATUS_DEVICE_NOT_READY;
+                    else if (input->Index >= data->count) status = STATUS_INVALID_PARAMETER;
+                    else if (data->scales[input->Index] == input->ScalePercent) status = STATUS_SUCCESS;
+                    else {
+                        UINT scales[MaxMonitors];
+                        for (UINT i = 0; i < data->count; ++i) scales[i] = data->scales[i];
+                        scales[input->Index] = input->ScalePercent;
+                        status = Configure(data, data->count, scales);
+                    }
+                    ReleaseSRWLockExclusive(&data->lock);
+                }
+            }
+            Log("Control.MonitorScaleResult", status);
+            WdfRequestComplete(request, status);
+            return;
+        }
+        if (code == SetTopologyIoctl) {
+            TopologyRequest* input = nullptr;
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(TopologyRequest), reinterpret_cast<void**>(&input), nullptr);
+            if (NT_SUCCESS(status)) {
+                bool valid = length == sizeof(TopologyRequest) && input->Version == 1 && input->Count >= 1 && input->Count <= MaxMonitors;
+                if (valid) for (UINT i = 0; i < input->Count; ++i)
+                    valid = valid && input->ScalePercent[i] >= 100 && input->ScalePercent[i] <= 500;
+                if (!valid) status = STATUS_INVALID_PARAMETER;
+                else {
+                    AcquireSRWLockExclusive(&data->lock);
+                    status = data->adapter ? Configure(data, input->Count, input->ScalePercent) : STATUS_DEVICE_NOT_READY;
+                    ReleaseSRWLockExclusive(&data->lock);
+                }
+            }
+            Log("Control.TopologyResult", status);
+            WdfRequestComplete(request, status);
+            return;
+        }
         ScaleRequest* input = nullptr;
         status = WdfRequestRetrieveInputBuffer(request, sizeof(ScaleRequest), reinterpret_cast<void**>(&input), nullptr);
         if (NT_SUCCESS(status)) {
@@ -263,12 +348,10 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
                 input->ScalePercent < 100 || input->ScalePercent > 500) status = STATUS_INVALID_PARAMETER;
             else {
                 AcquireSRWLockExclusive(&data->lock);
-                if (!data->adapter || !data->monitor) status = STATUS_DEVICE_NOT_READY;
-                else if (data->scale == input->ScalePercent) status = STATUS_SUCCESS;
-                else {
-                    status = Configure(data->adapter, data->monitor, input->ScalePercent);
-                    if (NT_SUCCESS(status)) data->scale = input->ScalePercent;
-                }
+                if (!data->adapter || !data->count) status = STATUS_DEVICE_NOT_READY;
+                else if (data->count != 1) status = STATUS_INVALID_DEVICE_STATE;
+                else if (data->scales[0] == input->ScalePercent) status = STATUS_SUCCESS;
+                else status = Configure(data, 1, &input->ScalePercent);
                 ReleaseSRWLockExclusive(&data->lock);
             }
         }
@@ -279,31 +362,17 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
 static NTSTATUS AdapterReady(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INIT_FINISHED* in) {
     Log("Adapter.Ready", in->AdapterInitStatus);
     if (!NT_SUCCESS(in->AdapterInitStatus)) return in->AdapterInitStatus;
-    WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MonitorContext);
-    attrs.EvtCleanupCallback = [](WDFOBJECT obj) { delete MonitorData(obj)->processor; MonitorData(obj)->processor = nullptr; };
-    IDDCX_MONITOR_INFO info{}; info.Size = sizeof(info);
-    info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
-    info.MonitorDescription.Size = sizeof(info.MonitorDescription);
-    info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-    info.MonitorContainerId = {0x3b4c80e6,0x6e92,0x4ff4,{0xae,0x67,0x1c,0x4e,0x59,0x8d,0x77,0x19}};
-    IDARG_IN_MONITORCREATE create{}; create.ObjectAttributes = &attrs; create.pMonitorInfo = &info;
-    IDARG_OUT_MONITORCREATE created{};
-    NTSTATUS status = IddCxMonitorCreate(adapter, &create, &created);
-    Log("Monitor.Create", status); if (!NT_SUCCESS(status)) return status;
-    MonitorData(created.MonitorObject)->device = AdapterData(adapter)->device;
-    IDARG_OUT_MONITORARRIVAL arrival{};
-    status = IddCxMonitorArrival(created.MonitorObject, &arrival);
-    Log("Monitor.Arrival", status); if (!NT_SUCCESS(status)) return status;
     auto data = AdapterData(adapter)->device;
     if (!data) return STATUS_DEVICE_NOT_READY;
     AcquireSRWLockExclusive(&data->lock);
-    status = Configure(adapter, created.MonitorObject, 100);
-    if (NT_SUCCESS(status)) { data->adapter = adapter; data->monitor = created.MonitorObject; data->scale = 100; }
+    data->adapter = adapter;
+    const UINT scale = 100;
+    NTSTATUS status = Configure(data, 1, &scale);
     ReleaseSRWLockExclusive(&data->lock);
     return status;
 }
 static NTSTATUS PowerOn(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
-    IDDCX_ADAPTER_CAPS caps{}; caps.Size = sizeof(caps); caps.MaxMonitorsSupported = 1;
+    IDDCX_ADAPTER_CAPS caps{}; caps.Size = sizeof(caps); caps.MaxMonitorsSupported = MaxMonitors;
     caps.Flags = (IDDCX_ADAPTER_FLAGS)(IDDCX_ADAPTER_FLAGS_REMOTE_SESSION_DRIVER | IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE);
     auto& d = caps.EndPointDiagnostics; d.Size = sizeof(d);
     d.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE; d.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
@@ -322,7 +391,8 @@ static NTSTATUS PowerOn(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
 static NTSTATUS PowerOff(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto data = DeviceData(device);
     AcquireSRWLockExclusive(&data->lock);
-    data->adapter = nullptr; data->monitor = nullptr;
+    data->adapter = nullptr; data->count = 0;
+    for (auto& monitor : data->monitors) monitor = nullptr;
     ReleaseSRWLockExclusive(&data->lock);
     return STATUS_SUCCESS;
 }

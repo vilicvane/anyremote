@@ -23,6 +23,7 @@ use windows::{
 
 const CONTROL_INTERFACE: GUID = GUID::from_u128(0x6728b82e_105e_4fa7_b694_249dd48bf120);
 const SET_SCALE_IOCTL: u32 = (0x22 << 16) | (2 << 14) | (0x801 << 2);
+const SET_MONITOR_SCALE_IOCTL: u32 = (0x22 << 16) | (2 << 14) | (0x811 << 2);
 struct Device(HANDLE);
 impl Drop for Device {
     fn drop(&mut self) {
@@ -40,11 +41,42 @@ fn scale_percent(dpi: u32) -> Result<u32> {
 /// Success acknowledges the requested display configuration, not the eventual
 /// APP DPI. Native geometry events and WGC frames confirm that separately.
 pub fn request_dpi(dpi: u32) -> Result<u32> {
+    let scale = scale_percent(dpi)?;
+    control(SET_SCALE_IOCTL, &[1, scale])?;
+    Ok(scale)
+}
+
+/// Update one preallocated display without overwriting the other APPs' scales.
+/// The driver serializes the read/modify/configure operation across processes.
+pub fn request_monitor_dpi(index: u32, dpi: u32) -> Result<u32> {
+    ensure!(index < 4, "display index must be 0..3");
+    let scale = scale_percent(dpi)?;
+    control(SET_MONITOR_SCALE_IOCTL, &[1, index, scale])?;
+    Ok(scale)
+}
+
+/// Lab topology: up to four 3840x2160 displays arranged horizontally. One
+/// session owner supplies the entire layout; callers must verify the native
+/// window DPI after Windows asynchronously applies these scale hints.
+#[allow(dead_code)] // Used by the topology owner probe, not individual APP hosts.
+pub fn request_topology(dpis: &[u32]) -> Result<Vec<u32>> {
+    const SET_TOPOLOGY_IOCTL: u32 = (0x22 << 16) | (2 << 14) | (0x810 << 2);
+    ensure!((1..=4).contains(&dpis.len()), "expected 1..4 display DPIs");
+    let scales = dpis
+        .iter()
+        .map(|dpi| scale_percent(*dpi))
+        .collect::<Result<Vec<_>>>()?;
+    let mut input = [1, dpis.len() as u32, 0, 0, 0, 0];
+    input[2..2 + scales.len()].copy_from_slice(&scales);
+    control(SET_TOPOLOGY_IOCTL, &input)?;
+    Ok(scales)
+}
+
+fn control(code: u32, input: &[u32]) -> Result<()> {
     ensure!(
         std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
         "remote IDD control is restricted to the lab VM"
     );
-    let scale = scale_percent(dpi)?;
     let mut session = 0;
     unsafe {
         ProcessIdToSessionId(GetCurrentProcessId(), &mut session)?;
@@ -112,22 +144,21 @@ pub fn request_dpi(dpi: u32) -> Result<u32> {
             }
             .context("open session remote IDD")?,
         );
-        let input = [1u32, scale]; // ScaleRequest: version, percentage; Windows LE ABI.
         let mut returned = 0;
         unsafe {
             DeviceIoControl(
                 device.0,
-                SET_SCALE_IOCTL,
+                code,
                 Some(input.as_ptr().cast()),
-                std::mem::size_of_val(&input) as u32,
+                std::mem::size_of_val(input) as u32,
                 None,
                 0,
                 Some(&mut returned),
                 None,
             )
         }
-        .context("request remote IDD scale")?;
-        return Ok(scale);
+        .context("request remote IDD configuration")?;
+        return Ok(());
     }
     anyhow::bail!("remote IDD interface changed during discovery")
 }
