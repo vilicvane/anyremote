@@ -1,6 +1,6 @@
 # 多 DPI 与会话交接验证
 
-2026-10-08。多窗口独立 DPI 已实现并通过实测；AnyRemote 与本机之间的正常往返保留 APP 实例。普通 RDP 不能接管本次用过自定义 provider 的原会话，仍是正式开发前需要解决的兼容性缺口。
+2026-10-08。多窗口独立 DPI 已实现并通过实测；AnyRemote 与本机之间的正常往返保留 APP 实例。普通 RDP 不能接管本次用过自定义 provider 的原会话，仍是正式开发前需要解决的兼容性缺口。2026-10-09 的[后续排查](rdp-session-handoff-investigation.md)已通过 LSM 运行日志定位到会话保留的协议 GUID 检查。
 
 ## 独立 DPI 的实现
 
@@ -48,7 +48,7 @@ Host 使用 Windows 自带 RDP ActiveX，只连接实验 VM，在屏幕外创建
 
 `rdp-live-session.txt`、`rdp-explicit-handoff.txt`、`rdp-from-restored-console.txt`、`rdp-baseline-reconnected.txt`、`rdp-cleanup.txt` 保存上述结果。`rdp-07/events.jsonl` 和 `rdp-08/events.jsonl` 有真正的 `login_complete` 事件，不能把它们当作接管原 APP 的成功证据。
 
-当前证据把问题限定在这台 VM 的会话兼容/仲裁路径，尚未分离自定义 protocol、remote IDD 和会话历史各自的影响。不能据此宣布 Windows 普遍禁止跨 provider 接管，也不能声称经过 console 就解决了共存。后续需要在新会话做 RDP-first / AnyRemote-first 对照，再决定同实例交接方案；本轮没有改协议类型来冒充 RDP，没有注销原 APP 会话，没有修改 Windows 二进制。
+本轮结束时，证据只把问题限定在这台 VM 的会话兼容/仲裁路径，尚未分离自定义 protocol、remote IDD 和会话历史各自的影响。后续 RDP-first 对照和 LSM 跟踪已确认本次 7069 的直接原因是会话保留的协议 GUID 与接入端不一致，详见上文链接。经过 console 不能清除这个记录；本轮没有改协议类型来冒充 RDP，没有注销原 APP 会话，没有修改 Windows 二进制。
 
 官方依据：[会话连接参数](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsconnectsessionw)、[RDP 登录事件](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscaxevents-onlogonerror)、[系统错误码](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--6000-8199-)。
 

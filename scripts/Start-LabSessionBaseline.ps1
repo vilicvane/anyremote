@@ -1,6 +1,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([string]$Binary = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v12\debug\anyremote-text-fixture.exe'))
+param(
+ [string]$Binary = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target\checkpoint-v12\debug\anyremote-text-fixture.exe'),
+ [ValidateRange(1,65535)][Nullable[int]]$SessionId
+)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
 $id=[Guid]::NewGuid().ToString('N')
@@ -29,7 +32,7 @@ try {
  $a=$d.Actions.Create(0);$a.Path=$exe;$a.Arguments='--state-file "'+$state+'" --activate';$a.WorkingDirectory=$dir
  $task=$folder.RegisterTaskDefinition($eventId,$d,0x12,$sid,$null,3)
  try {
-  $null=$task.Run($null)
+  __RUN_TASK__
   if(-not(Test-Path $state)){$null=Wait-Event -SourceIdentifier $eventId -Timeout 15}
   if(-not(Test-Path $state)){throw ('Baseline not ready; task result='+$task.LastTaskResult)}
   $r=Get-Content $state -Raw|ConvertFrom-Json
@@ -38,6 +41,7 @@ try {
 }catch{@{error=$_.Exception.Message;stack=$_.ScriptStackTrace}|ConvertTo-Json -Compress}
 '@
 $guest=$guest.Replace('__ID__',$id).Replace('__LEAF__',$leaf).Replace('__HASH__',$hash)
+$guest=$guest.Replace('__RUN_TASK__',$(if($null -ne $SessionId){'$null=$task.RunEx($null,4,'+$SessionId+',$null)'}else{'$null=$task.Run($null)'}))
 $reply=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action guestInvoke -Arguments @{script=$guest} -TimeoutSeconds 30
 $result=$reply.output|ConvertFrom-Json
 if($result.PSObject.Properties.Name -contains 'error'){throw $result.error}

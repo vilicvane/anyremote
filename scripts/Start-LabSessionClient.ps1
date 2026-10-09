@@ -84,7 +84,9 @@ try{
  $action=$definition.Actions.Create(0);$action.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$action.WorkingDirectory='C:\AnyRemoteLab'
  $action.Arguments='-NoProfile -WindowStyle Hidden -File '+$root+'\__SEQUENCE__ -ExpectedDllSha256 __SHA__ -RunName '+$run+' -Authenticate -InteractiveDemo'
  $task=$folder.RegisterTaskDefinition($run,$definition,0x12,$sid,$null,3)
- $null=$task.Run($null)
+ # Multiple logons of the same account must not launch the runner in an older
+ # disconnected session. Bind it to the APP session already checked above.
+ $null=$task.RunEx($null,4,$app.SessionId,$null)
  if([SessionReady]::WaitForSingleObject($ready,30000) -ne 0){throw 'Remote session did not report logon within deadline; inspect owned runner'}
  if([SessionReady]::WTSGetActiveConsoleSessionId() -eq $app.SessionId){throw 'APP session is still on the console'}
  @{run=$run;app_pid=$app.Id;app_hwnd=$fixture.main_hwnd;session_id=$app.SessionId;console_session_id=[SessionReady]::WTSGetActiveConsoleSessionId();task=$run;ready=$true}|ConvertTo-Json -Compress

@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Script,
     [ValidateRange(5,120)][int]$TimeoutSeconds = 30,
+    [ValidateRange(1,65535)][Nullable[int]]$SessionId,
     [switch]$Elevated
 )
 # Run one ordinary-user diagnostic on the dedicated VM's interactive desktop.
@@ -39,7 +40,8 @@ try {
  $d.Settings.ExecutionTimeLimit='PT3M';$d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
  $a=$d.Actions.Create(0);$a.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$a.Arguments='-NoProfile -WindowStyle Hidden -File "'+$scriptPath+'"'
  try {
-  $task=$f.RegisterTaskDefinition($name,$d,0x12,$sid,$null,3);$null=$task.Run($null)
+  $task=$f.RegisterTaskDefinition($name,$d,0x12,$sid,$null,3)
+  __RUN_TASK__
   if(-not(Test-Path $report)){$null=Wait-Event $name -Timeout __TIMEOUT__}
   if(-not(Test-Path $report)){throw ('Interactive outcome unknown; task='+$name+' result='+$task.LastTaskResult)}
   # Windows PowerShell's worker stdout can lose non-ASCII text. Preserve the
@@ -56,6 +58,7 @@ try {
 '@
 $guest=$guest.Replace('__ID__',$id).Replace('__ENCODED__',$encoded).Replace('__TIMEOUT__',[string]$TimeoutSeconds)
 $guest=$guest.Replace('__RUNLEVEL__',$(if($Elevated){'1'}else{'0'}))
+$guest=$guest.Replace('__RUN_TASK__',$(if($null -ne $SessionId){'$null=$task.RunEx($null,4,'+$SessionId+',$null)'}else{'$null=$task.Run($null)'}))
 $reply=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action guestInvoke -Arguments @{script=$guest} -TimeoutSeconds ($TimeoutSeconds+10)
 $result=$reply.output|ConvertFrom-Json
 if($result.PSObject.Properties.Name -contains 'payload'){
