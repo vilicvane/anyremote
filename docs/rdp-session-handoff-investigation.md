@@ -4,6 +4,8 @@
 
 本次没有修复跨协议交接。回到 console、卸载 provider 和重启 TermService 都不足以清除已观察到的会话协议记录，因此不能把这些清理步骤作为“恢复普通 RDP 兼容”的验收标准。
 
+2026-10-09，用户同意将此结果记录为当前方案的 limitation。限制作用于整个登录会话，与 APP 最初在本机还是远程启动无关；本机和 AnyRemote 继续使用同一实例的结果仍成立。这里只确认普通 RDP 与当前 provider 的交接限制，不推广为所有其他远程桌面都不可用。此项保留为已知边界，不以注销、重启 APP 或改变协议身份作为通过验收的替代办法。其余能力的验证顺序见 [验证状态](validation-status.md)。
+
 ## 实测与对照
 
 实验仅操作 ANYREMOTE-LAB。Host 使用 Windows RDP ActiveX，在屏幕外创建不激活的诊断窗口，没有注入 Host 键鼠。沿用前一轮的 Session 1；新建 Session 11 作为尚未使用 AnyRemote 的 RDP 对照。

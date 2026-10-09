@@ -1,6 +1,6 @@
 # 多 DPI 与会话交接验证
 
-2026-10-08。多窗口独立 DPI 已实现并通过实测；AnyRemote 与本机之间的正常往返保留 APP 实例。普通 RDP 不能接管本次用过自定义 provider 的原会话，仍是正式开发前需要解决的兼容性缺口。2026-10-09 的[后续排查](rdp-session-handoff-investigation.md)已通过 LSM 运行日志定位到会话保留的协议 GUID 检查。
+2026-10-08。多窗口独立 DPI 已实现并通过实测；AnyRemote 与本机之间的正常往返保留 APP 实例。普通 RDP 不能接管本次用过自定义 provider 的原会话。2026-10-09 的[后续排查](rdp-session-handoff-investigation.md)已通过 LSM 运行日志定位到会话保留的协议 GUID 检查；用户随后同意将其记录为当前方案的 limitation。跨协议交接未通过，不再列作原因未明的待验证项。
 
 ## 独立 DPI 的实现
 

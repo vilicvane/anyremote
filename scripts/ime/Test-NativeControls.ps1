@@ -1,7 +1,8 @@
 param(
  [Parameter(Mandatory)][string]$Cli,
  [Parameter(Mandatory)][string]$AgentDll,
- [string]$WindowHelpers='C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v2.ps1'
+ [string]$WindowHelpers='C:\AnyRemoteLab\scripts\thirdparty-window-diagnostics-v2.ps1',
+ [string]$FixtureRecord=(Join-Path $env:TEMP 'ime-fixtures.json')
 )
 $ErrorActionPreference='Stop'
 if($env:COMPUTERNAME -ne 'ANYREMOTE-LAB'){throw 'VM only'}
@@ -46,7 +47,7 @@ function Text {[TsfFocus]::ReadText($script:f.edit)}
 function Seed([string]$text,[int]$start=0,[int]$end=0){$null=[TsfFocus]::SendMessageW([IntPtr]$script:f.edit,0xC,[IntPtr]0,$text);$null=[TsfFocus]::SendMessageW([IntPtr]$script:f.edit,0xB1,[IntPtr]$start,[IntPtr]$end)}
 function Check([bool]$ok,[string]$why){if(-not $ok){throw $why}}
 function Case([string]$name,[scriptblock]$test){try{$data=& $test;$records.Add(@{control=$script:f.name;case=$name;passed=$true;data=$data})}catch{$records.Add(@{control=$script:f.name;case=$name;passed=$false;error=$_.ToString();stderr=if($script:p.HasExited){$script:errors.GetAwaiter().GetResult()}else{''}});if(-not $script:p.HasExited){try{$null=Send @{kind='abort';composition=$script:imeId}}catch{}}}}
-foreach($script:f in (Get-Content (Join-Path $env:TEMP 'ime-fixtures.json') -Raw|ConvertFrom-Json)){
+foreach($script:f in (Get-Content -LiteralPath $FixtureRecord -Raw|ConvertFrom-Json)){
  $e=[LabWindows]::Read($f.edit);[TsfFocus]::Click($f.hwnd,$f.pid,($e.Bounds.Left+30),($e.Bounds.Top+20))
  $info=[Diagnostics.ProcessStartInfo]::new($Cli);$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true;$info.RedirectStandardInput=$true
  foreach($a in @('run','--pid',$f.pid,'--hwnd',$f.hwnd,'--dll',$AgentDll)){$info.ArgumentList.Add([string]$a)}

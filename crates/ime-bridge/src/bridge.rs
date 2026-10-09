@@ -159,7 +159,8 @@ fn command(hwnd: HWND, pid: u32, tid: u32, cmd: Command, stop: Option<HANDLE>) -
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut actual)) } == tid && actual == pid,
         "IME window expired"
     );
-    if unsafe {
+    let dispatched = unsafe {
+        SetLastError(ERROR_SUCCESS);
         SendMessageTimeoutW(
             hwnd,
             message(),
@@ -169,10 +170,16 @@ fn command(hwnd: HWND, pid: u32, tid: u32, cmd: Command, stop: Option<HANDLE>) -
             3000,
             None,
         )
-    }
-    .0 == 0
-    {
+    };
+    if dispatched.0 == 0 {
+        let error = unsafe { GetLastError() };
         map.cancel();
+        if error != ERROR_SUCCESS {
+            return Err(
+                anyhow::Error::new(windows::core::Error::from_hresult(error.to_hresult()))
+                    .context("IME dispatcher failed; do not retry text"),
+            );
+        }
         anyhow::bail!("IME dispatcher timeout; do not retry text");
     }
     map.wait_or_stop(stop)

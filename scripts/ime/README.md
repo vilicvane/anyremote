@@ -1,6 +1,8 @@
 # 输入法验证脚本
 
-这些脚本仅在 `ANYREMOTE-LAB` 专用 Windows VM 内操作窗口，要求 PowerShell 7。不要在宿主默认桌面运行输入注入。主机可通过已有 `Invoke-LabInteractiveTask.ps1` 执行它们；仅安装、卸载 TIP 和 Windows 语言组件需要 VM 管理员，编辑验证应使用 APP 所在的普通交互用户。
+这些脚本仅在 `ANYREMOTE-LAB` 专用 Windows VM 内操作窗口，要求 PowerShell 7。不要在宿主默认桌面运行输入注入。主机可通过已有 `Invoke-LabInteractiveTask.ps1` 执行它们；安装、卸载 TIP 和 Windows 语言组件需要 VM 管理员。普通 APP 编辑验证使用普通交互用户；明确的 High APP 对照使用同会话高权限调用，不能用提权运行替代普通 APP 的权限验证。
+
+管理员 APP 的小范围对照见 [权限边界验证](../../docs/ime-integrity-validation.md)。`Start-NativeFixtures.ps1 -Record` 和 `Test-NativeControls.ps1 -FixtureRecord` 可指定独立清单；`Test-IntegrityRelay.ps1` 必须以 Medium 运行，由另一个 High `ime_integrity_probe` 提供固定目标的 TSF 桥接。它们是实验入口，尚未接入普通 GUI 客户端的高权限 IME 路径。
 
 ## 远端代理
 

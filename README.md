@@ -2,7 +2,9 @@
 
 本项目目前是 Rust 实验工具，用于验证单 APP 窗口采集、关联弹窗、输入投递和 Windows 会话边界。目标是主机无显示器或锁屏时仍能远程使用 APP，解锁后继续操作同一实例的原生窗口，并支持经过授权的 UAC 操作。
 
-RDP 兼容性目标是最终产品保留用户使用 RDP 的能力，允许通过交接或交替使用实现共存，不要求 RDP 与 AnyRemote 同时控制会话。具体交接和恢复行为仍需实测。
+当前方案的已知限制：在已测试的 Windows 版本上，同一登录会话一旦由 AnyRemote 的自定义协议 provider 接管，退出 AnyRemote 或返回本机后仍不能由普通 RDP 接管。原 APP 可以继续在本机或 AnyRemote 中使用；注销会话会结束这些 APP。2026-10-09 已将此项记录为当前方案的 limitation，不再列作原因未明的待验证项。这不等于所有其他远程桌面方案都不可用，也不代表已经满足原先保留同实例、与 RDP 交替使用的目标。见 [交接排查](docs/rdp-session-handoff-investigation.md)。
+
+当前能力、剩余验证和已知缺口的汇总见 [验证状态](docs/validation-status.md)。下文保留各轮实验记录，其中早期的“尚未实现／待验收”应结合后续结果阅读。
 
 当前实测、证据与方案判断见 [Windows 预研记录](docs/windows-prestudy.md)。已实现 Rust 单 APP 客户端，并在 Windows 11 Pro build 26300 用自定义 provider + remote IDD 接管原会话，验证锁屏接入、交互和正常断开后的本机恢复。2026-10-06 已接入 [QUIC 网络 Demo](docs/quic-demo.md)，并完成主机与 VM 之间的 UDP 网络验证；真实公网和完整产品生命周期仍待验收。
 

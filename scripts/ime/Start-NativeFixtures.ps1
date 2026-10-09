@@ -1,4 +1,7 @@
-param([Parameter(Mandatory)][string]$Binary)
+param(
+ [Parameter(Mandatory)][string]$Binary,
+ [string]$Record=(Join-Path $env:TEMP 'ime-fixtures.json')
+)
 $ErrorActionPreference='Stop'
 if($env:COMPUTERNAME -cne 'ANYREMOTE-LAB'){throw 'Dedicated VM only'}
 $records=@()
@@ -20,5 +23,5 @@ foreach($name in @('edit','rich')){
   $records+=@{name=$name;pid=$p.Id;hwnd=$s.main_hwnd;edit=$s.edit_hwnd;state=$state}
  }finally{$watch.Dispose()}
 }
-$records|ConvertTo-Json|Set-Content (Join-Path $env:TEMP 'ime-fixtures.json')
+$records|ConvertTo-Json|Set-Content -LiteralPath $Record
 $records
