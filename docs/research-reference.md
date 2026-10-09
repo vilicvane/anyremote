@@ -1,0 +1,44 @@
+# 预研参考
+
+## 源码与历史
+
+预研位于同一远端的 [research/windows-app-remoting 分支](https://github.com/vilicvane/anyremote/tree/research/windows-app-remoting)，本机完整仓库位于 `research/`。正式版 `main` 重新初始化历史，两者独立提交和推送。
+
+进入正式开发前的代码基线是 [`d6b2a40`](https://github.com/vilicvane/anyremote/commit/d6b2a40f8837f23efe0ba3009349e36bd5ba00d7)。完整范围和证据边界以 [验证状态](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/validation-status.md) 为入口；实验成功不能直接推广成所有 APP 均兼容。
+
+| 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
+| --- | --- | --- |
+| 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |
+| 主窗口、弹层、窗口状态 | `src/window_family.rs`、`src/app_surfaces.rs`、`src/window_placement.rs` | `popup-overlap-validation.md`、`multi-app-acceptance.md` |
+| 捕获、编解码、显示和帧延迟 | `src/capture.rs`、`src/gpu_video.rs`、`src/client_compositor.rs`、`src/frame_latency.rs` | `video-gpu-pipeline.md`、`frame-pacing.md` |
+| 键鼠与跨权限输入 | `src/client_keyboard.rs`、`src/privileged_input.rs`、`src/bin/input_helper.rs` | `privileged-windows.md`、`uac-control.md` |
+| 输入法、TSF 与跨权限组词 | `crates/ime-bridge/`、`src/client_ime.rs`、`src/remote_ime.rs` | `ime-redirection.md`、`ime-integrity-validation.md` |
+| QUIC 和协议 | `src/quic_transport.rs`、`src/demo_transport.rs`、`src/remote_wire.rs` | `quic-demo.md` |
+| 音频、麦克风 | `src/audio_capture.rs`、`src/audio_codec.rs`、`src/microphone.rs` | `microphone.md` |
+| 系统 WebAuthn、Passkey | `src/system_passkey.rs`、`src/passkey_stream.rs`、`src/bin/passkey_bridge.rs` | `passkey.md` |
+| 剪贴板、文件交换 | `src/clipboard_exchange.rs`、`src/data_transfer.rs`、`src/exchange_stream.rs` | `quic-demo.md` |
+
+## 已知边界
+
+- 当前自定义会话 provider 使用过的同一登录会话，退出 AnyRemote 或回到本机后，仍不能交给普通 RDP 接管。保留原实例的本机与 AnyRemote 往返已验证；用户已接受前述限制。见 `research/docs/rdp-session-handoff-investigation.md`。
+- 源端刷新相位同步没有实现；帧率限制和显示反馈测量不能替代它。更底层显示路线属于可选的进一步预研。
+- 重度弱网仍存在排队延迟；自适应码率、媒体过期处理和独立控制下行需要在正式实现中补齐。
+- 高权限 APP 的 TSF 方案已通过范围受限的实验，完整客户端助手接入仍待实现。多窗口生命周期、原生文件拖放、原锁态恢复等也有明确的后续工作。
+- Windows Hello 和 1Password 已经用户完成创建、使用和签名验证。系统插件可见性涉及调用程序的可信代码签名；实验中的临时信任不等于正式部署方案。
+
+## 本机实验数据
+
+2026-10-09 整理工作目录时，原 Git 目录、源码及 `target/` 移入 `research/`，原有索引和提交保持一致。正式版在当前路径重新初始化。
+
+`artifacts/` 和 `appsandbox.log` 留在当前根目录并被忽略。实验 VM 的虚拟磁盘、服务和历史记录使用原绝对路径，本次没有迁移虚拟机存储或修改其注册。
+
+预研文档中原来的 `artifacts/...` 链接，在这个本机布局下需从正式版根目录解析。历史报告和旧启动记录保留原文；旧构建产物已移入 `research/target/`，需要运行某轮实验时重新核对并生成启动记录。Git 分支不包含这些本机数据、证书或凭据。
+
+App Sandbox 管理仍可显式选择原配置，例如在正式版根目录执行：
+
+```powershell
+$env:ANYREMOTE_LAB_CONFIG = (Resolve-Path ./artifacts/appsandbox-migration/lab-config.json).Path
+./research/scripts/Invoke-LabVmRequest.ps1 -Action status
+```
+
+此命令只查询状态；旧 Demo 的完整启动流程未作为目录整理的一部分重新验收。
