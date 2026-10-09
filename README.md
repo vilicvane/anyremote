@@ -2,7 +2,16 @@
 
 以单个 APP 为单位的远程交互项目。正式版从 Windows 开始，使用 Rust 开发。
 
-`main` 是正式开发分支，目前只建立工作目录和预研参考入口，尚未引入产品实现。
+`main` 是正式开发分支，已建立首批可复用 Rust crates，尚无完整产品客户端。包采用 MIT 许可证，尚未发布到 crates.io。
+
+| 包 | 能力 |
+| --- | --- |
+| [anyremote-capture](crates/anyremote-capture/) | Windows 窗口/显示器捕获与自有 GPU 帧 |
+| [anyremote-input](crates/anyremote-input/) | 原始键盘同步与鼠标输入所有权 |
+| [anyremote-audio](crates/anyremote-audio/) | 进程音频、默认麦克风及事件取消 |
+| [anyremote-webauthn](crates/anyremote-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
+
+模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
 
 ## 工作目录
 
@@ -11,6 +20,7 @@ anyremote/
   .git/         正式版仓库，分支 main
   AGENTS.md     开发约定和预研入口
   docs/         正式版文档
+  crates/       独立可打包的 Rust 库
   research/     独立预研仓库，分支 research/windows-app-remoting
   artifacts/    本机实验数据，不进入 Git
 ```

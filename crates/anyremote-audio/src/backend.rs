@@ -1,0 +1,596 @@
+use anyhow::{Context, Result, ensure};
+use std::{
+    mem::{ManuallyDrop, size_of},
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Media::Audio::*,
+        System::{
+            Com::{BLOB, StructuredStorage::*},
+            Threading::*,
+            Variant::VT_BLOB,
+        },
+    },
+    core::{Interface, PCWSTR, Ref, implement},
+};
+
+pub const RATE: u32 = 48_000;
+pub const CHANNELS: u16 = 2;
+pub fn format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: 1,
+        nChannels: CHANNELS,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * 4,
+        nBlockAlign: 4,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FormatInfo {
+    pub rate: u32,
+    pub channels: u16,
+}
+impl From<&WAVEFORMATEX> for FormatInfo {
+    fn from(f: &WAVEFORMATEX) -> Self {
+        Self {
+            rate: f.nSamplesPerSec,
+            channels: f.nChannels,
+        }
+    }
+}
+
+/// Local microphones use the platform's communication processing. RAW is for
+/// virtual ingress and diagnostics, not the default physical microphone policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Processing {
+    Communications,
+    System,
+    Raw,
+}
+impl Processing {
+    fn properties(self) -> AudioClientProperties {
+        AudioClientProperties {
+            cbSize: size_of::<AudioClientProperties>() as u32,
+            bIsOffload: false.into(),
+            eCategory: if self == Self::Communications {
+                AudioCategory_Communications
+            } else {
+                AudioCategory_Other
+            },
+            Options: if self == Self::Raw {
+                AUDCLNT_STREAMOPTIONS_RAW
+            } else {
+                AUDCLNT_STREAMOPTIONS_NONE
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EndpointInfo {
+    pub processing: Processing,
+    // Acceptance of RAW does not prove that hardware/always-on effects vanish.
+    pub raw_accepted: bool,
+    pub fallback_reason: Option<String>,
+    pub mix_format: FormatInfo,
+    pub buffer_frames: u32,
+    pub stream_latency_100ns: i64,
+}
+
+fn raw_unsupported(error: &windows::core::Error) -> bool {
+    error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED
+}
+
+/// Initializes a shared stream without starting capture/playback or changing
+/// endpoint/global settings. Conversion is done by WASAPI at the device boundary.
+/// Communications processing belongs at the local physical microphone; RAW
+/// avoids adding a second processing stage at the remote virtual ingress.
+pub fn open_endpoint(
+    device: &IMMDevice,
+    processing: Processing,
+) -> Result<(IAudioClient, EndpointInfo)> {
+    use windows::Win32::System::Com::*;
+    let initialize = |processing: Processing| -> windows::core::Result<IAudioClient> {
+        // SAFETY: device remains owned; initialized properties and PCM format live through these synchronous calls.
+        unsafe {
+            let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
+            client
+                .cast::<IAudioClient2>()?
+                .SetClientProperties(&processing.properties())?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                0,
+                0,
+                &format(),
+                None,
+            )?;
+            Ok(client)
+        }
+    };
+    let prefer_raw = processing == Processing::Raw;
+    let (client, raw_accepted, fallback_reason) = match initialize(processing) {
+        Ok(client) => (client, prefer_raw, None),
+        // Retry only an explicit RAW capability failure, on a fresh client.
+        // Device loss, privacy denial and other errors must remain failures.
+        Err(e) if prefer_raw && raw_unsupported(&e) => (
+            initialize(Processing::System).context("initialize endpoint without RAW support")?,
+            false,
+            Some(format!(
+                "RAW unsupported by endpoint (0x{:08X})",
+                e.code().0 as u32
+            )),
+        ),
+        Err(e) => return Err(e).context("initialize audio endpoint"),
+    };
+    // SAFETY: GetMixFormat returns CoTaskMem-owned storage, copied before freeing; the client stays live.
+    unsafe {
+        let mix = client.GetMixFormat()?;
+        ensure!(!mix.is_null(), "Missing audio engine format");
+        let mix_format = FormatInfo::from(&*mix);
+        CoTaskMemFree(Some(mix.cast()));
+        let info = EndpointInfo {
+            processing,
+            raw_accepted,
+            fallback_reason,
+            mix_format,
+            buffer_frames: client.GetBufferSize()?,
+            stream_latency_100ns: client.GetStreamLatency()?,
+        };
+        Ok((client, info))
+    }
+}
+
+pub struct Event(HANDLE);
+// Kernel events are thread-safe synchronization objects. Ownership stays with
+// this wrapper; shared users retain an Arc until their waits have ended.
+// SAFETY: an owned kernel event has no thread affinity; ownership prevents use after CloseHandle.
+unsafe impl Send for Event {}
+// SAFETY: Windows permits concurrent event waits/signals; Arc keeps the handle alive.
+unsafe impl Sync for Event {}
+impl Event {
+    pub fn new() -> Result<Self> {
+        // SAFETY: no borrowed security descriptor or name; this wrapper owns the new event.
+        Ok(Self(unsafe { CreateEventW(None, false, false, None)? }))
+    }
+    pub fn handle(&self) -> HANDLE {
+        self.0
+    }
+    pub fn manual() -> Result<Self> {
+        // SAFETY: the unnamed manual-reset event is owned by this wrapper.
+        Ok(Self(unsafe { CreateEventW(None, true, false, None)? }))
+    }
+    pub fn signal(&self) {
+        // SAFETY: self owns a live event handle for the duration of SetEvent.
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the unique event wrapper closes the handle once, after its final Arc drops.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activation {
+    sender: Mutex<Option<mpsc::Sender<windows::core::Result<IAudioClient>>>>,
+    // Keep activation storage alive even if the caller's failure deadline expires.
+    params: AUDIOCLIENT_ACTIVATION_PARAMS,
+}
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
+    fn ActivateCompleted(
+        &self,
+        operation: Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: COM supplies a live callback operation; returned interface and HRESULT are checked before casting.
+        let result = (|| unsafe {
+            let mut hr = windows::core::HRESULT(0);
+            let mut interface = None;
+            operation.ok()?.GetActivateResult(&mut hr, &mut interface)?;
+            hr.ok()?;
+            interface.ok_or_else(windows::core::Error::empty)?.cast()
+        })();
+        if let Some(sender) = self.sender.lock().unwrap().take() {
+            let _ = sender.send(result);
+        }
+        Ok(())
+    }
+}
+
+pub fn activate(pid: u32) -> Result<IAudioClient> {
+    ensure!(pid != 0, "process capture requires an explicit nonzero PID");
+    let (sender, receiver) = mpsc::channel();
+    let activation = windows::core::ComObject::new(Activation {
+        sender: Mutex::new(Some(sender)),
+        params: AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        },
+    });
+    // VT_BLOB borrows callback-owned storage. PROPVARIANT's automatic Drop would
+    // incorrectly CoTaskMemFree that borrowed pointer after activation.
+    let params = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&activation.params as *const AUDIOCLIENT_ACTIVATION_PARAMS)
+                            .cast_mut()
+                            .cast(),
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    });
+    let callback: IActivateAudioInterfaceCompletionHandler = activation.into_interface();
+    // SAFETY: the callback owns activation params, including after the timeout; VT_BLOB borrows that stable storage.
+    let _operation = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*params),
+            &callback,
+        )
+    }
+    .context("activate process audio interface")?;
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .context("audio activation deadline")?
+        .context("process loopback activation result")
+}
+
+// Device callbacks only signal an event. COM registration is owned by the
+// capture thread and removed before releasing the notification interface.
+#[implement(IMMNotificationClient)]
+struct DeviceNotification {
+    id: String,
+    follow_default: bool,
+    changed: Arc<Event>,
+}
+impl DeviceNotification_Impl {
+    fn matches(&self, id: &PCWSTR) -> bool {
+        // SAFETY: the notification API owns this non-null terminated ID for the callback duration.
+        !id.is_null() && unsafe { id.to_string() }.is_ok_and(|id| id == self.id)
+    }
+}
+impl IMMNotificationClient_Impl for DeviceNotification_Impl {
+    fn OnDeviceStateChanged(&self, id: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
+        if self.matches(id) && state != DEVICE_STATE_ACTIVE {
+            self.changed.signal();
+        }
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, id: &PCWSTR) -> windows::core::Result<()> {
+        if self.matches(id) {
+            self.changed.signal();
+        }
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        id: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if self.follow_default && flow == eCapture && role == eCommunications && !self.matches(id) {
+            self.changed.signal();
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(
+        &self,
+        _: &PCWSTR,
+        _: &windows::Win32::Foundation::PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+struct DeviceWatch {
+    enumerator: IMMDeviceEnumerator,
+    callback: IMMNotificationClient,
+    changed: Arc<Event>,
+}
+impl DeviceWatch {
+    fn new(
+        enumerator: IMMDeviceEnumerator,
+        device: &IMMDevice,
+        follow_default: bool,
+    ) -> Result<Self> {
+        // SAFETY: enumerator/device remain owned; GetId storage is copied/freed and callback registration is retained by DeviceWatch.
+        unsafe {
+            let id = device.GetId()?;
+            let text = id.to_string();
+            windows::Win32::System::Com::CoTaskMemFree(Some(id.0.cast()));
+            let text = text?;
+            let changed = Arc::new(Event::manual()?);
+            let callback: IMMNotificationClient = DeviceNotification {
+                id: text.clone(),
+                follow_default,
+                changed: changed.clone(),
+            }
+            .into();
+            enumerator.RegisterEndpointNotificationCallback(&callback)?;
+            let watch = Self {
+                enumerator,
+                callback,
+                changed,
+            };
+            ensure!(
+                device.GetState()? == DEVICE_STATE_ACTIVE,
+                "Microphone became unavailable"
+            );
+            if follow_default {
+                // Close the selection/registration race: a default change before
+                // RegisterEndpointNotificationCallback would otherwise be missed.
+                let current = watch
+                    .enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eCommunications)?;
+                let current_id = current.GetId()?;
+                let current_text = current_id.to_string();
+                windows::Win32::System::Com::CoTaskMemFree(Some(current_id.0.cast()));
+                if current_text? != text {
+                    watch.changed.signal();
+                }
+            }
+            Ok(watch)
+        }
+    }
+}
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        // SAFETY: the registration and both COM interfaces remain alive until unregistration completes.
+        unsafe {
+            let _ = self
+                .enumerator
+                .UnregisterEndpointNotificationCallback(&self.callback);
+        }
+    }
+}
+
+pub struct Packet {
+    pub pcm: Vec<u8>,
+    pub frames: u32,
+    pub flags: u32,
+    pub device_position: u64,
+    pub qpc_100ns: u64,
+}
+pub struct Capture {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    ready: Event,
+    target: Option<HANDLE>,
+    device_watch: Option<DeviceWatch>,
+    pub endpoint_info: Option<EndpointInfo>,
+}
+impl Capture {
+    pub fn start(pid: u32) -> Result<Self> {
+        // SAFETY: PID is an opaque identifier; the returned handle is owned and closed on every path.
+        let target = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )?
+        };
+        // SAFETY: target, client, format and event remain owned; GetService and Start precede publishing the complete capture.
+        let result = (|| unsafe {
+            ensure!(
+                WaitForSingleObject(target, 0) == WAIT_TIMEOUT,
+                "target process exited"
+            );
+            let client = activate(pid)?;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    0,
+                    0,
+                    &format(),
+                    None,
+                )
+                .context("initialize process capture")?;
+            let ready = Event::new()?;
+            client.SetEventHandle(ready.handle())?;
+            let capture = client.GetService()?;
+            client.Start()?;
+            Ok(Self {
+                client,
+                capture,
+                ready,
+                target: Some(target),
+                device_watch: None,
+                endpoint_info: None,
+            })
+        })();
+        if result.is_err() {
+            // SAFETY: initialization failed before ownership transferred into Capture, so this closes the local process handle once.
+            unsafe {
+                let _ = CloseHandle(target);
+            }
+        }
+        result
+    }
+    /// Opens an explicitly selected capture endpoint, or the current default
+    /// communications microphone. Call only after the user enables forwarding.
+    pub fn capture_device(endpoint: Option<&str>, processing: Processing) -> Result<Self> {
+        if let Some(id) = endpoint {
+            ensure!(
+                !id.is_empty() && !id.contains('\0') && id.len() <= 32768,
+                "invalid audio endpoint ID"
+            );
+        }
+        use windows::Win32::System::Com::*;
+        // SAFETY: the endpoint string is validated and terminated; enumerator/device/watch stay alive through setup.
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+            let device = if let Some(id) = endpoint {
+                let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+                enumerator.GetDevice(PCWSTR(wide.as_ptr()))?
+            } else {
+                enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                    .context("default communications microphone")?
+            };
+            let direction: IMMEndpoint = device.cast()?;
+            ensure!(
+                direction.GetDataFlow()? == eCapture,
+                "Selected device is not a microphone"
+            );
+            let device_watch = DeviceWatch::new(enumerator, &device, endpoint.is_none())?;
+            let (client, endpoint_info) =
+                open_endpoint(&device, processing).context("initialize microphone capture")?;
+            let ready = Event::new()?;
+            client.SetEventHandle(ready.handle())?;
+            let capture = client.GetService()?;
+            client.Start()?;
+            Ok(Self {
+                client,
+                capture,
+                ready,
+                target: None,
+                device_watch: Some(device_watch),
+                endpoint_info: Some(endpoint_info),
+            })
+        }
+    }
+    pub fn run_until(
+        &self,
+        stop: HANDLE,
+        mut consume: impl FnMut(Packet) -> Result<bool>,
+    ) -> Result<crate::StopReason> {
+        // SAFETY: all waited handles are owned for this call; each WASAPI buffer is validated, copied and released before invoking user code.
+        unsafe {
+            loop {
+                let mut handles = vec![stop];
+                let target_index = self.target.map(|target| {
+                    let i = handles.len() as u32;
+                    handles.push(target);
+                    i
+                });
+                let device_index = self.device_watch.as_ref().map(|watch| {
+                    let i = handles.len() as u32;
+                    handles.push(watch.changed.handle());
+                    i
+                });
+                let ready_index = handles.len() as u32;
+                handles.push(self.ready.handle());
+                let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                if wait == WAIT_OBJECT_0 {
+                    return Ok(crate::StopReason::Cancelled);
+                }
+                if device_index.is_some_and(|i| wait.0 == WAIT_OBJECT_0.0 + i) {
+                    return Ok(crate::StopReason::DeviceChanged);
+                }
+                let exited = target_index.is_some_and(|i| wait.0 == WAIT_OBJECT_0.0 + i);
+                if exited {
+                    return Ok(crate::StopReason::ProcessExited);
+                }
+                if wait.0 != WAIT_OBJECT_0.0 + ready_index {
+                    return Err(windows::core::Error::from_thread()).context("wait for audio");
+                }
+                while self.capture.GetNextPacketSize()? != 0 {
+                    let (mut data, mut frames, mut flags, mut device_position, mut qpc_100ns) =
+                        (std::ptr::null_mut(), 0, 0, 0, 0);
+                    self.capture.GetBuffer(
+                        &mut data,
+                        &mut frames,
+                        &mut flags,
+                        Some(&mut device_position),
+                        Some(&mut qpc_100ns),
+                    )?;
+                    let result = (|| {
+                        ensure!(frames <= RATE, "oversized audio packet: {frames}");
+                        let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                            vec![0; frames as usize * 4]
+                        } else {
+                            ensure!(!data.is_null(), "missing non-silent audio samples");
+                            std::slice::from_raw_parts(data, frames as usize * 4).to_vec()
+                        };
+                        Ok(Packet {
+                            pcm,
+                            frames,
+                            flags,
+                            device_position,
+                            qpc_100ns,
+                        })
+                    })();
+                    self.capture.ReleaseBuffer(frames)?;
+                    if !consume(result?)? {
+                        return Ok(crate::StopReason::ConsumerStopped);
+                    }
+                    if WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 {
+                        return Ok(crate::StopReason::Cancelled);
+                    }
+                    if self
+                        .target
+                        .is_some_and(|p| WaitForSingleObject(p, 0) == WAIT_OBJECT_0)
+                    {
+                        return Ok(crate::StopReason::ProcessExited);
+                    }
+                    if self.device_watch.as_ref().is_some_and(|w| {
+                        WaitForSingleObject(w.changed.handle(), 0) == WAIT_OBJECT_0
+                    }) {
+                        return Ok(crate::StopReason::DeviceChanged);
+                    }
+                }
+            }
+        }
+    }
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // SAFETY: Capture owns the started client and optional process handle; Stop precedes resource release.
+        unsafe {
+            let _ = self.client.Stop();
+            if let Some(target) = self.target {
+                let _ = CloseHandle(target);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn raw_fallback_does_not_mask_privacy_device_or_format_errors() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        assert!(raw_unsupported(&windows::core::Error::from_hresult(
+            AUDCLNT_E_RAW_MODE_UNSUPPORTED
+        )));
+        for code in [
+            E_ACCESSDENIED,
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_UNSUPPORTED_FORMAT,
+        ] {
+            assert!(!raw_unsupported(&windows::core::Error::from_hresult(code)));
+        }
+    }
+}
