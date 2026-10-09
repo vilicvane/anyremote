@@ -6,11 +6,14 @@
 
 进入正式开发前的代码基线是 [`d6b2a40`](https://github.com/vilicvane/anyremote/commit/d6b2a40f8837f23efe0ba3009349e36bd5ba00d7)。完整范围和证据边界以 [验证状态](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/validation-status.md) 为入口；实验成功不能直接推广成所有 APP 均兼容。
 
+2026-10-09 的完整桌面及 UAC 恢复补充预研位于本机 research 提交 `e5ecd82`；它不改变正式版尚无产品实现的状态。
+
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
 | 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |
 | 主窗口、弹层、窗口状态 | `src/window_family.rs`、`src/app_surfaces.rs`、`src/window_placement.rs` | `popup-overlap-validation.md`、`multi-app-acceptance.md` |
 | 捕获、编解码、显示和帧延迟 | `src/capture.rs`、`src/gpu_video.rs`、`src/client_compositor.rs`、`src/frame_latency.rs` | `video-gpu-pipeline.md`、`frame-pacing.md` |
+| 同一会话 APP / 完整桌面视图 | `src/capture.rs`、`examples/desktop_capture_probe.rs`、`scripts/Test-LabActiveSessionUac.ps1` | `full-session-view.md` |
 | 键鼠与跨权限输入 | `src/client_keyboard.rs`、`src/privileged_input.rs`、`src/bin/input_helper.rs` | `privileged-windows.md`、`uac-control.md` |
 | 输入法、TSF 与跨权限组词 | `crates/ime-bridge/`、`src/client_ime.rs`、`src/remote_ime.rs` | `ime-redirection.md`、`ime-integrity-validation.md` |
 | QUIC 和协议 | `src/quic_transport.rs`、`src/demo_transport.rs`、`src/remote_wire.rs` | `quic-demo.md` |
@@ -20,6 +23,7 @@
 
 ## 已知边界
 
+- 2026-10-09 追加验证：同一会话的完整桌面捕获、重叠窗口及 APP 捕获共存；SYSTEM 助手捕获并取消 UAC 后，普通桌面及原 APP 捕获恢复。后续目标是在客户端切换 APP / 桌面视图并保留实例；切换协议、整桌面输入及连续安全桌面视频尚未接入。
 - 当前自定义会话 provider 使用过的同一登录会话，退出 AnyRemote 或回到本机后，仍不能交给普通 RDP 接管。保留原实例的本机与 AnyRemote 往返已验证；用户已接受前述限制。见 `research/docs/rdp-session-handoff-investigation.md`。
 - 源端刷新相位同步没有实现；帧率限制和显示反馈测量不能替代它。更底层显示路线属于可选的进一步预研。
 - 重度弱网仍存在排队延迟；自适应码率、媒体过期处理和独立控制下行需要在正式实现中补齐。
