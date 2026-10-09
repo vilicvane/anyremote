@@ -85,7 +85,7 @@ pub struct CapturedFrame {
     pub timestamp_100ns: i64,
 }
 
-/// Owns one HWND capture. Keep it on its creating thread; the immediate D3D11
+/// Owns one window or monitor capture. Keep it on its creating thread; the immediate D3D11
 /// context and WinRT apartment lifetime belong to that thread.
 pub struct WindowCapture {
     session: GraphicsCaptureSession,
@@ -209,9 +209,45 @@ impl WindowCapture {
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
         max_fps: u16,
     ) -> Result<Self> {
+        ensure!(!hwnd.0.is_null(), "capture HWND must not be null");
+        Self::new_item_configured(
+            |interop| unsafe { interop.CreateForWindow(hwnd) }.context("create WGC item for HWND"),
+            include_secondary,
+            cursor_enabled,
+            wake,
+            max_fps,
+        )
+    }
+
+    /// Capture the composed monitor image, including unrelated applications and
+    /// the shell. This does not grant access to another Windows desktop.
+    #[allow(dead_code)] // Whole-session feasibility probe; not an APP target.
+    pub fn new_monitor_event_driven(
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        max_fps: u16,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        ensure!(!monitor.0.is_null(), "capture monitor must not be null");
+        Self::new_item_configured(
+            |interop| {
+                unsafe { interop.CreateForMonitor(monitor) }.context("create WGC item for monitor")
+            },
+            false,
+            Some(true),
+            Some(Arc::new(wake)),
+            max_fps,
+        )
+    }
+
+    fn new_item_configured(
+        create_item: impl FnOnce(&IGraphicsCaptureItemInterop) -> Result<GraphicsCaptureItem>,
+        include_secondary: bool,
+        cursor_enabled: Option<bool>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        max_fps: u16,
+    ) -> Result<Self> {
         let interval = anyremote_probe::frame_pacing::interval_100ns(max_fps)?;
         initialize()?;
-        ensure!(!hwnd.0.is_null(), "capture HWND must not be null");
         ensure!(
             GraphicsCaptureSession::IsSupported().context("query WGC support")?,
             "Windows Graphics Capture is unavailable in this environment"
@@ -271,8 +307,7 @@ impl WindowCapture {
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .context("activate GraphicsCaptureItem interop")?;
-        let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForWindow(hwnd) }.context("create WGC item for HWND")?;
+        let item = create_item(&interop)?;
         let size = item.Size().context("read initial capture size")?;
         ensure!(
             size.Width > 0 && size.Height > 0,

@@ -41,7 +41,7 @@ $r|ConvertTo-Json|Set-Content ($Result+'.tmp');[IO.File]::Move($Result+'.tmp',$R
  $definition.Principal.UserId=(Get-LocalUser AnyRemoteLab).SID.Value;$definition.Principal.LogonType=3;$definition.Principal.RunLevel=0
  $definition.Settings.ExecutionTimeLimit='PT3M';$definition.Settings.DisallowStartIfOnBatteries=$false;$definition.Settings.StopIfGoingOnBatteries=$false
  $action=$definition.Actions.Create(0);$action.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$action.Arguments='-NoProfile -WindowStyle Hidden -File "'+$Out+'\target.ps1" -Target "'+$stage+'\anyremote-uac-target.exe" -Result "'+$Out+'\worker\target.json"'
- $task='SessionUac-'+[guid]::NewGuid().ToString('N');$registered=$folder.RegisterTaskDefinition($task,$definition,0x12,$definition.Principal.UserId,$null,3);$null=$registered.Run($null)
+ $task='SessionUac-'+[guid]::NewGuid().ToString('N');$registered=$folder.RegisterTaskDefinition($task,$definition,0x12,$definition.Principal.UserId,$null,3);$null=$registered.RunEx($null,4,$TargetSession,$null)
  $end=[DateTime]::UtcNow.AddSeconds(55);$prompt=$null
  while(-not$prompt){foreach($f in @(Get-ChildItem $stage -Filter prompt.json -Recurse)){$p=Get-Content $f.FullName -Raw|ConvertFrom-Json;if($p.observation.ready -and $p.expected_consent_pid){$prompt=$p;break}};if($prompt){break};$left=[int]($end-[DateTime]::UtcNow).TotalMilliseconds;if($left-le0){throw 'No ready secure-desktop prompt'};$null=$watch.WaitForChanged([IO.WatcherChangeTypes]::All,$left)}
  $report.prompt=$prompt

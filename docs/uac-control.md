@@ -4,6 +4,8 @@
 
 ## 当前实测结论
 
+2026-10-09 追加：同一自定义远程会话中保留 APP 与完整桌面 WGC，同时运行固定目标 UAC 取消实验。SYSTEM 助手本次通过 **DXGI** 取得 3840×2160 的真实提示，Escape 2/2，发起端返回 1223；安全桌面退出后，普通桌面与原 APP 捕获恢复，PID/HWND 不变。临时服务和 stage 已清理。普通 WGC 期间仍有帧回调不能作为安全桌面捕获的证明；本次也未验证连续安全桌面视频或客户端模式切换。[完整记录](full-session-view.md)
+
 2026-10-06 追加：在 App Sandbox / GPU-PV 与自定义远程会话 provider 同时启用时，APP 位于 **Session 1**，物理控制台标识为 **Session 7**。旧助手强制绑定控制台，无法用于这个组合。本轮改成管理员显式指定非零的活动会话，并在 bootstrap、服务启动助手前分别通过 WTS 校验；助手继续检查实际 Session ID、SYSTEM token、WinSta0/Winlogon、解锁状态与 consent PID。
 
 `Test-LabActiveSessionUac.ps1` 在 VM 中完成取消和固定目标批准。取消的发起端返回 1223；批准后目标 PID 与启动结果一致，记录 elevated=true 且退出码为 0。两轮临时服务均已移除，stage 已清理。证据为 `artifacts/network-multiwindow-20261006/uac-active-cancel-03-full.json`、`uac-active-approve-01-full.json`；`uac-active-prompt.png` 已目视确认真实提示。初次包装脚本的动作文件编号和普通用户结果目录权限错误已修正，失败轮次保留，未当作成功。
