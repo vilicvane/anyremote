@@ -1,6 +1,6 @@
 # 可复用 crates
 
-首批在正式版 `main` 建立独立 Rust workspace，采用 MIT。实现来自对预研机制的重新整理；产品构建不读取 `research/`，四个包也不互相依赖。当前没有执行 crates.io 发布。
+正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`，基础库不互相依赖。当前没有执行 crates.io 发布。
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |
@@ -8,12 +8,13 @@
 | `anyremote-input` | 原始键盘消息解析、发送批次确认、失焦/重连屏障、鼠标按键所有权和失败释放保留 | 有序传输、接收端键盘状态和 OS 注入、坐标映射、权限及 IME |
 | `anyremote-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
+| `anyremote-terminal` | Linux 自有 PTY、tmux 会话接入、事件驱动读写、尺寸变化、明确 detach/reap | 认证、网络、控制端租约、终端渲染、tmux 服务与会话结束策略 |
 
 ## 公共 API 约定
 
 每个包有独立 metadata、MIT 文件、README、变更记录、rustdoc 和示例。公共条目缺文档会导致编译失败。当前版本为 0.1.0，尚未承诺稳定 API；后续不兼容修改提升 0.x minor，兼容修复提升 patch。发布前单独检查包名、版本和 crates.io 状态。
 
-窗口、音频和认证仅在 Windows 导出运行接口；input 无平台依赖。目标是当前完整功能的 Windows，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
+窗口、音频和认证仅在 Windows 导出运行接口；terminal 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
 
 库不启动全局 runtime、不引入轮询计时器、不擅自启动提权助手、不改变设备默认设置。阻塞 API 明确标注，回调不承担未界定的后台队列。源关闭、设备变化、取消、输入同步失败与系统错误可由调用方区分；系统错误保留原始 HRESULT 和错误链。
 
@@ -43,7 +44,7 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
-cargo package --workspace --locked
+cargo package --workspace --exclude anyremote-terminal-demo --locked
 ```
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。

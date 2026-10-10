@@ -10,8 +10,12 @@
 | [anyremote-input](crates/anyremote-input/) | 原始键盘同步与鼠标输入所有权 |
 | [anyremote-audio](crates/anyremote-audio/) | 进程音频、默认麦克风及事件取消 |
 | [anyremote-webauthn](crates/anyremote-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
+| [anyremote-terminal](crates/anyremote-terminal/) | Linux PTY、tmux 会话接入、尺寸变化与断开保留 |
 
 模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
+
+Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，
+运行 `./scripts/Start-TerminalDemo.ps1` 打开；使用 QUIC 和 Windows Terminal，独立于图形桌面 Demo。
 
 ## 工作目录
 
