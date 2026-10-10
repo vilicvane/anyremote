@@ -1,0 +1,86 @@
+# AnyRemote Desktop
+
+Tauri 2 + React + TypeScript 的 Windows 客户端架子。入口仅保留可用窗口列表及必要操作。当前使用确定性示例数据，没有真实后端、远端画面、文件读取或音频播放。
+
+## 运行
+
+需要 Node.js 22.12+、pnpm 10.29.3、Rust 1.90+，Windows MSVC C++ Build Tools 和 WebView2 Runtime。在 `apps/desktop` 执行：
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm desktop
+```
+
+浏览器预览：`pnpm dev`，访问 `http://127.0.0.1:1420`。浏览器只在同一标签中预览；桌面版创建独立顶层窗口。开发入口共用端口，请勿同时启动。
+
+```powershell
+pnpm desktop:build
+# src-tauri/target/release/anyremote-desktop.exe
+
+pnpm tauri build
+# 另生成 NSIS 安装包；尚未配置产品签名与自动更新。
+```
+
+## 验收入口
+
+1. 点击列表中的应用创建本地窗口；重复点击聚焦已有窗口。关闭映射后，列表中的勾选状态消失。
+2. 同时打开不同应用，检查任务栏各自分组和图标；AnyRemote 客户端入口单独成组。分组身份由稳定的后端 ID 与 APP ID 决定，同一 APP 的多个窗口共用身份，与标题、窗口 ID 和进程 ID 无关。
+3. 打开“音乐”，将鼠标悬停在其任务栏图标上，在 **Windows 原生缩略图下方** 使用上一曲、播放/暂停、下一曲。窗口内和列表内状态同步；当前没有实际音频。
+4. 打开“项目资源”，在映射窗口底部调整演示进度和状态，观察 Windows 任务栏上的正常、暂停、错误、不确定进度。
+5. 打开 VS Code 的窗口菜单，选择 `workspace.tsx`，检查映射窗口标题中的文档选择。这只是应用内菜单；系统 Jump List 尚未接入。
+6. 关闭客户端入口，映射窗口继续存在；点击映射窗口的“返回窗口列表”重新打开入口。关闭最后一个窗口后进程退出。
+7. 用键盘打开窗口菜单，以 Escape 关闭，焦点返回触发按钮。
+
+映射窗口使用空白画面占位。应用图标是与列表一致的示例 SVG/PNG，后续替换为后端提供的真实图标。映射、媒体和进度只保存在当前进程，关闭映射不代表关闭远端 APP。设置、后端管理、搜索、侧栏及装饰性应用预览均不在当前入口中。
+
+## 架构
+
+| 位置                                           | 职责                                                          |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| `src/domain/`                                  | 平台中立的目录、应用、窗口、文档和媒体语义；Zod 校验 IPC 快照 |
+| `src/state/`                                   | 先订阅后读取、revision 排序、异步清理、错误重试               |
+| `src/adapters/`                                | 桌面 IPC 与浏览器演示适配；UI 不接触 HWND 或传输              |
+| `src/demo/workspace.json`                      | 浏览器和 Rust 共用的演示数据                                  |
+| `src/ui/`                                      | 窗口列表、最近文件菜单、映射视图和辅助媒体控制                |
+| `src-tauri/src/host.rs`                        | 权威状态、动作验证、窗口创建/复用/销毁、跨窗口权限            |
+| `src-tauri/src/shell.rs`                       | 原生 Shell 适配入口，在 UI 线程执行 Windows 操作              |
+| `src-tauri/src/shell_windows.rs`               | 每个窗口的 AppUserModelID、分组、属性释放                     |
+| `src-tauri/src/taskbar.rs`                     | Windows 缩略图媒体按钮、原生消息回调、进度及资源生命周期      |
+| `public/app-icons/` / `src-tauri/src/icons.rs` | 示例应用图标源与原生窗口图标                                  |
+
+Rust 宿主维护单一权威状态，递增 revision 的事件同步各窗口；前端忽略迟到快照。动作使用已知标识，映射窗口只能操作自己的窗口和应用媒体会话。没有周期轮询、无界队列、模拟网络等待或自动推进的假进度。
+
+Windows 使用窗口级 AppUserModelID，而非共享宿主进程的默认分组。映射窗口尚无持久重启目标，暂时禁用其固定/重新启动入口；客户端入口不受影响。属性在 `WM_NCDESTROY` 中清空，COM 对象、窗口子类和图标有明确所有权。
+
+媒体工具栏和进度等待 `TaskbarButtonCreated` 后再应用；再次收到该事件时重建呈现。媒体动作由 `THBN_CLICKED` 回到同一宿主动作路径；本地按钮和未来远端事件都应更新统一状态。跨线程排队的媒体更新通过 revision 丢弃旧状态。进度接口返回实际 HRESULT 错误，未就绪时保存最新值等待系统事件。没有通过改变进程 AppUserModelID 来模拟多个应用。
+
+Windows 机制参考：[AppUserModelID](https://learn.microsoft.com/en-us/windows/win32/shell/appids)、[窗口属性释放](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetpropertystoreforwindow)、[任务栏扩展](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions)。
+
+产品单独拥有 Cargo workspace/锁文件，隔离桌面工具链与公共 crates；不依赖 `research/` 或预研 Demo 协议。
+
+## 后续能力
+
+目标是同步或转发远端窗口的系统能力，不局限于在客户端里重画控件。各平台通过 Shell 适配消费同一语义，能力逐项接入，不承诺任意 Windows API 均可透明代理。
+
+- 接入后端的窗口发现、能力协商、状态增量与动作转发；替换演示数据和图标。
+- Windows Jump List、通用缩略图工具栏命令、SMTC、覆盖图标及持久重新启动目标。目前媒体工具栏仅实现上述三个标准动作。
+- GPU 视频和原始输入由独立原生渲染模块承载；当前 WebView 占位不是已经完成的 D3D11 媒体路径。
+- APP/完整桌面切换、UAC 临时视图、输入/IME、音视频、拖放、WebAuthn 与配对认证。
+- 其他操作系统的原生 Shell 适配；目前只有 Windows 完成分组、媒体工具栏和进度接口。
+
+## 检查
+
+```powershell
+pnpm check
+pnpm test
+pnpm build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+```
+
+测试覆盖快照到达顺序、订阅失败/清理、动作目标校验、媒体回绕、最近文件与映射流程、菜单焦点，以及真实隐藏 HWND 的分组属性和销毁清理。Windows CI 执行检查并构建 release EXE。真实后端和音视频没有验收；Shell 调用成功不等于已经验证所有任务栏设置、DPI 和 Explorer 恢复场景。
+
+本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/`，不作为运行依赖。修改示例 SVG 后，可用 `pnpm exec tauri icon public/app-icons/<kind>.svg --output src-tauri/icons/apps/<kind> --png 64` 更新对应原生图标。
+
+2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。入口画面已核对。任务栏悬停小窗的实际按钮点击、最终图标视觉、关闭入口后重新打开的桌面操作因用户中止 Computer Use 尚未验收。

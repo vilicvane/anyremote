@@ -1,0 +1,252 @@
+use crate::model::{Directory, Mapping, MediaAction, Progress};
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+pub struct Host {
+    directory: Mutex<Directory>,
+    // Serializes native window creation and commands across all renderer processes.
+    operations: tokio::sync::Mutex<()>,
+}
+
+impl Host {
+    pub fn new() -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            directory: Mutex::new(Directory::demo()?),
+            operations: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn snapshot(&self) -> Result<Directory, String> {
+        self.directory
+            .lock()
+            .map(|state| state.clone())
+            .map_err(|_| "工作区状态不可用，请重新启动客户端。".into())
+    }
+
+    fn update(
+        &self,
+        app: &AppHandle,
+        change: impl FnOnce(&mut Directory) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut state = self.directory.lock().map_err(|_| "工作区状态不可用。")?;
+        change(&mut state)?;
+        state.revision += 1;
+        app.emit("directory-changed", &*state)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn apply_media_action(
+        &self,
+        app: &AppHandle,
+        session_id: &str,
+        action: MediaAction,
+    ) -> Result<(), String> {
+        self.update(app, |state| state.control_media(session_id, action))?;
+        crate::shell::sync_media(app, &self.snapshot()?);
+        Ok(())
+    }
+}
+
+fn authorize(view: &WebviewWindow, window_id: Option<&str>) -> Result<(), String> {
+    let label = view.label();
+    if label == "main" || window_id.is_some_and(|id| label == format!("mapped-{id}")) {
+        Ok(())
+    } else {
+        Err("当前窗口不能执行这个操作。".into())
+    }
+}
+
+#[tauri::command]
+pub fn directory_snapshot(host: tauri::State<'_, Host>) -> Result<Directory, String> {
+    host.snapshot()
+}
+
+#[tauri::command]
+pub async fn open_mapped_window(
+    app: AppHandle,
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    window_id: String,
+    document_id: Option<String>,
+) -> Result<(), String> {
+    authorize(&view, Some(&window_id))?;
+    let _operation = host.operations.lock().await;
+    let snapshot = host.snapshot()?;
+    let remote = snapshot.validate_open(&window_id, document_id.as_deref())?;
+    let application = snapshot
+        .applications
+        .iter()
+        .find(|app| app.id == remote.application_id)
+        .ok_or("应用已不可用。")?;
+    let label = format!("mapped-{window_id}");
+    if let Some(window) = app.get_webview_window(&label) {
+        if let Some(document_id) = document_id {
+            host.update(&app, |state| {
+                if let Some(mapping) = state
+                    .mappings
+                    .iter_mut()
+                    .find(|mapping| mapping.window_id == window_id)
+                {
+                    mapping.document_id = Some(document_id);
+                }
+                Ok(())
+            })?;
+        }
+        window.unminimize().map_err(|error| error.to_string())?;
+        return window.set_focus().map_err(|error| error.to_string());
+    }
+
+    // Only validated fixture identities reach the URL. No arbitrary paths or scripts are accepted.
+    let window = WebviewWindowBuilder::new(
+        &app,
+        &label,
+        WebviewUrl::App(format!("index.html?window={window_id}").into()),
+    )
+    .title(format!("{} — AnyRemote", remote.title))
+    .inner_size(1080.0, 760.0)
+    .min_inner_size(720.0, 520.0)
+    .icon(crate::icons::application(&application.kind))
+    .map_err(|error| error.to_string())?
+    .visible(false)
+    .build()
+    .map_err(|error| error.to_string())?;
+    let media = snapshot
+        .media_sessions
+        .iter()
+        .find(|media| media.application_id == application.id && application.capabilities.media);
+    if let Err(error) =
+        crate::shell::prepare(&window, Some(application), media, remote.progress.as_ref()).await
+    {
+        let _ = window.destroy();
+        return Err(error);
+    }
+    let destroyed_id = window_id.clone();
+    let destroyed_app = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed)
+            && let Err(error) = destroyed_app
+                .state::<Host>()
+                .update(&destroyed_app, |state| {
+                    state
+                        .mappings
+                        .retain(|mapping| mapping.window_id != destroyed_id);
+                    Ok(())
+                })
+        {
+            eprintln!("Failed to retire mapped window: {error}");
+        }
+    });
+    let result = (|| {
+        host.update(&app, |state| {
+            state.mappings.push(Mapping {
+                window_id,
+                document_id,
+            });
+            Ok(())
+        })?;
+        // Shell actions in another mapped window may have advanced the media
+        // session while this window was being created on the UI thread.
+        crate::shell::sync_media(&app, &host.snapshot()?);
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = window.destroy();
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn close_mapped_window(
+    app: AppHandle,
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    window_id: String,
+) -> Result<(), String> {
+    authorize(&view, Some(&window_id))?;
+    let _operation = host.operations.lock().await;
+    if let Some(window) = app.get_webview_window(&format!("mapped-{window_id}")) {
+        window.destroy().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn control_media(
+    app: AppHandle,
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    session_id: String,
+    action: MediaAction,
+) -> Result<(), String> {
+    let _operation = host.operations.lock().await;
+    let snapshot = host.snapshot()?;
+    let session = snapshot
+        .media_sessions
+        .iter()
+        .find(|session| session.id == session_id)
+        .ok_or("媒体会话已结束。")?;
+    if view.label() != "main"
+        && !snapshot.windows.iter().any(|window| {
+            window.application_id == session.application_id
+                && view.label() == format!("mapped-{}", window.id)
+        })
+    {
+        return Err("当前窗口不能执行这个操作。".into());
+    }
+    host.apply_media_action(&app, &session_id, action)
+}
+
+#[tauri::command]
+pub async fn set_window_progress(
+    app: AppHandle,
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    window_id: String,
+    progress: Progress,
+) -> Result<(), String> {
+    authorize(&view, Some(&window_id))?;
+    let _operation = host.operations.lock().await;
+    if progress.value > 100 {
+        return Err("进度必须在 0 到 100 之间。".into());
+    }
+    let snapshot = host.snapshot()?;
+    if snapshot.window(&window_id)?.progress.is_none() {
+        return Err("这个窗口不支持进度状态。".into());
+    }
+    if let Some(window) = app.get_webview_window(&format!("mapped-{window_id}")) {
+        crate::shell::set_progress(&window, &progress).await?;
+    }
+    host.update(&app, |state| {
+        if let Some(window) = state
+            .windows
+            .iter_mut()
+            .find(|window| window.id == window_id)
+        {
+            window.progress = Some(progress);
+        }
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub async fn show_library(app: AppHandle, host: tauri::State<'_, Host>) -> Result<(), String> {
+    let _operation = host.operations.lock().await;
+    let window = match app.get_webview_window("main") {
+        Some(window) => {
+            window.unminimize().map_err(|error| error.to_string())?;
+            return window.set_focus().map_err(|error| error.to_string());
+        }
+        None => WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .title("AnyRemote")
+            .inner_size(820.0, 680.0)
+            .min_inner_size(540.0, 480.0)
+            .visible(false)
+            .build()
+            .map_err(|error| error.to_string())?,
+    };
+    crate::shell::prepare(&window, None, None, None).await?;
+    window.show().map_err(|error| error.to_string())?;
+    window.unminimize().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())
+}

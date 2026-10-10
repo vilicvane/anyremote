@@ -1,0 +1,202 @@
+{
+  "revision": 0,
+  "mode": "demo",
+  "backends": [
+    {
+      "id": "studio",
+      "name": "工作站",
+      "hostname": "STUDIO-PC",
+      "description": "Windows 11 · 创作与日常",
+      "status": "online",
+      "latencyMs": 8
+    },
+    {
+      "id": "dev",
+      "name": "开发服务器",
+      "hostname": "DEV-WINDOWS",
+      "description": "Windows 11 · 开发环境",
+      "status": "online",
+      "latencyMs": 23
+    },
+    {
+      "id": "home",
+      "name": "家里的电脑",
+      "hostname": "HOME-PC",
+      "description": "Windows 11 · 暂未连接",
+      "status": "offline",
+      "latencyMs": null
+    }
+  ],
+  "applications": [
+    {
+      "id": "code",
+      "backendId": "studio",
+      "name": "Visual Studio Code",
+      "kind": "editor",
+      "capabilities": {
+        "recentDocuments": true,
+        "media": false,
+        "progress": false
+      }
+    },
+    {
+      "id": "edge",
+      "backendId": "studio",
+      "name": "Microsoft Edge",
+      "kind": "browser",
+      "capabilities": {
+        "recentDocuments": false,
+        "media": false,
+        "progress": false
+      }
+    },
+    {
+      "id": "music",
+      "backendId": "studio",
+      "name": "音乐",
+      "kind": "music",
+      "capabilities": {
+        "recentDocuments": false,
+        "media": true,
+        "progress": false
+      }
+    },
+    {
+      "id": "files",
+      "backendId": "studio",
+      "name": "文件资源管理器",
+      "kind": "files",
+      "capabilities": {
+        "recentDocuments": true,
+        "media": false,
+        "progress": true
+      }
+    },
+    {
+      "id": "terminal",
+      "backendId": "dev",
+      "name": "Windows Terminal",
+      "kind": "terminal",
+      "capabilities": {
+        "recentDocuments": false,
+        "media": false,
+        "progress": false
+      }
+    },
+    {
+      "id": "design",
+      "backendId": "dev",
+      "name": "设计工作台",
+      "kind": "design",
+      "capabilities": {
+        "recentDocuments": true,
+        "media": false,
+        "progress": false
+      }
+    }
+  ],
+  "windows": [
+    {
+      "id": "code-main",
+      "applicationId": "code",
+      "title": "AnyRemote · 客户端",
+      "subtitle": "src / workspace.tsx",
+      "progress": null
+    },
+    {
+      "id": "browser-main",
+      "applicationId": "edge",
+      "title": "把灵感留在这里",
+      "subtitle": "团队工作空间 · 项目看板",
+      "progress": null
+    },
+    {
+      "id": "music-main",
+      "applicationId": "music",
+      "title": "专注，此刻",
+      "subtitle": "为心流留一点空间",
+      "progress": null
+    },
+    {
+      "id": "terminal-main",
+      "applicationId": "terminal",
+      "title": "anyremote / main",
+      "subtitle": "PowerShell · 开发环境",
+      "progress": null
+    },
+    {
+      "id": "files-main",
+      "applicationId": "files",
+      "title": "项目资源",
+      "subtitle": "正在复制 24 个项目",
+      "progress": { "state": "normal", "value": 64 }
+    },
+    {
+      "id": "design-main",
+      "applicationId": "design",
+      "title": "一个更近的工作空间",
+      "subtitle": "AnyRemote · 视觉探索",
+      "progress": null
+    }
+  ],
+  "documents": [
+    {
+      "id": "workspace-tsx",
+      "applicationId": "code",
+      "windowId": "code-main",
+      "name": "workspace.tsx",
+      "location": "AnyRemote / src",
+      "modifiedAt": "2026-10-10T03:24:00Z"
+    },
+    {
+      "id": "readme",
+      "applicationId": "code",
+      "windowId": "code-main",
+      "name": "README.md",
+      "location": "AnyRemote",
+      "modifiedAt": "2026-10-10T02:50:00Z"
+    },
+    {
+      "id": "brand",
+      "applicationId": "design",
+      "windowId": "design-main",
+      "name": "品牌与界面.fig",
+      "location": "Design / AnyRemote",
+      "modifiedAt": "2026-10-10T02:12:00Z"
+    },
+    {
+      "id": "assets",
+      "applicationId": "files",
+      "windowId": "files-main",
+      "name": "产品素材.zip",
+      "location": "项目资源 / 交付",
+      "modifiedAt": "2026-10-09T09:30:00Z"
+    }
+  ],
+  "mediaSessions": [
+    {
+      "id": "focus-player",
+      "applicationId": "music",
+      "playing": false,
+      "trackIndex": 0,
+      "tracks": [
+        {
+          "title": "A quieter place",
+          "artist": "Slow mornings · Focus collection",
+          "duration": "4:32"
+        },
+        {
+          "title": "Between the lines",
+          "artist": "Soft light · Focus collection",
+          "duration": "3:48"
+        },
+        {
+          "title": "Somewhere, closer",
+          "artist": "Open windows · Focus collection",
+          "duration": "5:16"
+        }
+      ]
+    }
+  ],
+  "mappings": []
+}

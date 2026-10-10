@@ -1,0 +1,134 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import * as Tooltip from '@radix-ui/react-tooltip';
+import { AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
+import { windowEntries } from './domain/model';
+import { type DirectoryStore, errorMessage } from './state/directory';
+import { Workspace } from './ui/workspace';
+import { MappedWindow } from './ui/mapped-window';
+import { Brand } from './ui/primitives';
+import type { RunAction } from './ui/window-card';
+
+function subscribeLocation(callback: () => void) {
+  window.addEventListener('hashchange', callback);
+  return () => window.removeEventListener('hashchange', callback);
+}
+
+export function App({ store }: { store: DirectoryStore }) {
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const route = useSyncExternalStore(subscribeLocation, () => location.hash);
+  const nativeWindowId = new URLSearchParams(location.search).get('window');
+  const mappedId =
+    nativeWindowId ?? (route.startsWith('#window/') ? route.slice(8) : null);
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const pendingRef = useRef(new Set<string>());
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(
+    null,
+  );
+  useEffect(() => store.connect(), [store]);
+
+  const run: RunAction = useCallback((key, action, success) => {
+    if (pendingRef.current.has(key)) return;
+    pendingRef.current.add(key);
+    setPending(new Set(pendingRef.current));
+    setNotice(null);
+    void action()
+      .then(() => {
+        if (success) setNotice({ text: success, error: false });
+      })
+      .catch((error: unknown) =>
+        setNotice({ text: errorMessage(error), error: true }),
+      )
+      .finally(() => {
+        pendingRef.current.delete(key);
+        setPending(new Set(pendingRef.current));
+      });
+  }, []);
+
+  const entry =
+    state.snapshot && mappedId
+      ? windowEntries(state.snapshot).find(
+          (entry) => entry.window.id === mappedId,
+        )
+      : undefined;
+  return (
+    <Tooltip.Provider delayDuration={350}>
+      {state.snapshot ? (
+        mappedId ? (
+          entry ? (
+            <MappedWindow
+              entry={entry}
+              snapshot={state.snapshot}
+              gateway={store.gateway}
+              run={run}
+              pending={pending}
+            />
+          ) : (
+            <div className="boot-state">
+              <AlertCircle />
+              <h1>窗口已不可用</h1>
+              <button
+                className="button primary"
+                onClick={() =>
+                  run('library', () => store.gateway.showLibrary())
+                }
+              >
+                返回窗口列表
+              </button>
+            </div>
+          )
+        ) : (
+          <Workspace
+            snapshot={state.snapshot}
+            gateway={store.gateway}
+            run={run}
+            pending={pending}
+          />
+        )
+      ) : (
+        <div className="boot-state">
+          <Brand />
+          <h1>
+            {state.status === 'error' ? '工作区暂时无法打开' : '正在读取窗口'}
+          </h1>
+          {state.error && <p>{state.error}</p>}
+          {state.status === 'error' && (
+            <button
+              className="button primary"
+              disabled={pending.has('refresh')}
+              onClick={() => run('refresh', () => store.refresh())}
+            >
+              <RefreshCw size={16} />
+              重试
+            </button>
+          )}
+        </div>
+      )}
+      {notice && (
+        <div
+          className={`notice ${notice.error ? 'error' : ''}`}
+          role={notice.error ? 'alert' : 'status'}
+        >
+          {notice.error ? (
+            <AlertCircle size={18} />
+          ) : (
+            <CheckCircle2 size={18} />
+          )}
+          <span>{notice.text}</span>
+          <button
+            className="icon-button"
+            aria-label="关闭提示"
+            onClick={() => setNotice(null)}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+    </Tooltip.Provider>
+  );
+}

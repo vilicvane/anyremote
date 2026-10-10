@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workspace",
+  "description": "Local product views can receive directory changes. Native operations go through validated application commands.",
+  "windows": ["main", "mapped-*"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

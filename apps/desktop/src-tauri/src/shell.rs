@@ -1,0 +1,133 @@
+//! Platform integration stays behind the native host boundary.
+use crate::model::{Application, Directory, MediaSession, Progress};
+use tauri::WebviewWindow;
+
+/// Called from Tauri's setup callback, on the window's owning UI thread.
+pub fn initialize_library(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    windows::install(
+        window.hwnd().map_err(|e| e.to_string())?,
+        "dev.anyremote.desktop",
+        false,
+    )
+    .map_err(|e| format!("无法设置窗口任务栏身份：{e}"))?;
+    #[cfg(not(windows))]
+    let _ = window;
+    Ok(())
+}
+
+/// Installs identity before the hidden window is shown. COM values and subclass
+/// callbacks stay on the UI thread; no native handles cross the renderer boundary.
+pub async fn prepare(
+    window: &WebviewWindow,
+    application: Option<&Application>,
+    media: Option<&MediaSession>,
+    progress: Option<&Progress>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let identity = application.map(|app| windows::application_id(&app.backend_id, &app.id));
+        let owned_window = window.clone();
+        let media = media.cloned();
+        let progress = progress.cloned();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let result = owned_window
+                    .hwnd()
+                    .map_err(|e| e.to_string())
+                    .and_then(|hwnd| {
+                        windows::install(
+                            hwnd,
+                            identity.as_deref().unwrap_or("dev.anyremote.desktop"),
+                            identity.is_some(),
+                        )
+                        .map_err(|e| format!("无法设置窗口任务栏身份：{e}"))?;
+                        if identity.is_some() {
+                            taskbar::install(
+                                hwnd,
+                                owned_window.app_handle().clone(),
+                                media.as_ref(),
+                                progress,
+                            )
+                            .map_err(|e| format!("无法创建任务栏媒体按钮：{e}"))?;
+                        }
+                        Ok(())
+                    });
+                let _ = send.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        receive
+            .await
+            .map_err(|_| "窗口已关闭，无法设置任务栏身份。".to_owned())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, application, media, progress);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[path = "shell_windows.rs"]
+mod windows;
+
+#[cfg(windows)]
+use tauri::Manager;
+#[cfg(windows)]
+#[path = "taskbar.rs"]
+mod taskbar;
+
+pub fn sync_media(app: &tauri::AppHandle, directory: &Directory) {
+    #[cfg(windows)]
+    for remote in &directory.windows {
+        let Some(media) = directory
+            .media_sessions
+            .iter()
+            .find(|media| media.application_id == remote.application_id)
+        else {
+            continue;
+        };
+        let Some(window) = app.get_webview_window(&format!("mapped-{}", remote.id)) else {
+            continue;
+        };
+        let playing = media.playing;
+        let revision = directory.revision;
+        let owned = window.clone();
+        if let Err(error) = window.run_on_main_thread(move || {
+            let result = owned.hwnd().map_err(|e| e.to_string()).and_then(|hwnd| {
+                taskbar::update(hwnd, playing, revision).map_err(|e| e.to_string())
+            });
+            if let Err(error) = result {
+                eprintln!("Cannot update thumbnail media state: {error}");
+            }
+        }) {
+            eprintln!("Cannot dispatch thumbnail media state: {error}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, directory);
+}
+
+pub async fn set_progress(window: &WebviewWindow, progress: &Progress) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let owned = window.clone();
+        let progress = progress.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let result = owned.hwnd().map_err(|e| e.to_string()).and_then(|hwnd| {
+                    taskbar::set_progress(hwnd, progress).map_err(|e| e.to_string())
+                });
+                let _ = send.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|_| "窗口已关闭。".to_owned())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, progress);
+        Err("当前平台尚未接入原生进度展示。".into())
+    }
+}

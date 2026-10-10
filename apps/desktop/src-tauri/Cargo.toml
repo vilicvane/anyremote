@@ -1,0 +1,37 @@
+[package]
+name = "anyremote-desktop"
+version = "0.1.0"
+description = "AnyRemote desktop workspace and native window host"
+authors = ["Vilic Vane"]
+license = "MIT"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+# The desktop product owns its UI/toolchain lockfile independently of the public crates.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.12", features = [] }
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
+windows = { version = "0.62", features = [
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
