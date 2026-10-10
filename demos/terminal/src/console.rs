@@ -296,14 +296,18 @@ impl UnicodeInput {
     }
 }
 
-pub async fn run(address: std::net::SocketAddr, identity: Identity) -> Result<()> {
+pub async fn run(
+    address: std::net::SocketAddr,
+    identity: Identity,
+    pane: Option<u32>,
+) -> Result<()> {
     let console = Console::open()?;
     console.write(
         format!("AnyRemote Terminal -> {address} | Ctrl+] detaches; tmux keeps running.\r\n")
             .as_bytes(),
     )?;
     let (columns, rows) = console.size()?;
-    let mut link = transport::connect(address, &identity, columns, rows).await?;
+    let mut link = transport::connect_pane(address, &identity, columns, rows, pane).await?;
     let mut input = Input::start(&console)?;
     let upstream = async {
         while let Some(message) = input.receiver.recv().await {

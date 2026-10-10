@@ -10,7 +10,7 @@
 | [anyremote-input](crates/anyremote-input/) | 原始键盘同步与鼠标输入所有权 |
 | [anyremote-audio](crates/anyremote-audio/) | 进程音频、默认麦克风及事件取消 |
 | [anyremote-webauthn](crates/anyremote-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
-| [anyremote-terminal](crates/anyremote-terminal/) | Linux PTY、tmux 会话接入、尺寸变化与断开保留 |
+| [anyremote-terminal](crates/anyremote-terminal/) | tmux pane 原始输入输出、状态快照及 Linux PTY |
 
 模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
 

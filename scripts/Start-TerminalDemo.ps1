@@ -3,7 +3,8 @@ param(
     [string]$Distribution = 'Ubuntu',
     [switch]$Rebuild,
     [switch]$Validate,
-    [switch]$NoWindow
+    [switch]$NoWindow,
+    [Nullable[uint32]]$Pane = $null
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,12 @@ try {
     $linuxTarget = "$linuxHome/.cache/anyremote-terminal-target"
     $serverExe = "$linuxTarget/debug/anyremote-terminal-demo"
     Invoke-WslChecked tmux -V
+
+    if ($Rebuild) {
+        # Disconnect the old client before replacing its Windows executable.
+        & wsl.exe -d $Distribution --exec systemctl --user is-active --quiet anyremote-terminal-demo.service
+        if ($LASTEXITCODE -eq 0) { Invoke-WslChecked systemctl --user stop anyremote-terminal-demo.service }
+    }
 
     if ($Rebuild -or -not (Test-Path -LiteralPath $clientExe)) {
         & cargo build -p anyremote-terminal-demo --locked
@@ -63,10 +70,23 @@ try {
     # This launcher targets a local WSL instance with mirrored networking.
     # Separate Linux hosts can use the binary's explicit --address/--listen options.
     if ($Validate) {
-        & $clientExe probe --address 127.0.0.1:44330 --identity $clientIdentity --report (Join-Path $dataRoot 'acceptance.json')
-        if ($LASTEXITCODE -ne 0) { throw 'QUIC/tmux acceptance failed' }
-        & $clientExe console-probe --address 127.0.0.1:44330 --identity $clientIdentity --report (Join-Path $dataRoot 'console-acceptance.json')
-        if ($LASTEXITCODE -ne 0) { throw 'Windows console acceptance failed' }
+        # Validation has its own server, socket and shells. It never types into
+        # the user's demo pane or terminates a program that they left running.
+        & wsl.exe -d $Distribution --exec systemctl --user stop anyremote-terminal-validation.service 2>$null
+        & wsl.exe -d $Distribution --exec tmux -L anyremote-terminal-validation kill-server 2>$null
+        try {
+            Invoke-WslChecked systemd-run --user --unit=anyremote-terminal-validation --collect --property=Type=exec "--property=WorkingDirectory=$linuxHome" $serverExe serve --listen 127.0.0.1:44331 --identity "$linuxRoot/artifacts/terminal-demo/tls/server.json" --socket anyremote-terminal-validation --session validation --tmux-config "$linuxRoot/demos/terminal/tmux.conf"
+            Invoke-WslChecked tmux -L anyremote-terminal-validation -f "$linuxRoot/demos/terminal/tmux.conf" new-session -d -s validation
+            $secondPane = (Invoke-WslChecked tmux -L anyremote-terminal-validation new-window -d -P -F '#{pane_id}' -t validation -n other).Trim().TrimStart('%')
+            & $clientExe probe --address 127.0.0.1:44331 --identity $clientIdentity --report (Join-Path $dataRoot 'acceptance.json') --second-pane $secondPane
+            if ($LASTEXITCODE -ne 0) { throw 'QUIC/tmux acceptance failed' }
+            & $clientExe console-probe --address 127.0.0.1:44331 --identity $clientIdentity --report (Join-Path $dataRoot 'console-acceptance.json')
+            if ($LASTEXITCODE -ne 0) { throw 'Windows console acceptance failed' }
+        }
+        finally {
+            & wsl.exe -d $Distribution --exec systemctl --user stop anyremote-terminal-validation.service
+            & wsl.exe -d $Distribution --exec tmux -L anyremote-terminal-validation kill-server 2>$null
+        }
     }
 
     [ordered]@{ distribution = $Distribution; address = '127.0.0.1:44330'; socket = 'anyremote-terminal-demo'; session = 'demo'; client = $clientExe; identity = $clientIdentity; unit = $unit } |
@@ -75,6 +95,7 @@ try {
     if (-not $NoWindow) {
         # Visible window is intentional: this is the user's acceptance client.
         $terminalArguments = @('-w', 'new', 'new-tab', '--title', '"AnyRemote - Linux tmux"', '--', "`"$clientExe`"", 'connect', '--address', '127.0.0.1:44330', '--identity', "`"$clientIdentity`"")
+        if ($null -ne $Pane) { $terminalArguments += @('--pane', "$Pane") }
         Start-Process -FilePath wt.exe -ArgumentList $terminalArguments | Out-Null
     }
     Write-Host 'AnyRemote Terminal ready. Ctrl+] detaches; run this script again to reconnect.'

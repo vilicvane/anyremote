@@ -1,4 +1,4 @@
-//! Linux PTY attachments to persistent tmux sessions, independent of transport.
+//! Direct tmux pane access and Linux PTY attachments, independent of transport.
 //!
 //! An attachment owns one tmux **client**, not the tmux server or its shells.
 //! Detaching closes that client and reaps it. Sessions survive attachments and

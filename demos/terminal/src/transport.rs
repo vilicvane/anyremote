@@ -121,6 +121,16 @@ pub async fn connect(
     columns: u16,
     rows: u16,
 ) -> Result<Link> {
+    connect_pane(address, identity, columns, rows, None).await
+}
+
+pub async fn connect_pane(
+    address: SocketAddr,
+    identity: &Identity,
+    columns: u16,
+    rows: u16,
+    pane: Option<u32>,
+) -> Result<Link> {
     let mut tls = rustls::ClientConfig::builder()
         .with_root_certificates(identity.roots()?)
         .with_client_auth_cert(vec![identity.certificate.clone().into()], identity.key())?;
@@ -144,12 +154,14 @@ pub async fn connect(
         let (mut send, mut recv) = connection.open_bi().await?;
         send.write_all(&[b'A', b'T', 1]).await?;
         write_message(&mut send, &Message::Resize(columns, rows)).await?;
+        write_message(&mut send, &Message::Select(pane)).await?;
         let mut accepted = [0];
         recv.read_exact(&mut accepted).await?;
-        anyhow::ensure!(
-            accepted[0] == 0,
-            "session already has an AnyRemote controller"
-        );
+        match accepted[0] {
+            0 => (),
+            1 => anyhow::bail!("pane already has an AnyRemote controller"),
+            _ => anyhow::bail!("pane unavailable or unsupported split layout; inspect server log"),
+        }
         Ok(Link {
             connection,
             send,
@@ -166,6 +178,7 @@ pub enum Message {
     Input(Vec<u8>),
     Resize(u16, u16),
     Detach,
+    Select(Option<u32>),
 }
 
 pub async fn write_message<W: tokio::io::AsyncWrite + Unpin>(
@@ -190,6 +203,10 @@ pub async fn write_message<W: tokio::io::AsyncWrite + Unpin>(
             writer.write_u16(*rows).await?;
         }
         Message::Detach => writer.write_u8(3).await?,
+        Message::Select(pane) => {
+            writer.write_u8(4).await?;
+            writer.write_u32(pane.unwrap_or(u32::MAX)).await?;
+        }
     }
     Ok(())
 }
@@ -212,6 +229,10 @@ pub async fn read_message<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Re
             Message::Resize(columns, rows)
         }
         3 => Message::Detach,
+        4 => {
+            let pane = reader.read_u32().await?;
+            Message::Select((pane != u32::MAX).then_some(pane))
+        }
         _ => anyhow::bail!("unknown terminal message"),
     })
 }

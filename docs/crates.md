@@ -8,7 +8,7 @@
 | `anyremote-input` | 原始键盘消息解析、发送批次确认、失焦/重连屏障、鼠标按键所有权和失败释放保留 | 有序传输、接收端键盘状态和 OS 注入、坐标映射、权限及 IME |
 | `anyremote-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
-| `anyremote-terminal` | Linux 自有 PTY、tmux 会话接入、事件驱动读写、尺寸变化、明确 detach/reap | 认证、网络、控制端租约、终端渲染、tmux 服务与会话结束策略 |
+| `anyremote-terminal` | tmux Control Mode、pane 输入输出与状态快照、Linux 自有 PTY、明确 detach/reap | 认证、网络、控制端租约、终端渲染与完整状态恢复、布局与会话结束策略 |
 
 ## 公共 API 约定
 

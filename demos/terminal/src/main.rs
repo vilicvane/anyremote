@@ -5,6 +5,8 @@ mod console_probe;
 mod probe;
 #[cfg(target_os = "linux")]
 mod server;
+#[cfg(target_os = "linux")]
+mod snapshot;
 mod transport;
 
 use anyhow::Result;
@@ -44,6 +46,9 @@ enum Command {
         address: SocketAddr,
         #[arg(long)]
         identity: PathBuf,
+        /// tmux pane number (the numeric part of %N). Defaults to the first pane.
+        #[arg(long)]
+        pane: Option<u32>,
     },
     /// Runs the unattended protocol/tmux acceptance checks against a dedicated demo session.
     Probe {
@@ -53,6 +58,9 @@ enum Command {
         identity: PathBuf,
         #[arg(long)]
         report: PathBuf,
+        /// Optional second pane for concurrent-controller isolation checks.
+        #[arg(long)]
+        second_pane: Option<u32>,
     },
     /// Exercises the real Windows client inside a hidden ConPTY, without desktop input.
     #[cfg(windows)]
@@ -92,12 +100,16 @@ async fn main() -> Result<()> {
                 anyhow::bail!("serve requires Linux");
             }
         }
-        Command::Connect { address, identity } => {
+        Command::Connect {
+            address,
+            identity,
+            pane,
+        } => {
             #[cfg(windows)]
-            console::run(address, transport::Identity::load(&identity)?).await?;
+            console::run(address, transport::Identity::load(&identity)?, pane).await?;
             #[cfg(not(windows))]
             {
-                let _ = (address, identity);
+                let _ = (address, identity, pane);
                 anyhow::bail!("interactive client currently requires Windows Terminal");
             }
         }
@@ -105,7 +117,16 @@ async fn main() -> Result<()> {
             address,
             identity,
             report,
-        } => probe::run(address, transport::Identity::load(&identity)?, &report).await?,
+            second_pane,
+        } => {
+            probe::run(
+                address,
+                transport::Identity::load(&identity)?,
+                &report,
+                second_pane,
+            )
+            .await?
+        }
         #[cfg(windows)]
         Command::ConsoleProbe {
             address,

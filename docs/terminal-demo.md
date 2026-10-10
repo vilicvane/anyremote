@@ -1,93 +1,121 @@
-# Windows → Linux tmux 验证
+# Windows → Linux tmux pane 验证
 
-本轮是独立能力 Demo，正式版尚无统一产品客户端。Windows 原生 Rust 客户端
-运行在 Windows Terminal 中，通过真实 QUIC 连接 Linux；不是通过 WSL 标准
-输入转发。服务端使用 `anyremote-terminal` crate 接入 tmux，tmux 保留 Shell
-和终端状态。首轮环境是本机 WSL Ubuntu，使用 mirrored networking 的回环地址。
+Windows 原生 Rust 客户端通过 QUIC 连接 Linux，直接操作 tmux 管理的独立终端
+（pane）。Linux 使用 tmux Control Mode，按 pane ID 转发程序原始输出和输入。
+客户端自行渲染终端；tmux 的状态栏、分屏边框、菜单和前缀键处理不进入这条链路。
+
+这是独立能力 Demo，尚不是完整产品客户端。首轮环境是 WSL Ubuntu 24.04、tmux
+3.4 和 Windows Terminal，通过 mirrored networking 的回环地址连接；没有借用
+WSL 的标准输入输出传输终端数据。
 
 ## 开始体验
 
-需要 Windows Terminal、Windows/WSL Rust、Linux tmux、Vim（自动验收使用），以及
-运行中的 systemd 用户管理器。无需安装桌面环境或提权。
+需要 Windows Terminal、两端 Rust、Linux tmux、运行中的 systemd 用户管理器。
+自动验收还使用 Vim。无需 Linux 桌面环境或提权。
 
 ```powershell
 ./scripts/Start-TerminalDemo.ps1 -Rebuild
 ```
 
-可以输入中文、运行 `htop` / `vim`、调整窗口尺寸。按 **Ctrl+]** 断开，重新运行
-脚本接回原会话；也可以关闭窗口再打开。`exit` 会结束当前 Shell，最后一个 Shell
-退出后 tmux 会话也会结束，下一次连接会创建新的会话。
+输入中文，运行 `htop` / `vim`，或者调整窗口尺寸。`Ctrl+B` 现在直接交给程序；
+例如在 Bash 命令行中它会将光标左移，不会进入 tmux 前缀模式。Windows 自己负责
+输入法候选界面、字体和终端渲染。按 **Ctrl+]** 断开，再运行脚本接回原 pane。
+关闭窗口也会断开。`exit` 会结束当前 Shell；网络断开不会结束 Shell。
 
-本机 Linux 端可以接入同一实例：
+可以指定 pane（参数是 `%N` 的数字部分），不同 pane 可同时连接：
+
+```powershell
+wsl.exe -d Ubuntu --exec tmux -L anyremote-terminal-demo list-panes -s -t demo
+./scripts/Start-TerminalDemo.ps1 -Pane 1
+```
+
+不指定时连接该会话列表中的第一个 pane；已有连接不会跟随其他 tmux 客户端的
+活动窗口切换。此 Demo 每个客户端连接一个 pane，同一 pane 只允许一个 AnyRemote
+控制端。tmux 自己的本地客户端仍可连接原会话：
 
 ```powershell
 wsl.exe -d Ubuntu --exec tmux -L anyremote-terminal-demo attach -t demo
 ```
 
-自动检查会输入测试命令、打开并关闭 Vim，仅针对专用 Demo 会话；不要在该会话
-存有未完成工作时运行。它包括 Windows 实际客户端的隐藏 ConPTY 测试，不移动
-主机鼠标、不占用用户键盘。
+## 实现边界
+
+- 公共库：`anyremote-terminal::linux::control`。提供 pane 枚举、类型化 ID、
+  原始输入输出、屏幕状态快照、显式断开；不包含 QUIC 或 Demo 线协议。
+- 连接模型：一条 QUIC 连接、一条双向 stream 对应一个终端。上行有序传输 pane
+  选择、输入、尺寸和 detach，下行传输初始快照的 VT 重绘及后续原始输出。
+- tmux 本身持续管理 Shell、进程和终端状态。AnyRemote 网络服务重启后可接回相同
+  pane；tmux 或 Linux 实例退出不等于可恢复原进程。
+- Control Mode 的 `%output` 按字节解码八进制转义，保留非 UTF-8、分段 UTF-8 和
+  不完整的终端序列。输入通过 `send-keys -H -t %N` 送到明确 pane，不经过前端键表。
+- 重连按一个同步命令列表取得可见屏幕、备用屏幕保存的主屏幕、光标、模式、
+  滚动区域、制表位和不完整转义序列。命令响应作为顺序边界，丢弃已包含在快照
+  中的旧输出，随后继续原始字节流。`capture-pane` 仅用于初始化/缩放恢复，不轮询采样。
+- 本轮仅为**单 pane 的 tmux 窗口**提供随客户端缩放。使用 `resize-window`，会改变
+  这个共享窗口的尺寸，本地 tmux 客户端也会看到变化。已有分屏布局明确拒绝连接，
+  避免暗中调整兄弟 pane 或拆散用户布局；公共库仍可枚举和读取这些 pane。
+- 独立分屏布局、完整客户端会话选择 UI、历史滚动恢复、鼠标/剪贴板策略和图片
+  协议尚未接入。终端断开后不自动重连，重新运行客户端即可连接。
+
+### 快照的准确性边界
+
+tmux 3.4 的公共格式接口并不导出完整终端模拟器状态。当前 Demo 已验证 Bash、
+Vim 的常见交互与全屏重连，但**不是任意终端状态的无损检查点**：当前 SGR 画笔、
+部分键盘/粘贴模式、待自动换行状态等没有完整恢复；重连时的屏幕字体样式可由
+`capture-pane -e` 恢复，后续没有重新设置属性的输出仍可能有差异。历史 scrollback
+也未包含在快照里。库公开实际取得的状态，不将这些未导出能力描述为已恢复。
+
+这与上一版转发 tmux 前端不同：上一版由 tmux 自己完成全部重绘和模式适配；现在
+这些职责需要由 AnyRemote 的终端层逐项承担。Byobu 的 tmux 后端可沿用 Control Mode；
+GNU Screen、Zellij 不能仅替换启动命令就自动拥有相同的程序化能力，需要另行评估。
+
+## 背压、资源与安全
+
+控制连接、读写操作使用调用者 Tokio runtime，没有后台采样计时器。Control Mode
+按通知处理拓扑变化。QUIC 的 10 秒 keepalive / 30 秒 idle timeout 用于连接存活与
+故障检测，10 秒握手/连接期限用于回收未完成的连接，不用于批处理输入输出。
+
+QUIC 收发窗口各 128 KiB，网络输入队列为 8 条、每条至多 16 KiB。控制协议行、
+响应和待消费事件分别限额；不丢弃终端中间字节来追赶。当读取跟不上时，tmux 可能
+主动断开控制客户端；应用报告错误，重新连接从快照恢复，不冒充连续无损流。
+
+启动器首次生成私有 CA、独立的服务端/客户端证书及私钥，存于忽略目录
+`artifacts/terminal-demo/tls/`，双方验证证书，不安装系统信任。CA 私钥不落盘；
+客户端配置包含访问凭据，不得提交或公开。服务端仅监听 `127.0.0.1:44330`，以
+当前 Linux 用户运行，使用专用 socket，不修改用户的全局 tmux 配置。
+
+本轮没有验证跨机器网络、弱网或多用户身份管理。
+
+## 验证与清理
 
 ```powershell
 ./scripts/Start-TerminalDemo.ps1 -Validate -NoWindow
 ```
 
-## 分层与语义
+自动验收使用独立的 `anyremote-terminal-validation` socket、用户服务及端口
+44331，完成后清理测试进程；不会往用户当前 Demo 终端输入命令。隐藏 ConPTY
+验证实际 Windows 客户端，不操作主机鼠标和键盘。
 
-- 公共库：`crates/anyremote-terminal`，MIT，Linux PTY 与 tmux attachment。
-- Demo：`demos/terminal`，网络、双向 TLS、控制端租约、Windows 控制台和验收工具。
-- 每次连接使用一条 QUIC 连接、一条双向 stream。上行按序传输输入、尺寸和 detach；
-  下行传输原始终端字节。本布局仅适用于这个终端 Demo，不规定产品媒体通道。
-- 只允许一个 AnyRemote 控制端，第二个连接明确失败。本机/SSH 的 tmux client
-  仍可连接；多端尺寸由 tmux 策略决定，本轮没有产品级多端协作界面。
-- Windows 使用自己的 VT 输入和输出能力，组词/候选界面由本机输入法负责。
-  UTF-16 输入跨读取保存代理对，转成 UTF-8；没有逐键翻译为 Linux keycode。
-- 使用 `CONIN$` / `CONOUT$`，因为新 ConPTY 中的进程仍可能继承父进程重定向的
-  标准句柄。退出时恢复控制台模式、代码页和常用终端模式。
-- 断线结束 attachment，不结束 tmux。重新连接由 tmux 重绘当前状态，不盲目重放
-  已发送输入。连接失败不自动循环重连；再次启动即接回。
-- 输出不丢弃中间字节。QUIC 接收/发送窗口各有 128 KiB 限制，输入通道为有界队列；
-  下游慢时产生背压。断线后由 tmux 继续读取应用输出、维护有界历史。
-- 没有应用层采样或批处理计时器。QUIC 10 秒 keepalive / 30 秒 idle timeout 用于
-  空闲连接和故障检测，握手 10 秒期限用于回收不完整连接。专用 tmux 配置关闭
-  ESC 判断等待和周期状态栏刷新；应用自身的计时逻辑不由 AnyRemote 改写。
+检查覆盖：双向 TLS、pane 控制端独占、Unicode、Ctrl+B 直达应用、Ctrl+C、Home/
+Delete/End、空闲缩放、Vim 未保存内容重连、Shell 状态保留、异常断开恢复。
+库集成测试还验证两个 pane 的输出隔离、快照边界不重复输出，以及在不完整转义
+序列中间取得快照后的继续输出。证据保存在 `artifacts/terminal-demo/`；中文候选
+界面仍需用户在可见客户端中验收。
 
-本机 tmux 3.4 自身有 **250 ms 的 pane resize 限频**。外层窗口/状态栏可能先更新，
-Shell/TUI 收到的 `SIGWINCH` 稍后到达；这不影响普通键入路径。源码位置为
-[`server_client_check_pane_resize`](https://github.com/tmux/tmux/blob/3.4/server-client.c)。
-本轮未修改或替换系统 tmux。自动测试监听应用实际的 `SIGWINCH` 输出，不用固定
-sleep 假装尺寸已生效。若产品要求连续缩放也无这段等待，需继续评估 tmux 版本或后端实现。
-
-## 凭据与运行范围
-
-启动器首次生成临时私有 CA，并分别生成只用于 server/client 的证书和私钥，保存
-在忽略目录 `artifacts/terminal-demo/tls/`。双方验证证书，不向 Windows 系统证书库
-安装信任。CA 私钥不落盘。客户端配置包含登录凭据，不能公开或提交。
-
-服务端默认只监听 Linux `127.0.0.1:44330`，以当前 Linux 用户运行。启动器使用
-独立用户服务 `anyremote-terminal-demo.service` 和 socket `anyremote-terminal-demo`，
-不读取用户 `.tmux.conf`。使用其他 Linux 机器时，在服务端显式配置 `--listen`，
-把对应客户端凭据通过可信方式交付到客户端，再使用 `connect --address`。
-本轮没有验证跨机器网络、弱网、自动重连或多用户身份管理。
-
-停止网络服务会保留 tmux 会话：
+停止网络服务保留终端会话：
 
 ```powershell
 wsl.exe -d Ubuntu --exec systemctl --user stop anyremote-terminal-demo.service
 ```
 
-确认不再需要会话后，可以显式结束专用 tmux 服务及其程序：
+确认不再需要该 Demo 会话及其程序后，才执行：
 
 ```powershell
 wsl.exe -d Ubuntu --exec tmux -L anyremote-terminal-demo kill-server
 ```
 
-它不是系统重启恢复工具；tmux 或 Linux 实例退出后，运行中的程序不会自动恢复。
-历史滚动可用 tmux 的 `Ctrl+B`、`[`；本轮未专门实现鼠标报告、剪贴板策略或图片协议。
+## 接口依据
 
-## 验证记录
-
-证据保存在 `artifacts/terminal-demo/acceptance.json` 和 `console-acceptance.json`。
-自动检查覆盖中文/emoji、独占控制、尺寸、Ctrl+C、Vim 全屏状态重连、Shell 状态
-保留、非正常 QUIC 断开恢复，以及真实 Windows 客户端的 Home/Delete/End、Unicode、
-缩放和 Ctrl+] 退出。中文输入法实际候选界面仍由用户在可见窗口验收。
+- [tmux Control Mode](https://github.com/tmux/tmux/wiki/Control-Mode)：pane 原始输出、命令响应、事件及流控。
+- [tmux 手册](https://man.openbsd.org/tmux)：pane/window ID、capture-pane、send-keys 和 resize-window。
+- 本机 tmux 3.4 源码 `control.c` 确认输出与命令响应的顺序；`cmd-capture-pane.c`
+  和 `format.c` 确认快照、未完成序列与可导出状态的边界。

@@ -15,6 +15,8 @@ use nix::{
 };
 use tokio::{io::unix::AsyncFd, process::Child};
 
+pub mod control;
+
 /// A nonempty, bounded tmux socket or session name.
 ///
 /// Only ASCII letters, digits, `-` and `_` are accepted; the first character

@@ -66,7 +66,12 @@ impl View {
     }
 }
 
-pub async fn run(address: SocketAddr, identity: Identity, report: &Path) -> Result<()> {
+pub async fn run(
+    address: SocketAddr,
+    identity: Identity,
+    report: &Path,
+    second_pane: Option<u32>,
+) -> Result<()> {
     let token = SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_nanos()
@@ -84,10 +89,35 @@ pub async fn run(address: SocketAddr, identity: Identity, report: &Path) -> Resu
         "second remote controller unexpectedly admitted"
     );
     eprintln!("PASS: authenticated Windows→Linux QUIC; one controller");
+    if let Some(pane) = second_pane {
+        let mut second = View {
+            link: transport::connect_pane(address, &identity, 80, 24, Some(pane)).await?,
+            parser: vt100::Parser::new(24, 80, 100),
+        };
+        second
+            .input(&format!("printf 'OTHER''_{token}\\n'\r"))
+            .await?;
+        second.until(&format!("OTHER_{token}")).await?;
+        second.detach().await?;
+        eprintln!("PASS: independent concurrent pane connection");
+    }
 
     view.input(&format!("printf '\\nUNI''CODE_{token}:中文😀\\n'\r"))
         .await?;
     view.until(&format!("UNICODE_{token}:中文😀")).await?;
+    anyhow::ensure!(
+        !view
+            .parser
+            .screen()
+            .contents()
+            .contains(&format!("OTHER_{token}")),
+        "other pane output leaked"
+    );
+    // tmux's frontend consumes Ctrl+B. A direct pane must deliver it to
+    // readline, where it moves the insertion point one character left.
+    view.input(&format!("echo DIRECT_{token}_AB\u{2}Z\r"))
+        .await?;
+    view.until(&format!("DIRECT_{token}_AZB")).await?;
     view.input(&format!("bash -c 'trap \"exit 130\" INT; printf \"RUN_\"\"{token}\\n\"; read -r line'; printf '\\nINT''_{token}\\n'\r")).await?;
     view.until(&format!("RUN_{token}")).await?;
     view.input("\u{3}").await?;
@@ -99,18 +129,18 @@ pub async fn run(address: SocketAddr, identity: Identity, report: &Path) -> Resu
     view.until("VIM - Vi IMproved").await?;
     view.input(":set laststatus=2 statusline=SIZE:%{&lines}x%{&columns}\r")
         .await?;
-    view.until("SIZE:29x100").await?;
+    view.until("SIZE:30x100").await?;
     transport::write_message(&mut view.link.send, &Message::Resize(112, 35)).await?;
     view.parser.set_size(35, 112);
     // Vim updates &lines/&columns when its own PTY receives SIGWINCH.
-    view.until("SIZE:34x112").await?;
+    view.until("SIZE:35x112").await?;
     eprintln!("PASS: Unicode and application-observed PTY resize");
     view.input(&format!("iTMUX_FULLSCREEN_{token}")).await?;
     view.until(&format!("TMUX_FULLSCREEN_{token}")).await?;
     view.detach().await?;
     let mut view = View::connect(address, &identity, 120, 40).await?;
     view.until(&format!("TMUX_FULLSCREEN_{token}")).await?;
-    view.until("SIZE:39x120").await?;
+    view.until("SIZE:40x120").await?;
     view.input("\u{1c}\u{e}:q!\r").await?;
     view.until("AR_READY>").await?;
     view.input("printf '\\nPERSIST''_%s\\n' \"$AR_TEST_TOKEN\"\r")
@@ -148,8 +178,8 @@ pub async fn run(address: SocketAddr, identity: Identity, report: &Path) -> Resu
     std::fs::write(
         report,
         serde_json::to_vec_pretty(&serde_json::json!({
-            "success": true, "address": address.to_string(), "token": token,
-            "checks": ["mutual TLS", "single remote controller", "Unicode", "ordered resize", "Ctrl+C", "Vim full-screen reconnect", "same shell state", "abrupt QUIC disconnect recovery"]
+            "success": true, "address": address.to_string(), "token": token, "concurrent_pane": second_pane,
+            "checks": ["mutual TLS", "single controller per pane", "direct Ctrl+B input", "Unicode", "ordered resize", "Ctrl+C", "Vim full-screen reconnect", "same shell state", "abrupt QUIC disconnect recovery"]
         }))?,
     )?;
     eprintln!(

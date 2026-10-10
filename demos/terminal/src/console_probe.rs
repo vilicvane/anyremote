@@ -206,15 +206,15 @@ pub async fn run(address: SocketAddr, identity: &Path, report: &Path) -> Result<
     terminal.input("vim -Nu NONE -n -i NONE\r")?;
     terminal.until("VIM - Vi IMproved").await?;
     terminal.input(":set laststatus=2 statusline=SIZE:%{&lines}x%{&columns}\r")?;
-    terminal.until("SIZE:29x100").await?;
+    terminal.until("SIZE:30x100").await?;
     // SAFETY: console is live and dimensions are valid positive cell counts.
     unsafe {
         ResizePseudoConsole(terminal.console.0, COORD { X: 110, Y: 36 })?;
     }
     terminal.parser.set_size(36, 110);
     // Observe tmux's redraw before sending any key: resize must work when idle.
-    terminal.until("110x36").await?;
-    terminal.until("SIZE:35x110").await?;
+
+    terminal.until("SIZE:36x110").await?;
     terminal.input("\u{1c}\u{e}:q!\r")?;
     terminal.until("AR_READY>").await?;
     terminal.input(&format!("bash -c 'trap \"exit 130\" INT; printf \"RUN_\"\"{token}\\n\"; read -r line'; printf '\\nINT''_{token}\\n'\r"))?;
