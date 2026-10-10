@@ -85,4 +85,4 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D w
 
 本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/`，不作为运行依赖。修改示例 SVG 后，可用 `pnpm exec tauri icon public/app-icons/<kind>.svg --output src-tauri/icons/apps/<kind> --png 64` 更新对应原生图标。
 
-2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。桌面操作已核对入口画面、不同窗口图标，以及关闭入口后保留映射并重新创建入口、保留媒体状态。用户确认原生缩略图媒体按钮可点击，播放状态与图标同步；据反馈修正了固定灰色图标在深色任务栏中看似禁用的问题。
+2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。桌面操作已核对入口画面、不同窗口图标，以及关闭入口后保留映射并重新创建入口、保留媒体状态。用户确认原生缩略图媒体按钮可点击，播放状态与图标同步；据反馈修正了固定灰色图标在深色任务栏中看似禁用的问题，用户复核新版按钮清晰、状态正常。
