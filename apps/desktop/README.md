@@ -54,6 +54,8 @@ Windows 使用窗口级 AppUserModelID，而非共享宿主进程的默认分组
 
 媒体工具栏和进度等待 `TaskbarButtonCreated` 后再应用；再次收到该事件时重建呈现。媒体动作由 `THBN_CLICKED` 回到同一宿主动作路径；本地按钮和未来远端事件都应更新统一状态。跨线程排队的媒体更新通过 revision 丢弃旧状态。进度接口返回实际 HRESULT 错误，未就绪时保存最新值等待系统事件。没有通过改变进程 AppUserModelID 来模拟多个应用。
 
+缩略图媒体图标使用白色填充、黑色细描边，避免固定灰色在深色任务栏中看起来像禁用状态；悬停、按下和禁用效果交由 Shell 绘制。此方式遵循 [Windows 缩略图图像可访问性建议](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarsetimagelist#accessibility)，与客户端 WebView 主题独立。
+
 Windows 机制参考：[AppUserModelID](https://learn.microsoft.com/en-us/windows/win32/shell/appids)、[窗口属性释放](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetpropertystoreforwindow)、[任务栏扩展](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions)。
 
 产品单独拥有 Cargo workspace/锁文件，隔离桌面工具链与公共 crates；不依赖 `research/` 或预研 Demo 协议。
@@ -83,4 +85,4 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D w
 
 本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/`，不作为运行依赖。修改示例 SVG 后，可用 `pnpm exec tauri icon public/app-icons/<kind>.svg --output src-tauri/icons/apps/<kind> --png 64` 更新对应原生图标。
 
-2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。入口画面已核对。任务栏悬停小窗的实际按钮点击、最终图标视觉、关闭入口后重新打开的桌面操作因用户中止 Computer Use 尚未验收。
+2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。桌面操作已核对入口画面、不同窗口图标，以及关闭入口后保留映射并重新创建入口、保留媒体状态。用户确认原生缩略图媒体按钮可点击，播放状态与图标同步；据反馈修正了固定灰色图标在深色任务栏中看似禁用的问题。

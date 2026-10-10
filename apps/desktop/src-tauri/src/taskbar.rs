@@ -272,27 +272,40 @@ unsafe extern "system" fn window_proc(
 }
 
 fn make_icon(kind: u8) -> Result<Icon> {
-    // Small monochrome glyphs are code assets, independent of external icon files.
-    // A transparent 32-bit BGRA icon allows the Shell to blend the toolbar surface.
-    let mut pixels = [0u8; 16 * 16 * 4];
-    let mask = [0u8; 16 * 2];
-    for y in 3i32..13 {
-        for x in 3i32..13 {
-            let visible = match kind {
+    // Supply an active-state glyph; Explorer applies disabled/hover treatment.
+    // White fill with a dark outline stays legible on light, dark and contrast
+    // themes without coupling these Shell assets to the WebView's theme.
+    // https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarsetimagelist
+    const SIZE: usize = 32;
+    let contains = |x: i32, y: i32| {
+        let (x, y) = (x / 2, y / 2);
+        (3..13).contains(&x)
+            && (3..13).contains(&y)
+            && match kind {
                 0 => x <= 4 || (x >= 6 && (x - 6) >= (y - 7).abs()),
                 1 => x <= 12 - (y - 7).abs() && x >= 5,
                 2 => (4..7).contains(&x) || (10..13).contains(&x),
                 _ => x >= 11 || (x <= 9 && (9 - x) >= (y - 7).abs()),
-            };
-            if visible {
-                let offset = ((y * 16 + x) * 4) as usize;
-                pixels[offset..offset + 4].copy_from_slice(&[95, 95, 95, 255]);
+            }
+    };
+    let mut pixels = [0u8; SIZE * SIZE * 4];
+    let mut mask = [0xffu8; SIZE * SIZE / 8];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let foreground = contains(x as i32, y as i32);
+            let outline = !foreground
+                && (-1..=1).any(|dy| (-1..=1).any(|dx| contains(x as i32 + dx, y as i32 + dy)));
+            if foreground || outline {
+                let tone = if foreground { 255 } else { 0 };
+                let offset = (y * SIZE + x) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&[tone, tone, tone, 255]);
+                mask[y * (SIZE / 8) + x / 8] &= !(0x80 >> (x % 8));
             }
         }
     }
-    // SAFETY: the buffers contain the full 16x16 AND (1bpp) and XOR (32bpp)
+    // SAFETY: the buffers contain the full 32x32 AND (1bpp) and XOR (32bpp)
     // images. CreateIcon copies both buffers and returns an owned HICON.
-    unsafe { CreateIcon(None, 16, 16, 1, 32, mask.as_ptr(), pixels.as_ptr()).map(Icon) }
+    unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr()).map(Icon) }
 }
 
 #[cfg(test)]
