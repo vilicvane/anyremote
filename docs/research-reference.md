@@ -8,6 +8,8 @@
 
 2026-10-09 的完整桌面及 UAC 恢复补充预研位于本机 research 提交 `e5ecd82`；它不改变正式版尚无产品实现的状态。
 
+2026-10-10 新增的 [任务栏缩略图工具栏专项验证](taskbar-thumbnail-toolbar.md) 位于正式仓库的独立 `experiments/thumbbar/`，不依赖预研源码构建。首次发布前采集与点击回传已通过；任意运行中 APP 的完整工具栏快照仍有根本缺口。
+
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
 | 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |
