@@ -32,14 +32,13 @@
   #ar-window-grid .ar-card[data-presented] { z-index: 5; border-color: var(--ar-focus); box-shadow: 0 8px 26px var(--ar-shadow); }
   #ar-window-grid .ar-card-header { position: relative; z-index: 2; display: flex; align-items: center; gap: 4px; height: 54px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--ar-line); border-radius: 11px 11px 0 0; background: var(--ar-surface); }
   #ar-window-grid .ar-identity { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; align-self: stretch; padding: 7px 6px; text-align: left; border-radius: 9px; }
-  #ar-window-grid .ar-app-icon { display: grid; place-items: center; flex-shrink: 0; width: 29px; height: 29px; border-radius: 8px; background: color-mix(in srgb, var(--ar-app-color), var(--ar-surface) 92%); color: var(--ar-app-color); }
+  #ar-window-grid .ar-app-icon { position: relative; display: grid; place-items: center; flex-shrink: 0; width: 29px; height: 29px; border-radius: 8px; background: color-mix(in srgb, var(--ar-app-color), var(--ar-surface) 92%); color: var(--ar-app-color); }
   #ar-window-grid .ar-app-icon svg { width: 17px; height: 17px; }
+  #ar-window-grid .ar-card[data-mapped] .ar-app-icon::after { content: ''; position: absolute; bottom: -4px; left: 50%; width: 10px; height: 2px; transform: translateX(-50%); border-radius: 1px; background: var(--ar-focus); }
   #ar-window-grid .ar-identity-text { display: block; min-width: 0; flex: 1; }
   #ar-window-grid .ar-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; line-height: 19px; }
-  #ar-window-grid .ar-subtitle { display: flex; align-items: center; gap: 5px; margin-top: 1px; color: var(--ar-muted); font-size: 11px; line-height: 16px; }
-  #ar-window-grid .ar-app-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #ar-window-grid .ar-mapped { display: inline-flex; flex-shrink: 0; color: var(--ar-focus); }
-  #ar-window-grid .ar-mapped svg { width: 12px; height: 12px; }
+  #ar-window-grid .ar-subtitle { display: block; margin-top: 1px; color: var(--ar-muted); font-size: 11px; line-height: 16px; }
+  #ar-window-grid .ar-app-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #ar-window-grid .ar-icon-button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 8px; color: var(--ar-muted); }
   #ar-window-grid .ar-icon-button svg { width: 17px; height: 17px; }
   #ar-window-grid .ar-icon-button:hover { background: var(--ar-hover); color: var(--ar-text); }
@@ -147,9 +146,12 @@
 
   function updateCard(app) {
     const card = cardFor(app);
-    card.querySelector('.ar-mapped').hidden = !app.mapped;
+    card.toggleAttribute('data-mapped', !!app.mapped);
     card.querySelector('.ar-more').hidden = !app.files.length && !app.mapped;
-    card.querySelectorAll('[data-map]').forEach(button => button.setAttribute('aria-label', `${app.mapped ? '聚焦' : '映射'} ${app.title}`));
+    card.querySelectorAll('[data-map]').forEach(button => {
+      button.setAttribute('aria-label', `${app.mapped ? '聚焦' : '映射'} ${app.title}`);
+      button.setAttribute('aria-description', app.mapped ? '已映射到本地' : '尚未映射到本地');
+    });
   }
 
   function mapApp(app, file) {
@@ -170,7 +172,7 @@
         <header class="ar-card-header">
           <button type="button" class="ar-identity cursor-interaction" data-map aria-label="${app.mapped ? '聚焦' : '映射'} ${app.title}" data-tooltip="${app.title} · ${app.name}">
             <span class="ar-app-icon">${icon(app.icon)}</span>
-            <span class="ar-identity-text"><strong class="ar-title" id="ar-title-${app.id}">${app.title}</strong><span class="ar-subtitle"><span class="ar-app-name">${app.name}</span><span class="ar-mapped" aria-label="已映射" ${app.mapped ? '' : 'hidden'}>${icon('check')}</span></span></span>
+            <span class="ar-identity-text"><strong class="ar-title" id="ar-title-${app.id}">${app.title}</strong><span class="ar-subtitle"><span class="ar-app-name">${app.name}</span></span></span>
           </button>
           <button type="button" class="ar-icon-button ar-more cursor-interaction" aria-label="${app.name} 的窗口操作" aria-expanded="false" ${app.files.length || app.mapped ? '' : 'hidden'}><span class="ar-expand-icon">${icon('ellipsis')}</span><span class="ar-collapse-icon">${icon('chevron-up')}</span></button>
           ${app.progress ? '<span class="ar-progress" role="progressbar" aria-label="窗口任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="64"><span></span></span>' : ''}
@@ -187,6 +189,7 @@
       const card = cardFor(app);
       card.querySelectorAll('[data-map]').forEach(button => button.addEventListener('click', () => mapApp(app)));
       card.querySelector('.ar-more').addEventListener('click', () => active?.app === app ? close() : open(app));
+      updateCard(app);
     });
     icons();
   }
