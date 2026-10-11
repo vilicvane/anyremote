@@ -4,7 +4,9 @@
 
 实现位于独立、MIT、`publish=false` 的 [shell-preview 实验](../experiments/shell-preview/README.md)。它复用正式仓库的 `anyremote-capture`，尚未接入完整产品客户端。本轮“画面转发”使用逐帧 LZ4 无损压缩，没有接入 H.264 等视频编码器。
 
-客户端默认最小化启动，通过本机任务栏图标的悬停打开预览。当前新增实现把这个入口与一个明确绑定的远端 APP HWND/PID 接通：还原本地窗口可查看并点击实际 APP，任务栏浮层仍显示该 APP 的远端原生预览；同时加入原生 DPI 和双向焦点同步。**真实 VM 网络探针已通过 100%→200%→150%→200%、实际焦点切换与恢复，主窗口／任务栏浮层的组合人工验收仍待完成。** 下文分别保留此前独立窗口、记录图像浮层、真实 Shell 动作和本轮 APP 探针的证据。
+客户端默认最小化启动，通过本机任务栏图标的悬停打开预览。当前新增实现把这个入口与一个明确绑定的远端 APP HWND/PID 接通：还原本地窗口可查看并点击实际 APP，任务栏浮层仍显示该 APP 的远端原生预览；同时加入原生 DPI 和双向焦点同步。**真实 VM 网络探针通过 DPI、焦点与恢复验证；最终三标签实验的 Host 组合验收也已通过，用户确认“正常弹出并能操作”。** 下文保留各阶段证据，不将这次验收扩大为所有 APP 或全部 Shell 用法的兼容性结论。
+
+人工试用曾暴露浮层模糊、点击丢失和测试 APP 未激活父窗口的问题。会话生命周期、钩子命中判断及 fixture 的父窗口激活均已修正；用户先确认文字清晰，再在第三轮确认弹出和操作正常。
 
 ## 实际捕获的是哪个窗口
 
@@ -12,7 +14,7 @@
 
 本机实测找到的面板载体是 `XamlExplorerHostIslandWindow`，进程为 Explorer。这个 HWND 的矩形是整个 1920×1080 显示区域，直接按 HWND 外框裁切会得到过大的空白。普通 `EnumWindows` 也不能作为唯一发现方式；实现结合打开期间的 WinEvent SHOW 与窗口身份检查识别该 XAML island。
 
-WGC 对这个 HWND 返回带 alpha 的像素，其中真正面板约为 650×158。源码扫描非零 alpha 的范围，要求它不是整幅不透明图像，且位于选定任务栏按钮附近，然后只发布这个范围。圆角、阴影、标题和三幅缩略图都来自 Shell；上一轮客户端把预乘 alpha 合成到独立窗口背景，新增客户端则通过自己的非激活 layered popup 保留与本机桌面的透明合成。两者都没有按标签结构重画面板。
+WGC 对这个 HWND 返回带 alpha 的像素，其中真正面板约为 650×158。源码扫描非零 alpha 的范围，要求它不是整幅不透明图像，且位于选定任务栏按钮附近，然后只发布这个范围。圆角、标题、三幅缩略图和采集到的边缘 alpha 都来自 Shell；这不意味着 WGC 一定包含桌面合成器的完整阴影。上一轮客户端把预乘 alpha 合成到独立窗口背景，新增客户端则通过自己的非激活 layered popup 保留与本机桌面的透明合成。两者都没有按标签结构重画面板。
 
 默认采用窗口 WGC。即使指定 `-Monitor`，XAML island 仍使用窗口捕获：监视器最终合成图已经失去用来定位这个透明载体的 alpha。`-Monitor` 仅为非 island 面板保留监视器裁切分支，本轮没有把该分支列为已验证能力。
 
@@ -119,11 +121,61 @@ APP 获得匹配 DPI 的图像时，客户端按源像素大小调整正常窗�
 | 捕获帧资源生命周期 | 实际 VM 集成测试通过，覆盖持有帧跨越 resize、关闭源与释放 capture 后的完整像素 | `capture-ownership-test.txt`，`frame_outlives_capture_and_preserves_complete_pixels` |
 | 本地真实窗口＋模拟源焦点状态 | 本地得失焦、远端得失焦、合并 ACK／独立变化及无回声检查通过；测试窗口已关闭 | `window-focus-ui-latest.json`，guest `acceptance-94e9b0f400a64887a396802875a4ddeb` |
 
-点击探针自身只判断协议及图像交付，保留 `source_action_verified=false`；上表的 APP 动作结论来自单独的源日志，不能只引用 probe 的 `passed=true`。最终 workspace 检查、shell-preview 的 20 项测试、三标签 fixture 的 1 项测试、所有 targets 的严格 Clippy 及 capture crate 打包验证均通过；旧悬停版本的 8 项测试仍仅作为历史记录保留。Host 用户的组合验收仍待完成。
+点击探针自身只判断协议及图像交付，保留 `source_action_verified=false`；上表的 APP 动作结论来自单独的源日志，不能只引用 probe 的 `passed=true`。上述阶段的 workspace 检查、shell-preview 的 20 项测试、三标签 fixture 的 1 项测试、所有 targets 的严格 Clippy 及 capture crate 打包验证均通过；旧悬停版本的 8 项测试仍仅作为历史记录保留。该阶段尚未完成 Host 用户组合验收，最终结果见下文。
 
-最终交付的源部署 `08c2459758cf4ad2a86133352f4203a3` 再次通过完整 DPI／焦点探针：`window-probe-delivery.json` 记录 `exit=0`，`window-probe-f75db40eb52a432782629677b47a4ca2/result.json` 为 `passed=true` 且无恢复错误。`host-window-ready.json` 的 PMv2 观察确认 Host 客户端 PID 9928 已还原并可见，标题 **AnyRemote — AnyRemote VM Tab Source**，192 DPI、物理客户区 1154×709。`host-connected-source.jsonl` 同时确认原 APP PID 5152 为 192 DPI、画面 1138×629，已处理失焦请求 ACK 5。这是本轮交付时的就绪快照，用户的任务栏浮层与 APP 组合人工验收仍待完成。
+最终交付的源部署 `08c2459758cf4ad2a86133352f4203a3` 再次通过完整 DPI／焦点探针：`window-probe-delivery.json` 记录 `exit=0`，`window-probe-f75db40eb52a432782629677b47a4ca2/result.json` 为 `passed=true` 且无恢复错误。`host-window-ready.json` 的 PMv2 观察确认 Host 客户端 PID 9928 已还原并可见，标题 **AnyRemote — AnyRemote VM Tab Source**，192 DPI、物理客户区 1154×709。`host-connected-source.jsonl` 同时确认原 APP PID 5152 为 192 DPI、画面 1138×629，已处理失焦请求 ACK 5。这是本轮交付时的就绪快照，当时尚未完成用户的任务栏浮层与 APP 组合验收，最终结果见下文。
 
 `Test-WindowFocus.ps1` 用模拟源状态单独检查本地焦点顺序；其证据范围与上述真实 VM 网络探针不同。会话恢复的独立证据保存在 `session-ffe9949a167340c6a8d2c8c5c2ecb498/session.json`：`state=stopped`、provider DLL 与 APP 位置恢复通过、`cleanup_errors=[]`，专用 anchor 已关闭，原共享 fixture 记录恢复成功。备份基线 SHA-256 为 `5BAF315EA43F6A7F3F8D19F0FA8BB5F509214A818EF46966E0AEBA935F2F4AA9`；该归档不依赖会被下一轮覆盖的顶层 `session.json`。
+
+### 人工试用后的回归排查
+
+2026-10-11 21:02，旧 SessionOnly 控制器的一小时期限结束，会话退回控制台。`user-popup-failure-source.jsonl` 记录实际 APP/Shell 已回到 96 DPI，而客户端仍为 192 DPI：650×158 的旧密度预览因而显示为 1300×316。这解释了变大、模糊；先前 192 DPI 的交付快照不能证明会话后来仍保持同样状态。
+
+实验会话现改为明确停止的控制器生命周期，没有运行时到期时间。`Session.ps1 -Status` 核验控制进程的 PID、创建时间、路径、所属会话及线程，以及控制器所有权、计划任务无期限设置、会话状态和对应 remote IDD 接口；不再只相信旧记录的 `active`。源助手在专用会话失效时取消输入，发布带 `unavailable` 原因的终端状态并清空像素；客户端清除 APP 和浮层、停止发送输入，随后断连也保留原原因。QUIC 测试确认，失效发生在一幅大帧传输期间时，会先完整发送该帧，再发送终端状态及 FIN，避免留下截断帧。
+
+另修复了一项可复现的焦点顺序问题：按住预览按钮时收到远端 APP 激活，客户端先转发释放，再应用激活，避免自己提前收起浮层并取消点击。`hover-focus-fix-result.json` 对应 VM 目录 `acceptance-c744fd19178e4799b2c8ed1499ebc790`，结果 `passed=true`、`closed=true`、`left_released=true`。这轮使用真实 VM 鼠标和窗口、模拟源 APP 焦点，覆盖持键期间激活、移出释放、20 次连续点击、任务栏按钮和中立窗口焦点；它证明客户端顺序，不证明真实远端 Shell 点击已经恢复。当时的 22 项库测试、三标签 fixture 的 1 项测试和全部 targets 的严格 Clippy 通过。
+
+真实 192 DPI 重测还发现了 UIA 的过渡状态：任务栏已经采用新屏幕原点，按钮却暂时保留旧的 XAML 局部坐标。源因此可能悬停到 Search，并把它的小提示误认为预览。现在先验证按钮中心实际命中的 UIA 元素及祖先确属目标 AppID，再移动远端指针；未稳定时由 UIA 属性事件唤醒，没有轮询计时器。同时去掉了通用 `Xaml_WindowedPopupClass` 候选，避免 Search 提示误判。本机覆盖层也在新几何下做命中身份检查，未改变的覆盖层保留，避免反复隐藏。
+
+部署 `bf38c37fd3c9436ba2db3eddc2e12dce` 的新增证据如下，路径均在该部署目录下：
+
+| 验证 | 结果 | 证据 |
+| --- | --- | --- |
+| 真实 192 DPI 原生预览 | APP 1138×629、APP/Shell 192 DPI；`XamlExplorerHostIslandWindow` 直接提供 1300×316 像素，PNG 已检查；没有放大旧 96 DPI 位图 | `native192-verified/frame.json`、`preview.png` |
+| 原生标签选择 | 点击后前台为标签 HWND 590456；fixture PID 5152 的独立 oracle 记录 sequence 157、`source_activate`、index 0 | `native192-click/click.json`、`fixture.jsonl` |
+| 专用会话失效 | `passed=true`，APP／预览像素清空、`pointer_pressed=false`，原因明确为会话回到控制台；停止后确认 `shutdown_complete pressed=false` | `session-loss-verified/result.json`、`source.jsonl` |
+
+后续源部署 `01a90248303b4bbfbf95bfa47ef1e46a` 在 `Configure(192)` 后立即 `Open`，无需等待固定延迟，仍取得 1300×316 原生预览并成功选择标签：`immediate192-click/frame.json`、`click.json` 和 `fixture-before-host-test.jsonl` 的 sequence 171、index 1 相互印证。`source-before-host-test.jsonl` 明确记录了 Search 旧坐标 `valid=false`，随后目标新坐标 `valid=true`。会话控制器管理改动保存在预研仓库提交 `2e8db24`。
+
+同部署的第一次 Host 试用中，用户确认文字清晰，但点击仍无响应。`client-1d8f3da280c14cc9b05378f0efaae4d0.log` 记录 hook flags 33／18 缺少 `OVER_POPUP`，而 UI 线程命中 HWND 等于 popup，且收到原生消息 513／514；此前 VM 为 flags 97／82。直接阻断点是转发前的钩子命中判断。现在钩子只读 UI 线程发布的原子几何快照，边沿携带浮层代次；UI 线程再校验代次、窗口、透明度和焦点。隐藏、移动或源 generation 改变会使旧边沿失效，持键明确取消，仍只使用一条有序 DOWN／UP 来源。外部切走时另发失焦请求，阻止待处理的远端激活抢回焦点。源队列也已修正 `Blur` 丢弃先前释放命令的问题，并通过顺序回归测试。
+
+新方案的 `hover-epoch-result.json` 对应 VM 目录 `acceptance-8da9fa88f2314e41870fd6d9f30ef897`，真实鼠标的 `-FocusOnClick` 全部用例通过，包括 20 次连续点击和移出释放；结果为 `passed=true`、`closed=true`、`left_released=true`。该阶段 29 项库测试、2 项 main 测试和 fixture 测试通过。第二轮 Host 日志随后确认 flags 97／82、真实 DOWN／UP 提交及源端 `pointer_button`，fixture sequence 195／199 分别激活 index 0／2，证明点击已送达。主窗口没有前置则是 fixture 仅调用 `ShowWindow`、未激活父窗口；现已补上真实前台请求并记录实际结果。
+
+后续 DPI 联测还触发了 `windows 0.62.2` 的 UIA `[in] VARIANT` 所有权缺陷：生成的 COM 回调释放了调用者的 SAFEARRAY，造成堆损坏。原 WER 保留在 `738ee9f94ebf400bbb1ddda7a82020fc/crash.wer`。实验改用保持原 ABI 的原始 COM 回调，把入参立即视为借用、不执行 Drop；SAFEARRAY 所有权和 COM 生命周期测试通过。该问题及上游修复见 [windows-rs #3818](https://github.com/microsoft/windows-rs/issues/3818)、[#3886](https://github.com/microsoft/windows-rs/pull/3886)。`wer-cleanup.json` 确认临时诊断注册项已移除，`dump_count=0`。
+
+最终部署为 `b09c2761954d407aa29d98e61db2a619`，目标 fixture PID 9280、父 HWND 5439678。`dpi-parent-click-results.json` 的 192→144→192 三轮均在配置后立即打开，通过并取得 1300×316／975×239／1300×316 原生预览，点击后的前台每次都是父窗口 5439678。`fixture-verified.jsonl` 中 sequence 17／26／35 为标签激活，19／28／37 为 `parent_activation accepted=true, active=true`；同目录保留完整 `source-verified.jsonl`。最新检查通过 31 项库测试、2 项 main 测试、1 项 hover fixture 测试，另有 taskbar-tabs 的 4 项测试及全部 targets 的严格 Clippy。
+
+第三轮 Host 用户确认“正常弹出并能操作”；`client-60e14b8bbfc1498b891fa3c0a9d634fa.log` 同时记录实际边沿、命令提交和远端激活。清晰度、任务栏弹出及实际操作通过了这轮验收。用户随后又报告选中内容不明显、点击瞬间失焦、边缘生硬及斜向移动提前关闭，不能把前述确认扩展成这些细节也已验收。
+
+### 标签反馈、焦点过渡及斜向悬停
+
+测试 APP 现在明确显示所选标签编号、颜色名称和该标签的整块棋盘。部署 `8babc31d535046879f8dc4ae0d0c542f` 的 `selection-verified-results.json` 与 `fixture-selection.jsonl` 对照确认三个位置分别触发 index 0/1/2，父窗口均真实激活；画面改变来自远端 APP，客户端没有根据点击位置猜选中项。
+
+Shell 会先把焦点交给 APP 的隐藏标签代理，再交给可见主窗。源现在把 NULL 前台或同 PID、非窗口族且不可见的前台标记为 `focus_transition`。这不改变实际 `active`、不放宽输入条件，也不把同 PID 的其他可见窗口算进窗口族。过渡期不确认焦点请求，客户端也不镜像中间失焦；SHOW/HIDE/DESTROY/FOREGROUND 事件负责继续观察。真正切到外部可见窗口、最小化或关闭仍立即同步。原始视频中的真实非客户区重绘仍会保留。
+
+实际点击还观察到 Shell 面板本身短暂获得前台。源只在成功校验并注入本次 DOWN 后记住该面板的 HWND、PID、线程，将它及明确子窗口的临时前台同样标为过渡，不按整个 Explorer PID 豁免。UP 或本地采集退役不代表原生输入已处理；交接由实际接管后离开、原生隐藏／销毁及身份失效结束。新的 APP 焦点请求或断连撤销该身份。单测覆盖同批 DOWN→UP→Blur 先于原生处理的情况。
+
+悬停保留区改为任务栏按钮与预览矩形的凸包，覆盖去往两端预览的直线斜向路径；没有延迟关闭计时器。此区域只用于保持打开，点击仍必须命中实际浮层和有效像素。凸包在按钮旁边会有少量侧翼，停在那里也会保持打开；区域外点击或切换前台仍会关闭。
+
+`hover-corridor-focus-result.json` 的真实 VM UI 测试通过，目录为 `acceptance-932dc5183ae84b96a347a69edc2914b6`。左右各 16 个实际鼠标点均未重开或关闭浮层；模拟源发布 `active=false, focus_transition=true` 后，诊断从客户端实际绘制区域读到独特过渡色，并确认主窗保持前台，释放后恢复。另覆盖移出释放、20 次连续完整点击、最小化/还原和系统菜单，最终窗口关闭且左键已释放。这一测试验证客户端处理已知源状态，真实源标签选择由前段独立日志证明。
+
+边缘问题另做了原生桌面对照。`alpha-native-ad99947532c7484da0f07bd20661fb78/native-pixel-analysis.json` 将源 BGRA 按预乘规则合成到同位置背景：410800 像素中 99.8973% 与原生桌面完全相同，全部通道误差不超过 2/255，所有不透明像素完全相同。面板上、右及下方检查区没有额外宽阴影。此次证据排除了采集、传输或二次预乘破坏透明边缘；远端原生面板本来就只有细边。
+
+客户端另加独立的柔和阴影窗口，沿实际 alpha 轮廓模糊、按本机 DPI 缩放；它属于本地装饰，不能称作恢复丢失的远端阴影。阴影在预览下方且鼠标穿透，不改变预览像素、输入坐标和通行区。轮廓、尺寸或 DPI 变化才重新模糊，普通视频内容变化复用缓存，也没有计时器。
+
+`hover-soft-shadow-result.json` 对应 `acceptance-ec72d05790894f86a5ffc45bd85541eb`，再次通过上述全部 VM UI 用例，并验证阴影区域命中穿透。`soft-shadow-verified/hover.png` 为完整 3840×2160 物理屏幕截图；`shadow-edge-analysis.json` 记录从内容边缘向外的暗化逐渐衰减到零，阴影窗口最外侧等于背景，没有硬裁剪。此前截图工具曾固定截取 1920×1080 左上角，未覆盖 4K 桌面底部浮层；现在按 PMv2 的实际虚拟屏幕尺寸截图。旧轮次的点击日志仍有效，旧截图不能用作阴影证明。
+
+最终源部署 `c7741c0dc6a7483d8693aa45f6589c4b` 的 `settled-click-results.json`、`fixture-settled-final.jsonl` 再次确认 index 0/1/2 及父窗激活，独立 `focus-final/result.json` 确认失焦、激活及恢复通过。该轮先用 200ms 诊断观察期点击，六次仍处于 Shell 打开动画，源拒绝过期 generation，未产生 APP 动作；这些 `click-results.json` 的退出码不能作为点击成功证据。随后使用 800ms 的诊断观察期取得上述实际动作，产品没有加入这个等待。探针现在对最后观察到的意外输入拒绝返回失败，并明确标记 `source_action_verified=false`，动作仍须核对独立 APP 日志。最终 45 项库测试、2 项 main 测试、两个独立 fixture 测试及严格 Clippy 通过。
 
 ### QUIC 与手势
 
@@ -144,6 +196,7 @@ WinEvent、WGC 帧通知和消息循环驱动状态与刷新，没有新增周�
 ```powershell
 cargo build --release --manifest-path experiments/taskbar-tabs/Cargo.toml --target-dir experiments/taskbar-tabs/target --bins
 ./experiments/shell-preview/Session.ps1 -Start
+./experiments/shell-preview/Session.ps1 -Status
 ./experiments/shell-preview/Start-Fixture.ps1
 $fixture = Get-Content artifacts/shell-preview-20261011/fixture.json -Raw | ConvertFrom-Json
 ./experiments/shell-preview/Start-Demo.ps1 -Build -TargetWindow $fixture.hwnd -TargetPid $fixture.pid -RemoteDisplay -UiAccess
@@ -157,7 +210,7 @@ $fixture = Get-Content artifacts/shell-preview-20261011/fixture.json -Raw | Conv
 
 1. 悬停本地任务栏按钮，确认完整原生预览、圆角和阴影；选择另一标签，确认本地 APP 窗口显示同一实例的新内容并获得焦点。
 2. 点击本地 APP 中的普通按钮，确认远端真实动作；切到其他本地窗口后，源 APP 应失焦且不再留下按住状态。再单击 APP 按钮，确认首次点击也生效。
-3. 从远端直接激活或离开该 APP，核对本地对应状态；也检查已经选中的同一标签再次被选择，以及快速来回切换不会把焦点拉回。上述组合行为仍需 Host 人工验收，不能只以独立探针或模拟源结果代替。
+3. 从远端直接激活或离开该 APP，核对本地对应状态；也检查已经选中的同一标签再次被选择，以及快速来回切换不会把焦点拉回。这些详细变化应按实际回归逐项核对，不能只以独立探针或简短用户确认代替。
 4. 检查状态栏的三个实际 DPI。100%/150%/200% 的循环由下文网络 probe 在私有远程显示上完成；不需要为实验修改 Host 显示设置。
 5. 关闭客户端后核对源日志恢复完成，使用 `-Reopen` 重新连接同一 APP；最后按下述顺序停止 source 与会话，并确认 APP/标签状态未被重建。
 

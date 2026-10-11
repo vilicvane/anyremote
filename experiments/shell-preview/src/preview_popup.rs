@@ -5,8 +5,10 @@ use std::{ffi::c_void, mem::size_of};
 use anyhow::{Context, Result, ensure};
 use windows::{
     Win32::{
-        Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::*,
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -89,6 +91,16 @@ impl Dib {
             )
         }
     }
+
+    fn pixels(&self) -> &[u8] {
+        // The allocation and stride are the same as in pixels_mut.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.pixels,
+                self.size[0] as usize * self.size[1] as usize * 4,
+            )
+        }
+    }
 }
 
 impl Drop for Dib {
@@ -96,6 +108,252 @@ impl Drop for Dib {
         // Deselect before either owned GDI resource is destroyed.
         unsafe {
             SelectObject(self.dc.0, self.previous);
+        }
+    }
+}
+
+/// Local decoration, not an image of the remote desktop's shadow or backdrop.
+/// A separate, input-transparent sibling leaves the preview's coordinates intact.
+struct Shadow {
+    window: HWND,
+    instance: HINSTANCE,
+    bitmap: Option<Dib>,
+    mask: Vec<u8>,
+    size: [u32; 2],
+    radius: usize,
+    visible: bool,
+}
+
+impl Shadow {
+    fn new(owner: HWND, instance: HINSTANCE) -> Result<Self> {
+        unsafe {
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: Some(shadow_proc),
+                lpszClassName: w!("AnyRemoteShellVideoShadow"),
+                ..Default::default()
+            };
+            ensure!(RegisterClassW(&class) != 0, "register flyout shadow class");
+            let window = match CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST,
+                class.lpszClassName,
+                w!("AnyRemote local preview shadow"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                Some(owner),
+                None,
+                Some(instance),
+                None,
+            ) {
+                Ok(window) => window,
+                Err(error) => {
+                    let _ = UnregisterClassW(class.lpszClassName, Some(instance));
+                    return Err(error.into());
+                }
+            };
+            Ok(Self {
+                window,
+                instance,
+                bitmap: None,
+                mask: Vec::new(),
+                size: [0, 0],
+                radius: 0,
+                visible: false,
+            })
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            self.visible = false;
+            unsafe {
+                let _ = ShowWindow(self.window, SW_HIDE);
+            }
+        }
+    }
+
+    fn show(&mut self, preview: HWND, content: RECT, bitmap: &Dib, dpi: u32) -> Result<()> {
+        // Three separable box blurs approximate a Gaussian. Cache the shape:
+        // changes to thumbnail colors alone must not rerun the blur.
+        let radius = (f64::from(dpi.max(96)) / 96.0 * 6.0).round() as usize;
+        let offset = (f64::from(dpi.max(96)) / 96.0 * 4.0).round() as i32;
+        let changed = self.size != bitmap.size
+            || self.radius != radius
+            || !same_alpha(&self.mask, bitmap.pixels());
+        let padding = shadow_padding(radius) as i32;
+        let destination = POINT {
+            x: content.left - padding,
+            y: content.top - padding + offset,
+        };
+        if changed {
+            let mask: Vec<_> = bitmap
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .collect();
+            let (size, pixels) = shadow_pixels(&mask, bitmap.size, radius)?;
+            if self.bitmap.as_ref().is_none_or(|dib| dib.size != size) {
+                self.bitmap = Some(Dib::new(size)?);
+            }
+            let shadow = self.bitmap.as_mut().unwrap();
+            shadow.pixels_mut().copy_from_slice(&pixels);
+            present(self.window, shadow, destination)?;
+            self.mask = mask;
+            self.size = bitmap.size;
+            self.radius = radius;
+        }
+        // Owned windows must remain above their owner, so the shadow and preview
+        // share the APP owner instead of making the shadow owned by the preview.
+        // Place the shadow immediately below the preview without activation.
+        unsafe {
+            SetWindowPos(
+                self.window,
+                Some(preview),
+                destination.x,
+                destination.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+        }
+        self.visible = true;
+        Ok(())
+    }
+}
+
+impl Drop for Shadow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.window);
+            let _ = UnregisterClassW(w!("AnyRemoteShellVideoShadow"), Some(self.instance));
+        }
+    }
+}
+
+unsafe extern "system" fn shadow_proc(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(window, message, wp, lp) },
+    }
+}
+
+fn present(window: HWND, bitmap: &Dib, destination: POINT) -> Result<()> {
+    unsafe {
+        UpdateLayeredWindow(
+            window,
+            None,
+            Some(&destination),
+            Some(&SIZE {
+                cx: bitmap.size[0] as i32,
+                cy: bitmap.size[1] as i32,
+            }),
+            Some(bitmap.dc.0),
+            Some(&POINT::default()),
+            COLORREF(0),
+            Some(&BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            }),
+            ULW_ALPHA,
+        )?;
+    }
+    Ok(())
+}
+
+fn shadow_padding(radius: usize) -> usize {
+    // Each pass expands support by radius. Keep an additional transparent row
+    // so the outermost layered-window pixel cannot clip a nonzero alpha value.
+    radius * 3 + 1
+}
+
+fn same_alpha(mask: &[u8], pixels: &[u8]) -> bool {
+    mask.len() == pixels.len() / 4
+        && mask
+            .iter()
+            .zip(pixels.as_chunks::<4>().0.iter())
+            .all(|(a, p)| *a == p[3])
+}
+
+fn shadow_pixels(mask: &[u8], size: [u32; 2], radius: usize) -> Result<([u32; 2], Vec<u8>)> {
+    ensure!(radius > 0 && radius <= 96, "invalid shadow blur radius");
+    ensure!(
+        mask.len() == size[0] as usize * size[1] as usize,
+        "invalid shadow mask"
+    );
+    let padding = shadow_padding(radius);
+    let width = size[0] as usize + padding * 2;
+    let height = size[1] as usize + padding * 2;
+    let length = width.checked_mul(height).context("shadow size overflow")?;
+    ensure!(
+        length <= 16 * 1024 * 1024,
+        "shadow exceeds presentation bound"
+    );
+    let mut blurred = vec![0_u8; length];
+    for y in 0..size[1] as usize {
+        let start = (y + padding) * width + padding;
+        let from = y * size[0] as usize;
+        blurred[start..start + size[0] as usize]
+            .copy_from_slice(&mask[from..from + size[0] as usize]);
+    }
+    let mut scratch = vec![0_u8; length];
+    for _ in 0..3 {
+        box_blur(&blurred, &mut scratch, width, height, radius, true);
+        box_blur(&scratch, &mut blurred, width, height, radius, false);
+    }
+    let mut pixels = vec![0_u8; length * 4];
+    for (pixel, coverage) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(blurred) {
+        // A neutral black local shadow, with at most 25% opacity. RGB remains
+        // zero, hence valid premultiplied data at every fractional alpha value.
+        pixel[3] = ((u16::from(coverage) * 64 + 127) / 255) as u8;
+    }
+    Ok(([width as u32, height as u32], pixels))
+}
+
+fn box_blur(
+    source: &[u8],
+    output: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    horizontal: bool,
+) {
+    let (lines, length, step, line_step) = if horizontal {
+        (height, width, 1, width)
+    } else {
+        (width, height, width, 1)
+    };
+    let divisor = (radius * 2 + 1) as u32;
+    for line in 0..lines {
+        let start = line * line_step;
+        let mut sum: u32 = (0..=radius.min(length - 1))
+            .map(|i| u32::from(source[start + i * step]))
+            .sum();
+        for at in 0..length {
+            output[start + at * step] = ((sum + divisor / 2) / divisor) as u8;
+            if at >= radius {
+                sum -= u32::from(source[start + (at - radius) * step]);
+            }
+            if at + radius + 1 < length {
+                sum += u32::from(source[start + (at + radius + 1) * step]);
+            }
         }
     }
 }
@@ -115,6 +373,7 @@ pub struct PreviewPopup {
     instance: HINSTANCE,
     bitmap: Option<Dib>,
     frame: Option<FrameKey>,
+    shadow: Shadow,
     visible: bool,
 }
 
@@ -127,6 +386,7 @@ impl PreviewPopup {
             );
             ensure!(wndproc.is_some(), "flyout requires a window procedure");
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+            let shadow = Shadow::new(owner, instance)?;
             let class = WNDCLASSW {
                 hInstance: instance,
                 lpfnWndProc: wndproc,
@@ -160,6 +420,7 @@ impl PreviewPopup {
                 instance,
                 bitmap: None,
                 frame: None,
+                shadow,
                 visible: false,
             })
         }
@@ -170,6 +431,7 @@ impl PreviewPopup {
     }
 
     pub fn hide(&mut self) {
+        self.shadow.hide();
         if self.visible {
             // Clear before ShowWindow, which can reenter the caller's procedure.
             self.visible = false;
@@ -235,40 +497,23 @@ impl PreviewPopup {
             x: placement.left,
             y: placement.top,
         };
-        let size = SIZE {
-            cx: displayed[0] as i32,
-            cy: displayed[1] as i32,
-        };
-        let source = POINT::default();
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
+        present(self.window, bitmap, destination)?;
         unsafe {
-            UpdateLayeredWindow(
-                self.window,
-                None,
-                Some(&destination),
-                Some(&size),
-                Some(bitmap.dc.0),
-                Some(&source),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )?;
             if !self.visible {
                 self.visible = true;
                 let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
             }
         }
+        self.shadow.show(self.window, placement, bitmap, unsafe {
+            GetDpiForWindow(self.window)
+        })?;
         Ok(placement)
     }
 }
 
 impl Drop for PreviewPopup {
     fn drop(&mut self) {
+        self.shadow.hide();
         unsafe {
             if IsWindow(Some(self.window)).as_bool() {
                 let _ = DestroyWindow(self.window);
@@ -395,5 +640,61 @@ mod tests {
         let mut original = [0; 8];
         scale_premultiplied(&source, [2, 1], [2, 1], &mut original);
         assert_eq!(original, source);
+    }
+
+    #[test]
+    fn shadow_follows_alpha_and_keeps_transparent_padding() -> Result<()> {
+        let radius = 2;
+        let padding = shadow_padding(radius);
+        let mut mask = vec![0; 40 * 40];
+        // A bounded silhouette, rather than an opaque rectangular window.
+        for y in 10..30 {
+            mask[y * 40 + 10..y * 40 + 30].fill(255);
+        }
+        let (size, pixels) = shadow_pixels(&mask, [40, 40], radius)?;
+        let alpha = |x: usize, y: usize| pixels[(y * size[0] as usize + x) * 4 + 3];
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3] == [0; 3] && p[3] <= 64)
+        );
+        for x in 0..size[0] as usize {
+            assert_eq!(alpha(x, 0), 0);
+            assert_eq!(alpha(x, size[1] as usize - 1), 0);
+        }
+        for y in 0..size[1] as usize {
+            assert_eq!(alpha(0, y), 0);
+            assert_eq!(alpha(size[0] as usize - 1, y), 0);
+        }
+        assert_eq!(alpha(padding, padding), 0);
+        assert_eq!(alpha(padding + 20, padding + 20), 64);
+        let feather: Vec<_> = (3..=20).map(|x| alpha(padding + x, padding + 20)).collect();
+        assert!(feather.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(feather.iter().any(|a| (1..64).contains(a)));
+        assert_eq!(mask[0], 0);
+        assert_eq!(mask[20 * 40 + 20], 255);
+        let (_, empty) = shadow_pixels(&vec![0; 40 * 40], [40, 40], radius)?;
+        assert!(empty.iter().all(|value| *value == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn changing_video_colors_reuses_the_same_shadow_shape() {
+        let mask = [0, 128, 255];
+        assert!(same_alpha(
+            &mask,
+            &[0, 0, 0, 0, 64, 64, 64, 128, 255, 0, 0, 255]
+        ));
+        assert!(same_alpha(
+            &mask,
+            &[0, 0, 0, 0, 0, 128, 0, 128, 0, 255, 0, 255]
+        ));
+        assert!(!same_alpha(
+            &mask,
+            &[0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 0, 255]
+        ));
+        assert!(!same_alpha(&mask, &[0; 8]));
     }
 }

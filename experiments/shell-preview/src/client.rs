@@ -25,10 +25,11 @@ use windows::{
     core::{HSTRING, w},
 };
 
+use crate::hover_region::hover_contains;
 use crate::preview_popup::PreviewPopup;
 use crate::taskbar_hover::{
     HOVER_OPEN, HOVER_WAKE, HoverAnchor, LEFT_BUTTON_DOWN, LEFT_BUTTON_UP, OVER_POPUP,
-    decode_mouse_point,
+    decode_mouse_edge, decode_mouse_point,
 };
 use crate::{AppView, Command, Update, WindowInfo};
 
@@ -105,6 +106,7 @@ struct State {
     anchor: Option<HoverAnchor>,
     popup: Option<PreviewPopup>,
     popup_rect: Option<RECT>,
+    popup_epoch: usize,
     hover_open: bool,
     hover_has_frame: bool,
     hover_blocked: bool,
@@ -114,11 +116,20 @@ struct State {
 /// Consume only the revision caused by our settled intent. A latest snapshot
 /// may also contain a subsequent native change, which must still be mirrored.
 fn take_remote_focus_change(
+    popup_pressed: bool,
     info: &WindowInfo,
     requested: u64,
     acknowledged: &mut u64,
     observed_revision: &mut Option<u64>,
 ) -> bool {
+    // Shell may activate its APP on pointer-down. Applying that activation to
+    // this owner before pointer-up would dismiss our nonactivating flyout and
+    // cancel the source gesture. An invisible source proxy may also briefly
+    // receive focus before its visible APP. Neither case settles the visible
+    // focus destination, so do not consume its acknowledgement or revision.
+    if popup_pressed || info.focus_transition {
+        return false;
+    }
     if info.focus_ack < *acknowledged {
         return false;
     }
@@ -133,22 +144,6 @@ fn take_remote_focus_change(
 
 fn contains(rect: RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
-}
-
-fn hover_contains(button: RECT, popup: Option<RECT>, point: POINT) -> bool {
-    contains(button, point)
-        || popup.is_some_and(|popup| {
-            contains(popup, point)
-                || contains(
-                    RECT {
-                        left: button.left,
-                        right: button.right,
-                        top: popup.bottom,
-                        bottom: button.top,
-                    },
-                    point,
-                )
-        })
 }
 
 fn background_bgr() -> anyhow::Result<[u8; 3]> {
@@ -214,6 +209,10 @@ impl State {
 
     unsafe fn check_focus(&mut self) {
         let foreground = unsafe { GetForegroundWindow() };
+        if self.hover_open && foreground != self.hover_foreground {
+            self.hover_blocked = true;
+            unsafe { self.cancel_hover_for_foreground(foreground) };
+        }
         let active = foreground == self.owner;
         if !active
             && !foreground.is_invalid()
@@ -222,6 +221,12 @@ impl State {
             self.last_external = foreground;
         }
         if self.local_active != active {
+            if self.hover_open {
+                eprintln!(
+                    "client_preview_local_focus active={active} foreground={} captured={:?}",
+                    foreground.0 as usize, self.captured_generation
+                );
+            }
             self.local_active = active;
             if !self.focus_initialized {
                 return;
@@ -349,15 +354,31 @@ impl State {
             let title = HSTRING::from(format!("AnyRemote — {}", app.info.title));
             let _ = unsafe { SetWindowTextW(self.owner, &title) };
         }
+        unsafe { self.apply_remote_focus(&app.info) };
+        self.app = Some(app);
+    }
+
+    unsafe fn apply_remote_focus(&mut self, info: &WindowInfo) {
         // Delayed remote state cannot undo a newer local focus request.
         if take_remote_focus_change(
-            &app.info,
+            self.captured_generation.is_some(),
+            info,
             self.focus_request,
             &mut self.remote_focus_ack,
             &mut self.remote_focus_revision,
         ) {
             let foreground = unsafe { GetForegroundWindow() };
-            if app.info.active && foreground != self.owner {
+            if self.hover_open {
+                eprintln!(
+                    "client_preview_remote_focus active={} revision={} ack={} foreground={} captured={:?}",
+                    info.active,
+                    info.focus_revision,
+                    info.focus_ack,
+                    foreground.0 as usize,
+                    self.captured_generation
+                );
+            }
+            if info.active && foreground != self.owner {
                 if !foreground.is_invalid() {
                     self.last_external = foreground;
                 }
@@ -367,7 +388,7 @@ impl State {
                 if !unsafe { SetForegroundWindow(self.owner).as_bool() } {
                     self.error = Some("Windows denied a remote activation request".into());
                 }
-            } else if !app.info.active
+            } else if !info.active
                 && foreground == self.owner
                 && unsafe { IsWindow(Some(self.last_external)).as_bool() }
             {
@@ -377,7 +398,6 @@ impl State {
             // remains a new intent and receives a new request number.
             self.local_active = unsafe { GetForegroundWindow() } == self.owner;
         }
-        self.app = Some(app);
     }
 
     fn app_rect(&self, client: RECT) -> Option<RECT> {
@@ -431,9 +451,33 @@ impl State {
         self.current = update;
     }
 
+    unsafe fn apply_unavailable(&mut self, update: Arc<Update>) {
+        self.publish_popup(None);
+        self.app = None;
+        self.app_display.clear();
+        self.app_capture = None;
+        self.captured_generation = None;
+        self.hover_open = false;
+        self.hover_has_frame = false;
+        self.popup_rect = None;
+        self.error = None;
+        // Clear ownership before ReleaseCapture/ShowWindow can reenter WndProc.
+        let _ = unsafe { ReleaseCapture() };
+        if let Some(popup) = &mut self.popup {
+            popup.hide();
+        }
+        if let Some(anchor) = &mut self.anchor {
+            anchor.suppress(true);
+        }
+        self.apply_update(update);
+    }
+
     unsafe fn send(&mut self, window: HWND, command: Command) -> bool {
-        if self.closing || self.disconnected {
+        if self.closing || self.disconnected || self.current.unavailable.is_some() {
             return false;
+        }
+        if matches!(command, Command::Button { .. }) {
+            eprintln!("client_preview_submit {command:?}");
         }
         if let Err(error) = self.commands.try_send(command) {
             self.error = Some(format!("Input channel unavailable: {error}"));
@@ -446,6 +490,16 @@ impl State {
     }
 
     unsafe fn blur(&mut self, window: HWND) {
+        if self.hover_open || self.captured_generation.is_some() {
+            eprintln!(
+                "client_preview_cancel open={} captured={:?} foreground={} hover_foreground={}",
+                self.hover_open,
+                self.captured_generation,
+                unsafe { GetForegroundWindow() }.0 as usize,
+                self.hover_foreground.0 as usize
+            );
+        }
+        self.publish_popup(None);
         self.hover_open = false;
         self.hover_has_frame = false;
         self.popup_rect = None;
@@ -463,6 +517,7 @@ impl State {
             return;
         }
         self.closing = true;
+        self.publish_popup(None);
         if let Some(popup) = &mut self.popup {
             popup.hide();
         }
@@ -479,12 +534,26 @@ impl State {
     }
 
     unsafe fn open_hover(&mut self) {
-        if self.hover_open || self.hover_blocked || self.closing || self.disconnected {
+        if self.hover_open
+            || self.hover_blocked
+            || self.closing
+            || self.disconnected
+            || self.current.unavailable.is_some()
+        {
             return;
         }
         self.hover_open = true;
         self.hover_has_frame = false;
         self.hover_foreground = unsafe { GetForegroundWindow() };
+        eprintln!(
+            "client_preview_open foreground={} owner={} local_active={} remote_active={:?} source_dpi={} local_dpi={}",
+            self.hover_foreground.0 as usize,
+            self.owner.0 as usize,
+            self.local_active,
+            self.app.as_ref().map(|app| app.info.active),
+            self.current.source_dpi,
+            self.anchor.as_ref().map_or(96, HoverAnchor::dpi)
+        );
         unsafe {
             self.send(self.owner, Command::Open);
         }
@@ -510,14 +579,31 @@ impl State {
             return Ok(());
         };
         if let Some(popup) = &mut self.popup {
-            // The lab source uses 96 DPI. Keep its physical pixel aspect ratio,
-            // but size this local flyout consistently with the local taskbar.
+            // The frame is in source physical pixels. Convert its source DPI
+            // to this taskbar's DPI exactly once.
             let scale = f64::from(self.anchor.as_ref().map_or(96, HoverAnchor::dpi).max(96))
                 / f64::from(self.current.source_dpi.max(96));
-            self.popup_rect = Some(popup.show(&self.current, button, scale)?);
+            let rect = popup.show(&self.current, button, scale)?;
+            let generation = self.current.surface.as_ref().unwrap().generation;
+            let previous_epoch = self.popup_epoch;
+            self.popup_rect = Some(rect);
+            self.publish_popup(Some((rect, generation)));
+            if previous_epoch != self.popup_epoch && self.captured_generation.is_some() {
+                // A held gesture cannot change geometry/lifetime. Release it
+                // explicitly rather than waiting for an UP with a stale epoch.
+                unsafe { self.blur(self.owner) };
+                return Ok(());
+            }
             self.hover_has_frame = true;
         }
         Ok(())
+    }
+
+    fn publish_popup(&mut self, geometry: Option<(RECT, u64)>) {
+        self.popup_epoch = self
+            .anchor
+            .as_mut()
+            .map_or(0, |anchor| anchor.publish_popup(geometry));
     }
 
     unsafe fn popup_point(&self, point: POINT) -> Option<(u64, i32, i32)> {
@@ -532,6 +618,17 @@ impl State {
             point.y,
             captured,
         )?;
+        if !captured
+            && self
+                .current
+                .bgra
+                .get((y as usize * self.current.width as usize + x as usize) * 4 + 3)
+                .copied()
+                .unwrap_or(0)
+                == 0
+        {
+            return None;
+        }
         Some((generation, x, y))
     }
 
@@ -554,6 +651,11 @@ impl State {
                     },
                 );
             }
+            // Queue source UP first. Any resulting local foreground change can
+            // then dismiss the flyout without turning that click into a cancel.
+            if let Some(info) = self.app.as_ref().map(|app| app.info.clone()) {
+                unsafe { self.apply_remote_focus(&info) };
+            }
         } else {
             unsafe {
                 self.blur(self.owner);
@@ -561,7 +663,32 @@ impl State {
         }
     }
 
-    unsafe fn hover_wake(&mut self, flags: usize, edge: LPARAM) -> anyhow::Result<()> {
+    unsafe fn cancel_hover_for_foreground(&mut self, foreground: HWND) {
+        unsafe { self.blur(self.owner) };
+        if foreground != self.owner
+            && unsafe { GetAncestor(foreground, GA_ROOTOWNER) } != self.owner
+            && self.focus_initialized
+        {
+            // The owner may have been inactive throughout this popup. Still
+            // supersede the held click's deferred remote activation when the
+            // user chooses a different local foreground window. FRAME_READY
+            // and hook notifications can arrive in either order.
+            self.focus_request += 1;
+            self.local_active = false;
+            unsafe {
+                self.send(
+                    self.owner,
+                    Command::WindowFocus {
+                        active: false,
+                        request: self.focus_request,
+                    },
+                );
+            }
+        }
+    }
+
+    unsafe fn hover_wake(&mut self, word: usize, edge: LPARAM) -> anyhow::Result<()> {
+        let (flags, edge_epoch) = decode_mouse_edge(word);
         let Some(anchor) = &mut self.anchor else {
             return Ok(());
         };
@@ -578,6 +705,35 @@ impl State {
         }
         if flags & 3 != 0 {
             point = decode_mouse_point(edge);
+        }
+        if flags & 3 != 0 && (self.hover_open || flags & OVER_POPUP != 0) {
+            let hit = unsafe { WindowFromPoint(point) };
+            eprintln!(
+                "client_preview_edge flags={flags} epoch={edge_epoch}/{} point={},{} hit={} popup={} rect={:?} button={button:?} open={} blocked={} captured={:?} foreground={} hover_foreground={} source={}x{} source_dpi={} local_dpi={}",
+                self.popup_epoch,
+                point.x,
+                point.y,
+                hit.0 as usize,
+                self.popup
+                    .as_ref()
+                    .map_or(0, |popup| popup.hwnd().0 as usize),
+                self.popup_rect,
+                self.hover_open,
+                self.hover_blocked,
+                self.captured_generation,
+                unsafe { GetForegroundWindow() }.0 as usize,
+                self.hover_foreground.0 as usize,
+                self.current.width,
+                self.current.height,
+                self.current.source_dpi,
+                self.anchor.as_ref().map_or(96, HoverAnchor::dpi),
+            );
+        }
+        if flags & 3 != 0 && edge_epoch != self.popup_epoch {
+            if flags & LEFT_BUTTON_UP != 0 && self.captured_generation.is_some() {
+                unsafe { self.blur(self.owner) };
+            }
+            return Ok(());
         }
         let Some(button) = button else {
             if self.hover_open {
@@ -600,10 +756,11 @@ impl State {
             return Ok(());
         }
         // Cancel before forwarding any edge if another window has taken focus.
-        if unsafe { GetForegroundWindow() } != self.hover_foreground {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != self.hover_foreground {
             self.hover_blocked = in_region;
             unsafe {
-                self.blur(self.owner);
+                self.cancel_hover_for_foreground(foreground);
             }
             return Ok(());
         }
@@ -663,7 +820,8 @@ impl State {
         let required = (self.current.width as usize)
             .checked_mul(self.current.height as usize)?
             .checked_mul(4)?;
-        if self.current.surface.is_none()
+        if self.current.unavailable.is_some()
+            || self.current.surface.is_none()
             || self.current.width == 0
             || self.current.height == 0
             || self.current.width > i32::MAX as u32
@@ -703,7 +861,9 @@ impl State {
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0x00f0f0f0));
             let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            let status = if self.disconnected {
+            let status = if self.current.unavailable.is_some() {
+                "Remote session unavailable".to_owned()
+            } else if self.disconnected {
                 "Disconnected — close this window and reconnect.".to_owned()
             } else if let Some(app) = &self.app {
                 format!(
@@ -784,10 +944,13 @@ impl State {
                     SRCCOPY,
                 );
             } else {
-                let mut text: Vec<_> =
-                    "Hover this application's taskbar icon to show the remote preview."
-                        .encode_utf16()
-                        .collect();
+                let mut text: Vec<_> = self
+                    .current
+                    .unavailable
+                    .as_deref()
+                    .unwrap_or("Hover this application's taskbar icon to show the remote preview.")
+                    .encode_utf16()
+                    .collect();
                 let mut rect = RECT {
                     left: 24,
                     top: 108,
@@ -829,7 +992,16 @@ unsafe extern "system" fn popup_proc(
         };
         let owner = state.owner;
         match message {
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => LRESULT(0),
+            WM_MOUSEMOVE => LRESULT(0),
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                eprintln!(
+                    "client_preview_native message={message} point={},{} captured={:?}",
+                    lp.0 as u16 as i16,
+                    (lp.0 >> 16) as u16 as i16,
+                    state.captured_generation,
+                );
+                LRESULT(0)
+            }
             WM_CAPTURECHANGED if state.captured_generation.take().is_some() => {
                 state.blur(owner);
                 LRESULT(0)
@@ -922,20 +1094,35 @@ unsafe extern "system" fn window_proc(
             FRAME_READY => {
                 state.notification_pending.store(false, Ordering::Release);
                 let current = state.updates.borrow_and_update().clone();
+                if current.unavailable.is_some() {
+                    state.apply_unavailable(current);
+                    let _ = InvalidateRect(Some(window), None, false);
+                    return LRESULT(0);
+                }
+                if state.current.unavailable.is_some() {
+                    return LRESULT(0);
+                }
                 if state.focus_initialized {
                     state.check_focus();
                 }
                 state.apply_app(current.app.clone());
-                if state.captured_generation.is_some()
-                    && state.captured_generation != current.surface.as_ref().map(|s| s.generation)
-                {
-                    state.captured_generation = None;
-                    let _ = ReleaseCapture();
+                let popup_gesture_ended = state.captured_generation.is_some()
+                    && state.captured_generation != current.surface.as_ref().map(|s| s.generation);
+                if popup_gesture_ended {
+                    // A new geometry or closed panel invalidates the held source
+                    // coordinates. Release source ownership before applying any
+                    // native activation that arrived in this same last snapshot.
+                    state.blur(window);
                 }
                 state.apply_update(current);
                 if let Err(error) = state.show_hover_frame() {
                     state.error = Some(format!("Cannot present taskbar video: {error:#}"));
                     state.close(window);
+                }
+                if popup_gesture_ended
+                    && let Some(info) = state.app.as_ref().map(|app| app.info.clone())
+                {
+                    state.apply_remote_focus(&info);
                 }
                 let _ = InvalidateRect(Some(window), None, false);
                 LRESULT(0)
@@ -945,7 +1132,9 @@ unsafe extern "system" fn window_proc(
                 state.disconnected = true;
                 state.captured_generation = None;
                 let _ = ReleaseCapture();
-                state.apply_update(Arc::new(Update::status("Disconnected")));
+                if state.current.unavailable.is_none() {
+                    state.apply_update(Arc::new(Update::status("Disconnected")));
+                }
                 let _ = InvalidateRect(Some(window), None, false);
                 LRESULT(0)
             }
@@ -1086,6 +1275,7 @@ pub fn run(
         anchor: None,
         popup: None,
         popup_rect: None,
+        popup_epoch: 0,
         hover_open: false,
         hover_has_frame: false,
         hover_blocked: false,
@@ -1205,6 +1395,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn internal_focus_transition_defers_ack_until_visible_activation() {
+        let mut info = WindowInfo {
+            active: false,
+            focus_transition: true,
+            focus_ack: 5,
+            focus_ack_revision: 11,
+            focus_revision: 12,
+            ..Default::default()
+        };
+        let mut acknowledged = 4;
+        let mut revision = Some(10);
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (4, Some(10)));
+
+        info.active = true;
+        info.focus_transition = false;
+        info.focus_revision = 13;
+        assert!(take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (5, Some(13)));
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+    }
+
+    #[test]
+    fn internal_focus_transition_settles_external_blur_at_same_revision() {
+        let mut info = WindowInfo {
+            active: false,
+            focus_transition: true,
+            focus_ack: 5,
+            focus_ack_revision: 11,
+            focus_revision: 12,
+            ..Default::default()
+        };
+        let mut acknowledged = 5;
+        let mut revision = Some(11);
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (5, Some(11)));
+
+        // The visible external window is also outside our APP family. No raw
+        // active change occurs, but its settled inactive state must be applied.
+        info.focus_transition = false;
+        assert!(take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (5, Some(12)));
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+    }
+
+    #[test]
+    fn popup_press_defers_merged_ack_and_activation_until_release() {
+        let info = WindowInfo {
+            active: true,
+            focus_ack: 5,
+            focus_ack_revision: 11,
+            focus_revision: 12,
+            ..Default::default()
+        };
+        let mut acknowledged = 4;
+        let mut revision = Some(10);
+        assert!(!take_remote_focus_change(
+            true,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (4, Some(10)));
+        assert!(take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (5, Some(12)));
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+    }
+
+    #[test]
     fn focus_acknowledgement_does_not_echo_success_or_denial() {
         for active in [false, true] {
             let info = WindowInfo {
@@ -1217,6 +1525,7 @@ mod tests {
             let mut acknowledged = 4;
             let mut revision = Some(10);
             assert!(!take_remote_focus_change(
+                false,
                 &info,
                 5,
                 &mut acknowledged,
@@ -1240,6 +1549,7 @@ mod tests {
         let mut acknowledged = 4;
         let mut revision = Some(10);
         assert!(take_remote_focus_change(
+            false,
             &info,
             5,
             &mut acknowledged,
@@ -1247,6 +1557,7 @@ mod tests {
         ));
         assert_eq!((acknowledged, revision), (5, Some(12)));
         assert!(!take_remote_focus_change(
+            false,
             &info,
             5,
             &mut acknowledged,
@@ -1266,6 +1577,7 @@ mod tests {
         let mut acknowledged = 4;
         let mut revision = Some(10);
         assert!(!take_remote_focus_change(
+            false,
             &info,
             6,
             &mut acknowledged,
@@ -1276,6 +1588,7 @@ mod tests {
         info.focus_ack = 6;
         info.focus_ack_revision = 12;
         assert!(!take_remote_focus_change(
+            false,
             &info,
             6,
             &mut acknowledged,
@@ -1284,11 +1597,53 @@ mod tests {
         info.active = false;
         info.focus_revision = 13;
         assert!(take_remote_focus_change(
+            false,
             &info,
             6,
             &mut acknowledged,
             &mut revision
         ));
+    }
+
+    #[test]
+    fn cancelling_held_preview_supersedes_its_deferred_activation() {
+        let mut info = WindowInfo {
+            active: true,
+            focus_ack: 5,
+            focus_ack_revision: 11,
+            focus_revision: 12,
+            ..Default::default()
+        };
+        let mut acknowledged = 4;
+        let mut revision = Some(10);
+        assert!(!take_remote_focus_change(
+            true,
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        // Owner was already inactive. Choosing another external foreground
+        // still issues request 6 after Blur, before consuming this same update.
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            6,
+            &mut acknowledged,
+            &mut revision
+        ));
+        info.active = false;
+        info.focus_ack = 6;
+        info.focus_ack_revision = 13;
+        info.focus_revision = 13;
+        assert!(!take_remote_focus_change(
+            false,
+            &info,
+            6,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (6, Some(13)));
     }
 
     #[test]
@@ -1303,6 +1658,7 @@ mod tests {
         let mut acknowledged = 8;
         let mut revision = Some(20);
         assert!(!take_remote_focus_change(
+            false,
             &info,
             8,
             &mut acknowledged,
@@ -1315,6 +1671,7 @@ mod tests {
             ..info
         };
         assert!(!take_remote_focus_change(
+            false,
             &old,
             8,
             &mut acknowledged,

@@ -11,17 +11,18 @@ use windows::{
             CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
             CM_Get_Device_Interface_ListW, CR_BUFFER_SMALL, CR_SUCCESS,
         },
-        Foundation::{CloseHandle, GENERIC_WRITE, HANDLE},
+        Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
             SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
         },
         System::{
-            IO::DeviceIoControl, RemoteDesktop::ProcessIdToSessionId,
+            IO::DeviceIoControl, LibraryLoader::GetModuleHandleW, RemoteDesktop::*,
             Threading::GetCurrentProcessId,
         },
+        UI::WindowsAndMessaging::*,
     },
-    core::{GUID, PCWSTR},
+    core::{GUID, PCWSTR, w},
 };
 
 const CONTROL_INTERFACE: GUID = GUID::from_u128(0x6728b82e_105e_4fa7_b694_249dd48bf120);
@@ -54,19 +55,22 @@ fn scale_percent(dpi: u32) -> Result<u32> {
 /// the console display settings, or falls back to another session's device.
 pub fn request_dpi(dpi: u32) -> Result<u32> {
     let scale = scale_percent(dpi)?;
-    ensure!(
-        std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
-        "remote IDD control is restricted to the lab VM"
+    let session = Session::current()?;
+    let path = &session.path;
+    let device = Device(
+        unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                None,
+            )
+        }
+        .context("open this session's remote IDD")?,
     );
-
-    let mut session = 0;
-    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session)? };
-    ensure!(session != 0, "remote IDD control requires a user session");
-    let instance: Vec<u16> =
-        format!("SWD\\REMOTEDISPLAYENUM\\ANYREMOTELAB_REMOTEIDD_V11&SESSIONID_{session:04X}\0")
-            .encode_utf16()
-            .collect();
-    let device = open_device(&instance, session)?;
     let request = [1_u32, 0, scale];
     let mut returned = 0;
     unsafe {
@@ -85,7 +89,55 @@ pub fn request_dpi(dpi: u32) -> Result<u32> {
     Ok(scale)
 }
 
-fn open_device(instance: &[u16], session: u32) -> Result<Device> {
+/// Immutable identity of the device present at source startup. Validation only
+/// enumerates this session's interface; it never opens or changes another one.
+pub struct Session {
+    id: u32,
+    instance: Vec<u16>,
+    path: Vec<u16>,
+    initially_console: bool,
+}
+
+impl Session {
+    pub fn current() -> Result<Self> {
+        ensure!(
+            std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
+            "remote IDD control is restricted to the lab VM"
+        );
+
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session)? };
+        ensure!(session != 0, "remote IDD control requires a user session");
+        let instance: Vec<u16> =
+            format!("SWD\\REMOTEDISPLAYENUM\\ANYREMOTELAB_REMOTEIDD_V11&SESSIONID_{session:04X}\0")
+                .encode_utf16()
+                .collect();
+        let path = interface_path(&instance, session)?;
+        Ok(Self {
+            id: session,
+            instance,
+            path,
+            initially_console: unsafe { WTSGetActiveConsoleSessionId() } == session,
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.initially_console || unsafe { WTSGetActiveConsoleSessionId() } != self.id,
+            "remote session {} returned to the console",
+            self.id
+        );
+        let path = interface_path(&self.instance, self.id)?;
+        ensure!(
+            path == self.path,
+            "original remote IDD was replaced in session {}",
+            self.id
+        );
+        Ok(())
+    }
+}
+
+fn interface_path(instance: &[u16], session: u32) -> Result<Vec<u16>> {
     // Only retry a real PnP list-size race. There is no discovery polling timer.
     for _ in 0..3 {
         let mut length = 0;
@@ -134,20 +186,116 @@ fn open_device(instance: &[u16], session: u32) -> Result<Device> {
             entries.len()
         );
         let path: Vec<_> = entries[0].iter().copied().chain(Some(0)).collect();
-        return Ok(Device(
-            unsafe {
-                CreateFileW(
-                    PCWSTR(path.as_ptr()),
-                    GENERIC_WRITE.0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                    None,
-                )
-            }
-            .context("open this session's remote IDD")?,
-        ));
+        return Ok(path);
     }
     anyhow::bail!("remote IDD interface changed during discovery")
+}
+
+struct Callback(Box<dyn Fn()>);
+
+/// A hidden top-level window receives display broadcasts, this session's WTS
+/// notifications, and PnP interface notifications. It is never shown or focused.
+pub struct Notifications {
+    window: HWND,
+    device: Option<HDEVNOTIFY>,
+    session_registered: bool,
+    _callback: Box<Callback>,
+}
+
+impl Notifications {
+    pub fn new(changed: impl Fn() + 'static) -> Result<Self> {
+        let instance = unsafe { GetModuleHandleW(None)? };
+        let class = w!("AnyRemoteShellPreviewSessionEvents");
+        let definition = WNDCLASSW {
+            lpfnWndProc: Some(notification_window),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&definition);
+        }
+        let callback = Box::new(Callback(Box::new(changed)));
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                Some((&*callback as *const Callback).cast()),
+            )?
+        };
+        let mut guard = Self {
+            window,
+            device: None,
+            session_registered: false,
+            _callback: callback,
+        };
+        unsafe {
+            WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)?;
+        }
+        guard.session_registered = true;
+        let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_classguid: CONTROL_INTERFACE,
+            ..Default::default()
+        };
+        guard.device = Some(unsafe {
+            RegisterDeviceNotificationW(
+                HANDLE(window.0),
+                (&filter as *const DEV_BROADCAST_DEVICEINTERFACE_W).cast(),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )?
+        });
+        Ok(guard)
+    }
+}
+
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(device) = self.device {
+                let _ = UnregisterDeviceNotification(device);
+            }
+            if self.session_registered {
+                let _ = WTSUnRegisterSessionNotification(self.window);
+            }
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+unsafe extern "system" fn notification_window(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(l.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        if matches!(
+            message,
+            WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_DEVICECHANGE
+        ) {
+            let callback = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Callback;
+            if !callback.is_null() {
+                ((*callback).0)();
+            }
+        }
+        if message == WM_NCDESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        DefWindowProcW(hwnd, message, w, l)
+    }
 }

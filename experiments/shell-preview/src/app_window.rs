@@ -60,6 +60,10 @@ unsafe extern "system" fn window_event(
         let own_window = hwnd.0 as usize == events.target;
         if event == EVENT_SYSTEM_FOREGROUND
             || (own_window && (object == OBJID_WINDOW.0 || event < EVENT_OBJECT_CREATE))
+            // This hook is PID-filtered. A hidden tab proxy becoming visible
+            // or disappearing can settle foreground without another switch.
+            || (object == OBJID_WINDOW.0
+                && matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY))
         {
             if own_window && event == EVENT_OBJECT_DESTROY {
                 events.destroyed.store(true, Ordering::Release);
@@ -255,6 +259,53 @@ struct FocusTransition {
     previous: HWND,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewForeground {
+    Pending,
+    Borrowed,
+    Finished,
+}
+
+/// One validated Shell press may transfer focus after its UP has been sent.
+/// This identity never makes Shell part of the APP's input window family.
+struct PreviewFocus {
+    hwnd: HWND,
+    identity: (u32, u32),
+    observed: bool,
+}
+
+impl PreviewFocus {
+    fn observe(
+        &mut self,
+        current_identity: (u32, u32),
+        matches: bool,
+        visible: bool,
+    ) -> PreviewForeground {
+        if current_identity != self.identity {
+            PreviewForeground::Finished
+        } else if matches {
+            self.observed = true;
+            PreviewForeground::Borrowed
+        } else if self.observed || !visible {
+            PreviewForeground::Finished
+        } else {
+            // SendInput only queues the edge. A still-active APP immediately
+            // after DOWN is not evidence that Shell's handoff has completed.
+            PreviewForeground::Pending
+        }
+    }
+}
+
+fn foreground_in_transition(
+    missing: bool,
+    belongs: bool,
+    same_process: bool,
+    visible: bool,
+    minimized: bool,
+) -> bool {
+    !minimized && (missing || (!belongs && same_process && !visible))
+}
+
 /// Thread-bound capture and input ownership for one HWND incarnation.
 pub struct AppWindow {
     hwnd: HWND,
@@ -274,6 +325,7 @@ pub struct AppWindow {
     geometry_log: Option<std::fs::File>,
     unpublished: Option<UnpublishedFrame<Frame>>,
     pending_focus: Option<FocusTransition>,
+    preview_focus: Option<PreviewFocus>,
     last_focus_request: u64,
 }
 
@@ -343,6 +395,7 @@ impl AppWindow {
             geometry_log,
             unpublished: None,
             pending_focus: None,
+            preview_focus: None,
             last_focus_request: 0,
         })
     }
@@ -403,6 +456,8 @@ impl AppWindow {
         if !self.alive() {
             self.view.info.closed = true;
             self.view.info.active = false;
+            self.view.info.focus_transition = false;
+            self.preview_focus = None;
             self.capture = None;
             self.unpublished = None;
             self.clear_pixels();
@@ -410,7 +465,29 @@ impl AppWindow {
         } else {
             self.view.info.title = window_title(self.hwnd);
             self.view.info.minimized = unsafe { IsIconic(self.hwnd).as_bool() };
-            self.view.info.active = self.belongs(unsafe { GetForegroundWindow() });
+            let foreground = unsafe { GetForegroundWindow() };
+            self.view.info.active = self.belongs(foreground);
+            let preview_foreground = self.observe_preview_focus(foreground);
+            self.view.info.focus_transition = foreground_in_transition(
+                foreground.0.is_null(),
+                self.view.info.active,
+                identity(foreground).1 == self.pid,
+                unsafe { IsWindowVisible(foreground).as_bool() },
+                self.view.info.minimized,
+            ) || (!self.view.info.minimized
+                && preview_foreground);
+            if previous.active != self.view.info.active
+                || previous.focus_transition != self.view.info.focus_transition
+            {
+                self.record_geometry(serde_json::json!({
+                    "event":"app_focus_observed", "foreground":foreground.0 as u64,
+                    "foreground_pid":identity(foreground).1,
+                    "foreground_visible":unsafe { IsWindowVisible(foreground).as_bool() },
+                    "active":self.view.info.active,
+                    "transition":self.view.info.focus_transition,
+                    "managed_preview":preview_foreground,
+                }))?;
+            }
             let bounds = window_rect(self.hwnd)?;
             self.view.info.rect = [bounds.left, bounds.top, bounds.right, bounds.bottom];
             self.view.info.dpi = unsafe { GetDpiForWindow(self.hwnd) };
@@ -528,6 +605,7 @@ impl AppWindow {
         // A focus boundary always terminates this adapter's previous gesture,
         // even if the target is already active or the request is a replay.
         let release = self.cancel_pointer();
+        self.preview_focus = None;
         // Remember attempted requests even when the OS rejects activation.
         // Replayed/older requests must not undo a more recent local blur.
         if request <= self.last_focus_request && request != 0 {
@@ -555,8 +633,9 @@ impl AppWindow {
         self.restoration_complete = false;
         let foreground = unsafe { GetForegroundWindow() };
         let already_active = self.belongs(foreground);
-        if (!had_pending && active == already_active)
-            || (!active && !already_active && foreground != self.neutral.hwnd)
+        if !self.view.info.focus_transition
+            && ((!had_pending && active == already_active)
+                || (!active && !already_active && foreground != self.neutral.hwnd))
         {
             acknowledge_focus(&mut self.view.info, request);
             self.dirty = true;
@@ -632,7 +711,7 @@ impl AppWindow {
         }))?;
         self.observe()?;
         ensure!(
-            accepted || self.view.info.active == active,
+            accepted || (!self.view.info.focus_transition && self.view.info.active == active),
             "Windows rejected APP foreground {} (before={}, after={})",
             if active { "activation" } else { "deactivation" },
             foreground.0 as u64,
@@ -642,6 +721,11 @@ impl AppWindow {
     }
 
     fn reconcile_focus(&mut self) -> Result<()> {
+        // Do not acknowledge a transient NULL/hidden proxy as a user-visible
+        // focus decision. Raw active still blocks input until the family owns it.
+        if self.view.info.focus_transition {
+            return Ok(());
+        }
         let Some(pending) = self.pending_focus else {
             return Ok(());
         };
@@ -787,7 +871,40 @@ impl AppWindow {
         }
     }
 
+    /// Called only after a validated preview DOWN was accepted by SendInput.
+    pub fn begin_preview_focus(&mut self, hwnd: HWND, thread: u32, pid: u32) {
+        self.preview_focus = Some(PreviewFocus {
+            hwnd,
+            identity: (thread, pid),
+            observed: false,
+        });
+        self.restoration_complete = false;
+    }
+
+    fn observe_preview_focus(&mut self, foreground: HWND) -> bool {
+        let Some(mut preview) = self.preview_focus.take() else {
+            return false;
+        };
+        let matches =
+            foreground == preview.hwnd || unsafe { IsChild(preview.hwnd, foreground).as_bool() };
+        let state = preview.observe(identity(preview.hwnd), matches, unsafe {
+            IsWindowVisible(preview.hwnd).as_bool()
+        });
+        if state != PreviewForeground::Finished {
+            self.preview_focus = Some(preview);
+        }
+        state == PreviewForeground::Borrowed
+    }
+
+    /// Local retirement may precede Shell consuming DOWN/UP and native hide.
+    /// Wait for that actual hide or a completed borrowed foreground handoff.
+    /// A hidden panel still holding foreground remains a transition until leave.
+    pub fn retire_preview_focus(&mut self) {
+        self.observe_preview_focus(unsafe { GetForegroundWindow() });
+    }
+
     pub fn restore(&mut self) -> Result<()> {
+        self.preview_focus = None;
         if self.restoration_complete {
             return Ok(());
         }
@@ -983,6 +1100,109 @@ fn cancel_mode(hwnd: HWND) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview_focus() -> PreviewFocus {
+        PreviewFocus {
+            hwnd: HWND(42_usize as *mut _),
+            identity: (70, 80),
+            observed: false,
+        }
+    }
+
+    #[test]
+    fn managed_shell_handoff_survives_up_and_retirement_until_foreground_leaves() {
+        let mut preview = preview_focus();
+        // Queued DOWN has not reached Shell yet. Keep the identity armed without
+        // classifying the currently focused APP or an external window as Shell.
+        assert_eq!(
+            preview.observe((70, 80), false, true),
+            PreviewForeground::Pending
+        );
+        assert_eq!(
+            preview.observe((70, 80), true, true),
+            PreviewForeground::Borrowed
+        );
+        // Native hide/normal Blur can arrive after UP but before APP activation.
+        assert_eq!(
+            preview.observe((70, 80), true, false),
+            PreviewForeground::Borrowed
+        );
+        assert_eq!(
+            preview.observe((70, 80), false, false),
+            PreviewForeground::Finished
+        );
+    }
+
+    #[test]
+    fn other_windows_in_explorer_are_not_managed_foreground() {
+        let mut preview = preview_focus();
+        assert_eq!(
+            preview.observe((70, 80), false, true),
+            PreviewForeground::Pending
+        );
+        assert_eq!(
+            preview.observe((70, 80), false, false),
+            PreviewForeground::Finished
+        );
+
+        let mut preview = preview_focus();
+        assert_eq!(
+            preview.observe((70, 80), true, true),
+            PreviewForeground::Borrowed
+        );
+        // Same process identity does not enroll an unrelated foreground HWND.
+        assert_eq!(
+            preview.observe((70, 80), false, true),
+            PreviewForeground::Finished
+        );
+    }
+
+    #[test]
+    fn managed_shell_identity_changes_end_the_handoff_even_at_the_same_hwnd() {
+        for identity in [(0, 0), (71, 80), (70, 81)] {
+            let mut preview = preview_focus();
+            assert_eq!(
+                preview.observe(identity, true, true),
+                PreviewForeground::Finished
+            );
+        }
+    }
+
+    #[test]
+    fn queued_down_up_blur_does_not_end_shell_handoff_before_native_input_runs() {
+        let mut preview = preview_focus();
+        // DOWN and UP were accepted, followed by ordinary Blur in one source
+        // command drain. Retiring capture cannot establish native completion.
+        for _ in 0..3 {
+            assert_eq!(
+                preview.observe((70, 80), false, true),
+                PreviewForeground::Pending
+            );
+        }
+        // Explorer consumes that already-queued click after retirement.
+        assert_eq!(
+            preview.observe((70, 80), true, true),
+            PreviewForeground::Borrowed
+        );
+        assert_eq!(
+            preview.observe((70, 80), true, false),
+            PreviewForeground::Borrowed
+        );
+        assert_eq!(
+            preview.observe((70, 80), false, false),
+            PreviewForeground::Finished
+        );
+    }
+
+    #[test]
+    fn hidden_tab_handoff_does_not_enroll_unrelated_visible_windows() {
+        assert!(foreground_in_transition(false, false, true, false, false));
+        assert!(foreground_in_transition(true, false, false, false, false));
+        assert!(!foreground_in_transition(false, false, true, true, false));
+        assert!(!foreground_in_transition(false, false, false, false, false));
+        assert!(!foreground_in_transition(false, true, true, true, false));
+        assert!(!foreground_in_transition(false, false, true, false, true));
+    }
 
     #[test]
     fn settled_focus_keeps_its_revision_when_later_native_focus_changes() {

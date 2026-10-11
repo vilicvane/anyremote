@@ -33,6 +33,12 @@ buttons request a source reorder, a new image generation, or source minimization
 Closing a tab really removes that source fixture tab; rerun the VM fixture cases
 to restore all three.
 
+The source main window labels the current selection as **Tab 1 - RED**, **Tab 2 -
+GREEN**, or **Tab 3 - BLUE**, and fills its content area with that tab's matching
+checkerboard. Selecting another taskbar preview changes the whole content area,
+so the selected tab is visible independently of the window's foreground status.
+The Host mirror displays the selected source thumbnail and its original title.
+
 Bitmap copies are owned BGRA bytes; no remote HBITMAP value is used as a local
 handle. The fixture deletes its bitmap immediately after each original DWM call.
 The capture DLL stays pinned until source process exit. The model does not infer

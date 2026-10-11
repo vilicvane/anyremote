@@ -14,6 +14,7 @@ const MAX_PIXELS: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct FrameHeader {
+    unavailable: Option<String>,
     app: Option<AppHeader>,
     source_dpi: u32,
     sequence: u64,
@@ -123,6 +124,7 @@ async fn write_update(send: &mut SendStream, update: &Update) -> Result<()> {
         );
     }
     let header = FrameHeader {
+        unavailable: update.unavailable.clone(),
         app: update.app.as_ref().map(|app| AppHeader {
             info: app.info.clone(),
             width: app.width,
@@ -220,6 +222,7 @@ pub async fn read_update(recv: &mut RecvStream) -> Result<Update> {
         None
     };
     Ok(Update {
+        unavailable: header.unavailable,
         app,
         source_dpi: header.source_dpi,
         sequence: header.sequence,
@@ -246,6 +249,50 @@ pub async fn send_command(send: &mut SendStream, command: &Command) -> Result<()
     write_json(send, command).await
 }
 
+async fn stream_updates(
+    send: &mut SendStream,
+    mut updates: watch::Receiver<Arc<Update>>,
+) -> Result<()> {
+    loop {
+        let update = updates.borrow_and_update().clone();
+        write_update(send, &update).await?;
+        if update.unavailable.is_some() {
+            send.finish()?;
+            // Give QUIC the chance to acknowledge the final bytes before closing
+            // the connection. This bounds terminal delivery, not frame pacing.
+            tokio::time::timeout(Duration::from_secs(10), send.stopped())
+                .await
+                .context("terminal snapshot delivery timed out")??;
+            return Ok(());
+        }
+        updates.changed().await?;
+    }
+}
+
+async fn stream_with_commands(
+    send: &mut SendStream,
+    updates: watch::Receiver<Arc<Update>>,
+    commands: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let frames = stream_updates(send, updates.clone());
+    tokio::pin!(frames);
+    tokio::select! {
+        biased;
+        result = &mut frames => result,
+        result = commands => {
+            if updates.borrow().unavailable.is_some() {
+                // Source publishes loss before rejecting input. Do not cancel a
+                // partly-written old frame and append a new header into its body.
+                // Finish that frame, then the latest terminal snapshot, then FIN.
+                tokio::time::timeout(Duration::from_secs(10), &mut frames)
+                    .await.context("terminal snapshot drain timed out")?
+            } else {
+                result
+            }
+        }
+    }
+}
+
 pub async fn serve(
     endpoint: Endpoint,
     token: String,
@@ -255,7 +302,7 @@ pub async fn serve(
     let lease = Arc::new(tokio::sync::Mutex::new(()));
     while let Some(incoming) = endpoint.accept().await {
         let controller = controller.clone();
-        let mut updates = updates.clone();
+        let updates = updates.clone();
         let token = token.clone();
         let lease = lease.clone();
         tokio::spawn(async move {
@@ -298,16 +345,7 @@ pub async fn serve(
                     #[allow(unreachable_code)]
                     Ok::<(), anyhow::Error>(())
                 };
-                let frames = async {
-                    loop {
-                        let update = updates.borrow_and_update().clone();
-                        write_update(&mut send, &update).await?;
-                        updates.changed().await?;
-                    }
-                    #[allow(unreachable_code)]
-                    Ok::<(), anyhow::Error>(())
-                };
-                let result = tokio::select! { r = commands => r, r = frames => r };
+                let result = stream_with_commands(&mut send, updates, commands).await;
                 controller.disconnect();
                 connection.close(0_u8.into(), b"preview ended");
                 drop(guard);
@@ -360,7 +398,8 @@ mod tests {
             dpi: 144,
             requested_dpi: 192,
             dpi_error: Some("test DPI diagnostic".into()),
-            active: true,
+            active: false,
+            focus_transition: true,
             minimized: false,
             closed: false,
             focus_revision: 7,
@@ -391,6 +430,7 @@ mod tests {
             ensure!(token == "test control lease");
             write_json(&mut send, &true).await?;
             let frame = Update {
+                unavailable: None,
                 app: Some(AppView {
                     info: window_info(),
                     width: 1,
@@ -531,5 +571,88 @@ mod tests {
         assert_eq!(pixel_bytes(4096, 4096).unwrap(), MAX_PIXELS);
         assert_eq!(pixel_bytes(0, 0).unwrap(), 0);
         assert_eq!(pixel_bytes(640, 480).unwrap(), 1_228_800);
+    }
+
+    #[tokio::test]
+    async fn terminal_loss_drains_inflight_frame_before_rejecting_commands() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "anyremote-terminal-wire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        certificates(&directory)?;
+        let cert = directory.join("cert.der");
+        let key = directory.join("key.der");
+        let server = listen("127.0.0.1:0".parse()?, &cert, &key)?;
+        let address = server.local_addr()?;
+        // Incompressible data exceeds both the send and receive stream windows.
+        // Reading the header below proves the frame has begun before loss occurs.
+        let mut seed = 0x61e5_203d_u32;
+        let mut pixels = Vec::with_capacity(4 * 1024 * 1024);
+        for _ in 0..1024 * 1024 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            pixels.extend_from_slice(&seed.to_le_bytes());
+        }
+        let initial = Update {
+            sequence: 1,
+            width: 1024,
+            height: 1024,
+            bgra: pixels.clone(),
+            ..Default::default()
+        };
+        let (publish, updates) = watch::channel(Arc::new(initial));
+        let reject = Arc::new(tokio::sync::Notify::new());
+        let rejected = reject.clone();
+        let task = tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await?;
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            ensure!(read_json::<String>(&mut recv).await? == "terminal test");
+            write_json(&mut send, &true).await?;
+            stream_with_commands(&mut send, updates, async {
+                rejected.notified().await;
+                bail!("source stopped")
+            })
+            .await?;
+            connection.closed().await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            let (client, connection) = connect(address, &cert).await?;
+            let (_send, mut recv) = open(&connection, "terminal test").await?;
+            let first: FrameHeader = read_json(&mut recv).await?;
+            ensure!(first.sequence == 1);
+            let reason = "Original remote IDD disappeared; restart source";
+            publish.send_replace(Arc::new(Update {
+                unavailable: Some(reason.into()),
+                sequence: 2,
+                message: reason.into(),
+                ..Default::default()
+            }));
+            reject.notify_one();
+            ensure!(read_pixels(&mut recv, pixels.len()).await? == pixels);
+            let terminal = read_update(&mut recv).await?;
+            ensure!(terminal.sequence == 2 && terminal.unavailable.as_deref() == Some(reason));
+            ensure!(terminal.app.is_none() && terminal.surface.is_none());
+            ensure!(terminal.bgra.is_empty() && terminal.width == 0 && terminal.height == 0);
+            let mut byte = [0];
+            ensure!(
+                recv.read(&mut byte).await?.is_none(),
+                "terminal stream lacks FIN"
+            );
+            connection.close(0_u8.into(), b"terminal received");
+            task.await??;
+            client.wait_idle().await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        std::fs::remove_file(cert)?;
+        std::fs::remove_file(key)?;
+        std::fs::remove_dir(directory)?;
+        result??;
+        Ok(())
     }
 }

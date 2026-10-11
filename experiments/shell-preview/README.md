@@ -8,8 +8,16 @@ source application. The client opens minimized and uses its own taskbar icon as
 the preview entry point. It now also binds a real APP HWND/PID, displays that APP
 in its main window, forwards its pointer input, and synchronizes native DPI and
 focus. **The real-VM network probe passed native 100/200/150/200% DPI,
-foreground changes, and restoration. Combined APP-window/taskbar user acceptance
-is still pending.**
+foreground changes, and restoration. The final three-tab Host acceptance also
+passed: the user confirmed that the popup opens and can be operated.**
+Subsequent user testing reported a blurry popup and unresponsive clicks. The
+expired-session DPI failure was fixed, and the user confirmed clear text. Clicks
+were then traced to incorrect hit testing in the client hook. The fixture also
+needed to activate its parent after tab selection. With these fixes, the third
+Host test passed; this does not establish compatibility with every APP or Shell UI.
+The user then reported unclear tab selection feedback, a brief inactive state,
+harsh popup edges, and premature dismissal on diagonal pointer travel. Those
+follow-ups are separate from the earlier click acceptance.
 The earlier local hover integration passed a recorded-image VM UI test; earlier
 real-source images came from a separate, larger client window. Neither establishes
 the new integration. See
@@ -24,8 +32,12 @@ notifications. The verified Windows 11 panel belongs to Explorer's
 preview occupies about 650×158 pixels. WGC captures that HWND, then the source
 validates and crops the alpha bounds near the selected taskbar button. It preserves
 the panel's pixels and alpha. The current client presents them in its own
-nonactivating layered popup, preserving transparent corners and shadows over the
-local desktop. It does not rebuild titles, tab images, or close buttons.
+nonactivating layered popup, preserving the captured alpha over the local desktop.
+An independent input-transparent window supplies a soft local shadow from that
+alpha outline. This is client decoration, not a recovered remote DWM shadow.
+Native desktop comparison matched every opaque source pixel exactly and all
+composited channels within 2/255; no wide native panel shadow was found in the
+checked surrounding regions. It does not rebuild titles, tab images, or close buttons.
 
 Each BGRA frame is compressed independently with lossless LZ4 and sent with its
 geometry and generation over one authenticated QUIC connection and one
@@ -41,6 +53,24 @@ sampling timer. QUIC keepalive and idle deadlines only maintain or expire the
 connection.
 
 ## Local taskbar integration
+
+The keep-open region is the convex hull of the taskbar button and popup. It lets
+the pointer travel diagonally to either end without a grace timer. It does not
+expand clickable pixels: input still requires the actual popup hit test. The
+small wedges beside the button also keep the panel open; external clicks and
+foreground changes dismiss it.
+
+Remote focus reports distinguish actual activation from a transient NULL or
+invisible same-process tab proxy. Transitions do not acknowledge focus requests
+or make the client briefly switch away. Input still requires real family focus;
+unrelated visible windows in the same process are not enrolled. Native events
+settle the transition, without a polling or debounce timer. Raw video remains an
+honest capture of the remote application's rendering.
+The exact Shell HWND/PID/thread validated for a successful preview DOWN is also
+tracked while Shell completes that click. UP or local preview retirement cannot
+end this asynchronous handoff early. Native hide, completed foreground departure,
+identity changes, explicit APP focus requests and disconnect bound its lifetime;
+other Explorer windows are never treated as the selected preview.
 
 The public DWM customization APIs accept thumbnail bitmaps; they do not provide an
 arbitrary interactive video surface inside Explorer's native preview panel.
@@ -183,9 +213,9 @@ The click probe deliberately reports `source_action_verified=false`: a fresh
 frame alone does not prove an action. The separate source log establishes the
 button action above. The focus UI fixture uses actual local windows with
 simulated source state, so it establishes client ordering separately from the
-real-VM network probe. Workspace checks, 20 shell-preview tests, one tab-fixture
+real-VM network probe. At that stage, workspace checks, 20 shell-preview tests, one tab-fixture
 test, strict Clippy for all targets, and capture-crate package verification pass.
-Combined Host user acceptance remains pending.
+Host acceptance was pending at that stage; see the final result below.
 
 The delivered source `08c2459758cf4ad2a86133352f4203a3` passed the complete DPI/focus
 probe again: `window-probe-delivery.json` records exit 0 and
@@ -195,7 +225,104 @@ restored and visible as **AnyRemote — AnyRemote VM Tab Source**, at 192 DPI wi
 1154×709 physical client area. `host-connected-source.jsonl` confirms the same
 source APP PID 5152 at 192 DPI, a 1138×629 frame, and inactive focus acknowledgment
 5. These are delivery-time readiness snapshots under the evidence directory above;
-combined taskbar/APP user acceptance remains pending.
+combined taskbar/APP acceptance was pending at that stage; see below.
+
+## Regression investigation after user testing
+
+At 21:02 on 2026-10-11, the old SessionOnly controller's one-hour lease expired
+and returned the session to the console. `user-popup-failure-source.jsonl` shows
+the actual APP/Shell at 96 DPI while the client remained at 192 DPI. The 650×158
+preview was therefore displayed at 1300×316, explaining the larger, blurred
+image. Earlier delivery snapshots do not establish the session's later state.
+
+The session now uses an explicitly stopped controller lifetime with no expiry.
+`Session.ps1 -Status` verifies the exact controller process and thread, its
+ownership, the task's unlimited execution setting, the session state, and the
+matching remote IDD interface instead of trusting a saved `active` flag. Loss of
+the dedicated session cancels source input and publishes an `unavailable`
+terminal state with cleared pixels. The client clears both views, stops input,
+and retains the reason after disconnect. A QUIC test verifies that loss during a
+large in-flight frame completes that frame before sending terminal state and
+FIN, without truncating the stream.
+
+A separate focus-order bug was fixed: remote APP activation received while a
+preview button is held is applied only after forwarding its release. This avoids
+dismissing the popup and cancelling its own click. `hover-focus-fix-result.json`
+under the evidence directory records `passed=true`, `closed=true`, and
+`left_released=true`; its VM run is `acceptance-c744fd19178e4799b2c8ed1499ebc790`.
+Real VM mouse/window tests with simulated APP focus cover activation while held,
+outside release, 20 rapid clicks, taskbar controls, and neutral-window focus.
+They verify local ordering, not recovery of real remote Shell clicks. That stage's
+22 library tests, one tab-fixture test, and strict all-target Clippy pass.
+
+Actual 192 DPI testing exposed transitional UIA bounds: the taskbar had its new
+screen origin while the button still reported old XAML-local coordinates. This
+could hover Search and mistake its tooltip for the preview. The source now checks
+the element and raw-view ancestry actually hit at the button center before moving
+the pointer; UIA property events resume an open request when bounds settle, without
+a polling timer. Generic `Xaml_WindowedPopupClass` candidates were removed. The
+local anchor also checks hit identity for new geometry and keeps an unchanged,
+validated shield visible.
+
+New real-source evidence under deployment `bf38c37fd3c9436ba2db3eddc2e12dce`:
+
+| Check | Result and evidence |
+| --- | --- |
+| Native 192 DPI preview | APP 1138×629, APP/Shell 192 DPI, and 1300×316 pixels captured directly from `XamlExplorerHostIslandWindow`; `native192-verified/frame.json` and the inspected `preview.png` |
+| Tab selection | `native192-click/click.json` reports foreground tab HWND 590456; `fixture.jsonl` independently records PID 5152, sequence 157, `source_activate`, index 0 |
+| Dedicated-session loss | `session-loss-verified/result.json` passes with both views cleared, `pointer_pressed=false`, and an explicit returned-to-console reason; `source.jsonl` also confirms `shutdown_complete` with `pressed=false` |
+
+Subsequent source deployment `01a90248303b4bbfbf95bfa47ef1e46a` also passed an immediate
+`Configure(192)` then `Open`, without a fixed settling delay: `immediate192-click/`
+contains the 1300×316 native frame and click result. `source-before-host-test.jsonl`
+rejects the stale Search hit (`valid=false`) before accepting the actual button
+(`valid=true`); `fixture-before-host-test.jsonl` records selection at sequence 171,
+index 1. Session-controller management changes are in research commit `2e8db24`.
+
+In that deployment's first Host test, the user confirmed clear text but clicks
+still failed. `client-1d8f3da280c14cc9b05378f0efaae4d0.log` shows hook flags 33/18,
+without `OVER_POPUP`, while the UI thread hit the popup and received native
+messages 513/514. Earlier VM edges were 97/82. The hook's hit check directly
+blocked forwarding. It now reads an atomic geometry snapshot published by the UI
+thread and tags each edge with the popup lifetime epoch. The UI thread validates
+that epoch, HWND, alpha, and foreground. Hide, movement, and source-generation
+changes invalidate old edges and explicitly cancel held input; DOWN/UP still
+come from one ordered observer. An external foreground switch also supersedes
+deferred activation with a new blur intent. The source queue's separate `Blur`
+bug, which discarded an earlier release, is fixed and covered by ordering tests.
+
+`hover-epoch-result.json`, guest run `acceptance-8da9fa88f2314e41870fd6d9f30ef897`,
+passes the real-mouse `-FocusOnClick` suite, including 20 rapid clicks and outside
+release, with `closed=true` and `left_released=true`. That stage passed 29 library
+tests, two main tests, and the fixture test. The second Host test then recorded
+97/82 edges, submitted DOWN/UP, real source `pointer_button` events, and fixture
+selection at sequences 195/199 (indices 0/2). Input had arrived, but the fixture
+only called `ShowWindow` instead of activating its parent. It now requests parent
+foreground and records the actual outcome.
+
+The following DPI run exposed the `windows 0.62.2` UIA callback ownership bug:
+its generated COM thunk drops a borrowed `[in] VARIANT`, freeing the caller's
+SAFEARRAY. The WER report is retained at
+`738ee9f94ebf400bbb1ddda7a82020fc/crash.wer`. The lab uses an ABI-compatible raw
+COM callback that immediately treats the argument as borrowed, with tests for
+SAFEARRAY ownership and COM lifetime. See [windows-rs #3818](https://github.com/microsoft/windows-rs/issues/3818)
+and [the upstream fix #3886](https://github.com/microsoft/windows-rs/pull/3886).
+`wer-cleanup.json` confirms removal of the temporary diagnostic registry key and
+`dump_count=0`.
+
+Final deployment `b09c2761954d407aa29d98e61db2a619` binds fixture PID 9280 and parent
+HWND 5439678. `dpi-parent-click-results.json` passes immediate configure/open at
+192→144→192 DPI, capturing 1300×316, 975×239, and 1300×316 native previews. Each
+click ends with parent HWND 5439678 in the foreground. `fixture-verified.jsonl`
+records tab activation at sequences 17/26/35 and actual successful parent
+activation at 19/28/37; `source-verified.jsonl` retains the full source trace.
+The latest checks pass 31 library tests, two main tests, one hover-fixture test,
+the four taskbar-tabs tests, and strict Clippy for all targets.
+
+The user confirmed the third Host test opens normally and can be operated.
+`client-60e14b8bbfc1498b891fa3c0a9d634fa.log` also records actual edges, command
+submission, and remote activation. This completes the current clarity, popup,
+and interaction acceptance; the detailed checklist below remains for regressions.
 
 ## Start the experiment
 
@@ -206,6 +333,7 @@ and the research text-fixture binary. For a fresh private-display session:
 ```powershell
 cargo build --release --manifest-path experiments/taskbar-tabs/Cargo.toml --target-dir experiments/taskbar-tabs/target --bins
 ./experiments/shell-preview/Session.ps1 -Start
+./experiments/shell-preview/Session.ps1 -Status
 ./experiments/shell-preview/Start-Fixture.ps1
 $fixture = Get-Content artifacts/shell-preview-20261011/fixture.json -Raw | ConvertFrom-Json
 ./experiments/shell-preview/Start-Demo.ps1 -Build -TargetWindow $fixture.hwnd -TargetPid $fixture.pid -RemoteDisplay -UiAccess
@@ -332,9 +460,10 @@ For the new bound-APP path, verify the following in order:
 5. Close and reopen the client, confirming DPI/focus cleanup and the same source
    instance. Stop source before session and check both restoration records.
 
-These steps are the remaining Host user acceptance. The native DPI/focus and APP
-pointer probes and local focus UI tests above have passed within their stated
-scope; earlier hover evidence alone does not establish the combined behavior.
+These steps remain the repeatable regression checklist. The user confirmed the
+current Host popup and interaction, while the native DPI/focus, APP pointer, and
+local focus UI tests provide the separate evidence described above. Do not infer
+that the brief user confirmation individually covers every checklist variation.
 With the single client closed and the
 source still running, run the network probe from the repository root:
 
@@ -366,7 +495,7 @@ run is `C:\AnyRemoteLab\shell-hover-20261011\acceptance-903dae21597441aca82c7576
 The inspected `artifacts/shell-preview-20261011/hover-ui.png` shows the popup above
 the client's button with transparent corners. That earlier hover revision had
 eight passing unit tests and strict Clippy for all targets. This historical count
-does not establish the new APP/DPI/focus tests. Host user acceptance remains pending.
+does not establish the new APP/DPI/focus tests. Host acceptance was pending at that stage; the final result is recorded above.
 
 `examples/hover_fixture.rs` isolates the local UI lifecycle inside `ANYREMOTE-LAB`.
 It reads a saved top-down BGRA preview BMP and a new log path, publishes that

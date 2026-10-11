@@ -57,11 +57,12 @@ function Start-Client($Run) {
     $si = [Diagnostics.ProcessStartInfo]::new($Run.client_exe)
     $si.UseShellExecute = $false
     $si.CreateNoWindow = $true
-    foreach ($value in @('client', '--connect', $Run.connect, '--cert', $Run.certificate, '--token-file', $Run.token_file)) {
+    $clientLog = Join-Path $Run.directory ('client-' + [Guid]::NewGuid().ToString('N') + '.log')
+    foreach ($value in @('client', '--connect', $Run.connect, '--cert', $Run.certificate, '--token-file', $Run.token_file, '--log', $clientLog)) {
         $si.ArgumentList.Add($value)
     }
     $process = [Diagnostics.Process]::Start($si)
-    $Run.client = @{ pid = $process.Id; start_ticks = $process.StartTime.ToUniversalTime().Ticks }
+    $Run.client = @{ pid = $process.Id; start_ticks = $process.StartTime.ToUniversalTime().Ticks; log = $clientLog }
     Save-Record $Run
     $process.Dispose()
 }

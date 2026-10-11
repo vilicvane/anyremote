@@ -7,11 +7,13 @@ use serde_json::json;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, VecDeque},
+    ffi::c_void,
     io::Write,
+    mem::ManuallyDrop,
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering, fence},
     },
 };
 use windows::{
@@ -22,7 +24,7 @@ use windows::{
         System::{Com::*, Threading::*, Variant::VARIANT},
         UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, BSTR, HSTRING, w},
+    core::{BOOL, BSTR, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, w},
 };
 
 const WAKE: u32 = WM_APP + 43;
@@ -44,6 +46,7 @@ pub struct Options {
 
 #[derive(Default)]
 struct Pending {
+    display_changed: bool,
     detached: bool,
     commands: VecDeque<Command>,
     cancel: bool,
@@ -110,15 +113,11 @@ impl Controller {
             !self.0.restoring.load(Ordering::Acquire),
             "previous connection cleanup is incomplete; reconnect after restoration"
         );
-        if matches!(command, Command::Blur) {
-            pending.commands.retain(|c| {
-                !matches!(
-                    c,
-                    Command::Open | Command::Move { .. } | Command::Button { .. }
-                )
-            });
-            pending.cancel = true;
-        } else if (matches!(command, Command::Move { .. })
+        // Blur is an ordered boundary, not an out-of-band cancellation. A
+        // completed click's UP must run before a later foreground change. The
+        // independent cancel flag is reserved for paths which discard the whole
+        // queue (overflow/disconnect), never a mixture of kept and removed input.
+        if (matches!(command, Command::Move { .. })
             && matches!(pending.commands.back(), Some(Command::Move { .. })))
             || (matches!(command, Command::WindowPointer { down: None, .. })
                 && matches!(
@@ -142,6 +141,9 @@ impl Controller {
     /// Cancellation is an independent flag and cannot be lost to a full queue.
     pub fn disconnect(&self) {
         let mut pending = self.0.pending.lock().unwrap();
+        if !self.0.alive.load(Ordering::Acquire) {
+            return;
+        }
         self.0.restoring.store(true, Ordering::Release);
         pending.commands.clear();
         pending.cancel = true;
@@ -298,10 +300,9 @@ fn near_button(bounds: RECT, button: RECT) -> bool {
         && center <= bounds.right + 96
 }
 
-fn find_panel(explorer: u32, button: RECT, islands: &BTreeSet<usize>) -> Result<Option<HWND>> {
+fn find_panel(explorer: u32, islands: &BTreeSet<usize>) -> Result<Option<HWND>> {
     struct Search {
         explorer: u32,
-        button: RECT,
         found: Option<HWND>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, context: LPARAM) -> BOOL {
@@ -313,9 +314,9 @@ fn find_panel(explorer: u32, button: RECT, islands: &BTreeSet<usize>) -> Result<
             let classic = name.contains("thumbnail")
                 && (name.contains("tasklist") || name.contains("taskbar"))
                 && rect(hwnd).is_ok();
-            let xaml = name == "xaml_windowedpopupclass"
-                && rect(hwnd).is_ok_and(|r| near_button(r, search.button));
-            if classic || xaml {
+            // Xaml_WindowedPopupClass also hosts Search and APP tooltips.
+            // Geometry alone cannot establish thumbnail-flyout identity.
+            if classic {
                 search.found = Some(hwnd);
                 return BOOL(0);
             }
@@ -324,7 +325,6 @@ fn find_panel(explorer: u32, button: RECT, islands: &BTreeSet<usize>) -> Result<
     }
     let mut search = Search {
         explorer,
-        button,
         found: None,
     };
     // EnumWindows returns false when our callback stops after the first match.
@@ -368,32 +368,227 @@ fn save_bgra(path: &std::path::Path, width: u32, height: u32, pixels: &[u8]) -> 
     Ok(())
 }
 
-fn taskbar_button(app_id: &str) -> Result<(HWND, RECT)> {
-    unsafe {
-        let bar = FindWindowW(w!("Shell_TrayWnd"), None)?;
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-        let root = automation.ElementFromHandle(bar)?;
-        let expected = if app_id.starts_with("Appid: ") {
-            app_id.to_owned()
-        } else {
-            format!("Appid: {app_id}")
+// windows 0.62.2's generated implementation thunk drops this callback's borrowed
+// [in] VARIANT. BoundingRectangle contains a SAFEARRAY: VariantClear here frees
+// the caller's array and corrupts its heap when it later performs its own clear.
+// Keep the published COM ABI, but suppress Drop immediately at the raw entry.
+// https://github.com/microsoft/windows-rs/issues/3818
+// https://github.com/microsoft/windows-rs/pull/3886
+#[repr(C)]
+struct TaskbarLayoutChanged {
+    vtable: &'static IUIAutomationPropertyChangedEventHandler_Vtbl,
+    references: AtomicU32,
+    shared: Weak<Shared>,
+}
+
+impl TaskbarLayoutChanged {
+    const VTABLE: IUIAutomationPropertyChangedEventHandler_Vtbl =
+        IUIAutomationPropertyChangedEventHandler_Vtbl {
+            base__: IUnknown_Vtbl {
+                QueryInterface: Self::query_interface,
+                AddRef: Self::add_ref,
+                Release: Self::release,
+            },
+            HandlePropertyChangedEvent: Self::changed,
         };
-        let value = VARIANT::from(BSTR::from(expected));
-        let condition = automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, &value)?;
-        let button = root
-            .FindFirst(TreeScope_Descendants, &condition)
-            .context("taskbar AutomationId was not found")?;
-        ensure!(
-            !button.CurrentIsOffscreen()?.as_bool(),
-            "taskbar button is offscreen"
-        );
-        let bounds = button.CurrentBoundingRectangle()?;
-        ensure!(
-            bounds.right > bounds.left && bounds.bottom > bounds.top,
-            "empty taskbar button bounds"
-        );
-        Ok((bar, bounds))
+
+    fn create(shared: Weak<Shared>) -> IUIAutomationPropertyChangedEventHandler {
+        let object = Box::new(Self {
+            vtable: &Self::VTABLE,
+            references: AtomicU32::new(1),
+            shared,
+        });
+        // repr(C) puts the interface vtable pointer first. Transfer the initial
+        // owned reference to the generated interface wrapper, which uses only
+        // our IUnknown entries; the buggy generated callback thunk is not used.
+        unsafe { IUIAutomationPropertyChangedEventHandler::from_raw(Box::into_raw(object).cast()) }
+    }
+
+    unsafe extern "system" fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        output: *mut *mut c_void,
+    ) -> HRESULT {
+        if output.is_null() {
+            return E_POINTER;
+        }
+        unsafe { *output = std::ptr::null_mut() };
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        let iid = unsafe { *iid };
+        if iid == IUnknown::IID
+            || iid == IUIAutomationPropertyChangedEventHandler::IID
+            || iid == IAgileObject::IID
+        {
+            // The state is immutable except for thread-safe atomics/Weak. The
+            // callback borrows neither its sender nor native source-thread data.
+            unsafe {
+                Self::add_ref(this);
+                *output = this;
+            }
+            return S_OK;
+        }
+        if iid == windows::core::imp::IMarshal::IID {
+            // Preserve the implement macro's free-threaded marshaling behavior.
+            // This helper owns a separate outer reference and delegates to the
+            // system marshaler; it never sees a property VARIANT.
+            unsafe {
+                Self::add_ref(this);
+                return windows::core::imp::marshaler(IUnknown::from_raw(this), output);
+            }
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        let object = unsafe { &*this.cast::<Self>() };
+        let previous = object.references.fetch_add(1, Ordering::Relaxed);
+        if previous >= i32::MAX as u32 {
+            std::process::abort();
+        }
+        previous + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let remaining = unsafe { &*this.cast::<Self>() }
+            .references
+            .fetch_sub(1, Ordering::Release)
+            - 1;
+        if remaining == 0 {
+            fence(Ordering::Acquire);
+            unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+        }
+        remaining
+    }
+
+    unsafe extern "system" fn changed(
+        this: *mut c_void,
+        _: *mut c_void,
+        _: UIA_PROPERTY_ID,
+        value: VARIANT,
+    ) -> HRESULT {
+        let _borrowed_value = ManuallyDrop::new(value);
+        let object = unsafe { &*this.cast::<Self>() };
+        if let Some(shared) = object.shared.upgrade() {
+            let _ = shared.wake();
+        }
+        S_OK
+    }
+}
+
+struct TaskbarLayout {
+    bar: HWND,
+    automation: IUIAutomation,
+    root: IUIAutomationElement,
+    handler: IUIAutomationPropertyChangedEventHandler,
+    expected: String,
+}
+
+impl TaskbarLayout {
+    fn new(app_id: &str, shared: &Arc<Shared>) -> Result<Self> {
+        unsafe {
+            let bar = FindWindowW(w!("Shell_TrayWnd"), None)?;
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            let root = automation.ElementFromHandle(bar)?;
+            let expected = if app_id.starts_with("Appid: ") {
+                app_id.to_owned()
+            } else {
+                format!("Appid: {app_id}")
+            };
+            let handler = TaskbarLayoutChanged::create(Arc::downgrade(shared));
+            // Subscribe before querying; a static APP still needs an event when
+            // Explorer completes its internal layout after WM_DPICHANGED.
+            automation.AddPropertyChangedEventHandlerNativeArray(
+                &root,
+                TreeScope_Subtree,
+                None,
+                &handler,
+                &[UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId],
+            )?;
+            Ok(Self {
+                bar,
+                automation,
+                root,
+                handler,
+                expected,
+            })
+        }
+    }
+
+    fn button(&self) -> Result<(RECT, bool, serde_json::Value)> {
+        unsafe {
+            let value = VARIANT::from(BSTR::from(&self.expected));
+            let condition = self
+                .automation
+                .CreatePropertyCondition(UIA_AutomationIdPropertyId, &value)?;
+            let button = self
+                .root
+                .FindFirst(TreeScope_Descendants, &condition)
+                .context("taskbar AutomationId was not found")?;
+            let bounds = button.CurrentBoundingRectangle()?;
+            let center = POINT {
+                x: bounds.left + (bounds.right - bounds.left) / 2,
+                y: bounds.top + (bounds.bottom - bounds.top) / 2,
+            };
+            let mut matched = false;
+            let mut hit = Vec::new();
+            if bounds.right > bounds.left
+                && bounds.bottom > bounds.top
+                && !button.CurrentIsOffscreen()?.as_bool()
+            {
+                let walker = self.automation.RawViewWalker()?;
+                let mut current = self.automation.ElementFromPoint(center);
+                // DPI changes can expose new taskbar origin + old button-local
+                // geometry. UIA promises physical coordinates; do not rescale them.
+                // Confirm the actual hit belongs to this precise button incarnation.
+                while let Ok(element) = current {
+                    if hit.len() >= 24 {
+                        break;
+                    }
+                    hit.push(
+                        json!({"id":element.CurrentAutomationId().ok().map(|s|s.to_string()),
+                    "class":element.CurrentClassName().ok().map(|s|s.to_string()),
+                    "name":element.CurrentName().ok().map(|s|s.to_string())}),
+                    );
+                    if self
+                        .automation
+                        .CompareElements(&button, &element)?
+                        .as_bool()
+                    {
+                        matched = element.CurrentAutomationId()? == self.expected.as_str();
+                        break;
+                    }
+                    if self
+                        .automation
+                        .CompareElements(&self.root, &element)?
+                        .as_bool()
+                    {
+                        break;
+                    }
+                    current = walker.GetParentElement(&element);
+                }
+            }
+            let after = button.CurrentBoundingRectangle()?;
+            matched &= array(after) == array(bounds);
+            Ok((
+                bounds,
+                matched,
+                json!({"event":"taskbar_anchor", "button":array(bounds),
+                    "after":array(after),"center":[center.x,center.y], "valid":matched, "hit":hit}),
+            ))
+        }
+    }
+}
+
+impl Drop for TaskbarLayout {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .automation
+                .RemovePropertyChangedEventHandler(&self.root, &self.handler);
+        }
     }
 }
 
@@ -533,6 +728,8 @@ fn escape() -> Result<()> {
 }
 
 struct State {
+    display_session: Option<crate::remote_display::Session>,
+    display_lost: bool,
     app: Option<AppWindow>,
     initial_dpi: u32,
     requested_dpi: u32,
@@ -541,6 +738,9 @@ struct State {
     publish: tokio::sync::watch::Sender<Arc<Update>>,
     shared: Arc<Shared>,
     update: Update,
+    open_pending: bool,
+    taskbar_layout: Option<TaskbarLayout>,
+    anchor_diagnostic: Option<serde_json::Value>,
     requested: bool,
     explorer: u32,
     panel: Option<HWND>,
@@ -574,8 +774,53 @@ impl State {
         self.update.source_dpi = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
             .map(|bar| unsafe { GetDpiForWindow(bar) })
             .unwrap_or(96);
-        self.update.message = message.into();
+        self.update.message = self
+            .update
+            .unavailable
+            .clone()
+            .unwrap_or_else(|| message.into());
         self.publish.send_replace(Arc::new(self.update.clone()));
+    }
+
+    fn check_display_session(&mut self) {
+        if self.display_lost {
+            return;
+        }
+        let Some(Err(error)) = self
+            .display_session
+            .as_ref()
+            .map(|session| session.validate())
+        else {
+            return;
+        };
+        let reason = format!(
+            "Remote display session ended or became unavailable: {error:#}. Restart the remote session and source to reconnect."
+        );
+        self.display_lost = true;
+        self.dpi_restore_pending = false;
+        self.restoration_complete = false;
+        let cleanup = self.restore_session("remote_display_lost");
+        self.record(json!({"event":"remote_display_lost", "reason":reason,
+            "cleanup_error":cleanup.as_ref().err().map(|error|format!("{error:#}"))}));
+        if matches!(cleanup, Ok(true)) {
+            // Stop WGC notifications after owned input/focus has been restored.
+            self.app = None;
+        }
+        self.capture = None;
+        self.update.unavailable = Some(reason.clone());
+        self.update.app = None;
+        self.update.surface = None;
+        self.update.bgra.clear();
+        self.update.width = 0;
+        self.update.height = 0;
+        self.update.capture_timestamp_100ns = 0;
+        // The transport can now finish a terminal snapshot before it observes
+        // input rejection. Never stop first and race away the last diagnostic.
+        self.send(reason);
+        let mut pending = self.shared.pending.lock().unwrap();
+        self.shared.stop();
+        *pending = Pending::default();
+        let _ = self.log.flush();
     }
     fn release_button(&mut self) -> Result<()> {
         if self.pressed {
@@ -598,6 +843,9 @@ impl State {
     }
     fn retire(&mut self) -> Result<()> {
         let release = self.release_button();
+        if let Some(app) = &mut self.app {
+            app.retire_preview_focus();
+        }
         self.capture = None;
         self.panel = None;
         self.monitor_rect = None;
@@ -613,6 +861,8 @@ impl State {
         release
     }
     fn cancel(&mut self) -> Result<()> {
+        self.open_pending = false;
+        self.taskbar_layout = None;
         self.requested = false;
         let mut failure = None;
         if let Err(error) = self.release_button() {
@@ -648,11 +898,57 @@ impl State {
         self.record(json!({"event":"cancel","pressed":self.pressed,"error":failure.as_ref().map(ToString::to_string)}));
         failure.map_or(Ok(()), Err)
     }
+
+    fn cancel_input(&mut self) -> Result<()> {
+        // Attempt both independent releases even when one of them fails.
+        let preview = self.cancel();
+        let app = self.app.as_mut().map_or(Ok(()), AppWindow::cancel_pointer);
+        preview.and(app)
+    }
     fn open(&mut self) -> Result<()> {
-        if self.requested || self.pressed {
+        if self.open_pending || self.requested || self.pressed {
             self.cancel()?;
         }
-        let (bar, bounds) = taskbar_button(&self.options.app_id)?;
+        self.taskbar_layout = Some(TaskbarLayout::new(&self.options.app_id, &self.shared)?);
+        self.open_pending = true;
+        self.anchor_diagnostic = None;
+        self.send("Waiting for taskbar button layout");
+        self.try_open()
+    }
+
+    fn try_open(&mut self) -> Result<()> {
+        if !self.open_pending {
+            return Ok(());
+        }
+        let layout = self
+            .taskbar_layout
+            .as_ref()
+            .context("missing taskbar layout observer")?;
+        let bar = layout.bar;
+        let actual_dpi = unsafe { GetDpiForWindow(bar) };
+        if self.options.remote_display && actual_dpi != self.requested_dpi {
+            // Configure and Open can arrive in the same network batch. The old
+            // button geometry may still hit correctly before Windows applies
+            // the accepted DPI request; that must not complete this Open.
+            let diagnostic = json!({"event":"taskbar_anchor", "valid":false,
+                "reason":"shell_dpi_pending", "actual_dpi":actual_dpi,
+                "requested_dpi":self.requested_dpi});
+            if self.anchor_diagnostic.as_ref() != Some(&diagnostic) {
+                self.record(diagnostic.clone());
+                self.anchor_diagnostic = Some(diagnostic);
+            }
+            return Ok(());
+        }
+        let (bounds, valid, diagnostic) = layout.button()?;
+        if self.anchor_diagnostic.as_ref() != Some(&diagnostic) {
+            self.record(diagnostic.clone());
+            self.anchor_diagnostic = Some(diagnostic);
+        }
+        if !valid {
+            return Ok(());
+        }
+        self.open_pending = false;
+        self.taskbar_layout = None;
         self.button_rect = Some(bounds);
         self.uia_diagnostics.clear();
         self.island_validity = None;
@@ -722,11 +1018,7 @@ impl State {
             );
             self.island_validity = Some(validity);
         }
-        let found = find_panel(
-            self.explorer,
-            self.button_rect.context("no taskbar button")?,
-            &self.islands,
-        )?;
+        let found = find_panel(self.explorer, &self.islands)?;
         if found.is_none() {
             if self.panel.is_some() {
                 self.retire()?;
@@ -854,7 +1146,7 @@ impl State {
                     .pointer(generation, x, y, down);
             }
             Command::Open => return self.open(),
-            Command::Blur => return self.cancel(),
+            Command::Blur => return self.cancel_input(),
             Command::Move { generation, x, y } => (generation, x, y, None),
             Command::Button {
                 generation,
@@ -870,8 +1162,12 @@ impl State {
             .context("preview is not visible")?;
         ensure!(generation == surface.generation, "stale preview generation");
         let hwnd = self.panel.context("preview closed")?;
+        let mut panel_pid = 0;
+        let panel_thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut panel_pid)) };
         ensure!(
-            pid(hwnd) == self.explorer && unsafe { IsWindowVisible(hwnd).as_bool() },
+            panel_pid == self.explorer
+                && panel_thread != 0
+                && unsafe { IsWindowVisible(hwnd).as_bool() },
             "preview identity changed"
         );
         ensure!(
@@ -923,8 +1219,12 @@ impl State {
             }
             button(down)?;
             self.pressed = down;
+            if down && let Some(app) = &mut self.app {
+                app.begin_preview_focus(hwnd, panel_thread, panel_pid);
+            }
             self.record(
-                json!({"event":"pointer_button","generation":generation,"x":x,"y":y,"down":down}),
+                json!({"event":"pointer_button","generation":generation,"x":x,"y":y,"down":down,
+                    "hwnd":hwnd.0 as u64,"pid":panel_pid,"thread":panel_thread}),
             );
             self.send(if down {
                 "Pointer button pressed"
@@ -941,7 +1241,8 @@ impl State {
         if self.restoration_complete {
             return Ok(true);
         }
-        let preview = if self.requested
+        let preview = if self.open_pending
+            || self.requested
             || self.pressed
             || self.panel.is_some()
             || self.capture.is_some()
@@ -953,7 +1254,10 @@ impl State {
         };
         let app = self.app.as_mut().map_or(Ok(()), AppWindow::restore);
         // Attempt every independent cleanup even if releasing one input fails.
-        let dpi = if self.options.remote_display && self.requested_dpi != self.initial_dpi {
+        let dpi = if self.options.remote_display
+            && !self.display_lost
+            && self.requested_dpi != self.initial_dpi
+        {
             match crate::remote_display::request_dpi(self.initial_dpi) {
                 Ok(_) => {
                     self.requested_dpi = self.initial_dpi;
@@ -986,7 +1290,9 @@ impl State {
         self.record(json!({
             "event":"session_restore", "reason":reason,
             "preview_restored":preview.is_ok() && !self.pressed,
-            "app_restored":app.is_ok(), "dpi_request_restored":dpi.is_ok(),
+            "app_restored":app.is_ok(), "dpi_request_restored":dpi.is_ok() && !self.display_lost,
+            "remote_display_lost":self.display_lost,
+            "dpi_restore_skipped":self.display_lost,
             "dpi_pending":self.dpi_restore_pending, "actual_dpi":actual_dpi,
             "initial_dpi":self.initial_dpi, "complete":self.restoration_complete,
             "errors":errors,
@@ -1005,7 +1311,8 @@ impl State {
             "{}",
             json!({
                 "event":"shutdown_complete", "pressed":false,
-                "app_restored":true, "dpi_restored":true,
+                "app_restored":true, "dpi_restored":!self.display_lost,
+                "remote_display_lost":self.display_lost,
             })
         )?;
         self.log.flush()?;
@@ -1240,6 +1547,23 @@ pub fn run(
         pending: Mutex::new(Pending::default()),
     });
     EVENTS.with_borrow_mut(|slot| *slot = Arc::downgrade(&shared));
+    // Register before discovering the device. A removal during startup remains
+    // queued, and a static APP does not need to repaint for loss detection.
+    let _display_notifications = if options.remote_display {
+        let weak = Arc::downgrade(&shared);
+        Some(crate::remote_display::Notifications::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.pending.lock().unwrap().display_changed = true;
+                let _ = shared.wake();
+            }
+        })?)
+    } else {
+        None
+    };
+    let display_session = options
+        .remote_display
+        .then(crate::remote_display::Session::current)
+        .transpose()?;
     let mut hooks = Hooks(vec![]);
     for event in [
         EVENT_OBJECT_SHOW,
@@ -1270,6 +1594,8 @@ pub fn run(
         .write(true)
         .open(&options.log)?;
     let mut state = State {
+        display_session,
+        display_lost: false,
         app: None,
         initial_dpi: unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
             .map(|bar| unsafe { GetDpiForWindow(bar) })
@@ -1280,6 +1606,9 @@ pub fn run(
         publish,
         shared: shared.clone(),
         update: Update::default(),
+        open_pending: false,
+        taskbar_layout: None,
+        anchor_diagnostic: None,
         requested: false,
         explorer: 0,
         panel: None,
@@ -1342,6 +1671,7 @@ pub fn run(
             unsafe {
                 ResetEvent(stop_event.0)?;
             }
+            state.check_display_session();
             stopping = true;
             shared.stop();
             *shared.pending.lock().unwrap() = Pending::default();
@@ -1377,6 +1707,9 @@ pub fn run(
             }
         }
         let pending = std::mem::take(&mut *shared.pending.lock().unwrap());
+        if pending.display_changed || pending.detached || !pending.commands.is_empty() {
+            state.check_display_session();
+        }
         if stopping {
             // DPI application is asynchronous. Existing native events finish
             // that wait; an actual cleanup failure needs another stop signal.
@@ -1387,6 +1720,11 @@ pub fn run(
                 }
                 shutdown_waiting = result == Some(false);
             }
+            continue;
+        }
+        if state.display_lost {
+            // Preserve the terminal snapshot and the explicit stop-event path;
+            // ordinary console frames and commands can never resume this lease.
             continue;
         }
         if pending.detached || detach_waiting {
@@ -1424,17 +1762,21 @@ pub fn run(
                 }
             }
             let _ = state.log.flush();
-        } else if pending.cancel {
-            let preview = state.cancel();
-            let app = state.app.as_mut().map_or(Ok(()), AppWindow::cancel_pointer);
-            if let Err(error) = preview.and(app) {
-                state.record(json!({"event":"cancel_incomplete","error":format!("{error:#}")}));
-            }
+        } else if pending.cancel
+            && let Err(error) = state.cancel_input()
+        {
+            state.record(json!({"event":"cancel_incomplete","error":format!("{error:#}")}));
         }
         if shared.restoring.load(Ordering::Acquire) {
             // Controller rejects new commands while this gate is set. Do not
             // let a new connection resume input before old resources recover.
             continue;
+        }
+        if let Err(error) = state.try_open() {
+            state.open_pending = false;
+            state.taskbar_layout = None;
+            state.record(json!({"event":"open_rejected", "error":format!("{error:#}")}));
+            state.send(format!("Taskbar preview unavailable: {error}"));
         }
         if state.requested {
             let xaml_events: BTreeSet<_> = pending.shown.union(&pending.located).copied().collect();
@@ -1550,6 +1892,219 @@ fn process_ui_access() -> Result<bool> {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    use windows::Win32::System::{
+        Ole::{SafeArrayCreateVector, SafeArrayGetElement, SafeArrayPutElement},
+        Variant::{VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_EMPTY, VT_R8, VariantClear},
+    };
+
+    fn queued_controller() -> Controller {
+        Controller(Arc::new(Shared {
+            thread: 0,
+            alive: AtomicBool::new(true),
+            restoring: AtomicBool::new(false),
+            connection_changed: tokio::sync::watch::channel(()).0,
+            // The production wake is already queued; tests inspect the actual
+            // shared command queue without sending Windows input/messages.
+            notified: AtomicBool::new(true),
+            pending: Mutex::new(Pending::default()),
+        }))
+    }
+
+    #[test]
+    fn property_callback_keeps_safearray_owned_by_its_caller() {
+        let controller = queued_controller();
+        let handler = TaskbarLayoutChanged::create(Arc::downgrade(&controller.0));
+        unsafe {
+            // This is the same owned VT_ARRAY | VT_R8 payload used by UIA's
+            // BoundingRectangle event, not a scalar that hides ownership bugs.
+            let array = SafeArrayCreateVector(VT_R8, 0, 4);
+            assert!(!array.is_null());
+            let mut value = VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                        vt: VT_ARRAY | VT_R8,
+                        Anonymous: VARIANT_0_0_0 { parray: array },
+                        ..Default::default()
+                    }),
+                },
+            };
+            let coordinates = [2586.0_f64, 2064.0, 88.0, 96.0];
+            for (index, coordinate) in coordinates.iter().enumerate() {
+                SafeArrayPutElement(array, &(index as i32), (coordinate as *const f64).cast())
+                    .unwrap();
+            }
+            for _ in 0..64 {
+                // The generated *caller* copies ABI bytes without transferring
+                // ownership. Our raw callback must leave this array untouched.
+                handler
+                    .HandlePropertyChangedEvent(None, UIA_BoundingRectanglePropertyId, &value)
+                    .unwrap();
+                for (index, expected) in coordinates.iter().enumerate() {
+                    let mut actual = 0.0_f64;
+                    SafeArrayGetElement(array, &(index as i32), (&mut actual as *mut f64).cast())
+                        .unwrap();
+                    assert_eq!(actual, *expected);
+                }
+            }
+            // A late callback after source state is gone is equally non-owning.
+            drop(controller);
+            handler
+                .HandlePropertyChangedEvent(None, UIA_BoundingRectanglePropertyId, &value)
+                .unwrap();
+            let replacement = 144.0_f64;
+            SafeArrayPutElement(array, &3, (&replacement as *const f64).cast()).unwrap();
+            let mut actual = 0.0_f64;
+            SafeArrayGetElement(array, &3, (&mut actual as *mut f64).cast()).unwrap();
+            assert_eq!(actual, replacement);
+            // The caller still owns and explicitly clears its one allocation.
+            VariantClear(&mut value).unwrap();
+            assert_eq!(value.Anonymous.Anonymous.vt, VT_EMPTY);
+        }
+    }
+
+    #[test]
+    fn property_callback_com_identity_and_last_release_preserve_weak_lifetime() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let _apartment = Apartment;
+        let controller = queued_controller();
+        let handler = TaskbarLayoutChanged::create(Arc::downgrade(&controller.0));
+        assert_eq!(Arc::weak_count(&controller.0), 1);
+        let clone = handler.clone();
+        let identity: IUnknown = clone.cast().unwrap();
+        let agile: IAgileObject = identity.cast().unwrap();
+        let property: IUIAutomationPropertyChangedEventHandler = agile.cast().unwrap();
+        let marshal: windows::core::imp::IMarshal = handler.cast().unwrap();
+        let marshal_identity: IUnknown = marshal.cast().unwrap();
+        assert_eq!(property.as_raw(), handler.as_raw());
+        assert_eq!(marshal_identity.as_raw(), handler.as_raw());
+        assert_eq!(identity.as_raw(), handler.as_raw());
+        assert_eq!(agile.as_raw(), handler.as_raw());
+        let mut rejected = handler.as_raw();
+        let hr = unsafe {
+            (handler.vtable().base__.QueryInterface)(
+                handler.as_raw(),
+                &GUID::from_u128(0xfeedfeed_feed_feed_feed_feedfeedfeed),
+                &mut rejected,
+            )
+        };
+        assert_eq!(hr, E_NOINTERFACE);
+        assert!(rejected.is_null());
+        drop((handler, clone, identity, agile, marshal, marshal_identity));
+        assert_eq!(Arc::weak_count(&controller.0), 1);
+        drop(property);
+        assert_eq!(Arc::weak_count(&controller.0), 0);
+    }
+
+    fn preview_button(down: bool) -> Command {
+        Command::Button {
+            generation: 7,
+            x: 120,
+            y: 40,
+            down,
+        }
+    }
+
+    #[test]
+    fn blur_keeps_completed_preview_click_and_following_focus_in_wire_order() {
+        let controller = queued_controller();
+        for command in [
+            preview_button(true),
+            preview_button(false),
+            Command::Blur,
+            Command::WindowFocus {
+                active: false,
+                request: 2,
+            },
+        ] {
+            controller.send(command).unwrap();
+        }
+        let pending = std::mem::take(&mut *controller.0.pending.lock().unwrap());
+        assert!(!pending.cancel);
+        assert!(matches!(
+            pending.commands.as_slices(),
+            (
+                [
+                    Command::Button { down: true, .. },
+                    Command::Button { down: false, .. },
+                    Command::Blur,
+                    Command::WindowFocus {
+                        active: false,
+                        request: 2
+                    }
+                ],
+                []
+            )
+        ));
+    }
+
+    #[test]
+    fn blur_cannot_erase_up_when_down_already_left_the_pending_queue() {
+        let controller = queued_controller();
+        controller.send(preview_button(true)).unwrap();
+        let previous = std::mem::take(&mut *controller.0.pending.lock().unwrap());
+        assert!(matches!(
+            previous.commands.front(),
+            Some(Command::Button { down: true, .. })
+        ));
+        controller.send(preview_button(false)).unwrap();
+        controller.send(Command::Blur).unwrap();
+        let pending = std::mem::take(&mut *controller.0.pending.lock().unwrap());
+        assert!(!pending.cancel);
+        assert!(matches!(
+            pending.commands.as_slices(),
+            ([Command::Button { down: false, .. }, Command::Blur], [])
+        ));
+    }
+
+    #[test]
+    fn blur_is_after_pending_app_down_and_before_any_new_gesture() {
+        let controller = queued_controller();
+        controller
+            .send(Command::WindowPointer {
+                generation: 4,
+                x: 3,
+                y: 5,
+                down: Some(true),
+            })
+            .unwrap();
+        controller.send(Command::Blur).unwrap();
+        let pending = std::mem::take(&mut *controller.0.pending.lock().unwrap());
+        // The old bug set cancel=true and kept DOWN: main-loop cancellation ran
+        // first, then replayed DOWN with no matching UP. Blur now owns its exact
+        // queue position and releases both kinds of pointer at that position.
+        assert!(!pending.cancel);
+        assert!(matches!(
+            pending.commands.as_slices(),
+            (
+                [
+                    Command::WindowPointer {
+                        down: Some(true),
+                        ..
+                    },
+                    Command::Blur
+                ],
+                []
+            )
+        ));
+        assert!(controller.0.pending.lock().unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn full_queue_blur_uses_emergency_cancel_without_retaining_any_input() {
+        let controller = queued_controller();
+        for _ in 0..MAX_COMMANDS {
+            controller.send(preview_button(true)).unwrap();
+        }
+        assert!(
+            controller
+                .send(Command::Blur)
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        let pending = controller.0.pending.lock().unwrap();
+        assert!(pending.cancel && pending.commands.is_empty());
+    }
 
     #[test]
     fn cleanup_gate_rejects_new_focus_instead_of_silently_losing_it() {

@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Start')][switch]$Start,
     [Parameter(Mandatory, ParameterSetName = 'Stop')][switch]$Stop,
+    [Parameter(Mandatory, ParameterSetName = 'Status')][switch]$Status,
     [string]$Record
 )
 
@@ -56,6 +57,102 @@ function Find-LaunchedRun($Run) {
             Save-Run $Run
         }
     }
+}
+
+function Read-SessionStatus($Run) {
+    Assert-Run $Run
+    if ($Run.lifetime.mode -cne 'controller') {
+        throw 'This older session has no controller identity; use -Stop before starting a fresh session'
+    }
+    $expected = @{
+        run = $Run.session_run; owner_pid = $Run.lifetime.owner_pid
+        owner_start_ticks = $Run.lifetime.owner_start_ticks
+        owner_thread_id = $Run.lifetime.owner_thread_id
+        session_id = $Run.session.remote.session_id
+    } | ConvertTo-Json -Compress
+    $query = @'
+$ErrorActionPreference='Stop'
+if($env:COMPUTERNAME-cne'ANYREMOTE-LAB'){throw 'Dedicated VM only'}
+$expected=ConvertFrom-Json '__EXPECTED__'
+Add-Type @"
+using System;using System.ComponentModel;using System.Runtime.InteropServices;
+public static class SessionLifetimeStatus {
+ [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+ [DllImport("wtsapi32.dll",SetLastError=true)] static extern bool WTSQuerySessionInformationW(IntPtr server,int session,int info,out IntPtr buffer,out uint bytes);
+ [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenMutexW(uint access,bool inherit,string name);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReleaseMutex(IntPtr h);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+ [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode)] static extern uint CM_Get_Device_Interface_List_SizeW(out uint length,ref Guid guid,string instance,uint flags);
+ [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode)] static extern uint CM_Get_Device_Interface_ListW(ref Guid guid,string instance,IntPtr buffer,uint length,uint flags);
+ public static int Query(int session,int info) {
+  IntPtr p;uint bytes;if(!WTSQuerySessionInformationW(IntPtr.Zero,session,info,out p,out bytes))throw new Win32Exception();
+  try{int size=info==16?2:4;if(bytes<size)throw new InvalidOperationException("Short session status");return info==16?(ushort)Marshal.ReadInt16(p):Marshal.ReadInt32(p);}finally{WTSFreeMemory(p);}
+ }
+ public static bool ControllerHeld() {
+  var h=OpenMutexW(0x100001,false,"Global\\AnyRemoteLab-RdsControllerLifetime-v11");
+  if(h==IntPtr.Zero){int e=Marshal.GetLastWin32Error();if(e==2)return false;throw new Win32Exception(e);}
+  try{uint w=WaitForSingleObject(h,0);if(w==258)return true;if(w==0||w==128){if(!ReleaseMutex(h))throw new Win32Exception();return false;}throw new Win32Exception();}finally{CloseHandle(h);}
+ }
+ public static string IddInstance(int session) {
+  return "SWD\\REMOTEDISPLAYENUM\\ANYREMOTELAB_REMOTEIDD_V11&SESSIONID_"+session.ToString("X4");
+ }
+ public static string[] PresentIddInterfaces(int session) {
+  var guid=new Guid("6728b82e-105e-4fa7-b694-249dd48bf120");
+  // PRESENT (0) excludes historical, disconnected devices. Scope discovery to
+  // the exact session instance used by the driver and remote_display.rs.
+  for(int attempt=0;attempt<3;attempt++){
+   uint length;uint status=CM_Get_Device_Interface_List_SizeW(out length,ref guid,IddInstance(session),0);
+   if(status!=0)throw new InvalidOperationException("IDD interface size query: "+status);
+   if(length<1||length>32768)throw new InvalidOperationException("Invalid IDD interface list size");
+   IntPtr buffer=Marshal.AllocHGlobal(checked((int)length*2));
+   try{
+    status=CM_Get_Device_Interface_ListW(ref guid,IddInstance(session),buffer,length,0);
+    if(status==26)continue; // CR_BUFFER_SMALL: retry only an actual PnP race.
+    if(status!=0)throw new InvalidOperationException("IDD interface query: "+status);
+    var chars=new char[length];Marshal.Copy(buffer,chars,0,checked((int)length));
+    return new string(chars).Split(new[]{'\0'},StringSplitOptions.RemoveEmptyEntries);
+   }finally{Marshal.FreeHGlobal(buffer);}
+  }
+  throw new InvalidOperationException("IDD interface changed during discovery");
+ }
+}
+"@
+$owner=Get-Process -Id $expected.owner_pid -ErrorAction SilentlyContinue
+$ownerMatches=$false;$ownerThreadAlive=$false
+if($owner){
+ try{
+  $ownerMatches=$owner.Path-ieq'C:\AnyRemoteLab\pwsh\pwsh.exe'-and$owner.StartTime.ToUniversalTime().Ticks-eq$expected.owner_start_ticks-and$owner.SessionId-eq$expected.session_id
+  if($ownerMatches){$ownerThreadAlive=@($owner.Threads|Where-Object Id -eq $expected.owner_thread_id).Count-eq1}
+ }finally{$owner.Dispose()}
+}
+$console=[SessionLifetimeStatus]::WTSGetActiveConsoleSessionId()
+$protocol=[SessionLifetimeStatus]::Query($expected.session_id,16)
+$connectState=[SessionLifetimeStatus]::Query($expected.session_id,8)
+$held=[SessionLifetimeStatus]::ControllerHeld()
+$iddInterfaces=@([SessionLifetimeStatus]::PresentIddInterfaces($expected.session_id))
+$scheduler=New-Object -ComObject Schedule.Service;$scheduler.Connect()
+$taskLimit=$null
+try{$task=$scheduler.GetFolder('\AnyRemoteLab').GetTask($expected.run);$taskLimit=$task.Definition.Settings.ExecutionTimeLimit}
+catch{if($_.Exception.HResult-ne-2147024894){throw}}
+$noDeadline=$taskLimit-eq'PT0S'
+@{
+ # WTSClientProtocolType can be 0 for this custom provider; it is diagnostic
+ # evidence only. The exact present remote IDD identifies session ownership.
+ active=($ownerMatches-and$ownerThreadAlive-and$held-and$noDeadline-and$connectState-eq0-and$iddInterfaces.Count-eq1-and$console-ne$expected.session_id)
+ verified_utc=[DateTimeOffset]::UtcNow.ToString('o');owner_matches=$ownerMatches;owner_thread_alive=$ownerThreadAlive
+ controller_mutex_held=$held;task_execution_limit=$taskLimit
+ session_id=$expected.session_id;session_state=$connectState;protocol=$protocol;console_session_id=$console
+ idd_instance=[SessionLifetimeStatus]::IddInstance($expected.session_id);idd_interfaces=$iddInterfaces
+ mode='controller';expires_utc=$null;maximum_seconds=$null
+}|ConvertTo-Json -Compress
+'@
+    $reply = & $request -Action guestInvoke -Arguments @{ script = $query.Replace('__EXPECTED__', $expected.Replace("'", "''")) }
+    $Run.observed = $reply.output | ConvertFrom-Json -AsHashtable
+    if (-not $Run.observed.active -and $Run.state -eq 'active') { $Run.state = 'needs-cleanup' }
+    Save-Run $Run
+    return $Run.observed
 }
 
 function Stop-Run($Run) {
@@ -123,6 +220,12 @@ try {
     # Only this experiment's session controller uses this lock. Never run two
     # SessionOnly wrappers concurrently in the same lab session.
     $lock = [IO.File]::Open((Join-Path $out 'session.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    if ($Status) {
+        $run = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json -AsHashtable
+        $observed = Read-SessionStatus $run
+        [pscustomobject]@{ record = $Record; state = $run.state; observed = $observed }
+        return
+    }
     if ($Stop) {
         $run = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json -AsHashtable
         Stop-Run $run
@@ -134,9 +237,9 @@ try {
         Assert-Run $old
         if ($old.state -ne 'stopped') { throw 'Existing session needs -Stop before a new -Start' }
     }
-    $provider = (Resolve-Path "$repo/research/target/appsandbox-provider/release/anyremote_rds_provider.dll").Path
+    $provider = (Resolve-Path "$repo/research/target/shell-preview-controller-provider/release/anyremote_rds_provider.dll").Path
     $providerHash = (Get-FileHash -LiteralPath $provider).Hash
-    if ($providerHash -cne '00F4197196F2DA4AD9D9D049AE5EBDB936563908A5DD053E793710CF2D0E6F76') {
+    if ($providerHash -cne '39E2F06339B6F524E5C2A783FBC69681F9B8F24C1EF5E550D770575ECA9461F9') {
         throw 'Provider differs from the verified deployment component'
     }
     $anchor = (Resolve-Path "$repo/research/target/release/anyremote-text-fixture.exe").Path
@@ -225,13 +328,16 @@ $published|ConvertTo-Json|Set-Content (Join-Path $dir 'publication.json')
         $run.state = 'connecting'
         Save-Run $run
         try {
-            $session = & "$helpers/Start-LabSessionClient.ps1" -SessionOnly -ProviderPath $provider | ConvertFrom-Json -AsHashtable
+            $session = & "$helpers/Start-LabSessionClient.ps1" -SessionOnly -ControllerLifetime -ProviderPath $provider | ConvertFrom-Json -AsHashtable
             $run.session_run = $session.run
             $run.session = $session
+            $run.lifetime = $session.remote.lifetime
         } finally { Find-LaunchedRun $run; Save-Run $run }
+        $observed = Read-SessionStatus $run
+        if (-not $observed.active) { throw 'Controller and remote session lifetime were not verified' }
         $run.state = 'active'
         Save-Run $run
-        [pscustomobject]@{ record = $Record; state = $run.state; session = $run.session.remote; anchor = $run.anchor }
+        [pscustomobject]@{ record = $Record; state = $run.state; session = $run.session.remote; anchor = $run.anchor; observed = $observed }
     } catch {
         $failure = $_
         $run.state = 'needs-cleanup'

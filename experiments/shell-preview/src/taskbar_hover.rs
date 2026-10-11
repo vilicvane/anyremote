@@ -8,7 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -45,8 +45,11 @@ pub const LAYOUT_CHANGED: usize = 4;
 pub const LEFT_BUTTON_UP: usize = 16;
 /// HOVER_WAKE wParam: left-button press, ordered with LEFT_BUTTON_UP.
 pub const LEFT_BUTTON_DOWN: usize = 32;
-/// This button edge hit the video popup before the owner dispatched it.
+/// The observed edge was inside the UI thread's published popup rectangle.
+/// The owner must still validate its epoch, actual HWND hit, and pixel alpha.
 pub const OVER_POPUP: usize = 64;
+const EDGE_FLAG_BITS: u32 = 8;
+const EDGE_FLAGS: usize = (1 << EDGE_FLAG_BITS) - 1;
 // Defined in CommCtrl.h; this module otherwise does not require common controls.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -63,9 +66,58 @@ pub fn decode_mouse_point(value: LPARAM) -> POINT {
     }
 }
 
+pub fn decode_mouse_edge(value: usize) -> (usize, usize) {
+    (value & EDGE_FLAGS, value >> EDGE_FLAG_BITS)
+}
+
+#[derive(Default)]
+struct PopupSnapshot {
+    epoch: AtomicUsize,
+    left: AtomicI32,
+    top: AtomicI32,
+    right: AtomicI32,
+    bottom: AtomicI32,
+}
+
+impl PopupSnapshot {
+    // One UI-thread writer. Sequential consistency makes a matching even epoch
+    // an indivisible geometry snapshot; the hook never waits for that writer.
+    fn publish(&self, rect: Option<RECT>) -> usize {
+        let previous = self.epoch.fetch_add(1, Ordering::SeqCst);
+        let rect = rect.unwrap_or_default();
+        self.left.store(rect.left, Ordering::SeqCst);
+        self.top.store(rect.top, Ordering::SeqCst);
+        self.right.store(rect.right, Ordering::SeqCst);
+        self.bottom.store(rect.bottom, Ordering::SeqCst);
+        let epoch = previous + 2;
+        self.epoch.store(epoch, Ordering::SeqCst);
+        epoch
+    }
+
+    fn edge(&self, mut flags: usize, point: POINT) -> usize {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if epoch & 1 != 0 {
+            return flags;
+        }
+        let rect = RECT {
+            left: self.left.load(Ordering::SeqCst),
+            top: self.top.load(Ordering::SeqCst),
+            right: self.right.load(Ordering::SeqCst),
+            bottom: self.bottom.load(Ordering::SeqCst),
+        };
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return flags;
+        }
+        if contains(rect, point) {
+            flags |= OVER_POPUP;
+        }
+        flags | (epoch << EDGE_FLAG_BITS)
+    }
+}
+
 struct Signals {
     owner: isize,
-    popup: isize,
+    popup: PopupSnapshot,
     pending_move: AtomicBool,
     layout_dirty: AtomicBool,
     bar: AtomicIsize,
@@ -100,7 +152,7 @@ thread_local! {
 unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 {
         let mouse = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
-        let mut flags = match message.0 as u32 {
+        let flags = match message.0 as u32 {
             WM_LBUTTONDOWN => BUTTON_DOWN | LEFT_BUTTON_DOWN,
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => BUTTON_DOWN,
             WM_LBUTTONUP => BUTTON_UP | LEFT_BUTTON_UP,
@@ -109,14 +161,15 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
         };
         HOOK_SIGNALS.with(|slot| {
             if let Some(signals) = slot.borrow().as_ref() {
-                if flags != 0 && unsafe { WindowFromPoint(mouse.pt) }.0 as isize == signals.popup {
-                    flags |= OVER_POPUP;
-                }
                 if flags == 0 {
                     signals.post(0);
                 } else {
-                    // Preserve edge ordering and event-time hit identity.
-                    signals.post_at(flags, encode_mouse_point(mouse.pt));
+                    // Never call cross-thread hit testing inside WH_MOUSE_LL.
+                    // The UI thread owns authoritative HWND/alpha validation.
+                    signals.post_at(
+                        signals.popup.edge(flags, mouse.pt),
+                        encode_mouse_point(mouse.pt),
+                    );
                 }
             }
         });
@@ -469,9 +522,48 @@ pub struct HoverAnchor {
     pointer_was_in_bar: bool,
     expected: String,
     rect: Option<RECT>,
+    popup_geometry: Option<(RECT, u64)>,
+    verified: Option<(ButtonGeometry, IUIAutomationElement)>,
     explicitly_suppressed: bool,
     instance: HINSTANCE,
     _com: ComScope,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ButtonGeometry {
+    bar: HWND,
+    bar_rect: RECT,
+    button_rect: RECT,
+    dpi: u32,
+}
+
+/// UIA can briefly report old XAML-local bounds with the taskbar's new screen
+/// origin during a DPI change. Check what is actually at the proposed point.
+/// Callers must first hide any of their own input windows covering that point.
+fn taskbar_button_hit_matches(
+    automation: &IUIAutomation,
+    button: &IUIAutomationElement,
+    expected: &str,
+    point: POINT,
+) -> Result<bool> {
+    unsafe {
+        let walker = automation.RawViewWalker()?;
+        let mut current = automation.ElementFromPoint(point);
+        // A Shell button's raw-view ancestors are shallow. Bound a provider's
+        // malformed or unexpectedly deep tree instead of blocking the UI thread.
+        for _ in 0..32 {
+            let Ok(element) = current else {
+                return Ok(false);
+            };
+            if element.CurrentAutomationId()? == expected
+                && automation.CompareElements(&element, button)?.as_bool()
+            {
+                return Ok(true);
+            }
+            current = walker.GetParentElement(&element);
+        }
+        Ok(false)
+    }
 }
 
 fn contains(rect: RECT, point: POINT) -> bool {
@@ -524,7 +616,7 @@ impl HoverAnchor {
         );
         let signals = Arc::new(Signals {
             owner: owner.0 as isize,
-            popup: popup.0 as isize,
+            popup: PopupSnapshot::default(),
             pending_move: AtomicBool::new(false),
             layout_dirty: AtomicBool::new(true),
             bar: AtomicIsize::new(0),
@@ -567,6 +659,8 @@ impl HoverAnchor {
             pointer_was_in_bar: false,
             expected: format!("Appid: {app_id}"),
             rect: None,
+            popup_geometry: None,
+            verified: None,
             explicitly_suppressed: false,
             instance,
             _com: com,
@@ -585,6 +679,19 @@ impl HoverAnchor {
         unsafe { GetDpiForWindow(self.shield) }.max(96)
     }
 
+    /// Publish only shown geometry. Hide/change invalidates already queued edges;
+    /// normal content frames keep the same input lifetime.
+    pub fn publish_popup(&mut self, geometry: Option<(RECT, u64)>) -> usize {
+        if self.popup_geometry == geometry {
+            return self.shield_state.signals.popup.epoch.load(Ordering::SeqCst);
+        }
+        self.popup_geometry = geometry;
+        self.shield_state
+            .signals
+            .popup
+            .publish(geometry.map(|(rect, _)| rect))
+    }
+
     /// Explicitly refresh after the owner receives a Shell lifecycle message.
     /// Invalidating first hides the shield, so old coordinates never remain live.
     pub fn invalidate(&mut self) {
@@ -594,6 +701,7 @@ impl HoverAnchor {
             .store(true, Ordering::Release);
         self.lookup_pending = true;
         self.rect = None;
+        self.verified = None;
         let _ = unsafe { ShowWindow(self.shield, SW_HIDE) };
     }
 
@@ -629,14 +737,16 @@ impl HoverAnchor {
                 .signals
                 .bar
                 .swap(bar.0 as isize, Ordering::AcqRel);
-            if old_bar != bar.0 as isize
-                || self
-                    .shield_state
-                    .signals
-                    .layout_dirty
-                    .swap(false, Ordering::AcqRel)
-            {
+            let layout_dirty = self
+                .shield_state
+                .signals
+                .layout_dirty
+                .swap(false, Ordering::AcqRel);
+            if old_bar != bar.0 as isize || layout_dirty {
                 self.button = None;
+                if old_bar != bar.0 as isize {
+                    self.verified = None;
+                }
                 self.lookup_pending = true;
             }
             let automation = self
@@ -700,6 +810,46 @@ impl HoverAnchor {
                     return Ok(None);
                 }
             }
+            let geometry = ButtonGeometry {
+                bar,
+                bar_rect,
+                button_rect: rect,
+                dpi: GetDpiForWindow(bar),
+            };
+            let verified = match &self.verified {
+                Some((old_geometry, old_button)) if *old_geometry == geometry => {
+                    automation.CompareElements(old_button, button)?.as_bool()
+                }
+                _ => false,
+            };
+            if !verified || !IsWindowVisible(self.shield).as_bool() {
+                // Hide only before a new validation/reveal. Hiding on every
+                // mouse move would expose Explorer's own hover UI and cancel
+                // complete clicks on an otherwise unchanged shield.
+                self.verified = None;
+                self.shield_state.cancel_gesture(self.shield);
+                let _ = ShowWindow(self.shield, SW_HIDE);
+                let center = POINT {
+                    x: rect.left + (rect.right - rect.left) / 2,
+                    y: rect.top + (rect.bottom - rect.top) / 2,
+                };
+                let hit = WindowFromPoint(center);
+                if (hit != bar && !IsChild(bar, hit).as_bool())
+                    || !taskbar_button_hit_matches(automation, button, &self.expected, center)?
+                {
+                    return Ok(None);
+                }
+                let mut latest_bar = RECT::default();
+                GetWindowRect(bar, &mut latest_bar)?;
+                if button.CurrentBoundingRectangle()? != rect
+                    || latest_bar != bar_rect
+                    || GetDpiForWindow(bar) != geometry.dpi
+                    || button.CurrentIsOffscreen()?.as_bool()
+                {
+                    return Ok(None);
+                }
+                self.verified = Some((geometry, button.clone()));
+            }
             Ok(Some(rect))
         }
     }
@@ -717,12 +867,15 @@ impl HoverAnchor {
             Err(error) => {
                 self.button = None;
                 self.rect = None;
+                self.verified = None;
+                self.lookup_pending = true;
                 let _ = unsafe { ShowWindow(self.shield, SW_HIDE) };
                 return Err(error.context("Cannot validate own taskbar button"));
             }
         };
         self.rect = bounds;
         let Some(rect) = bounds else {
+            self.verified = None;
             let _ = unsafe { ShowWindow(self.shield, SW_HIDE) };
             return Ok(None);
         };
@@ -758,12 +911,77 @@ impl HoverAnchor {
 
 impl Drop for HoverAnchor {
     fn drop(&mut self) {
+        self.shield_state.signals.popup.publish(None);
         let _ = unsafe { ShowWindow(self.shield, SW_HIDE) };
         self.observer.take();
         let _ = unsafe { DestroyWindow(self.shield) };
         let _ = unsafe { UnregisterClassW(w!("AnyRemoteTaskbarHoverShield"), Some(self.instance)) };
         // Release UIA interfaces before this thread's COM apartment.
+        self.verified.take();
         self.button.take();
         self.automation.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_edges_keep_lifetime_and_outside_release_coordinates() {
+        let snapshot = PopupSnapshot::default();
+        let inside = POINT { x: -50, y: 120 };
+        let outside = POINT { x: -300, y: 600 };
+        let rect = RECT {
+            left: -100,
+            top: 100,
+            right: 0,
+            bottom: 200,
+        };
+        let down = BUTTON_DOWN | LEFT_BUTTON_DOWN;
+        let up = BUTTON_UP | LEFT_BUTTON_UP;
+        assert_eq!(decode_mouse_edge(snapshot.edge(down, inside)), (down, 0));
+        let shown = snapshot.publish(Some(rect));
+        let old_down = snapshot.edge(down, inside);
+        assert_eq!(decode_mouse_edge(old_down), (down | OVER_POPUP, shown));
+        assert_eq!(decode_mouse_edge(snapshot.edge(up, outside)), (up, shown));
+        assert_eq!(decode_mouse_point(encode_mouse_point(outside)), outside);
+
+        let hidden = snapshot.publish(None);
+        assert_ne!(hidden, shown);
+        assert_eq!(
+            decode_mouse_edge(snapshot.edge(down, inside)),
+            (down, hidden)
+        );
+        let reopened = snapshot.publish(Some(rect));
+        assert_ne!(reopened, shown);
+        assert_ne!(decode_mouse_edge(old_down).1, reopened);
+        let moved = snapshot.publish(Some(RECT {
+            left: 100,
+            right: 200,
+            ..rect
+        }));
+        assert_ne!(moved, reopened);
+        assert_eq!(
+            decode_mouse_edge(snapshot.edge(down, inside)),
+            (down, moved)
+        );
+    }
+
+    #[test]
+    fn unfinished_popup_publication_never_marks_an_edge_as_inside() {
+        let snapshot = PopupSnapshot::default();
+        snapshot.publish(Some(RECT {
+            left: 10,
+            top: 20,
+            right: 100,
+            bottom: 200,
+        }));
+        snapshot.epoch.fetch_add(1, Ordering::SeqCst);
+        let down = BUTTON_DOWN | LEFT_BUTTON_DOWN;
+        assert_eq!(
+            decode_mouse_edge(snapshot.edge(down, POINT { x: 50, y: 50 })),
+            (down, 0)
+        );
     }
 }

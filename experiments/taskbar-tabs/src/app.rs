@@ -236,7 +236,8 @@ impl App {
                         );
                     }
                     if !close {
-                        // Restore after releasing APP's borrow: ShowWindow can reenter this WndProc.
+                        // Restore/activate after releasing APP's borrow: these
+                        // APIs can synchronously reenter this WndProc.
                         PostMessageW(Some(self.parent), RESTORE, WPARAM(0), LPARAM(0))?;
                     }
                 }
@@ -488,29 +489,43 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
                 if let Some(a) = cell.borrow().as_ref() {
                     let old_font = SelectObject(dc, a.font.0.into());
                     let px = |value| pixels(value, a.dpi);
-                    let mut title = wide(&format!(
-                        "Remote APP: {} | Hover taskbar to select a tab.",
+                    let selected = a.tabs.iter().find(|tab| tab.index == a.active);
+                    let selection = match selected {
+                        Some(tab) if !a.mirror => format!(
+                            "SELECTED: Tab {} - {}",
+                            tab.index + 1,
+                            ["RED", "GREEN", "BLUE"][tab.index % 3],
+                        ),
+                        Some(tab) => {
+                            let mut name = [0u16; 256];
+                            let length = GetWindowTextW(tab.hwnd, &mut name).max(0) as usize;
+                            format!("SELECTED: {}", String::from_utf16_lossy(&name[..length]))
+                        }
+                        None => "No selected tab - choose a remaining taskbar preview.".to_owned(),
+                    };
+                    let mut title = wide(&selection);
+                    let _ = TextOutW(dc, px(12), px(16), &title[..title.len() - 1]);
+                    title = wide(&format!(
+                        "{} | {} | {} tabs | generation {} | {} DPI",
+                        if a.mirror { "HOST MIRROR" } else { "VM SOURCE" },
                         if GetForegroundWindow() == hwnd {
                             "ACTIVE"
                         } else {
                             "INACTIVE"
-                        }
-                    ));
-                    let _ = TextOutW(dc, px(12), px(16), &title[..title.len() - 1]);
-                    title = wide(&format!(
-                        "{} | {} tabs | selected {} | generation {} | {} DPI",
-                        if a.mirror { "HOST MIRROR" } else { "VM SOURCE" },
+                        },
                         a.tabs.len(),
-                        a.active + 1,
                         a.generation,
                         a.dpi
                     ));
                     let _ = TextOutW(dc, px(12), px(48), &title[..title.len() - 1]);
-                    for (column, t) in a.tabs.iter().enumerate() {
+                    // Render only the selected tab's content. Showing all three
+                    // swatches simultaneously made a successful Shell selection
+                    // look unchanged apart from a small numeric status field.
+                    if let Some(t) = selected {
                         let img = if a.mirror {
                             t.thumbnail.clone()
                         } else {
-                            Some(fixture_image(t.index, a.generation, px(160), px(100)))
+                            Some(fixture_image(t.index, a.generation, px(510), px(100)))
                         };
                         if let Some(img) = img
                             && let Ok(bmp) = img.bitmap()
@@ -519,9 +534,9 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
                             let old = SelectObject(mem, bmp.0.into());
                             let _ = StretchBlt(
                                 dc,
-                                px(12 + column as i32 * 175),
+                                px(12),
                                 px(85),
-                                px(160),
+                                px(510),
                                 px(100),
                                 Some(mem),
                                 0,
@@ -534,6 +549,8 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
                             let _ = DeleteDC(mem);
                         }
                     }
+                    title = wide("Choose another taskbar preview: this content changes color.");
+                    let _ = TextOutW(dc, px(12), px(190), &title[..title.len() - 1]);
                     SelectObject(dc, old_font);
                 }
             });
@@ -559,7 +576,23 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
             return LRESULT(0);
         }
         if message == RESTORE {
+            let foreground_before = GetForegroundWindow();
+            let was_minimized = IsIconic(hwnd).as_bool();
             let _ = ShowWindow(hwnd, SW_RESTORE);
+            // The invisible tab proxy is not the user's interactive window.
+            // Selecting its taskbar thumbnail must transfer foreground to the
+            // parent after updating the active tab; restoration alone can leave
+            // the proxy (or another window) foreground when already restored.
+            let accepted = SetForegroundWindow(hwnd).as_bool();
+            let foreground_after = GetForegroundWindow();
+            log(serde_json::json!({
+                "kind":"parent_activation", "hwnd":hwnd.0 as usize,
+                "was_minimized":was_minimized, "minimized":IsIconic(hwnd).as_bool(),
+                "accepted":accepted,
+                "foreground_before":foreground_before.0 as usize,
+                "foreground_after":foreground_after.0 as usize,
+                "active":foreground_after == hwnd,
+            }));
             return LRESULT(0);
         }
         if message == MINIMIZE

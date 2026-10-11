@@ -1,5 +1,6 @@
 mod app_window;
 pub mod client;
+mod hover_region;
 mod preview_popup;
 mod remote_display;
 pub mod source;
@@ -52,6 +53,9 @@ pub enum Command {
 /// One self-contained latest snapshot. `bgra` is tightly packed, top-down BGRA8.
 #[derive(Clone, Debug, Default)]
 pub struct Update {
+    /// Terminal loss of the source session. Both images are cleared and input
+    /// remains disabled until the source is restarted in a new remote session.
+    pub unavailable: Option<String>,
     pub app: Option<AppView>,
     pub source_dpi: u32,
     pub sequence: u64,
@@ -75,6 +79,10 @@ pub struct WindowInfo {
     pub requested_dpi: u32,
     pub dpi_error: Option<String>,
     pub active: bool,
+    /// Foreground is temporarily absent or held by an invisible internal proxy.
+    /// `active` remains the actual window-family membership; clients defer focus
+    /// mirroring until a native event confirms a visible foreground destination.
+    pub focus_transition: bool,
     pub minimized: bool,
     pub closed: bool,
     /// Increases when the observed native foreground membership changes.
