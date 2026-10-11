@@ -82,6 +82,7 @@ h1 {
   gap: 18px;
 }
 .window-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -124,7 +125,7 @@ h1 {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 14px 14px 8px;
+  padding: 14px;
 }
 .app-icon {
   display: block;
@@ -177,13 +178,32 @@ h1 {
   gap: 6px;
 }
 .window-actions {
-  min-height: 42px;
-  padding: 0 10px 10px;
-  justify-content: flex-end;
+  position: absolute;
+  inset: 0 0 auto;
+  aspect-ratio: 16 / 10;
+  align-items: flex-end;
+  padding: 10px;
+  pointer-events: none;
+}
+.window-actions > .icon-button,
+.card-media,
+.inline-progress {
+  background: #fffffff2;
+  border: 1px solid #e2e5ec;
+  border-radius: 8px;
+}
+.window-actions .icon-button {
+  pointer-events: auto;
+}
+.window-actions > .icon-button {
+  position: absolute;
+  top: 8px;
+  right: 8px;
 }
 .card-media {
   flex: 1;
   min-width: 0;
+  padding: 3px 6px;
 }
 .card-media .track-title {
   flex: 1;
@@ -191,6 +211,7 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  pointer-events: auto;
 }
 .track-title {
   font-size: 12px;
@@ -219,8 +240,7 @@ h1 {
   gap: 9px;
   color: var(--muted);
   font-size: 12px;
-  margin-right: auto;
-  margin-left: 4px;
+  padding: 8px;
   font-variant-numeric: tabular-nums;
 }
 .inline-progress > span {
