@@ -14,7 +14,6 @@
 }
 body {
   margin: 0;
-  min-width: 320px;
 }
 button,
 input,
@@ -83,6 +82,7 @@ h1 {
 }
 .window-card {
   position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -195,15 +195,17 @@ h1 {
   --action-opacity: 0.5;
 }
 .card-menu-panel {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
+  z-index: 20;
   display: flex;
   flex-direction: column;
+  width: var(--radix-popover-trigger-width);
+  max-width: calc(100vw - 24px);
+  max-height: min(480px, var(--radix-popover-content-available-height));
   overflow: hidden;
-  border: 1px solid #b4becf;
+  border: 1px solid #d9dfe9;
   border-radius: 12px;
-  background: #f8f9fc;
+  background: #fff;
+  box-shadow: 0 8px 32px #2428301a;
   pointer-events: auto;
 }
 .card-menu-heading {
@@ -265,10 +267,12 @@ h1 {
 .window-command:focus-visible {
   outline-offset: -2px;
 }
-.window-command.separated {
+.card-menu-footer {
+  flex-shrink: 0;
+  padding: 6px;
+}
+.card-menu-footer.separated {
   border-top: 1px solid var(--line);
-  border-radius: 0 0 6px 6px;
-  margin-top: 4px;
 }
 .visually-hidden {
   position: absolute;
@@ -364,6 +368,7 @@ h1 {
   inset: 0 1px 1px;
   --progress-color: #8394b4;
   border-radius: 11px;
+  overflow: hidden;
   font-variant-numeric: tabular-nums;
 }
 .progress-detail {

@@ -117,7 +117,7 @@ describe('workspace acceptance', () => {
       screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
     ).toBeEnabled();
   });
-  it('releases the covered card when its last menu action disappears', async () => {
+  it('restores card focus when its last menu action disappears', async () => {
     const { user, gateway } = await setup();
     await user.click(screen.getByRole('button', { name: '映射 专注，此刻' }));
     await user.click(
@@ -131,9 +131,6 @@ describe('workspace acceptance', () => {
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
-    expect(
-      screen.getByRole('button', { name: '映射 专注，此刻' }),
-    ).not.toHaveAttribute('inert');
     await waitFor(() => expect(card).toHaveFocus());
   });
 });

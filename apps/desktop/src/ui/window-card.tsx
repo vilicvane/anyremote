@@ -1,4 +1,4 @@
-import * as Dialog from '@radix-ui/react-dialog';
+import * as Popover from '@radix-ui/react-popover';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { Fragment, useRef, useState } from 'react';
 import {
@@ -81,7 +81,6 @@ export function WindowMenu({
   panel,
 }: { entry: WindowEntry } & Actions & {
     panel?: {
-      open: boolean;
       onOpenChange: (open: boolean) => void;
       focusCard: () => void;
     };
@@ -122,7 +121,6 @@ export function WindowMenu({
       ref={triggerRef}
       className="icon-button"
       aria-label={`${entry.application.name} 的窗口菜单`}
-      tabIndex={panel?.open ? -1 : undefined}
       disabled={!panel && pending.has(entry.window.id)}
     >
       <MoreHorizontal size={19} />
@@ -130,61 +128,78 @@ export function WindowMenu({
   );
 
   if (panel) {
-    return (
-      <Dialog.Root
-        modal={false}
-        open={panel.open}
-        onOpenChange={panel.onOpenChange}
+    const renderCommand = (command: WindowCommand) => (
+      <button
+        key={command.id}
+        type="button"
+        disabled={pending.has(entry.window.id)}
+        className={`window-command${command.destructive ? ' danger' : ''}`}
+        onClick={() => {
+          selectedCommand.current = true;
+          panel.onOpenChange(false);
+          command.perform();
+        }}
       >
-        <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>
-        <Dialog.Content
-          className="card-menu-panel"
-          aria-describedby={undefined}
-          onCloseAutoFocus={(event) => {
-            // Commands may disable or remove the trigger while awaiting the host.
-            if (
-              selectedCommand.current ||
-              (!triggerRef.current?.isConnected &&
-                document.activeElement === document.body)
-            ) {
-              event.preventDefault();
-              panel.focusCard();
-            }
-            selectedCommand.current = false;
-          }}
-        >
-          <div className="card-menu-heading">
-            <Dialog.Title>
-              <span className="visually-hidden">
-                {entry.application.name}：
-              </span>
-              {hasDocuments ? '最近修改的文件' : '窗口操作'}
-            </Dialog.Title>
-            <Dialog.Close asChild>
-              <button className="icon-button" aria-label="收起窗口菜单">
-                <X size={17} />
-              </button>
-            </Dialog.Close>
-          </div>
-          <div className="card-menu-items">
-            {commands.map((command, index) => (
-              <button
-                key={command.id}
-                type="button"
-                disabled={pending.has(entry.window.id)}
-                className={`window-command${command.destructive ? ' danger' : ''}${command.destructive && index > 0 ? ' separated' : ''}`}
-                onClick={() => {
-                  selectedCommand.current = true;
-                  panel.onOpenChange(false);
-                  command.perform();
-                }}
+        <WindowCommandLabel command={command} />
+      </button>
+    );
+    return (
+      <>
+        <Popover.Trigger asChild>{trigger}</Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            className="card-menu-panel"
+            side="bottom"
+            align="start"
+            sideOffset={8}
+            collisionPadding={12}
+            hideWhenDetached
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => {
+              // Commands may disable or remove the trigger while awaiting the host.
+              if (
+                selectedCommand.current ||
+                (!triggerRef.current?.isConnected &&
+                  document.activeElement === document.body)
+              ) {
+                event.preventDefault();
+                panel.focusCard();
+              }
+              selectedCommand.current = false;
+            }}
+          >
+            <div className="card-menu-heading">
+              <Popover.Title>
+                <span className="visually-hidden">
+                  {entry.application.name}：
+                </span>
+                {hasDocuments ? '最近修改的文件' : '窗口操作'}
+              </Popover.Title>
+              <Popover.Close asChild>
+                <button className="icon-button" aria-label="收起窗口菜单">
+                  <X size={17} />
+                </button>
+              </Popover.Close>
+            </div>
+            {hasDocuments && (
+              <div className="card-menu-items">
+                {commands
+                  .filter((command) => !command.destructive)
+                  .map(renderCommand)}
+              </div>
+            )}
+            {entry.mapped && (
+              <div
+                className={`card-menu-footer${hasDocuments ? ' separated' : ''}`}
               >
-                <WindowCommandLabel command={command} />
-              </button>
-            ))}
-          </div>
-        </Dialog.Content>
-      </Dialog.Root>
+                {commands
+                  .filter((command) => command.destructive)
+                  .map(renderCommand)}
+              </div>
+            )}
+          </Popover.Content>
+        </Popover.Portal>
+      </>
     );
   }
 
@@ -257,88 +272,92 @@ export function WindowCard({
     indeterminate: '进行中',
   };
   return (
-    <article ref={cardRef} className="window-card" tabIndex={-1}>
-      <button
-        type="button"
-        className="window-open"
-        inert={menuOpen}
-        aria-label={`${entry.mapped ? '聚焦' : '映射'} ${entry.window.title}`}
-        disabled={busy || entry.backend.status !== 'online'}
-        onClick={() =>
-          run(entry.window.id, () => gateway.openWindow(entry.window.id))
-        }
-      >
-        <span className="window-preview" aria-hidden="true">
-          <AppIcon kind={entry.application.kind} />
-        </span>
-        <span className="window-caption">
-          <span className="window-info">
-            <strong title={entry.window.title}>{entry.window.title}</strong>
-            <span title={entry.application.name}>{entry.application.name}</span>
-          </span>
-          {busy ? (
-            <span className="window-status">正在打开…</span>
-          ) : entry.mapped ? (
-            <Check className="mapped-check" size={16} aria-label="已映射" />
-          ) : null}
-        </span>
-      </button>
-      <div className="window-actions">
-        <div inert={menuOpen} aria-hidden={menuOpen || undefined}>
-          {entry.media ? (
-            <div className="card-media">
-              {trackTitle && (
-                <span className="track-title" title={trackTitle}>
-                  {trackTitle}
+    <Popover.Root modal={false} open={menuOpen} onOpenChange={setMenuOpen}>
+      <Popover.Anchor asChild>
+        <article ref={cardRef} className="window-card" tabIndex={-1}>
+          <button
+            type="button"
+            className="window-open"
+            aria-label={`${entry.mapped ? '聚焦' : '映射'} ${entry.window.title}`}
+            disabled={busy || entry.backend.status !== 'online'}
+            onClick={() =>
+              run(entry.window.id, () => gateway.openWindow(entry.window.id))
+            }
+          >
+            <span className="window-preview" aria-hidden="true">
+              <AppIcon kind={entry.application.kind} />
+            </span>
+            <span className="window-caption">
+              <span className="window-info">
+                <strong title={entry.window.title}>{entry.window.title}</strong>
+                <span title={entry.application.name}>
+                  {entry.application.name}
                 </span>
-              )}
-              <MediaControls
-                entry={entry}
-                gateway={gateway}
-                run={run}
-                pending={pending}
-              />
-            </div>
-          ) : null}
-          {progress && (
-            <div
-              className={`window-progress ${progress.state}`}
-              role="progressbar"
-              aria-label={`${entry.window.title}进度`}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={
-                progress.state === 'indeterminate' ? undefined : progress.value
-              }
-              aria-valuetext={
-                progress.state === 'indeterminate'
-                  ? progressState[progress.state]
-                  : `${progressState[progress.state]} ${progress.value}%`
-              }
-            >
-              <span className="progress-detail">
-                {progress.state === 'normal'
-                  ? `${progress.value}%`
-                  : progressState[progress.state]}
               </span>
-              <span className="progress-track">
-                <i style={{ width: `${progress.value}%` }} />
-              </span>
-            </div>
-          )}
-        </div>
-        <WindowMenu
-          entry={entry}
-          gateway={gateway}
-          run={run}
-          pending={pending}
-          panel={{
-            open: menuOpen,
-            onOpenChange: setMenuOpen,
-            focusCard: () => cardRef.current?.focus(),
-          }}
-        />
-      </div>
-    </article>
+              {busy ? (
+                <span className="window-status">正在打开…</span>
+              ) : entry.mapped ? (
+                <Check className="mapped-check" size={16} aria-label="已映射" />
+              ) : null}
+            </span>
+          </button>
+          <div className="window-actions">
+            {entry.media ? (
+              <div className="card-media">
+                {trackTitle && (
+                  <span className="track-title" title={trackTitle}>
+                    {trackTitle}
+                  </span>
+                )}
+                <MediaControls
+                  entry={entry}
+                  gateway={gateway}
+                  run={run}
+                  pending={pending}
+                />
+              </div>
+            ) : null}
+            {progress && (
+              <div
+                className={`window-progress ${progress.state}`}
+                role="progressbar"
+                aria-label={`${entry.window.title}进度`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={
+                  progress.state === 'indeterminate'
+                    ? undefined
+                    : progress.value
+                }
+                aria-valuetext={
+                  progress.state === 'indeterminate'
+                    ? progressState[progress.state]
+                    : `${progressState[progress.state]} ${progress.value}%`
+                }
+              >
+                <span className="progress-detail">
+                  {progress.state === 'normal'
+                    ? `${progress.value}%`
+                    : progressState[progress.state]}
+                </span>
+                <span className="progress-track">
+                  <i style={{ width: `${progress.value}%` }} />
+                </span>
+              </div>
+            )}
+            <WindowMenu
+              entry={entry}
+              gateway={gateway}
+              run={run}
+              pending={pending}
+              panel={{
+                onOpenChange: setMenuOpen,
+                focusCard: () => cardRef.current?.focus(),
+              }}
+            />
+          </div>
+        </article>
+      </Popover.Anchor>
+    </Popover.Root>
   );
 }
