@@ -29,12 +29,12 @@
   #ar-window-grid .ar-demo { margin-left: auto; color: var(--ar-muted); font-size: 11px; }
   #ar-window-grid h1 { margin: 0 0 15px; color: var(--ar-muted); font-size: 12px; font-weight: 400; }
   #ar-window-grid .ar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 22px; }
-  #ar-window-grid .ar-card { --ar-card-line: var(--ar-line); --ar-card-heading: var(--ar-surface); position: relative; min-width: 0; border: 1px solid var(--ar-card-line); border-radius: 12px; background: var(--ar-surface); }
+  #ar-window-grid .ar-card { --ar-card-line: var(--ar-line); --ar-card-heading: var(--ar-surface); position: relative; min-width: 0; border: 1px solid var(--ar-card-line); border-radius: 12px; background: var(--ar-surface); transition: box-shadow 120ms ease; }
   #ar-window-grid .ar-card[data-mapped] { --ar-card-line: var(--ar-mapped-line); --ar-card-heading: var(--ar-mapped-surface); }
+  #ar-window-grid .ar-card:has(.ar-identity:hover, .ar-open:hover):not([data-presented]) { box-shadow: 0 3px 12px var(--ar-shadow); }
   #ar-window-grid .ar-card[data-presented] { z-index: 5; box-shadow: 0 8px 26px var(--ar-shadow); }
   #ar-window-grid .ar-card-header { position: relative; z-index: 2; display: flex; align-items: center; gap: 4px; height: 54px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--ar-line); border-radius: 11px 11px 0 0; background: var(--ar-card-heading); }
   #ar-window-grid .ar-identity { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; align-self: stretch; padding: 7px 6px; text-align: left; border-radius: 9px; }
-  #ar-window-grid .ar-identity:hover { background: color-mix(in srgb, var(--ar-text), transparent 96%); }
   #ar-window-grid .ar-app-icon { display: grid; place-items: center; flex-shrink: 0; width: 29px; height: 29px; border-radius: 8px; background: color-mix(in srgb, var(--ar-app-color), var(--ar-card-heading) 92%); color: var(--ar-app-color); }
   #ar-window-grid .ar-app-icon svg { width: 17px; height: 17px; }
   #ar-window-grid .ar-identity-text { display: block; min-width: 0; flex: 1; }
@@ -43,15 +43,14 @@
   #ar-window-grid .ar-app-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #ar-window-grid .ar-icon-button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 8px; color: var(--ar-muted); }
   #ar-window-grid .ar-icon-button svg { width: 17px; height: 17px; }
-  #ar-window-grid .ar-icon-button:hover { background: var(--ar-hover); color: var(--ar-text); }
   #ar-window-grid .ar-more[aria-expanded="true"] { background: var(--ar-hover); color: var(--ar-text); }
+  #ar-window-grid .ar-icon-button:hover { background: color-mix(in srgb, var(--ar-text), transparent 92%); color: var(--ar-text); }
   #ar-window-grid .ar-more span { display: inline-flex; }
   #ar-window-grid .ar-more[aria-expanded="false"] .ar-collapse-icon, #ar-window-grid .ar-more[aria-expanded="true"] .ar-expand-icon { display: none; }
   #ar-window-grid .ar-body { position: relative; }
   #ar-window-grid .ar-preview { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 0 0 11px 11px; overflow: hidden; background: linear-gradient(145deg, color-mix(in srgb, var(--ar-preview), var(--ar-bg) 45%), var(--ar-preview)); }
   #ar-window-grid .ar-open { position: absolute; inset: 0; display: grid; place-items: center; width: 100%; height: 100%; border-radius: inherit; }
   #ar-window-grid .ar-preview-icon { color: var(--ar-app-color); opacity: .65; }
-  #ar-window-grid .ar-open:hover .ar-preview-icon { opacity: .85; }
   #ar-window-grid .ar-preview-icon svg { width: 40px !important; height: 40px !important; stroke-width: 1.4; }
   #ar-window-grid .ar-progress { position: absolute; z-index: 3; bottom: -1px; left: 0; right: 0; height: 2px; background: color-mix(in srgb, var(--ar-focus), transparent 87%); pointer-events: none; }
   #ar-window-grid .ar-progress span { display: block; height: 100%; width: 64%; background: light-dark(#8899b8, #92a3c5); }
@@ -61,6 +60,7 @@
   #ar-window-grid .ar-media-buttons { display: flex; align-items: center; gap: 10px; }
   #ar-window-grid .ar-media button { pointer-events: auto; border-radius: 50%; }
   #ar-window-grid .ar-media .ar-play { color: var(--ar-text); background: var(--ar-surface); box-shadow: 0 1px 3px var(--ar-shadow); }
+  #ar-window-grid .ar-media .ar-play:hover { background: color-mix(in srgb, var(--ar-text) 8%, var(--ar-surface)); }
   #ar-window-grid .ar-panel { position: absolute; top: 0; left: -1px; right: -1px; z-index: 1; background: var(--ar-surface); border: 1px solid var(--ar-card-line); border-top: 0; border-radius: 0 0 12px 12px; clip-path: inset(0 round 0 0 12px 12px); box-shadow: 0 12px 22px -10px var(--ar-shadow); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding-block: 8px; }
   #ar-window-grid .ar-panel[inert] { pointer-events: none; }
   #ar-window-grid .ar-panel-content { padding-bottom: 8px; }
@@ -83,6 +83,9 @@
   @media (hover: none) {
     #ar-window-grid .ar-icon-button { width: 44px; height: 44px; }
     #ar-window-grid .ar-command { min-height: 44px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #ar-window-grid .ar-card { transition: none; }
   }
 </style>
 <main id="ar-window-grid" aria-label="AnyRemote 窗口入口">
