@@ -27,7 +27,8 @@ use windows::{
 };
 
 struct Event(HANDLE);
-// Kernel event handles can be waited/signalled from any thread.
+// Kernel synchronization handles can be held/waited from any thread. Mutex
+// ownership itself is released only by the thread whose wait acquired it.
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 impl Drop for Event {
@@ -38,6 +39,57 @@ impl Drop for Event {
     }
 }
 static WORKERS: Mutex<BTreeMap<u64, Arc<Event>>> = Mutex::new(BTreeMap::new());
+
+// Only the elevated lab controller creates this protected, initially owned
+// mutex. Its owner thread releases it during normal cleanup; process/thread
+// failure makes it abandoned. Both are kernel events, with no heartbeat timer.
+fn controller_lifetime() -> Result<Option<Event>> {
+    let handle = unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+            false,
+            w!("Global\\AnyRemoteLab-RdsControllerLifetime-v11"),
+        )
+    };
+    let handle = match handle {
+        Ok(handle) => Event(handle),
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    match unsafe { WaitForSingleObject(handle.0, 0) } {
+        WAIT_TIMEOUT => Ok(Some(handle)),
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            unsafe { ReleaseMutex(handle.0)? };
+            Err(E_ABORT.into())
+        }
+        WAIT_FAILED => Err(Error::from_thread()),
+        _ => Err(E_UNEXPECTED.into()),
+    }
+}
+
+fn connection_wait_limit(interactive: bool, controlled: bool) -> u32 {
+    if controlled {
+        INFINITE
+    } else if interactive {
+        3_600_000
+    } else {
+        30_000
+    }
+}
+
+fn controller_ended(wait: WAIT_EVENT, index: usize, controller: &Event) -> Result<bool> {
+    if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + index as u32)
+        || wait == WAIT_EVENT(WAIT_ABANDONED.0 + index as u32)
+    {
+        // A successful/abandoned wait transfers ownership to this worker.
+        unsafe { ReleaseMutex(controller.0)? };
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
 
 // SCM's Running status can precede the protocol manager's own START callback.
 // Scope readiness to this manager instance, so a previous service generation
@@ -323,6 +375,17 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                     } else {
                         None
                     };
+                    let lifetime = if demo_stop.is_some() {
+                        controller_lifetime()?
+                    } else {
+                        None
+                    };
+                    log_event(
+                        "Lab.Connection.ControllerLifetime",
+                        id,
+                        None,
+                        Some(i64::from(lifetime.is_some())),
+                    );
                     OBJECTS.fetch_add(1, Ordering::SeqCst);
                     let connection: IWRdsProtocolConnection = Connection {
                         id,
@@ -390,16 +453,33 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                         if let Some(event) = &demo_stop {
                             handles.push(event.0);
                         }
-                        // A lab safety deadline, not a rendering/input timer.
-                        let deadline = if demo_stop.is_some() {
-                            3_600_000
-                        } else {
-                            30_000
-                        };
+                        let controller_index = handles.len();
+                        if let Some(controller) = &lifetime {
+                            handles.push(controller.0);
+                        }
+                        // Existing bounded probes keep their safety deadline.
+                        // The explicitly opted-in controller owns session life.
+                        let deadline =
+                            connection_wait_limit(demo_stop.is_some(), lifetime.is_some());
+                        log_event(
+                            "Lab.Connection.WaitMilliseconds",
+                            id,
+                            None,
+                            Some(deadline as i64),
+                        );
                         let wait = unsafe { WaitForMultipleObjects(&handles, false, deadline) };
                         log_event("Lab.Connection.WaitResult", id, None, Some(wait.0 as i64));
+                        if let Some(controller) = &lifetime {
+                            let ended = controller_ended(wait, controller_index, controller)?;
+                            log_event(
+                                "Lab.Connection.ControllerEnded",
+                                id,
+                                None,
+                                Some(i64::from(ended)),
+                            );
+                        }
                     }
-                    // A bounded diagnostic must not leave a connection behind.
+                    // Every stop, closure, owner loss, or deadline ends the connection.
                     if unsafe { WaitForSingleObject(closed.0, 0) } != WAIT_OBJECT_0 {
                         let r = unsafe { callback.BrokenConnection(0, 0) };
                         log_event(
@@ -1028,6 +1108,65 @@ impl IWRdsWddmIddProps1_Impl for Connection_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn controller_lifetime_uses_events_without_changing_bounded_probes() {
+        assert_eq!(connection_wait_limit(false, false), 30_000);
+        assert_eq!(connection_wait_limit(true, false), 3_600_000);
+        assert_eq!(connection_wait_limit(true, true), INFINITE);
+    }
+
+    fn check_controller_owner_exit(abandon: bool) {
+        let release = Arc::new(Event(
+            unsafe { CreateEventW(None, true, false, None) }.unwrap(),
+        ));
+        let worker_release = release.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let mutex = Arc::new(Event(unsafe { CreateMutexW(None, true, None) }.unwrap()));
+            tx.send(mutex.clone()).unwrap();
+            // Only a failure bound for this test, never session pacing.
+            assert_eq!(
+                unsafe { WaitForSingleObject(worker_release.0, 3000) },
+                WAIT_OBJECT_0
+            );
+            if !abandon {
+                unsafe { ReleaseMutex(mutex.0) }.unwrap();
+            }
+        });
+        let mutex = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        let stop = Event(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        let handles = [stop.0, mutex.0];
+        assert_eq!(
+            unsafe { WaitForMultipleObjects(&handles, false, 0) },
+            WAIT_TIMEOUT
+        );
+        unsafe { SetEvent(release.0) }.unwrap();
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, 3000) };
+        assert_eq!(
+            wait,
+            WAIT_EVENT(if abandon {
+                WAIT_ABANDONED.0 + 1
+            } else {
+                WAIT_OBJECT_0.0 + 1
+            })
+        );
+        assert!(controller_ended(wait, 1, &mutex).unwrap());
+        worker.join().unwrap();
+        // The provider released the acquired lease even for abandoned owners.
+        assert_eq!(unsafe { WaitForSingleObject(mutex.0, 0) }, WAIT_OBJECT_0);
+        unsafe { ReleaseMutex(mutex.0) }.unwrap();
+    }
+
+    #[test]
+    fn released_controller_mutex_ends_the_connection_wait() {
+        check_controller_owner_exit(false);
+    }
+
+    #[test]
+    fn abandoned_controller_mutex_ends_the_connection_wait() {
+        check_controller_owner_exit(true);
+    }
+
     #[test]
     fn service_readiness_and_cancellation_are_scoped_to_one_manager() {
         let ready = ServiceReady::new().unwrap();

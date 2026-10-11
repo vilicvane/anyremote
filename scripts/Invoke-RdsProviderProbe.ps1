@@ -14,7 +14,8 @@ param(
     [switch] $LabConnectionSequence,
     [switch] $LabSessionHandoff,
     [switch] $LabAuthenticate,
-    [switch] $LabInteractiveDemo
+    [switch] $LabInteractiveDemo,
+    [switch] $LabControllerLifetime
 )
 
 # This script is prepared for a separately confirmed experiment. It does not
@@ -28,7 +29,9 @@ param(
 # The default probe creates no connections or sessions. LabConnectionSequence
 # additionally permits one lab connection with the feature DLL. LabAuthenticate
 # permits the protected test account credential; LabInteractiveDemo waits for an
-# explicit stop event, with a one-hour safety deadline. No driver is installed here.
+# explicit stop event, with a one-hour safety deadline. LabControllerLifetime
+# explicitly replaces that deadline with the guest controller's lifetime.
+# No driver is installed here.
 # WTSCreateListener is specifically for RDP; it is intentionally not used here.
 # References:
 # https://learn.microsoft.com/windows/win32/termserv/registering-the-custom-protocol
@@ -749,17 +752,75 @@ $connectionDone = [IntPtr]::Zero
 $displayReady = [IntPtr]::Zero
 $authentication = [IntPtr]::Zero
 $demoStop = [IntPtr]::Zero
+$controllerLease = $null
 $handoffAttempted = $false
 $originalSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($LabSessionHandoff -and (-not $LabConnectionSequence -or $env:COMPUTERNAME -cne 'ANYREMOTE-LAB')) { throw 'Handoff requires the fixed VM connection experiment' }
 if ($LabAuthenticate -and (-not $LabConnectionSequence -or $LabSessionHandoff -or $env:COMPUTERNAME -cne 'ANYREMOTE-LAB')) { throw 'Authentication requires the fixed VM connection experiment without manual handoff' }
 if ($LabInteractiveDemo -and -not $LabAuthenticate) {throw 'Interactive demo requires lab authentication'}
+if ($LabControllerLifetime -and -not $LabInteractiveDemo) {throw 'Controller lifetime requires an interactive lab demo'}
+try {
 if ($LabConnectionSequence) {
     Assert-LabServiceScope
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Threading;
+public sealed class AnyRemoteControllerLifetime : IDisposable {
+    [StructLayout(LayoutKind.Sequential)] struct SA {public int Length;public IntPtr Descriptor;public int Inherit;}
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s,uint r,out IntPtr p,out uint n);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateMutexW(ref SA sa,bool owned,string name);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReleaseMutex(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    readonly ManualResetEvent ready=new ManualResetEvent(false);
+    readonly ManualResetEvent release=new ManualResetEvent(false);
+    readonly Thread owner;
+    Exception failure;
+    bool disposed;
+    public uint OwnerThreadId {get;private set;}
+    public AnyRemoteControllerLifetime() {
+        // A dedicated native thread owns the mutex: PowerShell pipeline thread
+        // reuse must not accidentally release or abandon the controller lease.
+        owner=new Thread(Run);owner.IsBackground=true;owner.Name="AnyRemote session controller lifetime";owner.Start();
+        if(!ready.WaitOne(5000)){
+            release.Set();
+            if(owner.Join(5000)){ready.Dispose();release.Dispose();}
+            throw new TimeoutException("Controller owner thread did not initialize");
+        }
+        if(failure!=null){Dispose();throw new InvalidOperationException("Controller lifetime creation failed",failure);}
+    }
+    void Run() {
+        IntPtr descriptor=IntPtr.Zero,mutex=IntPtr.Zero;
+        bool owned=false;
+        try {
+            uint bytes;
+            if(!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;NS)",1,out descriptor,out bytes))throw new Win32Exception();
+            var sa=new SA{Length=Marshal.SizeOf(typeof(SA)),Descriptor=descriptor};
+            mutex=CreateMutexW(ref sa,true,"Global\\AnyRemoteLab-RdsControllerLifetime-v11");
+            int error=Marshal.GetLastWin32Error();
+            if(mutex==IntPtr.Zero)throw new Win32Exception(error);
+            if(error==183)throw new InvalidOperationException("Controller lifetime mutex already exists");
+            owned=true;OwnerThreadId=GetCurrentThreadId();ready.Set();release.WaitOne();
+        }catch(Exception error){failure=error;}
+        finally{
+            if(owned&&!ReleaseMutex(mutex))failure=new Win32Exception(Marshal.GetLastWin32Error(),"Release controller lifetime");
+            if(mutex!=IntPtr.Zero)CloseHandle(mutex);
+            if(descriptor!=IntPtr.Zero)LocalFree(descriptor);
+            ready.Set();
+        }
+    }
+    public void Dispose() {
+        if(disposed)return;
+        release.Set();
+        if(!owner.Join(5000))throw new TimeoutException("Controller owner thread did not stop; lifetime retained");
+        disposed=true;
+        ready.Dispose();release.Dispose();
+        if(failure!=null)throw new InvalidOperationException("Controller lifetime failure",failure);
+    }
+}
 public static class AnyRemoteConnectionEvents {
     [StructLayout(LayoutKind.Sequential)] struct SA {public int Length;public IntPtr Descriptor;public int Inherit;}
     [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s,uint r,out IntPtr p,out uint n);
@@ -776,13 +837,27 @@ public static class AnyRemoteConnectionEvents {
 }
 '@
     $connectionDone = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsDone-v10',$true,$false)
-    try { $connectionTrigger = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsConnect-v10',$false,$false) }
-    catch { [void][AnyRemoteConnectionEvents]::CloseHandle($connectionDone); throw }
+    $connectionTrigger = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsConnect-v10',$false,$false)
     if ($LabSessionHandoff) { $displayReady = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsDisplayReady-v11',$true,$false) }
     if ($LabAuthenticate) { $authentication = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsAuthenticate-v11',$true,$true) }
     if ($LabInteractiveDemo) { $demoStop = [AnyRemoteConnectionEvents]::Create('Global\AnyRemoteLab-RdsDemoStop-v11',$true,$false) }
+    if ($LabControllerLifetime) {
+        $controllerLease = [AnyRemoteControllerLifetime]::new()
+        $controller = [Diagnostics.Process]::GetCurrentProcess()
+        $lifetime = @{
+            mode = 'controller'; expires_utc = $null; maximum_seconds = $null
+            owner_pid = $controller.Id; owner_start_ticks = $controller.StartTime.ToUniversalTime().Ticks
+            owner_thread_id = $controllerLease.OwnerThreadId
+            mutex = 'Global\AnyRemoteLab-RdsControllerLifetime-v11'; created_utc = [DateTimeOffset]::UtcNow.ToString('o')
+            stop_event = 'Global\AnyRemoteLab-RdsDemoStop-v11'; task_execution_limit = 'PT0S'
+        }
+        $controller.Dispose()
+        $script:Manifest['controller_lifetime'] = $lifetime
+        Save-Manifest
+        Write-Json (Join-Path $out 'controller-lifetime.json') $lifetime
+        Write-Evidence 'controller_lifetime_started' $lifetime
+    }
 }
-try {
     if ($PSCmdlet.ParameterSetName -eq 'Probe') {
         $registerProbe = {
             foreach ($path in @($script:ClsidKey, $script:ListenerKey)) {
@@ -836,7 +911,8 @@ try {
                 if (-not [AnyRemoteConnectionEvents]::WTSConnectSessionW($originalSession,$remoteSession,'',$true)) {throw [ComponentModel.Win32Exception]::new()}
                 Write-Evidence 'handoff_complete' @{source=$originalSession;target=$remoteSession;console=[AnyRemoteRdsProbeNative]::WTSGetActiveConsoleSessionId();sessions=@([AnyRemoteRdsProbeNative]::Sessions())}
             }
-            $waitResult = [AnyRemoteConnectionEvents]::WaitForSingleObject($connectionDone,$(if($LabInteractiveDemo){3615000}else{45000}))
+            $waitLimit = if($LabControllerLifetime){[uint32]::MaxValue}elseif($LabInteractiveDemo){3615000}else{45000}
+            $waitResult = [AnyRemoteConnectionEvents]::WaitForSingleObject($connectionDone,$waitLimit)
             Write-Evidence 'connection_probe_wait' @{ result = $waitResult; completion_observed = ($waitResult -eq 0) }
         } else {
             $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -848,6 +924,10 @@ try {
     $failure = $_.Exception.ToString()
     Write-Evidence 'probe_error' @{ error = $failure }
 } finally {
+    if ($controllerLease) {
+        try { $controllerLease.Dispose(); Write-Evidence 'controller_lifetime_released' @{owner_pid=$PID} }
+        catch { $cleanupErrors += $_.Exception.ToString() }
+    }
     if ($handoffAttempted) {
         try {
             $console = [AnyRemoteRdsProbeNative]::WTSGetActiveConsoleSessionId()

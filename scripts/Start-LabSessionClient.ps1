@@ -4,6 +4,7 @@ param(
     [ValidateRange(100,500)][int]$ContentScalePercent,
     [switch]$ValidationProbe,
     [switch]$SessionOnly,
+    [switch]$ControllerLifetime,
     [string]$ClientPath,
     [string]$ProviderPath,
     [ValidatePattern('^[a-zA-Z0-9 .-]+$')][string]$WindowTitle = 'AnyRemote - Remote Session'
@@ -25,6 +26,7 @@ if($lab.PSObject.Properties.Name -contains 'provider_binary'){$provider=$lab.pro
 if($ProviderPath){$provider=(Resolve-Path -LiteralPath $ProviderPath).Path}
 $token=$lab.token_file
 if($SessionOnly -and $ValidationProbe){throw 'SessionOnly and ValidationProbe are mutually exclusive'}
+if($ControllerLifetime -and -not $SessionOnly){throw 'ControllerLifetime is an explicit SessionOnly option'}
 $dependencies=if($SessionOnly){@($provider)}else{@($client,$provider,$token)}
 foreach($file in $dependencies){if(-not (Test-Path -LiteralPath $file)){throw "Missing lab dependency: $file"}}
 if(-not $SessionOnly -and (Get-Process anyremote-app-client -ErrorAction SilentlyContinue)){throw 'Close the existing lab client first'}
@@ -79,24 +81,34 @@ try{
  $service=New-Object -ComObject Schedule.Service;$service.Connect();$folder=$service.GetFolder('\AnyRemoteLab')
  $definition=$service.NewTask(0)
  $definition.Principal.UserId=$sid;$definition.Principal.LogonType=3;$definition.Principal.RunLevel=1
- $definition.Settings.Enabled=$true;$definition.Settings.AllowDemandStart=$true;$definition.Settings.ExecutionTimeLimit='PT70M'
+ $definition.Settings.Enabled=$true;$definition.Settings.AllowDemandStart=$true;$definition.Settings.ExecutionTimeLimit=if('__CONTROLLER_LIFETIME__'-eq'True'){'PT0S'}else{'PT70M'}
  $definition.Settings.DisallowStartIfOnBatteries=$false;$definition.Settings.StopIfGoingOnBatteries=$false
  $action=$definition.Actions.Create(0);$action.Path='C:\AnyRemoteLab\pwsh\pwsh.exe';$action.WorkingDirectory='C:\AnyRemoteLab'
  $action.Arguments='-NoProfile -WindowStyle Hidden -File '+$root+'\__SEQUENCE__ -ExpectedDllSha256 __SHA__ -RunName '+$run+' -Authenticate -InteractiveDemo'
+ if('__CONTROLLER_LIFETIME__'-eq'True'){$action.Arguments+=' -ControllerLifetime'}
  $task=$folder.RegisterTaskDefinition($run,$definition,0x12,$sid,$null,3)
  # Multiple logons of the same account must not launch the runner in an older
  # disconnected session. Bind it to the APP session already checked above.
  $null=$task.RunEx($null,4,$app.SessionId,$null)
  if([SessionReady]::WaitForSingleObject($ready,30000) -ne 0){throw 'Remote session did not report logon within deadline; inspect owned runner'}
  if([SessionReady]::WTSGetActiveConsoleSessionId() -eq $app.SessionId){throw 'APP session is still on the console'}
- @{run=$run;app_pid=$app.Id;app_hwnd=$fixture.main_hwnd;session_id=$app.SessionId;console_session_id=[SessionReady]::WTSGetActiveConsoleSessionId();task=$run;ready=$true}|ConvertTo-Json -Compress
+ $lifetime=if('__CONTROLLER_LIFETIME__'-eq'True'){
+  $value=Get-Content -LiteralPath ('C:\AnyRemoteLab\artifacts\'+$run+'\controller-lifetime.json') -Raw|ConvertFrom-Json
+  $owner=Get-Process -Id $value.owner_pid
+  try{
+   if($value.mode-cne'controller'-or$null-ne$value.expires_utc-or$owner.StartTime.ToUniversalTime().Ticks-ne$value.owner_start_ticks-or$owner.Path-ine'C:\AnyRemoteLab\pwsh\pwsh.exe'-or$owner.SessionId-ne$app.SessionId){throw 'Controller lifetime owner identity differs'}
+   if($task.Definition.Settings.ExecutionTimeLimit-ne'PT0S'){throw 'Controller task still has an execution deadline'}
+  }finally{$owner.Dispose()}
+  $value
+ }else{@{mode='bounded';maximum_seconds=3600;expires_not_after_utc=[DateTimeOffset]::UtcNow.AddHours(1).ToString('o');task_execution_limit='PT70M'}}
+ @{run=$run;app_pid=$app.Id;app_hwnd=$fixture.main_hwnd;session_id=$app.SessionId;console_session_id=[SessionReady]::WTSGetActiveConsoleSessionId();task=$run;ready=$true;lifetime=$lifetime}|ConvertTo-Json -Depth 8 -Compress
 }finally{[void][SessionReady]::CloseHandle($ready)}
 '@
-$guest=$guest.Replace('__RUN__',$run).Replace('__FILES__',($files|ConvertTo-Json -Depth 5 -Compress).Replace("'","''")).Replace('__SEQUENCE__',$files[2].leaf).Replace('__SHA__',$files[0].hash).Replace('__SESSION_ONLY__',[string][bool]$SessionOnly)
+$guest=$guest.Replace('__RUN__',$run).Replace('__FILES__',($files|ConvertTo-Json -Depth 5 -Compress).Replace("'","''")).Replace('__SEQUENCE__',$files[2].leaf).Replace('__SHA__',$files[0].hash).Replace('__SESSION_ONLY__',[string][bool]$SessionOnly).Replace('__CONTROLLER_LIFETIME__',[string][bool]$ControllerLifetime)
 $launchFile=Join-Path $out 'launch.json'
 # Persist the destination before dispatch: a lost response must still be
 # restored against the same VM by a later process.
-@{run=$run;lab_config=$env:ANYREMOTE_LAB_CONFIG}|ConvertTo-Json|Set-Content $launchFile
+@{run=$run;lab_config=$env:ANYREMOTE_LAB_CONFIG;controller_lifetime=[bool]$ControllerLifetime}|ConvertTo-Json|Set-Content $launchFile
 $started=$false
 try{
     $started=$true # The guest task can start even if its response is lost.
@@ -104,7 +116,7 @@ try{
     $remoteInfo=$remote.output | ConvertFrom-Json
     if(-not $remoteInfo.ready){throw 'Remote readiness was not verified'}
     if($SessionOnly){
-        $record=@{run=$run;out=$out;remote=$remoteInfo;session_only=$true;provider_sha256=$files[0].hash;lab_config=$env:ANYREMOTE_LAB_CONFIG}
+        $record=@{run=$run;out=$out;remote=$remoteInfo;session_only=$true;controller_lifetime=[bool]$ControllerLifetime;provider_sha256=$files[0].hash;lab_config=$env:ANYREMOTE_LAB_CONFIG}
         $record|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $launchFile
         $record|ConvertTo-Json -Depth 8
         return # The caller must stop this run in its finally block.

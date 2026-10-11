@@ -1,10 +1,11 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ExpectedDllSha256,[Parameter(Mandatory)][string]$RunName,[switch]$SessionHandoff,[switch]$Authenticate,[switch]$InteractiveDemo)
+param([Parameter(Mandatory)][string]$ExpectedDllSha256,[Parameter(Mandatory)][string]$RunName,[switch]$SessionHandoff,[switch]$Authenticate,[switch]$InteractiveDemo,[switch]$ControllerLifetime)
 $ErrorActionPreference='Stop'
 if($env:COMPUTERNAME -cne 'ANYREMOTE-LAB' -or $RunName -notmatch '^connection-v10-[a-z0-9-]+$'){throw 'Dedicated lab invocation only'}
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if(-not [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Elevated guest task required'}
+if($ControllerLifetime -and -not $InteractiveDemo){throw 'Controller lifetime requires the interactive demo'}
 $root='C:\AnyRemoteLab'
 $source="$root\scripts\anyremote_rds_provider-v10.dll"
 $target="$root\target\debug\anyremote_rds_provider.dll"
@@ -72,7 +73,7 @@ try {
     $rdp.SetValue('fEnableWinStation',0,[Microsoft.Win32.RegistryValueKind]::DWord)
     $global.SetValue('fDenyTSConnections',0,[Microsoft.Win32.RegistryValueKind]::DWord)
     $rdp.Flush();$global.Flush()
-    & "$root\scripts\Invoke-RdsProviderProbe-v11.ps1" -OutDirectory $out -ExpectedDllSha256 $ExpectedDllSha256 -UserConfirmedSequence -AllowTermServiceRestart -LabSuppressUmRdpServiceRestart -LabConnectionSequence -LabSessionHandoff:$SessionHandoff -LabAuthenticate:$Authenticate -LabInteractiveDemo:$InteractiveDemo
+    & "$root\scripts\Invoke-RdsProviderProbe-v11.ps1" -OutDirectory $out -ExpectedDllSha256 $ExpectedDllSha256 -UserConfirmedSequence -AllowTermServiceRestart -LabSuppressUmRdpServiceRestart -LabConnectionSequence -LabSessionHandoff:$SessionHandoff -LabAuthenticate:$Authenticate -LabInteractiveDemo:$InteractiveDemo -LabControllerLifetime:$ControllerLifetime
     $result.success=$true
 } catch { $result.error=$_.Exception.ToString() }
 finally {
