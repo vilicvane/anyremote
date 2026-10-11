@@ -1,0 +1,423 @@
+<style>
+  #ar-window-grid {
+    --ar-bg: light-dark(#f8f9fb, #191b20);
+    --ar-surface: light-dark(#fff, #262931);
+    --ar-preview: light-dark(#edf0f5, #242830);
+    --ar-text: light-dark(#282d38, #e5e8ee);
+    --ar-muted: light-dark(#737c8a, #a2aaba);
+    --ar-line: light-dark(#e0e4eb, #3b404b);
+    --ar-hover: light-dark(#f0f2f7, #363c49);
+    --ar-focus: light-dark(#7779ad, #afb5ff);
+    --ar-shadow: light-dark(#27324b20, #00000065);
+    position: relative;
+    isolation: isolate;
+    padding: 28px clamp(18px, 3%, 28px) 32px;
+    border-radius: 12px;
+    background: var(--ar-bg);
+    color: var(--ar-text);
+    font: 14px/1.45 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  }
+  #ar-window-grid * { box-sizing: border-box; }
+  #ar-window-grid [hidden] { display: none !important; }
+  #ar-window-grid button { padding: 0; border: 0; background: none; color: inherit; font: inherit; -webkit-tap-highlight-color: transparent; }
+  #ar-window-grid button:focus-visible { outline: 2px solid var(--ar-focus); outline-offset: -3px; }
+  #ar-window-grid .ar-brand { display: flex; align-items: center; gap: 9px; margin-bottom: 29px; padding-right: 85px; }
+  #ar-window-grid .ar-mark { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: #6366db; color: #fff; font-size: 16px; font-weight: 600; }
+  #ar-window-grid .ar-brand-name { font-size: 17px; font-weight: 600; letter-spacing: -.4px; }
+  #ar-window-grid .ar-demo { margin-left: auto; color: var(--ar-muted); font-size: 11px; }
+  #ar-window-grid h1 { margin: 0 0 15px; color: var(--ar-muted); font-size: 12px; font-weight: 400; }
+  #ar-window-grid .ar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 22px; }
+  #ar-window-grid .ar-card { position: relative; min-width: 0; border: 1px solid var(--ar-line); border-radius: 12px; background: var(--ar-surface); }
+  #ar-window-grid .ar-card:is(:hover, :focus-within) { border-color: color-mix(in srgb, var(--ar-focus), var(--ar-line) 60%); }
+  #ar-window-grid .ar-card[data-presented] { z-index: 5; border-color: var(--ar-focus); box-shadow: 0 8px 26px var(--ar-shadow); }
+  #ar-window-grid .ar-card-header { position: relative; z-index: 2; display: flex; align-items: center; gap: 4px; height: 54px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--ar-line); border-radius: 11px 11px 0 0; background: var(--ar-surface); }
+  #ar-window-grid .ar-identity { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; align-self: stretch; padding: 7px 6px; text-align: left; border-radius: 9px; }
+  #ar-window-grid .ar-app-icon { display: grid; place-items: center; flex-shrink: 0; width: 29px; height: 29px; border-radius: 8px; background: color-mix(in srgb, var(--ar-app-color), var(--ar-surface) 92%); color: var(--ar-app-color); }
+  #ar-window-grid .ar-app-icon svg { width: 17px; height: 17px; }
+  #ar-window-grid .ar-identity-text { display: block; min-width: 0; flex: 1; }
+  #ar-window-grid .ar-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; line-height: 19px; }
+  #ar-window-grid .ar-subtitle { display: flex; align-items: center; gap: 5px; margin-top: 1px; color: var(--ar-muted); font-size: 11px; line-height: 16px; }
+  #ar-window-grid .ar-app-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ar-window-grid .ar-mapped { display: inline-flex; flex-shrink: 0; color: var(--ar-focus); }
+  #ar-window-grid .ar-mapped svg { width: 12px; height: 12px; }
+  #ar-window-grid .ar-icon-button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 8px; color: var(--ar-muted); }
+  #ar-window-grid .ar-icon-button svg { width: 17px; height: 17px; }
+  #ar-window-grid .ar-icon-button:hover { background: var(--ar-hover); color: var(--ar-text); }
+  #ar-window-grid .ar-more[aria-expanded="true"] { background: var(--ar-hover); color: var(--ar-text); }
+  #ar-window-grid .ar-more span { display: inline-flex; }
+  #ar-window-grid .ar-more[aria-expanded="false"] .ar-collapse-icon, #ar-window-grid .ar-more[aria-expanded="true"] .ar-expand-icon { display: none; }
+  #ar-window-grid .ar-body { position: relative; }
+  #ar-window-grid .ar-preview { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 0 0 11px 11px; overflow: hidden; background: linear-gradient(145deg, color-mix(in srgb, var(--ar-preview), var(--ar-bg) 45%), var(--ar-preview)); }
+  #ar-window-grid .ar-open { position: absolute; inset: 0; display: grid; place-items: center; width: 100%; height: 100%; border-radius: inherit; }
+  #ar-window-grid .ar-preview-icon { color: var(--ar-app-color); opacity: .65; }
+  #ar-window-grid .ar-preview-icon svg { width: 40px !important; height: 40px !important; stroke-width: 1.4; }
+  #ar-window-grid .ar-progress { position: absolute; z-index: 3; bottom: -1px; left: 0; right: 0; height: 2px; background: color-mix(in srgb, var(--ar-focus), transparent 87%); pointer-events: none; }
+  #ar-window-grid .ar-progress span { display: block; height: 100%; width: 64%; background: light-dark(#8899b8, #92a3c5); }
+  #ar-window-grid .ar-media { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  #ar-window-grid .ar-preview .ar-media { position: absolute; inset: auto 0 0; padding: 35px 10px 13px; background: linear-gradient(transparent, color-mix(in srgb, var(--ar-preview), transparent 5%) 45%); pointer-events: none; }
+  #ar-window-grid .ar-media-title { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+  #ar-window-grid .ar-media-buttons { display: flex; align-items: center; gap: 10px; }
+  #ar-window-grid .ar-media button { pointer-events: auto; border-radius: 50%; }
+  #ar-window-grid .ar-media .ar-play { color: var(--ar-text); background: var(--ar-surface); box-shadow: 0 1px 3px var(--ar-shadow); }
+  #ar-window-grid .ar-panel { position: absolute; top: 0; left: -1px; right: -1px; z-index: 1; background: var(--ar-surface); border: 1px solid var(--ar-focus); border-top: 0; border-radius: 0 0 12px 12px; clip-path: inset(0 round 0 0 12px 12px); box-shadow: 0 12px 22px -10px var(--ar-shadow); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding-block: 8px; }
+  #ar-window-grid .ar-panel[inert] { pointer-events: none; }
+  #ar-window-grid .ar-panel-content { padding-bottom: 8px; }
+  #ar-window-grid .ar-list-label { padding: 10px 13px 6px; color: var(--ar-muted); font-size: 11px; line-height: 16px; }
+  #ar-window-grid .ar-file-list { padding: 0 5px; }
+  #ar-window-grid .ar-command { display: flex; align-items: center; gap: 9px; width: 100%; padding: 5px 8px; border-radius: 6px; text-align: left; }
+  #ar-window-grid .ar-command:hover, #ar-window-grid .ar-command:focus-visible { background: var(--ar-hover); }
+  #ar-window-grid .ar-command > svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--ar-muted); }
+  #ar-window-grid .ar-file-text { min-width: 0; }
+  #ar-window-grid .ar-file-text strong { display: block; font-size: 13px; font-weight: 400; line-height: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ar-window-grid .ar-file-text small { display: block; margin-top: 1px; font-size: 11px; color: var(--ar-muted); line-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ar-window-grid .ar-panel .ar-media { justify-content: center; padding: 16px 12px; }
+  #ar-window-grid .ar-footer { padding: 5px; border-top: 1px solid var(--ar-line); }
+  #ar-window-grid .ar-footer:first-child { border-top: 0; padding-top: 8px; }
+  #ar-window-grid .ar-footer .ar-command { min-height: 30px; font-size: 12px; }
+  #ar-window-grid .ar-toast { position: absolute; z-index: 10; bottom: 7px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 32px); padding: 7px 12px; background: var(--ar-surface); border: 1px solid var(--ar-line); border-radius: 8px; box-shadow: 0 3px 12px var(--ar-shadow); color: var(--ar-text); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+  @media (max-width: 560px) {
+    #ar-window-grid .ar-demo { display: none; }
+  }
+  @media (hover: none) {
+    #ar-window-grid .ar-icon-button { width: 44px; height: 44px; }
+    #ar-window-grid .ar-command { min-height: 44px; }
+  }
+</style>
+<main id="ar-window-grid" aria-label="AnyRemote 窗口入口">
+  <header class="ar-brand"><span class="ar-mark" aria-hidden="true">A</span><span class="ar-brand-name">AnyRemote</span><span class="ar-demo">交互样机</span></header>
+  <h1>可用窗口</h1>
+  <div class="ar-grid"></div>
+  <div class="ar-toast" role="status" aria-live="polite" hidden></div>
+</main>
+<script>
+(() => {
+  const root = document.getElementById('ar-window-grid');
+  const grid = root.querySelector('.ar-grid');
+  const toast = root.querySelector('.ar-toast');
+  const settings = { files: '按示例' };
+  const tracks = ['A quieter place', 'Between the lines', 'Somewhere, closer'];
+  const codeNames = ['workspace.tsx', 'README.md', 'window-card.tsx', 'styles.css', 'gateway.ts', 'directory.ts', 'model.ts', 'tauri.conf.json', 'shell_windows.rs', 'taskbar.rs', 'icons.rs', 'Cargo.toml'];
+  const apps = [
+    { id: 'code', name: 'Visual Studio Code', title: 'AnyRemote · 客户端', icon: 'code-xml', color: '#4a83b5', files: codeNames.map(name => ({ name, path: name.endsWith('.rs') ? 'AnyRemote / src-tauri' : 'AnyRemote / src' })) },
+    { id: 'browser', name: 'Microsoft Edge', title: '把灵感留在这里', icon: 'compass', color: '#4c999d', files: [] },
+    { id: 'music', name: '音乐', title: '专注，此刻', icon: 'music-2', color: '#a4659a', media: true, files: [] },
+    { id: 'terminal', name: 'Windows Terminal', title: 'anyremote / main', icon: 'terminal', color: '#77819b', files: [] },
+    { id: 'files', name: '文件资源管理器', title: '项目资源', icon: 'folder', color: '#ad914b', mapped: true, progress: true, files: [{ name: '产品素材.zip', path: '项目资源 / 交付' }, { name: '使用说明.pdf', path: '项目资源 / 文档' }, { name: '图标资源.svg', path: '项目资源 / 品牌' }] },
+    { id: 'design', name: '设计工作台', title: '一个更近的工作空间', icon: 'palette', color: '#9976bd', files: [{ name: '品牌与界面.fig', path: 'Design / AnyRemote' }] }
+  ];
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  let active = null;
+  const surfaces = new Map();
+  let playing = false;
+  let track = 0;
+  let toastTimer;
+  let lastAction = null;
+
+  const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+  const icons = () => globalThis.lucide?.createIcons({ attrs: { width: 16, height: 16 } });
+  const cardFor = app => grid.querySelector(`[data-app="${app.id}"]`);
+  const mediaMarkup = () => `<div class="ar-media"><span class="ar-media-title">${tracks[track]}</span><div class="ar-media-buttons"><button type="button" class="ar-icon-button cursor-interaction" data-media="previous" aria-label="上一曲">${icon('skip-back')}</button><button type="button" class="ar-icon-button ar-play cursor-interaction" data-media="toggle" aria-label="${playing ? '暂停' : '播放'}">${icon(playing ? 'pause' : 'play')}</button><button type="button" class="ar-icon-button cursor-interaction" data-media="next" aria-label="下一曲">${icon('skip-forward')}</button></div></div>`;
+
+  function applyState(state) {
+    if (!state) return;
+    apps.forEach(app => { if (typeof state.mapped?.[app.id] === 'boolean') app.mapped = state.mapped[app.id]; });
+    playing = state.playing === true;
+    if (Number.isInteger(state.track) && state.track >= 0 && state.track < tracks.length) track = state.track;
+  }
+
+  function persist() {
+    window.openai?.setWidgetState({
+      modelContent: { interaction: '固定身份栏的窗口卡片', lastAction },
+      privateContent: { mapped: Object.fromEntries(apps.map(app => [app.id, !!app.mapped])), playing, track }
+    })?.catch(() => {});
+  }
+
+  function announce(message) {
+    clearTimeout(toastTimer);
+    toast.textContent = message;
+    toast.hidden = false;
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 2200);
+  }
+
+  function filesFor(app) {
+    if (!app.files.length || settings.files === '按示例') return app.files;
+    const count = settings.files === '1 个文件' ? 1 : 20;
+    return Array.from({ length: count }, (_, i) => app.files[i] || { name: `设计稿 ${i + 1}.fig`, path: app.files[0].path });
+  }
+
+  function updateCard(app) {
+    const card = cardFor(app);
+    card.querySelector('.ar-mapped').hidden = !app.mapped;
+    card.querySelector('.ar-more').hidden = !app.files.length && !app.mapped;
+    card.querySelectorAll('[data-map]').forEach(button => button.setAttribute('aria-label', `${app.mapped ? '聚焦' : '映射'} ${app.title}`));
+  }
+
+  function mapApp(app, file) {
+    const returnTo = file ? cardFor(app).querySelector('.ar-more') : null;
+    close(false);
+    const existed = app.mapped;
+    app.mapped = true;
+    updateCard(app);
+    lastAction = `${existed && !file ? '聚焦' : '打开'} ${app.name}：${file?.name || app.title}`;
+    announce(`${existed && !file ? '已聚焦' : '已打开'} · ${file?.name || app.title}`);
+    returnTo?.focus({ preventScroll: true });
+    persist();
+  }
+
+  function renderGrid() {
+    grid.innerHTML = apps.map(app => `
+      <article class="ar-card" data-app="${app.id}" style="--ar-app-color:${app.color}">
+        <header class="ar-card-header">
+          <button type="button" class="ar-identity cursor-interaction" data-map aria-label="${app.mapped ? '聚焦' : '映射'} ${app.title}" data-tooltip="${app.title} · ${app.name}">
+            <span class="ar-app-icon">${icon(app.icon)}</span>
+            <span class="ar-identity-text"><strong class="ar-title" id="ar-title-${app.id}">${app.title}</strong><span class="ar-subtitle"><span class="ar-app-name">${app.name}</span><span class="ar-mapped" aria-label="已映射" ${app.mapped ? '' : 'hidden'}>${icon('check')}</span></span></span>
+          </button>
+          <button type="button" class="ar-icon-button ar-more cursor-interaction" aria-label="${app.name} 的窗口操作" aria-expanded="false" ${app.files.length || app.mapped ? '' : 'hidden'}><span class="ar-expand-icon">${icon('ellipsis')}</span><span class="ar-collapse-icon">${icon('chevron-up')}</span></button>
+          ${app.progress ? '<span class="ar-progress" role="progressbar" aria-label="窗口任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="64"><span></span></span>' : ''}
+        </header>
+        <div class="ar-body">
+          <div class="ar-preview">
+            <button type="button" class="ar-open cursor-interaction" data-map aria-label="${app.mapped ? '聚焦' : '映射'} ${app.title}">${app.media ? '' : `<span class="ar-preview-icon" aria-hidden="true">${icon(app.icon)}</span>`}</button>
+            ${app.media ? mediaMarkup() : ''}
+          </div>
+        </div>
+      </article>`).join('');
+
+    apps.forEach(app => {
+      const card = cardFor(app);
+      card.querySelectorAll('[data-map]').forEach(button => button.addEventListener('click', () => mapApp(app)));
+      card.querySelector('.ar-more').addEventListener('click', () => active?.app === app ? close() : open(app));
+    });
+    icons();
+  }
+
+  function position(entry) {
+    const { panel, content, preview, card } = entry;
+    // Measure from the preview bounds so an unconstrained list cannot briefly add
+    // a document scrollbar and narrow the grid during this same layout pass.
+    panel.style.height = '100%';
+    const source = preview.getBoundingClientRect();
+    const bounds = root.getBoundingClientRect();
+    const cardTop = card.getBoundingClientRect().top;
+    const cards = [...grid.children].filter(element => element !== card)
+      .map(element => ({ element, bounds: element.getBoundingClientRect() }));
+    const hasAdjacentColumn = cards.some(candidate => Math.abs(candidate.bounds.top - cardTop) < 2);
+    const next = cards.find(candidate => candidate.bounds.top >= source.bottom
+      && candidate.bounds.left < source.right && candidate.bounds.right > source.left);
+    let height = source.height + 1;
+    let coveredCard = null;
+
+    // Expand only into a complete card-sized space; never leave a covered card's tail.
+    if (hasAdjacentColumn && next) {
+      const expandedHeight = next.bounds.bottom - source.top;
+      const visibleBottom = Math.min(bounds.bottom, document.documentElement.clientHeight);
+      if (next.bounds.bottom <= visibleBottom && content.scrollHeight + 1 >= expandedHeight) {
+        height = expandedHeight;
+        coveredCard = next.element;
+      }
+    }
+
+    if (entry.coveredCard !== coveredCard) {
+      if (entry.coveredCard) entry.coveredCard.inert = false;
+      entry.coveredCard = coveredCard;
+      if (coveredCard) coveredCard.inert = true;
+    }
+    panel.style.height = `${height}px`;
+    panel.querySelectorAll('[data-file]').forEach(command => {
+      const truncated = [...command.querySelectorAll('strong, small')].some(label => label.scrollWidth > label.clientWidth);
+      const file = entry.files[Number(command.dataset.file)];
+      if (truncated) command.setAttribute('data-tooltip', `${file.name} · ${file.path}`);
+      else command.removeAttribute('data-tooltip');
+    });
+  }
+
+  function cancelMotion(entry) {
+    const motion = entry.motion;
+    entry.motion = null;
+    motion?.forEach(animation => {
+      animation.onfinish = null;
+      animation.cancel();
+    });
+  }
+
+  function settle(entry) {
+    cancelMotion(entry);
+    if (entry.phase === 'closing') {
+      entry.phase = 'closed';
+      entry.panel.hidden = true;
+      entry.card.removeAttribute('data-presented');
+    } else {
+      entry.phase = 'open';
+    }
+  }
+
+  function transition(entry, opening, animate = true) {
+    const { panel, content, preview } = entry;
+    const inset = Math.max(0, panel.getBoundingClientRect().height - preview.getBoundingClientRect().height - 1);
+    const closedPanel = { opacity: 0, clipPath: `inset(0 0 ${inset}px 0 round 0 0 12px 12px)` };
+    const openPanel = { opacity: 1, clipPath: 'inset(0 0 0px 0 round 0 0 12px 12px)' };
+    const closedContent = { transform: 'translateY(-6px)' };
+    const openContent = { transform: 'translateY(0px)' };
+    // Read the current frame before cancelling so a quick reversal stays continuous.
+    const panelStart = entry.motion
+      ? { opacity: getComputedStyle(panel).opacity, clipPath: getComputedStyle(panel).clipPath }
+      : opening ? closedPanel : openPanel;
+    const contentStart = entry.motion
+      ? { transform: getComputedStyle(content).transform }
+      : opening ? closedContent : openContent;
+    cancelMotion(entry);
+    entry.phase = opening ? 'opening' : 'closing';
+    if (!animate || reducedMotion.matches) { settle(entry); return; }
+    const timing = { duration: 160, easing: 'cubic-bezier(.2,.7,.2,1)', fill: 'both' };
+    const motion = [
+      panel.animate([panelStart, opening ? openPanel : closedPanel], timing),
+      content.animate([contentStart, opening ? openContent : closedContent], timing)
+    ];
+    entry.motion = motion;
+    motion[0].onfinish = () => { if (entry.motion === motion) settle(entry); };
+  }
+
+  function close(restoreFocus = true, animate = true) {
+    if (!active) return;
+    const entry = active;
+    const { panel, preview, trigger, app } = entry;
+    active = null;
+    // The outgoing surface is visual only; the next click can use the preview immediately.
+    panel.inert = true;
+    preview.inert = false;
+    if (entry.coveredCard) {
+      entry.coveredCard.inert = false;
+      entry.coveredCard = null;
+    }
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-label', `${app.name} 的窗口操作`);
+    if (restoreFocus) trigger.focus({ preventScroll: true });
+    transition(entry, false, animate);
+  }
+
+  function surfaceFor(app) {
+    if (surfaces.has(app.id)) return surfaces.get(app.id);
+    const card = cardFor(app);
+    const preview = card.querySelector('.ar-preview');
+    const trigger = card.querySelector('.ar-more');
+    const panel = document.createElement('section');
+    panel.className = 'ar-panel';
+    panel.id = `ar-window-actions-${app.id}`;
+    panel.hidden = true;
+    panel.inert = true;
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-labelledby', `ar-title-${app.id}`);
+    const content = document.createElement('div');
+    content.className = 'ar-panel-content';
+    panel.appendChild(content);
+    card.querySelector('.ar-body').appendChild(panel);
+    trigger.setAttribute('aria-controls', panel.id);
+    const entry = { app, card, panel, content, preview, trigger, files: [], phase: 'closed', motion: null, coveredCard: null };
+    surfaces.set(app.id, entry);
+    panel.addEventListener('click', event => {
+      const file = event.target.closest('[data-file]');
+      if (file) { mapApp(app, entry.files[Number(file.dataset.file)]); return; }
+      if (!event.target.closest('[data-close]')) return;
+      close(false);
+      app.mapped = false;
+      updateCard(app);
+      (app.files.length ? trigger : card.querySelector('.ar-identity')).focus({ preventScroll: true });
+      lastAction = `关闭 ${app.name} 的本地映射`;
+      announce('本地映射已关闭');
+      persist();
+    });
+    panel.addEventListener('keydown', event => {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      if (event.target.closest('[data-media]')) return;
+      const commands = [...panel.querySelectorAll('.ar-command')];
+      if (!commands.length) return;
+      event.preventDefault();
+      const current = commands.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? commands.length - 1 : current < 0 ? (event.key === 'ArrowDown' ? 0 : commands.length - 1) : (current + (event.key === 'ArrowDown' ? 1 : commands.length - 1)) % commands.length;
+      commands[next].focus({ preventScroll: true });
+      const itemBounds = commands[next].getBoundingClientRect();
+      const viewport = panel.getBoundingClientRect();
+      if (itemBounds.bottom > viewport.bottom - 9) panel.scrollTop += itemBounds.bottom - viewport.bottom + 9;
+      if (itemBounds.top < viewport.top + 8) panel.scrollTop -= viewport.top + 8 - itemBounds.top;
+      if (next === 0) panel.scrollTop = 0;
+    });
+    return entry;
+  }
+
+  function open(app, animate = true) {
+    close(false, animate);
+    const entry = surfaceFor(app);
+    const { card, panel, content, preview, trigger } = entry;
+    const files = filesFor(app);
+    entry.files = files;
+    content.innerHTML = `
+      ${files.length ? `<div class="ar-list-label">最近修改的文件</div><div class="ar-file-list">${files.map((file, index) => `<button type="button" class="ar-command cursor-interaction" data-file="${index}" data-tooltip="${file.name} · ${file.path}">${icon('file-clock')}<span class="ar-file-text"><strong>${file.name}</strong><small>${file.path}</small></span></button>`).join('')}</div>` : ''}
+      ${app.media ? mediaMarkup() : ''}
+      ${app.mapped ? `<footer class="ar-footer"><button type="button" class="ar-command cursor-interaction" data-close>${icon('panel-top-close')}<span>关闭本地映射</span></button></footer>` : ''}`;
+    panel.hidden = false;
+    panel.inert = false;
+    active = entry;
+    card.setAttribute('data-presented', '');
+    preview.inert = true;
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-label', `收起 ${app.name} 的窗口操作`);
+    icons();
+    position(entry);
+    panel.scrollTop = 0;
+    transition(entry, true, animate);
+    (panel.querySelector('[data-file]') || panel.querySelector('[data-media="toggle"]') || trigger).focus({ preventScroll: true });
+  }
+
+  root.addEventListener('click', event => {
+    const button = event.target.closest('[data-media]');
+    if (!button) return;
+    if (button.dataset.media === 'toggle') playing = !playing;
+    else track = (track + (button.dataset.media === 'next' ? 1 : tracks.length - 1)) % tracks.length;
+    root.querySelectorAll('.ar-media-title').forEach(label => { label.textContent = tracks[track]; });
+    root.querySelectorAll('[data-media="toggle"]').forEach(toggle => {
+      toggle.innerHTML = icon(playing ? 'pause' : 'play');
+      toggle.setAttribute('aria-label', playing ? '暂停' : '播放');
+    });
+    icons();
+    persist();
+  });
+  document.addEventListener('pointerdown', event => {
+    if (active && !active.card.contains(event.target)) close(false);
+  }, true);
+  root.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && active) { event.preventDefault(); close(); }
+  });
+  document.addEventListener('focusin', event => {
+    if (active && !active.card.contains(event.target)) close(false);
+  });
+  const observer = new ResizeObserver(() => { if (active) position(active); });
+  observer.observe(root);
+  window.addEventListener('resize', () => { if (active) position(active); });
+  reducedMotion.addEventListener('change', () => {
+    if (reducedMotion.matches) surfaces.forEach(entry => { if (entry.motion) settle(entry); });
+  });
+
+  applyState(window.openai?.widgetState?.privateContent);
+  renderGrid();
+  window.addEventListener('openai:set_globals', event => {
+    const state = event.detail?.globals?.widgetState?.privateContent;
+    if (!state) return;
+    if (apps.every(app => state.mapped?.[app.id] === !!app.mapped) && state.playing === playing && state.track === track) return;
+    close(false);
+    applyState(state);
+    apps.forEach(updateCard);
+    root.querySelectorAll('.ar-media-title').forEach(label => { label.textContent = tracks[track]; });
+    root.querySelectorAll('[data-media="toggle"]').forEach(toggle => {
+      toggle.innerHTML = icon(playing ? 'pause' : 'play');
+      toggle.setAttribute('aria-label', playing ? '暂停' : '播放');
+    });
+    icons();
+  });
+  if (globalThis.Tweak) {
+    const tweaks = new Tweak({ container: root, onChange: () => {
+      if (active) { const app = active.app; close(false); open(app, false); }
+    } });
+    tweaks.addSelect(settings, 'files', { label: '最近文件数量', options: ['按示例', '1 个文件', '20 个文件'] });
+  }
+})();
+</script>
