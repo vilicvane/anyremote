@@ -194,6 +194,91 @@ h1 {
 .window-actions > .icon-button:disabled {
   --action-opacity: 0.5;
 }
+.card-menu-panel {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #b4becf;
+  border-radius: 12px;
+  background: #f8f9fc;
+  pointer-events: auto;
+}
+.card-menu-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 7px 7px 3px 14px;
+}
+.card-menu-heading h2 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.card-menu-panel .icon-button {
+  pointer-events: auto;
+}
+.card-menu-items {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 6px 6px;
+  scrollbar-width: thin;
+}
+.window-command {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 8px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 13px;
+}
+.window-command > svg {
+  flex-shrink: 0;
+}
+.window-command > span {
+  min-width: 0;
+}
+.window-command > span > span,
+.window-command small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.window-command small {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.window-command:hover,
+.window-command:focus-visible {
+  background: #e9edf5;
+}
+.window-command:focus-visible {
+  outline-offset: -2px;
+}
+.window-command.separated {
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 6px 6px;
+  margin-top: 4px;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .card-media {
   position: absolute;
   inset: auto 1px 1px;

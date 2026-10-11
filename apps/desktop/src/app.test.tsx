@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from './app';
 import { BrowserGateway } from './adapters/browser';
 import { DirectoryStore } from './state/directory';
@@ -29,10 +29,13 @@ describe('workspace acceptance', () => {
     await user.click(
       screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
     );
+    const panel = await screen.findByRole('dialog');
     expect(
-      screen.queryByRole('menuitem', { name: /映射到本地|聚焦本地窗口/ }),
+      within(panel).queryByRole('button', { name: /映射到本地|聚焦本地窗口/ }),
     ).not.toBeInTheDocument();
-    await user.click(screen.getByRole('menuitem', { name: /workspace.tsx/ }));
+    await user.click(
+      within(panel).getByRole('button', { name: /workspace.tsx/ }),
+    );
     await screen.findByRole('heading', { name: 'workspace.tsx' });
     expect((await gateway.snapshot()).mappings[0]?.documentId).toBe(
       'workspace-tsx',
@@ -61,11 +64,76 @@ describe('workspace acceptance', () => {
     });
     trigger.focus();
     await user.keyboard('{Enter}');
-    await screen.findByRole('menu');
+    await screen.findByRole('dialog');
     await user.keyboard('{Escape}');
     await waitFor(() =>
-      expect(screen.queryByRole('menu')).not.toBeInTheDocument(),
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
     expect(trigger).toHaveFocus();
+  });
+  it('dismisses the panel and opens another window with a single click', async () => {
+    const { user, gateway } = await setup();
+    await user.click(
+      screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
+    );
+    await screen.findByRole('dialog');
+    await user.click(
+      screen.getByRole('button', { name: '映射 anyremote / main' }),
+    );
+    await screen.findByRole('heading', { name: 'anyremote / main' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect((await gateway.snapshot()).mappings).toEqual([
+      { windowId: 'terminal-main', documentId: null },
+    ]);
+  });
+  it('keeps focus on the card while a command is pending or fails', async () => {
+    const { user, gateway } = await setup();
+    let rejectCommand!: (reason: Error) => void;
+    vi.spyOn(gateway, 'openWindow').mockReturnValue(
+      new Promise<void>((_, reject) => {
+        rejectCommand = reject;
+      }),
+    );
+    const trigger = screen.getByRole('button', {
+      name: 'Visual Studio Code 的窗口菜单',
+    });
+    const card = trigger.closest('article');
+    await user.click(trigger);
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', {
+        name: /workspace.tsx/,
+      }),
+    );
+    await waitFor(() => expect(card).toHaveFocus());
+    expect(
+      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
+    ).toBeDisabled();
+    await act(async () => rejectCommand(new Error('远端窗口暂时无法打开')));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      '远端窗口暂时无法打开',
+    );
+    expect(card).toHaveFocus();
+    expect(
+      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
+    ).toBeEnabled();
+  });
+  it('releases the covered card when its last menu action disappears', async () => {
+    const { user, gateway } = await setup();
+    await user.click(screen.getByRole('button', { name: '映射 专注，此刻' }));
+    await user.click(
+      await screen.findByRole('button', { name: '返回窗口列表' }),
+    );
+    const trigger = screen.getByRole('button', { name: '音乐 的窗口菜单' });
+    const card = trigger.closest('article');
+    await user.click(trigger);
+    await screen.findByRole('dialog');
+    await act(async () => gateway.closeWindow('music-main'));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByRole('button', { name: '映射 专注，此刻' }),
+    ).not.toHaveAttribute('inert');
+    await waitFor(() => expect(card).toHaveFocus());
   });
 });
