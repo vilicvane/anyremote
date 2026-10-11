@@ -25,6 +25,8 @@
 
 运行证据保存在 `artifacts/shell-preview-integrated-20261012/c9cf90c5193f448198289051e6d53643/`。其中 `client-91eb7b62f6734496a05e8ece4acef882/client-trace.jsonl` 记录 `shell_input_boundary` → `shell_input_acquired` → `shell_input_released`；`host-view-29a12b78ea464d26b3f616080d79c403/capture.png` 为 Host 实际完整客户端画面。该 VM 本轮使用 Microsoft 软件 H.264 编码、D3D11 解码，不代表硬件编码性能验证。首次连接还曾在视口请求的 5 秒期限内未收到 ACK，重新打开后成功；该冷启动问题单独追踪，不计为已解决。
 
+最终构建重新启动的独立运行 `147d5c6d85be4d2ebea5a71086c3d700/readiness.json` 记录：同一 fixture PID 8968，首次连接直接收到画面，DPI/尺寸匹配，启动交接约 349 ms 完成，6 次输入 ACK、0 次拒绝。该次没有复现视口超时；host 已增加几何安装完成、输入处理完成、响应开始写入三处非阻塞阶段日志，为后续复现定位。55 项预览库测试、126 项完整客户端测试及预览库严格 Clippy 通过；Window Agent 的 debug/release 依赖加载测试通过。research 全 bin 严格 Clippy 仍有 `microphone.rs` / `system_passkey.rs` 的已有警告，未在本轮扩大修改范围。用户交互验收仍待反馈。
+
 新增入口：
 
 - [`Export-ResearchAdapter.ps1`](../experiments/shell-preview/Export-ResearchAdapter.ps1)：生成 `research/crates/shell-preview-adapter` 客户端快照；预研构建只引用本仓库内的快照与 registry 依赖，没有跨仓库构建依赖。源文件及快照文件哈希保存在 `snapshot.json`。
