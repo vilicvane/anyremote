@@ -5,6 +5,7 @@
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  scrollbar-gutter: stable;
   --muted: #747b86;
   --line: #e9eaed;
   --accent: #6264cb;
@@ -117,6 +118,10 @@ h1 {
   border-color: #b4becf;
   box-shadow: 0 3px 12px #2428300b;
 }
+.window-card[data-expanded] .window-preview {
+  border-color: #909ab8;
+  box-shadow: 0 0 0 1px #909ab8;
+}
 .window-preview .app-icon {
   width: 56px;
   height: 56px;
@@ -194,42 +199,49 @@ h1 {
 .window-actions > .icon-button:disabled {
   --action-opacity: 0.5;
 }
-.card-menu-panel {
-  z-index: 20;
+.window-details {
+  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
-  width: var(--radix-popover-trigger-width);
-  max-width: calc(100vw - 24px);
-  max-height: min(480px, var(--radix-popover-content-available-height));
+  min-width: 0;
+  margin-top: -8px;
   overflow: hidden;
-  border: 1px solid #d9dfe9;
+  border: 1px solid #e0e4ea;
   border-radius: 12px;
   background: #fff;
-  box-shadow: 0 8px 32px #2428301a;
-  pointer-events: auto;
 }
-.card-menu-heading {
+.window-details:focus {
+  outline: none;
+}
+.window-details-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-shrink: 0;
   gap: 8px;
-  padding: 7px 7px 3px 14px;
+  padding: 10px 10px 4px 18px;
 }
-.card-menu-heading h2 {
+.window-details-heading h2 {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--muted);
 }
-.card-menu-panel .icon-button {
-  pointer-events: auto;
+.window-details-heading h2 > span:first-child {
+  color: #343a46;
+  font-weight: 550;
 }
-.card-menu-items {
+.details-divider {
+  margin: 0 8px;
+}
+.window-details-files {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  align-content: start;
   min-height: 0;
+  max-height: min(360px, 50dvh);
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 0 6px 6px;
+  padding: 0 8px 10px;
   scrollbar-width: thin;
 }
 .window-command {
@@ -237,7 +249,8 @@ h1 {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 9px 8px;
+  min-width: 0;
+  padding: 11px 10px;
   border-radius: 6px;
   text-align: left;
   font-size: 13px;
@@ -267,12 +280,16 @@ h1 {
 .window-command:focus-visible {
   outline-offset: -2px;
 }
-.card-menu-footer {
-  flex-shrink: 0;
-  padding: 6px;
+.window-details-footer {
+  display: flex;
+  padding: 4px 8px 8px;
 }
-.card-menu-footer.separated {
+.window-details-files + .window-details-footer {
   border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.window-details-footer .window-command {
+  width: auto;
 }
 .visually-hidden {
   position: absolute;
@@ -333,13 +350,13 @@ h1 {
 .card-media :focus-visible {
   outline-color: #fff;
 }
-.window-card:is(:hover, :focus-within, :has([data-state='open']))
+.window-card:is(:hover, :focus-within, [data-expanded])
   :is(.card-media, .window-actions > .icon-button, .progress-detail) {
   opacity: var(--action-opacity, 1);
 }
-.window-card:is(:hover, :focus-within, :has([data-state='open']))
+.window-card:is(:hover, :focus-within, [data-expanded])
   .window-actions
-  :is(.icon-button, .track-title) {
+  .icon-button {
   pointer-events: auto;
 }
 .track-title {
@@ -628,7 +645,7 @@ h1 {
   .progress-detail {
     opacity: var(--action-opacity, 1);
   }
-  .window-actions :is(.icon-button, .track-title) {
+  .window-actions .icon-button {
     pointer-events: auto;
   }
 }

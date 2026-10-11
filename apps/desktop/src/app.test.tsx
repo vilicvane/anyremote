@@ -29,7 +29,7 @@ describe('workspace acceptance', () => {
     await user.click(
       screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
     );
-    const panel = await screen.findByRole('dialog');
+    const panel = await screen.findByRole('region', { name: /的窗口操作/ });
     expect(
       within(panel).queryByRole('button', { name: /映射到本地|聚焦本地窗口/ }),
     ).not.toBeInTheDocument();
@@ -64,10 +64,12 @@ describe('workspace acceptance', () => {
     });
     trigger.focus();
     await user.keyboard('{Enter}');
-    await screen.findByRole('dialog');
+    await screen.findByRole('region', { name: /的窗口操作/ });
     await user.keyboard('{Escape}');
     await waitFor(() =>
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+      expect(
+        screen.queryByRole('region', { name: /的窗口操作/ }),
+      ).not.toBeInTheDocument(),
     );
     expect(trigger).toHaveFocus();
   });
@@ -76,17 +78,19 @@ describe('workspace acceptance', () => {
     await user.click(
       screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
     );
-    await screen.findByRole('dialog');
+    await screen.findByRole('region', { name: /的窗口操作/ });
     await user.click(
       screen.getByRole('button', { name: '映射 anyremote / main' }),
     );
     await screen.findByRole('heading', { name: 'anyremote / main' });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /的窗口操作/ }),
+    ).not.toBeInTheDocument();
     expect((await gateway.snapshot()).mappings).toEqual([
       { windowId: 'terminal-main', documentId: null },
     ]);
   });
-  it('keeps focus on the card while a command is pending or fails', async () => {
+  it('keeps focus on the source while a command is pending or fails', async () => {
     const { user, gateway } = await setup();
     let rejectCommand!: (reason: Error) => void;
     vi.spyOn(gateway, 'openWindow').mockReturnValue(
@@ -100,7 +104,9 @@ describe('workspace acceptance', () => {
     const card = trigger.closest('article');
     await user.click(trigger);
     await user.click(
-      within(await screen.findByRole('dialog')).getByRole('button', {
+      within(
+        await screen.findByRole('region', { name: /的窗口操作/ }),
+      ).getByRole('button', {
         name: /workspace.tsx/,
       }),
     );
@@ -126,10 +132,12 @@ describe('workspace acceptance', () => {
     const trigger = screen.getByRole('button', { name: '音乐 的窗口菜单' });
     const card = trigger.closest('article');
     await user.click(trigger);
-    await screen.findByRole('dialog');
+    await screen.findByRole('region', { name: /的窗口操作/ });
     await act(async () => gateway.closeWindow('music-main'));
     await waitFor(() =>
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+      expect(
+        screen.queryByRole('region', { name: /的窗口操作/ }),
+      ).not.toBeInTheDocument(),
     );
     await waitFor(() => expect(card).toHaveFocus());
   });
