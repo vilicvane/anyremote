@@ -149,19 +149,40 @@ struct Group {
 
 impl Group {
     fn register(&self) -> Result<()> {
-        for proxy in &self.proxies {
+        for (index, proxy) in self.proxies.iter().enumerate() {
             if !self.alive.load(Ordering::Acquire) {
                 return Ok(());
             }
             // SAFETY: both HWNDs belong to this UI thread. Replay on every
             // TaskbarButtonCreated, including a newly started Explorer.
             unsafe {
-                self.taskbar.RegisterTab(proxy.hwnd.get(), self.parent)?;
+                self.taskbar
+                    .RegisterTab(proxy.hwnd.get(), self.parent)
+                    .map_err(|error| {
+                        Error::new(
+                            error.code(),
+                            format!(
+                                "RegisterTab failed for preview {} of {}: {error}",
+                                index + 1,
+                                self.proxies.len()
+                            ),
+                        )
+                    })?;
                 if !self.alive.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 self.taskbar
-                    .SetTabOrder(proxy.hwnd.get(), HWND::default())?;
+                    .SetTabOrder(proxy.hwnd.get(), HWND::default())
+                    .map_err(|error| {
+                        Error::new(
+                            error.code(),
+                            format!(
+                                "SetTabOrder failed for preview {} of {}: {error}",
+                                index + 1,
+                                self.proxies.len()
+                            ),
+                        )
+                    })?;
             }
         }
         eprintln!("Launcher taskbar previews ready: {}", self.proxies.len());

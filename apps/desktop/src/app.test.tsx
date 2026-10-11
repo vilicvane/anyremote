@@ -15,7 +15,7 @@ async function setup() {
 describe('workspace acceptance', () => {
   it('lists available windows and opens the selected application', async () => {
     const { user, gateway } = await setup();
-    expect(screen.getAllByRole('article')).toHaveLength(6);
+    expect(screen.getAllByRole('article')).toHaveLength(24);
     await user.click(
       screen.getByRole('button', { name: '映射 anyremote / main' }),
     );

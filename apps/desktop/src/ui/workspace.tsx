@@ -29,7 +29,7 @@ export function Workspace({
           <span>点击以在本地打开</span>
         </div>
         {entries.length ? (
-          <div className="window-list">
+          <div className="window-grid">
             {entries.map((entry) => (
               <WindowCard
                 key={entry.window.id}

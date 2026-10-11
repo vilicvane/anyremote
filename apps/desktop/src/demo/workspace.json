@@ -129,13 +129,142 @@
       "applicationId": "files",
       "title": "项目资源",
       "subtitle": "正在复制 24 个项目",
-      "progress": { "state": "normal", "value": 64 }
+      "progress": {
+        "state": "normal",
+        "value": 64
+      }
     },
     {
       "id": "design-main",
       "applicationId": "design",
       "title": "一个更近的工作空间",
       "subtitle": "AnyRemote · 视觉探索",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-01",
+      "applicationId": "edge",
+      "title": "浏览器窗口 01",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-02",
+      "applicationId": "terminal",
+      "title": "终端窗口 02",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-03",
+      "applicationId": "edge",
+      "title": "浏览器窗口 03",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-04",
+      "applicationId": "terminal",
+      "title": "终端窗口 04",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-05",
+      "applicationId": "edge",
+      "title": "浏览器窗口 05",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-06",
+      "applicationId": "terminal",
+      "title": "终端窗口 06",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-07",
+      "applicationId": "edge",
+      "title": "浏览器窗口 07",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-08",
+      "applicationId": "terminal",
+      "title": "终端窗口 08",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-09",
+      "applicationId": "edge",
+      "title": "浏览器窗口 09",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-10",
+      "applicationId": "terminal",
+      "title": "终端窗口 10",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-11",
+      "applicationId": "edge",
+      "title": "浏览器窗口 11",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-12",
+      "applicationId": "terminal",
+      "title": "终端窗口 12",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-13",
+      "applicationId": "edge",
+      "title": "浏览器窗口 13",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-14",
+      "applicationId": "terminal",
+      "title": "终端窗口 14",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-15",
+      "applicationId": "edge",
+      "title": "浏览器窗口 15",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-16",
+      "applicationId": "terminal",
+      "title": "终端窗口 16",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "browser-extra-17",
+      "applicationId": "edge",
+      "title": "浏览器窗口 17",
+      "subtitle": "多窗口展示演示",
+      "progress": null
+    },
+    {
+      "id": "terminal-extra-18",
+      "applicationId": "terminal",
+      "title": "终端窗口 18",
+      "subtitle": "多窗口展示演示",
       "progress": null
     }
   ],

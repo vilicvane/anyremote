@@ -164,23 +164,30 @@ export function WindowCard({
           run(entry.window.id, () => gateway.openWindow(entry.window.id))
         }
       >
-        <AppIcon kind={entry.application.kind} />
-        <span className="window-info">
-          <strong>{entry.application.name}</strong>
-          <span>{entry.window.title}</span>
+        <span className="window-preview" aria-hidden="true">
+          <AppIcon kind={entry.application.kind} />
         </span>
-        {busy ? (
-          <span className="window-status">正在打开…</span>
-        ) : entry.mapped ? (
-          <Check className="mapped-check" size={16} aria-label="已映射" />
-        ) : (
-          <ArrowUpRight className="open-arrow" size={16} />
-        )}
+        <span className="window-caption">
+          <span className="window-info">
+            <strong title={entry.window.title}>{entry.window.title}</strong>
+            <span title={entry.application.name}>{entry.application.name}</span>
+          </span>
+          {busy ? (
+            <span className="window-status">正在打开…</span>
+          ) : entry.mapped ? (
+            <Check className="mapped-check" size={16} aria-label="已映射" />
+          ) : (
+            <ArrowUpRight className="open-arrow" size={16} />
+          )}
+        </span>
       </button>
       <div className="window-actions">
         {entry.media ? (
-          <div className="row-media">
-            <span className="track-title">
+          <div className="card-media">
+            <span
+              className="track-title"
+              title={entry.media.tracks[entry.media.trackIndex]?.title}
+            >
               {entry.media.tracks[entry.media.trackIndex]?.title}
             </span>
             <MediaControls
