@@ -8,6 +8,8 @@ param(
  [string]$ImeAgentDll,
  [string]$MicrophoneEndpoint,
  [string]$NetworkRecord,
+ [ValidateRange(1,65535)][Nullable[int]]$SessionId,
+ [string]$Record,
  [switch]$RemoteDisplay,
  [ValidateRange(0,3)][Nullable[int]]$RemoteDisplayIndex,
  [switch]$LabLoopback,
@@ -15,9 +17,14 @@ param(
  [switch]$PrivilegedInput
 )
 $ErrorActionPreference='Stop'
+$interactiveParameters=@{}
+if($null-ne$SessionId){$interactiveParameters.SessionId=$SessionId}
 if($null -ne $RemoteDisplayIndex -and -not $RemoteDisplay){throw 'RemoteDisplayIndex requires RemoteDisplay'}
 $repo=Split-Path $PSScriptRoot -Parent
 $id=[Guid]::NewGuid().ToString('N');$leaf="selected-host-$id.exe"
+if(-not$Record){$Record=Join-Path $repo "artifacts\selected-host-$id.json"}
+$Record=[IO.Path]::GetFullPath($Record)
+if(Test-Path -LiteralPath $Record){throw 'Fresh APP host record required'}
 $hash=(Get-FileHash $Binary).Hash
 Copy-Item $Binary (Join-Path $repo "artifacts\lab-vm\exchange\files\$leaf")
 $null=& "$PSScriptRoot\Invoke-LabVmRequest.ps1" -Action copyToGuest -Arguments @{hostFile=$leaf;guestPath="C:\AnyRemoteLab\scripts\$leaf"}
@@ -67,14 +74,17 @@ try {
   }
  }
  $hostProcess=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $out 'host.stderr.log')
- if('__PRIVILEGED__' -eq 'True'){return @{pid=$hostProcess.Id;exe=$exe;out=$out;app_before=$window}}
+ $started=@{pid=$hostProcess.Id;start_ticks=$hostProcess.StartTime.ToUniversalTime().Ticks;exe=$exe;out=$out;app_before=$window}
+ $started|ConvertTo-Json -Depth 8|Set-Content -LiteralPath 'C:\AnyRemoteLab\scripts\selected-host-__ID__.started.json'
+ if('__PRIVILEGED__' -eq 'True'){return $started}
  $deadline=[DateTime]::UtcNow.AddSeconds(15)
  while($true){
   if(Test-Path $ready){try{$r=Get-Content $ready -Raw|ConvertFrom-Json;if($r.host_pid){break}}catch{}}
   $left=[int]($deadline-[DateTime]::UtcNow).TotalMilliseconds;if($left -le 0){throw 'Host startup deadline; inspect owned process'}
   $null=$watcher.WaitForChanged([IO.WatcherChangeTypes]::All,$left)
  }
- @{pid=$hostProcess.Id;exe=$exe;out=$out;ready=$r;app_before=$window}
+ $started.ready=$r
+ $started
 }finally{$watcher.Dispose()}
 '@
 $script=$script.Replace('__PID__',[string]$TargetPid).Replace('__HWND__',[string]$TargetWindow).Replace('__EXPECTED__',$expected).Replace('__ID__',$id).Replace('__LEAF__',$leaf).Replace('__HASH__',$hash).Replace('__REMOTE__',$(if($RemoteDisplay){'--sync-remote-display'}else{''}))
@@ -88,8 +98,9 @@ $script=$script.Replace('__AGENT_ENABLED__',[string](-not $DisableWindowAgent))
 $script=$script.Replace('__PRIVILEGED__',[string][bool]$PrivilegedInput)
 # Allow cold PowerShell/Add-Type startup on the small lab VM. The host's own
 # ready-file wait remains bounded; this adds no pacing to capture or input.
-$r=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $script -TimeoutSeconds 90
-$record=Join-Path $repo "artifacts\selected-host-$id.json"
+@{state='starting';exe="C:\AnyRemoteLab\scripts\$leaf";receipt="C:\AnyRemoteLab\scripts\selected-host-$id.started.json";binary_sha256=$hash}|ConvertTo-Json|Set-Content -LiteralPath $Record
+$r=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" @interactiveParameters -Script $script -TimeoutSeconds 90
+$record=$Record
 $r|ConvertTo-Json -Depth 10|Set-Content $record
 if($PrivilegedInput){
  $helperScript=@'
@@ -98,10 +109,10 @@ if((Get-FileHash $exe).Hash -cne '__HASH__'){throw 'Privileged input helper hash
 $out=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__OUT__'))
 $args='--pipe "\\.\pipe\AnyRemote.Input.__ID__" --client-pid __CLIENT__ --root-pid __ROOT__ --root-hwnd __HWND__ --out "'+$out+'\helper.json"'
 $p=Start-Process $exe -ArgumentList $args -WindowStyle Hidden -PassThru
-@{pid=$p.Id;exe=$exe;report=($out+'\helper.json')}
+@{pid=$p.Id;start_ticks=$p.StartTime.ToUniversalTime().Ticks;exe=$exe;report=($out+'\helper.json')}
 '@
  $helperScript=$helperScript.Replace('__HELPER__',$helperLeaf).Replace('__HASH__',$helperHash).Replace('__ID__',$id).Replace('__CLIENT__',[string]$r.pid).Replace('__ROOT__',[string]$TargetPid).Replace('__HWND__',[string]$TargetWindow).Replace('__OUT__',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r.out)))
- $helper=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $helperScript -Elevated -TimeoutSeconds 30
+ $helper=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" @interactiveParameters -Script $helperScript -Elevated -TimeoutSeconds 30
  $r|Add-Member input_helper $helper
  $r|ConvertTo-Json -Depth 10|Set-Content $record
  $readyScript=@'
@@ -118,7 +129,7 @@ try{
  }
 }finally{$w.Dispose()}
 '@
- $ready=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" -Script $readyScript.Replace('__OUT__',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r.out))) -TimeoutSeconds 30
+ $ready=& "$PSScriptRoot\Invoke-LabInteractiveTask.ps1" @interactiveParameters -Script $readyScript.Replace('__OUT__',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r.out))) -TimeoutSeconds 30
  $r|Add-Member ready $ready
 }
 $r|Add-Member binary_sha256 $hash

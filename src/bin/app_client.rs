@@ -112,8 +112,14 @@ const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_DISPLAY_FEEDBACK: u32 = WM_APP + 2;
 const DIAGNOSTIC_COPYDATA: usize = 0x41524337;
 
+#[path = "../shell_preview.rs"]
+mod shell_preview;
+
 #[derive(Clone, Parser)]
 struct Arguments {
+    /// Attach the Shell preview to this existing client window (lab run record).
+    #[arg(long, conflicts_with_all = ["self_test", "exercise_file", "ime_style_preview", "lab_ime_record"])]
+    shell_preview_record: Option<PathBuf>,
     /// Maximum remote capture frames per second, per window; 0 is unlimited.
     #[arg(long, default_value_t = anyremote_probe::frame_pacing::DEFAULT_MAX_FPS, value_parser = clap::value_parser!(u16).range(0..=240))]
     max_fps: u16,
@@ -404,6 +410,12 @@ struct QueuedInput {
 
 #[derive(Default)]
 struct InputQueue {
+    shell_boundary: bool,
+    shell_boundary_acquired: bool,
+    shell_boundary_failed: bool,
+    shell_deferred_viewport: Option<ViewportSpec>,
+    shell_defer_input: bool,
+    shell_deferred_input: VecDeque<DeferredShellInput>,
     ime_failed: Option<u64>,
     surface_frames: HashMap<u64, FrameIdentity>,
     request_targets: Vec<Option<remote_wire::SurfaceKey>>,
@@ -422,6 +434,11 @@ struct InputQueue {
     reset_suspended: bool,
     latest_viewport: Option<ViewportSpec>,
     viewport_waiting: bool,
+}
+
+enum DeferredShellInput {
+    Event(QueuedInput),
+    Key(client_keyboard::RawKey, Option<FrameIdentity>, bool),
 }
 
 struct SentBatch {
@@ -470,7 +487,95 @@ impl InputSignal {
 }
 
 impl InputQueue {
+    /// A separate Shell controller may start only after this connection has
+    /// acknowledged release of its pointer, keyboard and remote composition.
+    fn begin_shell_boundary(&mut self, identity: FrameIdentity) {
+        self.shell_boundary = true;
+        self.shell_boundary_acquired = false;
+        self.shell_boundary_failed = false;
+        self.reset_keyboard("taskbar preview takes remote input");
+        self.ordered.clear();
+        self.latest_move = None;
+        self.ordered.push_back(QueuedInput {
+            event: InputEvent::CancelPointer,
+            identity,
+            created: Instant::now(),
+        });
+    }
+
+    fn shell_boundary_ready(&self) -> bool {
+        self.shell_boundary
+            && !self.shell_boundary_failed
+            && !self.closed
+            && self.in_flight.is_none()
+            && self.ordered.is_empty()
+            && self.latest_move.is_none()
+            && self.latest_viewport.is_none()
+            && !self.keyboard.reset_pending
+            && self.keyboard.synchronized
+            && !self.keyboard.has_ownership()
+            && !self.pointer_owned
+    }
+
+    fn end_shell_boundary(&mut self) {
+        self.shell_boundary = false;
+        self.shell_boundary_acquired = false;
+        if let Some(spec) = self.shell_deferred_viewport.take() {
+            self.set_viewport(spec);
+        }
+        let deferred = std::mem::take(&mut self.shell_deferred_input);
+        self.shell_defer_input = false;
+        for input in deferred {
+            match input {
+                DeferredShellInput::Event(input) => { self.push(input); }
+                DeferredShellInput::Key(key, identity, local) => { self.raw_key(key, identity, local); }
+            }
+        }
+    }
+
+    fn set_shell_admission(&mut self, defer_input: bool) {
+        self.shell_defer_input = defer_input;
+        if !defer_input { self.discard_shell_deferred_input(); }
+    }
+
+    fn observe_discarded_shell_input(&mut self, input: DeferredShellInput) {
+        if let DeferredShellInput::Key(key, _, _) = input {
+            // Discard remote intent, never the physical release. Otherwise a
+            // reset blocker can survive an UP cancelled by a later hover/blur.
+            let _ = self.keyboard.observe(key, false);
+        }
+    }
+
+    fn discard_shell_deferred_input(&mut self) {
+        while let Some(input) = self.shell_deferred_input.pop_front() {
+            self.observe_discarded_shell_input(input);
+        }
+    }
+
+    fn defer_shell_input(&mut self, input: DeferredShellInput) -> bool {
+        if self.shell_deferred_input.len() >= NORMAL_QUEUE_LIMIT {
+            self.shell_boundary_failed = true;
+            self.discard_shell_deferred_input();
+            self.observe_discarded_shell_input(input);
+            return false;
+        }
+        self.shell_deferred_input.push_back(input);
+        true
+    }
+
     fn push(&mut self, input: QueuedInput) -> bool {
+        if self.shell_boundary_acquired && matches!(input.event, InputEvent::CancelPointer) {
+            // This connection's previous pointer was already released and ACKed.
+            // Do not enqueue another cancellation behind a Shell-owned gesture.
+            return true;
+        }
+        if self.shell_boundary
+            && !matches!(input.event, InputEvent::CancelPointer)
+        {
+            // The UI still observes physical key releases below, but cannot
+            // inject new APP input while Shell owns the remote pointer.
+            return self.shell_defer_input && self.defer_shell_input(DeferredShellInput::Event(input));
+        }
         if matches!(input.event, InputEvent::CancelPointer) {
             if self.keyboard.has_ownership()
                 || self
@@ -540,7 +645,20 @@ impl InputQueue {
         self.push_text_at(text, identity, Instant::now())
     }
     fn push_text_at(&mut self, text: &[u16], identity: FrameIdentity, created: Instant) -> bool {
-        if self.reset_suspended {
+        if self.shell_boundary && self.shell_defer_input {
+            if text.len() > NORMAL_QUEUE_LIMIT.saturating_sub(self.shell_deferred_input.len()) {
+                self.shell_boundary_failed = true;
+                self.discard_shell_deferred_input();
+                return false;
+            }
+            for utf16 in text {
+                self.shell_deferred_input.push_back(DeferredShellInput::Event(QueuedInput {
+                    event: InputEvent::Text { utf16: *utf16 }, identity, created,
+                }));
+            }
+            return true;
+        }
+        if self.reset_suspended || self.shell_boundary {
             return false;
         }
         if text.len() > NORMAL_QUEUE_LIMIT.saturating_sub(self.ordered.len()) {
@@ -599,6 +717,10 @@ impl InputQueue {
         identity: Option<FrameIdentity>,
         local: bool,
     ) -> bool {
+        if self.shell_boundary && self.shell_defer_input {
+            return self.defer_shell_input(DeferredShellInput::Key(key, identity, local));
+        }
+        let local = local || self.shell_boundary;
         if local && self.keyboard.synchronized && self.keyboard.has_ownership() {
             self.reset_keyboard("local IME took an owned keyboard");
         }
@@ -628,6 +750,10 @@ impl InputQueue {
     }
 
     fn set_viewport(&mut self, spec: ViewportSpec) {
+        if self.shell_boundary {
+            self.shell_deferred_viewport = Some(spec);
+            return;
+        }
         // A live resize may publish many specs. Cancel the old input context once
         // and replace only the not-yet-sent viewport, without a debounce timer.
         if !self.viewport_waiting && !self.keyboard.reset_pending {
@@ -713,6 +839,10 @@ impl InputQueue {
             .iter()
             .find(|ack| !ack.accepted)
             .map(|ack| ack.detail.clone());
+        let shell_cleanup = self.shell_boundary
+            && sent.flight.epoch == self.keyboard.epoch
+            && sent.events.iter().any(|event| matches!(event,
+                InputEvent::CancelPointer | InputEvent::KeyboardReset { .. }));
         if sent.flight.epoch == self.keyboard.epoch {
             self.last_ack_seq = response.seq;
         }
@@ -734,6 +864,9 @@ impl InputQueue {
             }
         }
         self.pointer_owned = response.pointer_state.held;
+        if shell_cleanup && error.is_some() {
+            self.shell_boundary_failed = true;
+        }
         Ok((sent, error))
     }
 
@@ -1938,6 +2071,10 @@ fn worker(
                             queue = events.ready.wait_timeout(queue, remaining).unwrap().0;
                             continue;
                         }
+                        if queue.shell_boundary_acquired {
+                            queue = events.ready.wait(queue).unwrap();
+                            continue;
+                        }
                         let queued = queue.keyboard.reset_pending
                             || !queue.ordered.is_empty()
                             || queue.latest_move.is_some()
@@ -2325,6 +2462,7 @@ struct AuxiliaryWindow {
     ui: Box<Ui>,
 }
 struct Ui {
+    shell_preview: RefCell<Option<shell_preview::Integration>>,
     surface_id: Option<u64>,
     passive: Cell<bool>,
     scene: Arc<Mutex<ClientScene>>,
@@ -2397,6 +2535,7 @@ impl Ui {
     }
     fn auxiliary(&self, id: u64, passive: bool, shared: Arc<Mutex<Shared>>) -> Box<Self> {
         Box::new(Ui {
+            shell_preview: RefCell::new(None),
             surface_id: Some(id),
             passive: Cell::new(passive),
             scene: self.scene.clone(),
@@ -4073,6 +4212,27 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         let ui = &*pointer;
+        if message == WM_ACTIVATE {
+            // Record native activation even when an attachment callback has
+            // synchronously reentered this WndProc. This distinguishes actual
+            // local focus changes from inactive pixels in the remote image.
+            ui.telemetry.trace("local_window_activation", json!({
+                "hwnd": hwnd.0 as usize,
+                "active": wparam.0 & 0xffff != WA_INACTIVE as usize,
+                "foreground": GetForegroundWindow().0 as usize,
+                "other": lparam.0 as usize,
+            }));
+        }
+        if let Ok(mut shell) = ui.shell_preview.try_borrow_mut()
+            && let Some(shell) = shell.as_mut()
+        {
+            if message == WM_APP_UPDATE {
+                shell.refresh(hwnd, ui);
+            }
+            if let Some(result) = shell.handle_message(message, wparam, lparam) {
+                return result;
+            }
+        }
         match message {
             WM_COMMAND
                 if ui.surface_id.is_none() && (0x6d01..=0x6d03).contains(&(wparam.0 as u16)) =>
@@ -5276,6 +5436,7 @@ fn viewer(args: Arguments) -> Result<()> {
         handle: Some(diagnostic_writer),
     };
     let mut ui = Box::new(Ui {
+        shell_preview: RefCell::new(None),
         surface_id: None,
         passive: Cell::new(false),
         scene: scene.clone(),
@@ -5326,6 +5487,12 @@ fn viewer(args: Arguments) -> Result<()> {
     // Keep UI creation failures from leaving an unattended transport worker behind.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let shell_app_id = format!("AnyRemote.Lab.AppClient.{}", std::process::id());
+        if args.shell_preview_record.is_some() {
+            windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                &windows::core::HSTRING::from(&shell_app_id),
+            )?;
+        }
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -5360,6 +5527,15 @@ fn viewer(args: Arguments) -> Result<()> {
         }
         ui.initializing.set(false);
         publish_viewport(hwnd, &ui);
+        if let Some(record) = args.shell_preview_record.as_ref() {
+            match shell_preview::Integration::attach(hwnd, &shell_app_id, &ui, record) {
+                Ok(shell) => { ui.shell_preview.replace(Some(shell)); }
+                Err(error) => {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(error.context("attach taskbar preview to APP client"));
+                }
+            }
+        }
         let worker_stop = stop.clone();
         let worker_telemetry = telemetry.clone();
         if args.exchange {
@@ -5455,6 +5631,7 @@ fn viewer(args: Arguments) -> Result<()> {
                 ui.dispatched_key.borrow_mut().take();
             }
         };
+        ui.shell_preview.borrow_mut().take();
         {
             // Publish shutdown under the same mutex used by the sender's wait,
             // so an idle sender cannot miss the final wake and block UI teardown.
@@ -6705,6 +6882,127 @@ mod tests {
             commits: vec![],
             sent: Instant::now(),
         });
+    }
+    fn accept_shell_test_ack(queue: &mut InputQueue, seq: u64, accepted: bool) {
+        let mut response = response_for_test(ResponseKind::Ack, seq);
+        response.keyboard_state.epoch = queue.keyboard.epoch;
+        response.input_results = queue.in_flight.as_ref().unwrap().events.iter().map(|_| {
+            remote_wire::InputResult { accepted, detail: if accepted { "released" } else { "denied" }.into() }
+        }).collect();
+        queue.accept_ack(&response).unwrap();
+    }
+
+    #[test]
+    fn shell_cannot_take_input_until_old_inflight_and_both_releases_are_acknowledged() {
+        let mut queue = synchronized_queue();
+        push_test_event(&mut queue, pointer_event("down", 100));
+        stage_request(&mut queue, 1);
+        queue.begin_shell_boundary(test_identity());
+        assert!(!queue.shell_boundary_ready());
+        accept_shell_test_ack(&mut queue, 1, true);
+        assert!(!queue.shell_boundary_ready());
+        stage_request(&mut queue, 2);
+        assert!(matches!(queue.in_flight.as_ref().unwrap().events.as_slice(), [InputEvent::KeyboardReset { .. }]));
+        accept_shell_test_ack(&mut queue, 2, true);
+        assert!(!queue.shell_boundary_ready());
+        stage_request(&mut queue, 3);
+        assert!(matches!(queue.in_flight.as_ref().unwrap().events.as_slice(), [InputEvent::CancelPointer]));
+        assert!(!queue.shell_boundary_ready());
+        accept_shell_test_ack(&mut queue, 3, true);
+        assert!(queue.shell_boundary_ready());
+        assert!(!queue.push_text(&[0x4e2d], test_identity()));
+        assert!(!queue.push(QueuedInput { event:pointer_event("down", 40), identity:test_identity(), created:Instant::now() }));
+        queue.end_shell_boundary();
+        assert!(queue.push_text(&[0x4e2d], test_identity()));
+    }
+
+    #[test]
+    fn rejected_release_cannot_grant_shell_input_ownership() {
+        let mut queue = synchronized_queue();
+        queue.begin_shell_boundary(test_identity());
+        stage_request(&mut queue, 1);
+        accept_shell_test_ack(&mut queue, 1, false);
+        assert!(queue.shell_boundary_failed);
+        assert!(!queue.shell_boundary_ready());
+    }
+
+    #[test]
+    fn activating_click_waits_for_focus_handoff_and_later_blur_discards_it() {
+        let mut queue = synchronized_queue();
+        queue.begin_shell_boundary(test_identity());
+        queue.set_shell_admission(true);
+        assert!(queue.push(QueuedInput { event:pointer_event("down", 40), identity:test_identity(), created:Instant::now() }));
+        assert!(queue.push(QueuedInput { event:pointer_event("up", 40), identity:test_identity(), created:Instant::now() }));
+        assert_eq!(queue.shell_deferred_input.len(), 2);
+        stage_request(&mut queue, 1);
+        accept_shell_test_ack(&mut queue, 1, true);
+        stage_request(&mut queue, 2);
+        accept_shell_test_ack(&mut queue, 2, true);
+        assert!(queue.shell_boundary_ready());
+        assert!(queue.ordered.is_empty());
+        queue.end_shell_boundary();
+        assert_eq!(queue.take_batch()[0].event, pointer_event("down", 40));
+        assert_eq!(queue.take_batch()[0].event, pointer_event("up", 40));
+
+        queue.begin_shell_boundary(test_identity());
+        queue.set_shell_admission(true);
+        assert!(queue.push_text(&[0x4e2d], test_identity()));
+        queue.set_shell_admission(false);
+        queue.end_shell_boundary();
+        assert!(!queue.ordered.iter().any(|input| matches!(input.event, InputEvent::Text { .. })));
+    }
+
+    #[test]
+    fn discarded_shell_keys_preserve_physical_releases_and_held_blockers() {
+        let mut queue = synchronized_queue();
+        assert!(queue.raw_key(raw_control(true), Some(test_identity()), false));
+        queue.begin_shell_boundary(test_identity());
+        queue.set_shell_admission(true);
+        assert!(queue.raw_key(raw_control(false), Some(test_identity()), false));
+        queue.set_shell_admission(false);
+        assert_eq!(queue.keyboard.evidence()["blocked_physical_keys"], 0);
+        assert!(!queue.ordered.iter().any(|input| matches!(input.event, InputEvent::KeyEvent { .. })));
+
+        queue.set_shell_admission(true);
+        assert!(queue.raw_key(raw_control(true), Some(test_identity()), false));
+        queue.set_shell_admission(false);
+        assert_eq!(queue.keyboard.evidence()["blocked_physical_keys"], 1);
+        queue.raw_key(raw_control(false), Some(test_identity()), false);
+        assert_eq!(queue.keyboard.evidence()["blocked_physical_keys"], 0);
+    }
+
+    #[test]
+    fn overflowing_shell_buffer_still_observes_the_rejected_key_up() {
+        let mut queue = synchronized_queue();
+        assert!(queue.raw_key(raw_control(true), Some(test_identity()), false));
+        queue.begin_shell_boundary(test_identity());
+        queue.set_shell_admission(true);
+        assert!(queue.push_text(&vec![0x61; NORMAL_QUEUE_LIMIT], test_identity()));
+        assert!(!queue.raw_key(raw_control(false), Some(test_identity()), false));
+        assert!(queue.shell_boundary_failed);
+        assert!(queue.shell_deferred_input.is_empty());
+        assert_eq!(queue.keyboard.evidence()["blocked_physical_keys"], 0);
+    }
+
+    #[test]
+    fn first_shell_boundary_can_verify_identity_before_deferred_viewport_settles() {
+        let geometry = geometry_for_test(1, 1, 800, 500);
+        let mut shared = Shared {
+            connected: true,
+            frame: Some(Arc::new(image_for_geometry(geometry.clone()))),
+            geometry: Some(geometry),
+            viewport: Some(viewport_for_test(2, 1600, 1000, 192)),
+            ..Default::default()
+        };
+        assert!(shared.usable_frame().is_none());
+        let verified = Cell::new(false);
+        let identity = shell_preview::cleanup_identity(&shared, 456, 123, &verified)
+            .unwrap().unwrap();
+        assert!(verified.get());
+        assert_eq!((identity.hwnd, identity.pid, identity.width, identity.height), (456, 123, 0, 0));
+        assert!(shell_preview::cleanup_identity(&shared, 456, 999, &Cell::new(false)).is_err());
+        shared.connected = false;
+        assert!(shell_preview::cleanup_identity(&shared, 456, 123, &verified).unwrap().is_none());
     }
     #[test]
     fn root_updates_do_not_reset_dialog_keys_and_dialog_epoch_change_does() {

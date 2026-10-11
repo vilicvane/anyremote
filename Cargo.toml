@@ -6,7 +6,7 @@ publish = false
 default-run = "anyremote-probe"
 
 [workspace]
-members = ["crates/rds-provider", "crates/window-agent", "crates/tsf-probe", "crates/ime-bridge", "crates/virtual-channel"]
+members = ["crates/rds-provider", "crates/window-agent", "crates/tsf-probe", "crates/ime-bridge", "crates/virtual-channel", "crates/shell-preview-adapter"]
 resolver = "3"
 
 [[bin]]
@@ -54,6 +54,7 @@ name = "anyremote-passkey-bridge"
 path = "src/bin/passkey_bridge.rs"
 
 [dependencies]
+anyremote-shell-preview-lab = { path = "crates/shell-preview-adapter" }
 anyremote-ime-bridge = { path = "crates/ime-bridge" }
 anyremote-virtual-channel = { path = "crates/virtual-channel" }
 anyhow = "1"

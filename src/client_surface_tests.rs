@@ -59,6 +59,7 @@ fn native_popup_extends_outside_root_moves_and_closes_without_stopping_connectio
         let notification = Arc::new(AtomicBool::new(false));
         let telemetry = Arc::new(tests::telemetry_without_writer(false));
         let mut ui = Box::new(Ui {
+            shell_preview: RefCell::new(None),
             surface_id: None,
             passive: Cell::new(false),
             scene: scene.clone(),

@@ -1526,6 +1526,22 @@ impl ConnectionIo {
                             timing.clock_reply = clock_reply.lock().unwrap().take();
                             timing.write_started_us = elapsed_us(origin);
                         }
+                        // Best-effort phase evidence distinguishes a blocked
+                        // encoder/socket from input processing. Never wait for
+                        // logging or change connection behavior if it is full.
+                        let _ = AsyncLog::send(
+                            &logs,
+                            origin,
+                            "response_write_started",
+                            json!({
+                                "kind":message.response.kind,"seq":message.response.seq,
+                                "frame_id":message.response.frame_id,
+                                "surface":message.response.surface,
+                                "geometry_generation":message.response.geometry.as_ref().map(|g|g.generation),
+                                "viewport_generation":message.response.geometry.as_ref().map(|g|g.applied_viewport_request_generation),
+                                "pixel_bytes":message.pixels.len(),
+                            }),
+                        );
                         let stats=remote_wire::write_video_response(
                             &mut codec,
                             &mut writer,
@@ -2431,6 +2447,16 @@ impl Host {
                     last_request = received.received_at;
                     let had_events = !received.request.events.is_empty();
                     let ack = self.process_request(received, &mut placement, &capture)?;
+                    let _ = log(
+                        &mut self.log,
+                        "input_processed",
+                        json!({
+                            "seq":ack.seq,
+                            "geometry_generation":ack.geometry.as_ref().map(|g|g.generation),
+                            "viewport_generation":ack.geometry.as_ref().map(|g|g.applied_viewport_request_generation),
+                            "host_timing":ack.host_timing,
+                        }),
+                    );
                     io.outbox.push(Outbound {
                         response: ack,
                         pixels: Default::default(),
@@ -2551,6 +2577,15 @@ impl Host {
             json!({"geometry":geometry.info,"native_revision":geometry.native_revision}),
         )?;
         capture.set_geometry(geometry.clone());
+        let _ = log(
+            &mut self.log,
+            "geometry_installed",
+            json!({
+                "geometry_generation":geometry.info.generation,
+                "viewport_generation":geometry.info.applied_viewport_request_generation,
+                "native_revision":geometry.native_revision,
+            }),
+        );
         self.geometry = Some(geometry);
         self.geometry_unavailable = false;
         Ok(())

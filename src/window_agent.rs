@@ -1,6 +1,6 @@
 //! Scoped, same-bitness native window adapter. The DLL is an explicit lab dependency.
 use anyhow::{Result, ensure};
-use std::{mem::transmute, path::Path};
+use std::{mem::transmute, path::Path, time::Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -90,18 +90,26 @@ impl Agent {
     fn send(&self, owner: usize, size: isize) -> Result<()> {
         unsafe {
             let mut result = 0;
+            let started = Instant::now();
+            SetLastError(ERROR_SUCCESS);
+            let sent = SendMessageTimeoutW(
+                self.hwnd,
+                self.message,
+                WPARAM(owner),
+                LPARAM(size),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                2000,
+                Some(&mut result),
+            );
+            let error = GetLastError();
             ensure!(
-                SendMessageTimeoutW(
-                    self.hwnd,
-                    self.message,
-                    WPARAM(owner),
-                    LPARAM(size),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    2000,
-                    Some(&mut result)
-                )
-                .0 != 0,
-                "window-agent message failed"
+                sent.0 != 0,
+                "window-agent message failed: hwnd={} owner={} error={} hung={} elapsed_ms={}",
+                self.hwnd.0 as usize,
+                owner,
+                error.0,
+                IsHungAppWindow(self.hwnd).as_bool(),
+                started.elapsed().as_millis(),
             );
             ensure!(result == 0x41525731, "window-agent did not acknowledge");
             Ok(())
