@@ -1,6 +1,5 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
-  ArrowUpRight,
   Check,
   FileClock,
   MoreHorizontal,
@@ -78,6 +77,11 @@ export function WindowMenu({
   run,
   pending,
 }: { entry: WindowEntry } & Actions) {
+  const hasDocuments =
+    entry.application.capabilities.recentDocuments &&
+    entry.documents.length > 0;
+  if (!hasDocuments && !entry.mapped) return null;
+
   return (
     <Menu.Root>
       <Menu.Trigger asChild>
@@ -91,40 +95,30 @@ export function WindowMenu({
       </Menu.Trigger>
       <Menu.Portal>
         <Menu.Content className="dropdown" align="end" sideOffset={6}>
-          <Menu.Item
-            onSelect={() =>
-              run(entry.window.id, () => gateway.openWindow(entry.window.id))
-            }
-          >
-            <ArrowUpRight size={15} />
-            {entry.mapped ? '聚焦本地窗口' : '映射到本地'}
-          </Menu.Item>
-          {entry.application.capabilities.recentDocuments &&
-            entry.documents.length > 0 && (
-              <>
-                <Menu.Separator />
-                <Menu.Label>最近修改的文件</Menu.Label>
-                {entry.documents.map((doc) => (
-                  <Menu.Item
-                    key={doc.id}
-                    onSelect={() =>
-                      run(entry.window.id, () =>
-                        gateway.openWindow(entry.window.id, doc.id),
-                      )
-                    }
-                  >
-                    <FileClock size={15} />
-                    <span>
-                      {doc.name}
-                      <small>{doc.location}</small>
-                    </span>
-                  </Menu.Item>
-                ))}
-              </>
-            )}
+          {hasDocuments && (
+            <>
+              <Menu.Label>最近修改的文件</Menu.Label>
+              {entry.documents.map((doc) => (
+                <Menu.Item
+                  key={doc.id}
+                  onSelect={() =>
+                    run(entry.window.id, () =>
+                      gateway.openWindow(entry.window.id, doc.id),
+                    )
+                  }
+                >
+                  <FileClock size={15} />
+                  <span>
+                    {doc.name}
+                    <small>{doc.location}</small>
+                  </span>
+                </Menu.Item>
+              ))}
+            </>
+          )}
           {entry.mapped && (
             <>
-              <Menu.Separator />
+              {hasDocuments && <Menu.Separator />}
               <Menu.Item
                 className="danger"
                 onSelect={() =>
@@ -179,6 +173,37 @@ export function WindowCard({
           ) : null}
         </span>
       </button>
+      <div className="window-actions">
+        {entry.media ? (
+          <div className="card-media">
+            <span
+              className="track-title"
+              title={entry.media.tracks[entry.media.trackIndex]?.title}
+            >
+              {entry.media.tracks[entry.media.trackIndex]?.title}
+            </span>
+            <MediaControls
+              entry={entry}
+              gateway={gateway}
+              run={run}
+              pending={pending}
+            />
+          </div>
+        ) : entry.window.progress ? (
+          <span className={`inline-progress ${entry.window.progress.state}`}>
+            <span>
+              <i style={{ width: `${entry.window.progress.value}%` }} />
+            </span>
+            {entry.window.progress.value}%
+          </span>
+        ) : null}
+        <WindowMenu
+          entry={entry}
+          gateway={gateway}
+          run={run}
+          pending={pending}
+        />
+      </div>
     </article>
   );
 }

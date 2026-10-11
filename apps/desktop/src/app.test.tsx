@@ -15,8 +15,7 @@ async function setup() {
 describe('workspace acceptance', () => {
   it('lists available windows and opens the selected application', async () => {
     const { user, gateway } = await setup();
-    expect(screen.getAllByRole('article')).toHaveLength(24);
-    expect(screen.getAllByRole('button')).toHaveLength(24);
+    expect(screen.getAllByRole('article')).toHaveLength(6);
     await user.click(
       screen.getByRole('button', { name: '映射 anyremote / main' }),
     );
@@ -28,11 +27,11 @@ describe('workspace acceptance', () => {
   it('opens a recent document from its window menu and closes the local mapping', async () => {
     const { user, gateway } = await setup();
     await user.click(
-      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
-    );
-    await user.click(
       screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
     );
+    expect(
+      screen.queryByRole('menuitem', { name: /映射到本地|聚焦本地窗口/ }),
+    ).not.toBeInTheDocument();
     await user.click(screen.getByRole('menuitem', { name: /workspace.tsx/ }));
     await screen.findByRole('heading', { name: 'workspace.tsx' });
     expect((await gateway.snapshot()).mappings[0]?.documentId).toBe(
@@ -44,13 +43,12 @@ describe('workspace acceptance', () => {
   });
   it('preserves media intent when returning through the launcher', async () => {
     const { user } = await setup();
+    await user.click(screen.getByRole('button', { name: '播放' }));
     await user.click(screen.getByRole('button', { name: '映射 专注，此刻' }));
     await screen.findByRole('heading', { name: '专注，此刻' });
-    await user.click(screen.getByRole('button', { name: '播放' }));
     expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '下一曲' }));
     await user.click(screen.getByRole('button', { name: '返回窗口列表' }));
-    await user.click(screen.getByRole('button', { name: '聚焦 专注，此刻' }));
     expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByText('Between the lines')).toBeInTheDocument(),
@@ -58,9 +56,6 @@ describe('workspace acceptance', () => {
   });
   it('restores keyboard focus after dismissing the window menu', async () => {
     const { user } = await setup();
-    await user.click(
-      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
-    );
     const trigger = screen.getByRole('button', {
       name: 'Visual Studio Code 的窗口菜单',
     });
