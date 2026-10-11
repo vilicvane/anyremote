@@ -1,0 +1,66 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+const root=process.argv[2];
+const read=file=>JSON.parse(fs.readFileSync(path.join(root,file),'utf8').replace(/^\uFEFF/,''));
+const cases=read('cases.json');
+assert.deepEqual(cases.map(c=>c.name),['early','late']);
+for(const test of cases){
+  assert.equal(test.registry_cleanup_confirmed,true);
+  assert.equal(test.query.recent.length,1);
+  assert.equal(test.query.frequent.length,1);
+  assert.equal(test.query.recent[0].kind,'item');
+  assert.equal(test.query.recent[0].parsing_name,test.query.frequent[0].parsing_name);
+  assert.equal(test.snapshot.app_id,test.app_id);
+  assert.deepEqual(test.snapshot.parts.map(p=>p.kind),['category','tasks','known']);
+  assert.equal(test.snapshot.parts[0].title,'实验文档');
+  assert.deepEqual(test.snapshot.parts[0].captured.items.map(i=>i.title),['打开 Beta v2','打开 Alpha v2']);
+  const tasks=test.snapshot.parts[1].captured.items;
+  assert.deepEqual(tasks.map(i=>i.separator),[false,true,false]);
+  assert.equal(tasks[0].title,'打开 Alpha v2');
+  assert.equal(tasks[2].title,'打开 Beta v2');
+  assert.equal(tasks[0].arguments,`task "${test.directory}" alpha`);
+  assert.equal(tasks[2].arguments,`task "${test.directory}" beta`);
+  assert.equal(tasks[0].working_directory,test.directory);
+  assert.equal(tasks[0].icon_path,'C:\\Windows\\System32\\shell32.dll');
+  assert.deepEqual([tasks[0].icon_index,tasks[2].icon_index],[1,2]);
+  assert.equal(test.capture.filter(e=>e.kind==='commit').length,1);
+  assert.equal(test.capture.filter(e=>e.kind==='abort').length,1);
+  assert(test.capture.filter(e=>'hr'in e).every(e=>e.hr===0));
+  assert(test.capture.some(e=>e.kind==='tasks'&&e.captured.items[0].title==='打开 Alpha v999'));
+  assert(!JSON.stringify(test.snapshot).includes('v999'));
+  const installed=test.capture.findIndex(e=>e.kind==='installed');
+  const before=test.capture.slice(0,installed);
+  assert.equal(before.some(e=>e.kind==='fixture_finish'),test.name==='late');
+  assert(!before.some(e=>e.kind==='category'||e.kind==='tasks'));
+}
+const mirror=read('mirror-selftest.json');
+assert(!mirror.error);
+assert.deepEqual(mirror.results.map(r=>r.token),['alpha','beta']);
+for(const result of mirror.results){
+  assert.equal(result.after,result.before+1);
+  assert.equal(result.receipt.token,result.token);
+  assert.equal(result.receipt.working_directory,cases[1].directory);
+  assert.deepEqual(result.receipt.arguments.slice(1),['task',cases[1].directory,result.token]);
+}
+const winrt=read('winrt-identity.json');
+const resultOf=i=>JSON.parse(winrt[i].stdout);
+assert.deepEqual(resultOf(0).items,resultOf(1).items);
+assert.equal(resultOf(1).items.length,2);
+assert.notEqual(winrt[0].exe,winrt[1].exe);
+assert.equal(winrt[0].app_id,winrt[1].app_id);
+assert.deepEqual(resultOf(2).items,[]);
+assert.notEqual(winrt[0].app_id,winrt[2].app_id);
+assert.deepEqual(resultOf(4).items,[]);
+assert.deepEqual(JSON.parse(read('winrt-query.json').stdout).items,[]);
+const nativeClick=read('native-click.json');
+const nativeReceipt=read('native-click-receipt.json');
+assert.equal(nativeReceipt.after,nativeClick.before+1);
+assert.equal(nativeReceipt.receipt.token,'alpha');
+assert.equal(nativeReceipt.receipt.working_directory,cases[1].directory);
+assert(read('native-cleanup.json').exited);
+assert(fs.existsSync(path.join(root,'native-menu.png')));
+const result={passed:true,cases:cases.length,public_lists:4,committed_snapshots:2,abort_preserved:true,late_recovered:true,remote_executions:2,winrt_same_app_id_readback:true,winrt_cleanup:true,native_shell_click:true};
+fs.writeFileSync(path.join(root,'verified.json'),JSON.stringify(result,null,2));
+console.log(result);

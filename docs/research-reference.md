@@ -12,6 +12,8 @@
 
 2026-10-11 追加 [任务栏进度采集验证](taskbar-progress.md)：两种进度 API 的精确捕获、本机原生显示和快照恢复已验证；无注入 UIA 能读取近似比例，但本轮无法据此区分普通、暂停和错误状态。
 
+同日追加 [任务栏与 Shell 能力总览](taskbar-shell-validation.md)：传统／现代标签、Jump List、托盘、AppID 分组、overlay 与提醒分别验证，提供独立验收入口，并区分实际 Shell、进程内观测和本机镜像的证据范围。
+
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
 | 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |
