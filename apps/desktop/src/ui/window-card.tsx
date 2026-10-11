@@ -147,6 +147,14 @@ export function WindowCard({
   pending,
 }: { entry: WindowEntry } & Actions) {
   const busy = pending.has(entry.window.id);
+  const trackTitle = entry.media?.tracks[entry.media.trackIndex]?.title;
+  const progress = entry.window.progress;
+  const progressState = {
+    normal: '进行中',
+    paused: '已暂停',
+    error: '发生错误',
+    indeterminate: '进行中',
+  };
   return (
     <article className="window-card">
       <button
@@ -176,12 +184,11 @@ export function WindowCard({
       <div className="window-actions">
         {entry.media ? (
           <div className="card-media">
-            <span
-              className="track-title"
-              title={entry.media.tracks[entry.media.trackIndex]?.title}
-            >
-              {entry.media.tracks[entry.media.trackIndex]?.title}
-            </span>
+            {trackTitle && (
+              <span className="track-title" title={trackTitle}>
+                {trackTitle}
+              </span>
+            )}
             <MediaControls
               entry={entry}
               gateway={gateway}
@@ -189,14 +196,33 @@ export function WindowCard({
               pending={pending}
             />
           </div>
-        ) : entry.window.progress ? (
-          <span className={`inline-progress ${entry.window.progress.state}`}>
-            <span>
-              <i style={{ width: `${entry.window.progress.value}%` }} />
-            </span>
-            {entry.window.progress.value}%
-          </span>
         ) : null}
+        {progress && (
+          <div
+            className={`window-progress ${progress.state}`}
+            role="progressbar"
+            aria-label={`${entry.window.title}进度`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={
+              progress.state === 'indeterminate' ? undefined : progress.value
+            }
+            aria-valuetext={
+              progress.state === 'indeterminate'
+                ? progressState[progress.state]
+                : `${progressState[progress.state]} ${progress.value}%`
+            }
+          >
+            <span className="progress-detail">
+              {progress.state === 'normal'
+                ? `${progress.value}%`
+                : progressState[progress.state]}
+            </span>
+            <span className="progress-track">
+              <i style={{ width: `${progress.value}%` }} />
+            </span>
+          </div>
+        )}
         <WindowMenu
           entry={entry}
           gateway={gateway}

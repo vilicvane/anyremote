@@ -25,7 +25,7 @@ pnpm tauri build
 
 入口网格随窗口宽度自动调整列数；默认宽度显示 3 列，最小桌面窗口宽度显示 2 列。卡片以应用图标占位，展示窗口标题及应用名，点击映射／聚焦；保留媒体控制、进度和最近文件等功能。菜单不重复提供映射／聚焦，没有可用菜单功能时隐藏菜单。当前提供 6 个示例窗口。
 
-附加功能叠放在预览内部：媒体控制和进度位于底部，菜单位于右上角，不占用额外卡片高度。覆盖层的空白区域仍可点击映射，按钮支持键盘操作。
+预览与标题分开排列；附加操作均叠放在预览内部，不增加卡片高度。媒体控制及有值时的曲名融入底部渐变遮罩，菜单位于右上角，在悬停、键盘聚焦或菜单展开时显示；触屏设备直接显示。进度常驻为底边细线，数值按需显示；媒体与进度共存时数值移到左上角，避免覆盖按钮。覆盖层空白仍可点击映射。
 
 悬停 **AnyRemote 入口**的任务栏图标，可直接看到各目标顶层窗口的原生预览。点击某个预览会打开独立映射，重复点击会聚焦它；映射后的窗口仍按远端 APP 独立分组。当前预览使用对应应用图标占位，没有真实远端画面。入口预览没有关闭远端窗口的语义。
 
@@ -70,6 +70,8 @@ Windows 使用窗口级 AppUserModelID，而非共享宿主进程的默认分组
 
 缩略图媒体图标使用白色填充、黑色细描边，避免固定灰色在深色任务栏中看起来像禁用状态；悬停、按下和禁用效果交由 Shell 绘制。此方式遵循 [Windows 缩略图图像可访问性建议](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarsetimagelist#accessibility)，与客户端 WebView 主题独立。
 
+媒体名称当前来自演示数据，尚未采集真实应用元数据。Windows GSMTC 的 `TryGetMediaPropertiesAsync()` 可读取已接入系统媒体控制的应用发布的 `Title`、`Artist`、`AlbumTitle` 和 `Thumbnail`，后续可按 `MediaPropertiesChanged` 事件更新。该能力不适用于任意应用；`SourceAppUserModelId` 只标识源 APP，不提供 HWND，多窗口下媒体会话与目标窗口的准确关联仍需验证。本仓库尚未完成这条采集路径的实测验收，也不能从任务栏按钮采集结果推导已获得曲名。参考：[媒体属性](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmediaproperties?view=winrt-26100)、[会话接口](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)、[源应用身份](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession.sourceappusermodelid?view=winrt-26100)。
+
 Windows 机制参考：[AppUserModelID](https://learn.microsoft.com/en-us/windows/win32/shell/appids)、[窗口属性释放](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetpropertystoreforwindow)、[任务栏扩展](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions)。
 
 产品单独拥有 Cargo workspace/锁文件，隔离桌面工具链与公共 crates；不依赖 `research/` 或预研 Demo 协议。
@@ -102,3 +104,5 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D w
 2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。桌面操作已核对入口画面、不同窗口图标，以及关闭入口后保留映射并重新创建入口、保留媒体状态。用户确认原生缩略图媒体按钮可点击，播放状态与图标同步；据反馈修正了固定灰色图标在深色任务栏中看似禁用的问题，用户复核新版按钮清晰、状态正常。
 
 2026-10-11：用户确认 AnyRemote 入口弹出层中的目标预览可见，点击可打开独立映射。系统实际请求了 6 个目标的 DWM 图像。新增隐藏 HWND 测试覆盖目标选择、AppID、激活路由、无关闭语义和父窗口销毁清理；位图测试覆盖尺寸边界、透明边缘、原生 BGRA 像素及方向。当前 12 项前端测试、12 项 Rust 测试通过。
+
+同日入口网格重设计：在 320、540、820、1280 像素视口验证无横向溢出、附加功能不增加卡片高度，并检查静止/悬停画面、菜单键盘焦点、最近文件映射、媒体状态同步和触屏操作。本轮浏览器截图及检查脚本位于 `artifacts/desktop-20261011/`，不代表已完成所有原生 WebView 或真实媒体采集场景的验收。
