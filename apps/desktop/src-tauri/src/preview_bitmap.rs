@@ -1,0 +1,255 @@
+//! Owned, opaque previews for launcher tabs until remote frames are available.
+use windows::{
+    Win32::{
+        Foundation::E_INVALIDARG,
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+            HBITMAP,
+        },
+    },
+    core::{Error, Result},
+};
+
+const BACKGROUND: [u8; 3] = [248, 250, 252];
+
+/// An exclusively owned DIB. The handle remains valid until this value is dropped.
+pub struct Bitmap(HBITMAP);
+
+impl Bitmap {
+    /// Creates a restrained placeholder that fits the Shell's requested bounds.
+    pub fn from_icon(
+        icon: &tauri::image::Image<'_>,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Self> {
+        let (width, height) = dimensions(max_width, max_height)?;
+        let icon_width = icon.width() as usize;
+        let icon_height = icon.height() as usize;
+        let expected_length = icon_width
+            .checked_mul(icon_height)
+            .and_then(|length| length.checked_mul(4));
+
+        if icon_width == 0 || icon_height == 0 || expected_length != Some(icon.rgba().len()) {
+            return Err(Error::new(E_INVALIDARG, "Invalid preview icon dimensions"));
+        }
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+
+        // SAFETY: info describes a bounded, top-down 32-bit DIB; bits receives
+        // its writable storage. The owned handle keeps that storage alive.
+        let bitmap =
+            Self(unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)? });
+        // SAFETY: CreateDIBSection succeeded. At 32 bits per pixel, every row is
+        // DWORD aligned without padding, so this is the exact allocation size.
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(bits.cast::<u8>(), width as usize * height as usize * 4)
+        };
+
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[BACKGROUND[2], BACKGROUND[1], BACKGROUND[0], 255]);
+        }
+
+        let scale = (64.0 / icon_width.max(icon_height) as f64)
+            .min((width / 2).max(1) as f64 / icon_width as f64)
+            .min((height / 2).max(1) as f64 / icon_height as f64)
+            .min(1.0);
+        let drawn_width = (icon_width as f64 * scale).round().max(1.0) as u32;
+        let drawn_height = (icon_height as f64 * scale).round().max(1.0) as u32;
+        let left = (width - drawn_width) / 2;
+        let top = (height - drawn_height) / 2;
+
+        for y in 0..drawn_height {
+            for x in 0..drawn_width {
+                let source_x =
+                    (f64::from(x) + 0.5) * icon_width as f64 / f64::from(drawn_width) - 0.5;
+                let source_y =
+                    (f64::from(y) + 0.5) * icon_height as f64 / f64::from(drawn_height) - 0.5;
+                let pixel = sample_icon(icon, source_x, source_y);
+                let offset = (((top + y) * width + left + x) * 4) as usize;
+                pixels[offset..offset + 4].copy_from_slice(&pixel);
+            }
+        }
+
+        Ok(bitmap)
+    }
+
+    pub fn handle(&self) -> HBITMAP {
+        self.0
+    }
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        // SAFETY: this DIB is exclusively owned and never selected into a DC.
+        unsafe {
+            let _ = DeleteObject(self.0.into());
+        }
+    }
+}
+
+fn dimensions(max_width: u32, max_height: u32) -> Result<(u32, u32)> {
+    if max_width == 0 || max_height == 0 {
+        return Err(Error::new(E_INVALIDARG, "Preview bounds must be nonzero"));
+    }
+
+    let width = max_width.min(1024);
+    let height = max_height.min(640);
+
+    Ok(if width * 10 <= height * 16 {
+        (width, (width * 10 / 16).max(1))
+    } else {
+        ((height * 16 / 10).max(1), height)
+    })
+}
+
+/// Interpolates premultiplied colors before compositing onto the opaque canvas,
+/// so transparent icon edges do not introduce dark or colored fringes.
+fn sample_icon(icon: &tauri::image::Image<'_>, x: f64, y: f64) -> [u8; 4] {
+    let x = x.clamp(0.0, f64::from(icon.width() - 1));
+    let y = y.clamp(0.0, f64::from(icon.height() - 1));
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(icon.width() - 1);
+    let y1 = (y0 + 1).min(icon.height() - 1);
+    let dx = x.fract();
+    let dy = y.fract();
+    let mut color = [0.0; 3];
+    let mut alpha = 0.0;
+
+    for (sx, sy, weight) in [
+        (x0, y0, (1.0 - dx) * (1.0 - dy)),
+        (x1, y0, dx * (1.0 - dy)),
+        (x0, y1, (1.0 - dx) * dy),
+        (x1, y1, dx * dy),
+    ] {
+        let offset = (sy as usize * icon.width() as usize + sx as usize) * 4;
+        let rgba = &icon.rgba()[offset..offset + 4];
+        let weighted_alpha = f64::from(rgba[3]) / 255.0 * weight;
+        alpha += weighted_alpha;
+
+        for channel in 0..3 {
+            color[channel] += f64::from(rgba[channel]) * weighted_alpha;
+        }
+    }
+
+    let rgb: [u8; 3] = std::array::from_fn(|channel| {
+        (color[channel] + f64::from(BACKGROUND[channel]) * (1.0 - alpha)).round() as u8
+    });
+
+    // The canvas is opaque; its BGRA representation is also premultiplied.
+    [rgb[2], rgb[1], rgb[0], 255]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DIBSECTION, DeleteDC, GetDIBits, GetObjectW,
+    };
+
+    #[test]
+    fn preview_respects_shell_bounds_and_allocation_limit() {
+        for (bounds, expected) in [
+            ((320, 200), (320, 200)),
+            ((320, 100), (160, 100)),
+            ((100, 200), (100, 62)),
+            ((u32::MAX, u32::MAX), (1024, 640)),
+            ((1, 1), (1, 1)),
+            ((1, 200), (1, 1)),
+            ((200, 1), (1, 1)),
+        ] {
+            assert_eq!(dimensions(bounds.0, bounds.1).unwrap(), expected);
+        }
+
+        assert!(dimensions(0, 100).is_err());
+        assert!(dimensions(100, 0).is_err());
+    }
+
+    #[test]
+    fn transparent_icon_edges_do_not_bleed_color_into_preview() {
+        let icon = tauri::image::Image::new_owned(vec![255, 0, 0, 0, 0, 0, 0, 255], 2, 1);
+
+        assert_eq!(sample_icon(&icon, 0.0, 0.0), [252, 250, 248, 255]);
+        assert_eq!(sample_icon(&icon, 0.5, 0.0), [126, 125, 124, 255]);
+        assert_eq!(sample_icon(&icon, 1.0, 0.0), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn native_bitmap_has_top_down_bgra_pixels() {
+        let icon = tauri::image::Image::new_owned(vec![20, 40, 60, 255, 70, 90, 110, 255], 1, 2);
+        let bitmap = Bitmap::from_icon(&icon, 16, 10).unwrap();
+        let mut dib = DIBSECTION::default();
+
+        // SAFETY: bitmap owns a live DIB; dib is sized for the queried metadata.
+        let bytes = unsafe {
+            GetObjectW(
+                bitmap.handle().into(),
+                size_of::<DIBSECTION>() as i32,
+                Some((&mut dib as *mut DIBSECTION).cast()),
+            )
+        };
+
+        assert_eq!(bytes as usize, size_of::<DIBSECTION>());
+        assert_eq!(dib.dsBmih.biWidth, 16);
+        // GetObject normalizes this height to positive even for a top-down DIB
+        // (Microsoft KB186586). Verify orientation through GDI readback below.
+        assert_eq!(dib.dsBmih.biHeight, 10);
+        assert_eq!(dib.dsBmih.biBitCount, 32);
+        // SAFETY: the live bitmap owns 16 × 10 tightly packed 32-bit pixels.
+        let pixels =
+            unsafe { std::slice::from_raw_parts(dib.dsBm.bmBits.cast::<u8>(), 16 * 10 * 4) };
+        assert_eq!(&pixels[..4], &[252, 250, 248, 255]);
+        let center = (4 * 16 + 7) * 4;
+        assert_eq!(&pixels[center..center + 4], &[60, 40, 20, 255]);
+
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 16,
+                biHeight: -10,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut top_down_pixels = [0u8; 16 * 10 * 4];
+        // SAFETY: the private memory DC and live, unselected bitmap stay on this
+        // thread. The output buffer exactly fits the requested top-down image.
+        let rows = unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let rows = GetDIBits(
+                dc,
+                bitmap.handle(),
+                0,
+                10,
+                Some(top_down_pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteDC(dc);
+            rows
+        };
+
+        assert_eq!(rows, 10);
+        // Different upper/lower colors detect inverted storage. GDI's BI_RGB
+        // conversion does not promise to preserve the otherwise unused alpha.
+        assert_eq!(&top_down_pixels[center..center + 3], &[60, 40, 20]);
+        let below = center + 16 * 4;
+        assert_eq!(&top_down_pixels[below..below + 3], &[110, 90, 70]);
+    }
+}

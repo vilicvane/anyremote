@@ -16,7 +16,7 @@ impl Host {
         })
     }
 
-    fn snapshot(&self) -> Result<Directory, String> {
+    pub(crate) fn snapshot(&self) -> Result<Directory, String> {
         self.directory
             .lock()
             .map(|state| state.clone())
@@ -71,6 +71,32 @@ pub async fn open_mapped_window(
 ) -> Result<(), String> {
     authorize(&view, Some(&window_id))?;
     let _operation = host.operations.lock().await;
+    open_window(app, &host, window_id, document_id).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn open_taskbar_window(
+    app: AppHandle,
+    window_id: String,
+    alive: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let host = app.state::<Host>();
+    let _operation = host.operations.lock().await;
+    // A click can queue behind another native operation. Closing the launcher
+    // cancels queued clicks before they begin creating or focusing a mapping.
+    if !alive.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    open_window(app.clone(), &host, window_id, None).await
+}
+
+/// Callers hold the operation lock; both entry points validate the same targets.
+async fn open_window(
+    app: AppHandle,
+    host: &Host,
+    window_id: String,
+    document_id: Option<String>,
+) -> Result<(), String> {
     let snapshot = host.snapshot()?;
     let remote = snapshot.validate_open(&window_id, document_id.as_deref())?;
     let application = snapshot
@@ -245,7 +271,10 @@ pub async fn show_library(app: AppHandle, host: tauri::State<'_, Host>) -> Resul
             .build()
             .map_err(|error| error.to_string())?,
     };
-    crate::shell::prepare(&window, None, None, None).await?;
+    if let Err(error) = crate::shell::prepare(&window, None, None, None).await {
+        let _ = window.destroy();
+        return Err(error);
+    }
     window.show().map_err(|error| error.to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())

@@ -23,6 +23,8 @@ pnpm tauri build
 
 ## 验收入口
 
+悬停 **AnyRemote 入口**的任务栏图标，可直接看到各目标顶层窗口的原生预览。点击某个预览会打开独立映射，重复点击会聚焦它；映射后的窗口仍按远端 APP 独立分组。当前预览使用对应应用图标占位，没有真实远端画面。入口预览没有关闭远端窗口的语义。
+
 1. 点击列表中的应用创建本地窗口；重复点击聚焦已有窗口。关闭映射后，列表中的勾选状态消失。
 2. 同时打开不同应用，检查任务栏各自分组和图标；AnyRemote 客户端入口单独成组。分组身份由稳定的后端 ID 与 APP ID 决定，同一 APP 的多个窗口共用身份，与标题、窗口 ID 和进程 ID 无关。
 3. 打开“音乐”，将鼠标悬停在其任务栏图标上，在 **Windows 原生缩略图下方** 使用上一曲、播放/暂停、下一曲。窗口内和列表内状态同步；当前没有实际音频。
@@ -46,11 +48,17 @@ pnpm tauri build
 | `src-tauri/src/shell.rs`                       | 原生 Shell 适配入口，在 UI 线程执行 Windows 操作              |
 | `src-tauri/src/shell_windows.rs`               | 每个窗口的 AppUserModelID、分组、属性释放                     |
 | `src-tauri/src/taskbar.rs`                     | Windows 缩略图媒体按钮、原生消息回调、进度及资源生命周期      |
+| `src-tauri/src/launcher_previews.rs`           | 入口任务栏目标预览、原生代理 HWND、点击映射及生命周期         |
+| `src-tauri/src/preview_bitmap.rs`              | 按 DWM 请求尺寸生成有界、透明度正确的图标占位位图             |
 | `public/app-icons/` / `src-tauri/src/icons.rs` | 示例应用图标源与原生窗口图标                                  |
 
 Rust 宿主维护单一权威状态，递增 revision 的事件同步各窗口；前端忽略迟到快照。动作使用已知标识，映射窗口只能操作自己的窗口和应用媒体会话。没有周期轮询、无界队列、模拟网络等待或自动推进的假进度。
 
 Windows 使用窗口级 AppUserModelID，而非共享宿主进程的默认分组。映射窗口尚无持久重启目标，暂时禁用其固定/重新启动入口；客户端入口不受影响。属性在 `WM_NCDESTROY` 中清空，COM 对象、窗口子类和图标有明确所有权。
+
+入口采用 `RegisterTab` / `SetTabOrder`，每个已发现的顶层窗口对应一个隐藏代理 HWND。代理和入口必须共享显式 AppUserModelID；仅注册父子关系而身份不一致时，即使 API 返回成功，预览也可能不显示。实际映射窗口不注册到入口组。DWM 请求在本机即时回应，不阻塞等待后端；关闭入口会注销并销毁代理，重新打开入口会重建。每次 `TaskbarButtonCreated` 都重新注册，预留 Explorer 重建后的恢复路径，未主动重启用户的 Explorer 验收。
+
+远端窗口自身可能包含多个虚拟窗口或标签；入口始终只展示该顶层窗口的一个预览。源端内部标签采集与映射后的多标签呈现仍由后续模块接入，本轮没有扩展其状态模型。
 
 媒体工具栏和进度等待 `TaskbarButtonCreated` 后再应用；再次收到该事件时重建呈现。媒体动作由 `THBN_CLICKED` 回到同一宿主动作路径；本地按钮和未来远端事件都应更新统一状态。跨线程排队的媒体更新通过 revision 丢弃旧状态。进度接口返回实际 HRESULT 错误，未就绪时保存最新值等待系统事件。没有通过改变进程 AppUserModelID 来模拟多个应用。
 
@@ -86,3 +94,5 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D w
 本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/`，不作为运行依赖。修改示例 SVG 后，可用 `pnpm exec tauri icon public/app-icons/<kind>.svg --output src-tauri/icons/apps/<kind> --png 64` 更新对应原生图标。
 
 2026-10-10：12 项前端测试、7 项 Rust 测试及严格 lint/typecheck 通过，release EXE 构建成功。release 内嵌资源、最近文档选择、窗口复用/关闭、多窗口媒体同步、跨窗口越权拒绝、原生进度 100%/暂停通过自动验收；实际收到 TaskbarButtonCreated，媒体工具栏注册和进度设置成功。桌面操作已核对入口画面、不同窗口图标，以及关闭入口后保留映射并重新创建入口、保留媒体状态。用户确认原生缩略图媒体按钮可点击，播放状态与图标同步；据反馈修正了固定灰色图标在深色任务栏中看似禁用的问题，用户复核新版按钮清晰、状态正常。
+
+2026-10-11：用户确认 AnyRemote 入口弹出层中的目标预览可见，点击可打开独立映射。系统实际请求了 6 个目标的 DWM 图像。新增隐藏 HWND 测试覆盖目标选择、AppID、激活路由、无关闭语义和父窗口销毁清理；位图测试覆盖尺寸边界、透明边缘、原生 BGRA 像素及方向。当前 12 项前端测试、12 项 Rust 测试通过。

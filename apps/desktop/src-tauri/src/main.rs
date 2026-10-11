@@ -3,6 +3,8 @@
 mod host;
 mod icons;
 mod model;
+#[cfg(windows)]
+mod preview_bitmap;
 mod shell;
 
 use tauri::Manager;

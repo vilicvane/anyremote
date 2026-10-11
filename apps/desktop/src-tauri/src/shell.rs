@@ -2,15 +2,16 @@
 use crate::model::{Application, Directory, MediaSession, Progress};
 use tauri::WebviewWindow;
 
+#[cfg(windows)]
+const LIBRARY_ID: &str = "dev.anyremote.desktop";
+
 /// Called from Tauri's setup callback, on the window's owning UI thread.
 pub fn initialize_library(window: &WebviewWindow) -> Result<(), String> {
     #[cfg(windows)]
-    windows::install(
-        window.hwnd().map_err(|e| e.to_string())?,
-        "dev.anyremote.desktop",
-        false,
-    )
-    .map_err(|e| format!("无法设置窗口任务栏身份：{e}"))?;
+    windows::install(window.hwnd().map_err(|e| e.to_string())?, LIBRARY_ID, false)
+        .map_err(|e| format!("无法设置窗口任务栏身份：{e}"))?;
+    #[cfg(windows)]
+    launcher::install(window)?;
     #[cfg(not(windows))]
     let _ = window;
     Ok(())
@@ -39,7 +40,7 @@ pub async fn prepare(
                     .and_then(|hwnd| {
                         windows::install(
                             hwnd,
-                            identity.as_deref().unwrap_or("dev.anyremote.desktop"),
+                            identity.as_deref().unwrap_or(LIBRARY_ID),
                             identity.is_some(),
                         )
                         .map_err(|e| format!("无法设置窗口任务栏身份：{e}"))?;
@@ -51,6 +52,8 @@ pub async fn prepare(
                                 progress,
                             )
                             .map_err(|e| format!("无法创建任务栏媒体按钮：{e}"))?;
+                        } else {
+                            launcher::install(&owned_window)?;
                         }
                         Ok(())
                     });
@@ -74,6 +77,9 @@ mod windows;
 
 #[cfg(windows)]
 use tauri::Manager;
+#[cfg(windows)]
+#[path = "launcher_previews.rs"]
+mod launcher;
 #[cfg(windows)]
 #[path = "taskbar.rs"]
 mod taskbar;
