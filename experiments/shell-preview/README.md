@@ -4,9 +4,12 @@ An unpublished Windows experiment for presenting the remote taskbar preview pane
 as pixels and returning pointer input to the remote Shell. The application remains
 responsible for its original tabs and windows. The native three-tab panel has been
 captured over QUIC; selecting the green tab and closing the blue tab reached the
-source application. See [the evidence report](../../docs/taskbar-preview-video.md)
-for the exact scope, completed protocol lifecycle checks, and remaining Host UI
-acceptance.
+source application. The current client opens minimized as **AnyRemote - Taskbar
+Video Preview**. Hovering its taskbar icon is now the preview entry point. This
+new local hover integration passed its VM UI acceptance using a recorded panel
+image. Real Host user acceptance is still pending; the earlier real-source images
+came from a separate, larger client window. See
+[the evidence report](../../docs/taskbar-preview-video.md) for the distinction.
 
 ## Capture and transport
 
@@ -16,8 +19,9 @@ notifications. The verified Windows 11 panel belongs to Explorer's
 `XamlExplorerHostIslandWindow`: its HWND covers 1920×1080, while its nontransparent
 preview occupies about 650×158 pixels. WGC captures that HWND, then the source
 validates and crops the alpha bounds near the selected taskbar button. It preserves
-the panel's pixels and alpha; the Host composites them against the local panel
-background. It does not rebuild titles, tab images, or close buttons.
+the panel's pixels and alpha. The current client presents them in its own
+nonactivating layered popup, preserving transparent corners and shadows over the
+local desktop. It does not rebuild titles, tab images, or close buttons.
 
 Each BGRA frame is compressed independently with lossless LZ4 and sent with its
 geometry and generation over one authenticated QUIC connection and one
@@ -31,6 +35,40 @@ checks the surface generation, window identity, geometry, and hit target before
 starting a pointer gesture. Capture and UI refresh use notifications, not a
 sampling timer. QUIC keepalive and idle deadlines only maintain or expire the
 connection.
+
+## Local taskbar integration
+
+The public DWM customization APIs accept thumbnail bitmaps; they do not provide an
+arbitrary interactive video surface inside Explorer's native preview panel.
+`DWMWA_DISALLOW_PEEK` disables the full-size Peek view, not the taskbar preview
+panel. See Microsoft's [DwmSetIconicThumbnail documentation](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmseticonicthumbnail)
+and [DWMWINDOWATTRIBUTE documentation](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute).
+
+The experiment therefore uses a separate local popup. UIA validates this client's
+own AppID taskbar button before placing an almost transparent input window
+(`alpha=1` out of 255) over that button. This hover shield keeps Explorer's default
+preview from competing with the remote panel. It does not cover unrelated
+application buttons or modify Explorer. An earlier approach hid the shield on
+button-down and injected that event at the unchanged pointer position. Two
+stricter VM runs showed that the first click did not restore the
+window, despite successful input injection. That handoff has been removed.
+
+The shield now handles a complete left-button gesture and directly restores,
+activates, or minimizes its own client window. Moving outside the button or
+dragging beyond the system threshold cancels the gesture. Right-click opens this
+client window's standard system menu. VM tests confirmed first-click restore and
+foreground activation, second-click minimize, and system-menu display/dismissal.
+They do not reproduce Explorer's Jump List,
+Shift/middle-click new-instance behavior, or taskbar drag reordering. No synthetic
+button event is handed off to Explorer by this path.
+
+The popup is positioned above the button and scaled for the local DPI. Leaving
+the button, popup, and connecting gap closes it; an external click or an actual
+foreground-window change also requests cancellation. The main window contains
+a read-only image, status, and usage hint; pointer input there is not forwarded.
+The old **Open preview** button has been removed. This
+adapter currently supports the primary display's bottom taskbar. Secondary,
+vertical, or automatically hidden taskbars are outside the tested scope.
 
 ## Start the experiment
 
@@ -109,9 +147,10 @@ did not execute.
 
 ## Acceptance and boundaries
 
-Use **Open preview**, then move over and select an item in the pixel panel. The
-remote Shell handles its hover effect, tab selection, and close button. Escape
-requests cancellation. The source application must expose a real taskbar group;
+Hover the taskbar icon for **AnyRemote - Taskbar Video Preview**, then move into
+the popup and select an item. The remote Shell handles its hover effect, tab
+selection, and close button. Move outside the popup/button region to dismiss it;
+external clicks and foreground changes also close it. The source application must expose a real taskbar group;
 the launcher does not create the fixture. Closing a tab changes that source
 application's state, so the original three-tab example may later show fewer tabs.
 
@@ -119,8 +158,33 @@ VM evidence covers the three-tab image, green/red selection, blue/green close,
 rapid panel reopen with a new generation, stale-generation rejection, drag-out
 release, disconnect while pressed, transparent-pixel rejection, and safe source
 shutdown while a close button is held. The cancellation cases produced no extra
-source activation or close. These were protocol probes against the real Shell;
-the native Host client's `WM_ACTIVATE` focus-loss path still needs UI acceptance.
+source activation or close. These were protocol probes against the real Shell,
+and the recorded Host screenshot shows the previous standalone display window.
+They do not establish the new taskbar hover shield or its local window controls.
+The VM UI suite passed exact button anchoring, nonactivating popup display,
+click-down/up forwarding, release outside with negative coordinates and `Blur`,
+leave dismissal, first-click restore/foreground, second-click minimize, reentry,
+20 rapid clicks with 40 strictly alternating edges, and the local system menu's
+display/dismissal. The fixture closed and the left button was released. Its
+record is `artifacts/shell-preview-20261011/hover-acceptance-latest.json`; the guest
+run is `C:\AnyRemoteLab\shell-hover-20261011\acceptance-903dae21597441aca82c7576acdee5f3`.
+The inspected `artifacts/shell-preview-20261011/hover-ui.png` shows the popup above
+the client's button with transparent corners. Eight unit tests and strict Clippy
+for all targets also pass. Host user acceptance remains pending.
+
+`examples/hover_fixture.rs` isolates the local UI lifecycle inside `ANYREMOTE-LAB`.
+It reads a saved top-down BGRA preview BMP and a new log path, publishes that
+recorded image on `Open`, and records the client's commands. It does not connect
+to a source or inject input into the remote Shell. This avoids feedback from the
+source moving the same desktop's pointer while testing hover, dismissal, and
+button behavior. Results from this fixture only establish local client UI
+behavior; they cannot prove fresh capture, QUIC delivery, or source tab actions.
+The repeatable [Test-HoverFixture.ps1](Test-HoverFixture.ps1) harness runs only
+inside `ANYREMOTE-LAB` ordinary interactive session 1, after deploying the fixture
+and its BMP. It moves the VM pointer and restores it on completion; it does not
+operate the Host pointer. The harness's bounded observation waits are diagnostic
+checks, not client frame or input timers. The passing record above uses this
+recorded-image fixture, separately from the earlier real-source protocol tests.
 
 The probe's bounded observation after a click waits for Explorer to process the
 input before examining the independent fixture log. Its `--observe-ms` and
@@ -144,6 +208,9 @@ input before examining the independent fixture log. Its `--observe-ms` and
 - The source is persistent so opening, interacting with, and dismissing the panel
   does not repeatedly launch interactive diagnostic processes. Shell hover delays
   remain native Shell behavior; deployment deadlines are only failure bounds.
-- This is a lab client, not the formal AnyRemote client or a complete native Host
-  taskbar integration. The launcher does not change taskbar grouping preferences,
+- This is a lab client, not the formal AnyRemote client. Its taskbar popup is an
+  application-owned layered window, not an injected native Explorer preview.
+  Its local taskbar button controls only this client window; Jump Lists,
+  Shift/middle-click new instances, and drag reordering are not supported.
+  The launcher does not change taskbar grouping preferences,
   pinned applications, or the original application's published tab model.

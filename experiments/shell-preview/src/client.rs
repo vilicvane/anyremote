@@ -17,18 +17,23 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE},
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE},
+            Shell::SetCurrentProcessExplicitAppUserModelID,
             WindowsAndMessaging::*,
         },
     },
-    core::w,
+    core::{HSTRING, w},
 };
 
+use crate::preview_popup::PreviewPopup;
+use crate::taskbar_hover::{
+    HOVER_OPEN, HOVER_WAKE, HoverAnchor, LEFT_BUTTON_DOWN, LEFT_BUTTON_UP, OVER_POPUP,
+    decode_mouse_point,
+};
 use crate::{Command, Update};
 
 const FRAME_READY: u32 = WM_APP + 1;
 const DISCONNECTED: u32 = WM_APP + 2;
-const OPEN_BUTTON: usize = 100;
 
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
@@ -83,6 +88,34 @@ struct State {
     disconnected: bool,
     closing: bool,
     error: Option<String>,
+    owner: HWND,
+    anchor: Option<HoverAnchor>,
+    popup: Option<PreviewPopup>,
+    popup_rect: Option<RECT>,
+    hover_open: bool,
+    hover_has_frame: bool,
+    hover_blocked: bool,
+    hover_foreground: HWND,
+}
+
+fn contains(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn hover_contains(button: RECT, popup: Option<RECT>, point: POINT) -> bool {
+    contains(button, point)
+        || popup.is_some_and(|popup| {
+            contains(popup, point)
+                || contains(
+                    RECT {
+                        left: button.left,
+                        right: button.right,
+                        top: popup.bottom,
+                        bottom: button.top,
+                    },
+                    point,
+                )
+        })
 }
 
 fn background_bgr() -> anyhow::Result<[u8; 3]> {
@@ -163,6 +196,12 @@ impl State {
     }
 
     unsafe fn blur(&mut self, window: HWND) {
+        self.hover_open = false;
+        self.hover_has_frame = false;
+        self.popup_rect = None;
+        if let Some(popup) = &mut self.popup {
+            popup.hide();
+        }
         if self.captured_generation.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
         }
@@ -174,11 +213,198 @@ impl State {
             return;
         }
         self.closing = true;
+        if let Some(popup) = &mut self.popup {
+            popup.hide();
+        }
+        if let Some(anchor) = &mut self.anchor {
+            anchor.suppress(true);
+        }
+        self.anchor.take();
         self.captured_generation = None;
         let _ = unsafe { ReleaseCapture() };
         // If this fails, endpoint teardown is the required cleanup path.
         let _ = self.commands.try_send(Command::Blur);
         let _ = unsafe { DestroyWindow(window) };
+    }
+
+    unsafe fn open_hover(&mut self) {
+        if self.hover_open || self.hover_blocked || self.closing || self.disconnected {
+            return;
+        }
+        self.hover_open = true;
+        self.hover_has_frame = false;
+        self.hover_foreground = unsafe { GetForegroundWindow() };
+        unsafe {
+            self.send(self.owner, Command::Open);
+        }
+    }
+
+    unsafe fn show_hover_frame(&mut self) -> anyhow::Result<()> {
+        if !self.hover_open {
+            return Ok(());
+        }
+        if self.current.surface.is_none() || self.current.bgra.is_empty() {
+            if self.hover_has_frame {
+                self.hover_blocked = true;
+                unsafe {
+                    self.blur(self.owner);
+                }
+            }
+            return Ok(());
+        }
+        let Some(button) = self.anchor.as_ref().and_then(HoverAnchor::button_rect) else {
+            unsafe {
+                self.blur(self.owner);
+            }
+            return Ok(());
+        };
+        if let Some(popup) = &mut self.popup {
+            // The lab source uses 96 DPI. Keep its physical pixel aspect ratio,
+            // but size this local flyout consistently with the local taskbar.
+            let scale = f64::from(self.anchor.as_ref().map_or(96, HoverAnchor::dpi).max(96)) / 96.0;
+            self.popup_rect = Some(popup.show(&self.current, button, scale)?);
+            self.hover_has_frame = true;
+        }
+        Ok(())
+    }
+
+    unsafe fn popup_point(&self, point: POINT) -> Option<(u64, i32, i32)> {
+        let generation = self.current.surface.as_ref()?.generation;
+        let rect = self.popup_rect?;
+        let captured = self.captured_generation == Some(generation);
+        let (x, y) = source_point(
+            rect,
+            self.current.width,
+            self.current.height,
+            point.x,
+            point.y,
+            captured,
+        )?;
+        Some((generation, x, y))
+    }
+
+    unsafe fn popup_release(&mut self, point: POINT) {
+        if self.captured_generation.is_none() {
+            return;
+        }
+        let mapped = unsafe { self.popup_point(point) };
+        self.captured_generation = None;
+        let _ = unsafe { ReleaseCapture() };
+        if let Some((generation, x, y)) = mapped {
+            unsafe {
+                self.send(
+                    self.owner,
+                    Command::Button {
+                        generation,
+                        x,
+                        y,
+                        down: false,
+                    },
+                );
+            }
+        } else {
+            unsafe {
+                self.blur(self.owner);
+            }
+        }
+    }
+
+    unsafe fn hover_wake(&mut self, flags: usize, edge: LPARAM) -> anyhow::Result<()> {
+        let Some(anchor) = &mut self.anchor else {
+            return Ok(());
+        };
+        let old_button = anchor.button_rect();
+        let button = anchor.update()?;
+        if old_button != button && self.hover_open {
+            unsafe {
+                self.show_hover_frame()?;
+            }
+        }
+        let mut point = POINT::default();
+        unsafe {
+            GetCursorPos(&mut point)?;
+        }
+        if flags & 3 != 0 {
+            point = decode_mouse_point(edge);
+        }
+        let Some(button) = button else {
+            if self.hover_open {
+                unsafe {
+                    self.blur(self.owner);
+                }
+            }
+            return Ok(());
+        };
+        let in_popup = self.popup_rect.is_some_and(|r| contains(r, point))
+            && self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| unsafe { WindowFromPoint(point) } == popup.hwnd());
+        let in_region = hover_contains(button, self.popup_rect, point);
+        if !in_region {
+            self.hover_blocked = false;
+        }
+        if !self.hover_open {
+            return Ok(());
+        }
+        // Cancel before forwarding any edge if another window has taken focus.
+        if unsafe { GetForegroundWindow() } != self.hover_foreground {
+            self.hover_blocked = in_region;
+            unsafe {
+                self.blur(self.owner);
+            }
+            return Ok(());
+        }
+        // Both edges come from one ordered observer. Combining a delayed HWND
+        // DOWN with an earlier global UP would leave a phantom held button.
+        if flags & LEFT_BUTTON_DOWN != 0
+            && flags & OVER_POPUP != 0
+            && in_popup
+            && self.captured_generation.is_none()
+            && let Some((generation, x, y)) = unsafe { self.popup_point(point) }
+            && unsafe {
+                self.send(
+                    self.owner,
+                    Command::Button {
+                        generation,
+                        x,
+                        y,
+                        down: true,
+                    },
+                )
+            }
+        {
+            self.captured_generation = Some(generation);
+            unsafe {
+                SetCapture(self.popup.as_ref().unwrap().hwnd());
+            }
+        }
+        // A background NOACTIVATE window cannot rely on SetCapture outside
+        // its bounds. The observational mouse hook also delivers left-up.
+        if flags & LEFT_BUTTON_UP != 0 {
+            unsafe {
+                self.popup_release(point);
+            }
+        }
+        if flags & 1 != 0 && !in_popup {
+            self.hover_blocked = in_region;
+            unsafe {
+                self.blur(self.owner);
+            }
+        } else if self.captured_generation.is_some() || in_popup {
+            if flags == 0
+                && let Some((generation, x, y)) = unsafe { self.popup_point(point) }
+            {
+                unsafe {
+                    self.send(self.owner, Command::Move { generation, x, y });
+                }
+            }
+        } else if !in_region {
+            unsafe {
+                self.blur(self.owner);
+            }
+        }
+        Ok(())
     }
 
     fn image_rect(&self, client: RECT) -> Option<RECT> {
@@ -213,26 +439,6 @@ impl State {
             right: left + width,
             bottom: top + height,
         })
-    }
-
-    unsafe fn pointer(&self, window: HWND, position: LPARAM) -> Option<(u64, i32, i32)> {
-        let generation = self.current.surface.as_ref()?.generation;
-        let mut client = RECT::default();
-        unsafe { GetClientRect(window, &mut client).ok()? };
-        let image = self.image_rect(client)?;
-        // WM_MOUSEMOVE/button coordinates are signed 16-bit values, including capture outside HWND.
-        let x = position.0 as u16 as i16 as i32;
-        let y = (position.0 >> 16) as u16 as i16 as i32;
-        let captured = self.captured_generation == Some(generation);
-        let (source_x, source_y) = source_point(
-            image,
-            self.current.width,
-            self.current.height,
-            x,
-            y,
-            captured,
-        )?;
-        Some((generation, source_x, source_y))
     }
 
     unsafe fn paint(&self, window: HWND) {
@@ -297,7 +503,7 @@ impl State {
                 );
             } else {
                 let mut text: Vec<_> =
-                    "Preview is closed. Use Open preview to show the remote taskbar panel."
+                    "Hover this application's taskbar icon to show the remote preview."
                         .encode_utf16()
                         .collect();
                 let mut rect = RECT {
@@ -310,6 +516,48 @@ impl State {
             }
             SelectObject(dc, font);
             let _ = EndPaint(window, &paint);
+        }
+    }
+}
+
+unsafe extern "system" fn popup_proc(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(lp.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        if message == WM_NCDESTROY {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            return DefWindowProcW(window, message, wp, lp);
+        }
+        if message == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<State>;
+        if pointer.is_null() {
+            return DefWindowProcW(window, message, wp, lp);
+        }
+        let Ok(mut state) = (&*pointer).try_borrow_mut() else {
+            return DefWindowProcW(window, message, wp, lp);
+        };
+        let owner = state.owner;
+        match message {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => LRESULT(0),
+            WM_CAPTURECHANGED if state.captured_generation.take().is_some() => {
+                state.blur(owner);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                state.blur(owner);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            _ => DefWindowProcW(window, message, wp, lp),
         }
     }
 }
@@ -344,6 +592,7 @@ unsafe extern "system" fn window_proc(
                 rect.bottom - rect.top,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
+            let _ = PostMessageW(Some(window), HOVER_WAKE, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
         let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<State>;
@@ -358,9 +607,32 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(window, message, wp, lp);
         };
         match message {
-            WM_COMMAND if wp.0 & 0xffff == OPEN_BUTTON => {
-                let _ = SetFocus(Some(window));
-                state.send(window, Command::Open);
+            HOVER_OPEN => {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point).is_ok()
+                    && state
+                        .anchor
+                        .as_ref()
+                        .and_then(HoverAnchor::button_rect)
+                        .is_some_and(|r| contains(r, point))
+                {
+                    state.open_hover();
+                }
+                LRESULT(0)
+            }
+            HOVER_WAKE => {
+                if let Err(error) = state.hover_wake(wp.0, lp) {
+                    eprintln!("Taskbar hover mapping: {error:#}");
+                    state.blur(window);
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                state.blur(window);
+                if let Some(anchor) = &mut state.anchor {
+                    anchor.invalidate();
+                }
+                let _ = PostMessageW(Some(window), HOVER_WAKE, WPARAM(0), LPARAM(0));
                 LRESULT(0)
             }
             FRAME_READY => {
@@ -373,10 +645,15 @@ unsafe extern "system" fn window_proc(
                     let _ = ReleaseCapture();
                 }
                 state.apply_update(current);
+                if let Err(error) = state.show_hover_frame() {
+                    state.error = Some(format!("Cannot present taskbar video: {error:#}"));
+                    state.close(window);
+                }
                 let _ = InvalidateRect(Some(window), None, false);
                 LRESULT(0)
             }
             DISCONNECTED => {
+                state.blur(window);
                 state.disconnected = true;
                 state.captured_generation = None;
                 let _ = ReleaseCapture();
@@ -391,55 +668,6 @@ unsafe extern "system" fn window_proc(
             WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => {
                 let _ = InvalidateRect(Some(window), None, false);
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                if let Some((generation, x, y)) = state.pointer(window, lp) {
-                    state.send(window, Command::Move { generation, x, y });
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                if let Some((generation, x, y)) = state.pointer(window, lp) {
-                    let _ = SetFocus(Some(window));
-                    if state.send(
-                        window,
-                        Command::Button {
-                            generation,
-                            x,
-                            y,
-                            down: true,
-                        },
-                    ) {
-                        state.captured_generation = Some(generation);
-                        SetCapture(window);
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                if state.captured_generation.is_some() {
-                    let point = state.pointer(window, lp);
-                    state.captured_generation = None;
-                    let _ = ReleaseCapture();
-                    if let Some((generation, x, y)) = point {
-                        state.send(
-                            window,
-                            Command::Button {
-                                generation,
-                                x,
-                                y,
-                                down: false,
-                            },
-                        );
-                    } else {
-                        state.send(window, Command::Blur);
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED if state.captured_generation.take().is_some() => {
-                state.send(window, Command::Blur);
                 LRESULT(0)
             }
             WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
@@ -473,6 +701,10 @@ pub fn run(
         "set client per-monitor DPI awareness"
     );
     let _dpi = DpiScope(previous_dpi);
+    let app_id = format!("AnyRemote.Lab.ShellPreview.{}", std::process::id());
+    unsafe {
+        SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(&app_id))?;
+    }
     let pending = Arc::new(AtomicBool::new(false));
     let current = updates.borrow().clone();
     let background_bgr = background_bgr()?;
@@ -488,6 +720,14 @@ pub fn run(
         disconnected: false,
         closing: false,
         error: None,
+        owner: HWND::default(),
+        anchor: None,
+        popup: None,
+        popup_rect: None,
+        hover_open: false,
+        hover_has_frame: false,
+        hover_blocked: false,
+        hover_foreground: HWND::default(),
     }));
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -503,7 +743,7 @@ pub fn run(
         let window = CreateWindowExW(
             WS_EX_APPWINDOW,
             class.lpszClassName,
-            w!("AnyRemote - Remote Shell Pixels"),
+            w!("AnyRemote - Taskbar Video Preview"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -515,22 +755,31 @@ pub fn run(
             Some((&mut *state as *mut RefCell<State>).cast()),
         )?;
         let _window = OwnedWindow(window);
-        let button = CreateWindowExW(
+        state.borrow_mut().owner = window;
+        let popup = PreviewPopup::new(
+            window,
+            (&mut *state as *mut RefCell<State>).cast(),
+            Some(popup_proc),
+        )?;
+        let popup_window = popup.hwnd();
+        state.borrow_mut().popup = Some(popup);
+        state.borrow_mut().anchor = Some(HoverAnchor::new(window, &app_id, popup_window)?);
+        let instruction = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            w!("Open preview"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            w!("STATIC"),
+            w!("Hover the taskbar icon to use the remote preview."),
+            WS_CHILD | WS_VISIBLE,
             16,
             12,
-            160,
+            1000,
             32,
             Some(window),
-            Some(HMENU(OPEN_BUTTON as *mut _)),
+            None,
             Some(instance.into()),
             None,
         )?;
         SendMessageW(
-            button,
+            instruction,
             WM_SETFONT,
             Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
             Some(LPARAM(1)),
@@ -560,7 +809,8 @@ pub fn run(
             cancel: Some(cancel),
             task,
         };
-        let _ = ShowWindow(window, SW_SHOW);
+        let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+        let _ = PostMessageW(Some(window), HOVER_WAKE, WPARAM(0), LPARAM(0));
         let mut message = MSG::default();
         loop {
             let result = GetMessageW(&mut message, None, 0, 0);
@@ -571,7 +821,7 @@ pub fn run(
                 }
                 break;
             }
-            // Escape also works while the native Open button holds keyboard focus.
+            // Escape applies while the diagnostic window owns keyboard focus.
             if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
                 state.borrow_mut().blur(window);
                 continue;

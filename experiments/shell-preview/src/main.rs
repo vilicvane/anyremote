@@ -139,7 +139,7 @@ async fn run() -> Result<()> {
             let (endpoint, connection) = transport::connect(connect, &cert).await?;
             let (commands, incoming) = tokio::sync::mpsc::channel(64);
             let (publish, updates) = tokio::sync::watch::channel(Arc::new(Update::status(
-                "Connected; choose Open preview",
+                "Connected; hover this application's taskbar icon",
             )));
             let status = publish.clone();
             let task = tokio::spawn(async move {

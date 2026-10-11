@@ -1,5 +1,7 @@
 pub mod client;
+mod preview_popup;
 pub mod source;
+mod taskbar_hover;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
