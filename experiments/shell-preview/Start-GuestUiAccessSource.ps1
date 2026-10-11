@@ -38,7 +38,7 @@ if (Test-Path -LiteralPath $receiptPath) { throw 'Source launch receipt already 
 $arguments = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ArgumentsBase64)) | ConvertFrom-Json)
 if ($arguments.Count -lt 2 -or $arguments[0] -cne 'source') { throw 'Only the source subcommand is allowed' }
 $values = @{}
-$flags = @('--monitor', '--remote-display')
+$flags = @('--monitor', '--remote-display', '--external-app')
 $options = @('--listen', '--cert', '--key', '--token-file', '--app-id', '--log', '--stop-event', '--target-window', '--target-pid')
 for ($i = 1; $i -lt $arguments.Count; $i++) {
     $key = [string]$arguments[$i]

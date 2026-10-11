@@ -141,6 +141,10 @@ fn command(
             }
         }
         Command::Blur => update.pointer_pressed = false,
+        Command::Barrier { request } => {
+            anyhow::ensure!(request > update.input_ack, "stale input barrier");
+            update.input_ack = request;
+        }
         Command::WindowPointer { .. }
         | Command::Open
         | Command::Move { .. }

@@ -33,8 +33,8 @@ use windows::{
     core::{BSTR, w},
 };
 
-pub const HOVER_WAKE: u32 = WM_APP + 80;
-pub const HOVER_OPEN: u32 = WM_APP + 81;
+pub const HOVER_WAKE: u32 = WM_APP + 0x5a3;
+pub const HOVER_OPEN: u32 = WM_APP + 0x5a4;
 /// HOVER_WAKE wParam: a button press occurred.
 pub const BUTTON_DOWN: usize = 1;
 /// HOVER_WAKE wParam: a button release occurred.
@@ -83,13 +83,16 @@ impl PopupSnapshot {
     // One UI-thread writer. Sequential consistency makes a matching even epoch
     // an indivisible geometry snapshot; the hook never waits for that writer.
     fn publish(&self, rect: Option<RECT>) -> usize {
-        let previous = self.epoch.fetch_add(1, Ordering::SeqCst);
+        // A queued edge may survive detach/reattach of the same owner HWND.
+        // Allocate epochs across anchors so that it cannot hit the new popup.
+        static NEXT_EPOCH: AtomicUsize = AtomicUsize::new(2);
+        let epoch = NEXT_EPOCH.fetch_add(2, Ordering::SeqCst);
+        self.epoch.store(epoch | 1, Ordering::SeqCst);
         let rect = rect.unwrap_or_default();
         self.left.store(rect.left, Ordering::SeqCst);
         self.top.store(rect.top, Ordering::SeqCst);
         self.right.store(rect.right, Ordering::SeqCst);
         self.bottom.store(rect.bottom, Ordering::SeqCst);
-        let epoch = previous + 2;
         self.epoch.store(epoch, Ordering::SeqCst);
         epoch
     }
@@ -983,5 +986,20 @@ mod tests {
             decode_mouse_edge(snapshot.edge(down, POINT { x: 50, y: 50 })),
             (down, 0)
         );
+    }
+
+    #[test]
+    fn replacement_anchor_cannot_reuse_a_queued_edge_epoch() {
+        let old = PopupSnapshot::default();
+        let new = PopupSnapshot::default();
+        let rect = RECT {
+            left: 10,
+            top: 20,
+            right: 100,
+            bottom: 200,
+        };
+        old.publish(Some(rect));
+        let edge = old.edge(BUTTON_DOWN | LEFT_BUTTON_DOWN, POINT { x: 50, y: 50 });
+        assert_ne!(decode_mouse_edge(edge).1, new.publish(Some(rect)));
     }
 }

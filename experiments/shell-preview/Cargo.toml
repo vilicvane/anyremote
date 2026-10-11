@@ -7,13 +7,18 @@ publish = false
 
 [workspace]
 
+[features]
+default = ["source"]
+source = ["dep:anyremote-capture"]
+
 [[bin]]
 name = "shell-preview"
 path = "src/main.rs"
+required-features = ["source"]
 
 [dependencies]
 anyhow = "1"
-anyremote-capture = { path = "../../crates/anyremote-capture" }
+anyremote-capture = { path = "../../crates/anyremote-capture", optional = true }
 clap = { version = "4", features = ["derive"] }
 lz4_flex = "0.14"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

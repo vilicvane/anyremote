@@ -17,7 +17,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE},
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE},
             Shell::SetCurrentProcessExplicitAppUserModelID,
             WindowsAndMessaging::*,
         },
@@ -33,9 +33,19 @@ use crate::taskbar_hover::{
 };
 use crate::{AppView, Command, Update, WindowInfo};
 
-const FRAME_READY: u32 = WM_APP + 1;
-const DISCONNECTED: u32 = WM_APP + 2;
-const FOCUS_CHECK: u32 = WM_APP + 3;
+mod attachment;
+pub use attachment::{Attachment, Boundary, Callbacks};
+
+const FRAME_READY: u32 = WM_APP + 0x5a0;
+const DISCONNECTED: u32 = WM_APP + 0x5a1;
+const FOCUS_CHECK: u32 = WM_APP + 0x5a2;
+
+fn focus_log_timestamp_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+}
 
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
@@ -80,6 +90,7 @@ impl Drop for UpdateTask {
 }
 
 struct State {
+    attached: Option<attachment::Attached>,
     app: Option<AppView>,
     app_display: Vec<u8>,
     app_capture: Option<u64>,
@@ -197,7 +208,18 @@ fn source_point(
 }
 
 impl State {
+    fn is_family(&self, hwnd: HWND) -> bool {
+        hwnd == self.owner
+            || self
+                .attached
+                .as_ref()
+                .is_some_and(|a| (a.callbacks.is_family)(hwnd))
+    }
+
     unsafe fn configure(&mut self) {
+        if self.attached.is_some() {
+            return;
+        }
         let dpi = unsafe { GetDpiForWindow(self.owner) }.max(96);
         if dpi != self.configured_dpi {
             self.configured_dpi = dpi;
@@ -213,7 +235,7 @@ impl State {
             self.hover_blocked = true;
             unsafe { self.cancel_hover_for_foreground(foreground) };
         }
-        let active = foreground == self.owner;
+        let active = self.is_family(foreground);
         if !active
             && !foreground.is_invalid()
             && unsafe { GetAncestor(foreground, GA_ROOTOWNER) } != self.owner
@@ -221,12 +243,13 @@ impl State {
             self.last_external = foreground;
         }
         if self.local_active != active {
-            if self.hover_open {
-                eprintln!(
-                    "client_preview_local_focus active={active} foreground={} captured={:?}",
-                    foreground.0 as usize, self.captured_generation
-                );
-            }
+            eprintln!(
+                "client_preview_local_focus timestamp_us={} active={active} foreground={} captured={:?} hover_open={}",
+                focus_log_timestamp_us(),
+                foreground.0 as usize,
+                self.captured_generation,
+                self.hover_open
+            );
             self.local_active = active;
             if !self.focus_initialized {
                 return;
@@ -234,7 +257,9 @@ impl State {
             self.focus_request += 1;
             if !active {
                 self.app_capture = None;
-                let _ = unsafe { ReleaseCapture() };
+                if self.attached.is_none() {
+                    let _ = unsafe { ReleaseCapture() };
+                }
                 unsafe {
                     self.blur(self.owner);
                 }
@@ -256,16 +281,24 @@ impl State {
         if !self.focus_initialized {
             self.focus_initialized = true;
             self.focus_request = app.info.focus_ack.saturating_add(1);
-            self.local_active = unsafe { GetForegroundWindow() } == self.owner;
+            self.local_active = self.is_family(unsafe { GetForegroundWindow() });
+            let command = Command::WindowFocus {
+                active: self.local_active,
+                request: self.focus_request,
+            };
             unsafe {
-                self.send(
-                    self.owner,
-                    Command::WindowFocus {
-                        active: self.local_active,
-                        request: self.focus_request,
-                    },
-                );
+                if self.attached.is_some() {
+                    self.queue_initial_focus(command);
+                } else {
+                    self.send(self.owner, command);
+                }
             }
+        }
+        if self.attached.is_some() {
+            // The existing APP client owns its image, title, sizing and DPI.
+            unsafe { self.apply_remote_focus(&app.info) };
+            self.app = Some(app);
+            return;
         }
         if app.width > 0
             && app.height > 0
@@ -368,17 +401,17 @@ impl State {
             &mut self.remote_focus_revision,
         ) {
             let foreground = unsafe { GetForegroundWindow() };
-            if self.hover_open {
-                eprintln!(
-                    "client_preview_remote_focus active={} revision={} ack={} foreground={} captured={:?}",
-                    info.active,
-                    info.focus_revision,
-                    info.focus_ack,
-                    foreground.0 as usize,
-                    self.captured_generation
-                );
-            }
-            if info.active && foreground != self.owner {
+            eprintln!(
+                "client_preview_remote_focus timestamp_us={} active={} revision={} ack={} foreground={} captured={:?} hover_open={}",
+                focus_log_timestamp_us(),
+                info.active,
+                info.focus_revision,
+                info.focus_ack,
+                foreground.0 as usize,
+                self.captured_generation,
+                self.hover_open
+            );
+            if info.active && !self.is_family(foreground) {
                 if !foreground.is_invalid() {
                     self.last_external = foreground;
                 }
@@ -389,14 +422,14 @@ impl State {
                     self.error = Some("Windows denied a remote activation request".into());
                 }
             } else if !info.active
-                && foreground == self.owner
+                && self.is_family(foreground)
                 && unsafe { IsWindow(Some(self.last_external)).as_bool() }
             {
                 let _ = unsafe { SetForegroundWindow(self.last_external) };
             }
             // Suppress the matching WM_ACTIVATE echo, while a later user switch
             // remains a new intent and receives a new request number.
-            self.local_active = unsafe { GetForegroundWindow() } == self.owner;
+            self.local_active = self.is_family(unsafe { GetForegroundWindow() });
         }
     }
 
@@ -440,10 +473,11 @@ impl State {
         Some((self.app_capture.unwrap_or(app.info.generation), x, y))
     }
     fn apply_update(&mut self, update: Arc<Update>) {
-        if self.current.capture_timestamp_100ns != update.capture_timestamp_100ns
-            || self.current.width != update.width
-            || self.current.height != update.height
-            || self.current.surface != update.surface
+        if self.attached.is_none()
+            && (self.current.capture_timestamp_100ns != update.capture_timestamp_100ns
+                || self.current.width != update.width
+                || self.current.height != update.height
+                || self.current.surface != update.surface)
         {
             // Cache only the local presentation. Keep received BGRA and alpha unchanged.
             self.display_bgra = composite_premultiplied(&update.bgra, self.background_bgr);
@@ -476,6 +510,25 @@ impl State {
         if self.closing || self.disconnected || self.current.unavailable.is_some() {
             return false;
         }
+        if self.attached.is_some() {
+            if matches!(command, Command::Open | Command::WindowFocus { .. }) {
+                return unsafe { self.queue_boundary(command) };
+            }
+            if matches!(command, Command::Blur) {
+                let attached = self.attached.as_mut().unwrap();
+                attached
+                    .pending
+                    .retain(|(_, command)| !matches!(command, Command::Open));
+                attached.release_requested = true;
+                attached.release_ack = None;
+                attached.preview_ready = false;
+                attached.open_ack = None;
+            }
+        }
+        unsafe { self.send_direct(window, command) }
+    }
+
+    unsafe fn send_direct(&mut self, window: HWND, command: Command) -> bool {
         if matches!(command, Command::Button { .. }) {
             eprintln!("client_preview_submit {command:?}");
         }
@@ -507,7 +560,7 @@ impl State {
             popup.hide();
         }
         if self.captured_generation.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
+            unsafe { self.release_popup_capture() };
         }
         unsafe { self.send(window, Command::Blur) };
     }
@@ -525,12 +578,20 @@ impl State {
             anchor.suppress(true);
         }
         self.anchor.take();
-        self.captured_generation = None;
+        let owned_capture = self.captured_generation.take().is_some();
         self.app_capture = None;
-        let _ = unsafe { ReleaseCapture() };
+        if self.attached.is_none() {
+            let _ = unsafe { ReleaseCapture() };
+        } else if owned_capture {
+            unsafe { self.release_popup_capture() };
+        }
         // If this fails, endpoint teardown is the required cleanup path.
         let _ = self.commands.try_send(Command::Blur);
-        let _ = unsafe { DestroyWindow(window) };
+        if let Some(attached) = &mut self.attached {
+            (attached.callbacks.stopped)(self.error.as_deref().unwrap_or("Shell preview stopped"));
+        } else {
+            let _ = unsafe { DestroyWindow(window) };
+        }
     }
 
     unsafe fn open_hover(&mut self) {
@@ -560,7 +621,7 @@ impl State {
     }
 
     unsafe fn show_hover_frame(&mut self) -> anyhow::Result<()> {
-        if !self.hover_open {
+        if !self.hover_open || self.attached.as_ref().is_some_and(|a| !a.preview_ready) {
             return Ok(());
         }
         if self.current.surface.is_none() || self.current.bgra.is_empty() {
@@ -638,7 +699,7 @@ impl State {
         }
         let mapped = unsafe { self.popup_point(point) };
         self.captured_generation = None;
-        let _ = unsafe { ReleaseCapture() };
+        unsafe { self.release_popup_capture() };
         if let Some((generation, x, y)) = mapped {
             unsafe {
                 self.send(
@@ -663,9 +724,19 @@ impl State {
         }
     }
 
+    unsafe fn release_popup_capture(&self) {
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| unsafe { GetCapture() } == popup.hwnd())
+        {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
     unsafe fn cancel_hover_for_foreground(&mut self, foreground: HWND) {
         unsafe { self.blur(self.owner) };
-        if foreground != self.owner
+        if !self.is_family(foreground)
             && unsafe { GetAncestor(foreground, GA_ROOTOWNER) } != self.owner
             && self.focus_initialized
         {
@@ -1023,6 +1094,18 @@ unsafe extern "system" fn window_proc(
     lp: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // Record even synchronous activation while State is already borrowed.
+        // These native events distinguish Host focus changes from remote pixels.
+        if message == WM_ACTIVATE {
+            eprintln!(
+                "client_native_activate timestamp_us={} window={} state={} other={} foreground={}",
+                focus_log_timestamp_us(),
+                window.0 as usize,
+                wp.0 & 0xffff,
+                lp.0 as usize,
+                GetForegroundWindow().0 as usize
+            );
+        }
         if message == WM_NCCREATE {
             let create = &*(lp.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -1249,6 +1332,7 @@ pub fn run(
     let background_bgr = background_bgr()?;
     let display_bgra = composite_premultiplied(&current.bgra, background_bgr);
     let mut state = Box::new(RefCell::new(State {
+        attached: None,
         app: None,
         app_display: Vec::new(),
         app_capture: None,

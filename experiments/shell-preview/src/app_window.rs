@@ -306,8 +306,17 @@ fn foreground_in_transition(
     !minimized && (missing || (!belongs && same_process && !visible))
 }
 
-/// Thread-bound capture and input ownership for one HWND incarnation.
+/// The external APP client owns pixels, pointer input, geometry and DPI.
+/// This adapter still observes the same HWND and coordinates native focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppMode {
+    Captured,
+    External,
+}
+
+/// Thread-bound observation, focus and optional capture for one HWND incarnation.
 pub struct AppWindow {
+    mode: AppMode,
     hwnd: HWND,
     pid: u32,
     thread: u32,
@@ -330,7 +339,12 @@ pub struct AppWindow {
 }
 
 impl AppWindow {
-    pub fn new(hwnd: u64, pid: u32, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+    pub fn new(
+        hwnd: u64,
+        pid: u32,
+        mode: AppMode,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
         ensure!(hwnd != 0 && pid != 0, "APP target requires an HWND and PID");
         let hwnd = HWND(hwnd as usize as *mut _);
         let process = Process(
@@ -354,11 +368,18 @@ impl AppWindow {
         );
         ensure!(
             unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd,
-            "APP capture requires a top-level window"
+            "APP observation requires a top-level window"
         );
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let hooks = Hooks::new(hwnd, pid, wake.clone())?;
-        let capture = Capture::start(Target::Window(hwnd), Options::default(), move || wake())?;
+        let capture = match mode {
+            AppMode::Captured => Some(Capture::start(
+                Target::Window(hwnd),
+                Options::default(),
+                move || wake(),
+            )?),
+            AppMode::External => None,
+        };
         let neutral = NeutralWindow::new()?;
         let geometry_log = std::env::var_os("ANYREMOTE_APP_GEOMETRY_LOG")
             .map(|path| {
@@ -370,12 +391,13 @@ impl AppWindow {
             .transpose()
             .context("open optional APP geometry diagnostic log")?;
         Ok(Self {
+            mode,
             hwnd,
             pid,
             thread,
             process,
             hooks,
-            capture: Some(capture),
+            capture,
             neutral,
             deactivated: None,
             view: AppView {
@@ -764,6 +786,10 @@ impl AppWindow {
     }
 
     pub fn pointer(&mut self, generation: u64, x: i32, y: i32, down: Option<bool>) -> Result<()> {
+        ensure!(
+            self.mode == AppMode::Captured,
+            "APP pointer input is owned by the external APP client"
+        );
         let result = self.pointer_inner(generation, x, y, down);
         if result.is_err() {
             // The caller's preview gesture has separate ownership. Never rely

@@ -1,5 +1,5 @@
 //! A bounded, event-driven adapter for one real Explorer thumbnail flyout.
-use crate::app_window::AppWindow;
+use crate::app_window::{AppMode, AppWindow};
 use crate::{Command, Surface, Update};
 use anyhow::{Context, Result, ensure};
 use anyremote_capture::{Capture, Target};
@@ -35,6 +35,8 @@ pub struct Options {
     pub target_window: u64,
     pub target_pid: u32,
     pub remote_display: bool,
+    /// Observe APP metadata/focus while another client owns APP media and DPI.
+    pub external_app: bool,
     pub app_id: String,
     pub monitor: bool,
     /// Save full diagnostic frames and inspect the raw XAML UIA tree.
@@ -42,6 +44,27 @@ pub struct Options {
     /// Unique per-run Global event, used by the VM management stop command.
     pub stop_event: String,
     pub log: PathBuf,
+}
+
+fn validate_app_command(external_app: bool, command: &Command) -> Result<()> {
+    ensure!(
+        !external_app || !matches!(command, Command::Configure { .. }),
+        "DPI is owned by the external APP host"
+    );
+    ensure!(
+        !external_app || !matches!(command, Command::WindowPointer { .. }),
+        "APP pointer input is owned by the external APP client"
+    );
+    Ok(())
+}
+
+fn acknowledge_input(update: &mut Update, request: u64) -> Result<()> {
+    ensure!(
+        request > update.input_ack,
+        "input barrier must increase from the current snapshot"
+    );
+    update.input_ack = request;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -926,7 +949,10 @@ impl State {
             .context("missing taskbar layout observer")?;
         let bar = layout.bar;
         let actual_dpi = unsafe { GetDpiForWindow(bar) };
-        if self.options.remote_display && actual_dpi != self.requested_dpi {
+        if self.options.remote_display
+            && !self.options.external_app
+            && actual_dpi != self.requested_dpi
+        {
             // Configure and Open can arrive in the same network batch. The old
             // button geometry may still hit correctly before Windows applies
             // the accepted DPI request; that must not complete this Open.
@@ -1095,6 +1121,7 @@ impl State {
         Ok(())
     }
     fn input(&mut self, command: Command) -> Result<()> {
+        validate_app_command(self.options.external_app, &command)?;
         self.restoration_complete = false;
         let (generation, x, y, transition) = match command {
             Command::Configure { dpi } => {
@@ -1147,6 +1174,16 @@ impl State {
             }
             Command::Open => return self.open(),
             Command::Blur => return self.cancel_input(),
+            Command::Barrier { request } => {
+                // This runs on the same FIFO/native input thread as Blur and
+                // button UP. Never acknowledge from the network enqueue path.
+                acknowledge_input(&mut self.update, request)?;
+                self.record(
+                    json!({"event":"input_barrier","request":request,"pressed":self.pressed}),
+                );
+                self.send("Prior input commands processed");
+                return Ok(());
+            }
             Command::Move { generation, x, y } => (generation, x, y, None),
             Command::Button {
                 generation,
@@ -1255,6 +1292,7 @@ impl State {
         let app = self.app.as_mut().map_or(Ok(()), AppWindow::restore);
         // Attempt every independent cleanup even if releasing one input fails.
         let dpi = if self.options.remote_display
+            && !self.options.external_app
             && !self.display_lost
             && self.requested_dpi != self.initial_dpi
         {
@@ -1292,7 +1330,8 @@ impl State {
             "preview_restored":preview.is_ok() && !self.pressed,
             "app_restored":app.is_ok(), "dpi_request_restored":dpi.is_ok() && !self.display_lost,
             "remote_display_lost":self.display_lost,
-            "dpi_restore_skipped":self.display_lost,
+            "dpi_restore_skipped":self.display_lost || self.options.external_app,
+            "dpi_owned":!self.options.external_app,
             "dpi_pending":self.dpi_restore_pending, "actual_dpi":actual_dpi,
             "initial_dpi":self.initial_dpi, "complete":self.restoration_complete,
             "errors":errors,
@@ -1519,6 +1558,10 @@ pub fn run(
     publish: tokio::sync::watch::Sender<Arc<Update>>,
     ready: impl FnOnce(Controller),
 ) -> Result<()> {
+    ensure!(
+        !options.external_app || (options.target_window != 0 && options.target_pid != 0),
+        "external APP mode requires a bound HWND and PID"
+    );
     let ui_access = process_ui_access()?;
     if std::env::var_os("ANYREMOTE_EXPECT_UIACCESS").is_some() {
         ensure!(
@@ -1632,12 +1675,18 @@ pub fn run(
         dpi_restore_pending: false,
     };
     state.requested_dpi = state.initial_dpi;
-    state.record(json!({"event":"source_identity", "ui_access":ui_access}));
+    state.record(json!({"event":"source_identity", "ui_access":ui_access,
+        "external_app":state.options.external_app}));
     if state.options.target_window != 0 {
         let weak = Arc::downgrade(&shared);
         state.app = Some(AppWindow::new(
             state.options.target_window,
             state.options.target_pid,
+            if state.options.external_app {
+                AppMode::External
+            } else {
+                AppMode::Captured
+            },
             move || {
                 if let Some(shared) = weak.upgrade() {
                     let _ = shared.wake();
@@ -1897,6 +1946,61 @@ mod lifecycle_tests {
         Variant::{VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_EMPTY, VT_R8, VariantClear},
     };
 
+    #[test]
+    fn external_app_rejects_media_owner_commands_but_keeps_focus_and_preview() {
+        for command in [
+            Command::Configure { dpi: 96 },
+            Command::Configure { dpi: 192 },
+            Command::WindowPointer {
+                generation: 1,
+                x: 0,
+                y: 0,
+                down: Some(true),
+            },
+            Command::WindowPointer {
+                generation: 1,
+                x: 0,
+                y: 0,
+                down: Some(false),
+            },
+        ] {
+            assert!(validate_app_command(true, &command).is_err());
+            assert!(validate_app_command(false, &command).is_ok());
+        }
+        for command in [
+            Command::WindowFocus {
+                active: true,
+                request: 1,
+            },
+            Command::WindowFocus {
+                active: false,
+                request: 2,
+            },
+            Command::Open,
+            Command::Blur,
+            Command::Barrier { request: 1 },
+            Command::Move {
+                generation: 1,
+                x: 0,
+                y: 0,
+            },
+            Command::Button {
+                generation: 1,
+                x: 0,
+                y: 0,
+                down: true,
+            },
+            Command::Button {
+                generation: 1,
+                x: 0,
+                y: 0,
+                down: false,
+            },
+        ] {
+            assert!(validate_app_command(true, &command).is_ok());
+        }
+    }
+
     fn queued_controller() -> Controller {
         Controller(Arc::new(Shared {
             thread: 0,
@@ -1908,6 +2012,49 @@ mod lifecycle_tests {
             notified: AtomicBool::new(true),
             pending: Mutex::new(Pending::default()),
         }))
+    }
+
+    #[test]
+    fn barrier_cannot_pass_prior_input_and_cancel_discards_unexecuted_fences() {
+        let controller = queued_controller();
+        controller.send(preview_button(false)).unwrap();
+        controller.send(Command::Blur).unwrap();
+        controller.send(Command::Barrier { request: 12 }).unwrap();
+        let mut pending = controller.0.pending.lock().unwrap();
+        assert!(matches!(
+            pending.commands.pop_front(),
+            Some(Command::Button { down: false, .. })
+        ));
+        assert!(matches!(pending.commands.pop_front(), Some(Command::Blur)));
+        assert!(matches!(
+            pending.commands.pop_front(),
+            Some(Command::Barrier { request: 12 })
+        ));
+        drop(pending);
+
+        controller.send(Command::Barrier { request: 13 }).unwrap();
+        controller.disconnect();
+        let pending = controller.0.pending.lock().unwrap();
+        assert!(pending.commands.is_empty() && pending.cancel && pending.detached);
+    }
+
+    #[test]
+    fn barrier_is_nonzero_monotonic_and_does_not_invent_a_button_release() {
+        let mut update = Update {
+            pointer_pressed: true,
+            ..Default::default()
+        };
+        assert!(acknowledge_input(&mut update, 0).is_err());
+        acknowledge_input(&mut update, 7).unwrap();
+        assert_eq!(update.input_ack, 7);
+        assert!(update.pointer_pressed);
+        assert!(acknowledge_input(&mut update, 6).is_err());
+        assert!(acknowledge_input(&mut update, 7).is_err());
+        assert_eq!(update.input_ack, 7);
+        update.pointer_pressed = false;
+        acknowledge_input(&mut update, 8).unwrap();
+        assert_eq!(update.input_ack, 8);
+        assert!(!update.pointer_pressed);
     }
 
     #[test]

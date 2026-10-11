@@ -24,6 +24,9 @@ enum Action {
         target_pid: u32,
         #[arg(long)]
         remote_display: bool,
+        /// Another APP host owns main-window pixels, pointer input and DPI.
+        #[arg(long, requires_all = ["target_window", "target_pid"])]
+        external_app: bool,
         #[arg(long)]
         listen: SocketAddr,
         #[arg(long)]
@@ -111,6 +114,7 @@ async fn run() -> Result<()> {
             target_window,
             target_pid,
             remote_display,
+            external_app,
             listen,
             cert,
             key,
@@ -136,6 +140,7 @@ async fn run() -> Result<()> {
                     target_window,
                     target_pid,
                     remote_display,
+                    external_app,
                     app_id,
                     monitor,
                     log,

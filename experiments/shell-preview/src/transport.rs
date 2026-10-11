@@ -1,12 +1,16 @@
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+#[cfg(feature = "source")]
+use anyhow::bail;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, watch};
 
-use crate::{AppView, Command, Surface, Update, WindowInfo, source::Controller};
+#[cfg(feature = "source")]
+use crate::source::Controller;
+use crate::{AppView, Command, Surface, Update, WindowInfo};
 
 const ALPN: &[u8] = b"anyremote-shell-preview-lab";
 const MAX_JSON: usize = 64 * 1024;
@@ -24,6 +28,7 @@ struct FrameHeader {
     capture_timestamp_100ns: i64,
     foreground: u64,
     pointer_pressed: bool,
+    input_ack: u64,
     message: String,
 }
 
@@ -111,6 +116,7 @@ async fn read_json<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
     Ok(serde_json::from_slice(&data)?)
 }
 
+#[cfg(feature = "source")]
 async fn write_update(send: &mut SendStream, update: &Update) -> Result<()> {
     // Validate both surfaces before writing any part of this snapshot.
     ensure!(
@@ -139,6 +145,7 @@ async fn write_update(send: &mut SendStream, update: &Update) -> Result<()> {
         capture_timestamp_100ns: update.capture_timestamp_100ns,
         foreground: update.foreground,
         pointer_pressed: update.pointer_pressed,
+        input_ack: update.input_ack,
         message: update.message.clone(),
     };
     write_json(send, &header).await?;
@@ -149,6 +156,7 @@ async fn write_update(send: &mut SendStream, update: &Update) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "source")]
 async fn write_pixels(send: &mut SendStream, bgra: &[u8]) -> Result<()> {
     ensure!(bgra.len() <= MAX_PIXELS, "frame exceeds limit");
     // Each image is encoded only when the preceding write yields capacity.
@@ -233,6 +241,7 @@ pub async fn read_update(recv: &mut RecvStream) -> Result<Update> {
         capture_timestamp_100ns: header.capture_timestamp_100ns,
         foreground: header.foreground,
         pointer_pressed: header.pointer_pressed,
+        input_ack: header.input_ack,
         message: header.message,
     })
 }
@@ -249,6 +258,7 @@ pub async fn send_command(send: &mut SendStream, command: &Command) -> Result<()
     write_json(send, command).await
 }
 
+#[cfg(feature = "source")]
 async fn stream_updates(
     send: &mut SendStream,
     mut updates: watch::Receiver<Arc<Update>>,
@@ -269,6 +279,7 @@ async fn stream_updates(
     }
 }
 
+#[cfg(feature = "source")]
 async fn stream_with_commands(
     send: &mut SendStream,
     updates: watch::Receiver<Arc<Update>>,
@@ -293,6 +304,7 @@ async fn stream_with_commands(
     }
 }
 
+#[cfg(feature = "source")]
 pub async fn serve(
     endpoint: Endpoint,
     token: String,
@@ -385,7 +397,7 @@ pub async fn client_io(
     result.context("preview stream ended")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "source"))]
 mod tests {
     use super::*;
 
@@ -453,6 +465,7 @@ mod tests {
                 capture_timestamp_100ns: 12345,
                 foreground: 99,
                 pointer_pressed: false,
+                input_ack: 41,
                 message: "native frame".into(),
             };
             write_update(&mut send, &frame).await?;
@@ -473,6 +486,7 @@ mod tests {
                 &Update {
                     source_dpi: 144,
                     sequence: 10,
+                    input_ack: 41,
                     message: "surfaces closed".into(),
                     ..Default::default()
                 },
@@ -499,6 +513,10 @@ mod tests {
                     request: 81
                 }
             ));
+            ensure!(matches!(
+                read_json::<Command>(&mut recv).await?,
+                Command::Barrier { request: 42 }
+            ));
             write_json(&mut send, &true).await?;
             connection.closed().await;
             Ok::<_, anyhow::Error>(())
@@ -509,6 +527,7 @@ mod tests {
             let frame = read_update(&mut recv).await?;
             ensure!(frame.sequence == 8 && frame.capture_timestamp_100ns == 12345);
             ensure!(frame.source_dpi == 144);
+            ensure!(frame.input_ack == 41 && !frame.pointer_pressed);
             ensure!(frame.bgra == [0, 20, 255, 255, 60, 180, 90, 255]);
             ensure!(frame.surface.unwrap().rect == [-2, 4, 0, 5]);
             let app = frame.app.context("app image missing")?;
@@ -526,6 +545,7 @@ mod tests {
 
             let frame = read_update(&mut recv).await?;
             ensure!(frame.sequence == 10 && frame.source_dpi == 144);
+            ensure!(frame.input_ack == 41);
             ensure!(frame.app.is_none() && frame.surface.is_none());
             ensure!(frame.width == 0 && frame.height == 0 && frame.bgra.is_empty());
             ensure!(frame.message == "surfaces closed");
@@ -548,6 +568,7 @@ mod tests {
                 },
             )
             .await?;
+            send_command(&mut send, &Command::Barrier { request: 42 }).await?;
             ensure!(read_json::<bool>(&mut recv).await?);
             connection.close(0_u8.into(), b"test complete");
             task.await??;

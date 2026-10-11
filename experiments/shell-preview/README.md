@@ -1,5 +1,99 @@
 # Shell preview pixels over QUIC
 
+## Research client integration — 2026-10-12
+
+The new integration attaches the taskbar popup to the existing research
+`anyremote-app-client` window. It reuses that client's APP video, keyboard, IME,
+pointer input, layout and native chrome instead of introducing another main
+viewer. This is still a research Demo, not a completed product client. **The
+integrated launcher has received APP video at a matching 192 DPI, 1600×1000
+viewport, and completed the initial input handoff. Integrated taskbar interaction
+still needs user acceptance.** Earlier results below belong to
+the standalone experiment and do not establish this integration's correctness.
+Use this integrated entry for APP testing; retain the standalone client only for
+isolated capture, input and focus diagnostics.
+
+The research APP host owns APP capture/encoding, ordinary APP input, resize and
+remote display DPI. The auxiliary `shell-preview source --external-app` is bound
+to the same HWND/PID. It observes APP metadata and focus, and captures and controls
+only the native Shell preview. It does not capture APP pixels, rejects APP pointer
+and DPI commands, and never restores a DPI setting it did not own. Its reported
+`source_dpi` comes from the live remote Shell. Both sources use the existing
+remote session and APP instance; the launcher does not create or stop either.
+
+Input ownership crosses the two connections explicitly. Before the popup or
+focus controller takes control, the APP client suspends conflicting input,
+cancels local composition/gestures, and waits for its APP channel's cleanup ACK.
+The popup then uses its own ordered command stream. `Barrier { request }` publishes
+`input_ack` only after preceding commands have run on the source input thread.
+Opening waits for a new barrier so an old preview snapshot is not displayed.
+Returning control requires a fresh barrier ACK, `pointer_pressed=false`, and
+settled focus; an old unpressed snapshot is insufficient. A lost or failed
+handoff closes the integrated viewer rather than allowing both controllers to
+send input, even if the Shell already owns input and no boundary callback is
+pending. A barrier alone does not prove asynchronous Shell activation finished.
+When preview retirement and final APP focus share the last snapshot, the
+attachment replays deferred focus after releasing the pointer without waiting
+for another frame. It retains alpha presentation, the local shadow and the
+timer-free convex hover corridor from the existing preview component.
+
+See [`docs/taskbar-preview-video.md`](../../docs/taskbar-preview-video.md) for
+runtime evidence and remaining acceptance. This VM currently uses software H.264
+encoding; the first viewport request also hit its existing five-second deadline
+before a successful reconnect. Neither hardware encoding nor reliable cold
+startup is claimed by the successful connection.
+
+[`Export-ResearchAdapter.ps1`](Export-ResearchAdapter.ps1) generates a client-only
+snapshot in `research/crates/shell-preview-adapter`. The research repository builds
+from that local snapshot and registry dependencies, with no build dependency on
+the adjacent formal repository. Update the experiment first, then export and
+rebuild the research binaries; `snapshot.json` records source and copied-file
+hashes. See the snapshot's README for the generated-file boundary.
+
+Prepare binaries from the formal repository root:
+
+```powershell
+./experiments/shell-preview/Export-ResearchAdapter.ps1
+cargo build --release --manifest-path experiments/shell-preview/Cargo.toml --bin shell-preview
+cargo build --release --manifest-path research/Cargo.toml --bin anyremote-app-host --bin anyremote-app-client
+cargo build --release --manifest-path research/Cargo.toml --example quic_identity
+cargo build --release --manifest-path research/Cargo.toml -p anyremote-window-agent --lib
+```
+
+With the owned remote Session 1 active and a current fixture record:
+
+```powershell
+$fixture = Get-Content artifacts/shell-preview-20261011/fixture.json -Raw | ConvertFrom-Json
+./experiments/shell-preview/Start-IntegratedDemo.ps1 `
+  -TargetPid $fixture.pid -TargetWindow $fixture.hwnd `
+  -ExpectedExecutable $fixture.exe -NoClient
+./experiments/shell-preview/Start-IntegratedDemo.ps1 -Reopen
+./experiments/shell-preview/Start-IntegratedDemo.ps1 -Stop
+```
+
+The launcher checks the target HWND/PID/executable and existing session, creates
+fresh network identities, and writes
+`artifacts/shell-preview-integrated-20261012/<run-id>/run.json` plus a latest-record
+pointer at `demo.json`. Use `-Record` to select another pointer. `-NoClient`
+prepares the two sources; omit it to also open the research client. Its default
+video settings are QP 18, 24 Mbit/s and 60 FPS, with Passkey disabled for this
+fixture. The popup stream remains lossless LZ4, separate from the APP video codec.
+`-Stop` only cleans up processes/resources identified by this run, after input
+cleanup; it leaves the target APP and shared session alive. Stop a previous
+standalone source explicitly using its own record before starting this run.
+
+The [native focus control](../../artifacts/shell-preview-20261011/c7741c0dc6a7483d8693aa45f6589c4b/native-focus-control-findings.md)
+also clarifies the remaining visual boundary. With no forwarding client or QUIC
+commands, pressing a native preview moved foreground from the APP to Shell, then
+through the tab proxy back to the APP after release. The fixture logged
+`WM_ACTIVATE=false` during that native gesture. The focus-mirroring fix avoids a
+corresponding unnecessary local activation flicker; it cannot guarantee that the
+APP's captured nonclient area or custom drawing never renders inactive pixels.
+The native control ran at 96 DPI, and the earlier forwarded logs lacked
+timestamps, so it does not quantify any added transport delay.
+
+## Earlier standalone experiment
+
 An unpublished Windows experiment for presenting the remote taskbar preview panel
 as pixels and returning pointer input to the remote Shell. The application remains
 responsible for its original tabs and windows. The native three-tab panel has been
@@ -324,7 +418,7 @@ The user confirmed the third Host test opens normally and can be operated.
 submission, and remote activation. This completes the current clarity, popup,
 and interaction acceptance; the detailed checklist below remains for regressions.
 
-## Start the experiment
+## Start the standalone diagnostic experiment
 
 From the repository root, with the existing App Sandbox `ANYREMOTE-LAB` VM and its
 management channel running, plus the previously deployed lab provider/remote IDD

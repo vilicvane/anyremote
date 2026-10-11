@@ -8,6 +8,7 @@ param(
     [UInt64]$TargetWindow = 0,
     [UInt32]$TargetPid = 0,
     [switch]$RemoteDisplay,
+    [switch]$ExternalApp,
     [switch]$UiAccess,
     [string]$Record,
     [switch]$Build,
@@ -20,6 +21,8 @@ param(
 $ErrorActionPreference = 'Stop'
 if (($TargetWindow -eq 0) -ne ($TargetPid -eq 0)) { throw 'TargetWindow and TargetPid must be provided together' }
 if ($RemoteDisplay -and -not $TargetWindow) { throw 'RemoteDisplay requires a bound APP window' }
+if ($ExternalApp -and -not $TargetWindow) { throw 'ExternalApp requires a bound APP window' }
+if ($ExternalApp -and -not $NoClient -and -not $Stop) { throw 'ExternalApp requires -NoClient; attach the preview to the separately started APP client' }
 if ($UiAccess -and -not $TargetWindow) { throw 'UiAccess requires a bound APP window' }
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $out = Join-Path $repo 'artifacts/shell-preview-20261011'
@@ -54,6 +57,7 @@ function Save-Record($Run) {
 }
 
 function Start-Client($Run) {
+    if ($Run.external_app) { throw 'Attach this preview source to the external APP client; the standalone preview client does not own APP media' }
     $si = [Diagnostics.ProcessStartInfo]::new($Run.client_exe)
     $si.UseShellExecute = $false
     $si.CreateNoWindow = $true
@@ -185,6 +189,7 @@ try {
         connect = "${GuestAddress}:$Port"; listen = "0.0.0.0:$Port"; port = $Port
         app_id = $AppId; monitor = [bool]$Monitor; session_id = $SessionId; lab_config = $configuration
         target_window = $TargetWindow; target_pid = $TargetPid; remote_display = [bool]$RemoteDisplay
+        external_app = [bool]$ExternalApp
         ui_access = [bool]$UiAccess
         allowed_client = $hostAddress; firewall_rule = "AnyRemote-ShellPreview-$id"
     }
@@ -238,6 +243,7 @@ New-NetFirewallRule -Name '__RULE__' -DisplayName '__RULE__' -Direction Inbound 
     if ($Monitor) { $sourceArguments += '--monitor' }
     if ($TargetWindow) { $sourceArguments += @('--target-window', [string]$TargetWindow, '--target-pid', [string]$TargetPid) }
     if ($RemoteDisplay) { $sourceArguments += '--remote-display' }
+    if ($ExternalApp) { $sourceArguments += '--external-app' }
     $encodedArguments = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $sourceArguments -Compress)))
     $launch = @'
 $ErrorActionPreference='Stop'

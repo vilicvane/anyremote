@@ -1,8 +1,11 @@
+#[cfg(feature = "source")]
 mod app_window;
 pub mod client;
 mod hover_region;
 mod preview_popup;
+#[cfg(feature = "source")]
 mod remote_display;
+#[cfg(feature = "source")]
 pub mod source;
 mod taskbar_hover;
 pub mod transport;
@@ -48,6 +51,11 @@ pub enum Command {
     },
     /// Actual local deactivation, explicit cancellation, or connection loss.
     Blur,
+    /// FIFO fence after all preceding commands have been processed. Nonzero,
+    /// strictly increasing from the snapshot's input_ack, including reconnects.
+    Barrier {
+        request: u64,
+    },
 }
 
 /// One self-contained latest snapshot. `bgra` is tightly packed, top-down BGRA8.
@@ -66,6 +74,9 @@ pub struct Update {
     pub capture_timestamp_100ns: i64,
     pub foreground: u64,
     pub pointer_pressed: bool,
+    /// Last processed command fence. Pair with pointer_pressed=false before
+    /// transferring pointer ownership; an older released snapshot is not a fence.
+    pub input_ack: u64,
     pub message: String,
 }
 

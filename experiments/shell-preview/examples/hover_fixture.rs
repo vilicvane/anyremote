@@ -132,6 +132,7 @@ async fn run() -> Result<()> {
                     generation += 1;
                     update = Update {
                         app: update.app.clone(),
+                        input_ack: update.input_ack,
                         source_dpi: 96,
                         surface: Some(Surface {
                             generation,
@@ -151,6 +152,7 @@ async fn run() -> Result<()> {
                 Command::Blur => {
                     update = Update {
                         app: update.app.clone(),
+                        input_ack: update.input_ack,
                         ..Update::status("Fixture preview closed")
                     };
                 }
@@ -188,6 +190,10 @@ async fn run() -> Result<()> {
                     let Some(app) = &mut update.app else { continue };
                     app.info.dpi = dpi;
                     app.info.requested_dpi = dpi;
+                }
+                Command::Barrier { request } => {
+                    anyhow::ensure!(request > update.input_ack, "stale input barrier");
+                    update.input_ack = request;
                 }
                 Command::Move { .. } | Command::WindowPointer { .. } => continue,
             }

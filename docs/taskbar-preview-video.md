@@ -1,10 +1,61 @@
 # 任务栏预览面板的画面转发
 
+## 2026-10-12：接入预研完整客户端，用户交互验收待完成
+
+本轮把任务栏预览附着到 `research/` 中已有的 `anyremote-app-client` 主窗口，继续使用其 APP 视频、键盘、输入法、鼠标、窗口适配和原生边框。它仍是预研 Demo，不是正式产品客户端。**实际整合连接已收到 APP 画面，192 DPI、1600×1000 视口匹配，启动输入交接取得 ACK；任务栏点击的整合用户验收尚未完成。** 下文已通过的采集、点击和 Host 验收属于先前独立实验客户端，不能直接视为这次整合通过。
+
+首次整合启动还暴露并定位了 [Window Agent DLL 的依赖缺失](../research/docs/window-agent-loading.md)：无 v6 manifest 的目标 APP 使用 Common Controls v5，注入 DLL 静态导入 `GetWindowSubclass` 导致 loader 硬错误。DLL 已增加自身的 v6 依赖，本机 v5/v6 并存加载回归通过；原挂起 fixture 保存 dump 后重启，远端会话保留。修复后的 VM 注入和视口调整已成功。
+
+后续 APP 测试默认使用下面的整合入口；旧独立客户端只保留为采集、输入和焦点的隔离诊断工具。
+
+两个远端助手绑定同一个 HWND/PID，并复用现有会话和 APP 实例。资源归属如下：
+
+| 资源 | 整合后的归属 |
+| --- | --- |
+| APP 画面、视频编码、普通 APP 输入、窗口大小 | 预研 `anyremote-app-host` 和完整客户端继续负责 |
+| 远端显示器 DPI | APP host 唯一负责；预览助手拒绝 `Configure`，断连时不恢复自己未持有的 DPI 设置 |
+| Shell 预览画面及预览鼠标 | `shell-preview source --external-app` 负责；逐帧 LZ4 无损传输，独立于 APP 视频编码 |
+| APP 身份和焦点 | 预览助手只观察绑定窗口的元数据，并在输入交接完成后执行焦点请求；不采集 APP 像素，不接受 `WindowPointer` |
+| Shell DPI 元数据 | 每次发布读取远端 Shell 当前 DPI，不固定为连接初始值 |
+| APP 实例和远端会话 | 启动器复用既有实例和 Session 1；停止本轮整合不关闭 APP、不停止会话 |
+
+两条连接之间没有天然的命令顺序，因此交接必须有确认。进入预览或焦点控制前，完整客户端暂停冲突输入，取消本地输入法组词和未完成手势，等待 APP 通道清理 ACK。预览通道再执行自己的有序命令；`Barrier { request }` 只有在源输入线程处理完之前的命令后才更新 `input_ack`。打开时等待新 barrier，避免显示旧面板快照；归还 APP 输入控制时，必须同时看到本次 barrier 的 ACK、`pointer_pressed=false` 及焦点稳定，不能用旧快照中的“未按住”代替确认。交接失败或连接丢失时客户端关闭，避免两个输入控制器继续并行工作；即使已经打开预览、没有等待中的 boundary 回调，APP 主通道断连仍会关闭辅助通道。barrier 本身不代表异步 Shell 激活已经完成。
+
+附着模式还补齐了末次快照处理：若预览关闭与 APP 最终激活合并在同一次更新，释放鼠标后立即重放该次焦点信息，不再等待后续画面。相应回归覆盖最后一帧后不再更新的情形。透明边缘、独立阴影和图标到浮层的凸包通行区域继续复用已有预览组件；没有增加悬停延迟计时器。
+
+运行证据保存在 `artifacts/shell-preview-integrated-20261012/c9cf90c5193f448198289051e6d53643/`。其中 `client-91eb7b62f6734496a05e8ece4acef882/client-trace.jsonl` 记录 `shell_input_boundary` → `shell_input_acquired` → `shell_input_released`；`host-view-29a12b78ea464d26b3f616080d79c403/capture.png` 为 Host 实际完整客户端画面。该 VM 本轮使用 Microsoft 软件 H.264 编码、D3D11 解码，不代表硬件编码性能验证。首次连接还曾在视口请求的 5 秒期限内未收到 ACK，重新打开后成功；该冷启动问题单独追踪，不计为已解决。
+
+新增入口：
+
+- [`Export-ResearchAdapter.ps1`](../experiments/shell-preview/Export-ResearchAdapter.ps1)：生成 `research/crates/shell-preview-adapter` 客户端快照；预研构建只引用本仓库内的快照与 registry 依赖，没有跨仓库构建依赖。源文件及快照文件哈希保存在 `snapshot.json`。
+- [`Start-IntegratedDemo.ps1`](../experiments/shell-preview/Start-IntegratedDemo.ps1)：核对当前 APP 身份及会话，建立本轮网络配置，启动 APP host 和外部 APP 模式的预览助手。记录保存在 `artifacts/shell-preview-integrated-20261012/<run-id>/run.json`，默认最新入口为同目录的 `demo.json`。
+
+先按[实验 README](../experiments/shell-preview/README.md#research-client-integration--2026-10-12)导出快照、构建源助手和预研二进制，再从正式仓库根目录运行。已有独立实验源助手应先按自己的记录停止；此入口不会自动停止未知实验进程。
+
+```powershell
+$fixture = Get-Content artifacts/shell-preview-20261011/fixture.json -Raw | ConvertFrom-Json
+./experiments/shell-preview/Start-IntegratedDemo.ps1 `
+  -TargetPid $fixture.pid -TargetWindow $fixture.hwnd `
+  -ExpectedExecutable $fixture.exe -NoClient
+./experiments/shell-preview/Start-IntegratedDemo.ps1 -Reopen
+./experiments/shell-preview/Start-IntegratedDemo.ps1 -Stop
+```
+
+`-NoClient` 只准备源端，省略则同时打开完整客户端；`-Reopen` 复用本轮记录，`-Record` 可指定其他记录入口。默认 APP 视频为 QP 18、24 Mbit/s、60 FPS，本 fixture 不启用 Passkey。停止时核对本轮 PID、启动时间和路径，等待输入清理，只回收本轮助手及网络资源，保留 APP 和会话。
+
+### 原生 Shell 对照修正了失焦画面的解释
+
+[原生对照记录](../artifacts/shell-preview-20261011/c7741c0dc6a7483d8693aa45f6589c4b/native-focus-control-findings.md)在关闭 Host 客户端、不发送 QUIC 命令的情况下，直接操作 VM 中同一 APP 的任务栏预览。两次点击都出现 APP → Shell island → 隐藏标签代理 → APP 的前台变化；fixture 日志记录按住期间 `WM_ACTIVATE=false`，松开后恢复激活。这是源端真实 Shell 的行为。
+
+此前焦点过渡修复避免的是把这段过渡反复映射为本地主窗口激活变化，并不保证 APP 捕获画面的非客户区或自绘内容始终呈现激活样式。若 APP 根据失焦重画，原始画面仍会如实传来。按住截图中的 Aero Peek 遮住了部分 APP，不能单独用该截图证明完整的 `INACTIVE` 字样；失焦结论有源窗口事件日志支持。原生对照为 96 DPI，先前转发日志没有时间戳，尚不能据此量化转发是否延长了失焦时间。
+
+## 已验证的独立实验基线
+
 2026-10-11，在专用 Windows 11 VM 中验证：把远端原生任务栏预览面板捕获为像素，经 QUIC 传到 Host，再把点击传回远端 Shell。已拿到红、绿、蓝三个原生标签预览，并通过同一链路选择绿色标签、关闭蓝色标签。源程序日志确认执行了对应动作。
 
 实现位于独立、MIT、`publish=false` 的 [shell-preview 实验](../experiments/shell-preview/README.md)。它复用正式仓库的 `anyremote-capture`，尚未接入完整产品客户端。本轮“画面转发”使用逐帧 LZ4 无损压缩，没有接入 H.264 等视频编码器。
 
-客户端默认最小化启动，通过本机任务栏图标的悬停打开预览。当前新增实现把这个入口与一个明确绑定的远端 APP HWND/PID 接通：还原本地窗口可查看并点击实际 APP，任务栏浮层仍显示该 APP 的远端原生预览；同时加入原生 DPI 和双向焦点同步。**真实 VM 网络探针通过 DPI、焦点与恢复验证；最终三标签实验的 Host 组合验收也已通过，用户确认“正常弹出并能操作”。** 下文保留各阶段证据，不将这次验收扩大为所有 APP 或全部 Shell 用法的兼容性结论。
+先前独立实验客户端默认最小化启动，通过本机任务栏图标的悬停打开预览。它把这个入口与一个明确绑定的远端 APP HWND/PID 接通：还原本地窗口可查看并点击实际 APP，任务栏浮层仍显示该 APP 的远端原生预览；同时加入原生 DPI 和双向焦点同步。**真实 VM 网络探针通过 DPI、焦点与恢复验证；最终三标签实验的 Host 组合验收也已通过，用户确认“正常弹出并能操作”。** 下文保留各阶段证据，不将这次验收扩大为完整客户端整合、所有 APP 或全部 Shell 用法的兼容性结论。
 
 人工试用曾暴露浮层模糊、点击丢失和测试 APP 未激活父窗口的问题。会话生命周期、钩子命中判断及 fixture 的父窗口激活均已修正；用户先确认文字清晰，再在第三轮确认弹出和操作正常。
 
@@ -189,7 +240,7 @@ WinEvent、WGC 帧通知和消息循环驱动状态与刷新，没有新增周�
 
 诊断 `probe` 的 `--observe-ms` 在打开和点击后保留一段有界观察时间，让 Shell 完成动画或处理输入，再读取源 APP 的独立日志。输入注入确认只证明输入已提交，不能当成 Shell 已执行任务。`--hold-until-stopped` 用于保持按住状态验证停止清理；这些等待只在验收程序中使用。
 
-## 运行入口
+## 独立诊断实验的运行入口
 
 前提是专用 `ANYREMOTE-LAB` VM 管理通道在线，并已有验证过的 provider、remote IDD 和研究 text-fixture 部署构件。新一轮先创建私有远程显示会话，再启动 PMv2 三标签 APP，最后绑定其实际 HWND/PID。下面命令从仓库根目录执行；已有本实验 active session 时复用记录，不重复 `Session.ps1 -Start`。
 
