@@ -26,7 +26,6 @@ export function Workspace({
       <section aria-labelledby="windows-heading">
         <div className="section-heading">
           <h1 id="windows-heading">可用窗口</h1>
-          <span>点击以在本地打开</span>
         </div>
         {entries.length ? (
           <div className="window-grid">

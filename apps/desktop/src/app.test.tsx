@@ -16,6 +16,7 @@ describe('workspace acceptance', () => {
   it('lists available windows and opens the selected application', async () => {
     const { user, gateway } = await setup();
     expect(screen.getAllByRole('article')).toHaveLength(24);
+    expect(screen.getAllByRole('button')).toHaveLength(24);
     await user.click(
       screen.getByRole('button', { name: '映射 anyremote / main' }),
     );
@@ -26,6 +27,9 @@ describe('workspace acceptance', () => {
   });
   it('opens a recent document from its window menu and closes the local mapping', async () => {
     const { user, gateway } = await setup();
+    await user.click(
+      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
+    );
     await user.click(
       screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
     );
@@ -38,20 +42,25 @@ describe('workspace acceptance', () => {
     await screen.findByRole('heading', { name: '可用窗口' });
     expect((await gateway.snapshot()).mappings).toHaveLength(0);
   });
-  it('preserves media intent across the list and mapped view', async () => {
+  it('preserves media intent when returning through the launcher', async () => {
     const { user } = await setup();
-    await user.click(screen.getByRole('button', { name: '播放' }));
     await user.click(screen.getByRole('button', { name: '映射 专注，此刻' }));
     await screen.findByRole('heading', { name: '专注，此刻' });
+    await user.click(screen.getByRole('button', { name: '播放' }));
     expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '下一曲' }));
     await user.click(screen.getByRole('button', { name: '返回窗口列表' }));
+    await user.click(screen.getByRole('button', { name: '聚焦 专注，此刻' }));
+    expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByText('Between the lines')).toBeInTheDocument(),
     );
   });
   it('restores keyboard focus after dismissing the window menu', async () => {
     const { user } = await setup();
+    await user.click(
+      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
+    );
     const trigger = screen.getByRole('button', {
       name: 'Visual Studio Code 的窗口菜单',
     });

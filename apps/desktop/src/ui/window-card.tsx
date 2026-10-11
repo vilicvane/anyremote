@@ -154,7 +154,7 @@ export function WindowCard({
 }: { entry: WindowEntry } & Actions) {
   const busy = pending.has(entry.window.id);
   return (
-    <article className={`window-card ${entry.mapped ? 'is-mapped' : ''}`}>
+    <article className="window-card">
       <button
         type="button"
         className="window-open"
@@ -176,42 +176,9 @@ export function WindowCard({
             <span className="window-status">正在打开…</span>
           ) : entry.mapped ? (
             <Check className="mapped-check" size={16} aria-label="已映射" />
-          ) : (
-            <ArrowUpRight className="open-arrow" size={16} />
-          )}
+          ) : null}
         </span>
       </button>
-      <div className="window-actions">
-        {entry.media ? (
-          <div className="card-media">
-            <span
-              className="track-title"
-              title={entry.media.tracks[entry.media.trackIndex]?.title}
-            >
-              {entry.media.tracks[entry.media.trackIndex]?.title}
-            </span>
-            <MediaControls
-              entry={entry}
-              gateway={gateway}
-              run={run}
-              pending={pending}
-            />
-          </div>
-        ) : entry.window.progress ? (
-          <span className={`inline-progress ${entry.window.progress.state}`}>
-            <span>
-              <i style={{ width: `${entry.window.progress.value}%` }} />
-            </span>
-            {entry.window.progress.value}%
-          </span>
-        ) : null}
-        <WindowMenu
-          entry={entry}
-          gateway={gateway}
-          run={run}
-          pending={pending}
-        />
-      </div>
     </article>
   );
 }
