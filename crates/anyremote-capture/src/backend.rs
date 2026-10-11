@@ -70,10 +70,12 @@ pub struct CapturedFrame {
 /// context and WinRT apartment lifetime belong to that thread.
 pub struct WindowCapture {
     session: GraphicsCaptureSession,
+    session_failed: bool,
     pool: Direct3D11CaptureFramePool,
     item: GraphicsCaptureItem,
     closed_token: Option<i64>,
     frame_token: Option<i64>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     closed: Arc<AtomicBool>,
     device: ID3D11Device,
     gpu_device: Arc<crate::gpu::Device>,
@@ -232,10 +234,12 @@ impl WindowCapture {
         // also closes the session and pool.
         let mut capture = Self {
             session,
+            session_failed: false,
             pool,
             item,
             closed_token: None,
             frame_token: None,
+            wake: wake.clone(),
             closed: Arc::new(AtomicBool::new(false)),
             device,
             gpu_device,
@@ -263,21 +267,7 @@ impl WindowCapture {
                 )
                 .context("subscribe to capture item closure")?,
         );
-        if let Some(wake) = wake {
-            capture.frame_token = Some(
-                capture
-                    .pool
-                    .FrameArrived(
-                        &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
-                            move |_, _| {
-                                wake();
-                                Ok(())
-                            },
-                        ),
-                    )
-                    .context("subscribe to WGC frame arrival")?,
-            );
-        }
+        capture.subscribe_frame_arrival()?;
         if include_secondary {
             capture
                 .session
@@ -298,6 +288,24 @@ impl WindowCapture {
         Ok(capture)
     }
 
+    fn subscribe_frame_arrival(&mut self) -> Result<()> {
+        if let Some(wake) = self.wake.clone() {
+            self.frame_token = Some(
+                self.pool
+                    .FrameArrived(
+                        &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                            move |_, _| {
+                                wake();
+                                Ok(())
+                            },
+                        ),
+                    )
+                    .context("subscribe to WGC frame arrival")?,
+            );
+        }
+        Ok(())
+    }
+
     pub fn try_latest_image(&mut self) -> Result<Option<CapturedFrame>> {
         let mut newest = None;
         for _ in 0..BUFFER_COUNT {
@@ -315,6 +323,10 @@ impl WindowCapture {
     }
 
     fn take_frame(&mut self) -> Result<Option<CaptureFrame>> {
+        ensure!(
+            !self.session_failed,
+            "WGC session restart failed; start a new capture before requesting frames"
+        );
         ensure!(
             !self.closed.load(Ordering::Acquire),
             "capture source has closed"
@@ -362,12 +374,94 @@ impl WindowCapture {
         // frame to WGC before changing the pool.
         frame.close().context("release WGC frame")?;
         if size_changed {
-            self.pool
-                .Recreate(&self.winrt_device, PIXEL_FORMAT, BUFFER_COUNT, content_size)
-                .context("resize WGC frame pool")?;
-            self.pool_size = content_size;
+            // Recreate is destructive. If it fails, subsequent reads must keep
+            // reporting a broken capture rather than silently exposing an empty pool.
+            self.session_failed = true;
+            if matches!(&result, Ok(None)) {
+                // A clipped growth frame may be the static window's only new
+                // frame. Recreate alone does not request an initial snapshot.
+                self.restart_after_incomplete_growth(content_size)?;
+            } else {
+                self.pool
+                    .Recreate(&self.winrt_device, PIXEL_FORMAT, BUFFER_COUNT, content_size)
+                    .context("resize WGC frame pool")?;
+                self.pool_size = content_size;
+            }
+            self.session_failed = false;
         }
         result
+    }
+
+    fn restart_after_incomplete_growth(&mut self, size: SizeInt32) -> Result<()> {
+        // Any failure after the incomplete frame was discarded must remain an
+        // observable failure, including a failed settings query below.
+        self.session_failed = true;
+        // Read actual session settings so a cursor policy changed after start
+        // survives too. Keep the same item and GPU resources. A frame pool
+        // cannot create a replacement session after its first session closes,
+        // so replace the producer, pool and arrival subscription together.
+        let cursor = self
+            .session
+            .IsCursorCaptureEnabled()
+            .context("read WGC cursor policy")?;
+        let secondary = self
+            .session
+            .IncludeSecondaryWindows()
+            .context("read WGC secondary-window policy")?;
+        let border = self
+            .session
+            .IsBorderRequired()
+            .context("read WGC border policy")?;
+        let interval = self
+            .session
+            .MinUpdateInterval()
+            .context("read WGC update interval")?;
+        // Do not let a partially failed restart turn into a silent empty pool.
+        // The original error is returned now, and later reads remain failures.
+        if let Some(token) = self.frame_token {
+            self.pool
+                .RemoveFrameArrived(token)
+                .context("unsubscribe old WGC frame pool")?;
+            self.frame_token = None;
+        }
+        self.session
+            .Close()
+            .context("close WGC session after incomplete growth")?;
+        self.pool
+            .Close()
+            .context("close WGC frame pool after incomplete growth")?;
+        self.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &self.winrt_device,
+            PIXEL_FORMAT,
+            BUFFER_COUNT,
+            size,
+        )
+        .context("create replacement WGC frame pool")?;
+        self.pool_size = size;
+        self.session = self
+            .pool
+            .CreateCaptureSession(&self.item)
+            .context("recreate WGC session after incomplete growth")?;
+        // Install ownership before configuring so Drop also closes any session
+        // whose property application or StartCapture fails.
+        self.subscribe_frame_arrival()?;
+        self.session
+            .SetIsCursorCaptureEnabled(cursor)
+            .context("restore WGC cursor policy")?;
+        self.session
+            .SetIncludeSecondaryWindows(secondary)
+            .context("restore WGC secondary-window policy")?;
+        self.session
+            .SetIsBorderRequired(border)
+            .context("restore WGC border policy")?;
+        self.session
+            .SetMinUpdateInterval(interval)
+            .context("restore WGC update interval")?;
+        self.session
+            .StartCapture()
+            .context("restart WGC capture after incomplete growth")?;
+        self.session_failed = false;
+        Ok(())
     }
 
     fn read_frame(

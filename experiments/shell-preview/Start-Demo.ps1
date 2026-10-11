@@ -5,6 +5,10 @@ param(
     [string]$GuestAddress = '192.168.42.2',
     [ValidateRange(1024, 65535)][int]$Port = 48765,
     [ValidateRange(1, 65535)][int]$SessionId = 1,
+    [UInt64]$TargetWindow = 0,
+    [UInt32]$TargetPid = 0,
+    [switch]$RemoteDisplay,
+    [switch]$UiAccess,
     [string]$Record,
     [switch]$Build,
     [switch]$Monitor,
@@ -14,6 +18,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (($TargetWindow -eq 0) -ne ($TargetPid -eq 0)) { throw 'TargetWindow and TargetPid must be provided together' }
+if ($RemoteDisplay -and -not $TargetWindow) { throw 'RemoteDisplay requires a bound APP window' }
+if ($UiAccess -and -not $TargetWindow) { throw 'UiAccess requires a bound APP window' }
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $out = Join-Path $repo 'artifacts/shell-preview-20261011'
 if (-not $Record) { $Record = Join-Path $out 'demo.json' }
@@ -76,6 +83,11 @@ function Stop-Run($Run) {
 $ErrorActionPreference='Stop'
 if($env:COMPUTERNAME-cne'ANYREMOTE-LAB'){throw 'Dedicated VM only'}
 $dir='__DIRECTORY__';$exe=Join-Path $dir 'shell-preview.exe'
+$task=Get-ScheduledTask -TaskPath '\AnyRemoteLab\' -TaskName 'ShellUiAccess-__ID__' -ErrorAction SilentlyContinue
+if($task){
+ if($task.State-eq'Running'-or-not(Test-Path -LiteralPath (Join-Path $dir 'uiaccess-task-result.json'))){throw 'UIAccess launch outcome is not settled; retain source resources and inspect task receipt'}
+ $task|Unregister-ScheduledTask -Confirm:$false
+}
 $receipt=Join-Path $dir 'source-process.json'
 if(Test-Path -LiteralPath $receipt){
  $source=Get-Content -LiteralPath $receipt -Raw|ConvertFrom-Json
@@ -171,6 +183,8 @@ try {
         certificate = (Join-Path $directory 'cert.der'); token_file = (Join-Path $directory 'token.txt')
         connect = "${GuestAddress}:$Port"; listen = "0.0.0.0:$Port"; port = $Port
         app_id = $AppId; monitor = [bool]$Monitor; session_id = $SessionId; lab_config = $configuration
+        target_window = $TargetWindow; target_pid = $TargetPid; remote_display = [bool]$RemoteDisplay
+        ui_access = [bool]$UiAccess
         allowed_client = $hostAddress; firewall_rule = "AnyRemote-ShellPreview-$id"
     }
     Save-Record $run
@@ -195,7 +209,9 @@ Set-Acl -LiteralPath $dir -AclObject $acl
     $exchange = Join-Path $repo 'research/artifacts/lab-vm/exchange/files'
     $null = New-Item -ItemType Directory -Force $exchange
     $hashes = @{}
-    foreach ($item in @(@{ path = $binary; name = 'shell-preview.exe' }, @{ path = $run.certificate; name = 'cert.der' }, @{ path = (Join-Path $directory 'key.der'); name = 'key.der' }, @{ path = $run.token_file; name = 'token.txt' })) {
+    $transfers = @(@{ path = $binary; name = 'shell-preview.exe' }, @{ path = $run.certificate; name = 'cert.der' }, @{ path = (Join-Path $directory 'key.der'); name = 'key.der' }, @{ path = $run.token_file; name = 'token.txt' })
+    if ($UiAccess) { $transfers += @{path = "$PSScriptRoot/Start-GuestUiAccessSource.ps1"; name = 'Start-GuestUiAccessSource.ps1'} }
+    foreach ($item in $transfers) {
         $leaf = "shell-preview-$id-$($item.name)"
         $staging = Join-Path $exchange $leaf
         try {
@@ -219,6 +235,8 @@ New-NetFirewallRule -Name '__RULE__' -DisplayName '__RULE__' -Direction Inbound 
 
     $sourceArguments = @('source', '--listen', $run.listen, '--cert', "$guestDirectory\cert.der", '--key', "$guestDirectory\key.der", '--token-file', "$guestDirectory\token.txt", '--app-id', $AppId, '--log', "$guestDirectory\source.jsonl", '--stop-event', "Global\AnyRemote.ShellPreview.Stop.$id")
     if ($Monitor) { $sourceArguments += '--monitor' }
+    if ($TargetWindow) { $sourceArguments += @('--target-window', [string]$TargetWindow, '--target-pid', [string]$TargetPid) }
+    if ($RemoteDisplay) { $sourceArguments += '--remote-display' }
     $encodedArguments = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $sourceArguments -Compress)))
     $launch = @'
 $ErrorActionPreference='Stop'
@@ -230,6 +248,7 @@ if(([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Pr
 $dir='__DIRECTORY__';$exe=Join-Path $dir 'shell-preview.exe'
 $arguments=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__ARGUMENTS__'))|ConvertFrom-Json
 $si=[Diagnostics.ProcessStartInfo]::new($exe);$si.UseShellExecute=$false;$si.CreateNoWindow=$true;$si.WorkingDirectory=$dir
+$si.Environment['ANYREMOTE_APP_GEOMETRY_LOG']=Join-Path $dir 'geometry.jsonl'
 foreach($argument in $arguments){$si.ArgumentList.Add([string]$argument)}
 $p=[Diagnostics.Process]::Start($si)
 $receipt=@{pid=$p.Id;start_ticks=$p.StartTime.ToUniversalTime().Ticks;exe=$exe;session_id=$p.SessionId}
@@ -237,7 +256,19 @@ $receipt|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $dir 'source-process
 $receipt
 '@
     $launch = $launch.Replace('__DIRECTORY__', $guestDirectory).Replace('__ARGUMENTS__', $encodedArguments).Replace('__SESSION__', [string]$SessionId)
-    $run.source = & $interactive -SessionId $SessionId -Script $launch -TimeoutSeconds 30
+    if ($UiAccess) {
+        $systemLaunch = @'
+$ErrorActionPreference='Stop'
+if($env:COMPUTERNAME-cne'ANYREMOTE-LAB'){throw 'Dedicated VM only'}
+& 'C:\AnyRemoteLab\pwsh\pwsh.exe' -NoProfile -NonInteractive -File '__DIRECTORY__\Start-GuestUiAccessSource.ps1' -Directory '__DIRECTORY__' -SessionId __SESSION__ -ArgumentsBase64 '__ARGUMENTS__' -ExpectedSha256 '__HASH__' -ViaSystemTask
+if($LASTEXITCODE){throw 'VM UIAccess source launch failed'}
+'@
+        $systemLaunch = $systemLaunch.Replace('__DIRECTORY__', $guestDirectory).Replace('__SESSION__', [string]$SessionId).Replace('__ARGUMENTS__', $encodedArguments).Replace('__HASH__', $hashes['shell-preview.exe'])
+        $reply = & $request -Action guestInvoke -Arguments @{script=$systemLaunch} -TimeoutSeconds 60
+        $run.source = $reply.output | ConvertFrom-Json
+    } else {
+        $run.source = & $interactive -SessionId $SessionId -Script $launch -TimeoutSeconds 30
+    }
     $run.state = 'process-started'
     Save-Record $run
     if (-not $NoClient) { Start-Client $run }

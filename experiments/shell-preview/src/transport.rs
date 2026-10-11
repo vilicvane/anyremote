@@ -6,7 +6,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, watch};
 
-use crate::{Command, Surface, Update, source::Controller};
+use crate::{AppView, Command, Surface, Update, WindowInfo, source::Controller};
 
 const ALPN: &[u8] = b"anyremote-shell-preview-lab";
 const MAX_JSON: usize = 64 * 1024;
@@ -14,6 +14,8 @@ const MAX_PIXELS: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct FrameHeader {
+    app: Option<AppHeader>,
+    source_dpi: u32,
     sequence: u64,
     surface: Option<Surface>,
     width: u32,
@@ -22,6 +24,14 @@ struct FrameHeader {
     foreground: u64,
     pointer_pressed: bool,
     message: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppHeader {
+    info: WindowInfo,
+    width: u32,
+    height: u32,
+    capture_timestamp_100ns: i64,
 }
 
 pub fn certificates(directory: &Path) -> Result<()> {
@@ -101,16 +111,25 @@ async fn read_json<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
 }
 
 async fn write_update(send: &mut SendStream, update: &Update) -> Result<()> {
-    let expected = pixel_bytes(update.width, update.height)?;
-    ensure!(update.bgra.len() == expected, "invalid source frame length");
-    // A frame is encoded only when the preceding write yields transport capacity.
-    // Independent lossless images let the latest watch value replace any unsent image.
-    let compressed = if expected == 0 {
-        Vec::new()
-    } else {
-        lz4_flex::compress_prepend_size(&update.bgra)
-    };
+    // Validate both surfaces before writing any part of this snapshot.
+    ensure!(
+        update.bgra.len() == pixel_bytes(update.width, update.height)?,
+        "invalid preview frame length"
+    );
+    if let Some(app) = &update.app {
+        ensure!(
+            app.bgra.len() == pixel_bytes(app.width, app.height)?,
+            "invalid app frame length"
+        );
+    }
     let header = FrameHeader {
+        app: update.app.as_ref().map(|app| AppHeader {
+            info: app.info.clone(),
+            width: app.width,
+            height: app.height,
+            capture_timestamp_100ns: app.capture_timestamp_100ns,
+        }),
+        source_dpi: update.source_dpi,
         sequence: update.sequence,
         surface: update.surface.clone(),
         width: update.width,
@@ -121,6 +140,23 @@ async fn write_update(send: &mut SendStream, update: &Update) -> Result<()> {
         message: update.message.clone(),
     };
     write_json(send, &header).await?;
+    write_pixels(send, &update.bgra).await?;
+    if let Some(app) = &update.app {
+        write_pixels(send, &app.bgra).await?;
+    }
+    Ok(())
+}
+
+async fn write_pixels(send: &mut SendStream, bgra: &[u8]) -> Result<()> {
+    ensure!(bgra.len() <= MAX_PIXELS, "frame exceeds limit");
+    // Each image is encoded only when the preceding write yields capacity.
+    // The two independent lossless blocks belong to one immutable snapshot;
+    // only complete unsent snapshots may be replaced by the latest watch value.
+    let compressed = if bgra.is_empty() {
+        Vec::new()
+    } else {
+        lz4_flex::compress_prepend_size(bgra)
+    };
     send.write_all(&(compressed.len() as u32).to_le_bytes())
         .await?;
     send.write_all(&compressed).await?;
@@ -137,32 +173,55 @@ fn pixel_bytes(width: u32, height: u32) -> Result<usize> {
     Ok(size as usize)
 }
 
-pub async fn read_update(recv: &mut RecvStream) -> Result<Update> {
-    let header: FrameHeader = read_json(recv).await?;
-    let expected = pixel_bytes(header.width, header.height)?;
+async fn read_pixels(recv: &mut RecvStream, expected: usize) -> Result<Vec<u8>> {
+    ensure!(expected <= MAX_PIXELS, "frame exceeds limit");
     let mut size = [0; 4];
     recv.read_exact(&mut size).await?;
     let size = u32::from_le_bytes(size) as usize;
     ensure!(
-        size <= MAX_PIXELS + MAX_PIXELS / 255 + 64,
+        size <= expected + expected / 255 + 64,
         "compressed frame exceeds limit"
     );
+    if expected == 0 {
+        ensure!(size == 0, "empty frame contains data");
+        return Ok(Vec::new());
+    }
+    ensure!(size >= 4, "missing frame size");
     let mut compressed = vec![0; size];
     recv.read_exact(&mut compressed).await?;
-    let bgra = if expected == 0 {
-        ensure!(compressed.is_empty(), "empty frame contains data");
-        Vec::new()
+    ensure!(
+        u32::from_le_bytes(compressed[..4].try_into().unwrap()) as usize == expected,
+        "decompressed size differs from geometry"
+    );
+    let data = lz4_flex::decompress_size_prepended(&compressed)?;
+    ensure!(data.len() == expected, "invalid decoded frame length");
+    Ok(data)
+}
+
+pub async fn read_update(recv: &mut RecvStream) -> Result<Update> {
+    let header: FrameHeader = read_json(recv).await?;
+    // Reject oversized metadata for either image before allocating pixel blocks.
+    let expected = pixel_bytes(header.width, header.height)?;
+    let app_expected = header
+        .app
+        .as_ref()
+        .map(|app| pixel_bytes(app.width, app.height))
+        .transpose()?;
+    let bgra = read_pixels(recv, expected).await?;
+    let app = if let Some(app) = header.app {
+        Some(AppView {
+            info: app.info,
+            width: app.width,
+            height: app.height,
+            bgra: read_pixels(recv, app_expected.context("missing app dimensions")?).await?,
+            capture_timestamp_100ns: app.capture_timestamp_100ns,
+        })
     } else {
-        ensure!(compressed.len() >= 4, "missing frame size");
-        ensure!(
-            u32::from_le_bytes(compressed[..4].try_into().unwrap()) as usize == expected,
-            "decompressed size differs from geometry"
-        );
-        let data = lz4_flex::decompress_size_prepended(&compressed)?;
-        ensure!(data.len() == expected, "invalid decoded frame length");
-        data
+        None
     };
     Ok(Update {
+        app,
+        source_dpi: header.source_dpi,
         sequence: header.sequence,
         surface: header.surface,
         width: header.width,
@@ -209,13 +268,27 @@ pub async fn serve(
                         bail!("preview busy");
                     }
                 };
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 let (mut send, mut recv) =
-                    tokio::time::timeout(Duration::from_secs(10), connection.accept_bi()).await??;
+                    tokio::time::timeout_at(deadline, connection.accept_bi()).await??;
                 let hello: String =
-                    tokio::time::timeout(Duration::from_secs(10), read_json(&mut recv)).await??;
+                    tokio::time::timeout_at(deadline, read_json(&mut recv)).await??;
                 if hello.trim() != token.trim() {
                     connection.close(2_u8.into(), b"authentication failed");
                     bail!("preview authentication failed");
+                }
+                let readiness = tokio::time::timeout_at(deadline, async {
+                    tokio::select! {
+                        result = controller.wait_for_connection() => result,
+                        error = connection.closed() => Err(error.into()),
+                    }
+                })
+                .await
+                .context("source restoration exceeded the 10-second handshake deadline")
+                .and_then(|result| result);
+                if let Err(error) = readiness {
+                    connection.close(3_u8.into(), error.to_string().as_bytes());
+                    return Err(error);
                 }
                 write_json(&mut send, &true).await?;
                 let commands = async {
@@ -278,8 +351,27 @@ pub async fn client_io(
 mod tests {
     use super::*;
 
+    fn window_info() -> WindowInfo {
+        WindowInfo {
+            hwnd: 99,
+            pid: 123,
+            title: "Remote app 窗口".into(),
+            rect: [-800, 40, 400, 840],
+            dpi: 144,
+            requested_dpi: 192,
+            dpi_error: Some("test DPI diagnostic".into()),
+            active: true,
+            minimized: false,
+            closed: false,
+            focus_revision: 7,
+            focus_ack: 6,
+            focus_ack_revision: 5,
+            generation: 11,
+        }
+    }
+
     #[tokio::test]
-    async fn quic_preserves_native_pixels_and_generation_tagged_input() -> Result<()> {
+    async fn quic_preserves_both_surfaces_and_window_commands() -> Result<()> {
         let directory = std::env::temp_dir().join(format!(
             "anyremote-preview-wire-{}-{}",
             std::process::id(),
@@ -299,6 +391,14 @@ mod tests {
             ensure!(token == "test control lease");
             write_json(&mut send, &true).await?;
             let frame = Update {
+                app: Some(AppView {
+                    info: window_info(),
+                    width: 1,
+                    height: 2,
+                    bgra: vec![80, 40, 20, 255, 0, 0, 0, 0],
+                    capture_timestamp_100ns: 67890,
+                }),
+                source_dpi: 144,
                 sequence: 8,
                 surface: Some(Surface {
                     generation: 3,
@@ -316,6 +416,28 @@ mod tests {
                 message: "native frame".into(),
             };
             write_update(&mut send, &frame).await?;
+
+            // An app can have metadata but no image while the preview remains.
+            let mut empty_app = frame.clone();
+            empty_app.sequence = 9;
+            let app = empty_app.app.as_mut().unwrap();
+            app.width = 0;
+            app.height = 0;
+            app.bgra.clear();
+            app.info.minimized = true;
+            write_update(&mut send, &empty_app).await?;
+
+            // No app and no preview still form a complete next snapshot.
+            write_update(
+                &mut send,
+                &Update {
+                    source_dpi: 144,
+                    sequence: 10,
+                    message: "surfaces closed".into(),
+                    ..Default::default()
+                },
+            )
+            .await?;
             let command: Command = read_json(&mut recv).await?;
             ensure!(matches!(
                 command,
@@ -324,6 +446,17 @@ mod tests {
                     x: 1,
                     y: 0,
                     down: true
+                }
+            ));
+            ensure!(matches!(
+                read_json::<Command>(&mut recv).await?,
+                Command::Configure { dpi: 192 }
+            ));
+            ensure!(matches!(
+                read_json::<Command>(&mut recv).await?,
+                Command::WindowFocus {
+                    active: true,
+                    request: 81
                 }
             ));
             write_json(&mut send, &true).await?;
@@ -335,8 +468,27 @@ mod tests {
             let (mut send, mut recv) = open(&connection, "test control lease").await?;
             let frame = read_update(&mut recv).await?;
             ensure!(frame.sequence == 8 && frame.capture_timestamp_100ns == 12345);
+            ensure!(frame.source_dpi == 144);
             ensure!(frame.bgra == [0, 20, 255, 255, 60, 180, 90, 255]);
             ensure!(frame.surface.unwrap().rect == [-2, 4, 0, 5]);
+            let app = frame.app.context("app image missing")?;
+            ensure!(app.info == window_info());
+            ensure!(app.width == 1 && app.height == 2);
+            ensure!(app.capture_timestamp_100ns == 67890);
+            ensure!(app.bgra == [80, 40, 20, 255, 0, 0, 0, 0]);
+
+            let frame = read_update(&mut recv).await?;
+            ensure!(frame.sequence == 9 && frame.source_dpi == 144);
+            ensure!(frame.bgra == [0, 20, 255, 255, 60, 180, 90, 255]);
+            let app = frame.app.context("empty app metadata missing")?;
+            ensure!(app.width == 0 && app.height == 0 && app.bgra.is_empty());
+            ensure!(app.info.minimized && app.info.generation == 11);
+
+            let frame = read_update(&mut recv).await?;
+            ensure!(frame.sequence == 10 && frame.source_dpi == 144);
+            ensure!(frame.app.is_none() && frame.surface.is_none());
+            ensure!(frame.width == 0 && frame.height == 0 && frame.bgra.is_empty());
+            ensure!(frame.message == "surfaces closed");
             send_command(
                 &mut send,
                 &Command::Button {
@@ -344,6 +496,15 @@ mod tests {
                     x: 1,
                     y: 0,
                     down: true,
+                },
+            )
+            .await?;
+            send_command(&mut send, &Command::Configure { dpi: 192 }).await?;
+            send_command(
+                &mut send,
+                &Command::WindowFocus {
+                    active: true,
+                    request: 81,
                 },
             )
             .await?;
@@ -365,6 +526,9 @@ mod tests {
     fn dimensions_are_bounded_before_allocating_network_pixels() {
         assert!(pixel_bytes(u32::MAX, u32::MAX).is_err());
         assert!(pixel_bytes(0, 1).is_err());
+        assert!(pixel_bytes(1, 0).is_err());
+        assert!(pixel_bytes(4096, 4097).is_err());
+        assert_eq!(pixel_bytes(4096, 4096).unwrap(), MAX_PIXELS);
         assert_eq!(pixel_bytes(0, 0).unwrap(), 0);
         assert_eq!(pixel_bytes(640, 480).unwrap(), 1_228_800);
     }

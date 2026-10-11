@@ -1,4 +1,5 @@
 //! A bounded, event-driven adapter for one real Explorer thumbnail flyout.
+use crate::app_window::AppWindow;
 use crate::{Command, Surface, Update};
 use anyhow::{Context, Result, ensure};
 use anyremote_capture::{Capture, Target};
@@ -17,6 +18,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenUIAccess},
         System::{Com::*, Threading::*, Variant::VARIANT},
         UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
@@ -28,6 +30,9 @@ const MAX_COMMANDS: usize = 64;
 thread_local! { static EVENTS: RefCell<Weak<Shared>> = const { RefCell::new(Weak::new()) }; }
 
 pub struct Options {
+    pub target_window: u64,
+    pub target_pid: u32,
+    pub remote_display: bool,
     pub app_id: String,
     pub monitor: bool,
     /// Save full diagnostic frames and inspect the raw XAML UIA tree.
@@ -39,6 +44,7 @@ pub struct Options {
 
 #[derive(Default)]
 struct Pending {
+    detached: bool,
     commands: VecDeque<Command>,
     cancel: bool,
     invalidated: BTreeSet<usize>,
@@ -49,10 +55,23 @@ struct Pending {
 struct Shared {
     thread: u32,
     alive: AtomicBool,
+    restoring: AtomicBool,
+    connection_changed: tokio::sync::watch::Sender<()>,
     notified: AtomicBool,
     pending: Mutex<Pending>,
 }
 impl Shared {
+    /// The restored snapshot must already be published before opening the gate.
+    fn finish_restoration(&self) {
+        self.restoring.store(false, Ordering::Release);
+        self.connection_changed.send_replace(());
+    }
+
+    fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.connection_changed.send_replace(());
+    }
+
     fn wake(&self) -> Result<()> {
         if !self.notified.swap(true, Ordering::AcqRel) {
             // No borrowed pointers are carried across threads.
@@ -70,14 +89,42 @@ impl Shared {
 #[derive(Clone)]
 pub struct Controller(Arc<Shared>);
 impl Controller {
+    /// Wait for previous input/DPI cleanup and its final snapshot. The transport
+    /// owns the handshake deadline; native state changes wake this wait directly.
+    pub async fn wait_for_connection(&self) -> Result<()> {
+        // Subscribe before checking so a completion between the check and await
+        // remains visible. There is no polling or settling delay.
+        let mut changed = self.0.connection_changed.subscribe();
+        loop {
+            ensure!(self.0.alive.load(Ordering::Acquire), "source stopped");
+            if !self.0.restoring.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            changed.changed().await.context("source readiness closed")?;
+        }
+    }
     pub fn send(&self, command: Command) -> Result<()> {
-        ensure!(self.0.alive.load(Ordering::Acquire), "source stopped");
         let mut pending = self.0.pending.lock().unwrap();
+        ensure!(self.0.alive.load(Ordering::Acquire), "source stopped");
+        ensure!(
+            !self.0.restoring.load(Ordering::Acquire),
+            "previous connection cleanup is incomplete; reconnect after restoration"
+        );
         if matches!(command, Command::Blur) {
-            pending.commands.clear();
+            pending.commands.retain(|c| {
+                !matches!(
+                    c,
+                    Command::Open | Command::Move { .. } | Command::Button { .. }
+                )
+            });
             pending.cancel = true;
-        } else if matches!(command, Command::Move { .. })
-            && matches!(pending.commands.back(), Some(Command::Move { .. }))
+        } else if (matches!(command, Command::Move { .. })
+            && matches!(pending.commands.back(), Some(Command::Move { .. })))
+            || (matches!(command, Command::WindowPointer { down: None, .. })
+                && matches!(
+                    pending.commands.back(),
+                    Some(Command::WindowPointer { down: None, .. })
+                ))
         {
             *pending.commands.back_mut().unwrap() = command;
         } else if pending.commands.len() < MAX_COMMANDS {
@@ -95,8 +142,10 @@ impl Controller {
     /// Cancellation is an independent flag and cannot be lost to a full queue.
     pub fn disconnect(&self) {
         let mut pending = self.0.pending.lock().unwrap();
+        self.0.restoring.store(true, Ordering::Release);
         pending.commands.clear();
         pending.cancel = true;
+        pending.detached = true;
         drop(pending);
         let _ = self.0.wake();
     }
@@ -484,6 +533,9 @@ fn escape() -> Result<()> {
 }
 
 struct State {
+    app: Option<AppWindow>,
+    initial_dpi: u32,
+    requested_dpi: u32,
     options: Options,
     log: std::fs::File,
     publish: tokio::sync::watch::Sender<Arc<Update>>,
@@ -508,6 +560,8 @@ struct State {
     alpha_diagnostic: bool,
     alpha_last_bounds: Option<[i32; 4]>,
     shutdown_complete: bool,
+    restoration_complete: bool,
+    dpi_restore_pending: bool,
 }
 impl State {
     fn record(&mut self, value: serde_json::Value) {
@@ -517,6 +571,9 @@ impl State {
         self.update.sequence += 1;
         self.update.foreground = unsafe { GetForegroundWindow() }.0 as u64;
         self.update.pointer_pressed = self.pressed;
+        self.update.source_dpi = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            .map(|bar| unsafe { GetDpiForWindow(bar) })
+            .unwrap_or(96);
         self.update.message = message.into();
         self.publish.send_replace(Arc::new(self.update.clone()));
     }
@@ -746,7 +803,56 @@ impl State {
         Ok(())
     }
     fn input(&mut self, command: Command) -> Result<()> {
+        self.restoration_complete = false;
         let (generation, x, y, transition) = match command {
+            Command::Configure { dpi } => {
+                ensure!((96..=480).contains(&dpi), "DPI must be 96..480");
+                if self.requested_dpi == dpi {
+                    if let Some(app) = &mut self.app {
+                        app.set_dpi_request(dpi, None);
+                    }
+                    return Ok(());
+                }
+                self.cancel()?;
+                let result = if self.options.remote_display {
+                    crate::remote_display::request_dpi(dpi).map(|_| ())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "source is not attached to a remote display"
+                    ))
+                };
+                if let Some(app) = &mut self.app {
+                    app.set_dpi_request(dpi, result.as_ref().err().map(ToString::to_string));
+                }
+                if result.is_ok() {
+                    self.requested_dpi = dpi;
+                }
+                self.record(json!({"event":"dpi_request","dpi":dpi,"accepted":result.is_ok(),"error":result.as_ref().err().map(ToString::to_string)}));
+                result?;
+                return Ok(());
+            }
+            Command::WindowFocus { active, request } => {
+                self.cancel()?;
+                let result = self
+                    .app
+                    .as_mut()
+                    .context("no bound APP")?
+                    .focus(active, request);
+                self.record(json!({"event":"window_focus_request","active":active,"request":request,"error":result.as_ref().err().map(ToString::to_string)}));
+                return result;
+            }
+            Command::WindowPointer {
+                generation,
+                x,
+                y,
+                down,
+            } => {
+                return self
+                    .app
+                    .as_mut()
+                    .context("no bound APP")?
+                    .pointer(generation, x, y, down);
+            }
             Command::Open => return self.open(),
             Command::Blur => return self.cancel(),
             Command::Move { generation, x, y } => (generation, x, y, None),
@@ -828,6 +934,106 @@ impl State {
         }
         Ok(())
     }
+    /// Restore all resources owned by this connection. An accepted display
+    /// request remains pending until Explorer reports the original actual DPI.
+    /// `false` waits for an existing native wake; it never repeats the IOCTL.
+    fn restore_session(&mut self, reason: &str) -> Result<bool> {
+        if self.restoration_complete {
+            return Ok(true);
+        }
+        let preview = if self.requested
+            || self.pressed
+            || self.panel.is_some()
+            || self.capture.is_some()
+            || self.exit_point.is_some()
+        {
+            self.cancel()
+        } else {
+            Ok(())
+        };
+        let app = self.app.as_mut().map_or(Ok(()), AppWindow::restore);
+        // Attempt every independent cleanup even if releasing one input fails.
+        let dpi = if self.options.remote_display && self.requested_dpi != self.initial_dpi {
+            match crate::remote_display::request_dpi(self.initial_dpi) {
+                Ok(_) => {
+                    self.requested_dpi = self.initial_dpi;
+                    self.dpi_restore_pending = true;
+                    if let Some(app) = &mut self.app {
+                        app.set_dpi_request(self.initial_dpi, None);
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+        let actual_dpi = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            .ok()
+            .map(|bar| unsafe { GetDpiForWindow(bar) });
+        if self.dpi_restore_pending && actual_dpi == Some(self.initial_dpi) {
+            self.dpi_restore_pending = false;
+        }
+        let errors: Vec<String> = [
+            ("preview", preview.as_ref().err()),
+            ("app", app.as_ref().err()),
+            ("dpi", dpi.as_ref().err()),
+        ]
+        .into_iter()
+        .filter_map(|(stage, error)| error.map(|error| format!("{stage}: {error:#}")))
+        .collect();
+        self.restoration_complete = errors.is_empty() && !self.pressed && !self.dpi_restore_pending;
+        self.record(json!({
+            "event":"session_restore", "reason":reason,
+            "preview_restored":preview.is_ok() && !self.pressed,
+            "app_restored":app.is_ok(), "dpi_request_restored":dpi.is_ok(),
+            "dpi_pending":self.dpi_restore_pending, "actual_dpi":actual_dpi,
+            "initial_dpi":self.initial_dpi, "complete":self.restoration_complete,
+            "errors":errors,
+        }));
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        ensure!(!self.pressed, "preview mouse release remains pending");
+        Ok(self.restoration_complete)
+    }
+
+    fn finish_shutdown(&mut self) -> Result<bool> {
+        if !self.restore_session("shutdown")? {
+            return Ok(false);
+        }
+        writeln!(
+            self.log,
+            "{}",
+            json!({
+                "event":"shutdown_complete", "pressed":false,
+                "app_restored":true, "dpi_restored":true,
+            })
+        )?;
+        self.log.flush()?;
+        self.shutdown_complete = true;
+        Ok(true)
+    }
+
+    /// `Some(false)` means wait for DPI application; `None` means an error
+    /// needs another explicit stop signal rather than an automatic retry loop.
+    fn shutdown_step(&mut self) -> Option<bool> {
+        match self.finish_shutdown() {
+            Ok(true) => Some(true),
+            Ok(false) => {
+                self.record(
+                    json!({"event":"shutdown_pending","dpi_pending":self.dpi_restore_pending}),
+                );
+                let _ = self.log.flush();
+                Some(false)
+            }
+            Err(error) => {
+                self.record(json!({"event":"shutdown_incomplete","pressed":self.pressed,"error":format!("{error:#}")}));
+                let _ = self.log.flush();
+                self.send("Shutdown incomplete; signal the stop event again to retry");
+                None
+            }
+        }
+    }
+
     fn frame(&mut self) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
@@ -989,13 +1195,14 @@ impl State {
 }
 impl Drop for State {
     fn drop(&mut self) {
-        self.shared.alive.store(false, Ordering::Release);
-        if !self.shutdown_complete
-            && let Err(error) = self.cancel()
-        {
-            // Unwinding/error cleanup is best effort, not the acknowledged
-            // shutdown path. A failed release must remain visible in evidence.
-            self.record(json!({"event":"drop_cleanup_incomplete","pressed":self.pressed,"error":format!("{error:#}")}));
+        self.shared.stop();
+        if !self.shutdown_complete && !self.restoration_complete {
+            // Unwinding/error cleanup is best effort, not acknowledged shutdown.
+            let result = self.restore_session("drop");
+            if !matches!(result, Ok(true)) {
+                self.record(json!({"event":"drop_cleanup_incomplete","pressed":self.pressed,"dpi_pending":self.dpi_restore_pending,"error":result.err().map(|error|format!("{error:#}"))}));
+            }
+            let _ = self.log.flush();
         }
     }
 }
@@ -1005,6 +1212,13 @@ pub fn run(
     publish: tokio::sync::watch::Sender<Arc<Update>>,
     ready: impl FnOnce(Controller),
 ) -> Result<()> {
+    let ui_access = process_ui_access()?;
+    if std::env::var_os("ANYREMOTE_EXPECT_UIACCESS").is_some() {
+        ensure!(
+            ui_access,
+            "VM launcher did not supply the required UIAccess token"
+        );
+    }
     let stop_event = StopEvent::create(&options.stop_event)?;
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -1020,6 +1234,8 @@ pub fn run(
     let shared = Arc::new(Shared {
         thread,
         alive: AtomicBool::new(true),
+        restoring: AtomicBool::new(false),
+        connection_changed: tokio::sync::watch::channel(()).0,
         notified: AtomicBool::new(false),
         pending: Mutex::new(Pending::default()),
     });
@@ -1054,6 +1270,11 @@ pub fn run(
         .write(true)
         .open(&options.log)?;
     let mut state = State {
+        app: None,
+        initial_dpi: unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            .map(|bar| unsafe { GetDpiForWindow(bar) })
+            .unwrap_or(96),
+        requested_dpi: 0,
         options,
         log,
         publish,
@@ -1078,11 +1299,30 @@ pub fn run(
         alpha_diagnostic: false,
         alpha_last_bounds: None,
         shutdown_complete: false,
+        restoration_complete: true,
+        dpi_restore_pending: false,
     };
+    state.requested_dpi = state.initial_dpi;
+    state.record(json!({"event":"source_identity", "ui_access":ui_access}));
+    if state.options.target_window != 0 {
+        let weak = Arc::downgrade(&shared);
+        state.app = Some(AppWindow::new(
+            state.options.target_window,
+            state.options.target_pid,
+            move || {
+                if let Some(shared) = weak.upgrade() {
+                    let _ = shared.wake();
+                }
+            },
+        )?);
+        state.update.app = state.app.as_mut().unwrap().poll()?;
+    }
     state.send("Connected; open a taskbar preview");
     state.record(json!({"event":"stop_ready","name":state.options.stop_event}));
     ready(Controller(shared.clone()));
     let mut stopping = false;
+    let mut shutdown_waiting = false;
+    let mut detach_waiting = false;
     loop {
         // The stop signal shares this thread with input state and capture
         // teardown. No timer or cross-thread mutation is needed to release a
@@ -1103,25 +1343,14 @@ pub fn run(
                 ResetEvent(stop_event.0)?;
             }
             stopping = true;
-            shared.alive.store(false, Ordering::Release);
+            shared.stop();
             *shared.pending.lock().unwrap() = Pending::default();
-            let result = state.cancel();
-            if result.is_err() || state.pressed {
-                state.record(json!({"event":"shutdown_incomplete","pressed":state.pressed,"error":result.err().map(|error|format!("{error:#}"))}));
-                // Even a log I/O failure must not turn a pending release into
-                // an ordinary exit. Keep the source available for another stop.
-                let _ = state.log.flush();
-                state.send("Shutdown incomplete; signal the stop event again to retry");
-                continue;
+            let result = state.shutdown_step();
+            if result == Some(true) {
+                break;
             }
-            writeln!(
-                state.log,
-                "{}",
-                json!({"event":"shutdown_complete","pressed":false})
-            )?;
-            state.log.flush()?;
-            state.shutdown_complete = true;
-            break;
+            shutdown_waiting = result == Some(false);
+            continue;
         }
         ensure!(
             wait.0 == WAIT_OBJECT_0.0 + 1,
@@ -1149,12 +1378,63 @@ pub fn run(
         }
         let pending = std::mem::take(&mut *shared.pending.lock().unwrap());
         if stopping {
-            // Once shutdown begins this source cannot resume APP input. Only
-            // another stop event may retry an unsuccessful release.
+            // DPI application is asynchronous. Existing native events finish
+            // that wait; an actual cleanup failure needs another stop signal.
+            if shutdown_waiting {
+                let result = state.shutdown_step();
+                if result == Some(true) {
+                    break;
+                }
+                shutdown_waiting = result == Some(false);
+            }
             continue;
         }
-        if pending.cancel {
-            let _ = state.cancel();
+        if pending.detached || detach_waiting {
+            match state.restore_session("detach") {
+                Ok(true) => {
+                    detach_waiting = false;
+                    // A new lease must see the restored focus acknowledgement,
+                    // not the last frame from the previous controller.
+                    if let Some(app) = &mut state.app {
+                        match app.poll() {
+                            Ok(Some(view)) => state.update.app = Some(view),
+                            Ok(None) => {}
+                            Err(error) => {
+                                state.record(json!({"event":"detach_snapshot_error","error":format!("{error:#}")}));
+                                // Cleanup completed, but a new controller must
+                                // not inherit stale acknowledgements or pixels.
+                                state.send("APP capture failed; restart the source");
+                                continue;
+                            }
+                        }
+                    }
+                    state.send("Connection closed; APP and DPI restored");
+                    shared.finish_restoration();
+                    state.record(
+                        json!({"event":"detach_complete","app_restored":true,"dpi_restored":true}),
+                    );
+                }
+                Ok(false) => {
+                    detach_waiting = true;
+                }
+                Err(error) => {
+                    detach_waiting = false;
+                    state.record(json!({"event":"detach_incomplete","error":format!("{error:#}")}));
+                    state.send("Connection cleanup failed; reconnect or signal stop to retry");
+                }
+            }
+            let _ = state.log.flush();
+        } else if pending.cancel {
+            let preview = state.cancel();
+            let app = state.app.as_mut().map_or(Ok(()), AppWindow::cancel_pointer);
+            if let Err(error) = preview.and(app) {
+                state.record(json!({"event":"cancel_incomplete","error":format!("{error:#}")}));
+            }
+        }
+        if shared.restoring.load(Ordering::Acquire) {
+            // Controller rejects new commands while this gate is set. Do not
+            // let a new connection resume input before old resources recover.
+            continue;
         }
         if state.requested {
             let xaml_events: BTreeSet<_> = pending.shown.union(&pending.located).copied().collect();
@@ -1216,11 +1496,184 @@ pub fn run(
             let _ = state.retire();
             state.send(format!("Capture unavailable: {error}"));
         }
+        if let Some(app) = &mut state.app {
+            match app.poll() {
+                Ok(Some(view)) => {
+                    state.record(json!({"event":"app_state","info":view.info,"size":[view.width,view.height]}));
+                    state.update.app = Some(view);
+                    let message = state.update.message.clone();
+                    state.send(message);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    state.record(json!({"event":"app_error","error":format!("{error:#}")}))
+                }
+            }
+        }
         let foreground = unsafe { GetForegroundWindow() }.0 as u64;
-        if foreground != state.update.foreground {
+        let source_dpi = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            .ok()
+            .map(|bar| unsafe { GetDpiForWindow(bar) })
+            .unwrap_or(96);
+        // Explorer can finish applying DPI after the APP's last static frame.
+        // Publish its event independently; do not wait for another APP repaint.
+        if foreground != state.update.foreground || source_dpi != state.update.source_dpi {
             let message = state.update.message.clone();
             state.send(message);
         }
     }
     Ok(())
+}
+
+fn process_ui_access() -> Result<bool> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .context("open source process token")?;
+    let mut enabled = 0u32;
+    let mut length = 0u32;
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&mut enabled as *mut u32).cast()),
+            size_of::<u32>() as u32,
+            &mut length,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    result.context("read source UIAccess token")?;
+    Ok(enabled != 0)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_gate_rejects_new_focus_instead_of_silently_losing_it() {
+        let shared = Arc::new(Shared {
+            thread: 0,
+            alive: AtomicBool::new(true),
+            restoring: AtomicBool::new(true),
+            connection_changed: tokio::sync::watch::channel(()).0,
+            notified: AtomicBool::new(false),
+            pending: Mutex::new(Pending::default()),
+        });
+        let controller = Controller(shared.clone());
+        let error = controller
+            .send(Command::WindowFocus {
+                active: true,
+                request: 1,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cleanup is incomplete"));
+        assert!(shared.pending.lock().unwrap().commands.is_empty());
+        assert!(!shared.notified.load(Ordering::Acquire));
+
+        shared.finish_restoration();
+        shared.stop();
+        assert!(
+            controller
+                .send(Command::Configure { dpi: 144 })
+                .unwrap_err()
+                .to_string()
+                .contains("source stopped")
+        );
+        assert!(shared.pending.lock().unwrap().commands.is_empty());
+    }
+
+    fn restoring_controller() -> Controller {
+        Controller(Arc::new(Shared {
+            thread: 0,
+            alive: AtomicBool::new(true),
+            restoring: AtomicBool::new(true),
+            connection_changed: tokio::sync::watch::channel(()).0,
+            notified: AtomicBool::new(false),
+            pending: Mutex::new(Pending::default()),
+        }))
+    }
+
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn assert_waiting(wait: &mut std::pin::Pin<Box<impl std::future::Future>>) -> Arc<WakeCount> {
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(wakes.clone());
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        wakes
+    }
+
+    #[tokio::test]
+    async fn reconnect_waits_for_restoration_and_reads_its_published_ack() {
+        let controller = restoring_controller();
+        let (publish, updates) = tokio::sync::watch::channel(Arc::new(Update::default()));
+        let mut waiting = Box::pin(controller.wait_for_connection());
+        assert_waiting(&mut waiting);
+        let restored = Update {
+            app: Some(crate::AppView {
+                info: crate::WindowInfo {
+                    focus_ack: 42,
+                    focus_revision: 17,
+                    focus_ack_revision: 17,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        publish.send_replace(Arc::new(restored));
+        // Publishing an update alone cannot admit input while cleanup is active.
+        let wakes = assert_waiting(&mut waiting);
+        controller.0.finish_restoration();
+        assert!(wakes.0.load(Ordering::SeqCst) > 0, "no readiness wake");
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("restoration did not wake connection")
+            .unwrap();
+        assert_eq!(updates.borrow().app.as_ref().unwrap().info.focus_ack, 42);
+        // A waiter created after the notification must also observe readiness.
+        controller.wait_for_connection().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_wakes_restoration_waiters_and_rejects_later_connections() {
+        let controller = restoring_controller();
+        let mut first = Box::pin(controller.wait_for_connection());
+        let mut second = Box::pin(controller.wait_for_connection());
+        let first_wakes = assert_waiting(&mut first);
+        let second_wakes = assert_waiting(&mut second);
+        controller.0.stop();
+        assert!(
+            first_wakes.0.load(Ordering::SeqCst) > 0,
+            "first waiter not woken"
+        );
+        assert!(
+            second_wakes.0.load(Ordering::SeqCst) > 0,
+            "second waiter not woken"
+        );
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("stop did not wake all connections");
+        for result in [first, second, controller.wait_for_connection().await] {
+            assert!(result.unwrap_err().to_string().contains("source stopped"));
+        }
+        // Cleanup completion after stop never makes the source available again.
+        controller.0.finish_restoration();
+        assert!(controller.wait_for_connection().await.is_err());
+    }
 }

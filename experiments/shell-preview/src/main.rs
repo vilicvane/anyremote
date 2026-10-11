@@ -18,6 +18,12 @@ enum Action {
         directory: PathBuf,
     },
     Source {
+        #[arg(long, default_value_t = 0)]
+        target_window: u64,
+        #[arg(long, default_value_t = 0)]
+        target_pid: u32,
+        #[arg(long)]
+        remote_display: bool,
         #[arg(long)]
         listen: SocketAddr,
         #[arg(long)]
@@ -93,6 +99,9 @@ async fn run() -> Result<()> {
     match Arguments::parse().command {
         Action::Cert { directory } => transport::certificates(&directory),
         Action::Source {
+            target_window,
+            target_pid,
+            remote_display,
             listen,
             cert,
             key,
@@ -115,6 +124,9 @@ async fn run() -> Result<()> {
             let listener = endpoint.clone();
             let result = source::run(
                 source::Options {
+                    target_window,
+                    target_pid,
+                    remote_display,
                     app_id,
                     monitor,
                     log,
@@ -145,6 +157,7 @@ async fn run() -> Result<()> {
             let task = tokio::spawn(async move {
                 if let Err(error) = transport::client_io(connection, token, incoming, publish).await
                 {
+                    eprintln!("Client transport: {error:#}");
                     status
                         .send_replace(Arc::new(Update::status(format!("Disconnected: {error:#}"))));
                 }

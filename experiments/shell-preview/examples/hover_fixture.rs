@@ -83,7 +83,10 @@ async fn run() -> Result<()> {
                 }
                 Command::Blur => update = Update::status("Fixture preview closed"),
                 Command::Button { down, .. } => update.pointer_pressed = down,
-                Command::Move { .. } => continue,
+                Command::Move { .. }
+                | Command::Configure { .. }
+                | Command::WindowFocus { .. }
+                | Command::WindowPointer { .. } => continue,
             }
             update.sequence += 1;
             publish.send_replace(Arc::new(update.clone()));

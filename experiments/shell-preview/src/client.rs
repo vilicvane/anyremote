@@ -30,10 +30,11 @@ use crate::taskbar_hover::{
     HOVER_OPEN, HOVER_WAKE, HoverAnchor, LEFT_BUTTON_DOWN, LEFT_BUTTON_UP, OVER_POPUP,
     decode_mouse_point,
 };
-use crate::{Command, Update};
+use crate::{AppView, Command, Update, WindowInfo};
 
 const FRAME_READY: u32 = WM_APP + 1;
 const DISCONNECTED: u32 = WM_APP + 2;
+const FOCUS_CHECK: u32 = WM_APP + 3;
 
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
@@ -78,6 +79,18 @@ impl Drop for UpdateTask {
 }
 
 struct State {
+    app: Option<AppView>,
+    app_display: Vec<u8>,
+    app_capture: Option<u64>,
+    local_active: bool,
+    focus_request: u64,
+    focus_initialized: bool,
+    remote_focus_revision: Option<u64>,
+    remote_focus_ack: u64,
+    last_external: HWND,
+    configured_dpi: u32,
+    fitted_dpi: u32,
+    fitted_size: [u32; 2],
     commands: mpsc::Sender<Command>,
     updates: watch::Receiver<Arc<Update>>,
     current: Arc<Update>,
@@ -96,6 +109,26 @@ struct State {
     hover_has_frame: bool,
     hover_blocked: bool,
     hover_foreground: HWND,
+}
+
+/// Consume only the revision caused by our settled intent. A latest snapshot
+/// may also contain a subsequent native change, which must still be mirrored.
+fn take_remote_focus_change(
+    info: &WindowInfo,
+    requested: u64,
+    acknowledged: &mut u64,
+    observed_revision: &mut Option<u64>,
+) -> bool {
+    if info.focus_ack < *acknowledged {
+        return false;
+    }
+    *acknowledged = info.focus_ack;
+    *observed_revision = Some(observed_revision.unwrap_or(0).max(info.focus_ack_revision));
+    if info.focus_ack < requested || info.focus_revision <= observed_revision.unwrap_or(0) {
+        return false;
+    }
+    *observed_revision = Some(info.focus_revision);
+    true
 }
 
 fn contains(rect: RECT, point: POINT) -> bool {
@@ -169,6 +202,223 @@ fn source_point(
 }
 
 impl State {
+    unsafe fn configure(&mut self) {
+        let dpi = unsafe { GetDpiForWindow(self.owner) }.max(96);
+        if dpi != self.configured_dpi {
+            self.configured_dpi = dpi;
+            unsafe {
+                self.send(self.owner, Command::Configure { dpi });
+            }
+        }
+    }
+
+    unsafe fn check_focus(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let active = foreground == self.owner;
+        if !active
+            && !foreground.is_invalid()
+            && unsafe { GetAncestor(foreground, GA_ROOTOWNER) } != self.owner
+        {
+            self.last_external = foreground;
+        }
+        if self.local_active != active {
+            self.local_active = active;
+            if !self.focus_initialized {
+                return;
+            }
+            self.focus_request += 1;
+            if !active {
+                self.app_capture = None;
+                let _ = unsafe { ReleaseCapture() };
+                unsafe {
+                    self.blur(self.owner);
+                }
+            }
+            unsafe {
+                self.send(
+                    self.owner,
+                    Command::WindowFocus {
+                        active,
+                        request: self.focus_request,
+                    },
+                );
+            }
+        }
+    }
+
+    unsafe fn apply_app(&mut self, app: Option<AppView>) {
+        let Some(app) = app else { return };
+        if !self.focus_initialized {
+            self.focus_initialized = true;
+            self.focus_request = app.info.focus_ack.saturating_add(1);
+            self.local_active = unsafe { GetForegroundWindow() } == self.owner;
+            unsafe {
+                self.send(
+                    self.owner,
+                    Command::WindowFocus {
+                        active: self.local_active,
+                        request: self.focus_request,
+                    },
+                );
+            }
+        }
+        if app.width > 0
+            && app.height > 0
+            && app.info.dpi == self.configured_dpi
+            && (self.fitted_dpi != app.info.dpi || self.fitted_size != [app.width, app.height])
+        {
+            self.fitted_dpi = app.info.dpi;
+            self.fitted_size = [app.width, app.height];
+            // Initially present actual source pixels at 1:1. A smaller desktop
+            // can still fit the complete APP, and later user resizing is kept.
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe {
+                GetMonitorInfoW(
+                    MonitorFromWindow(self.owner, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                )
+                .as_bool()
+            } && unsafe { GetWindowPlacement(self.owner, &mut placement).is_ok() }
+            {
+                let mut desired = RECT {
+                    left: 0,
+                    top: 0,
+                    right: app.width as i32 + 16,
+                    bottom: app.height as i32 + 80,
+                };
+                let _ = unsafe {
+                    AdjustWindowRectExForDpi(
+                        &mut desired,
+                        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                        false,
+                        WS_EX_APPWINDOW,
+                        app.info.dpi,
+                    )
+                };
+                let width =
+                    (desired.right - desired.left).min(monitor.rcWork.right - monitor.rcWork.left);
+                let height =
+                    (desired.bottom - desired.top).min(monitor.rcWork.bottom - monitor.rcWork.top);
+                let old = placement.rcNormalPosition;
+                // WINDOWPLACEMENT uses workspace coordinates for ordinary windows.
+                let work_left = monitor.rcWork.left - monitor.rcMonitor.left;
+                let work_top = monitor.rcWork.top - monitor.rcMonitor.top;
+                let left = old.left.clamp(
+                    monitor.rcWork.left - work_left,
+                    monitor.rcWork.right - work_left - width,
+                );
+                let top = old.top.clamp(
+                    monitor.rcWork.top - work_top,
+                    monitor.rcWork.bottom - work_top - height,
+                );
+                placement.rcNormalPosition = RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                };
+                let _ = unsafe { SetWindowPlacement(self.owner, &placement) };
+            }
+        }
+        if self.app.as_ref().is_none_or(|old| {
+            old.capture_timestamp_100ns != app.capture_timestamp_100ns
+                || old.width != app.width
+                || old.height != app.height
+                || old.info.generation != app.info.generation
+        }) {
+            if self.app.as_ref().is_some_and(|old| {
+                old.width != app.width || old.height != app.height || old.info.dpi != app.info.dpi
+            }) {
+                self.app_capture = None;
+                let _ = unsafe { ReleaseCapture() };
+            }
+            self.app_display = composite_premultiplied(&app.bgra, self.background_bgr);
+        }
+        if self
+            .app
+            .as_ref()
+            .is_none_or(|old| old.info.title != app.info.title)
+        {
+            let title = HSTRING::from(format!("AnyRemote — {}", app.info.title));
+            let _ = unsafe { SetWindowTextW(self.owner, &title) };
+        }
+        // Delayed remote state cannot undo a newer local focus request.
+        if take_remote_focus_change(
+            &app.info,
+            self.focus_request,
+            &mut self.remote_focus_ack,
+            &mut self.remote_focus_revision,
+        ) {
+            let foreground = unsafe { GetForegroundWindow() };
+            if app.info.active && foreground != self.owner {
+                if !foreground.is_invalid() {
+                    self.last_external = foreground;
+                }
+                if unsafe { IsIconic(self.owner).as_bool() } {
+                    let _ = unsafe { ShowWindow(self.owner, SW_RESTORE) };
+                }
+                if !unsafe { SetForegroundWindow(self.owner).as_bool() } {
+                    self.error = Some("Windows denied a remote activation request".into());
+                }
+            } else if !app.info.active
+                && foreground == self.owner
+                && unsafe { IsWindow(Some(self.last_external)).as_bool() }
+            {
+                let _ = unsafe { SetForegroundWindow(self.last_external) };
+            }
+            // Suppress the matching WM_ACTIVATE echo, while a later user switch
+            // remains a new intent and receives a new request number.
+            self.local_active = unsafe { GetForegroundWindow() } == self.owner;
+        }
+        self.app = Some(app);
+    }
+
+    fn app_rect(&self, client: RECT) -> Option<RECT> {
+        let app = self.app.as_ref()?;
+        if app.width == 0
+            || app.height == 0
+            || self.app_display.len() != app.width as usize * app.height as usize * 4
+        {
+            return None;
+        }
+        let scale = (f64::from((client.right - 16).max(1)) / f64::from(app.width))
+            .min(f64::from((client.bottom - 80).max(1)) / f64::from(app.height));
+        let width = (f64::from(app.width) * scale) as i32;
+        let height = (f64::from(app.height) * scale) as i32;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let left = (client.right - width) / 2;
+        Some(RECT {
+            left,
+            right: left + width,
+            top: 72,
+            bottom: 72 + height,
+        })
+    }
+
+    unsafe fn app_pointer(&self, position: LPARAM) -> Option<(u64, i32, i32)> {
+        let app = self.app.as_ref()?;
+        let mut bounds = RECT::default();
+        unsafe { GetClientRect(self.owner, &mut bounds).ok()? };
+        let image = self.app_rect(bounds)?;
+        let (x, y) = source_point(
+            image,
+            app.width,
+            app.height,
+            position.0 as u16 as i16 as i32,
+            (position.0 >> 16) as u16 as i16 as i32,
+            self.app_capture.is_some(),
+        )?;
+        Some((self.app_capture.unwrap_or(app.info.generation), x, y))
+    }
     fn apply_update(&mut self, update: Arc<Update>) {
         if self.current.capture_timestamp_100ns != update.capture_timestamp_100ns
             || self.current.width != update.width
@@ -221,6 +471,7 @@ impl State {
         }
         self.anchor.take();
         self.captured_generation = None;
+        self.app_capture = None;
         let _ = unsafe { ReleaseCapture() };
         // If this fails, endpoint teardown is the required cleanup path.
         let _ = self.commands.try_send(Command::Blur);
@@ -261,7 +512,8 @@ impl State {
         if let Some(popup) = &mut self.popup {
             // The lab source uses 96 DPI. Keep its physical pixel aspect ratio,
             // but size this local flyout consistently with the local taskbar.
-            let scale = f64::from(self.anchor.as_ref().map_or(96, HoverAnchor::dpi).max(96)) / 96.0;
+            let scale = f64::from(self.anchor.as_ref().map_or(96, HoverAnchor::dpi).max(96))
+                / f64::from(self.current.source_dpi.max(96));
             self.popup_rect = Some(popup.show(&self.current, button, scale)?);
             self.hover_has_frame = true;
         }
@@ -453,6 +705,18 @@ impl State {
             let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             let status = if self.disconnected {
                 "Disconnected — close this window and reconnect.".to_owned()
+            } else if let Some(app) = &self.app {
+                format!(
+                    "Local / APP / Shell DPI: {} / {} / {} | Remote focus: {} | {}",
+                    self.configured_dpi,
+                    app.info.dpi,
+                    self.current.source_dpi,
+                    app.info.active,
+                    self.error
+                        .as_deref()
+                        .or(app.info.dpi_error.as_deref())
+                        .unwrap_or(&self.current.message)
+                )
             } else {
                 format!(
                     "{}  |  frame {}  |  Escape closes preview",
@@ -472,12 +736,29 @@ impl State {
                 &mut text_rect,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
-            if let Some(rect) = self.image_rect(client) {
+            let image = self
+                .app
+                .as_ref()
+                .and_then(|app| {
+                    self.app_rect(client)
+                        .map(|rect| (rect, app.width, app.height, &self.app_display))
+                })
+                .or_else(|| {
+                    self.image_rect(client).map(|rect| {
+                        (
+                            rect,
+                            self.current.width,
+                            self.current.height,
+                            &self.display_bgra,
+                        )
+                    })
+                });
+            if let Some((rect, width, height, pixels)) = image {
                 let info = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: self.current.width as i32,
-                        biHeight: -(self.current.height as i32),
+                        biWidth: width as i32,
+                        biHeight: -(height as i32),
                         biPlanes: 1,
                         biBitCount: 32,
                         biCompression: BI_RGB.0,
@@ -485,7 +766,8 @@ impl State {
                     },
                     ..Default::default()
                 };
-                SetStretchBltMode(dc, COLORONCOLOR);
+                SetStretchBltMode(dc, HALFTONE);
+                let _ = SetBrushOrgEx(dc, 0, 0, None);
                 StretchDIBits(
                     dc,
                     rect.left,
@@ -494,9 +776,9 @@ impl State {
                     rect.bottom - rect.top,
                     0,
                     0,
-                    self.current.width as i32,
-                    self.current.height as i32,
-                    Some(self.display_bgra.as_ptr().cast()),
+                    width as i32,
+                    height as i32,
+                    Some(pixels.as_ptr().cast()),
                     &info,
                     DIB_RGB_COLORS,
                     SRCCOPY,
@@ -593,6 +875,7 @@ unsafe extern "system" fn window_proc(
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
             let _ = PostMessageW(Some(window), HOVER_WAKE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(window), FOCUS_CHECK, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
         let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<State>;
@@ -633,11 +916,16 @@ unsafe extern "system" fn window_proc(
                     anchor.invalidate();
                 }
                 let _ = PostMessageW(Some(window), HOVER_WAKE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(window), FOCUS_CHECK, WPARAM(0), LPARAM(0));
                 LRESULT(0)
             }
             FRAME_READY => {
                 state.notification_pending.store(false, Ordering::Release);
                 let current = state.updates.borrow_and_update().clone();
+                if state.focus_initialized {
+                    state.check_focus();
+                }
+                state.apply_app(current.app.clone());
                 if state.captured_generation.is_some()
                     && state.captured_generation != current.surface.as_ref().map(|s| s.generation)
                 {
@@ -670,8 +958,70 @@ unsafe extern "system" fn window_proc(
                 let _ = InvalidateRect(Some(window), None, false);
                 LRESULT(0)
             }
-            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
-                state.blur(window);
+            FOCUS_CHECK => {
+                state.configure();
+                state.check_focus();
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                let _ = PostMessageW(Some(window), FOCUS_CHECK, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if let Some((generation, x, y)) = state.app_pointer(lp) {
+                    state.send(
+                        window,
+                        Command::WindowPointer {
+                            generation,
+                            x,
+                            y,
+                            down: None,
+                        },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                state.check_focus();
+                if let Some((generation, x, y)) = state.app_pointer(lp)
+                    && state.send(
+                        window,
+                        Command::WindowPointer {
+                            generation,
+                            x,
+                            y,
+                            down: Some(true),
+                        },
+                    )
+                {
+                    state.app_capture = Some(generation);
+                    SetCapture(window);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if let Some((generation, x, y)) = state.app_pointer(lp)
+                    && state.app_capture.is_some()
+                {
+                    state.app_capture = None;
+                    let _ = ReleaseCapture();
+                    state.send(
+                        window,
+                        Command::WindowPointer {
+                            generation,
+                            x,
+                            y,
+                            down: Some(false),
+                        },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED if state.app_capture.take().is_some() => {
+                state.focus_request += 1;
+                let request = state.focus_request;
+                let active = state.local_active;
+                state.send(window, Command::WindowFocus { active, request });
                 LRESULT(0)
             }
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
@@ -710,6 +1060,18 @@ pub fn run(
     let background_bgr = background_bgr()?;
     let display_bgra = composite_premultiplied(&current.bgra, background_bgr);
     let mut state = Box::new(RefCell::new(State {
+        app: None,
+        app_display: Vec::new(),
+        app_capture: None,
+        local_active: false,
+        focus_request: 1,
+        focus_initialized: false,
+        remote_focus_revision: None,
+        remote_focus_ack: 0,
+        last_external: unsafe { GetForegroundWindow() },
+        configured_dpi: 0,
+        fitted_dpi: 0,
+        fitted_size: [0; 2],
         current,
         display_bgra,
         background_bgr,
@@ -810,6 +1172,8 @@ pub fn run(
             task,
         };
         let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+        state.borrow_mut().configure();
+        let _ = PostMessageW(Some(window), FRAME_READY, WPARAM(0), LPARAM(0));
         let _ = PostMessageW(Some(window), HOVER_WAKE, WPARAM(0), LPARAM(0));
         let mut message = MSG::default();
         loop {
@@ -839,6 +1203,125 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_acknowledgement_does_not_echo_success_or_denial() {
+        for active in [false, true] {
+            let info = WindowInfo {
+                active,
+                focus_ack: 5,
+                focus_ack_revision: 11,
+                focus_revision: 11,
+                ..Default::default()
+            };
+            let mut acknowledged = 4;
+            let mut revision = Some(10);
+            assert!(!take_remote_focus_change(
+                &info,
+                5,
+                &mut acknowledged,
+                &mut revision
+            ));
+            assert_eq!((acknowledged, revision), (5, Some(11)));
+        }
+    }
+
+    #[test]
+    fn merged_ack_and_later_native_activation_are_not_confused() {
+        // The intermediate blur at revision 11 was replaced in the latest-value
+        // channel by Shell's later activation. Both facts survive in one update.
+        let info = WindowInfo {
+            active: true,
+            focus_ack: 5,
+            focus_ack_revision: 11,
+            focus_revision: 12,
+            ..Default::default()
+        };
+        let mut acknowledged = 4;
+        let mut revision = Some(10);
+        assert!(take_remote_focus_change(
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (5, Some(12)));
+        assert!(!take_remote_focus_change(
+            &info,
+            5,
+            &mut acknowledged,
+            &mut revision
+        ));
+    }
+
+    #[test]
+    fn newer_local_intent_blocks_old_remote_activation_until_settlement() {
+        let mut info = WindowInfo {
+            active: true,
+            focus_ack: 5,
+            focus_ack_revision: 11,
+            focus_revision: 12,
+            ..Default::default()
+        };
+        let mut acknowledged = 4;
+        let mut revision = Some(10);
+        assert!(!take_remote_focus_change(
+            &info,
+            6,
+            &mut acknowledged,
+            &mut revision
+        ));
+        // Request 6 is denied: its current state is an acknowledgement, not an
+        // independent request to activate the local window.
+        info.focus_ack = 6;
+        info.focus_ack_revision = 12;
+        assert!(!take_remote_focus_change(
+            &info,
+            6,
+            &mut acknowledged,
+            &mut revision
+        ));
+        info.active = false;
+        info.focus_revision = 13;
+        assert!(take_remote_focus_change(
+            &info,
+            6,
+            &mut acknowledged,
+            &mut revision
+        ));
+    }
+
+    #[test]
+    fn restored_ack_baseline_and_old_snapshots_cannot_reactivate_client() {
+        let info = WindowInfo {
+            active: true,
+            focus_ack: 8,
+            focus_ack_revision: 21,
+            focus_revision: 21,
+            ..Default::default()
+        };
+        let mut acknowledged = 8;
+        let mut revision = Some(20);
+        assert!(!take_remote_focus_change(
+            &info,
+            8,
+            &mut acknowledged,
+            &mut revision
+        ));
+        let old = WindowInfo {
+            focus_ack: 7,
+            focus_ack_revision: 19,
+            focus_revision: 20,
+            ..info
+        };
+        assert!(!take_remote_focus_change(
+            &old,
+            8,
+            &mut acknowledged,
+            &mut revision
+        ));
+        assert_eq!((acknowledged, revision), (8, Some(21)));
+    }
 
     #[test]
     fn transparent_and_opaque_pixels_use_the_correct_background_and_channels() {

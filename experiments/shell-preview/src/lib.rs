@@ -1,5 +1,7 @@
+mod app_window;
 pub mod client;
 mod preview_popup;
+mod remote_display;
 pub mod source;
 mod taskbar_hover;
 pub mod transport;
@@ -18,6 +20,19 @@ pub struct Surface {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
+    Configure {
+        dpi: u32,
+    },
+    WindowFocus {
+        active: bool,
+        request: u64,
+    },
+    WindowPointer {
+        generation: u64,
+        x: i32,
+        y: i32,
+        down: Option<bool>,
+    },
     Open,
     Move {
         generation: u64,
@@ -37,6 +52,8 @@ pub enum Command {
 /// One self-contained latest snapshot. `bgra` is tightly packed, top-down BGRA8.
 #[derive(Clone, Debug, Default)]
 pub struct Update {
+    pub app: Option<AppView>,
+    pub source_dpi: u32,
     pub sequence: u64,
     pub surface: Option<Surface>,
     pub width: u32,
@@ -46,6 +63,36 @@ pub struct Update {
     pub foreground: u64,
     pub pointer_pressed: bool,
     pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title: String,
+    pub rect: [i32; 4],
+    pub dpi: u32,
+    pub requested_dpi: u32,
+    pub dpi_error: Option<String>,
+    pub active: bool,
+    pub minimized: bool,
+    pub closed: bool,
+    /// Increases when the observed native foreground membership changes.
+    pub focus_revision: u64,
+    /// Highest settled focus request, including rejected or cancelled requests.
+    pub focus_ack: u64,
+    /// Focus revision at settlement, before any later native focus change.
+    pub focus_ack_revision: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppView {
+    pub info: WindowInfo,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub capture_timestamp_100ns: i64,
 }
 
 impl Update {

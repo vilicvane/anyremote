@@ -14,7 +14,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
         System::{Com::*, LibraryLoader::*},
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::{BOOL, w},
 };
@@ -36,6 +36,118 @@ struct App {
     ready: bool,
     active: usize,
     pending: HashSet<(u64, &'static str)>,
+    dpi: u32,
+    font: NativeFont,
+}
+
+struct NativeFont(HFONT);
+
+impl Drop for NativeFont {
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteObject(self.0.into()) };
+    }
+}
+
+struct DpiScope(DPI_AWARENESS_CONTEXT);
+
+impl Drop for DpiScope {
+    fn drop(&mut self) {
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+fn pixels(value: i32, dpi: u32) -> i32 {
+    ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
+}
+
+fn native_font(dpi: u32) -> anyhow::Result<NativeFont> {
+    let font = unsafe {
+        CreateFontW(
+            -pixels(16, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
+            w!("Segoe UI"),
+        )
+    };
+    anyhow::ensure!(!font.is_invalid(), "CreateFontW");
+    Ok(NativeFont(font))
+}
+
+fn apply_dpi(hwnd: HWND, dpi: u32, suggested: Option<RECT>) -> anyhow::Result<()> {
+    let font = native_font(dpi)?;
+    let handle = font.0;
+    let previous = APP.with(|cell| {
+        cell.borrow_mut().as_mut().map(|app| {
+            app.dpi = dpi;
+            std::mem::replace(&mut app.font, font)
+        })
+    });
+    if previous.is_none() {
+        return Ok(());
+    }
+    unsafe {
+        // Release APP's borrow before APIs which can synchronously dispatch paint
+        // or size messages. Keep the old font alive until every child switches.
+        for index in 0..3 {
+            if let Ok(button) = GetDlgItem(Some(hwnd), 101 + index) {
+                SendMessageW(
+                    button,
+                    WM_SETFONT,
+                    Some(WPARAM(handle.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+        }
+        if let Some(bounds) = suggested {
+            SetWindowPos(
+                hwnd,
+                None,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        for index in 0..3 {
+            if let Ok(button) = GetDlgItem(Some(hwnd), 101 + index) {
+                SetWindowPos(
+                    button,
+                    None,
+                    pixels(12 + index * 175, dpi),
+                    pixels(215, dpi),
+                    pixels(160, dpi),
+                    pixels(28, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
+        }
+        let tabs = APP.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|app| app.tabs.iter().map(|tab| tab.hwnd).collect::<Vec<_>>())
+                .unwrap_or_default()
+        });
+        for tab in tabs {
+            DwmInvalidateIconicBitmaps(tab)?;
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+    log(
+        serde_json::json!({"kind":"dpi","hwnd":hwnd.0 as usize,"dpi":dpi,"font_height":-pixels(16,dpi)}),
+    );
+    drop(previous);
+    Ok(())
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 static INCOMING: std::sync::OnceLock<Arc<Mutex<Option<Snapshot>>>> = std::sync::OnceLock::new();
@@ -252,14 +364,14 @@ impl App {
                     t.index,
                     self.generation,
                     if peek {
-                        360
+                        pixels(360, self.dpi).min(1024)
                     } else {
-                        ((long.0 >> 16) & 0xffff).clamp(1, 360) as i32
+                        ((long.0 >> 16) & 0xffff).clamp(1, 1024) as i32
                     },
                     if peek {
-                        220
+                        pixels(220, self.dpi).min(768)
                     } else {
-                        (long.0 & 0xffff).clamp(1, 220) as i32
+                        (long.0 & 0xffff).clamp(1, 768) as i32
                     },
                 ))
             };
@@ -271,8 +383,8 @@ impl App {
                 }
                 let bitmap = image.bitmap()?;
                 let offset = POINT {
-                    x: t.offset.map_or(12, |p| p[0]),
-                    y: t.offset.map_or(40, |p| p[1]),
+                    x: t.offset.map_or(pixels(12, self.dpi), |p| p[0]),
+                    y: t.offset.map_or(pixels(40, self.dpi), |p| p[1]),
                 };
                 let result = if peek {
                     DwmSetIconicLivePreviewBitmap(hwnd, bitmap.0, Some(&offset), 0)
@@ -372,25 +484,33 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
         if message == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            let mut title = wide(
-                "AnyRemote tab previews: hover this taskbar group. Select / close individual tabs there.",
-            );
-            let _ = TextOutW(dc, 12, 16, &title[..title.len() - 1]);
             APP.with(|cell| {
                 if let Some(a) = cell.borrow().as_ref() {
+                    let old_font = SelectObject(dc, a.font.0.into());
+                    let px = |value| pixels(value, a.dpi);
+                    let mut title = wide(&format!(
+                        "Remote APP: {} | Hover taskbar to select a tab.",
+                        if GetForegroundWindow() == hwnd {
+                            "ACTIVE"
+                        } else {
+                            "INACTIVE"
+                        }
+                    ));
+                    let _ = TextOutW(dc, px(12), px(16), &title[..title.len() - 1]);
                     title = wide(&format!(
-                        "{} | {} tabs | selected tab {} | generation {}",
+                        "{} | {} tabs | selected {} | generation {} | {} DPI",
                         if a.mirror { "HOST MIRROR" } else { "VM SOURCE" },
                         a.tabs.len(),
                         a.active + 1,
-                        a.generation
+                        a.generation,
+                        a.dpi
                     ));
-                    let _ = TextOutW(dc, 12, 48, &title[..title.len() - 1]);
+                    let _ = TextOutW(dc, px(12), px(48), &title[..title.len() - 1]);
                     for (column, t) in a.tabs.iter().enumerate() {
                         let img = if a.mirror {
                             t.thumbnail.clone()
                         } else {
-                            Some(fixture_image(t.index, a.generation, 160, 100))
+                            Some(fixture_image(t.index, a.generation, px(160), px(100)))
                         };
                         if let Some(img) = img
                             && let Ok(bmp) = img.bitmap()
@@ -399,10 +519,10 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
                             let old = SelectObject(mem, bmp.0.into());
                             let _ = StretchBlt(
                                 dc,
-                                12 + column as i32 * 175,
-                                85,
-                                160,
-                                100,
+                                px(12 + column as i32 * 175),
+                                px(85),
+                                px(160),
+                                px(100),
                                 Some(mem),
                                 0,
                                 0,
@@ -414,10 +534,25 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
                             let _ = DeleteDC(mem);
                         }
                     }
+                    SelectObject(dc, old_font);
                 }
             });
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
+        }
+        if message == WM_DPICHANGED {
+            let dpi = (word.0 & 0xffff) as u32;
+            let bounds = *(long.0 as *const RECT);
+            if let Err(error) = apply_dpi(hwnd, dpi, Some(bounds)) {
+                log(serde_json::json!({"kind":"dpi_error","error":error.to_string()}));
+            }
+            return LRESULT(0);
+        }
+        if message == WM_ACTIVATE {
+            log(
+                serde_json::json!({"kind":"window_activation","hwnd":hwnd.0 as usize,"active":word.0 & 0xffff != WA_INACTIVE as usize}),
+            );
+            let _ = InvalidateRect(Some(hwnd), None, true);
         }
         if message == WM_DESTROY {
             PostQuitMessage(0);
@@ -480,6 +615,10 @@ pub fn run(initial: Option<Snapshot>) -> anyhow::Result<()> {
             mirror || std::env::var("COMPUTERNAME").unwrap_or_default() == "ANYREMOTE-LAB",
             "source fixture runs only in dedicated VM"
         );
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        let previous_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        anyhow::ensure!(!previous_dpi.0.is_null(), "SetThreadDpiAwarenessContext");
+        let _dpi = DpiScope(previous_dpi);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         SetCurrentProcessExplicitAppUserModelID(if mirror {
             w!("AnyRemote.Lab.Tabs.Host")
@@ -526,6 +665,8 @@ pub fn run(initial: Option<Snapshot>) -> anyhow::Result<()> {
             Some(instance.into()),
             None,
         )?;
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let font = native_font(dpi)?;
         APP.with(|cell| {
             *cell.borrow_mut() = Some(App {
                 taskbar,
@@ -536,6 +677,8 @@ pub fn run(initial: Option<Snapshot>) -> anyhow::Result<()> {
                 ready: false,
                 active: 0,
                 pending: HashSet::new(),
+                dpi,
+                font,
             })
         });
         for (i, label) in ["Reorder", "Change images", "Minimize source"]
@@ -557,6 +700,16 @@ pub fn run(initial: Option<Snapshot>) -> anyhow::Result<()> {
                 None,
             )?;
         }
+        apply_dpi(hwnd, dpi, None)?;
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            pixels(580, dpi),
+            pixels(320, dpi),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
         log(serde_json::json!({"kind":"window","hwnd":hwnd.0 as usize,"mirror":mirror}));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if let Some(snapshot) = initial {
