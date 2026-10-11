@@ -131,6 +131,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return FIXTURE
                 .with(|state| LRESULT(state.borrow().as_ref().is_some_and(|s| s.ready) as isize));
         }
+        if msg == EXTRA_WINDOW {
+            let window = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                w!("AnyRemoteThumbbarFixture"),
+                w!("AnyRemote second progress window"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                780,
+                140,
+                400,
+                250,
+                None,
+                None,
+                Some(GetModuleHandleW(None).unwrap().into()),
+                None,
+            )
+            .unwrap();
+            log(serde_json::json!({"kind":"extra_window","hwnd":window.0 as usize}));
+            return LRESULT(window.0 as isize);
+        }
+        if msg == PROGRESS_STATE || msg == PROGRESS_VALUE {
+            return FIXTURE.with(|state| {
+                let state = state.borrow();
+                let f = state.as_ref().unwrap();
+                let result = if msg == PROGRESS_STATE {
+                    f.taskbar.SetProgressState(hwnd, TBPFLAG(wp.0 as i32))
+                } else {
+                    f.taskbar.SetProgressValue(hwnd, wp.0 as u64, lp.0 as u64)
+                };
+                let hr=result.as_ref().err().map_or(0,|e| e.code().0);
+                log(serde_json::json!({"kind":"fixture_progress","hwnd":hwnd.0 as usize,
+                    "state_call":msg==PROGRESS_STATE,"a":wp.0.to_string(),"b":(lp.0 as u64).to_string(),"hr":hr}));
+                LRESULT(hr as isize)
+            });
+        }
         let created = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
         if msg == created || [PUBLISH, UPDATE, REPLACE_LIST, REPLAY].contains(&msg) {
             FIXTURE.with(|state| {

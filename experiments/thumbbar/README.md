@@ -22,7 +22,7 @@ registry hook, startup entry, or global Windows hook is installed by this probe.
 
 ## VM cases
 
-Copy these build outputs and `Run-Cases.ps1` into a fresh, ordinary-user-writable
+Copy these build outputs, `Run-Cases.ps1` and `Lab-Fixture.ps1` into a fresh, ordinary-user-writable
 directory in the lab VM:
 
 - `thumbbar-fixture.exe`
@@ -49,6 +49,8 @@ Successful late Add calls are not proof of a complete snapshot.
 `thumbbar-uia OUTPUT [invoke]` inspects the VM taskbar's accessibility tree and
 records native window observations. It moves the VM pointer/focus, waits for shell
 events with a diagnostic deadline, and is unsuitable for unattended Host use.
+`snapshot-only` instead takes a read-only tree snapshot without moving input;
+it includes RangeValue, Value, HelpText and ItemStatus observations.
 
 ## Host acceptance viewer
 
@@ -97,3 +99,42 @@ hook rollback, safe detach, Explorer-restart recovery or cross-integrity broker.
 The Rust snapshot retains monochrome AND/XOR data even though this small viewer
 does not display it. The unbounded evidence file and rereading it belong to the
 finite experiment, not the proposed streaming implementation.
+
+## Taskbar progress
+
+The [progress investigation](../../docs/taskbar-progress.md) extends the same probe
+with `SetProgressState` and `SetProgressValue`. `progress` in the exported JSON is
+keyed by source HWND. A null state means unknown; the string `none` means an
+explicitly absent progress indicator. Values are decimal u64 strings, preserving
+all bits in JavaScript consumers. Generic Shell fill levels are not reported as
+application-supplied percentages.
+
+Copy `Run-ProgressCases.ps1` and `Run-ProgressUiaCases.ps1` alongside the VM binaries
+and `Lab-Fixture.ps1`. Run each with `-Out <fresh-directory>` in the interactive
+session. The first covers early/late capture, state changes, u64 values and two
+windows; `-KeepDemo` keeps its last fixture alive and writes `demo.json`. The second
+uses a fresh fixture without loading the interception DLL and inspects UIA.
+
+Controller additions: `state HWND FLAG`, `value HWND COMPLETED TOTAL`, and `extra
+HWND` (creates a second owned window). Add `session_id` and `lab_config` to the
+fresh demo record on the Host. `log` is an explicit path beneath `guest_directory`;
+progress-only viewing supports late attachment and does not assert early history.
+
+```powershell
+pwsh -NoProfile -STA -File experiments/thumbbar/Show-Mirror.ps1 `
+  -Record artifacts/taskbar-progress-20261011/mirror.json -ProgressOnly
+node experiments/thumbbar/verify-progress.mjs artifacts/taskbar-progress-20261011
+```
+
+The Host viewer uses `Progress-Presenter.cs` to call the local Windows taskbar API
+after `TaskbarButtonCreated`. It lets you set 25/75/100%, normal, paused, error,
+busy or no progress in the remote fixture and see the captured result on its local
+taskbar button. **Normal** resumes a paused/error state; updating only the number
+intentionally preserves that state. The full raw value and state appear in the
+window. `-SelfTest -ProgressOnly` exercises these operations and closes the view.
+`-Evidence <file>` records the source snapshot and successfully applied local API
+arguments after the local taskbar is ready; this is not pixel-comparison evidence.
+
+The live record is valid only while its source process and VM session remain
+alive. Closing/reopening the viewer replays the capture log; it is a feasibility
+check of state reconstruction, not a QUIC reconnect test or a production cache.

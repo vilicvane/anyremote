@@ -55,10 +55,19 @@ unsafe fn walk(
             return Ok(());
         }
         let rect = element.CurrentBoundingRectangle()?;
+        let range = element
+            .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            .ok();
+        let value = element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok();
         rows.push(json!({"name":element.CurrentName()?.to_string(),"class":element.CurrentClassName()?.to_string(),
             "automation_id":element.CurrentAutomationId()?.to_string(),"enabled":element.CurrentIsEnabled()?.as_bool(),
             "offscreen":element.CurrentIsOffscreen()?.as_bool(),"hwnd":element.CurrentNativeWindowHandle()?.0 as usize,
-            "invoke":element.GetCurrentPattern(UIA_InvokePatternId).is_ok(),"rect":[rect.left,rect.top,rect.right,rect.bottom],"depth":depth}));
+            "invoke":element.GetCurrentPattern(UIA_InvokePatternId).is_ok(),"rect":[rect.left,rect.top,rect.right,rect.bottom],"depth":depth,
+            "help":element.CurrentHelpText().ok().map(|s|s.to_string()),"item_status":element.CurrentItemStatus().ok().map(|s|s.to_string()),
+            "range":range.and_then(|r|Some(json!({"value":r.CurrentValue().ok()?,"min":r.CurrentMinimum().ok()?,"max":r.CurrentMaximum().ok()?}))),
+            "value":value.and_then(|v|v.CurrentValue().ok()).map(|s|s.to_string())}));
         let mut child = walker.GetFirstChildElement(element);
         while let Ok(c) = child {
             let _ = walk(&c, walker, depth + 1, rows);
@@ -104,7 +113,7 @@ unsafe fn snapshot(uia: &IUIAutomation, pid: u32) -> Result<(Vec<Value>, Vec<Val
     }
 }
 
-fn probe(invoke: bool) -> Result<Value> {
+fn probe(invoke: bool, snapshot_only: bool) -> Result<Value> {
     ensure!(
         std::env::var("COMPUTERNAME")?.eq_ignore_ascii_case("ANYREMOTE-LAB"),
         "dedicated VM only"
@@ -116,6 +125,9 @@ fn probe(invoke: bool) -> Result<Value> {
         GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
         ensure!(pid != 0, "no shell");
         let (before, _) = snapshot(&uia, pid)?;
+        if snapshot_only {
+            return Ok(json!({"rows":before}));
+        }
         let target = before
             .iter()
             .filter(|b| {
@@ -241,7 +253,10 @@ fn probe(invoke: bool) -> Result<Value> {
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    let result = probe(args.iter().any(|a| a == "invoke"))
-        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+    let result = probe(
+        args.iter().any(|a| a == "invoke"),
+        args.iter().any(|a| a == "snapshot-only"),
+    )
+    .unwrap_or_else(|e| json!({"error":e.to_string()}));
     std::fs::write(&args[1], serde_json::to_vec_pretty(&result).unwrap()).unwrap();
 }

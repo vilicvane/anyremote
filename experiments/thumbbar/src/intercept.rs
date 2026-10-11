@@ -19,9 +19,13 @@ use windows::{
 
 type ButtonsFn = unsafe extern "system" fn(*mut c_void, HWND, u32, *const THUMBBUTTON) -> HRESULT;
 type ListFn = unsafe extern "system" fn(*mut c_void, HWND, HIMAGELIST) -> HRESULT;
+type ProgressStateFn = unsafe extern "system" fn(*mut c_void, HWND, TBPFLAG) -> HRESULT;
+type ProgressValueFn = unsafe extern "system" fn(*mut c_void, HWND, u64, u64) -> HRESULT;
 static ADD: AtomicUsize = AtomicUsize::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
 static LIST: AtomicUsize = AtomicUsize::new(0);
+static PROGRESS_STATE: AtomicUsize = AtomicUsize::new(0);
+static PROGRESS_VALUE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
 
 unsafe fn snapshot(count: u32, values: *const THUMBBUTTON) -> anyhow::Result<Vec<Button>> {
@@ -107,6 +111,34 @@ unsafe extern "system" fn set_list(this: *mut c_void, hwnd: HWND, list: HIMAGELI
     }
 }
 
+unsafe extern "system" fn progress_state(this: *mut c_void, hwnd: HWND, flag: TBPFLAG) -> HRESULT {
+    unsafe {
+        let original: ProgressStateFn = std::mem::transmute(PROGRESS_STATE.load(Ordering::Acquire));
+        let hr = original(this, hwnd, flag);
+        log(
+            serde_json::json!({"kind":"progress_state","hwnd":hwnd.0 as usize,"flag":flag.0,"hr":hr.0}),
+        );
+        hr
+    }
+}
+
+unsafe extern "system" fn progress_value(
+    this: *mut c_void,
+    hwnd: HWND,
+    completed: u64,
+    total: u64,
+) -> HRESULT {
+    unsafe {
+        let original: ProgressValueFn = std::mem::transmute(PROGRESS_VALUE.load(Ordering::Acquire));
+        let hr = original(this, hwnd, completed, total);
+        log(
+            serde_json::json!({"kind":"progress_value","hwnd":hwnd.0 as usize,
+            "completed":completed.to_string(),"total":total.to_string(),"hr":hr.0}),
+        );
+        hr
+    }
+}
+
 unsafe fn replace(
     slot: *const usize,
     replacement: usize,
@@ -156,6 +188,16 @@ unsafe fn install() -> anyhow::Result<()> {
             std::ptr::addr_of!(table.ThumbBarSetImageList).cast(),
             set_list as *const () as usize,
             &LIST,
+        )?;
+        replace(
+            std::ptr::addr_of!(table.SetProgressState).cast(),
+            progress_state as *const () as usize,
+            &PROGRESS_STATE,
+        )?;
+        replace(
+            std::ptr::addr_of!(table.SetProgressValue).cast(),
+            progress_value as *const () as usize,
+            &PROGRESS_VALUE,
         )?;
         Ok(())
     }

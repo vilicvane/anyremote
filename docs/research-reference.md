@@ -10,6 +10,8 @@
 
 2026-10-10 新增的 [任务栏缩略图工具栏专项验证](taskbar-thumbnail-toolbar.md) 位于正式仓库的独立 `experiments/thumbbar/`，不依赖预研源码构建。首次发布前采集与点击回传已通过；任意运行中 APP 的完整工具栏快照仍有根本缺口。
 
+2026-10-11 追加 [任务栏进度采集验证](taskbar-progress.md)：两种进度 API 的精确捕获、本机原生显示和快照恢复已验证；无注入 UIA 能读取近似比例，但本轮无法据此区分普通、暂停和错误状态。
+
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
 | 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |

@@ -34,6 +34,21 @@ fn main() -> anyhow::Result<()> {
             path.ends_with("\\thumbbar-fixture.exe"),
             "owned fixture only: {path}"
         );
+        if args[1] == "value" {
+            let completed: u64 = args
+                .get(3)
+                .ok_or_else(|| anyhow::anyhow!("completed"))?
+                .parse()?;
+            let total: u64 = args
+                .get(4)
+                .ok_or_else(|| anyhow::anyhow!("total"))?
+                .parse()?;
+            println!(
+                "{}",
+                send_pair(target, PROGRESS_VALUE, completed as usize, total as isize)?
+            );
+            return Ok(());
+        }
         if args[1] == "attach" {
             let dll = std::env::current_exe()?.with_file_name("anyremote_thumbbar_probe.dll");
             let module = LoadLibraryW(text(&wide(&dll.to_string_lossy())))?;
@@ -62,6 +77,13 @@ fn main() -> anyhow::Result<()> {
                 "list" => (REPLACE_LIST, 0),
                 "replay" => (RegisterWindowMessageW(w!("TaskbarButtonCreated")), 0),
                 "ready" => (READY, 0),
+                "extra" => (EXTRA_WINDOW, 0),
+                "state" => (
+                    PROGRESS_STATE,
+                    args.get(3)
+                        .ok_or_else(|| anyhow::anyhow!("state flag"))?
+                        .parse()?,
+                ),
                 "close" => (WM_CLOSE, 0),
                 "click" => {
                     let id: u16 = args
@@ -80,6 +102,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 unsafe fn send(target: HWND, message: u32, word: usize) -> anyhow::Result<usize> {
+    unsafe { send_pair(target, message, word, 0) }
+}
+
+unsafe fn send_pair(target: HWND, message: u32, word: usize, long: isize) -> anyhow::Result<usize> {
     unsafe {
         let mut result = 0;
         anyhow::ensure!(
@@ -87,7 +113,7 @@ unsafe fn send(target: HWND, message: u32, word: usize) -> anyhow::Result<usize>
                 target,
                 message,
                 WPARAM(word),
-                LPARAM(0),
+                LPARAM(long),
                 SMTO_ABORTIFHUNG,
                 5000,
                 Some(&mut result)

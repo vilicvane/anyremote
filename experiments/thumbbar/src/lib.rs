@@ -4,6 +4,7 @@
 pub mod images;
 mod intercept;
 pub mod model;
+pub mod progress;
 
 use std::{fs::OpenOptions, io::Write, sync::Mutex};
 use windows::{Win32::Foundation::HWND, core::PCWSTR};
@@ -13,6 +14,9 @@ pub const UPDATE: u32 = 0x8002;
 pub const REPLACE_LIST: u32 = 0x8003;
 pub const REPLAY: u32 = 0x8004;
 pub const READY: u32 = 0x8005;
+pub const PROGRESS_STATE: u32 = 0x8006;
+pub const PROGRESS_VALUE: u32 = 0x8007;
+pub const EXTRA_WINDOW: u32 = 0x8008;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
