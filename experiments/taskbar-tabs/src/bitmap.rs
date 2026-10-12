@@ -9,6 +9,50 @@ pub struct Image {
     pub bgra: String,
 }
 
+/// Size policy for this Windows lab fixture, not a portable DWM contract.
+///
+/// These controlled legacy RegisterTab proxy windows have no DWM tab-owner
+/// property. The lab's Windows 11 DWM therefore checks its normal ideal size:
+/// a 200-DIP edge at GetDpiForSystem(), fitted to the primary work area. The
+/// Shell can request a larger bitmap. Intersect both bounds without enlarging
+/// the source. This is not an upper bound for all Windows tab implementations:
+/// DWM has a separate tab-owner exception, which this fixture does not use.
+pub fn legacy_iconic_thumbnail_size(
+    image: [i32; 2],
+    requested: [i32; 2],
+    system_dpi: u32,
+    work_area: [i32; 2],
+) -> anyhow::Result<[i32; 2]> {
+    anyhow::ensure!(
+        image
+            .into_iter()
+            .chain(requested)
+            .chain(work_area)
+            .all(|value| value > 0)
+            && system_dpi > 0,
+        "thumbnail dimensions and DPI must be positive"
+    );
+    // Positive integer equivalent of MulDiv, including its nearest rounding.
+    let edge = (200 * i128::from(system_dpi) + 48) / 96;
+    let [work_w, work_h] = work_area.map(i128::from);
+    let cap = if work_w >= work_h {
+        [edge, (work_h * edge + work_w / 2) / work_w]
+    } else {
+        [(work_w * edge + work_h / 2) / work_h, edge]
+    };
+    let width = cap[0].min(i128::from(requested[0])).max(1);
+    let height = cap[1].min(i128::from(requested[1])).max(1);
+    let [image_w, image_h] = image.map(i128::from);
+    let fitted = if image_w <= width && image_h <= height {
+        [image_w, image_h]
+    } else if image_w * height > image_h * width {
+        [width, (image_h * width / image_w).max(1)]
+    } else {
+        [(image_w * height / image_h).max(1), height]
+    };
+    Ok([fitted[0].try_into()?, fitted[1].try_into()?])
+}
+
 pub struct Bitmap(pub HBITMAP);
 impl Drop for Bitmap {
     fn drop(&mut self) {

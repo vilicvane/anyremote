@@ -1,8 +1,8 @@
 # 任务栏预览面板的画面转发
 
-## 2026-10-12：接入预研完整客户端，用户交互验收待完成
+## 2026-10-12：整合客户端的用户回归尚未通过
 
-本轮把任务栏预览附着到 `research/` 中已有的 `anyremote-app-client` 主窗口，继续使用其 APP 视频、键盘、输入法、鼠标、窗口适配和原生边框。它仍是预研 Demo，不是正式产品客户端。**实际整合连接已收到 APP 画面，192 DPI、1600×1000 视口匹配，启动输入交接取得 ACK；任务栏点击的整合用户验收尚未完成。** 下文已通过的采集、点击和 Host 验收属于先前独立实验客户端，不能直接视为这次整合通过。
+本轮把任务栏预览附着到 `research/` 中已有的 `anyremote-app-client` 主窗口，继续使用其 APP 视频、键盘、输入法、鼠标、窗口适配和原生边框。它仍是预研 Demo，不是正式产品客户端。**整合连接已收到 APP 画面，192 DPI、1600×1000 视口匹配，启动输入交接取得 ACK；随后用户实际试用仍看到点击时的 inactive，以及三个灰色加载中的缩略图，因此交互验收未通过。** 下文已通过的采集、点击和 Host 验收属于先前独立实验客户端，不能直接视为这次整合通过。
 
 首次整合启动还暴露并定位了 [Window Agent DLL 的依赖缺失](../research/docs/window-agent-loading.md)：无 v6 manifest 的目标 APP 使用 Common Controls v5，注入 DLL 静态导入 `GetWindowSubclass` 导致 loader 硬错误。DLL 已增加自身的 v6 依赖，本机 v5/v6 并存加载回归通过；原挂起 fixture 保存 dump 后重启，远端会话保留。修复后的 VM 注入和视口调整已成功。
 
@@ -50,6 +50,48 @@ $fixture = Get-Content artifacts/shell-preview-20261011/fixture.json -Raw | Conv
 [原生对照记录](../artifacts/shell-preview-20261011/c7741c0dc6a7483d8693aa45f6589c4b/native-focus-control-findings.md)在关闭 Host 客户端、不发送 QUIC 命令的情况下，直接操作 VM 中同一 APP 的任务栏预览。两次点击都出现 APP → Shell island → 隐藏标签代理 → APP 的前台变化；fixture 日志记录按住期间 `WM_ACTIVATE=false`，松开后恢复激活。这是源端真实 Shell 的行为。
 
 此前焦点过渡修复避免的是把这段过渡反复映射为本地主窗口激活变化，并不保证 APP 捕获画面的非客户区或自绘内容始终呈现激活样式。若 APP 根据失焦重画，原始画面仍会如实传来。按住截图中的 Aero Peek 遮住了部分 APP，不能单独用该截图证明完整的 `INACTIVE` 字样；失焦结论有源窗口事件日志支持。原生对照为 96 DPI，先前转发日志没有时间戳，尚不能据此量化转发是否延长了失焦时间。
+
+### 用户回归后的诊断：灰色缩略图与 inactive 是两条问题
+
+用户截图对应运行 `artifacts/shell-preview-integrated-20261012/9b630d98af204d5f978eec293017dfcc/`。本轮已经找到下述源端原因，但新构建的实际部署回归仍在进行，**不能据此把整合客户端标为通过**。
+
+**三张灰色加载占位图已经存在于远端 Shell。** [`fixture-user-observation.jsonl`](../artifacts/shell-preview-integrated-20261012/9b630d98af204d5f978eec293017dfcc/fixture-user-observation.jsonl) 记录 fixture 提交 400×215 缩略图时，`DwmSetIconicThumbnail` 返回 `0x80070057 / E_INVALIDARG`，而同轮 720×440 的 Peek 位图提交成功。随后受控尺寸对照中，160×100、200×108 提交成功，300×160、399×214、400×215 被拒绝。因此这三张占位图不能归因为 QUIC 丢帧或客户端没有刷新。
+
+在本机与 VM 相同的 `dwmapi.dll` 10.0.26100.9278 中，静态分析和受控 API 对照定位到普通缩略图提交路径的尺寸检查：按调用线程的 `GetDpiForSystem()` 缩放 200 DIP，再按主显示器工作区比例计算范围。这不同于窗口所在显示器的 `GetDpiForWindow()`；本轮 APP 主窗为 192 DPI 时，进程的系统 DPI 仍是 96。新建、未注入的 fixture 在 96 → 192 切换后也保留这一差异，证据为 [`fresh96-to192-dwm.jsonl`](../artifacts/shell-preview-integrated-20261012/fresh96-to192-dwm.jsonl)。
+
+这个结论只用于本轮受控的传统 `RegisterTab` 代理窗口，**不是所有 DWM 缩略图都只有 200 DIP 上限**。该版本还有内部 tab-owner 属性对应的另一条路径；本 fixture 不具备该属性，也没有为实验设置私有属性。现代 `WindowTabManager` 的上限未由本轮验证。完整证据、位图所有权及边界见 [taskbar-tabs 的尺寸说明](../experiments/taskbar-tabs/README.md#thumbnail-sizing-in-the-lab-fixture)。本轮源码修正仅让自有 fixture 及其 legacy mirror 把提交位图等比缩小到请求尺寸、观察到的普通路径范围和原图尺寸的交集，不改变通用采集或视频传输的图像尺寸；每次调用仍记录真实 HRESULT。修正后的真实 Shell 预览与整合客户端表现需要重新验收。
+
+**点击时的 inactive 仍是真实的远端失焦，不能用本地窗口没有失焦来宣称已修复。** 本轮 [`client-trace.jsonl`](../artifacts/shell-preview-integrated-20261012/9b630d98af204d5f978eec293017dfcc/client-34a13e86c29345deaefe2dad9e82721e/client-trace.jsonl) 在约 50.711 秒记录 Host 主窗激活，直到约 93.295 秒才记录下一次失焦；两者之间的预览点击没有额外的 Host `local_window_activation=false`。对应 [`preview-user-observation.txt`](../artifacts/shell-preview-integrated-20261012/9b630d98af204d5f978eec293017dfcc/preview-user-observation.txt) 中，generation 67、75、82 均为以下顺序：
+
+| 远端事件 | APP 状态 |
+| --- | --- |
+| 真实 Shell 鼠标按下 | `active=false`、`focus_transition=true` |
+| 真实 Shell 鼠标释放 | `active=true`、`focus_transition=false` |
+
+这些点击之间没有客户端主动请求失焦。源日志未带时间戳，因此可以确认顺序，不能量化持续时间。此前原生对照已经独立记录 APP → Shell → 隐藏代理 → APP 的实际前台变化；若 APP 在这段时间重画 inactive 样式，正常转发仍会显示它。
+
+fixture 另有一个释放阶段的异步交接：隐藏标签代理收到激活后，原先把父窗口操作排入消息队列。本轮源码已改为同线程同步 `SendMessage`，在代理处理返回前更新标签并激活父窗口，同时避开 `RefCell` 重入借用。这只修正 **Shell 释放后代理 → 父窗口** 的交接，不会消除鼠标按下时 **APP → Shell** 的失焦，也不等于已经证明画面不会短暂呈现 inactive。实现没有冻结旧画面或延迟显示来遮住它。
+
+### UIA 语义激活替代：本轮未找到可调用入口
+
+为验证保留原生预览像素、但用语义动作替代 Shell 鼠标按下的可能性，新增 VM 专用 [`semantic_preview_probe`](../experiments/shell-preview/examples/semantic_preview_probe.rs)。它检查真实面板的 RawView 树，并在三张缩略图的物理坐标处调用 `ElementFromPoint`；若找到候选动作，可以调用 Invoke、SelectionItem 或 Legacy 默认动作，并关联 fixture 的真实 `WM_ACTIVATE` 日志，而不是只检查最终前台窗口。探针有界退出，诊断观察期限不进入产品输入路径。
+
+同一未注入的 fixture PID 2404 / HWND 3866992 保留到两轮结束。现有 UIAccess source 负责打开实际预览；UIA 探针在同会话以普通 medium 权限运行：
+
+| 显示 DPI | 实际源预览 | UIA 树及三个卡片中心的结果 | 证据 |
+| --- | --- | --- | --- |
+| 96 | 650×160 | 只有 XAML island、ContentBridge、InputSite 三个容器；没有缩略图子项，Invoke / SelectionItem 不可用，Legacy 默认动作为空 | [`semantic-native96-points.json`](../artifacts/shell-preview-integrated-20261012/semantic-native96-points.json)、[`frame.json`](../artifacts/shell-preview-integrated-20261012/semantic-uia96-open4/frame.json) |
+| 192 | 1300×315 | 三个物理点仍只命中 InputSite，树和可用动作结果相同 | [`semantic-native192-points.json`](../artifacts/shell-preview-integrated-20261012/semantic-native192-points.json)、[`frame.json`](../artifacts/shell-preview-integrated-20261012/semantic-uia192-open/frame.json) |
+
+六次探针均正常结束，没有输入注入或 `SetFocus`。观察期间没有新增 fixture `WM_ACTIVATE` 事件，是因为这些检查只读，**不是语义点击已成功避免失焦**：没有发现能调用的缩略图动作，所以该替代方案在本轮环境中未能继续到动作验证。结果也不能扩大为其他 Windows 构建、权限上下文或所有 Shell 面板都不存在此类接口。
+
+### 2026-10-12 本轮修正后的部署检查
+
+缩略图尺寸策略和 fixture 的同步激活修正已部署。`artifacts/shell-preview-integrated-20261012/b14b7632da1e4e07988acc35eeaa784d/fixed-preview/preview.bmp` 显示三张彩色缩略图，fixture 日志确认点击选中绿色标签。直接向受控 proxy 发送激活消息的状态回归也通过：已最大化窗口选标签后仍最大化，最大化后最小化、再选标签恢复后仍最大化。这项状态回归不是物理鼠标无失焦测试。
+
+另一次保留同一实例的 96 → 192 DPI 回归使用 `81efd61105354d80a0a6d798a1a9c7fb/`：进程 system DPI 保持 96，窗口 DPI 为 192。Shell 请求 400×215，fixture 提交 200×107，三次 `DwmSetIconicThumbnail` 均成功，`dpi-change-preview/preview.bmp` 实际显示三张彩色缩略图；点击蓝色卡片后日志确认 index 2，父窗口恢复 active。**日志仍记录点击期间 `WM_ACTIVATE=false`，因此 inactive 没有被本次修正解决。** 原始图片缩小仅发生在受控 fixture 提交给 DWM 之前，通用预览捕获和传输没有修改。
+
+后一次整合客户端已打开，收到 1600×1000、192 DPI APP 图像，视口就绪，观察时输入 102 次接受、0 次拒绝；这是连接及画面证据，不替代用户交互验收。尺寸算法的 4 项测试、taskbar-tabs 全 target 严格 Clippy 通过；UIA 探针严格 Clippy 通过。没有新增产品延迟计时器。
 
 ## 已验证的独立实验基线
 

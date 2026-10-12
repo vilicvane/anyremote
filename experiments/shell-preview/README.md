@@ -7,8 +7,11 @@ The new integration attaches the taskbar popup to the existing research
 pointer input, layout and native chrome instead of introducing another main
 viewer. This is still a research Demo, not a completed product client. **The
 integrated launcher has received APP video at a matching 192 DPI, 1600×1000
-viewport, and completed the initial input handoff. Integrated taskbar interaction
-still needs user acceptance.** Earlier results below belong to
+viewport, and completed the initial input handoff. Subsequent user testing still
+showed inactive content during clicks and three gray loading thumbnails. The
+source fixture's thumbnail submission now passes real Shell and 96-to-192 DPI
+checks, but click-time inactive remains, so integrated interaction acceptance
+has not passed.** Earlier results below belong to
 the standalone experiment and do not establish this integration's correctness.
 Use this integrated entry for APP testing; retain the standalone client only for
 isolated capture, input and focus diagnostics.
