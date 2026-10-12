@@ -75,6 +75,12 @@ enum Action {
         /// Optional source-relative left click after receiving the first image.
         #[arg(long, num_args = 2)]
         click: Vec<i32>,
+        /// Refuse diagnostic input if this connection's image extent changed.
+        #[arg(long, num_args = 2, requires = "click")]
+        expected_size: Vec<u32>,
+        /// Diagnostic-only hold to expose click-time focus/paint behavior.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=1000))]
+        hold_ms: u64,
         /// Bounded observation of the native Shell opening animation, only for diagnostics.
         #[arg(long, default_value_t = 0)]
         observe_ms: u64,
@@ -190,6 +196,8 @@ async fn run() -> Result<()> {
             dpi,
             open_immediately,
             click,
+            expected_size,
+            hold_ms,
             observe_ms,
             hover,
             drag_out,
@@ -269,6 +277,17 @@ async fn run() -> Result<()> {
                 observe_ms <= 10_000,
                 "diagnostic observation is limited to ten seconds"
             );
+            // Let a separate VM diagnostic wait for this connection's real
+            // surface instead of guessing that Explorer has finished opening.
+            let ready = out.join("ready.json");
+            std::fs::write(
+                ready.with_extension("pending"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "surface":frame.surface,"width":frame.width,"height":frame.height,
+                    "sequence":frame.sequence,"source_dpi":frame.source_dpi
+                }))?,
+            )?;
+            std::fs::rename(ready.with_extension("pending"), ready)?;
             for pass in 0..if hover.len() == 2 { 2 } else { 1 } {
                 if pass == 1 {
                     transport::send_command(
@@ -300,6 +319,12 @@ async fn run() -> Result<()> {
                 }))?,
             )?;
             if click.len() == 2 {
+                ensure!(
+                    expected_size.is_empty() || expected_size == [frame.width, frame.height],
+                    "diagnostic geometry changed: expected {expected_size:?}, got {}x{}",
+                    frame.width,
+                    frame.height
+                );
                 let generation = frame.surface.as_ref().unwrap().generation - u64::from(stale);
                 transport::send_command(
                     &mut send,
@@ -320,7 +345,7 @@ async fn run() -> Result<()> {
                     },
                 )
                 .await?;
-                if disconnect_held || hold_until_stopped {
+                if disconnect_held || hold_until_stopped || hold_ms != 0 {
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
                         loop {
                             frames.changed().await?;
@@ -339,15 +364,20 @@ async fn run() -> Result<()> {
                         .await?;
                         return Ok(());
                     }
-                    connection.close(0_u8.into(), b"diagnostic held disconnect");
-                    endpoint.wait_idle().await;
-                    return Ok(());
+                    if disconnect_held {
+                        connection.close(0_u8.into(), b"diagnostic held disconnect");
+                        endpoint.wait_idle().await;
+                        return Ok(());
+                    }
                 }
                 let (release_x, release_y) = if drag_out {
                     (-20, -20)
                 } else {
                     (click[0], click[1])
                 };
+                if hold_ms != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                }
                 transport::send_command(
                     &mut send,
                     &Command::Button {

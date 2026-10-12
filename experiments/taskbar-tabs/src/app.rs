@@ -603,6 +603,16 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
         if message == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
+            // The evidence and the rendered label use this same observation.
+            // Do not infer a painted inactive frame from WM_ACTIVATE alone.
+            let foreground = GetForegroundWindow();
+            let active = foreground == hwnd;
+            log(serde_json::json!({
+                "kind":"window_paint", "hwnd":hwnd.0 as usize,
+                "foreground":foreground.0 as usize, "active":active,
+                "thread":GetCurrentThreadId(),
+                "paint_rect":[ps.rcPaint.left,ps.rcPaint.top,ps.rcPaint.right,ps.rcPaint.bottom]
+            }));
             APP.with(|cell| {
                 if let Some(a) = cell.borrow().as_ref() {
                     let old_font = SelectObject(dc, a.font.0.into());
@@ -626,11 +636,7 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
                     title = wide(&format!(
                         "{} | {} | {} tabs | generation {} | {} DPI",
                         if a.mirror { "HOST MIRROR" } else { "VM SOURCE" },
-                        if GetForegroundWindow() == hwnd {
-                            "ACTIVE"
-                        } else {
-                            "INACTIVE"
-                        },
+                        if active { "ACTIVE" } else { "INACTIVE" },
                         a.tabs.len(),
                         a.generation,
                         a.dpi
@@ -685,7 +691,10 @@ unsafe extern "system" fn parent(hwnd: HWND, message: u32, word: WPARAM, long: L
         }
         if message == WM_ACTIVATE {
             log(
-                serde_json::json!({"kind":"window_activation","hwnd":hwnd.0 as usize,"active":word.0 & 0xffff != WA_INACTIVE as usize}),
+                serde_json::json!({"kind":"window_activation","hwnd":hwnd.0 as usize,
+                    "active":word.0 & 0xffff != WA_INACTIVE as usize,
+                    "activation_state":word.0 & 0xffff,"other_hwnd":long.0 as usize,
+                    "foreground":GetForegroundWindow().0 as usize,"thread":GetCurrentThreadId()}),
             );
             let _ = InvalidateRect(Some(hwnd), None, true);
         }

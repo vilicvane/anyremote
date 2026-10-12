@@ -609,8 +609,30 @@ checks, not client frame or input timers. The passing record above uses this
 recorded-image fixture, separately from the earlier real-source protocol tests.
 
 The probe's bounded observation after a click waits for Explorer to process the
-input before examining the independent fixture log. Its `--observe-ms` and
-`--hold-until-stopped` modes are diagnostic controls, not runtime frame timers.
+input before examining the independent fixture log. Its `--observe-ms`,
+`--hold-ms` and `--hold-until-stopped` modes are diagnostic controls, not runtime
+frame timers. `--hold-ms` waits for the source's button-down acknowledgement
+before starting its observation; it does not claim Explorer has consumed the
+input. `--expected-size W H` rejects a diagnostic click if the current image
+extent differs from the measured preview.
+
+The source now holds a reversible `WS_EX_NOACTIVATE` lease on its verified
+Explorer panel until that native window hides. This removes the measured
+button-down APP deactivation without replacing native mouse input or filtering
+APP frames. HWND identity and an owned property cookie protect restoration from
+handle reuse; cleanup preserves other style bits and gates reconnection until
+the lease is released. The dedicated-VM check is intentional. This is still an
+experiment, including its cleanup behavior if the source is forcibly killed.
+See [the activation evidence](../../docs/taskbar-preview-video.md) for the
+remaining proxy activation messages and actual paint results.
+
+With a current `Start-IntegratedDemo.ps1 -NoClient` run and the original three-tab
+fixture at 192 DPI, run `./experiments/shell-preview/Test-PreviewActivation.ps1`.
+It checks real selection, actual APP paint state, release outside the panel,
+held disconnect and native style cleanup. It refuses unverified panel sizes
+before submitting clicks. Results and raw logs are saved under
+`artifacts/preview-activation-20261012/replay-<id>/`; use `-AnalyzeOnly -Out <path>`
+to recompute a saved report without operating the VM.
 
 - The preview panel belongs to the remote Shell. A virtual tab is not necessarily
   a capturable HWND; the panel must actually be displayed on the remote desktop.

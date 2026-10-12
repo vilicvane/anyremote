@@ -1,6 +1,27 @@
 # 任务栏预览面板的画面转发
 
-## 2026-10-12：整合客户端的用户回归尚未通过
+## 2026-10-12：点击失焦修正，等待整合客户端复验
+
+缩略图显示已由用户确认正常。本轮针对点击时的 inactive，保留真实 Shell 画面与 `SendInput`，在已确认属于当前预览的远端面板上临时设置 `WS_EX_NOACTIVATE`。租约覆盖原生面板的可见期间，直到真正隐藏才恢复；不会在鼠标释放刚进入输入队列时提前恢复，也不会冻结或过滤 APP 的 inactive 画面。改动在现有整合客户端使用的源助手中生效，没有另起一套客户端。
+
+用户代为执行的三组对照保存在 `artifacts/preview-activation-20261012/`：原始物理点击在按住期间使 APP 失焦；临时 NOACTIVATE 配合物理点击仍能选标签，按住期间没有新增 APP 激活消息；直接发送窗口鼠标消息没有完成标签选择。松开时隐藏标签代理仍有一次真实的代理 → 父窗口交接，因此不能声称所有 `WM_ACTIVATE=false` 都消失。
+
+接入后的 VM 回归使用同一 fixture PID 2192 / HWND 6554364，日志增加微秒、QPC 以及与实际绘制共用的 `WM_PAINT.active` 值。证据为 [`guard-cases.json`](../artifacts/preview-activation-20261012/guard-cases.json)、[`guard-source.jsonl`](../artifacts/preview-activation-20261012/guard-source.jsonl)、[`guard-fixture.jsonl`](../artifacts/preview-activation-20261012/guard-fixture.jsonl)：
+
+| 操作 | 独立源端结果 |
+| --- | --- |
+| 红、绿、蓝缩略图分别按住约 250 ms 后松开 | `source_activate` 分别为 index 0 / 1 / 2；每次点击期间没有 inactive 的 `WM_PAINT`，选择后实际绘制为 active |
+| 关闭按钮按下，移出面板再释放 | 没有标签关闭或选择，输入正常释放 |
+| 按住缩略图时断连 | 没有误选或误关闭；清理后允许下一次连接 |
+| 五轮清理 | 五次租约取得／归还、五次 `detach_complete`；最终鼠标左键释放，自有属性为 0，样式恢复到 2097288（不含 NOACTIVATE） |
+
+最终只读核验见 [`guard-cleanup.json`](../artifacts/preview-activation-20261012/guard-cleanup.json)。fixture 在助手重启时也记录了真正的失焦绘制，已保留在完整日志中；上表按每次源端 `pointer_button` 时间区间核验，未删除这些事件。松开时仍可有代理激活消息，但这三次都在下一次 APP 绘制前恢复；不能据此保证任意第三方 APP 的同步非客户区绘制都不会闪动。Host 实际复验仍需用户确认。
+
+随后用新增 [`Test-PreviewActivation.ps1`](../experiments/shell-preview/Test-PreviewActivation.ps1) 再跑一遍同一实例，五项均通过，汇总见 [`replay-f58c965ef0bb45f39c7e44e14cf9c89c/report.json`](../artifacts/preview-activation-20261012/replay-f58c965ef0bb45f39c7e44e14cf9c89c/report.json)。脚本按本次测量尺寸校验输入坐标，分别保存每轮日志及原生清理检查，并支持离线重算。66 项 Rust 测试及两个实验的全部 target 严格 Clippy 通过。
+
+样式租约只用于专用 VM 中已关联的 Explorer 预览面板。它验证 HWND、PID、线程、会话和窗口类，并用自有公开 `SetPropW` cookie 区分 HWND 复用；只恢复自己添加的位，保留其他样式变化。异步 DESTROY 事件不凭裸 HWND 清理新实例。几何重新采集不结束租约，断连必须等待原生隐藏和清理完成才放行重连；错误显式记录，未新增运行时延迟计时器。强制杀进程无法保证 RAII 清理，这条实验路径尚不应当作已经具备崩溃恢复的正式公共库。
+
+### 初次整合与历史回归
 
 本轮把任务栏预览附着到 `research/` 中已有的 `anyremote-app-client` 主窗口，继续使用其 APP 视频、键盘、输入法、鼠标、窗口适配和原生边框。它仍是预研 Demo，不是正式产品客户端。**整合连接已收到 APP 画面，192 DPI、1600×1000 视口匹配，启动输入交接取得 ACK；随后用户实际试用仍看到点击时的 inactive，以及三个灰色加载中的缩略图，因此交互验收未通过。** 下文已通过的采集、点击和 Host 验收属于先前独立实验客户端，不能直接视为这次整合通过。
 
@@ -84,6 +105,8 @@ fixture 另有一个释放阶段的异步交接：隐藏标签代理收到激活
 | 192 | 1300×315 | 三个物理点仍只命中 InputSite，树和可用动作结果相同 | [`semantic-native192-points.json`](../artifacts/shell-preview-integrated-20261012/semantic-native192-points.json)、[`frame.json`](../artifacts/shell-preview-integrated-20261012/semantic-uia192-open/frame.json) |
 
 六次探针均正常结束，没有输入注入或 `SetFocus`。观察期间没有新增 fixture `WM_ACTIVATE` 事件，是因为这些检查只读，**不是语义点击已成功避免失焦**：没有发现能调用的缩略图动作，所以该替代方案在本轮环境中未能继续到动作验证。结果也不能扩大为其他 Windows 构建、权限上下文或所有 Shell 面板都不存在此类接口。
+
+后续代码复核还发现该版探针未保留 child/sibling 查询及 pattern 查询失败的 HRESULT，会把正常空节点和 provider 访问错误都表现为“未取得节点或动作”。因此上表只能证明当时客户端未取得这些接口，尚不能排除访问错误。继续验证须保留原始 HRESULT、空指针和 provider 信息，并区分普通 medium 与 UIAccess 调用上下文。
 
 ### 2026-10-12 本轮修正后的部署检查
 

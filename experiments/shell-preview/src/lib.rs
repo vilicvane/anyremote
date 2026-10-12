@@ -1,4 +1,6 @@
 #[cfg(feature = "source")]
+mod activation_guard;
+#[cfg(feature = "source")]
 mod app_window;
 pub mod client;
 mod hover_region;

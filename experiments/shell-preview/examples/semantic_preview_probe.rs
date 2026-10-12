@@ -3,6 +3,7 @@
 //! deadline belongs to this diagnostic; it is not a product input delay.
 #![windows_subsystem = "windows"]
 use std::{
+    ffi::c_void,
     fs,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -11,12 +12,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 use windows::Win32::{
     Foundation::*,
     System::{Com::*, Threading::*},
     UI::{Accessibility::*, HiDpi::*, WindowsAndMessaging::*},
 };
+use windows::core::{HRESULT, IUnknown, Interface};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Action {
@@ -135,26 +138,163 @@ impl Drop for Hook {
     }
 }
 
-fn describe(element: &IUIAutomationElement, path: &str) -> Result<Value> {
+fn hresult_value(result: HRESULT) -> Value {
+    json!({"signed":result.0, "hex":format!("0x{:08X}",result.0 as u32)})
+}
+
+fn interface_status(result: HRESULT, has_pointer: bool) -> &'static str {
+    if result.is_err() {
+        "error"
+    } else if has_pointer {
+        "value"
+    } else {
+        "empty"
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Navigation {
+    Parent,
+    FirstChild,
+    NextSibling,
+}
+
+fn navigate(
+    walker: &IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    path: &str,
+    direction: Navigation,
+) -> Result<Option<IUIAutomationElement>> {
+    let mut raw = std::ptr::null_mut::<c_void>();
+    // Use the ABI directly: generated interface-returning wrappers turn a
+    // successful null output into E_POINTER, losing the provider's HRESULT.
+    let result = unsafe {
+        let table = walker.vtable();
+        let call = match direction {
+            Navigation::Parent => table.GetParentElement,
+            Navigation::FirstChild => table.GetFirstChildElement,
+            Navigation::NextSibling => table.GetNextSiblingElement,
+        };
+        call(walker.as_raw(), element.as_raw(), &mut raw)
+    };
+    record(json!({
+        "event":"uia_navigation", "timestamp_us":timestamp_us(), "path":path,
+        "method":format!("{direction:?}"), "hresult":hresult_value(result),
+        "has_pointer":!raw.is_null(), "status":interface_status(result,!raw.is_null()),
+    }));
+    result
+        .ok()
+        .with_context(|| format!("UIA {direction:?} failed at {path}"))?;
+    Ok(if raw.is_null() {
+        None
+    } else {
+        // A successful UIA call transfers one reference to this typed output.
+        Some(unsafe { IUIAutomationElement::from_raw(raw) })
+    })
+}
+
+fn pattern(
+    element: &IUIAutomationElement,
+    path: &str,
+    id: UIA_PATTERN_ID,
+) -> (windows::core::Result<Option<IUnknown>>, Value) {
+    let mut raw = std::ptr::null_mut::<c_void>();
+    let result = unsafe { (element.vtable().GetCurrentPattern)(element.as_raw(), id, &mut raw) };
+    let detail = json!({
+        "pattern_id":id.0, "hresult":hresult_value(result),
+        "has_pointer":!raw.is_null(), "status":if result == HRESULT(UIA_E_NOTSUPPORTED as i32) {
+            "unsupported"
+        } else { interface_status(result,!raw.is_null()) },
+    });
+    record(json!({
+        "event":"uia_pattern", "timestamp_us":timestamp_us(), "path":path,
+        "result":detail,
+    }));
+    let object = result.ok().map(|()| {
+        if raw.is_null() {
+            None
+        } else {
+            // GetCurrentPattern returns an owned IUnknown on success.
+            Some(unsafe { IUnknown::from_raw(raw) })
+        }
+    });
+    (object, detail)
+}
+
+fn pattern_available(result: &windows::core::Result<Option<IUnknown>>) -> Value {
+    match result {
+        Ok(object) => json!(object.is_some()),
+        Err(error) if error.code() == HRESULT(UIA_E_NOTSUPPORTED as i32) => json!(false),
+        // Unknown/access/provider failures are not evidence of no pattern.
+        Err(_) => Value::Null,
+    }
+}
+
+fn property<T: Serialize>(
+    path: &str,
+    name: &str,
+    result: windows::core::Result<T>,
+    errors: &mut Map<String, Value>,
+) -> Value {
+    match result {
+        Ok(value) => json!(value),
+        Err(error) => {
+            let detail = json!({"hresult":hresult_value(error.code()),"message":error.to_string()});
+            errors.insert(name.to_owned(), detail.clone());
+            record(json!({
+                "event":"uia_property_error", "timestamp_us":timestamp_us(),
+                "path":path,"property":name,"error":detail,
+            }));
+            Value::Null
+        }
+    }
+}
+
+fn describe(element: &IUIAutomationElement, path: &str) -> Value {
+    let (invoke, invoke_detail) = pattern(element, path, UIA_InvokePatternId);
+    let (selection, selection_detail) = pattern(element, path, UIA_SelectionItemPatternId);
+    let (legacy, legacy_detail) = pattern(element, path, UIA_LegacyIAccessiblePatternId);
+    let mut errors = Map::new();
+    macro_rules! get {
+        ($name:literal, $result:expr) => {
+            property(path, $name, $result, &mut errors)
+        };
+    }
     unsafe {
-        let rect = element.CurrentBoundingRectangle()?;
-        Ok(json!({
-            "path":path, "name":element.CurrentName()?.to_string(),
-            "class":element.CurrentClassName()?.to_string(),
-            "automation_id":element.CurrentAutomationId()?.to_string(),
-            "control_type":element.CurrentControlType()?.0,
-            "pid":element.CurrentProcessId()?,
-            "hwnd":element.CurrentNativeWindowHandle()?.0 as usize,
-            "rect":[rect.left,rect.top,rect.right,rect.bottom],
-            "enabled":element.CurrentIsEnabled()?.as_bool(),
-            "offscreen":element.CurrentIsOffscreen()?.as_bool(),
-            "focusable":element.CurrentIsKeyboardFocusable()?.as_bool(),
-            "has_keyboard_focus":element.CurrentHasKeyboardFocus()?.as_bool(),
-            "invoke":element.GetCurrentPattern(UIA_InvokePatternId).is_ok(),
-            "selection_item":element.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok(),
-            "legacy_default":element.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                .ok().and_then(|p|p.CurrentDefaultAction().ok()).map(|text|text.to_string()),
-        }))
+        let legacy_default = match legacy {
+            Ok(Some(object)) => get!(
+                "legacy_default",
+                object
+                    .cast::<IUIAutomationLegacyIAccessiblePattern>()
+                    .and_then(|p| p.CurrentDefaultAction())
+                    .map(|text| text.to_string())
+            ),
+            _ => Value::Null,
+        };
+        let mut row = json!({
+            "path":path,
+            "name":get!("name", element.CurrentName().map(|text|text.to_string())),
+            "class":get!("class", element.CurrentClassName().map(|text|text.to_string())),
+            "automation_id":get!("automation_id", element.CurrentAutomationId().map(|text|text.to_string())),
+            "provider_description":get!("provider_description", element.CurrentProviderDescription().map(|text|text.to_string())),
+            "framework_id":get!("framework_id", element.CurrentFrameworkId().map(|text|text.to_string())),
+            "is_control_element":get!("is_control_element", element.CurrentIsControlElement().map(|value|value.as_bool())),
+            "is_content_element":get!("is_content_element", element.CurrentIsContentElement().map(|value|value.as_bool())),
+            "control_type":get!("control_type", element.CurrentControlType().map(|value|value.0)),
+            "pid":get!("pid", element.CurrentProcessId()),
+            "hwnd":get!("hwnd", element.CurrentNativeWindowHandle().map(|value|value.0 as usize)),
+            "rect":get!("rect", element.CurrentBoundingRectangle().map(|rect|[rect.left,rect.top,rect.right,rect.bottom])),
+            "enabled":get!("enabled", element.CurrentIsEnabled().map(|value|value.as_bool())),
+            "offscreen":get!("offscreen", element.CurrentIsOffscreen().map(|value|value.as_bool())),
+            "focusable":get!("focusable", element.CurrentIsKeyboardFocusable().map(|value|value.as_bool())),
+            "has_keyboard_focus":get!("has_keyboard_focus", element.CurrentHasKeyboardFocus().map(|value|value.as_bool())),
+            "invoke":pattern_available(&invoke), "selection_item":pattern_available(&selection),
+            "legacy_default":legacy_default,
+            "patterns":{"invoke":invoke_detail,"selection_item":selection_detail,"legacy":legacy_detail},
+        });
+        row["property_errors"] = Value::Object(errors);
+        record(json!({"event":"uia_element","timestamp_us":timestamp_us(),"element":row}));
+        row
     }
 }
 
@@ -169,12 +309,13 @@ fn walk(
         depth <= 16 && rows.len() < 1024,
         "UIA inventory bound exceeded"
     );
-    rows.push(describe(element, &path)?);
-    let mut child = unsafe { walker.GetFirstChildElement(element) };
+    rows.push(describe(element, &path));
+    let mut child = navigate(walker, element, &path, Navigation::FirstChild)?;
     let mut index = 0;
-    while let Ok(element) = child {
-        walk(&element, walker, format!("{path}.{index}"), depth + 1, rows)?;
-        child = unsafe { walker.GetNextSiblingElement(&element) };
+    while let Some(element) = child {
+        let child_path = format!("{path}.{index}");
+        walk(&element, walker, child_path.clone(), depth + 1, rows)?;
+        child = navigate(walker, &element, &child_path, Navigation::NextSibling)?;
         index += 1;
     }
     Ok(())
@@ -191,9 +332,11 @@ fn select_path(
     for part in steps {
         let index: usize = part.parse()?;
         ensure!(index < 1024, "path index outside inventory bound");
-        selected = unsafe { walker.GetFirstChildElement(&selected) }?;
+        selected = navigate(walker, &selected, path, Navigation::FirstChild)?
+            .context("selected path has no child")?;
         for _ in 0..index {
-            selected = unsafe { walker.GetNextSiblingElement(&selected) }?;
+            selected = navigate(walker, &selected, path, Navigation::NextSibling)?
+                .context("selected path has no next sibling")?;
         }
     }
     Ok(selected)
@@ -213,7 +356,13 @@ fn inspect_or_invoke(args: &Args) -> Result<Value> {
     let root = unsafe { automation.ElementFromHandle(hwnd(args.panel_window)) }?;
     let walker = unsafe { automation.RawViewWalker() }?;
     let mut rows = Vec::new();
-    walk(&root, &walker, "0".into(), 0, &mut rows)?;
+    let walked = walk(&root, &walker, "0".into(), 0, &mut rows);
+    // Keep partial inventory even if the provider fails during navigation.
+    fs::write(
+        args.out.with_extension("inventory.json"),
+        serde_json::to_vec_pretty(&rows)?,
+    )?;
+    walked?;
     let mut hit_test = Vec::new();
     if args.hit_test.len() == 2 {
         let mut hit = unsafe {
@@ -223,10 +372,11 @@ fn inspect_or_invoke(args: &Args) -> Result<Value> {
             })
         }?;
         for depth in 0..8 {
-            hit_test.push(describe(&hit, &format!("hit.parent.{depth}"))?);
-            match unsafe { walker.GetParentElement(&hit) } {
-                Ok(parent) => hit = parent,
-                Err(_) => break,
+            let path = format!("hit.parent.{depth}");
+            hit_test.push(describe(&hit, &path));
+            match navigate(&walker, &hit, &path, Navigation::Parent)? {
+                Some(parent) => hit = parent,
+                None => break,
             }
         }
     }
@@ -247,7 +397,7 @@ fn inspect_or_invoke(args: &Args) -> Result<Value> {
         .as_deref()
         .context("action requires --expected-name")?;
     let selected = select_path(&root, &walker, path)?;
-    let info = describe(&selected, path)?;
+    let info = describe(&selected, path);
     ensure!(
         info["name"].as_str() == Some(expected_name),
         "element changed: {info}"
@@ -425,4 +575,34 @@ fn main() -> Result<()> {
         let _ = fs::write(args.out.with_extension("error.txt"), format!("{error:#}"));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_com_outputs_preserve_failure_vs_end_of_tree() {
+        assert_eq!(interface_status(S_OK, false), "empty");
+        assert_eq!(interface_status(S_FALSE, false), "empty");
+        assert_eq!(interface_status(S_OK, true), "value");
+        assert_eq!(interface_status(S_FALSE, true), "value");
+        assert_eq!(interface_status(E_ACCESSDENIED, false), "error");
+        assert_eq!(interface_status(E_FAIL, true), "error");
+    }
+
+    #[test]
+    fn access_failure_is_not_reported_as_unsupported_pattern() {
+        assert_eq!(pattern_available(&Ok(None)), json!(false));
+        assert_eq!(
+            pattern_available(&Err(windows::core::Error::from_hresult(HRESULT(
+                UIA_E_NOTSUPPORTED as i32
+            )))),
+            json!(false)
+        );
+        assert_eq!(
+            pattern_available(&Err(windows::core::Error::from_hresult(E_ACCESSDENIED))),
+            Value::Null
+        );
+    }
 }

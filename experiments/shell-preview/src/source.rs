@@ -1,4 +1,5 @@
 //! A bounded, event-driven adapter for one real Explorer thumbnail flyout.
+use crate::activation_guard::{PanelActivationLease, PanelLifetime};
 use crate::app_window::{AppMode, AppWindow};
 use crate::{Command, Surface, Update};
 use anyhow::{Context, Result, ensure};
@@ -767,6 +768,7 @@ struct State {
     requested: bool,
     explorer: u32,
     panel: Option<HWND>,
+    activation: Option<PanelActivationLease>,
     capture: Option<Capture>,
     monitor_rect: Option<RECT>,
     window_rect: Option<[i32; 4]>,
@@ -787,7 +789,43 @@ struct State {
     dpi_restore_pending: bool,
 }
 impl State {
-    fn record(&mut self, value: serde_json::Value) {
+    fn release_hidden_activation(&mut self) -> Result<bool> {
+        let Some(lease) = &mut self.activation else {
+            return Ok(true);
+        };
+        match lease.lifetime()? {
+            PanelLifetime::Visible => return Ok(false),
+            PanelLifetime::Hidden => lease.close("native_hide")?,
+            PanelLifetime::Gone => lease.destroyed(),
+        }
+        self.activation = None;
+        Ok(true)
+    }
+
+    fn lease_activation(&mut self, hwnd: HWND) -> Result<()> {
+        self.release_hidden_activation()?;
+        if let Some(lease) = &self.activation {
+            ensure!(
+                lease.hwnd() == hwnd,
+                "previous native preview is still visible"
+            );
+            return lease.validate();
+        }
+        self.activation = Some(PanelActivationLease::acquire(
+            hwnd,
+            self.explorer,
+            self.log.try_clone()?,
+        )?);
+        Ok(())
+    }
+
+    fn record(&mut self, mut value: serde_json::Value) {
+        value["timestamp_us"] = json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| elapsed.as_micros())
+        );
         let _ = writeln!(self.log, "{value}");
     }
     fn send(&mut self, message: impl Into<String>) {
@@ -1104,6 +1142,7 @@ impl State {
             self.send("Inspecting XAML preview transparency; no desktop surface published");
             return Ok(());
         }
+        self.lease_activation(hwnd)?;
         self.update.surface = Some(Surface {
             generation: self.generation,
             hwnd: hwnd.0 as u64,
@@ -1213,6 +1252,10 @@ impl State {
             "preview moved before input"
         );
         ensure!(self.update.width > 0, "preview has no current frame");
+        self.activation
+            .as_ref()
+            .context("preview activation lease unavailable")?
+            .validate()?;
         let inside =
             x >= 0 && y >= 0 && x < self.update.width as i32 && y < self.update.height as i32;
         // A captured drag retains screen-coordinate semantics outside the
@@ -1273,7 +1316,8 @@ impl State {
     }
     /// Restore all resources owned by this connection. An accepted display
     /// request remains pending until Explorer reports the original actual DPI.
-    /// `false` waits for an existing native wake; it never repeats the IOCTL.
+    /// The activation lease also waits for the native preview to hide. `false`
+    /// waits for an existing native wake; it never repeats the IOCTL.
     fn restore_session(&mut self, reason: &str) -> Result<bool> {
         if self.restoration_complete {
             return Ok(true);
@@ -1289,6 +1333,7 @@ impl State {
         } else {
             Ok(())
         };
+        let activation = self.release_hidden_activation();
         let app = self.app.as_mut().map_or(Ok(()), AppWindow::restore);
         // Attempt every independent cleanup even if releasing one input fails.
         let dpi = if self.options.remote_display
@@ -1320,11 +1365,15 @@ impl State {
             ("preview", preview.as_ref().err()),
             ("app", app.as_ref().err()),
             ("dpi", dpi.as_ref().err()),
+            ("activation", activation.as_ref().err()),
         ]
         .into_iter()
         .filter_map(|(stage, error)| error.map(|error| format!("{stage}: {error:#}")))
         .collect();
-        self.restoration_complete = errors.is_empty() && !self.pressed && !self.dpi_restore_pending;
+        self.restoration_complete = errors.is_empty()
+            && !self.pressed
+            && !self.dpi_restore_pending
+            && matches!(activation, Ok(true));
         self.record(json!({
             "event":"session_restore", "reason":reason,
             "preview_restored":preview.is_ok() && !self.pressed,
@@ -1333,6 +1382,7 @@ impl State {
             "dpi_restore_skipped":self.display_lost || self.options.external_app,
             "dpi_owned":!self.options.external_app,
             "dpi_pending":self.dpi_restore_pending, "actual_dpi":actual_dpi,
+            "activation_pending":self.activation.is_some(),
             "initial_dpi":self.initial_dpi, "complete":self.restoration_complete,
             "errors":errors,
         }));
@@ -1359,14 +1409,15 @@ impl State {
         Ok(true)
     }
 
-    /// `Some(false)` means wait for DPI application; `None` means an error
+    /// `Some(false)` waits for DPI application or native preview hide; `None` means an error
     /// needs another explicit stop signal rather than an automatic retry loop.
     fn shutdown_step(&mut self) -> Option<bool> {
         match self.finish_shutdown() {
             Ok(true) => Some(true),
             Ok(false) => {
                 self.record(
-                    json!({"event":"shutdown_pending","dpi_pending":self.dpi_restore_pending}),
+                    json!({"event":"shutdown_pending","dpi_pending":self.dpi_restore_pending,
+                        "activation_pending":self.activation.is_some()}),
                 );
                 let _ = self.log.flush();
                 Some(false)
@@ -1463,6 +1514,7 @@ impl State {
                 native[0] + bounds[2],
                 native[1] + bounds[3],
             ];
+            self.lease_activation(self.panel.context("validated preview has no HWND")?)?;
             self.associated_islands
                 .insert(self.panel.unwrap().0 as usize);
             if self
@@ -1655,6 +1707,7 @@ pub fn run(
         requested: false,
         explorer: 0,
         panel: None,
+        activation: None,
         capture: None,
         monitor_rect: None,
         window_rect: None,
@@ -1756,6 +1809,11 @@ pub fn run(
             }
         }
         let pending = std::mem::take(&mut *shared.pending.lock().unwrap());
+        // Queued WinEvents contain only a HWND and may describe an older
+        // lifetime. The lease's identity and cookie decide whether it ended.
+        if let Err(error) = state.release_hidden_activation() {
+            state.record(json!({"event":"activation_cleanup_error","error":format!("{error:#}")}));
+        }
         if pending.display_changed || pending.detached || !pending.commands.is_empty() {
             state.check_display_session();
         }
