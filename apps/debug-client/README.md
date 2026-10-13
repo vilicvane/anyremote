@@ -58,7 +58,7 @@ are excluded from ordinary pointer positioning. Releasing a button outside the
 video still releases the corresponding owned remote button.
 If an owned UP is blocked behind motion or another DOWN while activation is
 still pending, the gesture is cancelled and owned input is released immediately.
-An activation denial carries fresh geometry before its error; the click waits
+An activation result carries its own fresh geometry; the click waits
 for a new picture carrying that revision instead of reusing its pre-focus map.
 
 Wait for `connected` and the server `Welcome` event before sending requests.
@@ -82,8 +82,9 @@ also include their internal `wire_id`.
 | `{"id":11,"cmd":"reconnect"}` | Reconnect after `disconnected`; reattach the previous ID only in the same host session. |
 | `{"id":12,"cmd":"quit"}` | Close connection/window and terminate. In `--stdio` mode, EOF also terminates. |
 
-After `focus`, wait for the automatic reset's `InputAck` with
-`state.synchronized=true` before sending input. `resize`, foreground loss or
+After a `focus` result with `Activation.outcome="Foreground"`, wait for the
+automatic reset's accepted `InputResult` with
+`state.keyboard.synchronized=true` before sending input. `resize`, foreground loss or
 native input failure can invalidate that epoch; use `inputreset` or `focus` to
 recover. A different server `session_id` emits `session_changed` and requires a
 new `list`/`attach`. The client never attaches an old numeric ID to a new host
@@ -150,8 +151,16 @@ compressed picture/raw alpha bytes and queue counters. They are emitted on the
 first presented frame, IDRs, and each 60th presentation. `state` provides current
 metadata on demand. There are no recurring diagnostic/presentation timers.
 
+`ClientCore` is platform-neutral and owns connection/attachment identity,
+request correlation, switching and protocol transitions. Its effects are applied
+by the native adapter. `InputState` owns the keyboard sender, explicit activation
+handshake and bounded pointer intent; host ownership is reported by protocol
+results rather than duplicated in the UI. `VideoView` owns decoding, presentation,
+the displayed image/mapping pair, recovery and pixel samples. These are private
+application modules, keeping the reusable public crates independent of this UI.
+
 The native thread owns the decoder, swapchain and Win32 pump; a separate Tokio
-worker owns QUIC. Commands and events each have 128 queue slots, requests and
+worker owns QUIC and receives an injected wake callback. Commands and events each have 128 queue slots, requests and
 keyboard intent are capped at 256, and encoded video has three slots. Video
 overflow discards its prediction chain and requests IDR; it never resumes a P
 picture after dropping its reference. Input queue failure retires the
@@ -165,8 +174,8 @@ cargo clippy -p anyremote-debug-client --all-targets -- -D warnings -D clippy::u
 ```
 
 Tests cover command/raw metadata validation, physical pixel-center mapping,
-client-region clipping and prediction-chain recovery after bounded-queue
-overflow. The root debug-session script uses `--stdio` in the dedicated VM,
+client-region clipping, protocol/state transitions and prediction-chain recovery
+after bounded-queue overflow. The root debug-session script uses `--stdio` in the dedicated VM,
 checks protocol input and compositor pixels, and posts PID-guarded mouse messages
 to the owned video child to exercise its WndProc, focus, activation, and release
 paths. Those posted-message checks do not claim system `SendInput` coverage;

@@ -1,24 +1,23 @@
+use crate::{
+    attachment::ActiveAttachment,
+    encoder_worker::EncoderWorker,
+    fixture::Fixture,
+    native,
+    window_stream::{WindowStream, geometry},
+};
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
-    Attachment, Button, Command, ControlRequest, ErrorCode, Geometry, InputCommand, InputRequest,
-    KeyboardState, LeaseState, ServerEvent, SessionState, WindowInfo,
-    media::{VideoFrame, VideoHeader},
+    ActivationOutcome, CleanupResult, Command, ControlRequest, ErrorCode, Failure, InputCommand,
+    InputOutcome, InputRequest, LeaseState, RetirementReason, ServerEvent, SessionState,
+    WindowInfo, media::VideoFrame,
 };
-use anyremote_windows_capture::{
-    Capture, Frame as CaptureFrame, Options as CaptureOptions, Target,
-};
-use anyremote_windows_control::{
-    ClientPoint, InputController, TrackedWindow, WindowSnapshot, WindowTracker,
-};
-use anyremote_windows_graphics::{Device, DevicePolicy, Image};
-use anyremote_windows_video::{
-    AlphaPlane, Cancellation, Encoder, EncoderBackend, EncoderOptions, FrameTiming,
-    StreamDescription, Wait,
-};
+use anyremote_windows_control::{InputController, TrackedWindow, WindowSnapshot, WindowTracker};
+use anyremote_windows_graphics::{Device, DevicePolicy};
+use anyremote_windows_video::Cancellation;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot};
 use windows::Win32::{
@@ -27,15 +26,16 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-use crate::{fixture::Fixture, native};
-
 const WAKE: u32 = WM_APP + 41;
-const MAP_HISTORY: usize = 64;
 
+pub(crate) enum Outbound {
+    Control(ServerEvent),
+    Input(ServerEvent),
+}
 pub(crate) enum Message {
     Connect {
         peer: String,
-        events: mpsc::Sender<ServerEvent>,
+        events: mpsc::Sender<Outbound>,
         media: mpsc::Sender<VideoFrame>,
         cancellation: Cancellation,
         result: oneshot::Sender<u64>,
@@ -84,52 +84,19 @@ pub(crate) struct Settings {
 }
 
 struct Client {
-    events: mpsc::Sender<ServerEvent>,
+    events: mpsc::Sender<Outbound>,
     media: mpsc::Sender<VideoFrame>,
     cancellation: Cancellation,
 }
-#[derive(Clone)]
-struct Mapping {
-    id: u64,
-    snapshot: WindowSnapshot,
-    origin: [i32; 2],
-}
-struct RawFrame {
-    image: Image,
-    captured: i64,
-    snapshot: WindowSnapshot,
-    origin: [i32; 2],
-}
-struct CandidateFrame {
-    frame: CaptureFrame,
-    snapshot: WindowSnapshot,
-}
-struct Active {
-    identity: Attachment,
-    target: TrackedWindow,
-    capture: Capture,
-    input: InputController,
-    encoder: Option<Encoder>,
-    generation: u64,
-    sequence_time: i64,
-    next_mapping: u64,
-    mappings: VecDeque<Mapping>,
-    raw: Option<RawFrame>,
-    candidate: Option<CandidateFrame>,
-    dirty: bool,
-    in_flight: bool,
-    force_keyframe: bool,
-    previous: WindowSnapshot,
-}
-
 struct Runtime {
     tracker: WindowTracker,
     targets: HashMap<u64, TrackedWindow>,
     clients: HashMap<u64, Client>,
     state: SessionState,
-    active: Option<Active>,
+    active: Option<ActiveAttachment>,
     device: Arc<Device>,
-    software: bool,
+    worker: EncoderWorker,
+    worker_error: Option<Failure>,
     diagnostics: bool,
     thread_id: u32,
     failed_clients: Vec<u64>,
@@ -137,19 +104,38 @@ struct Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        if self.diagnostics {
+            native::trace("runtime_drop_begin", None);
+        }
         for client in self.clients.values() {
             let _ = client.cancellation.cancel();
         }
-        if let Some(mut active) = self.active.take() {
-            if let Err(error) = active.input.release_all() {
-                eprintln!("native input cleanup during runtime teardown: {error}");
+        if let Some(active) = self.active.take() {
+            match active.retire(&mut self.state) {
+                Ok(CleanupResult::Complete) => {}
+                Ok(CleanupResult::Pending { error }) => {
+                    eprintln!(
+                        "native cleanup pending during attachment teardown: {}",
+                        error.message
+                    );
+                }
+                Err(error) => eprintln!("attachment teardown: {error:#}"),
             }
-            // Drop the controller while its tracker and desktop observation are still live.
-            drop(active);
+        }
+        // Native input is released above before joining the encoder. Driver calls
+        // are not forcibly interrupted by their cooperative timeout.
+        if self.diagnostics {
+            native::trace("encoder_shutdown_begin", None);
+        }
+        if let Err(error) = self.worker.shutdown() {
+            eprintln!("encoder teardown: {error:#}");
+        }
+        if self.diagnostics {
+            native::trace("encoder_shutdown_end", None);
+            native::trace("runtime_drop_end", None);
         }
     }
 }
-
 pub(crate) fn run(
     settings: Settings,
     ready: std::sync::mpsc::SyncSender<Result<Bridge>>,
@@ -195,8 +181,15 @@ pub(crate) fn run(
             clients: HashMap::new(),
             state: SessionState::new(session_id)?,
             active: None,
-            device,
-            software: settings.software,
+            device: device.clone(),
+            worker: EncoderWorker::new(
+                device.clone(),
+                settings.software,
+                thread_id,
+                WAKE,
+                settings.fixture,
+            )?,
+            worker_error: None,
             diagnostics: settings.fixture,
             thread_id,
             failed_clients: Vec::new(),
@@ -276,6 +269,9 @@ pub(crate) fn run(
             return Err(windows::core::Error::from_thread().into());
         }
     }
+    if runtime.diagnostics {
+        native::trace("native_loop_stopped", None);
+    }
     let connections: Vec<_> = runtime.clients.keys().copied().collect();
     for connection in connections {
         runtime.disconnect(connection);
@@ -285,7 +281,7 @@ pub(crate) fn run(
 }
 
 impl Runtime {
-    fn emit(&mut self, connection: u64, event: ServerEvent) {
+    fn emit(&mut self, connection: u64, event: Outbound) {
         if let Some(client) = self.clients.get(&connection)
             && client.events.try_send(event).is_err()
         {
@@ -293,29 +289,29 @@ impl Runtime {
             self.failed_clients.push(connection);
         }
     }
+    fn control_event(&mut self, connection: u64, event: ServerEvent) {
+        self.emit(connection, Outbound::Control(event));
+    }
+    fn input_event(&mut self, connection: u64, event: ServerEvent) {
+        self.emit(connection, Outbound::Input(event));
+    }
     fn broadcast(&mut self, event: ServerEvent) {
-        for id in self.clients.keys().copied().collect::<Vec<_>>() {
-            self.emit(id, event.clone());
+        for connection in self.clients.keys().copied().collect::<Vec<_>>() {
+            self.control_event(connection, event.clone());
         }
     }
-    fn error(
-        &mut self,
-        connection: u64,
-        request: Option<u64>,
-        attachment: Option<u64>,
-        code: ErrorCode,
-        error: impl std::fmt::Display,
-    ) {
-        self.emit(
-            connection,
-            ServerEvent::Error {
-                request_id: request,
-                attachment,
-                code,
-                message: error.to_string(),
-            },
-        );
+    fn lease_changed(&mut self) {
+        self.broadcast(ServerEvent::Lease {
+            lease: self.state.snapshot().lease,
+        });
     }
+    fn failure(code: ErrorCode, error: impl std::fmt::Display) -> Failure {
+        Failure {
+            code,
+            message: error.to_string(),
+        }
+    }
+
     fn message(&mut self, message: Message) {
         match message {
             Message::Connect {
@@ -334,7 +330,7 @@ impl Runtime {
                             cancellation,
                         },
                     );
-                    self.emit(
+                    self.control_event(
                         connection,
                         ServerEvent::Welcome {
                             version: anyremote_session::PROTOCOL_VERSION,
@@ -355,32 +351,20 @@ impl Runtime {
                 request,
             } => {
                 if let Err(error) = self.control(connection, &request) {
-                    self.error(
+                    self.control_event(
                         connection,
-                        Some(request.id),
-                        None,
-                        control_error_code(&error),
-                        error,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(control_error_code(&error), error),
+                        },
                     );
                 }
             }
             Message::Input {
                 connection,
                 request,
-            } => {
-                if let Err(error) = self.input(connection, &request) {
-                    self.error(
-                        connection,
-                        Some(request.id),
-                        Some(request.attachment),
-                        ErrorCode::InputRejected,
-                        error,
-                    );
-                    // The error terminates this request. State is a separate push,
-                    // so the client cannot consume a success before the rejection.
-                    self.input_state(connection, request.attachment, 0, None);
-                }
-            }
+            } => self.input(connection, &request),
             Message::Disconnect { connection } => self.disconnect(connection),
             Message::MediaSent {
                 connection,
@@ -391,16 +375,13 @@ impl Runtime {
                     && active.identity.connection_id == connection
                     && active.identity.id == attachment
                 {
-                    active.in_flight = false;
-                    if !delivered {
-                        active.force_keyframe = true;
-                        active.dirty = true;
-                    }
+                    active.stream.sent(delivered);
                 }
             }
             Message::Stop => {}
         }
     }
+
     fn info(target: &TrackedWindow, snapshot: &WindowSnapshot) -> Result<WindowInfo> {
         Ok(WindowInfo {
             window_id: target.id().value(),
@@ -413,6 +394,7 @@ impl Runtime {
             foreground: snapshot.foreground,
         })
     }
+
     fn control(&mut self, connection: u64, request: &ControlRequest) -> Result<()> {
         request.validate()?;
         ensure!(
@@ -431,7 +413,7 @@ impl Runtime {
                             .and_then(|s| Self::info(target, &s).ok())
                     })
                     .collect();
-                self.emit(
+                self.control_event(
                     connection,
                     ServerEvent::Windows {
                         request_id: request.id,
@@ -439,7 +421,7 @@ impl Runtime {
                     },
                 );
             }
-            Command::Status => self.emit(
+            Command::Status => self.control_event(
                 connection,
                 ServerEvent::Status {
                     request_id: request.id,
@@ -448,12 +430,17 @@ impl Runtime {
             ),
             Command::Attach { window_id } => {
                 ensure!(
+                    self.worker_error.is_none(),
+                    "encoder worker is unavailable; restart the host"
+                );
+                ensure!(
                     self.active.is_none(),
                     "detach the current attachment before selecting another window"
                 );
                 if let LeaseState::Releasing { attachment } = self.state.snapshot().lease {
                     InputController::recover_pending()?;
                     self.state.confirm_released(attachment)?;
+                    self.lease_changed();
                 }
                 let target = self
                     .targets
@@ -463,35 +450,29 @@ impl Runtime {
                 let snapshot = target.snapshot()?;
                 let window = Self::info(&target, &snapshot)?;
                 let input = InputController::new(target.clone())?;
-                let thread_id = self.thread_id;
-                let capture = Capture::start_with_device(
-                    self.device.clone(),
-                    Target::Window(target.hwnd()),
-                    CaptureOptions {
-                        max_fps: 30,
-                        ..Default::default()
-                    },
-                    move || native::wake_thread(thread_id, WAKE),
-                )?;
                 let identity = self.state.attach(connection, window_id)?;
-                self.active = Some(Active {
+                let stream = match WindowStream::new(
+                    identity.clone(),
+                    &target,
+                    self.device.clone(),
+                    self.thread_id,
+                    WAKE,
+                    self.diagnostics,
+                ) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        self.state.detach(connection, identity.id)?;
+                        return Err(error);
+                    }
+                };
+                self.active = Some(ActiveAttachment {
                     identity: identity.clone(),
                     target,
-                    capture,
                     input,
-                    encoder: None,
-                    generation: 1,
-                    sequence_time: 0,
-                    next_mapping: 1,
-                    mappings: VecDeque::new(),
-                    raw: None,
-                    candidate: None,
-                    dirty: false,
-                    in_flight: false,
-                    force_keyframe: true,
+                    stream,
                     previous: snapshot,
                 });
-                self.emit(
+                self.control_event(
                     connection,
                     ServerEvent::Attached {
                         request_id: request.id,
@@ -501,20 +482,24 @@ impl Runtime {
                 );
             }
             Command::Detach { attachment } => {
-                self.state.attachment(connection, attachment)?;
-                self.detach(connection, attachment, request.id)?;
+                let cleanup = self.retire(connection, attachment)?;
+                self.control_event(
+                    connection,
+                    ServerEvent::Detached {
+                        request_id: request.id,
+                        attachment,
+                        cleanup,
+                    },
+                );
+                self.lease_changed();
             }
             Command::Activate { attachment } => {
                 self.state.attachment(connection, attachment)?;
-                let activation = native::activate(
-                    &self
-                        .active
-                        .as_ref()
-                        .context("attachment is no longer active")?
-                        .target,
-                    connection,
-                    request.id,
-                );
+                let active = self
+                    .active
+                    .as_ref()
+                    .context("attachment is no longer active")?;
+                let activation = native::activate(&active.target, connection, request.id.get());
                 if let Err(error) = &activation
                     && !matches!(
                         error.downcast_ref::<anyremote_windows_control::Error>(),
@@ -523,33 +508,31 @@ impl Runtime {
                 {
                     return activation;
                 }
-                let snapshot = self
-                    .active
-                    .as_ref()
-                    .expect("activation retained attachment")
-                    .target
-                    .snapshot()?;
-                let foreground = snapshot.foreground;
-                // These events share the ordered control stream. A client must
-                // know the resulting geometry before Active permits its reset
-                // or NotForeground permits a real-click bootstrap. Even a
-                // refused activation can invalidate the last presented mapping.
+                let snapshot = active.target.snapshot()?;
+                let window = Self::info(&active.target, &snapshot)?;
+                let outcome = if snapshot.foreground {
+                    ActivationOutcome::Foreground
+                } else {
+                    ActivationOutcome::NotForeground
+                };
                 self.apply_snapshot(snapshot)?;
-                activation?;
-                if !foreground {
-                    return Err(anyremote_windows_control::Error::NotForeground.into());
-                }
-                self.emit(
+                self.control_event(
                     connection,
-                    ServerEvent::Active {
+                    ServerEvent::Activation {
                         request_id: request.id,
                         attachment,
+                        outcome,
+                        window,
                     },
                 );
             }
             Command::Resize { attachment, size } => {
                 self.state.attachment(connection, attachment)?;
-                self.release_view(0)?;
+                let cleanup = self.release_view();
+                ensure!(
+                    matches!(cleanup, CleanupResult::Complete),
+                    "native input cleanup remains pending: {cleanup:?}"
+                );
                 native::resize(
                     &self
                         .active
@@ -558,7 +541,7 @@ impl Runtime {
                         .target,
                     size,
                 )?;
-                self.emit(
+                self.control_event(
                     connection,
                     ServerEvent::Resized {
                         request_id: request.id,
@@ -569,13 +552,12 @@ impl Runtime {
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;
-                let active = self
-                    .active
+                self.active
                     .as_mut()
-                    .context("attachment is no longer active")?;
-                active.force_keyframe = true;
-                active.dirty = true;
-                self.emit(
+                    .context("attachment is no longer active")?
+                    .stream
+                    .request_keyframe();
+                self.control_event(
                     connection,
                     ServerEvent::KeyframeRequested {
                         request_id: request.id,
@@ -586,129 +568,131 @@ impl Runtime {
         }
         Ok(())
     }
-    fn release_view(&mut self, request_id: u64) -> Result<()> {
+
+    /// All non-retiring cleanup (focus loss, resize and explicit release) uses
+    /// the same lease transition and publishes its actual post-cleanup state.
+    fn release_view(&mut self) -> CleanupResult {
         let Some(active) = &mut self.active else {
-            return Ok(());
+            return CleanupResult::Complete;
         };
         let attachment = active.identity.id;
         let connection = active.identity.connection_id;
-        let held = matches!(self.state.snapshot().lease,LeaseState::Held{attachment:id}|LeaseState::Releasing{attachment:id} if id==attachment);
-        if held {
-            self.state.begin_release(attachment)?;
-        }
-        active.input.release_all()?;
-        let state = keyboard_state(active.input.keyboard_state());
-        if held {
-            self.state.confirm_released(attachment)?;
-        }
-        self.emit(
+        let cleanup = active.release(&mut self.state);
+        let state = active.input_snapshot();
+        self.input_event(
             connection,
-            ServerEvent::InputAck {
-                request_id,
+            ServerEvent::InputState {
                 attachment,
-                sequence: None,
                 state,
-                buttons: Vec::new(),
+                cleanup: Some(cleanup.clone()),
             },
         );
-        self.broadcast(ServerEvent::Lease {
-            lease: self.state.snapshot().lease,
-        });
-        Ok(())
+        self.lease_changed();
+        cleanup
     }
-    fn detach(&mut self, connection: u64, attachment: u64, request_id: u64) -> Result<()> {
+
+    fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
+        self.state.attachment(connection, attachment)?;
         ensure!(
-            self.active.as_ref().is_some_and(|active| {
-                active.identity.id == attachment && active.identity.connection_id == connection
-            }),
+            self.active.as_ref().is_some_and(
+                |a| a.identity.id == attachment && a.identity.connection_id == connection
+            ),
             "attachment is no longer active"
         );
-        let release = self.state.detach(connection, attachment)?;
-        let mut active = self.active.take().expect("attachment checked");
-        let cleanup = active.input.release_all();
-        drop(active);
-        let outcome = cleanup.map_err(anyhow::Error::from).and_then(|()| {
-            if release {
-                self.state.confirm_released(attachment)?;
-            }
-            Ok(())
-        });
-        // Logical retirement is final even when native releases remain pending.
-        // A failed request gets an asynchronous retirement plus its own error.
-        self.emit(
-            connection,
-            ServerEvent::Detached {
-                request_id: if outcome.is_ok() { request_id } else { 0 },
-                attachment,
-            },
-        );
-        self.broadcast(ServerEvent::Lease {
-            lease: self.state.snapshot().lease,
-        });
-        outcome
+        let result = self
+            .active
+            .take()
+            .expect("attachment checked")
+            .retire(&mut self.state);
+        if self.diagnostics {
+            native::trace("attachment_drop_end", Some(attachment));
+        }
+        result
     }
+
+    fn retire_unsolicited(&mut self, reason: RetirementReason) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let (connection, attachment) = (active.identity.connection_id, active.identity.id);
+        match self.retire(connection, attachment) {
+            Ok(cleanup) => self.control_event(
+                connection,
+                ServerEvent::AttachmentRetired {
+                    attachment,
+                    reason,
+                    cleanup,
+                },
+            ),
+            Err(error) => self.control_event(
+                connection,
+                ServerEvent::Fault {
+                    attachment: Some(attachment),
+                    error: Self::failure(ErrorCode::Platform, error),
+                },
+            ),
+        }
+        self.lease_changed();
+    }
+
     fn disconnect(&mut self, connection: u64) {
         if let Some(client) = self.clients.remove(&connection) {
             let _ = client.cancellation.cancel();
         }
-        let release = self.state.disconnect(connection);
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.identity.connection_id == connection)
+        if let Some(active) = &self.active
+            && active.identity.connection_id == connection
         {
-            let mut active = self.active.take().expect("active connection checked");
-            let cleanup = active.input.release_all();
-            drop(active);
-            match cleanup {
-                Ok(()) => {
-                    if let Some(attachment) = release {
-                        let _ = self.state.confirm_released(attachment);
-                    }
-                }
-                Err(error) => eprintln!(
+            let attachment = active.identity.id;
+            match self.retire(connection, attachment) {
+                Ok(CleanupResult::Complete) => {}
+                cleanup => eprintln!(
                     "{}",
-                    serde_json::json!({"event":"cleanup_pending","connection_id":connection,"error":error.to_string()})
+                    serde_json::json!({"event":"cleanup_pending","connection_id":connection,"result":format!("{cleanup:?}")})
                 ),
             }
         }
-        self.broadcast(ServerEvent::Lease {
-            lease: self.state.snapshot().lease,
-        });
+        self.state.disconnect(connection);
+        self.lease_changed();
         eprintln!(
             "{}",
             serde_json::json!({"event":"disconnected","connection_id":connection,"lease":self.state.snapshot().lease})
         );
     }
-    fn input(&mut self, connection: u64, request: &InputRequest) -> Result<()> {
-        request.validate()?;
-        self.state.attachment(connection, request.attachment)?;
-        ensure!(
-            self.active
-                .as_ref()
-                .is_some_and(|a| a.identity.id == request.attachment),
-            "attachment is not active"
-        );
-        if matches!(request.command, InputCommand::Release) {
-            self.release_view(request.id)?;
-            return Ok(());
-        }
-        let resetting = matches!(&request.command,InputCommand::Keyboard {events,..} if matches!(events.as_slice(),[anyremote_session::KeyboardEvent::KeyboardReset {..}]))
-            || matches!(request.command, InputCommand::BeginClick { .. });
-        if resetting {
-            self.state.claim_control(connection, request.attachment)?;
-        } else {
-            self.state.require_control(connection, request.attachment)?;
-        }
-        let active = self.active.as_mut().expect("attachment checked");
+
+    fn input(&mut self, connection: u64, request: &InputRequest) {
+        let mut cleanup = None;
         let result = (|| -> Result<Option<u64>> {
+            request.validate()?;
+            self.state.attachment(connection, request.attachment)?;
+            ensure!(
+                self.active
+                    .as_ref()
+                    .is_some_and(|a| a.identity.id == request.attachment
+                        && a.identity.connection_id == connection),
+                "attachment is not active"
+            );
+            if matches!(request.command, InputCommand::Release) {
+                let outcome = self
+                    .active
+                    .as_mut()
+                    .expect("attachment checked")
+                    .release(&mut self.state);
+                let complete = matches!(outcome, CleanupResult::Complete);
+                cleanup = Some(outcome);
+                ensure!(complete, "native input cleanup remains pending");
+                return Ok(None);
+            }
+            let resetting = matches!(&request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
+                || matches!(request.command, InputCommand::BeginClick { .. });
+            if resetting {
+                self.state.claim_control(connection, request.attachment)?;
+            } else {
+                self.state.require_control(connection, request.attachment)?;
+            }
+            let active = self.active.as_mut().expect("attachment checked");
             match &request.command {
                 InputCommand::Keyboard { sequence, events } => {
-                    let events = events
-                        .iter()
-                        .cloned()
-                        .map(keyboard_event)
-                        .collect::<Vec<_>>();
+                    let events = events.iter().cloned().map(Into::into).collect::<Vec<_>>();
                     active.input.keyboard(*sequence, &events)?;
                     Ok(Some(*sequence))
                 }
@@ -719,13 +703,13 @@ impl Runtime {
                     point,
                     button,
                 } => {
-                    let (snapshot, point) = pointer(active, *mapping_id, *point, false)?;
+                    let (snapshot, point) = active.pointer(*mapping_id, *point, false)?;
                     active.input.begin_click(
                         *sequence,
                         *epoch,
                         &snapshot,
                         point,
-                        native_button(*button),
+                        (*button).into(),
                     )?;
                     Ok(Some(*sequence))
                 }
@@ -734,7 +718,7 @@ impl Runtime {
                     mapping_id,
                     point,
                 } => {
-                    let (snapshot, point) = pointer(active, *mapping_id, *point, false)?;
+                    let (snapshot, point) = active.pointer(*mapping_id, *point, false)?;
                     active.input.move_pointer(*epoch, &snapshot, point)?;
                     Ok(None)
                 }
@@ -745,10 +729,10 @@ impl Runtime {
                     button,
                     down,
                 } => {
-                    let (snapshot, point) = pointer(active, *mapping_id, *point, !down)?;
+                    let (snapshot, point) = active.pointer(*mapping_id, *point, !down)?;
                     active
                         .input
-                        .button(*epoch, &snapshot, point, native_button(*button), *down)?;
+                        .button(*epoch, &snapshot, point, (*button).into(), *down)?;
                     Ok(None)
                 }
                 InputCommand::Wheel {
@@ -758,7 +742,7 @@ impl Runtime {
                     delta,
                     horizontal,
                 } => {
-                    let (snapshot, point) = pointer(active, *mapping_id, *point, false)?;
+                    let (snapshot, point) = active.pointer(*mapping_id, *point, false)?;
                     active
                         .input
                         .wheel(*epoch, &snapshot, point, *delta, *horizontal)?;
@@ -767,55 +751,38 @@ impl Runtime {
                 InputCommand::Release => unreachable!(),
             }
         })();
-        if result.is_err() && !active.input.keyboard_state().synchronized {
-            self.state.begin_release(request.attachment)?;
-            if active.input.release_all().is_ok() {
-                self.state.confirm_released(request.attachment)?;
-            }
-        }
-        if let Ok(sequence) = result.as_ref() {
-            self.input_state(connection, request.attachment, request.id, *sequence);
-        }
-        self.broadcast(ServerEvent::Lease {
-            lease: self.state.snapshot().lease,
+        let active = self.active.as_mut().filter(|a| {
+            a.identity.id == request.attachment && a.identity.connection_id == connection
         });
-        result.map(|_| ())
-    }
-    fn input_state(
-        &mut self,
-        connection: u64,
-        attachment: u64,
-        request_id: u64,
-        sequence: Option<u64>,
-    ) {
-        let Some(active) = &self.active else {
-            return;
+        let state = active.map(|active| {
+            if result.is_err() && cleanup.is_none() && !active.input.keyboard_state().synchronized {
+                cleanup = Some(active.release(&mut self.state));
+            }
+            active.input_snapshot()
+        });
+        let (sequence, outcome) = match result {
+            Ok(sequence) => (sequence, InputOutcome::Accepted),
+            Err(error) => (
+                None,
+                InputOutcome::Rejected {
+                    error: Self::failure(ErrorCode::InputRejected, error),
+                },
+            ),
         };
-        if active.identity.connection_id != connection || active.identity.id != attachment {
-            return;
-        }
-        let state = keyboard_state(active.input.keyboard_state());
-        let buttons = [
-            Button::Left,
-            Button::Right,
-            Button::Middle,
-            Button::X1,
-            Button::X2,
-        ]
-        .into_iter()
-        .filter(|b| active.input.owns_button(native_button(*b)))
-        .collect();
-        self.emit(
+        self.input_event(
             connection,
-            ServerEvent::InputAck {
-                request_id,
-                attachment,
+            ServerEvent::InputResult {
+                request_id: request.id,
+                attachment: request.attachment,
                 sequence,
+                outcome,
                 state,
-                buttons,
+                cleanup,
             },
         );
+        self.lease_changed();
     }
+
     fn observe(&mut self) {
         let closed = self
             .targets
@@ -824,13 +791,12 @@ impl Runtime {
             .collect::<Vec<_>>();
         for window_id in closed {
             self.targets.remove(&window_id);
-            if let Some(active) = &self.active
-                && active.identity.window_id == window_id
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.identity.window_id == window_id)
             {
-                let (c, a) = (active.identity.connection_id, active.identity.id);
-                if let Err(error) = self.detach(c, a, 0) {
-                    self.error(c, None, Some(a), ErrorCode::CleanupPending, error);
-                }
+                self.retire_unsolicited(RetirementReason::SourceClosed);
             }
             self.broadcast(ServerEvent::WindowClosed { window_id });
         }
@@ -850,214 +816,71 @@ impl Runtime {
         {
             return;
         }
-        let _ = self.apply_snapshot(snapshot);
+        if let Err(error) = self.apply_snapshot(snapshot) {
+            eprintln!("window observation: {error:#}");
+        }
     }
+
     fn apply_snapshot(&mut self, snapshot: WindowSnapshot) -> Result<()> {
         let active = self
             .active
             .as_ref()
             .context("attachment is no longer active")?;
         let window = Self::info(&active.target, &snapshot)?;
-        let focus_lost = active.previous.foreground && !snapshot.foreground;
-        if focus_lost && let Err(error) = self.release_view(0) {
-            eprintln!("focus-loss cleanup: {error:#}");
+        if active.previous.foreground && !snapshot.foreground {
+            self.release_view();
         }
         let active = self.active.as_mut().expect("observe retained attachment");
-        if let Some(raw) = &mut active.raw
-            && raw.snapshot.layout_matches(&snapshot)
-            && let Ok(origin) = native::capture_origin(&snapshot, raw.image.size())
-        {
-            raw.snapshot = snapshot.clone();
-            raw.origin = origin;
-            active.dirty = true;
-        }
+        active.stream.observe(&snapshot);
         active.previous = snapshot;
         self.broadcast(ServerEvent::WindowChanged { window });
         Ok(())
     }
+
     fn video(&mut self) {
-        let Some(active) = &mut self.active else {
+        if self.worker_error.is_some() {
             return;
-        };
-        let connection = active.identity.connection_id;
-        let attachment = active.identity.id;
-        let result = (|| -> Result<Option<(ServerEvent, VideoFrame)>> {
-            let before = active.target.snapshot()?;
-            if let Some(frame) = active.capture.try_frame()? {
-                if self.diagnostics {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event":"capture_arrived", "attachment":attachment,
-                            "capture_timestamp_100ns":frame.timestamp_100ns(), "size":frame.size(),
-                        })
-                    );
-                }
-                // Keep the newest owned pixels before any fallible observation.
-                // A static source may never produce another frame after a
-                // transient StateChanged. The candidate is bounded to one image.
-                active.candidate = Some(CandidateFrame {
-                    frame,
-                    snapshot: before,
+        }
+        let completed = match self
+            .worker
+            .take(self.active.as_ref().map(|active| active.identity.id))
+        {
+            Ok(completed) => completed,
+            Err(error) => {
+                let error = Self::failure(ErrorCode::Codec, error);
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"encoder_failed","error":error})
+                );
+                self.worker_error = Some(error.clone());
+                self.broadcast(ServerEvent::Fault {
+                    attachment: None,
+                    error: error.clone(),
                 });
+                self.retire_unsolicited(RetirementReason::Failure(error));
+                return;
             }
-            if let Some(candidate) = &active.candidate {
-                let after = active.target.snapshot()?;
-                let same_layout = candidate.snapshot.layout_matches(&after);
-                let origin = native::capture_origin(&after, candidate.frame.size());
-                if self.diagnostics {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event":"capture_binding", "attachment":attachment,
-                            "capture_timestamp_100ns":candidate.frame.timestamp_100ns(),
-                            "accepted":same_layout && origin.is_ok(), "same_layout":same_layout,
-                            "input_before":candidate.snapshot.input_revision, "input_after":after.input_revision,
-                            "origin_error":origin.as_ref().err().map(ToString::to_string),
-                        })
-                    );
-                }
-                if same_layout && let Ok(origin) = origin {
-                    // Like the existing cached-frame re-presentation, position
-                    // and focus may be rebound only within the same layout.
-                    // Acquisition time remains the time of these actual pixels.
-                    let candidate = active.candidate.take().expect("candidate checked");
-                    active.raw = Some(RawFrame {
-                        captured: candidate.frame.timestamp_100ns(),
-                        image: candidate.frame.into_image(),
-                        snapshot: after,
-                        origin,
-                    });
-                    active.dirty = true;
-                } else if !same_layout {
-                    // A resize/DPI/nonclient layout transition requires pixels
-                    // acquired for that new layout, rather than relabeling this one.
-                    active.candidate = None;
-                }
-            }
-            if active.in_flight || !active.dirty {
-                return Ok(None);
-            }
-            let Some(raw) = &active.raw else {
+        };
+        let result = (|| -> Result<Option<(u64, ServerEvent, VideoFrame)>> {
+            let Some(active) = &mut self.active else {
                 return Ok(None);
             };
-            let current = active.target.snapshot()?;
-            if !raw.snapshot.layout_matches(&current)
-                || raw.snapshot.input_revision != current.input_revision
+            if let Some(output) = completed
+                .map(|completion| active.stream.complete(&active.target, completion))
+                .transpose()?
+                .flatten()
             {
-                return Ok(None);
+                // Publish a completed frame before any further fallible capture
+                // observation, otherwise a transient snapshot could lose it while
+                // leaving the stream waiting forever for its send completion.
+                return Ok(Some((active.identity.connection_id, output.0, output.1)));
             }
-            let size = raw.image.size();
-            let encoder_options = EncoderOptions {
-                backend: if self.software {
-                    EncoderBackend::Software
-                } else {
-                    EncoderBackend::Hardware
-                },
-                frame_rate: [30, 1],
-                bitrate: 8_000_000,
-                ..Default::default()
-            };
-            if active
-                .encoder
-                .as_ref()
-                .is_some_and(|e| e.description().size != size)
-            {
-                active.generation = active
-                    .generation
-                    .checked_add(1)
-                    .context("video generation exhausted")?;
-                active.encoder = None;
-            }
-            if active.encoder.is_none() {
-                active.encoder = Some(Encoder::new(
-                    self.device.clone(),
-                    StreamDescription {
-                        stream_id: attachment,
-                        generation: active.generation,
-                        size,
-                    },
-                    encoder_options,
-                )?);
-            }
-            let encoder = active.encoder.as_mut().expect("encoder initialized");
-            if active.force_keyframe {
-                encoder.request_keyframe();
-            }
-            let timestamp = raw.captured.max(
-                active
-                    .sequence_time
-                    .checked_add(1)
-                    .context("video time exhausted")?,
-            );
-            let client = self
-                .clients
-                .get(&connection)
-                .context("video connection retired")?;
-            let packet = encoder.encode(
-                &raw.image,
-                FrameTiming {
-                    timestamp_100ns: timestamp,
-                    duration_100ns: 333_334,
-                },
-                Wait {
-                    deadline: Instant::now() + Duration::from_secs(3),
-                    cancellation: &client.cancellation,
-                },
-            )?;
-            let mapping_id = active.next_mapping;
-            active.next_mapping = active
-                .next_mapping
-                .checked_add(1)
-                .context("mapping identity exhausted")?;
-            let geometry = geometry(&raw.snapshot, raw.origin);
-            active.mappings.push_back(Mapping {
-                id: mapping_id,
-                snapshot: raw.snapshot.clone(),
-                origin: raw.origin,
-            });
-            while active.mappings.len() > MAP_HISTORY {
-                active.mappings.pop_front();
-            }
-            let frame = VideoFrame {
-                header: VideoHeader {
-                    attachment,
-                    window_id: active.identity.window_id,
-                    mapping_id,
-                    geometry: geometry.clone(),
-                    stream_id: attachment,
-                    generation: active.generation,
-                    sequence: packet.sequence(),
-                    size,
-                    frame_rate: packet.frame_rate(),
-                    timestamp_100ns: timestamp,
-                    duration_100ns: packet.timing().duration_100ns,
-                    capture_timestamp_100ns: raw.captured,
-                    keyframe: packet.is_keyframe(),
-                },
-                h264: packet.data().to_vec(),
-                alpha: match packet.alpha() {
-                    AlphaPlane::Opaque => None,
-                    AlphaPlane::Full(bytes) => Some(bytes.clone()),
-                },
-            };
-            active.sequence_time = timestamp;
-            active.dirty = false;
-            active.force_keyframe = false;
-            active.in_flight = true;
-            Ok(Some((
-                ServerEvent::Mapping {
-                    attachment,
-                    mapping_id,
-                    geometry,
-                    size,
-                },
-                frame,
-            )))
+            active.stream.poll(&active.target, &self.worker)?;
+            Ok(None)
         })();
         match result {
-            Ok(Some((mapping, frame))) => {
-                self.emit(connection, mapping);
+            Ok(Some((connection, mapping, frame))) => {
+                self.control_event(connection, mapping);
                 if let Some(client) = self.clients.get(&connection)
                     && client.media.try_send(frame).is_err()
                 {
@@ -1066,25 +889,15 @@ impl Runtime {
                 }
             }
             Ok(None) => {}
-            Err(error) => {
-                if error
-                    .downcast_ref::<anyremote_windows_control::Error>()
-                    .is_some_and(|e| matches!(e, anyremote_windows_control::Error::StateChanged))
-                {
-                    return;
-                }
-                self.error(connection, None, Some(attachment), ErrorCode::Codec, &error);
-                // A processing failure retires the attachment instead of sending an uncertain reference chain.
-                if let Err(error) = self.detach(connection, attachment, 0) {
-                    self.error(
-                        connection,
-                        None,
-                        Some(attachment),
-                        ErrorCode::CleanupPending,
-                        error,
-                    );
-                }
-            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<anyremote_windows_control::Error>(),
+                    Some(anyremote_windows_control::Error::StateChanged)
+                ) => {}
+            Err(error) => self.retire_unsolicited(RetirementReason::Failure(Self::failure(
+                ErrorCode::Codec,
+                error,
+            ))),
         }
     }
 }
@@ -1098,117 +911,5 @@ fn control_error_code(error: &anyhow::Error) -> ErrorCode {
         Some(_) => ErrorCode::Platform,
         None if error.downcast_ref::<windows::core::Error>().is_some() => ErrorCode::Platform,
         None => ErrorCode::InvalidRequest,
-    }
-}
-
-fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
-    Geometry {
-        position_revision: snapshot.position_revision,
-        layout_revision: snapshot.layout_revision,
-        input_revision: snapshot.input_revision,
-        window: [
-            snapshot.window.left,
-            snapshot.window.top,
-            snapshot.window.right,
-            snapshot.window.bottom,
-        ],
-        client: [
-            snapshot.client.left,
-            snapshot.client.top,
-            snapshot.client.right,
-            snapshot.client.bottom,
-        ],
-        capture_origin: origin,
-    }
-}
-fn pointer(
-    active: &Active,
-    mapping_id: u64,
-    point: [i32; 2],
-    release: bool,
-) -> Result<(WindowSnapshot, ClientPoint)> {
-    if release {
-        return Ok((active.previous.clone(), ClientPoint { x: 0, y: 0 }));
-    }
-    let mapping = active
-        .mappings
-        .iter()
-        .find(|m| m.id == mapping_id)
-        .context("mapping is retired or was never presented")?;
-    Ok((
-        mapping.snapshot.clone(),
-        translate_point(
-            point,
-            mapping.origin,
-            [mapping.snapshot.client.left, mapping.snapshot.client.top],
-        )?,
-    ))
-}
-fn translate_point(
-    point: [i32; 2],
-    capture_origin: [i32; 2],
-    client_origin: [i32; 2],
-) -> Result<ClientPoint> {
-    let offset = |axis: usize| {
-        i32::try_from(
-            i64::from(point[axis]) + i64::from(capture_origin[axis])
-                - i64::from(client_origin[axis]),
-        )
-    };
-    Ok(ClientPoint {
-        x: offset(0)?,
-        y: offset(1)?,
-    })
-}
-fn native_button(button: Button) -> anyremote_input::Button {
-    button.into()
-}
-fn keyboard_event(event: anyremote_session::KeyboardEvent) -> anyremote_input::KeyboardEvent {
-    event.into()
-}
-fn keyboard_state(state: anyremote_input::KeyboardState) -> KeyboardState {
-    state.into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{control_error_code, translate_point};
-    use anyremote_session::ErrorCode;
-
-    #[test]
-    fn frame_points_account_for_nonclient_insets_and_negative_monitor_coordinates() {
-        let point = translate_point([40, 60], [-1912, -480], [-1908, -448]).unwrap();
-        assert_eq!((point.x, point.y), (36, 28));
-        let drag = translate_point([-10, -20], [-1912, -480], [-1908, -448]).unwrap();
-        assert_eq!((drag.x, drag.y), (-14, -52));
-    }
-
-    #[test]
-    fn forged_coordinates_cannot_wrap_into_the_client_area() {
-        assert!(translate_point([i32::MAX, 0], [i32::MAX, 0], [i32::MIN, 0]).is_err());
-        assert!(translate_point([0, i32::MIN], [0, i32::MIN], [0, i32::MAX]).is_err());
-    }
-
-    #[test]
-    fn activation_fallback_requires_an_explicit_foreground_error() {
-        use anyremote_windows_control::Error;
-        let denied = anyhow::Error::from(Error::NotForeground).context("activate target");
-        assert_eq!(control_error_code(&denied), ErrorCode::NotForeground);
-        assert_eq!(
-            control_error_code(&Error::StaleTarget.into()),
-            ErrorCode::SourceClosed
-        );
-        assert_eq!(
-            control_error_code(&Error::StateChanged.into()),
-            ErrorCode::StaleGeometry
-        );
-        assert_eq!(
-            control_error_code(&Error::WrongDesktop.into()),
-            ErrorCode::Platform
-        );
-        assert_eq!(
-            control_error_code(&anyhow::anyhow!("invalid attachment")),
-            ErrorCode::InvalidRequest
-        );
     }
 }

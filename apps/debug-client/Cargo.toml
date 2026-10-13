@@ -12,8 +12,9 @@ serde.workspace = true
 serde_json.workspace = true
 anyremote-input = { path = "../../crates/anyremote-input" }
 
-[target.'cfg(windows)'.dependencies]
 anyremote-session = { path = "../../crates/anyremote-session" }
+
+[target.'cfg(windows)'.dependencies]
 anyremote-windows-graphics = { path = "../../crates/anyremote-windows-graphics" }
 anyremote-windows-video = { path = "../../crates/anyremote-windows-video" }
 anyremote-windows-capture = { path = "../../crates/anyremote-windows-capture" }

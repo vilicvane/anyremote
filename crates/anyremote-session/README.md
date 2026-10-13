@@ -31,11 +31,23 @@ Request IDs correlate responses; they do not make native operations idempotent.
 The host serializes operations through its native actor. Control and input have
 independent ordering, so input always carries the attachment, epoch, and (for
 pointer input) a server-created mapping ID. Input for an old view cannot follow a
-control switch. Normally clients wait for `Active` and reset acknowledgement
-before input. Only an explicit foreground refusal (`NotForeground`) may select
+control switch. `Activation` carries its own resulting `WindowInfo` snapshot and
+`Foreground` or `NotForeground` outcome. Normally clients wait for that result
+and reset acknowledgement before input. Only an explicit `NotForeground` outcome may select
 the real-click bootstrap for a pending user DOWN; platform, identity and geometry
 errors must not trigger this fallback. Ordinary key and pointer operations still
 require the native foreground checks.
+
+Wire requests use nonzero `RequestId` values; zero is never an unsolicited-reply
+sentinel. `InputResult` terminates one input request with accepted/rejected outcome
+and the available post-operation keyboard/button snapshot. `InputState` reports
+unsolicited native state changes and does not acknowledge a keyboard sequence.
+`CleanupResult` distinguishes confirmed release from pending native cleanup;
+absence of a cleanup result means the operation did not perform cleanup.
+`Detached` confirms logical view retirement and reports its cleanup result in the
+same reply. `AttachmentRetired` reports unsolicited retirement. A pending cleanup
+must not be treated as permission to acquire a replacement input lease.
+`Error` terminates a request; `Fault` reports an asynchronous failure.
 
 `Geometry` carries physical screen rectangles and capture origin. Pointer points
 are physical image pixels. Only the host resolves a saved mapping into its native
@@ -56,9 +68,13 @@ mode, password, or additional bearer token. `Identity::fingerprint()` and
 `Server::bind(address, &identity)` / `Server::accept()` and
 `connect(address, &identity)` produce a `Link`. Create its media sender/receiver
 before moving `control` and `input` stream halves into reader/writer tasks.
-Control requests and server events use `control`; input requests and their ACKs
-use `input`. `read_message` and `write_message` frame JSON with a checked 128 KiB
-length. Call the request's `validate()` before native dispatch.
+Control replies and notifications use `control`; input replies and input state
+notifications use `input`. The host assigns the response channel explicitly from
+the operation, independently of its error code. `read_message` and `write_message`
+frame JSON with a checked 128 KiB
+length. Call the request's `validate()` before native dispatch and a received
+event's `validate()` before applying its state. Event validation checks the
+activation outcome/snapshot and input outcome/cleanup contracts.
 Idle reads may wait indefinitely; once the first framing byte arrives, the rest
 has a ten-second deadline (`read_message_with_timeout` allows a different value).
 

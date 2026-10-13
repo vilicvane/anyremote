@@ -17,6 +17,16 @@ use windows::{
 pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
 pub(crate) struct Apartment;
+pub(crate) fn trace(stage: &str, attachment: Option<u64>) {
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|time| time.as_micros())
+        .unwrap_or(0);
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"lifecycle","stage":stage,"attachment":attachment,"at_unix_us":at})
+    );
+}
 impl Apartment {
     pub(crate) fn new() -> Result<Self> {
         // SAFETY: one explicit MTA reference is owned by this runtime thread until all native resources drop.

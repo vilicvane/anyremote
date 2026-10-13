@@ -1,9 +1,36 @@
 use serde::{Deserialize, Serialize};
+use std::{fmt, num::NonZeroU64};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
 mod conversions;
 mod validation;
+
+/// Nonzero correlation for exactly one request and its terminal reply.
+/// Unsolicited events have no request ID. JSON represents this as an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(NonZeroU64);
+
+impl RequestId {
+    pub const fn new(value: u64) -> Option<Self> {
+        match NonZeroU64::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    /// Use at log/UI boundaries; retain the type for request correlation.
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Server-observed geometry. Rectangles and origin use physical screen pixels.
 /// Wire data never reconstructs a native input target or window lifetime.
@@ -39,7 +66,7 @@ pub struct Attachment {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
-    pub id: u64,
+    pub id: RequestId,
     pub command: Command,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +94,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputRequest {
-    pub id: u64,
+    pub id: RequestId,
     pub attachment: u64,
     pub command: InputCommand,
 }
@@ -179,6 +206,48 @@ pub enum ErrorCode {
     Platform,
 }
 
+/// A typed cause. Diagnostic text is for display, never protocol decisions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+/// The observed foreground result and geometry belong to the same activation
+/// request. Neither outcome promises a captured or presented image mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivationOutcome {
+    Foreground,
+    NotForeground,
+}
+
+/// Actual native ownership after an operation, not the client's queued intent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSnapshot {
+    pub keyboard: KeyboardState,
+    pub buttons: Vec<Button>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputOutcome {
+    Accepted,
+    Rejected { error: Failure },
+}
+
+/// Result of an attempted release. `None` at a use site means no cleanup was
+/// attempted, so a rejected request may still leave its previous ownership live.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CleanupResult {
+    Complete,
+    Pending { error: Failure },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetirementReason {
+    SourceClosed,
+    Failure(Failure),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerEvent {
     Welcome {
@@ -187,41 +256,63 @@ pub enum ServerEvent {
         connection_id: u64,
     },
     Windows {
-        request_id: u64,
+        request_id: RequestId,
         windows: Vec<WindowInfo>,
     },
     Attached {
-        request_id: u64,
+        request_id: RequestId,
         attachment: Attachment,
         window: WindowInfo,
     },
+    /// The requested attachment is logically retired even when cleanup is
+    /// pending. A pending result must not authorize an automatic replacement.
     Detached {
-        request_id: u64,
+        request_id: RequestId,
         attachment: u64,
+        cleanup: CleanupResult,
     },
-    Active {
-        request_id: u64,
+    Activation {
+        request_id: RequestId,
         attachment: u64,
+        outcome: ActivationOutcome,
+        window: WindowInfo,
     },
     Resized {
-        request_id: u64,
+        request_id: RequestId,
         attachment: u64,
         size: [u32; 2],
     },
     KeyframeRequested {
-        request_id: u64,
+        request_id: RequestId,
         attachment: u64,
     },
     Status {
-        request_id: u64,
+        request_id: RequestId,
         status: SessionSnapshot,
     },
-    InputAck {
-        request_id: u64,
+    /// The single terminal reply for every input request, including preflight
+    /// rejection. `state=None` means no owned attachment could be inspected;
+    /// it must never update a different or newly attached target.
+    InputResult {
+        request_id: RequestId,
         attachment: u64,
         sequence: Option<u64>,
-        state: KeyboardState,
-        buttons: Vec<Button>,
+        outcome: InputOutcome,
+        state: Option<InputSnapshot>,
+        cleanup: Option<CleanupResult>,
+    },
+    /// Unsolicited ownership observation. This cannot acknowledge a keyboard
+    /// sequence or reopen the sender's reset barrier.
+    InputState {
+        attachment: u64,
+        state: InputSnapshot,
+        cleanup: Option<CleanupResult>,
+    },
+    /// Unsolicited logical retirement, independently of native cleanup success.
+    AttachmentRetired {
+        attachment: u64,
+        reason: RetirementReason,
+        cleanup: CleanupResult,
     },
     WindowChanged {
         window: WindowInfo,
@@ -239,9 +330,38 @@ pub enum ServerEvent {
         lease: LeaseState,
     },
     Error {
-        request_id: Option<u64>,
+        request_id: RequestId,
         attachment: Option<u64>,
-        code: ErrorCode,
-        message: String,
+        error: Failure,
     },
+    /// An asynchronous failure, unrelated to completion of a request.
+    Fault {
+        attachment: Option<u64>,
+        error: Failure,
+    },
+}
+
+impl ServerEvent {
+    /// Correlation is structural. Pushes cannot masquerade as request replies.
+    pub fn request_id(&self) -> Option<RequestId> {
+        match self {
+            Self::Windows { request_id, .. }
+            | Self::Attached { request_id, .. }
+            | Self::Detached { request_id, .. }
+            | Self::Activation { request_id, .. }
+            | Self::Resized { request_id, .. }
+            | Self::KeyframeRequested { request_id, .. }
+            | Self::Status { request_id, .. }
+            | Self::InputResult { request_id, .. }
+            | Self::Error { request_id, .. } => Some(*request_id),
+            Self::Welcome { .. }
+            | Self::InputState { .. }
+            | Self::AttachmentRetired { .. }
+            | Self::WindowChanged { .. }
+            | Self::WindowClosed { .. }
+            | Self::Mapping { .. }
+            | Self::Lease { .. }
+            | Self::Fault { .. } => None,
+        }
+    }
 }

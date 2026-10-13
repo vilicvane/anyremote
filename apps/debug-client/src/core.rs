@@ -1,0 +1,578 @@
+//! Platform-neutral protocol orchestration. All native and network effects are
+//! returned to the GUI-thread adapter; attachment identity lives only here.
+// Linux builds these private state modules for tests without their Windows adapter.
+#![cfg_attr(all(test, not(windows)), allow(dead_code))]
+use crate::{
+    attachment_switch::{AttachmentSwitch, Plan, Selection, Step},
+    input_state::InputState,
+};
+use anyhow::{Context, Result, ensure};
+use anyremote_session::{
+    Attachment, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome, InputRequest,
+    RequestId, ServerEvent, WindowInfo,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Connection {
+    Disconnected,
+    Connecting,
+    Connected,
+    Disconnecting,
+}
+
+pub(crate) enum Effect {
+    Control(ControlRequest),
+    Input(InputRequest),
+    Connect(u64),
+    Disconnect(u64),
+    ClearVideo { queue: bool },
+    SelectWindow(u64),
+    WindowsChanged,
+    Log(Value),
+}
+
+struct Pending {
+    ids: Vec<u64>,
+    epoch: Option<u64>,
+    release: bool,
+    started: Instant,
+}
+
+pub(crate) struct ClientCore {
+    pub connection: Connection,
+    session: Option<u64>,
+    pub attachment: Option<Attachment>,
+    pub switching: AttachmentSwitch,
+    remembered: Option<u64>,
+    wire: u64,
+    pending: HashMap<u64, Pending>,
+    pub input: InputState,
+    pub windows: Vec<WindowInfo>,
+    effects: Vec<Effect>,
+}
+
+impl ClientCore {
+    pub fn new(remembered: Option<u64>) -> Self {
+        Self {
+            connection: Connection::Disconnected,
+            session: None,
+            attachment: None,
+            switching: AttachmentSwitch::default(),
+            remembered,
+            wire: 0,
+            pending: HashMap::new(),
+            input: InputState::default(),
+            windows: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+    pub fn connected(&self) -> bool {
+        self.connection == Connection::Connected
+    }
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+    fn log(&mut self, value: Value) {
+        self.effects.push(Effect::Log(value));
+    }
+    fn error(&mut self, id: u64, code: &str, message: impl std::fmt::Display) {
+        self.log(json!({"event":"error","id":id,"code":code,"message":message.to_string()}));
+    }
+    pub fn duplicate(&self, id: u64) -> bool {
+        id != 0
+            && (self.pending.values().any(|p| p.ids.contains(&id))
+                || self.input.contains_id(id)
+                || self.switching.desired().is_some_and(|s| s.id == id))
+    }
+    pub fn attached(&self) -> Result<u64> {
+        ensure!(!self.switching.busy(), "window switch is in progress");
+        self.attachment
+            .as_ref()
+            .map(|a| a.id)
+            .context("no active attachment")
+    }
+    pub fn foreground(&self) -> bool {
+        self.windows.iter().any(|w| {
+            w.foreground && Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id)
+        })
+    }
+    pub fn input_revision(&self) -> u64 {
+        self.windows
+            .iter()
+            .find(|w| Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id))
+            .map_or(0, |w| w.geometry.input_revision)
+    }
+    fn next_id(&mut self, ids: Vec<u64>, epoch: Option<u64>, now: Instant) -> Result<RequestId> {
+        ensure!(self.connected(), "not connected");
+        if self.pending.len() >= 256 {
+            self.disconnect(0)?;
+            anyhow::bail!("request queue overflow; closing connection for input cleanup");
+        }
+        self.wire = self
+            .wire
+            .checked_add(1)
+            .context("wire request ID exhausted")?;
+        self.pending.insert(
+            self.wire,
+            Pending {
+                ids,
+                epoch,
+                release: false,
+                started: now,
+            },
+        );
+        Ok(RequestId::new(self.wire).expect("incremented from zero"))
+    }
+    pub fn control(&mut self, id: u64, command: Command, now: Instant) -> Result<u64> {
+        let wire = self.next_id(vec![id], None, now)?;
+        self.log(json!({"event":"send_control","id":id,"wire_id":wire,"command":command}));
+        self.effects
+            .push(Effect::Control(ControlRequest { id: wire, command }));
+        Ok(wire.get())
+    }
+    pub fn send_input(&mut self, ids: Vec<u64>, command: InputCommand, now: Instant) -> Result<()> {
+        let attachment = self.attached()?;
+        let wire = self.next_id(ids, Some(self.input.epoch()), now)?;
+        self.pending
+            .get_mut(&wire.get())
+            .expect("request registered")
+            .release = matches!(command, InputCommand::Release);
+        self.log(
+            json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command}),
+        );
+        self.effects.push(Effect::Input(InputRequest {
+            id: wire,
+            attachment,
+            command,
+        }));
+        Ok(())
+    }
+    pub fn invalidate(&mut self) -> Result<anyremote_input::KeyboardEvent> {
+        let (reset, cancelled) = self.input.invalidate()?;
+        for id in cancelled {
+            self.error(id, "input_reset", "queued input invalidated by reset");
+        }
+        Ok(reset)
+    }
+    pub fn release(&mut self, now: Instant) -> Result<()> {
+        self.invalidate()?;
+        if self.attachment.is_some() && !self.switching.busy() && self.connected() {
+            self.send_input(vec![0], InputCommand::Release, now)?;
+        }
+        Ok(())
+    }
+    pub fn reset_input(&mut self, id: u64, now: Instant) -> Result<()> {
+        self.attached()?;
+        let reset = self.invalidate()?;
+        self.input.queue_reset(reset, id);
+        self.flush_keys(now)
+    }
+    pub fn flush_keys(&mut self, now: Instant) -> Result<()> {
+        if self.attachment.is_some()
+            && !self.switching.busy()
+            && let Some((ids, command)) = self.input.prepare()?
+        {
+            self.send_input(ids, command, now)?;
+        }
+        Ok(())
+    }
+    pub fn begin_click(
+        &mut self,
+        id: u64,
+        header: &anyremote_session::media::VideoHeader,
+        point: [i32; 2],
+        button: anyremote_input::Button,
+        now: Instant,
+    ) -> Result<()> {
+        let attachment = self.attached()?;
+        ensure!(
+            header.attachment == attachment,
+            "displayed mapping belongs to another attachment"
+        );
+        let (sequence, cancelled) = self.input.begin_click(header, button, now)?;
+        for id in cancelled {
+            self.error(
+                id,
+                "input_reset",
+                "queued input invalidated by activation click",
+            );
+        }
+        self.send_input(
+            vec![id],
+            InputCommand::BeginClick {
+                sequence,
+                epoch: self.input.epoch(),
+                mapping_id: header.mapping_id,
+                point,
+                button: button.into(),
+            },
+            now,
+        )?;
+        self.control(0, Command::RequestKeyframe { attachment }, now)?;
+        Ok(())
+    }
+
+    pub fn activate(&mut self, id: u64, mapping: u64, now: Instant) -> Result<()> {
+        let attachment = self.attached()?;
+        self.invalidate()?;
+        let wire = self.control(id, Command::Activate { attachment }, now)?;
+        self.input.activate(wire, attachment, mapping, now);
+        Ok(())
+    }
+    pub fn select(&mut self, id: u64, window: Option<u64>, now: Instant) -> Result<()> {
+        ensure!(self.connected(), "not connected");
+        ensure!(window != Some(0), "window id must be nonzero");
+        if let Some(old) = self.switching.select(Selection { id, window }) {
+            self.error(
+                old.id,
+                "superseded",
+                "a newer window selection replaced this request",
+            );
+        }
+        self.log(
+            json!({"event":"selection","id":id,"window_id":window,"attachment":self.attachment}),
+        );
+        self.drive_switch(None, now)
+    }
+    fn cancel_selection(&mut self, code: &str, reason: &str) {
+        if let Some(selection) = self.switching.cancel() {
+            self.error(selection.id, code, reason);
+        }
+    }
+    fn clear_attachment(&mut self, queue: bool) -> Result<()> {
+        self.invalidate()?;
+        self.attachment = None;
+        self.effects.push(Effect::ClearVideo { queue });
+        Ok(())
+    }
+    fn drive_switch(&mut self, completion: Option<&ServerEvent>, now: Instant) -> Result<()> {
+        let current = self.attachment.as_ref().map(|a| (a.id, a.window_id));
+        let Some(plan) = self.switching.plan(current) else {
+            return Ok(());
+        };
+        match plan {
+            Plan::Send(step) => {
+                self.invalidate()?;
+                self.remembered = None;
+                self.effects.push(Effect::ClearVideo { queue: true });
+                let command = match step {
+                    Step::Detach(attachment) => Command::Detach { attachment },
+                    Step::Attach(window_id) => Command::Attach { window_id },
+                };
+                let wire = self.control(0, command, now)?;
+                self.switching.sent(wire, step);
+            }
+            Plan::Complete(selection) => {
+                self.remembered = selection.window;
+                if let Some(window) = selection.window {
+                    self.effects.push(Effect::SelectWindow(window));
+                }
+                if selection.id != 0 {
+                    // Local no-op is a local result, never a forged protocol reply with id=0.
+                    let message = completion.map(|e|serde_json::to_value(e).expect("protocol serialization"))
+                        .unwrap_or_else(|| json!({"Attached":{"attachment":self.attachment,
+                            "window":self.windows.iter().find(|w|Some(w.window_id)==selection.window)}}));
+                    self.log(json!({"event":"reply","id":selection.id,"wire_id":completion.and_then(ServerEvent::request_id),"message":message,"unchanged":completion.is_none()}));
+                } else {
+                    self.log(json!({"event":"selection_complete","id":selection.id,"window_id":selection.window,"attachment":self.attachment,"unchanged":completion.is_none()}));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn connect(&mut self, id: u64) -> Result<()> {
+        ensure!(
+            self.connection == Connection::Disconnected,
+            "disconnect before reconnect"
+        );
+        self.connection = Connection::Connecting;
+        self.effects.push(Effect::Connect(id));
+        Ok(())
+    }
+    pub fn disconnect(&mut self, id: u64) -> Result<()> {
+        self.cancel_selection("disconnected", "window selection cancelled by disconnect");
+        self.invalidate()?;
+        self.connection = Connection::Disconnecting;
+        self.effects.push(Effect::Disconnect(id));
+        Ok(())
+    }
+    pub fn on_connected(&mut self) {
+        if self.connection == Connection::Connecting {
+            self.connection = Connection::Connected;
+        }
+    }
+    pub fn on_disconnected(&mut self, reason: &str) -> Result<()> {
+        self.connection = Connection::Disconnected;
+        if self.switching.busy() {
+            self.remembered = None;
+        }
+        if let Some(selection) = self.switching.disconnected() {
+            self.error(selection.id, "disconnected", reason);
+        }
+        let pending: Vec<_> = self.pending.drain().map(|(_, p)| p).collect();
+        for pending in pending {
+            for id in pending.ids {
+                if id != 0 {
+                    self.error(id, "disconnected", reason);
+                }
+            }
+        }
+        self.clear_attachment(true)
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|p| p.started + Duration::from_secs(10))
+            .min()
+    }
+    pub fn timeout(&mut self, now: Instant) -> Result<()> {
+        if self.deadline().is_some_and(|deadline| now >= deadline) {
+            self.error(
+                0,
+                "request_timeout",
+                "server acknowledgment deadline exceeded; closing connection",
+            );
+            self.disconnect(0)?;
+            let pending: Vec<_> = self.pending.drain().map(|(_, p)| p).collect();
+            for pending in pending {
+                for id in pending.ids {
+                    if id != 0 {
+                        self.error(
+                            id,
+                            "request_timeout",
+                            "connection retired after missing acknowledgment",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn update_window(&mut self, window: &WindowInfo) {
+        if let Some(old) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.window_id == window.window_id)
+        {
+            *old = window.clone();
+        } else {
+            self.windows.push(window.clone());
+        }
+        self.effects.push(Effect::WindowsChanged);
+    }
+    pub fn server(&mut self, event: ServerEvent, now: Instant) -> Result<()> {
+        event.validate()?;
+        if !self.connected() {
+            return Ok(());
+        }
+        let wire = event.request_id().map(RequestId::get);
+        let pending = wire.and_then(|id| self.pending.remove(&id));
+        let current = |attachment| self.attachment.as_ref().is_some_and(|a| a.id == attachment);
+        let relevant_input = match &event {
+            ServerEvent::InputResult { attachment, .. }
+            | ServerEvent::InputState { attachment, .. } => {
+                current(*attachment) && !self.switching.busy()
+            }
+            _ => false,
+        };
+        match &event {
+            ServerEvent::Welcome { session_id, .. } => {
+                if self.session.is_some_and(|old| old != *session_id) {
+                    self.remembered = None;
+                    self.log(json!({"event":"session_changed","previous":self.session,"current":session_id,"reattach_required":true}));
+                }
+                self.session = Some(*session_id);
+                self.control(0, Command::ListWindows, now)?;
+                if self.attachment.is_none()
+                    && let Some(window) = self.remembered
+                {
+                    self.select(0, Some(window), now)?;
+                }
+            }
+            ServerEvent::Attached {
+                request_id,
+                attachment,
+                window,
+            } => {
+                if !self
+                    .switching
+                    .confirmed(request_id.get(), Step::Attach(attachment.window_id))
+                {
+                    self.error(
+                        0,
+                        "unexpected_attachment",
+                        "unmatched attachment reply; closing connection",
+                    );
+                    self.disconnect(0)?;
+                } else {
+                    self.invalidate()?;
+                    self.effects.push(Effect::ClearVideo { queue: false });
+                    self.attachment = Some(attachment.clone());
+                    self.update_window(window);
+                    self.effects
+                        .push(Effect::SelectWindow(attachment.window_id));
+                    self.drive_switch(Some(&event), now)?;
+                }
+            }
+            ServerEvent::Windows { windows, .. } => {
+                self.windows.clone_from(windows);
+                self.effects.push(Effect::WindowsChanged);
+            }
+            ServerEvent::WindowChanged { window } => self.update_window(window),
+            ServerEvent::Detached {
+                request_id,
+                attachment,
+                cleanup,
+            } => {
+                let confirmed = self
+                    .switching
+                    .confirmed(request_id.get(), Step::Detach(*attachment));
+                let was_current = current(*attachment);
+                if was_current {
+                    self.clear_attachment(true)?;
+                }
+                if confirmed && matches!(cleanup, CleanupResult::Complete) {
+                    self.drive_switch(Some(&event), now)?;
+                } else if confirmed || was_current {
+                    self.remembered = None;
+                    self.cancel_selection(
+                        "cleanup_pending",
+                        "retired attachment cleanup was not confirmed; select again to retry",
+                    );
+                }
+            }
+            ServerEvent::AttachmentRetired { attachment, .. } if current(*attachment) => {
+                self.remembered = None;
+                self.cancel_selection(
+                    "attachment_retired",
+                    "current attachment was retired by the host",
+                );
+                self.clear_attachment(true)?;
+            }
+            ServerEvent::Activation {
+                request_id,
+                attachment,
+                outcome,
+                window,
+            } if current(*attachment) && !self.switching.busy() => {
+                if self.input.activation(
+                    request_id.get(),
+                    *outcome,
+                    window.geometry.input_revision,
+                )? {
+                    self.update_window(window);
+                    self.flush_keys(now)?;
+                    self.control(
+                        0,
+                        Command::RequestKeyframe {
+                            attachment: *attachment,
+                        },
+                        now,
+                    )?;
+                }
+            }
+            ServerEvent::InputResult {
+                sequence,
+                outcome,
+                state,
+                cleanup,
+                ..
+            } if relevant_input => {
+                let is_current = pending
+                    .as_ref()
+                    .is_some_and(|p| p.epoch == Some(self.input.epoch()));
+                if is_current {
+                    let invalid = if let Some(state) = state {
+                        self.input
+                            .snapshot(*sequence, &state.keyboard.clone().into())?
+                    } else {
+                        false
+                    };
+                    if invalid || matches!(outcome, InputOutcome::Rejected { .. }) {
+                        self.invalidate()?;
+                        if cleanup.is_none() && !pending.as_ref().is_some_and(|p| p.release) {
+                            self.send_input(vec![0], InputCommand::Release, now)?;
+                        }
+                    } else {
+                        self.flush_keys(now)?;
+                    }
+                }
+            }
+            ServerEvent::InputState { state, cleanup, .. } if relevant_input => {
+                if self.input.snapshot(None, &state.keyboard.clone().into())? {
+                    self.invalidate()?;
+                    if cleanup.is_none() {
+                        self.send_input(vec![0], InputCommand::Release, now)?;
+                    }
+                }
+            }
+            ServerEvent::WindowClosed { window_id } => {
+                self.windows.retain(|w| w.window_id != *window_id);
+                self.effects.push(Effect::WindowsChanged);
+                if self
+                    .switching
+                    .desired()
+                    .is_some_and(|s| s.window == Some(*window_id))
+                {
+                    self.cancel_selection(
+                        "window_closed",
+                        "selected window closed during transition",
+                    );
+                }
+                if Some(*window_id) == self.attachment.as_ref().map(|a| a.window_id) {
+                    self.remembered = None;
+                    self.cancel_selection(
+                        "window_closed",
+                        "current source closed during transition",
+                    );
+                    self.clear_attachment(true)?;
+                }
+            }
+            ServerEvent::Error { request_id, .. } => {
+                if self.switching.failed(request_id.get()) {
+                    if let Some(selection) = self.switching.cancel() {
+                        self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event}));
+                    }
+                    if let Some(attachment) = &self.attachment {
+                        self.effects
+                            .push(Effect::SelectWindow(attachment.window_id));
+                        self.control(
+                            0,
+                            Command::RequestKeyframe {
+                                attachment: attachment.id,
+                            },
+                            now,
+                        )?;
+                    }
+                }
+                if self.input.activating(request_id.get()) {
+                    self.release(now)?;
+                }
+            }
+            _ => {}
+        }
+        if let Some(pending) = pending {
+            for id in pending.ids {
+                if id == 0 {
+                    self.log(json!({"event":"server","message":event}));
+                } else {
+                    self.log(json!({"event":"reply","id":id,"wire_id":wire,"message":event}));
+                }
+            }
+        } else {
+            self.log(json!({"event":"server","message":event}));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

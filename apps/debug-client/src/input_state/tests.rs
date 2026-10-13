@@ -1,0 +1,265 @@
+use super::*;
+use crate::test_support::header;
+
+fn down() -> Pointer {
+    Pointer::Button {
+        point: [30, 30],
+        button: Button::Left,
+        down: true,
+    }
+}
+fn up() -> Pointer {
+    Pointer::Button {
+        point: [-100, -100],
+        button: Button::Left,
+        down: false,
+    }
+}
+fn state(epoch: u64, synchronized: bool) -> KeyboardState {
+    KeyboardState {
+        epoch,
+        synchronized,
+        pressed: vec![],
+    }
+}
+fn begin_activation() -> InputState {
+    let mut input = InputState::default();
+    input.focus(true);
+    input.invalidate().unwrap();
+    input.activate(1, 10, 1, Instant::now());
+    input.queue_pointer(&header(1, 1), down()).unwrap();
+    input
+}
+fn acknowledge_reset(input: &mut InputState) {
+    let (_, InputCommand::Keyboard { sequence, .. }) = input.prepare().unwrap().unwrap() else {
+        panic!()
+    };
+    assert!(
+        !input
+            .snapshot(Some(sequence), &state(input.epoch(), true))
+            .unwrap()
+    );
+}
+
+#[test]
+fn foreground_handshake_preserves_same_batch_first_click_and_up() {
+    let mut input = begin_activation();
+    input.queue_pointer(&header(1, 1), up()).unwrap();
+    assert!(
+        input
+            .activation(1, ActivationOutcome::Foreground, 3)
+            .unwrap()
+    );
+    acknowledge_reset(&mut input);
+    assert!(
+        input
+            .poll(Some(&header(2, 2)), true, 2, Instant::now())
+            .unwrap()
+            .is_empty()
+    );
+    let effects = input
+        .poll(Some(&header(3, 3)), true, 3, Instant::now())
+        .unwrap();
+    assert!(matches!(
+        &effects[..],
+        [
+            PointerEffect::Send(InputCommand::Button { down: true, .. }),
+            PointerEffect::Send(InputCommand::Button { down: false, .. })
+        ]
+    ));
+    assert!(!input.arming());
+    assert!(!input.owns_button(Button::Left));
+}
+
+#[test]
+fn activation_after_focus_loss_or_switch_cannot_reopen_input() {
+    for focus in [true, false] {
+        let mut input = begin_activation();
+        input.focus(focus);
+        input.invalidate().unwrap();
+        let epoch = input.epoch();
+        assert!(
+            !input
+                .activation(1, ActivationOutcome::Foreground, 3)
+                .unwrap()
+        );
+        assert_eq!(input.epoch(), epoch);
+        assert!(!input.arming());
+        assert!(!input.synchronized());
+    }
+}
+
+#[test]
+fn denied_activation_uses_its_own_geometry_without_window_push() {
+    let mut input = begin_activation();
+    assert!(
+        input
+            .activation(1, ActivationOutcome::NotForeground, 7)
+            .unwrap()
+    );
+    assert!(
+        input
+            .poll(Some(&header(2, 6)), false, 1, Instant::now())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        &input
+            .poll(Some(&header(3, 7)), false, 1, Instant::now())
+            .unwrap()[..],
+        [PointerEffect::BeginClick {
+            button: Button::Left,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn accepted_begin_click_up_does_not_wait_for_another_frame_or_foreground() {
+    let mut input = begin_activation();
+    input
+        .activation(1, ActivationOutcome::NotForeground, 2)
+        .unwrap();
+    input.queue_pointer(&header(1, 1), up()).unwrap();
+    let frame = header(2, 2);
+    assert!(matches!(
+        &input.poll(Some(&frame), false, 2, Instant::now()).unwrap()[..],
+        [PointerEffect::BeginClick { .. }]
+    ));
+    let (sequence, _) = input
+        .begin_click(&frame, Button::Left, Instant::now())
+        .unwrap();
+    assert!(
+        input
+            .poll(Some(&frame), false, 2, Instant::now())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !input
+            .snapshot(Some(sequence), &state(input.epoch(), true))
+            .unwrap()
+    );
+    let effects = input.poll(Some(&frame), false, 2, Instant::now()).unwrap();
+    assert!(matches!(
+        &effects[..],
+        [PointerEffect::Send(InputCommand::Button {
+            down: false,
+            point: [-100, -100],
+            ..
+        })]
+    ));
+    assert!(!input.owns_button(Button::Left));
+}
+
+#[test]
+fn early_drag_up_releases_instead_of_replaying_unsendable_motion() {
+    let mut input = InputState::default();
+    input.focus(true);
+    let frame = header(1, 1);
+    let (sequence, _) = input
+        .begin_click(&frame, Button::Left, Instant::now())
+        .unwrap();
+    input
+        .queue_pointer(&frame, Pointer::Move([50, 50]))
+        .unwrap();
+    input.queue_pointer(&frame, up()).unwrap();
+    input
+        .snapshot(Some(sequence), &state(input.epoch(), true))
+        .unwrap();
+    assert!(matches!(
+        &input.poll(Some(&frame), false, 1, Instant::now()).unwrap()[..],
+        [PointerEffect::Release("gesture_cancelled")]
+    ));
+}
+
+#[test]
+fn old_epoch_snapshot_and_push_cannot_ack_new_reset() {
+    let mut input = InputState::default();
+    let (reset, _) = input.invalidate().unwrap();
+    let old = input.epoch();
+    input.queue_reset(reset, 1);
+    let (_, InputCommand::Keyboard { sequence, .. }) = input.prepare().unwrap().unwrap() else {
+        panic!()
+    };
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 2);
+    let (_, InputCommand::Keyboard { sequence: new, .. }) = input.prepare().unwrap().unwrap()
+    else {
+        panic!()
+    };
+    assert!(!input.snapshot(Some(sequence), &state(old, false)).unwrap());
+    assert!(!input.snapshot(None, &state(input.epoch(), true)).unwrap());
+    assert!(!input.synchronized());
+    input
+        .snapshot(Some(new), &state(input.epoch(), true))
+        .unwrap();
+    assert!(input.synchronized());
+}
+
+#[test]
+fn gesture_is_bounded_motion_coalesces_and_deadline_releases() {
+    let mut input = begin_activation();
+    for n in 0..100 {
+        input
+            .queue_pointer(&header(1, 1), Pointer::Move([n, n]))
+            .unwrap();
+    }
+    assert_eq!(input.gesture.len(), 2);
+    for _ in 2..GESTURE_LIMIT {
+        input.queue_pointer(&header(1, 1), down()).unwrap();
+    }
+    assert!(input.queue_pointer(&header(1, 1), up()).is_err());
+    assert!(matches!(
+        &input
+            .poll(None, false, 1, Instant::now() + Duration::from_secs(6))
+            .unwrap()[..],
+        [PointerEffect::Release("activation_timeout")]
+    ));
+}
+
+#[test]
+fn layout_change_cancels_initial_activation_click() {
+    let mut input = begin_activation();
+    input
+        .activation(1, ActivationOutcome::NotForeground, 2)
+        .unwrap();
+    let mut frame = header(2, 2);
+    frame.geometry.layout_revision = 2;
+    assert!(matches!(
+        &input.poll(Some(&frame), false, 2, Instant::now()).unwrap()[..],
+        [PointerEffect::Release("gesture_cancelled")]
+    ));
+}
+
+#[test]
+fn explicit_begin_click_discards_old_queued_keys_and_gesture() {
+    let mut input = InputState::default();
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 1);
+    acknowledge_reset(&mut input);
+    input
+        .observe(
+            7,
+            RawKey::from_win32_message(0x100, 0x41, 0x1e0001).unwrap(),
+            true,
+        )
+        .unwrap();
+    input.prepare().unwrap().unwrap();
+    input
+        .observe(
+            8,
+            RawKey::from_win32_message(0x100, 0x42, 0x300001).unwrap(),
+            true,
+        )
+        .unwrap();
+    let (sequence, cancelled) = input
+        .begin_click(&header(1, 1), Button::Left, Instant::now())
+        .unwrap();
+    assert_eq!(cancelled, vec![8]);
+    input
+        .snapshot(Some(sequence), &state(input.epoch(), true))
+        .unwrap();
+    assert!(input.prepare().unwrap().is_none());
+    assert!(input.synchronized());
+}

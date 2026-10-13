@@ -35,14 +35,31 @@ logs source paints, capture arrivals and geometry binding results to diagnose st
 pixels. Neither source uses a periodic animation timer. Never run the fixture on a normal user
 desktop by bypassing that machine check.
 
-The runtime owns one MTA thread, a Windows message pump and one shared D3D11
-device. Network tasks run on Tokio and communicate through a bounded command
-queue. The native thread waits on window changes and message wakeups; it has no
-polling timer. Control/input replies and media use separate QUIC streams. While
-a media send is in flight, capture retains the newest owned raw image. The host
-does not drop already encoded predictive frames to catch up. A timed-out frame
-requires an IDR before continuing. Capture/codec failures retire the attachment
+The runtime owns the native MTA thread and Windows message pump. Network tasks
+run on Tokio and communicate through a bounded command queue. `ActiveAttachment`
+owns the controller and funnels release, retirement and disconnect through one
+cleanup path. `WindowStream` owns capture, immutable pixel/geometry bindings,
+mapping history and delivery state. The native thread waits on window changes
+and message wakeups; it has no polling timer.
+
+A separate MTA worker owns the encoder, with one queued job and one completion
+slot. Encoding therefore does not occupy the native actor. A completion is
+published only for the current attachment and the job's still-valid geometry;
+discarding an encoded picture forces a fresh IDR. Capture retains the newest
+owned raw image while encoding or transmission is busy. Control/input replies
+and media use separate QUIC streams. Capture/codec failures retire the attachment
 and remain observable in the event stream.
+
+Detaching cancels the attachment's encoding without waiting for the worker.
+Process shutdown releases native input before joining it. The encoder's
+three-second deadline is cooperative: synchronous driver calls and contention
+on the shared D3D11 device cannot be given a hard termination bound.
+
+The lab also confirmed an unresolved Windows CaptureService deadlock when source
+closure races with stopping capture. `GraphicsCaptureSession::Close` can block
+the native actor, preventing retirement notifications and normal shutdown.
+This is tracked separately from the refactor; see the
+[source-close diagnosis and follow-up](../../docs/remote-debug.md#状态所有权重构与关闭故障同日).
 
 Video includes an opaque mapping ID and physical capture origin derived from
 DWM frame bounds, alongside the actual control snapshot. Pointer coordinates
@@ -58,9 +75,10 @@ the same layout; resize/DPI/nonclient changes still require a matching new frame
 Keyboard reset establishes the input epoch and control lease. Activate requests
 must satisfy Windows foreground policy; an observed foreground refusal is
 reported as `NotForeground`, distinct from identity, geometry and platform errors.
-The resulting `WindowChanged` precedes either `Active` or `NotForeground` on the
-control stream, allowing the client to wait for a presented mapping with that geometry before its first
-pointer action. If Windows refuses activation, `BeginClick` can establish a new
+The `Activation` result carries its foreground outcome and resulting window
+snapshot together, allowing the client to wait for a presented mapping with that
+geometry before its first pointer action. If Windows refuses activation,
+`BeginClick` can establish a new
 epoch using a pending real user DOWN. The controller validates the mapped target,
 raises it with guarded owner-family topmost restoration if needed, and verifies
 the hit target before inserting that one DOWN. There is no extra synthetic click.
@@ -70,7 +88,9 @@ owned button in the same epoch even without foreground. No reset follows the DOW
 Ordinary pointer/key operations use the formal controller's current desktop,
 target, epoch and geometry checks. Focus loss,
 resize, input release, detach and disconnect release owned input and invalidate
-its epoch. Failed cleanup keeps the lease in `Releasing` and blocks replacement;
+its epoch. A `Detached` reply or unsolicited `AttachmentRetired` notification
+reports logical retirement and native cleanup separately. Failed cleanup keeps
+the lease in `Releasing` and blocks replacement;
 a later attach retries the native pending cleanup before claiming a target.
 Secure desktops and elevated-target input are not implemented by this host.
 

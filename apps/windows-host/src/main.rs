@@ -1,6 +1,10 @@
 //! Explicit-target Windows host for AnyRemote sessions.
 
 #[cfg(windows)]
+mod attachment;
+#[cfg(windows)]
+mod encoder_worker;
+#[cfg(windows)]
 mod fixture;
 #[cfg(windows)]
 mod native;
@@ -8,6 +12,8 @@ mod native;
 mod network;
 #[cfg(windows)]
 mod runtime;
+#[cfg(windows)]
+mod window_stream;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {

@@ -1,8 +1,6 @@
-use crate::runtime::{Bridge, Message};
+use crate::runtime::{Bridge, Message, Outbound};
 use anyhow::{Context, Result};
-use anyremote_session::{
-    ControlRequest, InputRequest, Link, Server, ServerEvent, read_message, write_message,
-};
+use anyremote_session::{ControlRequest, InputRequest, Link, Server, read_message, write_message};
 use anyremote_windows_video::Cancellation;
 use std::{
     io::BufRead,
@@ -119,22 +117,13 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     };
     let route = async {
         while let Some(event) = event_receiver.recv().await {
-            let input = matches!(
-                &event,
-                ServerEvent::InputAck { .. }
-                    | ServerEvent::Error {
-                        code: anyremote_session::ErrorCode::InputRejected,
-                        ..
-                    }
-            );
-            if input {
-                input_events
+            match event {
+                Outbound::Input(event) => input_events
                     .try_send(event)
-                    .context("input reply queue is full or closed")?;
-            } else {
-                control_events
+                    .context("input reply queue is full or closed")?,
+                Outbound::Control(event) => control_events
                     .try_send(event)
-                    .context("control reply queue is full or closed")?;
+                    .context("control reply queue is full or closed")?,
             }
         }
         Ok::<(), anyhow::Error>(())

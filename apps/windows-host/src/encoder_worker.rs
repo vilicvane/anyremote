@@ -1,0 +1,288 @@
+//! One bounded encoder thread. Native window/input ownership never crosses it.
+use crate::native;
+use anyhow::{Context, Result, ensure};
+use anyremote_windows_graphics::{Device, Image};
+use anyremote_windows_video::{
+    Cancellation, EncodedFrame, Encoder, EncoderBackend, EncoderOptions, FrameTiming,
+    StreamDescription, Wait,
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Job {
+    pub attachment: u64,
+    pub image: Image,
+    pub captured: i64,
+    pub keyframe: bool,
+    pub cancellation: Cancellation,
+}
+
+pub(crate) struct Completion {
+    pub attachment: u64,
+    pub packet: Result<EncodedFrame>,
+}
+
+pub(crate) struct EncoderWorker {
+    jobs: Option<mpsc::SyncSender<Job>>,
+    result: Arc<Mutex<Option<Completion>>>,
+    ended: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<()>>>,
+}
+
+impl EncoderWorker {
+    pub fn new(
+        device: Arc<Device>,
+        software: bool,
+        thread_id: u32,
+        wake: u32,
+        diagnostics: bool,
+    ) -> Result<Self> {
+        let (jobs, receiver) = mpsc::sync_channel::<Job>(1);
+        let result = Arc::new(Mutex::new(None));
+        let output = result.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let worker_ended = ended.clone();
+        let thread = std::thread::Builder::new()
+            .name("anyremote-encoder".into())
+            .spawn(move || {
+                // Even an initialization error or panic must wake the native actor.
+                struct WakeOnExit(u32, u32, Arc<AtomicBool>);
+                impl Drop for WakeOnExit {
+                    fn drop(&mut self) {
+                        self.2.store(true, Ordering::Release);
+                        native::wake_thread(self.0, self.1);
+                    }
+                }
+                let _wake = WakeOnExit(thread_id, wake, worker_ended);
+                let _apartment = native::Apartment::new()?;
+                let mut current: Option<(u64, Encoder, i64)> = None;
+                let options = EncoderOptions {
+                    backend: if software {
+                        EncoderBackend::Software
+                    } else {
+                        EncoderBackend::Hardware
+                    },
+                    frame_rate: [30, 1],
+                    bitrate: 8_000_000,
+                    ..Default::default()
+                };
+                process_jobs(
+                    receiver,
+                    output,
+                    || native::wake_thread(thread_id, wake),
+                    |job| {
+                        if diagnostics {
+                            native::trace("encode_begin", Some(job.attachment));
+                        }
+                        let packet = (|| -> Result<EncodedFrame> {
+                            ensure!(
+                                !job.cancellation.is_cancelled(),
+                                "attachment retired before encode"
+                            );
+                            let size = job.image.size();
+                            if current
+                                .as_ref()
+                                .is_none_or(|(id, _, _)| *id != job.attachment)
+                            {
+                                current = Some((
+                                    job.attachment,
+                                    Encoder::new(
+                                        device.clone(),
+                                        StreamDescription {
+                                            stream_id: job.attachment,
+                                            generation: 1,
+                                            size,
+                                        },
+                                        options.clone(),
+                                    )?,
+                                    0,
+                                ));
+                            }
+                            let (_, encoder, last_time) =
+                                current.as_mut().expect("encoder initialized");
+                            if encoder.description().size != size {
+                                let generation = encoder
+                                    .description()
+                                    .generation
+                                    .checked_add(1)
+                                    .context("video generation exhausted")?;
+                                encoder.reconfigure(
+                                    StreamDescription {
+                                        stream_id: job.attachment,
+                                        generation,
+                                        size,
+                                    },
+                                    options.clone(),
+                                )?;
+                            }
+                            if job.keyframe {
+                                encoder.request_keyframe();
+                            }
+                            let timestamp = job
+                                .captured
+                                .max(last_time.checked_add(1).context("video time exhausted")?);
+                            let packet = encoder.encode(
+                                &job.image,
+                                FrameTiming {
+                                    timestamp_100ns: timestamp,
+                                    duration_100ns: 333_334,
+                                },
+                                Wait {
+                                    deadline: Instant::now() + Duration::from_secs(3),
+                                    cancellation: &job.cancellation,
+                                },
+                            )?;
+                            *last_time = timestamp;
+                            Ok(packet)
+                        })();
+                        if diagnostics {
+                            native::trace("encode_end", Some(job.attachment));
+                        }
+                        Completion {
+                            attachment: job.attachment,
+                            packet,
+                        }
+                    },
+                );
+                Ok(())
+            })?;
+        Ok(Self {
+            jobs: Some(jobs),
+            result,
+            ended,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn submit(&self, job: Job) -> Result<bool> {
+        match self
+            .jobs
+            .as_ref()
+            .context("encoder worker stopped")?
+            .try_send(job)
+        {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("encoder worker stopped"),
+        }
+    }
+
+    pub fn take(&self, attachment: Option<u64>) -> Result<Option<Completion>> {
+        ensure!(
+            !self.ended.load(Ordering::Acquire),
+            "encoder worker terminated unexpectedly"
+        );
+        Ok(take_completion(&self.result, attachment))
+    }
+
+    /// Called only after native input teardown. A synchronous driver call may
+    /// outlive its cooperative deadline; shutdown never claims a hard bound.
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("encoder worker panicked"))??;
+        }
+        Ok(())
+    }
+}
+
+fn take_completion(
+    slot: &Mutex<Option<Completion>>,
+    attachment: Option<u64>,
+) -> Option<Completion> {
+    slot.lock()
+        .expect("encoder result poisoned")
+        .take()
+        .filter(|completion| Some(completion.attachment) == attachment)
+}
+
+impl Drop for EncoderWorker {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            eprintln!("encoder shutdown: {error:#}");
+        }
+    }
+}
+
+// A single result slot cannot block encoder teardown when the actor has retired
+// its attachment or stopped consuming. The serial worker preserves job order;
+// a newer attachment's completion may replace only an older completion.
+fn process_jobs<T, R>(
+    receiver: mpsc::Receiver<T>,
+    output: Arc<Mutex<Option<R>>>,
+    wake: impl Fn(),
+    mut encode: impl FnMut(T) -> R,
+) {
+    while let Ok(job) = receiver.recv() {
+        let completed = encode(job);
+        *output.lock().expect("encoder result poisoned") = Some(completed);
+        wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_encoder_has_one_pending_job_and_does_not_block_its_owner() {
+        let (jobs, receiver) = mpsc::sync_channel(1);
+        let output = Arc::new(Mutex::new(None));
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (wake, woke) = mpsc::channel();
+        let result = output.clone();
+        let worker = std::thread::spawn(move || {
+            process_jobs(
+                receiver,
+                result,
+                || {
+                    let _ = wake.send(());
+                },
+                |job| {
+                    if job == 1 {
+                        entered.send(()).unwrap();
+                        gate.recv().unwrap();
+                    }
+                    job
+                },
+            )
+        });
+        jobs.try_send(1).unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        jobs.try_send(2).unwrap();
+        assert!(matches!(jobs.try_send(3), Err(mpsc::TrySendError::Full(3))));
+        // The owner remains free to process release/retirement; all communication
+        // from it uses try_send and no completion needs to be consumed to stop.
+        drop(jobs);
+        release.send(()).unwrap();
+        woke.recv_timeout(Duration::from_secs(2)).unwrap();
+        woke.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(output.lock().unwrap().take(), Some(2));
+    }
+
+    #[test]
+    fn late_retired_completion_cannot_publish_or_fail_the_new_attachment() {
+        let slot = Mutex::new(Some(Completion {
+            attachment: 10,
+            packet: Err(anyhow::anyhow!("retired encode failed")),
+        }));
+        assert!(take_completion(&slot, Some(11)).is_none());
+        *slot.lock().unwrap() = Some(Completion {
+            attachment: 11,
+            packet: Err(anyhow::anyhow!("current encode failed")),
+        });
+        assert_eq!(take_completion(&slot, Some(11)).unwrap().attachment, 11);
+        assert!(take_completion(&slot, Some(11)).is_none());
+    }
+}

@@ -1,33 +1,26 @@
 use crate::{
-    attachment_switch::{AttachmentSwitch, Plan, Selection, Step},
     commands::{self, Command, Request},
+    core::{ClientCore, Effect},
     frame_queue::FrameQueue,
     input_gate::in_client,
+    input_state::{Pointer, PointerEffect},
     mapping::image_point,
     network::{self, Events, Incoming, Outgoing},
-    presenter::Presenter,
+    video_view::VideoView,
     viewer::{self, Viewer},
 };
 use anyhow::{Context, Result, bail, ensure};
-use anyremote_input::{Keyboard, KeyboardEvent, RawKey};
-use anyremote_session::{
-    Attachment, Command as Control, ControlRequest, InputCommand, InputRequest, ServerEvent,
-    media::VideoHeader,
-};
-use anyremote_windows_capture::{Capture, Options as CaptureOptions, Target};
-use anyremote_windows_graphics::{Device, DevicePolicy, Image};
-use anyremote_windows_video::{
-    AlphaPlane, Cancellation, Decoder, DecoderBackend, DecoderOptions, EncodedFrame, FrameTiming,
-    StreamDescription, Wait,
-};
+use anyremote_input::RawKey;
+use anyremote_session::Command as Control;
+use anyremote_windows_graphics::{Device, DevicePolicy};
+use anyremote_windows_video::{DecoderBackend, DecoderOptions};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
     io::{BufRead, Read, Write},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::mpsc;
 use windows::Win32::{
@@ -114,446 +107,163 @@ impl Drop for Apartment {
     }
 }
 
-struct Pending {
-    ids: Vec<u64>,
-    keyboard: bool,
-    epoch: u64,
-    started: Instant,
-}
-struct Sample {
-    id: u64,
-    points: Vec<[u32; 2]>,
-    header: VideoHeader,
-    capture: Capture,
-    deadline: Instant,
-}
-
-struct DeferredPointer {
-    attachment: u64,
-    layout_revision: u64,
-    size: [u32; 2],
-    point: [i32; 2],
-    button: Option<anyremote_input::Button>,
-    down: bool,
-}
-
 struct Client {
-    device: Arc<Device>,
-    decoder: Decoder,
-    decoder_options: DecoderOptions,
-    cancellation: Cancellation,
-    presenter: Option<Presenter>,
-    image: Option<Image>,
-    header: Option<VideoHeader>,
-    sample: Option<Sample>,
+    core: ClientCore,
+    video: VideoView,
     network: mpsc::Sender<Outgoing>,
     frames: Arc<Mutex<FrameQueue>>,
     thread_id: u32,
-    connected: bool,
-    session_id: Option<u64>,
-    attachment: Option<Attachment>,
-    switching: AttachmentSwitch,
-    remembered_window: Option<u64>,
-    wire_id: u64,
-    pending: HashMap<u64, Pending>,
-    keyboard: Keyboard,
-    keys: VecDeque<(KeyboardEvent, u64)>,
-    epoch: u64,
-    focused: bool,
-    buttons: Vec<anyremote_input::Button>,
-    local_buttons: Vec<anyremote_input::Button>,
-    activation: Option<u64>,
-    arming: bool,
-    activation_mapping: u64,
-    activation_deadline: Option<Instant>,
-    click_bootstrap: bool,
-    click_fallback: bool,
-    deferred: VecDeque<DeferredPointer>,
-    windows: Vec<anyremote_session::WindowInfo>,
     last_status: String,
-    recovery_requested: Option<u64>,
-    rendered: u64,
     running: bool,
-    // Drop the native window after capture, decoder and swapchain owners.
+    // GPU resources and sample capture are dropped before their target HWND.
     viewer: Viewer,
 }
 
 impl Client {
     fn send(&mut self, outgoing: Outgoing) -> Result<()> {
         if let Err(error) = self.network.try_send(outgoing) {
-            // Closing the sender terminates the connection worker even when its queue is full.
-            // Queued UP/reset events are never silently dropped while forwarding continues.
             self.running = false;
             bail!("network command queue unavailable; connection will close: {error}");
         }
         Ok(())
     }
-
-    fn next_id(&mut self, ids: Vec<u64>, keyboard: bool) -> Result<u64> {
-        ensure!(self.connected, "not connected");
-        if self.pending.len() >= 256 {
-            self.running = false;
-            bail!("request queue overflow; connection will close for input cleanup");
-        }
-        self.wire_id = self
-            .wire_id
-            .checked_add(1)
-            .context("wire request ID exhausted")?;
-        self.pending.insert(
-            self.wire_id,
-            Pending {
-                ids,
-                keyboard,
-                epoch: self.epoch,
-                started: Instant::now(),
-            },
-        );
-        Ok(self.wire_id)
-    }
-
-    fn control(&mut self, id: u64, command: Control) -> Result<()> {
-        let wire = self.next_id(vec![id], false)?;
-        emit(json!({"event":"send_control","id":id,"wire_id":wire,"command":command}))?;
-        self.send(Outgoing::Control(ControlRequest { id: wire, command }))
-    }
-
-    fn input(&mut self, ids: Vec<u64>, command: InputCommand, keyboard: bool) -> Result<()> {
-        let attachment = self.attached()?;
-        let wire = self.next_id(ids, keyboard)?;
-        emit(
-            json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command}),
-        )?;
-        self.send(Outgoing::Input(InputRequest {
-            id: wire,
-            attachment,
-            command,
-        }))
-    }
-
-    fn attached(&self) -> Result<u64> {
-        ensure!(!self.switching.busy(), "window switch is in progress");
-        self.attachment
-            .as_ref()
-            .map(|a| a.id)
-            .context("no active attachment")
-    }
-
     fn error(id: u64, code: &str, error: impl std::fmt::Display) -> Result<()> {
         emit(json!({"event":"error","id":id,"code":code,"message":error.to_string()}))
     }
-
-    fn select_window(&mut self, id: u64, window: Option<u64>) -> Result<()> {
-        ensure!(self.connected, "not connected");
-        ensure!(window != Some(0), "window id must be nonzero");
-        if let Some(previous) = self.switching.select(Selection { id, window }) {
-            Self::error(
-                previous.id,
-                "superseded",
-                "a newer window selection replaced this request",
+    fn apply_effects(&mut self) -> Result<()> {
+        for effect in self.core.take_effects() {
+            match effect {
+                Effect::Control(request) => self.send(Outgoing::Control(request))?,
+                Effect::Input(request) => self.send(Outgoing::Input(request))?,
+                Effect::Connect(id) => self.send(Outgoing::Connect(id))?,
+                Effect::Disconnect(id) => self.send(Outgoing::Disconnect(id))?,
+                Effect::ClearVideo { queue } => {
+                    self.video.clear(queue)?;
+                    self.viewer.clear_surface();
+                }
+                Effect::SelectWindow(window) => self.viewer.select_window(window),
+                Effect::WindowsChanged => self.viewer.set_windows(
+                    self.core
+                        .windows
+                        .iter()
+                        .map(|w| (w.window_id, w.title.clone()))
+                        .collect(),
+                ),
+                Effect::Log(value) => emit(value)?,
+            }
+        }
+        let update = self.video.take_update();
+        self.apply_video(update)
+    }
+    fn apply_video(&mut self, update: crate::video_view::VideoUpdate) -> Result<()> {
+        for event in update.events {
+            emit(event)?;
+        }
+        if update.presented {
+            self.viewer.surface_presented();
+        }
+        if update.keyframe
+            && !self.core.switching.busy()
+            && let Some(attachment) = &self.core.attachment
+        {
+            self.core.control(
+                0,
+                Control::RequestKeyframe {
+                    attachment: attachment.id,
+                },
+                Instant::now(),
             )?;
         }
-        emit(json!({"event":"selection","id":id,"window_id":window,"attachment":self.attachment}))?;
-        self.drive_switch(None)
-    }
-
-    fn cancel_selection(&mut self, code: &str, reason: &str) -> Result<()> {
-        if let Some(selection) = self.switching.cancel() {
-            Self::error(selection.id, code, reason)?;
-        }
         Ok(())
     }
-
-    fn clear_display(&mut self, clear_queue: bool) -> Result<()> {
-        self.header = None;
-        self.image = None;
-        if let Some(sample) = self.sample.take() {
-            Self::error(
-                sample.id,
-                "attachment_changed",
-                "pixel sample cancelled by window transition",
-            )?;
-        }
-        self.presenter = None;
-        self.viewer.clear_surface();
-        if clear_queue {
-            self.frames.lock().expect("frame queue poisoned").clear();
-        }
-        self.decoder = Decoder::new(self.device.clone(), self.decoder_options.clone())?;
-        self.recovery_requested = None;
-        Ok(())
-    }
-
-    fn drive_switch(&mut self, completion: Option<&ServerEvent>) -> Result<()> {
-        let current = self.attachment.as_ref().map(|a| (a.id, a.window_id));
-        let Some(plan) = self.switching.plan(current) else {
-            return Ok(());
-        };
-        match plan {
-            Plan::Send(step) => {
-                self.invalidate_input()?;
-                self.remembered_window = None;
-                self.clear_display(true)?;
-                let command = match step {
-                    Step::Detach(attachment) => Control::Detach { attachment },
-                    Step::Attach(window_id) => Control::Attach { window_id },
-                };
-                self.control(0, command)?;
-                self.switching.sent(self.wire_id, step);
-            }
-            Plan::Complete(selection) => {
-                self.remembered_window = selection.window;
-                if let Some(window) = selection.window {
-                    self.viewer.select_window(window);
-                }
-                let event = match completion {
-                    Some(event) => Some(event.clone()),
-                    None => self.attachment.as_ref().and_then(|attachment| {
-                        self.windows
-                            .iter()
-                            .find(|w| w.window_id == attachment.window_id)
-                            .map(|window| ServerEvent::Attached {
-                                request_id: 0,
-                                attachment: attachment.clone(),
-                                window: window.clone(),
-                            })
-                    }),
-                };
-                if selection.id != 0
-                    && let Some(event) = event
-                {
-                    emit(
-                        json!({"event":"reply","id":selection.id,"wire_id":request_id(&event),"message":event,"unchanged":completion.is_none()}),
-                    )?;
-                } else {
-                    emit(
-                        json!({"event":"selection_complete","id":selection.id,"window_id":selection.window,"attachment":self.attachment,"unchanged":completion.is_none()}),
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn invalidate_input(&mut self) -> Result<KeyboardEvent> {
-        self.activation = None;
-        self.arming = false;
-        self.activation_deadline = None;
-        self.click_bootstrap = false;
-        self.click_fallback = false;
-        self.deferred.clear();
-        self.local_buttons.clear();
-        for (_, id) in self.keys.drain(..) {
-            if id != 0 {
-                Self::error(id, "input_reset", "queued input invalidated by reset")?;
-            }
-        }
-        self.buttons.clear();
-        let reset = self.keyboard.reset()?;
-        let KeyboardEvent::KeyboardReset { epoch } = reset else {
-            unreachable!()
-        };
-        self.epoch = epoch;
-        Ok(reset)
-    }
-
-    fn reset_input(&mut self, id: u64) -> Result<()> {
-        let reset = self.invalidate_input()?;
-        self.keys.push_back((reset, id));
-        self.flush_keys()
-    }
-
     fn activate(&mut self, id: u64) -> Result<()> {
-        let attachment = self.attached()?;
-        self.invalidate_input()?;
-        self.control(id, Control::Activate { attachment })?;
-        self.activation = Some(self.wire_id);
-        self.arming = true;
-        self.activation_mapping = self.header.as_ref().map_or(0, |h| h.mapping_id);
-        self.activation_deadline = Some(Instant::now() + Duration::from_secs(5));
-        Ok(())
+        self.core.activate(
+            id,
+            self.video.header().map_or(0, |h| h.mapping_id),
+            Instant::now(),
+        )
     }
-
-    fn refresh_status(&mut self) {
-        let input = if !self.connected {
-            "Disconnected - Connect to retry"
-        } else if self.switching.busy() {
-            "Switching window - waiting for attachment cleanup / acknowledgment"
-        } else if self.attachment.is_none() {
-            "Select a remote window and Attach"
-        } else if self.arming {
-            "Input waiting for remote activation / reset acknowledgment"
-        } else if !self.focused {
-            "Input paused - click the video to control the remote window"
-        } else if !self.keyboard.is_synchronized() {
-            "Input paused - click the remote client area to retry activation"
-        } else if !self.remote_foreground() {
-            "Input paused - remote window is not foreground; click to activate"
-        } else {
-            "Input ready - remote client area accepts mouse and keyboard"
-        };
-        let status = format!(
-            "{input} | window {} | switching to {:?} | attachment {} | epoch {} | frame {} | pending {}",
-            self.attachment.as_ref().map_or(0, |a| a.window_id),
-            self.switching.desired().and_then(|s| s.window),
-            self.attachment.as_ref().map_or(0, |a| a.id),
-            self.epoch,
-            self.rendered,
-            self.pending.len()
-        );
-        if status != self.last_status {
-            self.viewer.set_status(&status);
-            self.last_status = status;
-        }
-    }
-
-    fn remote_foreground(&self) -> bool {
-        self.windows.iter().any(|w| {
-            w.foreground && Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id)
-        })
-    }
-
     fn begin_click(
         &mut self,
         id: u64,
         point: [i32; 2],
         button: anyremote_input::Button,
     ) -> Result<()> {
-        let header = self.header.clone().context("no displayed frame mapping")?;
+        self.core.attached()?;
+        let header = self.video.header().context("no displayed frame mapping")?;
         ensure!(
             in_client(point, header.size, &header.geometry),
             "click outside remote client area"
         );
-        let deferred = std::mem::take(&mut self.deferred);
-        let reset = self.invalidate_input()?;
-        let batch = self.keyboard.prepare(&[reset])?;
-        let sequence = batch.sequence();
-        self.deferred = deferred;
-        self.input(
-            vec![id],
-            InputCommand::BeginClick {
-                sequence,
-                epoch: self.epoch,
-                mapping_id: header.mapping_id,
-                point,
-                button: button.into(),
-            },
-            true,
-        )?;
-        self.local_buttons.push(button);
-        self.click_bootstrap = true;
-        self.arming = true;
-        self.activation_mapping = header.mapping_id;
-        self.activation_deadline = Some(Instant::now() + Duration::from_secs(5));
-        self.control(
-            0,
-            Control::RequestKeyframe {
-                attachment: self.attached()?,
-            },
-        )?;
+        self.core
+            .begin_click(id, header, point, button, Instant::now())?;
         Ok(())
     }
-
-    fn update_windows(&self) {
-        self.viewer.set_windows(
-            self.windows
-                .iter()
-                .map(|w| (w.window_id, w.title.clone()))
-                .collect(),
-        );
-    }
-
-    fn flush_keys(&mut self) -> Result<()> {
-        if self.keys.is_empty() || self.attachment.is_none() {
-            return Ok(());
-        }
-        let count = if matches!(
-            self.keys.front(),
-            Some((KeyboardEvent::KeyboardReset { .. }, _))
-        ) {
-            1
-        } else {
-            self.keys.len().min(256)
-        };
-        let events: Vec<_> = self
-            .keys
-            .iter()
-            .take(count)
-            .map(|(event, _)| event.clone())
-            .collect();
-        let batch = match self.keyboard.prepare(&events) {
-            Ok(batch) => batch,
-            Err(anyremote_input::Error::InFlight) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let ids = self.keys.drain(..count).map(|(_, id)| id).collect();
-        self.input(
-            ids,
-            InputCommand::Keyboard {
-                sequence: batch.sequence(),
-                events: batch.events().iter().cloned().map(Into::into).collect(),
-            },
-            true,
-        )
-    }
-
     fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<()> {
-        if self.keys.len() >= 256 {
-            self.reset_input(0)?;
-            bail!("keyboard queue overflow; reset required before further input");
+        let forwarding = forwarding
+            && self.core.connected()
+            && self.core.attachment.is_some()
+            && !self.core.switching.busy();
+        match self.core.input.observe(id, raw, forwarding) {
+            Ok(true) => self.core.flush_keys(Instant::now()),
+            Ok(false) => {
+                if id != 0 {
+                    emit(
+                        json!({"event":"input_ignored","id":id,"synchronized":self.core.input.synchronized(),"epoch":self.core.input.epoch()}),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.core.release(Instant::now())?;
+                Err(error)
+            }
         }
-        if let Some(event) = self.keyboard.observe(
-            raw,
-            forwarding && self.connected && self.attachment.is_some() && !self.switching.busy(),
-        )? {
-            self.keys.push_back((event, id));
-            self.flush_keys()?;
+    }
+    fn pointer_context(&self, point: [i32; 2], release: bool) -> Result<u64> {
+        let attachment = self.core.attached()?;
+        ensure!(
+            self.core.input.synchronized(),
+            "input reset not acknowledged"
+        );
+        let header = self.video.header().context("no displayed frame mapping")?;
+        ensure!(
+            header.attachment == attachment,
+            "displayed frame belongs to another attachment"
+        );
+        ensure!(
+            release || in_client(point, header.size, &header.geometry),
+            "point outside remote client area"
+        );
+        Ok(header.mapping_id)
+    }
+    fn pointer(&mut self, id: u64, pointer: Pointer) -> Result<()> {
+        let (point, release) = match pointer {
+            Pointer::Move(p) | Pointer::Wheel { point: p, .. } => (p, false),
+            Pointer::Button { point, down, .. } => (point, !down),
+        };
+        let mapping = self.pointer_context(point, release)?;
+        if let Some(command) = self.core.input.pointer(mapping, pointer) {
+            self.core.send_input(vec![id], command, Instant::now())?;
         } else if id != 0 {
-            emit(
-                json!({"event":"input_ignored","id":id,"synchronized":self.keyboard.is_synchronized(),"epoch":self.epoch}),
-            )?;
+            emit(json!({"event":"input_ignored","id":id,"epoch":self.core.input.epoch()}))?;
         }
         Ok(())
     }
-
-    fn pointer_context(&self, point: [i32; 2]) -> Result<(u64, u64)> {
-        self.attached()?;
+    /// JSON and toolbar/list intents enter this same dispatcher. Local focus is
+    /// deliberately a separate native intent; Focus requests remote activation.
+    fn command(&mut self, Request { id, command }: Request) -> Result<()> {
         ensure!(
-            self.keyboard.is_synchronized(),
-            "input reset has not been acknowledged"
+            !self.core.duplicate(id) && (id == 0 || self.video.sample_id() != Some(id)),
+            "duplicate pending command id"
         );
-        let header = self.header.as_ref().context("no displayed frame mapping")?;
-        ensure!(
-            Some(header.attachment) == self.attachment.as_ref().map(|a| a.id),
-            "stale displayed attachment"
-        );
-        ensure!(
-            (0..2).all(|i| point[i] >= 0 && (point[i] as u32) < header.size[i]),
-            "point outside displayed image"
-        );
-        Ok((self.epoch, header.mapping_id))
-    }
-
-    fn command(&mut self, request: Request) -> Result<()> {
-        let id = request.id;
-        ensure!(
-            !self.pending.values().any(|p| p.ids.contains(&id))
-                && !self.keys.iter().any(|(_, old)| *old == id)
-                && self
-                    .switching
-                    .desired()
-                    .is_none_or(|selection| selection.id != id)
-                && self.sample.as_ref().is_none_or(|s| s.id != id),
-            "duplicate pending request id"
-        );
-        match request.command {
-            Command::List => self.control(id, Control::ListWindows)?,
-            Command::Attach { window_id } => {
-                self.select_window(id, Some(window_id))?;
+        let now = Instant::now();
+        match command {
+            Command::List => {
+                self.core.control(id, Control::ListWindows, now)?;
             }
-            Command::Detach => {
-                self.remembered_window = None;
-                self.select_window(id, None)?;
-            }
+            Command::Attach { window_id } => self.core.select(id, Some(window_id), now)?,
+            Command::Detach => self.core.select(id, None, now)?,
             Command::Focus => self.activate(id)?,
             Command::BeginClick { point, button } => self.begin_click(id, point, button.into())?,
             Command::Resize { size } => {
@@ -561,43 +271,40 @@ impl Client {
                     size.into_iter().all(|n| n > 0 && n <= 16384),
                     "invalid remote client size"
                 );
-                self.control(
+                self.core.control(
                     id,
                     Control::Resize {
-                        attachment: self.attached()?,
+                        attachment: self.core.attached()?,
                         size,
                     },
+                    now,
                 )?;
             }
-            Command::Keyframe => self.control(
-                id,
-                Control::RequestKeyframe {
-                    attachment: self.attached()?,
-                },
-            )?,
+            Command::Keyframe => {
+                self.core.control(
+                    id,
+                    Control::RequestKeyframe {
+                        attachment: self.core.attached()?,
+                    },
+                    now,
+                )?;
+            }
             Command::State => {
                 let queue = self.frames.lock().expect("frame queue poisoned");
                 emit(
-                    json!({"event":"state","id":id,"connected":self.connected,"attachment":self.attachment,"switching":self.switching.busy(),"switching_to":self.switching.desired().and_then(|s|s.window),"epoch":self.epoch,"synchronized":self.keyboard.is_synchronized(),"frame":self.header,"queued":queue.len(),"dropped":queue.dropped(),"pending":self.pending.len(),"focused":self.focused}),
+                    json!({"event":"state","id":id,"connected":self.core.connected(),"attachment":self.core.attachment,
+                    "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.window),
+                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"frame":self.video.header(),
+                    "queued":queue.len(),"dropped":queue.dropped(),"pending":self.core.pending_count(),"focused":self.core.input.focused()}),
                 )?;
                 drop(queue);
-                if self.connected {
-                    self.control(id, Control::Status)?;
+                if self.core.connected() {
+                    self.core.control(id, Control::Status, now)?;
                 }
             }
-            Command::Inputreset => {
-                self.attached()?;
-                self.reset_input(id)?;
-            }
-            Command::Disconnect => {
-                self.cancel_selection("disconnected", "window selection cancelled by disconnect")?;
-                self.invalidate_input()?;
-                self.send(Outgoing::Disconnect(id))?;
-            }
-            Command::Reconnect => {
-                ensure!(!self.connected, "disconnect before reconnect");
-                self.send(Outgoing::Connect(id))?;
-            }
+            Command::Inputreset => self.core.reset_input(id, now)?,
+            Command::Disconnect => self.core.disconnect(id)?,
+            Command::Reconnect => self.core.connect(id)?,
             Command::Quit => {
                 emit(json!({"event":"quit","id":id}))?;
                 self.running = false;
@@ -611,301 +318,43 @@ impl Client {
                 RawKey::from_win32_message(message, virtual_key, lparam.try_into()?)?,
                 true,
             )?,
-            Command::Pointer { point } => {
-                let (epoch, mapping_id) = self.pointer_context(point)?;
-                self.input(
-                    vec![id],
-                    InputCommand::PointerMove {
-                        epoch,
-                        mapping_id,
-                        point,
-                    },
-                    false,
-                )?;
-            }
+            Command::Pointer { point } => self.pointer(id, Pointer::Move(point))?,
             Command::Button {
                 point,
                 button,
                 down,
-            } => {
-                let (epoch, mapping_id) = self.pointer_context(point)?;
-                self.input(
-                    vec![id],
-                    InputCommand::Button {
-                        epoch,
-                        mapping_id,
-                        point,
-                        button: anyremote_input::Button::from(button).into(),
-                        down,
-                    },
-                    false,
-                )?;
-            }
+            } => self.pointer(
+                id,
+                Pointer::Button {
+                    point,
+                    button: button.into(),
+                    down,
+                },
+            )?,
             Command::Wheel {
                 point,
                 delta,
                 horizontal,
-            } => {
-                let (epoch, mapping_id) = self.pointer_context(point)?;
-                self.input(
-                    vec![id],
-                    InputCommand::Wheel {
-                        epoch,
-                        mapping_id,
-                        point,
-                        delta,
-                        horizontal,
-                    },
-                    false,
-                )?;
-            }
+            } => self.pointer(
+                id,
+                Pointer::Wheel {
+                    point,
+                    delta,
+                    horizontal,
+                },
+            )?,
             Command::View { size } => {
                 self.viewer.resize(size)?;
                 emit(json!({"event":"view","id":id,"size":self.viewer.size()?}))?;
             }
-            Command::Sample { points } => self.sample_decoded(id, &points)?,
-            Command::SamplePresented { points } => self.start_sample(id, points)?,
+            Command::Sample { points } => self.video.sample_decoded(id, &points)?,
+            Command::SamplePresented { points } => {
+                self.video
+                    .start_sample(id, points, &self.viewer, self.thread_id)?
+            }
         }
         Ok(())
     }
-
-    fn clear_attachment(&mut self) -> Result<()> {
-        self.invalidate_input()?;
-        self.attachment = None;
-        self.clear_display(true)
-    }
-
-    fn server(&mut self, event: ServerEvent) -> Result<()> {
-        let wire = request_id(&event);
-        let pending = wire.and_then(|id| self.pending.remove(&id));
-        if let ServerEvent::WindowClosed { window_id } = &event {
-            self.windows.retain(|w| w.window_id != *window_id);
-            self.update_windows();
-            if self
-                .switching
-                .desired()
-                .is_some_and(|s| s.window == Some(*window_id))
-            {
-                self.cancel_selection(
-                    "window_closed",
-                    "selected window closed during the transition",
-                )?;
-            }
-        }
-        if matches!(event, ServerEvent::Error { .. })
-            && wire.is_some_and(|wire| self.switching.failed(wire))
-        {
-            if let Some(selection) = self.switching.cancel() {
-                emit(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event}))?;
-            }
-            // A failed detach may leave the old attachment live. Restore only
-            // its display; input remains invalidated until an explicit reset.
-            if let Some(attachment) = &self.attachment {
-                self.viewer.select_window(attachment.window_id);
-                self.control(
-                    0,
-                    Control::RequestKeyframe {
-                        attachment: attachment.id,
-                    },
-                )?;
-            }
-        }
-        match &event {
-            ServerEvent::Welcome { session_id, .. } => {
-                if self
-                    .session_id
-                    .is_some_and(|previous| previous != *session_id)
-                {
-                    self.remembered_window = None;
-                    emit(
-                        json!({"event":"session_changed","previous":self.session_id,"current":session_id,"reattach_required":true}),
-                    )?;
-                }
-                self.session_id = Some(*session_id);
-                self.control(0, Control::ListWindows)?;
-                if self.attachment.is_none()
-                    && let Some(window_id) = self.remembered_window
-                {
-                    self.select_window(0, Some(window_id))?;
-                }
-            }
-            ServerEvent::Attached {
-                attachment,
-                window,
-                request_id,
-            } => {
-                if !self
-                    .switching
-                    .confirmed(*request_id, Step::Attach(attachment.window_id))
-                {
-                    Self::error(
-                        0,
-                        "unexpected_attachment",
-                        "unmatched attachment reply; closing connection",
-                    )?;
-                    self.send(Outgoing::Disconnect(0))?;
-                    return Ok(());
-                }
-                // Control and video use independent QUIC streams. Preserve an initial
-                // IDR that reached the bounded media queue before this attach reply.
-                self.invalidate_input()?;
-                self.clear_display(false)?;
-                self.attachment = Some(attachment.clone());
-                if let Some(previous) = self
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.window_id == window.window_id)
-                {
-                    *previous = window.clone();
-                } else {
-                    self.windows.push(window.clone());
-                }
-                self.update_windows();
-                self.viewer.select_window(attachment.window_id);
-                self.drive_switch(Some(&event))?;
-            }
-            ServerEvent::Windows { windows, .. } => {
-                self.windows.clone_from(windows);
-                self.update_windows();
-            }
-            ServerEvent::WindowChanged { window } => {
-                if let Some(previous) = self
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.window_id == window.window_id)
-                {
-                    *previous = window.clone();
-                    self.update_windows();
-                }
-            }
-            ServerEvent::Detached {
-                attachment,
-                request_id,
-            } => {
-                let confirmed = self
-                    .switching
-                    .confirmed(*request_id, Step::Detach(*attachment));
-                if Some(*attachment) == self.attachment.as_ref().map(|a| a.id) {
-                    self.clear_attachment()?;
-                    if !confirmed {
-                        // id=0 means logical retirement, including failed cleanup.
-                        // It cannot authorize a replacement Attach.
-                        self.remembered_window = None;
-                        self.cancel_selection(
-                            "attachment_retired",
-                            "attachment retired without matching cleanup confirmation",
-                        )?;
-                    }
-                }
-                if confirmed {
-                    self.drive_switch(Some(&event))?;
-                }
-            }
-            ServerEvent::Active {
-                attachment,
-                request_id,
-            } if Some(*attachment) == self.attachment.as_ref().map(|a| a.id)
-                && self.activation == Some(*request_id) =>
-            {
-                // Preserve only the gesture that initiated this activation. A stale
-                // Active after focus loss must never reopen the forwarding barrier.
-                let deferred = std::mem::take(&mut self.deferred);
-                let deadline = self.activation_deadline;
-                self.reset_input(0)?;
-                self.deferred = deferred;
-                self.arming = true;
-                self.activation_deadline = deadline;
-                self.control(
-                    0,
-                    Control::RequestKeyframe {
-                        attachment: *attachment,
-                    },
-                )?;
-            }
-            ServerEvent::InputAck {
-                attachment,
-                sequence,
-                state,
-                buttons,
-                ..
-            } if Some(*attachment) == self.attachment.as_ref().map(|a| a.id)
-                && !self.switching.busy() =>
-            {
-                // A delayed old ACK must not release the new epoch's barrier or
-                // overwrite its button ownership. Pointer/release ACKs can also
-                // invalidate the keyboard even though they have no sequence.
-                if state.epoch == self.epoch && !state.synchronized {
-                    self.invalidate_input()?;
-                }
-                if let Some(sequence) = sequence
-                    && let Err(error) = self.keyboard.acknowledge(*sequence, &state.clone().into())
-                {
-                    Self::error(0, "keyboard_ack", error)?;
-                    self.reset_input(0)?;
-                }
-                if state.epoch == self.epoch {
-                    self.buttons = buttons.iter().copied().map(Into::into).collect();
-                }
-                self.flush_keys()?;
-            }
-            ServerEvent::WindowClosed { window_id }
-                if Some(*window_id) == self.attachment.as_ref().map(|a| a.window_id) =>
-            {
-                self.remembered_window = None;
-                self.cancel_selection(
-                    "window_closed",
-                    "current source closed during window transition",
-                )?;
-                self.clear_attachment()?;
-            }
-            ServerEvent::Error {
-                code: anyremote_session::ErrorCode::NotForeground,
-                ..
-            } if wire.is_some_and(|id| self.activation == Some(id))
-                && self.focused
-                && self.deferred.front().is_some_and(|p| p.down) =>
-            {
-                // Denial can itself change the input revision. Keep the original
-                // gesture until a fresh picture includes the host's denial barrier.
-                self.activation = None;
-                self.click_fallback = true;
-                self.activation_mapping = self.header.as_ref().map_or(0, |h| h.mapping_id);
-                self.control(
-                    0,
-                    Control::RequestKeyframe {
-                        attachment: self.attached()?,
-                    },
-                )?;
-            }
-            ServerEvent::Error { .. }
-                if pending
-                    .as_ref()
-                    .is_some_and(|p| p.keyboard && p.epoch == self.epoch)
-                    || wire.is_some_and(|id| self.activation == Some(id)) =>
-            {
-                self.invalidate_input()?;
-                // A request may fail before reaching the native receiver (for
-                // example, a retired mapping). Confirm cleanup explicitly.
-                if self.attachment.is_some() {
-                    self.input(vec![0], InputCommand::Release, false)?;
-                }
-            }
-            _ => {}
-        }
-        if let Some(pending) = pending {
-            for id in pending.ids {
-                if id != 0 {
-                    emit(json!({"event":"reply","id":id,"wire_id":wire,"message":event}))?;
-                } else {
-                    emit(json!({"event":"server","message":event}))?;
-                }
-            }
-        } else {
-            emit(json!({"event":"server","message":event}))?;
-        }
-        Ok(())
-    }
-
     fn incoming(&mut self, incoming: Incoming) -> Result<()> {
         match incoming {
             Incoming::Command(request) => {
@@ -916,237 +365,19 @@ impl Client {
             }
             Incoming::CommandError(error) => Self::error(0, "invalid_json", error)?,
             Incoming::Connected { id, peer } => {
-                self.connected = true;
+                self.core.on_connected();
                 emit(json!({"event":"connected","id":id,"peer":peer}))?;
             }
             Incoming::Disconnected { id, reason } => {
-                self.connected = false;
-                if self.switching.busy() {
-                    self.remembered_window = None;
-                }
-                if let Some(selection) = self.switching.disconnected() {
-                    Self::error(selection.id, "disconnected", &reason)?;
-                }
-                for pending in self.pending.drain().map(|(_, p)| p) {
-                    for id in pending.ids {
-                        if id != 0 {
-                            Self::error(id, "disconnected", &reason)?;
-                        }
-                    }
-                }
-                self.clear_attachment()?;
+                self.core.on_disconnected(&reason)?;
                 emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
             }
-            Incoming::Server(event) => self.server(event)?,
-            Incoming::MediaError(error) => {
-                Self::error(0, "media", error)?;
-                // The network reader already invalidated this prediction chain.
-                // A newer IDR may have arrived before this diagnostic was drained.
-            }
+            Incoming::Server(event) => self.core.server(event, Instant::now())?,
+            Incoming::MediaError(error) => Self::error(0, "media", error)?,
             Incoming::EndOfInput => self.running = false,
         }
-        Ok(())
+        self.apply_effects()
     }
-
-    fn recover(&mut self) -> Result<()> {
-        self.frames.lock().expect("frame queue poisoned").recover();
-        let revision = self
-            .frames
-            .lock()
-            .expect("frame queue poisoned")
-            .recovery_revision();
-        self.request_recovery(revision)
-    }
-
-    fn request_recovery(&mut self, revision: u64) -> Result<()> {
-        if !self.switching.busy()
-            && self.recovery_requested != Some(revision)
-            && let Some(attachment) = self.attachment.as_ref().map(|a| a.id)
-        {
-            self.recovery_requested = Some(revision);
-            self.control(0, Control::RequestKeyframe { attachment })?;
-        }
-        Ok(())
-    }
-
-    fn frame(&mut self) -> Result<()> {
-        // Keep the displayed image stable until its compositor sample is captured.
-        // Also retain initial media until the independently delivered attach reply.
-        if self.sample.is_some() || self.attachment.is_none() || self.switching.busy() {
-            return Ok(());
-        }
-        let notice = self.frames.lock().expect("frame queue poisoned").notice();
-        if let Some((dropped, waiting, revision)) = notice {
-            emit(
-                json!({"event":"queue","dropped":dropped,"waiting_keyframe":waiting,"capacity":3}),
-            )?;
-            if waiting {
-                self.request_recovery(revision)?;
-            }
-        }
-        let queued = self.frames.lock().expect("frame queue poisoned").pop();
-        let Some(queued) = queued else {
-            return Ok(());
-        };
-        let frame = queued.frame;
-        if Some(frame.header.attachment) != self.attachment.as_ref().map(|a| a.id) {
-            return Ok(());
-        }
-        let header = frame.header;
-        let h264_bytes = frame.h264.len();
-        let alpha_bytes = frame.alpha.as_ref().map_or(0, Vec::len);
-        let packet = EncodedFrame::from_parts(
-            StreamDescription {
-                stream_id: header.stream_id,
-                generation: header.generation,
-                size: header.size,
-            },
-            header.sequence,
-            FrameTiming {
-                timestamp_100ns: header.timestamp_100ns,
-                duration_100ns: header.duration_100ns,
-            },
-            header.frame_rate,
-            frame.h264,
-            frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
-        )?;
-        if queued.reset_decoder {
-            self.decoder.reset();
-        }
-        let start = Instant::now();
-        let decoded = match self.decoder.decode(
-            &packet,
-            Wait {
-                deadline: Instant::now() + Duration::from_secs(2),
-                cancellation: &self.cancellation,
-            },
-        ) {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                Self::error(0, "decode", error)?;
-                self.recover()?;
-                return Ok(());
-            }
-        };
-        let decode_us = start.elapsed().as_micros();
-        let present_start = Instant::now();
-        if self.presenter.is_none() {
-            self.presenter = Some(Presenter::new(
-                self.device.clone(),
-                self.viewer.surface_hwnd(),
-                header.size,
-            )?);
-        }
-        self.presenter
-            .as_mut()
-            .expect("presenter initialized")
-            .present(decoded.image())?;
-        self.viewer.surface_presented();
-        self.image = Some(decoded.image().clone());
-        self.header = Some(header.clone());
-        self.rendered += 1;
-        if header.keyframe {
-            self.recovery_requested = None;
-        }
-        if self.rendered == 1 || header.keyframe || self.rendered.is_multiple_of(60) {
-            let queue = self.frames.lock().expect("frame queue poisoned");
-            emit(
-                json!({"event":"frame","attachment":header.attachment,"generation":header.generation,"sequence":header.sequence,"mapping_id":header.mapping_id,"size":header.size,"timing":{"timestamp_100ns":header.timestamp_100ns,"capture_timestamp_100ns":header.capture_timestamp_100ns,"duration_100ns":header.duration_100ns},"presented":true,"decode_us":decode_us,"present_us":present_start.elapsed().as_micros(),"h264_bytes":h264_bytes,"alpha_bytes":alpha_bytes,"queued":queue.len(),"dropped":queue.dropped()}),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn sample_decoded(&self, id: u64, points: &[[u32; 2]]) -> Result<()> {
-        let image = self.image.as_ref().context("no decoded image")?;
-        let pixels = image.readback()?;
-        let samples = sample_pixels(&pixels, image.size(), points)?;
-        emit(
-            json!({"event":"sample","id":id,"source":"decoded","header":self.header,"size":image.size(),"points":samples}),
-        )
-    }
-
-    fn start_sample(&mut self, id: u64, points: Vec<[u32; 2]>) -> Result<()> {
-        ensure!(
-            self.sample.is_none(),
-            "a presented sample is already pending"
-        );
-        let header = self.header.clone().context("no displayed image")?;
-        ensure!(
-            !points.is_empty() && points.len() <= 64,
-            "sample requires 1..=64 points"
-        );
-        ensure!(
-            points
-                .iter()
-                .all(|p| p[0] < header.size[0] && p[1] < header.size[1]),
-            "sample outside displayed image"
-        );
-        let thread_id = self.thread_id;
-        let capture = Capture::start_with_device(
-            self.device.clone(),
-            Target::Window(self.viewer.hwnd()),
-            CaptureOptions::default(),
-            move || viewer::wake(thread_id),
-        )?;
-        self.sample = Some(Sample {
-            id,
-            points,
-            header,
-            capture,
-            deadline: Instant::now() + Duration::from_secs(5),
-        });
-        Ok(())
-    }
-
-    fn poll_sample(&mut self) -> Result<()> {
-        let Some(sample) = self.sample.as_mut() else {
-            return Ok(());
-        };
-        let frame = sample.capture.try_frame()?;
-        if let Some(frame) = frame {
-            let sample = self.sample.take().expect("sample exists");
-            let pixels = frame.image().readback()?;
-            let client = self.viewer.size()?;
-            let origin = self.viewer.capture_client_origin()?;
-            let mut actual = Vec::with_capacity(sample.points.len());
-            for point in &sample.points {
-                let mut capture_point = [0u32; 2];
-                for axis in 0..2 {
-                    let local = ((2 * u64::from(point[axis]) + 1) * u64::from(client[axis])
-                        / (2 * u64::from(sample.header.size[axis])))
-                        as i32;
-                    capture_point[axis] = u32::try_from(local + origin[axis])
-                        .context("viewer client outside capture bounds")?;
-                }
-                actual.push(capture_point);
-            }
-            let samples = sample_pixels(&pixels, frame.image().size(), &actual)?;
-            let mapped: Vec<_> = sample
-                .points
-                .iter()
-                .zip(samples)
-                .map(|(point, mut value)| {
-                    value["capture_point"] = value["point"].take();
-                    value["point"] = json!(point);
-                    value
-                })
-                .collect();
-            emit(
-                json!({"event":"sample","id":sample.id,"source":"presented","header":sample.header,"size":frame.image().size(),"client_size":client,"client_origin":origin,"points":mapped,"capture_timestamp_100ns":frame.timestamp_100ns()}),
-            )?;
-        } else if Instant::now() >= sample.deadline {
-            let id = sample.id;
-            self.sample = None;
-            Self::error(
-                id,
-                "capture_timeout",
-                "viewer capture produced no frame within 5 seconds",
-            )?;
-        }
-        Ok(())
-    }
-
     fn native(&mut self, event: viewer::Event) -> Result<()> {
         match event {
             viewer::Event::Command(line) => match commands::parse(line.trim()) {
@@ -1160,58 +391,40 @@ impl Client {
             },
             viewer::Event::Action(action) => {
                 use viewer::Action;
-                match action {
-                    Action::List => self.control(0, Control::ListWindows)?,
-                    Action::SelectWindow(window_id) => self.select_window(0, Some(window_id))?,
-                    Action::Attach => {
-                        let window_id = self
+                let command = match action {
+                    Action::List => Some(Command::List),
+                    Action::SelectWindow(window_id) => Some(Command::Attach { window_id }),
+                    Action::Attach => Some(Command::Attach {
+                        window_id: self
                             .viewer
                             .selected_window()
-                            .context("select a window first")?;
-                        self.select_window(0, Some(window_id))?;
+                            .context("select a window first")?,
+                    }),
+                    Action::Detach => Some(Command::Detach),
+                    Action::State => Some(Command::State),
+                    Action::Keyframe => Some(Command::Keyframe),
+                    Action::Connect => Some(Command::Reconnect),
+                    Action::Disconnect => Some(Command::Disconnect),
+                    Action::Focus => {
+                        self.viewer.focus_surface()?;
+                        None
                     }
-                    Action::Detach => {
-                        self.remembered_window = None;
-                        self.select_window(0, None)?;
-                    }
-                    Action::Focus => self.viewer.focus_surface()?,
-                    Action::State => {
-                        emit(
-                            json!({"event":"state","connected":self.connected,"attachment":self.attachment,"switching":self.switching.busy(),"switching_to":self.switching.desired().and_then(|s|s.window),"epoch":self.epoch,"synchronized":self.keyboard.is_synchronized(),"frame":self.header,"focused":self.focused}),
-                        )?;
-                        self.control(0, Control::Status)?;
-                    }
-                    Action::Keyframe => self.control(
-                        0,
-                        Control::RequestKeyframe {
-                            attachment: self.attached()?,
-                        },
-                    )?,
-                    Action::Connect => {
-                        ensure!(!self.connected, "already connected");
-                        self.send(Outgoing::Connect(0))?;
-                    }
-                    Action::Disconnect => {
-                        self.cancel_selection(
-                            "disconnected",
-                            "window selection cancelled by disconnect",
-                        )?;
-                        self.invalidate_input()?;
-                        self.send(Outgoing::Disconnect(0))?;
-                    }
-                    Action::ClearLog => {}
+                    Action::ClearLog => None,
+                };
+                if let Some(command) = command {
+                    self.command(Request { id: 0, command })?;
                 }
             }
             viewer::Event::Key(raw) => self.key(
                 0,
                 raw,
-                self.focused && !self.arming && self.remote_foreground(),
+                self.core.input.focused() && !self.core.input.arming() && self.core.foreground(),
             )?,
             viewer::Event::Focus(focused) => {
-                self.focused = focused;
+                self.core.input.focus(focused);
                 if focused {
-                    // SAFETY: read-only physical key state; never synthesizes local input.
-                    self.keyboard.reconcile_released(
+                    // SAFETY: read-only physical state; blocking held keys does not synthesize input.
+                    self.core.input.reconcile_released(
                         |key| unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0,
                     );
                     // SAFETY: snapshot only blocks held keys until their native release.
@@ -1219,382 +432,150 @@ impl Client {
                         .filter(|key| !matches!(*key, 0x10..=0x12 | 0xe5 | 0xe7))
                         .filter(|key| unsafe { GetAsyncKeyState(i32::from(*key)) } < 0)
                         .collect::<Vec<_>>();
-                    self.keyboard.block_held(held);
-                    if self.attachment.is_some() && !self.switching.busy() {
+                    self.core.input.block_held(held);
+                    if self.core.attachment.is_some() && !self.core.switching.busy() {
                         self.activate(0)?;
                     }
-                } else if self.attachment.is_some() && !self.switching.busy() {
-                    self.invalidate_input()?;
-                    self.input(vec![0], InputCommand::Release, false)?;
                 } else {
-                    self.invalidate_input()?;
+                    self.core.release(Instant::now())?;
                 }
-                emit(json!({"event":"focus","focused":focused,"epoch":self.epoch}))?;
+                emit(json!({"event":"focus","focused":focused,"epoch":self.core.input.epoch()}))?;
             }
             viewer::Event::Overflow => {
-                if self.switching.busy() {
-                    self.invalidate_input()?;
-                    return Ok(());
-                }
-                self.reset_input(0)?;
+                self.core.release(Instant::now())?;
                 Self::error(
                     0,
                     "native_queue",
-                    "native event queue overflow; input reset",
+                    "native event queue overflow; input released",
                 )?;
             }
             viewer::Event::CaptureLost => {
-                if self.attachment.is_some() && self.focused && !self.switching.busy() {
-                    self.reset_input(0)?;
+                if self.core.attachment.is_some()
+                    && self.core.input.focused()
+                    && !self.core.switching.busy()
+                {
+                    self.core.release(Instant::now())?;
                 }
             }
             viewer::Event::Close => self.running = false,
-            event => {
-                if !self.focused || self.switching.busy() {
-                    return Ok(());
-                }
-                let Some(header) = &self.header else {
-                    return Ok(());
-                };
-                let local = match event {
-                    viewer::Event::Move(p)
-                    | viewer::Event::Button(p, ..)
-                    | viewer::Event::Wheel(p, ..) => p,
-                    _ => unreachable!(),
-                };
-                let point = image_point(local, self.viewer.size()?, header.size);
-                let release = matches!(event, viewer::Event::Button(_, _, false));
-                if !release && point.is_none_or(|p| !in_client(p, header.size, &header.geometry)) {
-                    // Captured title bars and shadows are visible, but are not client
-                    // input coordinates. Never invalidate the remote epoch by hovering.
-                    return Ok(());
-                }
-                let point = point.unwrap_or([0, 0]);
-                let layout_revision = header.geometry.layout_revision;
-                let size = header.size;
-                let mapping_id = header.mapping_id;
-                if !release
-                    && !self.arming
-                    && self.keyboard.is_synchronized()
-                    && !self.remote_foreground()
-                {
-                    if matches!(event, viewer::Event::Button(_, _, true)) {
-                        self.activate(0)?;
-                    } else {
-                        return Ok(());
-                    }
-                }
-                if !self.keyboard.is_synchronized() || self.arming {
-                    if let viewer::Event::Button(_, button, down) = event {
-                        if down && !self.arming {
-                            self.activate(0)?;
-                        }
-                        if self.arming
-                            && (down
-                                || self
-                                    .deferred
-                                    .iter()
-                                    .any(|p| p.button == Some(button) && p.down)
-                                || self.local_buttons.contains(&button))
-                        {
-                            if self.deferred.len() >= 16 {
-                                self.invalidate_input()?;
-                                self.input(vec![0], InputCommand::Release, false)?;
-                                bail!("pending pointer gesture overflow; input released");
-                            }
-                            self.deferred.push_back(DeferredPointer {
-                                attachment: self.attached()?,
-                                layout_revision,
-                                size,
-                                point,
-                                button: Some(button),
-                                down,
-                            });
-                        }
-                    } else if matches!(event, viewer::Event::Move(_))
-                        && self.arming
-                        && (!self.local_buttons.is_empty() || self.deferred.iter().any(|p| p.down))
-                    {
-                        if self.deferred.back().is_some_and(|p| p.button.is_none()) {
-                            self.deferred.pop_back();
-                        }
-                        if self.deferred.len() >= 16 {
-                            self.invalidate_input()?;
-                            self.input(vec![0], InputCommand::Release, false)?;
-                            bail!("pending pointer gesture overflow; input released");
-                        }
-                        self.deferred.push_back(DeferredPointer {
-                            attachment: self.attached()?,
-                            layout_revision,
-                            size,
-                            point,
-                            button: None,
-                            down: false,
-                        });
-                    }
-                    return Ok(());
-                }
-                let epoch = self.epoch;
-                let command = match event {
-                    viewer::Event::Move(_) => InputCommand::PointerMove {
-                        epoch,
-                        mapping_id,
-                        point,
-                    },
-                    viewer::Event::Button(_, button, down) => {
-                        if !down && !self.local_buttons.contains(&button) {
-                            return Ok(());
-                        }
-                        if down {
-                            self.local_buttons.push(button);
-                        } else {
-                            self.local_buttons.retain(|b| *b != button);
-                        }
-                        InputCommand::Button {
-                            epoch,
-                            mapping_id,
-                            point,
-                            button: button.into(),
-                            down,
-                        }
-                    }
-                    viewer::Event::Wheel(_, delta, horizontal) => InputCommand::Wheel {
-                        epoch,
-                        mapping_id,
-                        point,
-                        delta,
-                        horizontal,
-                    },
-                    _ => unreachable!(),
-                };
-                self.input(vec![0], command, false)?;
-            }
+            event => self.native_pointer(event)?,
         }
-        Ok(())
+        self.apply_effects()
     }
-
-    fn flush_pointer(&mut self) -> Result<()> {
-        if self
-            .activation_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.invalidate_input()?;
-            if self.attachment.is_some() {
-                self.input(vec![0], InputCommand::Release, false)?;
-            }
-            Self::error(
-                0,
-                "activation_timeout",
-                "no confirmed input mapping within 5 seconds; click to retry",
-            )?;
+    fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
+        if !self.core.input.focused() || self.core.switching.busy() {
             return Ok(());
         }
-        if self.click_fallback {
-            let Some(header) = &self.header else {
-                return Ok(());
-            };
-            if header.mapping_id <= self.activation_mapping
-                || self.windows.iter().any(|w| {
-                    Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id)
-                        && w.geometry.input_revision > header.geometry.input_revision
-                })
-            {
-                return Ok(());
-            }
-            let pointer = self
-                .deferred
-                .front()
-                .context("activation click was cancelled")?;
-            if pointer.layout_revision != header.geometry.layout_revision
-                || pointer.size != header.size
-            {
-                self.invalidate_input()?;
-                self.input(vec![0], InputCommand::Release, false)?;
-                Self::error(
-                    0,
-                    "gesture_cancelled",
-                    "image layout changed before activation click",
-                )?;
-                return Ok(());
-            }
-            let pointer = self.deferred.pop_front().expect("initial DOWN checked");
-            self.begin_click(
-                0,
-                pointer.point,
-                pointer.button.context("activation requires a button")?,
-            )?;
-            return Ok(());
-        }
-        if !self.arming || !self.keyboard.is_synchronized() {
-            return Ok(());
-        }
-        // Accepted activation DOWN is already owned. Its real UP must not wait
-        // for foreground/video confirmation, including apps that refuse activation.
-        if self.click_bootstrap {
-            let can_replay = self.remote_foreground()
-                && self.header.as_ref().is_some_and(|header| {
-                    header.mapping_id > self.activation_mapping
-                        && !self.windows.iter().any(|w| {
-                            Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id)
-                                && w.geometry.input_revision > header.geometry.input_revision
-                        })
-                });
-            // A drag/chord that ended before activation cannot be replayed safely.
-            // Cancel it instead of trapping an owned UP behind unsendable motion.
-            if !can_replay
-                && self.deferred.iter().enumerate().any(|(index, pointer)| {
-                    index > 0
-                        && !pointer.down
-                        && pointer
-                            .button
-                            .is_some_and(|button| self.local_buttons.contains(&button))
-                })
-            {
-                self.invalidate_input()?;
-                self.input(vec![0], InputCommand::Release, false)?;
-                Self::error(
-                    0,
-                    "gesture_cancelled",
-                    "gesture ended before activation; held input released",
-                )?;
-                return Ok(());
-            }
-            while self
-                .deferred
-                .front()
-                .is_some_and(|p| p.button.is_some() && !p.down)
-            {
-                let pointer = self.deferred.pop_front().expect("UP checked");
-                let button = pointer.button.expect("button checked");
-                if self.local_buttons.contains(&button) {
-                    let mapping_id = self
-                        .header
-                        .as_ref()
-                        .context("no release mapping")?
-                        .mapping_id;
-                    self.input(
-                        vec![0],
-                        InputCommand::Button {
-                            epoch: self.epoch,
-                            mapping_id,
-                            point: pointer.point,
-                            button: button.into(),
-                            down: false,
-                        },
-                        false,
-                    )?;
-                    self.local_buttons.retain(|b| *b != button);
-                }
-            }
-        }
-        let Some(header) = self.header.clone() else {
+        let Some(header) = self.video.header().cloned() else {
             return Ok(());
         };
-        if header.mapping_id <= self.activation_mapping {
-            return Ok(());
-        }
-        let window_id = self.attachment.as_ref().map(|a| a.window_id);
-        if self
-            .windows
-            .iter()
-            .find(|w| Some(w.window_id) == window_id)
-            .is_some_and(|w| w.geometry.input_revision > header.geometry.input_revision)
-        {
-            return Ok(());
-        }
-        if self.deferred.is_empty() {
-            self.arming = false;
-            self.activation_deadline = None;
-            return Ok(());
-        }
-        if !self.remote_foreground() {
-            return Ok(());
-        }
-        if !self.focused
-            || self.deferred.iter().any(|p| {
-                Some(p.attachment) != self.attachment.as_ref().map(|a| a.id)
-                    || p.layout_revision != header.geometry.layout_revision
-                    || p.size != header.size
-            })
-        {
-            self.invalidate_input()?;
-            if self.attachment.is_some() {
-                self.input(vec![0], InputCommand::Release, false)?;
+        let local = match event {
+            viewer::Event::Move(p) | viewer::Event::Button(p, ..) | viewer::Event::Wheel(p, ..) => {
+                p
             }
-            Self::error(
-                0,
-                "gesture_cancelled",
-                "focus or image layout changed during activation",
-            )?;
+            _ => unreachable!(),
+        };
+        let point = image_point(local, self.viewer.size()?, header.size);
+        let release = matches!(event, viewer::Event::Button(_, _, false));
+        // Captured caption/shadow is display-only; an owned UP may be outside.
+        if !release && point.is_none_or(|p| !in_client(p, header.size, &header.geometry)) {
             return Ok(());
         }
-        self.arming = false;
-        self.activation_deadline = None;
-        while let Some(pointer) = self.deferred.pop_front() {
-            let Some(button) = pointer.button else {
-                self.input(
-                    vec![0],
-                    InputCommand::PointerMove {
-                        epoch: self.epoch,
-                        mapping_id: header.mapping_id,
-                        point: pointer.point,
-                    },
-                    false,
-                )?;
-                continue;
-            };
-            if pointer.down {
-                self.local_buttons.push(button);
+        let point = point.unwrap_or([0, 0]);
+        let pointer = match event {
+            viewer::Event::Move(_) => Pointer::Move(point),
+            viewer::Event::Button(_, button, down) => Pointer::Button {
+                point,
+                button,
+                down,
+            },
+            viewer::Event::Wheel(_, delta, horizontal) => Pointer::Wheel {
+                point,
+                delta,
+                horizontal,
+            },
+            _ => unreachable!(),
+        };
+        if !release
+            && !self.core.input.arming()
+            && self.core.input.synchronized()
+            && !self.core.foreground()
+        {
+            if matches!(pointer, Pointer::Button { down: true, .. }) {
+                self.activate(0)?;
             } else {
-                self.local_buttons.retain(|b| *b != button);
+                return Ok(());
             }
-            self.input(
-                vec![0],
-                InputCommand::Button {
-                    epoch: self.epoch,
-                    mapping_id: header.mapping_id,
-                    point: pointer.point,
-                    button: button.into(),
-                    down: pointer.down,
-                },
-                false,
-            )?;
         }
-        Ok(())
+        if !self.core.input.synchronized() || self.core.input.arming() {
+            if matches!(pointer, Pointer::Button { down: true, .. }) && !self.core.input.arming() {
+                self.activate(0)?;
+            }
+            if self.core.input.arming()
+                && let Err(error) = self.core.input.queue_pointer(&header, pointer)
+            {
+                self.core.release(Instant::now())?;
+                return Err(error);
+            }
+            return Ok(());
+        }
+        self.pointer(0, pointer)
     }
-}
-
-fn request_id(event: &ServerEvent) -> Option<u64> {
-    match event {
-        ServerEvent::Windows { request_id, .. }
-        | ServerEvent::Attached { request_id, .. }
-        | ServerEvent::Detached { request_id, .. }
-        | ServerEvent::Active { request_id, .. }
-        | ServerEvent::Resized { request_id, .. }
-        | ServerEvent::KeyframeRequested { request_id, .. }
-        | ServerEvent::Status { request_id, .. }
-        | ServerEvent::InputAck { request_id, .. } => Some(*request_id),
-        ServerEvent::Error { request_id, .. } => *request_id,
-        _ => None,
+    fn flush_pointer(&mut self) -> Result<()> {
+        let effects = self.core.input.poll(
+            self.video.header(),
+            self.core.foreground(),
+            self.core.input_revision(),
+            Instant::now(),
+        )?;
+        for effect in effects {
+            match effect {
+                PointerEffect::Send(command) => {
+                    self.core.send_input(vec![0], command, Instant::now())?
+                }
+                PointerEffect::BeginClick { point, button } => {
+                    self.begin_click(0, point, button)?
+                }
+                PointerEffect::Release(reason) => {
+                    self.core.release(Instant::now())?;
+                    Self::error(0, reason, "input handshake cancelled; held input released")?;
+                }
+            }
+        }
+        self.apply_effects()
     }
-}
-
-fn sample_pixels(pixels: &[u8], size: [u32; 2], points: &[[u32; 2]]) -> Result<Vec<Value>> {
-    ensure!(
-        !points.is_empty() && points.len() <= 64,
-        "sample requires 1..=64 points"
-    );
-    points
-        .iter()
-        .map(|point| {
-            ensure!(
-                point[0] < size[0] && point[1] < size[1],
-                "sample point outside image"
-            );
-            let offset = (point[1] as usize * size[0] as usize + point[0] as usize) * 4;
-            Ok(json!({"point":point,"bgra":&pixels[offset..offset+4]}))
-        })
-        .collect()
+    fn refresh_status(&mut self) {
+        let input = if !self.core.connected() {
+            "Disconnected - Connect to retry"
+        } else if self.core.switching.busy() {
+            "Switching window - waiting for attachment cleanup / acknowledgment"
+        } else if self.core.attachment.is_none() {
+            "Select a remote window and Attach"
+        } else if self.core.input.arming() {
+            "Input waiting for remote activation / reset acknowledgment"
+        } else if !self.core.input.focused() {
+            "Input paused - click the video to control the remote window"
+        } else if !self.core.input.synchronized() {
+            "Input paused - click the remote client area to retry activation"
+        } else if !self.core.foreground() {
+            "Input paused - remote window is not foreground; click to activate"
+        } else {
+            "Input ready - remote client area accepts mouse and keyboard"
+        };
+        let status = format!(
+            "{input} | window {} | switching to {:?} | attachment {} | epoch {} | frame {} | pending {}",
+            self.core.attachment.as_ref().map_or(0, |a| a.window_id),
+            self.core.switching.desired().and_then(|s| s.window),
+            self.core.attachment.as_ref().map_or(0, |a| a.id),
+            self.core.input.epoch(),
+            self.video.rendered(),
+            self.core.pending_count()
+        );
+        if status != self.last_status {
+            self.viewer.set_status(&status);
+            self.last_status = status;
+        }
+    }
 }
 
 fn stdin(events: Events) -> Result<()> {
@@ -1658,13 +639,12 @@ pub fn run() -> Result<()> {
         },
         ..DecoderOptions::default()
     };
-    let decoder = Decoder::new(device.clone(), decoder_options.clone())?;
     // SAFETY: query the owning GUI thread after CreateWindow established its message queue.
     let thread_id = unsafe { GetCurrentThreadId() };
     let (event_sender, mut event_receiver) = mpsc::channel(128);
     let events = Events {
         sender: event_sender,
-        thread_id,
+        wake: Arc::new(move || viewer::wake(thread_id)),
     };
     let frames = Arc::new(Mutex::new(FrameQueue::new()));
     let (network, worker) = network::start(
@@ -1677,48 +657,20 @@ pub fn run() -> Result<()> {
         stdin(events)?;
     }
     let mut client = Client {
-        viewer,
-        device,
-        decoder,
-        decoder_options,
-        cancellation: Cancellation::new()?,
-        presenter: None,
-        image: None,
-        header: None,
-        sample: None,
+        core: ClientCore::new(arguments.attach),
+        video: VideoView::new(device, decoder_options, frames.clone())?,
         network,
         frames,
         thread_id,
-        connected: false,
-        session_id: None,
-        attachment: None,
-        switching: AttachmentSwitch::default(),
-        remembered_window: arguments.attach,
-        wire_id: 0,
-        pending: HashMap::new(),
-        keyboard: Keyboard::new(),
-        keys: VecDeque::new(),
-        epoch: 0,
-        focused: false,
-        buttons: Vec::new(),
-        local_buttons: Vec::new(),
-        activation: None,
-        arming: false,
-        activation_mapping: 0,
-        activation_deadline: None,
-        click_bootstrap: false,
-        click_fallback: false,
-        deferred: VecDeque::new(),
-        windows: Vec::new(),
         last_status: String::new(),
-        recovery_requested: None,
-        rendered: 0,
         running: true,
+        viewer,
     };
     emit(
         json!({"event":"ready","viewer_hwnd":format!("0x{:X}",client.viewer.hwnd().0 as usize),"surface_hwnd":format!("0x{:X}",client.viewer.surface_hwnd().0 as usize),"backend":if arguments.software{"software"}else{"d3d11"}}),
     )?;
-    client.send(Outgoing::Connect(0))?;
+    client.core.connect(0)?;
+    client.apply_effects()?;
     let result = (|| -> Result<()> {
         while client.running {
             let mut message = MSG::default();
@@ -1740,6 +692,8 @@ pub fn run() -> Result<()> {
                 if let Err(error) = client.native(event) {
                     Client::error(0, "native_input", format!("{error:#}"))?;
                 }
+                // A failed adapter operation can still queue required cleanup.
+                client.apply_effects()?;
             }
             for _ in 0..128 {
                 match event_receiver.try_recv() {
@@ -1747,49 +701,29 @@ pub fn run() -> Result<()> {
                     Err(_) => break,
                 }
             }
-            client.frame()?;
+            let attachment = (!client.core.switching.busy())
+                .then(|| client.core.attachment.as_ref().map(|a| a.id))
+                .flatten();
+            let update = client.video.tick(attachment, &client.viewer)?;
+            client.apply_video(update)?;
             client.flush_pointer()?;
             client.refresh_status();
-            if let Err(error) = client.poll_sample() {
-                let id = client.sample.take().map_or(0, |s| s.id);
-                Client::error(id, "viewer_capture", format!("{error:#}"))?;
-            }
             if !client.running {
                 break;
             }
-            let deadline = client
-                .pending
-                .values()
-                .map(|p| p.started + Duration::from_secs(10))
-                .chain(client.sample.as_ref().map(|s| s.deadline))
-                .chain(client.activation_deadline)
-                .min();
-            if client
-                .pending
-                .values()
-                .any(|p| p.started.elapsed() >= Duration::from_secs(10))
-            {
-                Client::error(
-                    0,
-                    "request_timeout",
-                    "server acknowledgment deadline exceeded; closing connection",
-                )?;
-                client.send(Outgoing::Disconnect(0))?;
-                for pending in client.pending.drain().map(|(_, pending)| pending) {
-                    for id in pending.ids {
-                        if id != 0 {
-                            Client::error(
-                                id,
-                                "request_timeout",
-                                "connection retired after missing acknowledgment",
-                            )?;
-                        }
-                    }
-                }
-            }
-            if (client.sample.is_none()
-                && client.attachment.is_some()
-                && !client.switching.busy()
+            client.core.timeout(Instant::now())?;
+            client.apply_effects()?;
+            let deadline = [
+                client.core.deadline(),
+                client.video.deadline(),
+                client.core.input.deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if (!client.video.has_sample()
+                && client.core.attachment.is_some()
+                && !client.core.switching.busy()
                 && client.frames.lock().expect("frame queue poisoned").len() > 0)
                 || !event_receiver.is_empty()
             {
@@ -1811,7 +745,6 @@ pub fn run() -> Result<()> {
         }
         Ok(())
     })();
-    let _ = client.cancellation.cancel();
     // Drop the bounded sender on failure as well, so host disconnect cleanup always runs.
     let _ = client.network.try_send(Outgoing::Quit);
     drop(client);

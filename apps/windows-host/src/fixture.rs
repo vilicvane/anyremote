@@ -31,6 +31,17 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let lifecycle = matches!(message, WM_CLOSE | WM_DESTROY | WM_NCDESTROY);
+    if lifecycle {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_micros())
+            .unwrap_or(0);
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"fixture_lifecycle","stage":"enter","hwnd":hwnd.0 as usize,"message":message,"at_unix_us":at})
+        );
+    }
     if message == WM_MOUSEMOVE {
         let changed = STATES.with_borrow_mut(|states| {
             let Some(state) = states.get_mut(&(hwnd.0 as usize)) else {
@@ -215,7 +226,18 @@ unsafe extern "system" fn procedure(
         });
     }
     // SAFETY: unhandled native parameters are passed unchanged to Windows.
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    if lifecycle {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_micros())
+            .unwrap_or(0);
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"fixture_lifecycle","stage":"leave","hwnd":hwnd.0 as usize,"message":message,"at_unix_us":at})
+        );
+    }
+    result
 }
 
 pub(crate) struct Fixture {

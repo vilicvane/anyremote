@@ -199,12 +199,22 @@ function Reply([hashtable]$Command, [string]$Variant) {
     if ($reply.event -ne 'reply' -or -not $reply.message.ContainsKey($Variant)) {
         throw ('Unexpected reply: ' + ($reply | ConvertTo-Json -Depth 20 -Compress))
     }
-    return $reply.message[$Variant]
+    $value = $reply.message[$Variant]
+    if ($Variant -eq 'InputResult' -and ($value.outcome -ne 'Accepted' -or $null -eq $value.state)) {
+        throw ('Input request was not accepted: ' + ($value | ConvertTo-Json -Depth 20 -Compress))
+    }
+    if ($Variant -eq 'Detached' -and $value.cleanup -ne 'Complete') {
+        throw ('Attachment retired with cleanup pending: ' + ($value | ConvertTo-Json -Depth 20 -Compress))
+    }
+    return $value
 }
 function Focus-Target {
     $mark = $script:observed.Count
-    $null = Reply @{ cmd = 'focus' } 'Active'
-    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true } $mark
+    $activation = Reply @{ cmd = 'focus' } 'Activation'
+    if ($activation.outcome -ne 'Foreground' -or -not $activation.window.foreground -or $activation.window.geometry.input_revision -eq 0) {
+        throw ('Focus did not confirm current foreground geometry: ' + ($activation | ConvertTo-Json -Depth 20 -Compress))
+    }
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -eq $true } $mark
 }
 function Read-Pixels([string]$Command, [int[]]$Point) {
     $id = Send-Debug @{ cmd = $Command; points = ,$Point }
@@ -259,7 +269,7 @@ function Assert-NoInputFailure([int]$After) {
         $entry = $script:observed[$index]
         if ($entry.Name -ne 'client') { continue }
         $event = $entry.Value
-        if ($event.message.Error.code -eq 'InputRejected' -or ($event.event -eq 'error' -and $event.code -eq 'native_input')) {
+        if ($null -ne $event.message.InputResult.outcome.Rejected -or $event.message.Error.error.code -eq 'InputRejected' -or ($event.event -eq 'error' -and $event.code -eq 'native_input')) {
             throw ('Viewer native input failed: ' + ($event | ConvertTo-Json -Depth 20 -Compress))
         }
     }
@@ -276,16 +286,19 @@ function Assert-NativeViewerInput($Header) {
     $mark = $script:observed.Count
     $client.PostOwnedClick($surfaceHwnd, $surfacePoint[0], $surfacePoint[1])
     $null = Wait-Lab 'client' { param($e) $e.event -eq 'focus' -and $e.focused } $mark
-    $null = Wait-Lab 'client' { param($e) $null -ne $e.message.Active } $mark
-    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $null -ne $e.message.InputAck.sequence } $mark
+    $activation = (Wait-Lab 'client' { param($e) $null -ne $e.message.Activation } $mark).message.Activation
+    if ($activation.outcome -notin @('Foreground', 'NotForeground') -or $activation.window.geometry.input_revision -eq 0) {
+        throw 'First click activation result omitted its native observation'
+    }
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -eq $true -and $null -ne $e.message.InputResult.sequence } $mark
     $firstDown = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 } $mark
     $firstUp = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $mark
     if ($firstUp.count -ne $firstDown.count + 1) { throw 'First viewer click was duplicated or reordered' }
-    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $e.message.InputAck.buttons -contains 'Left' } $mark
-    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $null -eq $e.message.InputAck.sequence -and $e.message.InputAck.buttons.Count -eq 0 } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -eq $true -and $e.message.InputResult.state.buttons -contains 'Left' } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -eq $true -and $null -eq $e.message.InputResult.sequence -and $e.message.InputResult.state.buttons.Count -eq 0 } $mark
     if (-not (Client-State).synchronized) { throw 'First-click handshake left input unsynchronized' }
     Assert-NoInputFailure $mark
-    $checks.Add('viewer WndProc: first surface focus activates/reset-ACKs then preserves the queued native DOWN/UP pair')
+    $checks.Add('viewer WndProc: first surface focus receives activation geometry and accepted reset/click state, preserving the queued native DOWN/UP pair')
 
     $titleHeight = [int]($Header.geometry.client[1] - $Header.geometry.capture_origin[1])
     if ($titleHeight -lt 2) { throw 'Fixture capture has no title bar for nonclient regression' }
@@ -297,7 +310,7 @@ function Assert-NativeViewerInput($Header) {
     $nextDown = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 } $mark
     $nextUp = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $mark
     if ($nextDown.count -ne $firstUp.count + 1 -or $nextUp.count -ne $nextDown.count + 1) { throw 'Caption hover changed the expected native click count' }
-    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $null -eq $e.message.InputAck.sequence -and $e.message.InputAck.buttons.Count -eq 0 } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -eq $true -and $null -eq $e.message.InputResult.sequence -and $e.message.InputResult.state.buttons.Count -eq 0 } $mark
     $after = Client-State
     if (-not $after.synchronized -or $after.epoch -ne $epoch) { throw 'Caption hover invalidated the input epoch' }
     Assert-NoInputFailure $mark
@@ -306,11 +319,11 @@ function Assert-NativeViewerInput($Header) {
     $mark = $script:observed.Count
     $client.PostOwnedPointer($surfaceHwnd, 513, $surfacePoint[0], $surfacePoint[1], 1)
     $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 } $mark
-    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.buttons -contains 'Left' } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.buttons -contains 'Left' } $mark
     $releaseMark = $script:observed.Count
     $client.PostOwnedPointer($surfaceHwnd, 514, -12, -12, 0)
     $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $releaseMark
-    $null = Wait-Lab 'client' { param($e) $null -ne $e.message.InputAck -and $e.message.InputAck.buttons.Count -eq 0 } $releaseMark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.buttons.Count -eq 0 } $releaseMark
     Assert-NoInputFailure $mark
     $checks.Add('viewer WndProc: captured button UP outside the video viewport releases native ownership')
 }
@@ -330,13 +343,14 @@ function Assert-UiWindowSwitch($Target, $Other, $OriginalAttachment) {
     $null = Assert-Color $true $Target.window_id $OriginalAttachment.id
     $source = $ready.windows | Where-Object window_id -eq $Target.window_id
     $mark = $script:observed.Count
-    $held = Reply @{ cmd = 'key'; message = 256; virtual_key = 134; lparam = 1 } 'InputAck'
-    if ($held.state.pressed.Count -ne 1) { throw 'Listbox switch setup did not hold F23 on A' }
+    $held = Reply @{ cmd = 'key'; message = 256; virtual_key = 134; lparam = 1 } 'InputResult'
+    if ($held.state.keyboard.pressed.Count -ne 1) { throw 'Listbox switch setup did not hold F23 on A' }
     $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 256 -and $e.wparam -eq 134 } $mark
 
     $mark = $script:observed.Count
     $client.PostOwnedWindowSelection($viewerHwnd, $Other.window_id)
-    $null = Wait-Lab 'client' { param($e) $e.message.Detached.attachment -eq $OriginalAttachment.id } $mark
+    $retired = (Wait-Lab 'client' { param($e) $e.message.Detached.attachment -eq $OriginalAttachment.id } $mark).message.Detached
+    if ($retired.cleanup -ne 'Complete') { throw 'Switch from A retired the view without completing native cleanup' }
     $switched = (Wait-Lab 'client' { param($e) $e.message.Attached.window.window_id -eq $Other.window_id } $mark).message.Attached
     $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 257 -and $e.wparam -eq 134 } $mark
     if ($switched.attachment.id -eq $OriginalAttachment.id -or $switched.attachment.connection_id -ne $OriginalAttachment.connection_id -or $switched.window.process_id -ne $Other.process_id) {
@@ -353,7 +367,8 @@ function Assert-UiWindowSwitch($Target, $Other, $OriginalAttachment) {
     $mark = $script:observed.Count
     $client.PostOwnedWindowSelection($viewerHwnd, $Other.window_id)
     $client.PostOwnedState($viewerHwnd)
-    $local = Wait-Lab 'client' { param($e) $e.event -eq 'state' -and -not $e.ContainsKey('id') } $mark
+    # Native UI actions use local command ID 0; wire request IDs remain nonzero.
+    $local = Wait-Lab 'client' { param($e) $e.event -eq 'state' -and $e.id -eq 0 } $mark
     $status = (Wait-Lab 'client' { param($e) $e.event -eq 'server' -and $null -ne $e.message.Status } $mark).message.Status.status
     if ($local.attachment.id -ne $switched.attachment.id) { throw 'Repeated listbox selection changed the local attachment' }
     Assert-SingleAttachment $status $switched.attachment
@@ -368,7 +383,8 @@ function Assert-UiWindowSwitch($Target, $Other, $OriginalAttachment) {
 
     $mark = $script:observed.Count
     $client.PostOwnedWindowSelection($viewerHwnd, $Target.window_id)
-    $null = Wait-Lab 'client' { param($e) $e.message.Detached.attachment -eq $switched.attachment.id } $mark
+    $retired = (Wait-Lab 'client' { param($e) $e.message.Detached.attachment -eq $switched.attachment.id } $mark).message.Detached
+    if ($retired.cleanup -ne 'Complete') { throw 'Return from B retired the view without completing native cleanup' }
     $returned = (Wait-Lab 'client' { param($e) $e.message.Attached.window.window_id -eq $Target.window_id } $mark).message.Attached
     if ($returned.attachment.id -in @($OriginalAttachment.id, $switched.attachment.id) -or $returned.attachment.connection_id -ne $OriginalAttachment.connection_id -or $returned.window.process_id -ne $Target.process_id) {
         throw 'Returning to A did not preserve its source window with a fresh attachment'
@@ -408,10 +424,10 @@ try {
     $checks.Add('authenticated QUIC, explicit window enumeration, attach, native presentation')
 
     $nativeMark = $script:observed.Count
-    $down = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputAck'
-    if ($down.state.pressed.Count -ne 1) { throw 'DOWN not held in receiver state' }
-    $up = Reply @{ cmd = 'key'; message = 257; virtual_key = 135; lparam = 3221225473 } 'InputAck'
-    if ($up.state.pressed.Count -ne 0) { throw 'UP did not clear receiver state' }
+    $down = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputResult'
+    if ($down.state.keyboard.pressed.Count -ne 1) { throw 'DOWN not held in receiver state' }
+    $up = Reply @{ cmd = 'key'; message = 257; virtual_key = 135; lparam = 3221225473 } 'InputResult'
+    if ($up.state.keyboard.pressed.Count -ne 0) { throw 'UP did not clear receiver state' }
     $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 257 -and $e.wparam -eq 135 } $nativeMark
     $pixels = Assert-Color $true
     $checks.Add('raw F24 DOWN/UP, native receipt, captured/encoded/network/decoded/displayed white pixels')
@@ -422,8 +438,8 @@ try {
     $geometry = $pixels.header.geometry
     $imagePoint = @([int]($geometry.client[0] - $geometry.capture_origin[0] + 60), [int]($geometry.client[1] - $geometry.capture_origin[1] + 60))
     $nativeMark = $script:observed.Count
-    $null = Reply @{ cmd = 'button'; point = $imagePoint; button = 'left'; down = $true } 'InputAck'
-    $null = Reply @{ cmd = 'button'; point = $imagePoint; button = 'left'; down = $false } 'InputAck'
+    $null = Reply @{ cmd = 'button'; point = $imagePoint; button = 'left'; down = $true } 'InputResult'
+    $null = Reply @{ cmd = 'button'; point = $imagePoint; button = 'left'; down = $false } 'InputResult'
     $click = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $nativeMark
     if (($click.lparam -band 65535) -ne 60 -or (($click.lparam -shr 16) -band 65535) -ne 60) { throw 'Pointer did not reach client pixel (60,60)' }
     $checks.Add('viewer scale and physical image-to-window pointer mapping, native click at (60,60)')
@@ -440,8 +456,8 @@ try {
     $null = Assert-Color $true
 
     $nativeMark = $script:observed.Count
-    $null = Reply @{ cmd = 'button'; point = @(100, 100); button = 'left'; down = $true } 'InputAck'
-    $held = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputAck'
+    $null = Reply @{ cmd = 'button'; point = @(100, 100); button = 'left'; down = $true } 'InputResult'
+    $held = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputResult'
     $disconnectId = Send-Debug @{ cmd = 'disconnect' }
     $null = Wait-Lab 'client' { param($e) $e.event -eq 'disconnected' -and $e.id -eq $disconnectId }
     $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 257 -and $e.wparam -eq 135 } $nativeMark
@@ -462,7 +478,7 @@ try {
 
     $null = Assert-Color $false
     $nativeMark = $script:observed.Count
-    $null = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputAck'
+    $null = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputResult'
     $result.intentional_kill_pid = $client.Process.Id
     $client.Process.Kill($true)
     if (-not $client.Process.WaitForExit(5000)) { throw 'Killed client did not exit' }
@@ -492,6 +508,8 @@ try {
     $mark = $script:observed.Count
     $nativeTarget = $ready.windows | Where-Object window_id -eq $target.window_id
     $hostProcess.CloseOwnedWindow([long]$nativeTarget.hwnd)
+    $retired = (Wait-Lab 'client' { param($e) $e.message.AttachmentRetired.reason -eq 'SourceClosed' } $mark).message.AttachmentRetired
+    if ($retired.cleanup -ne 'Complete') { throw 'Source closed with native cleanup pending' }
     $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $target.window_id } $mark
     $checks.Add('source closure reported, active attachment retired')
     $quitId = Send-Debug @{ cmd = 'quit' }

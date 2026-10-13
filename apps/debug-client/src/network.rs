@@ -1,4 +1,4 @@
-use crate::{commands::Request, frame_queue::FrameQueue, viewer};
+use crate::{commands::Request, frame_queue::FrameQueue};
 use anyhow::{Context, Result};
 use anyremote_session::{
     ControlRequest, Identity, InputRequest, ServerEvent, read_message, write_message,
@@ -32,7 +32,7 @@ pub enum Incoming {
 #[derive(Clone)]
 pub struct Events {
     pub sender: mpsc::Sender<Incoming>,
-    pub thread_id: u32,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Events {
@@ -41,7 +41,7 @@ impl Events {
             .send(event)
             .await
             .context("viewer event queue closed")?;
-        viewer::wake(self.thread_id);
+        (self.wake)();
         Ok(())
     }
 
@@ -49,7 +49,7 @@ impl Events {
         self.sender
             .blocking_send(event)
             .context("viewer event queue closed")?;
-        viewer::wake(self.thread_id);
+        (self.wake)();
         Ok(())
     }
 }
@@ -167,6 +167,7 @@ async fn connected(
     readers.spawn(async move {
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.control.recv).await?;
+            event.validate()?;
             control_events.send(Incoming::Server(event)).await?;
         }
     });
@@ -174,6 +175,7 @@ async fn connected(
     readers.spawn(async move {
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.input.recv).await?;
+            event.validate()?;
             input_events.send(Incoming::Server(event)).await?;
         }
     });
@@ -187,7 +189,7 @@ async fn connected(
                         .lock()
                         .expect("frame queue poisoned")
                         .push(frame);
-                    viewer::wake(media_events.thread_id);
+                    (media_events.wake)();
                 }
                 Err(error) => {
                     media_frames.lock().expect("frame queue poisoned").recover();

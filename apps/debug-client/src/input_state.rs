@@ -1,0 +1,477 @@
+//! Portable sender state. Keyboard owns key acknowledgments; buttons below are
+//! local send intent, never a second copy of the host's accepted ownership.
+// Linux builds these private state modules for tests without their Windows adapter.
+#![cfg_attr(all(test, not(windows)), allow(dead_code))]
+use anyhow::{Context, Result, bail};
+use anyremote_input::{Button, Keyboard, KeyboardEvent, KeyboardState, RawKey};
+use anyremote_session::{ActivationOutcome, InputCommand, media::VideoHeader};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+const GESTURE_LIMIT: usize = 16;
+const KEY_LIMIT: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct Barrier {
+    attachment: u64,
+    mapping: u64,
+    input_revision: u64,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Handshake {
+    Dormant,
+    Activating { request: u64, barrier: Barrier },
+    ClickMapping(Barrier),
+    Reset { barrier: Option<Barrier> },
+    ClickAck(Barrier),
+    Mapping { barrier: Barrier, click: bool },
+    Ready,
+}
+
+impl Handshake {
+    fn barrier(self) -> Option<Barrier> {
+        match self {
+            Self::Activating { barrier, .. }
+            | Self::ClickMapping(barrier)
+            | Self::ClickAck(barrier)
+            | Self::Mapping { barrier, .. } => Some(barrier),
+            Self::Reset { barrier } => barrier,
+            Self::Dormant | Self::Ready => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Pointer {
+    Move([i32; 2]),
+    Button {
+        point: [i32; 2],
+        button: Button,
+        down: bool,
+    },
+    Wheel {
+        point: [i32; 2],
+        delta: i16,
+        horizontal: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Gesture {
+    attachment: u64,
+    layout: u64,
+    size: [u32; 2],
+    pointer: Pointer,
+}
+
+#[derive(Debug)]
+pub(crate) enum PointerEffect {
+    Send(InputCommand),
+    BeginClick { point: [i32; 2], button: Button },
+    Release(&'static str),
+}
+
+pub(crate) struct InputState {
+    keyboard: Keyboard,
+    keys: VecDeque<(KeyboardEvent, u64)>,
+    epoch: u64,
+    focused: bool,
+    phase: Handshake,
+    gesture: VecDeque<Gesture>,
+    buttons: Vec<Button>,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            keyboard: Keyboard::new(),
+            keys: VecDeque::new(),
+            epoch: 0,
+            focused: false,
+            phase: Handshake::Dormant,
+            gesture: VecDeque::new(),
+            buttons: Vec::new(),
+        }
+    }
+}
+
+impl InputState {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+    pub fn focus(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+    pub fn synchronized(&self) -> bool {
+        self.keyboard.is_synchronized()
+    }
+    pub fn arming(&self) -> bool {
+        !matches!(self.phase, Handshake::Dormant | Handshake::Ready)
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.phase.barrier().map(|b| b.deadline)
+    }
+    pub fn activating(&self, wire: u64) -> bool {
+        matches!(self.phase, Handshake::Activating { request, .. } if request == wire)
+    }
+    pub fn contains_id(&self, id: u64) -> bool {
+        self.keys.iter().any(|(_, queued)| *queued == id)
+    }
+    pub fn owns_button(&self, button: Button) -> bool {
+        self.buttons.contains(&button)
+    }
+    pub fn reconcile_released(&mut self, held: impl FnMut(anyremote_input::KeyIdentity) -> bool) {
+        self.keyboard.reconcile_released(held);
+    }
+    pub fn block_held(&mut self, keys: impl IntoIterator<Item = u16>) {
+        self.keyboard.block_held(keys);
+    }
+
+    /// Retires the entire local epoch before any cleanup request is emitted.
+    pub fn invalidate(&mut self) -> Result<(KeyboardEvent, Vec<u64>)> {
+        self.phase = Handshake::Dormant;
+        self.gesture.clear();
+        self.buttons.clear();
+        let ids = self
+            .keys
+            .drain(..)
+            .map(|(_, id)| id)
+            .filter(|id| *id != 0)
+            .collect();
+        Ok((self.reset_sender()?, ids))
+    }
+
+    fn reset_sender(&mut self) -> Result<KeyboardEvent> {
+        let reset = self.keyboard.reset()?;
+        let KeyboardEvent::KeyboardReset { epoch } = reset else {
+            unreachable!()
+        };
+        self.epoch = epoch;
+        Ok(reset)
+    }
+
+    pub fn queue_reset(&mut self, reset: KeyboardEvent, id: u64) {
+        self.phase = Handshake::Reset { barrier: None };
+        self.keys.push_back((reset, id));
+    }
+
+    pub fn activate(&mut self, request: u64, attachment: u64, mapping: u64, now: Instant) {
+        self.phase = Handshake::Activating {
+            request,
+            barrier: Barrier {
+                attachment,
+                mapping,
+                input_revision: 0,
+                deadline: now + Duration::from_secs(5),
+            },
+        };
+    }
+
+    /// Activation carries its own geometry barrier; WindowChanged ordering is irrelevant.
+    pub fn activation(
+        &mut self,
+        wire: u64,
+        outcome: ActivationOutcome,
+        input_revision: u64,
+    ) -> Result<bool> {
+        let Handshake::Activating {
+            request,
+            mut barrier,
+        } = self.phase
+        else {
+            return Ok(false);
+        };
+        if request != wire {
+            return Ok(false);
+        }
+        barrier.input_revision = input_revision;
+        match outcome {
+            ActivationOutcome::Foreground => {
+                let reset = self.reset_sender()?;
+                self.keys.push_back((reset, 0));
+                self.phase = Handshake::Reset {
+                    barrier: Some(barrier),
+                };
+            }
+            ActivationOutcome::NotForeground => self.phase = Handshake::ClickMapping(barrier),
+        }
+        Ok(true)
+    }
+
+    pub fn begin_click(
+        &mut self,
+        header: &VideoHeader,
+        button: Button,
+        now: Instant,
+    ) -> Result<(u64, Vec<u64>)> {
+        // Only a denied activation owns a deferred gesture to continue. An
+        // explicit new click retires all previous unsent keyboard/pointer intent.
+        if !matches!(self.phase, Handshake::ClickMapping(_)) {
+            self.gesture.clear();
+        }
+        let cancelled = self
+            .keys
+            .drain(..)
+            .map(|(_, id)| id)
+            .filter(|id| *id != 0)
+            .collect();
+        let reset = self.reset_sender()?;
+        let batch = self.keyboard.prepare(&[reset])?;
+        let sequence = batch.sequence();
+        self.buttons.clear();
+        self.buttons.push(button);
+        self.phase = Handshake::ClickAck(Barrier {
+            attachment: header.attachment,
+            mapping: header.mapping_id,
+            input_revision: header.geometry.input_revision,
+            deadline: now + Duration::from_secs(5),
+        });
+        Ok((sequence, cancelled))
+    }
+
+    pub fn observe(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<bool> {
+        if self.keys.len() >= KEY_LIMIT {
+            bail!("keyboard queue overflow; release required before further input");
+        }
+        let Some(event) = self.keyboard.observe(raw, forwarding)? else {
+            return Ok(false);
+        };
+        self.keys.push_back((event, id));
+        Ok(true)
+    }
+
+    pub fn prepare(&mut self) -> Result<Option<(Vec<u64>, InputCommand)>> {
+        if self.keys.is_empty() {
+            return Ok(None);
+        }
+        let count = if matches!(
+            self.keys.front(),
+            Some((KeyboardEvent::KeyboardReset { .. }, _))
+        ) {
+            1
+        } else {
+            self.keys.len()
+        };
+        let events: Vec<_> = self
+            .keys
+            .iter()
+            .take(count)
+            .map(|(event, _)| event.clone())
+            .collect();
+        let batch = match self.keyboard.prepare(&events) {
+            Ok(batch) => batch,
+            Err(anyremote_input::Error::InFlight) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let command = InputCommand::Keyboard {
+            sequence: batch.sequence(),
+            events: batch.events().iter().cloned().map(Into::into).collect(),
+        };
+        Ok(Some((
+            self.keys.drain(..count).map(|(_, id)| id).collect(),
+            command,
+        )))
+    }
+
+    /// An unsolicited snapshot may invalidate synchronization, but cannot ACK a batch.
+    /// Return false for a retired epoch, before inspecting its synchronization flag.
+    pub fn snapshot(&mut self, sequence: Option<u64>, state: &KeyboardState) -> Result<bool> {
+        if state.epoch != self.epoch {
+            return Ok(false);
+        }
+        if !state.synchronized {
+            return Ok(true);
+        }
+        if let Some(sequence) = sequence {
+            self.keyboard.acknowledge(sequence, state)?;
+            if self.keyboard.is_synchronized() {
+                self.phase = match self.phase {
+                    Handshake::Reset {
+                        barrier: Some(barrier),
+                    } => Handshake::Mapping {
+                        barrier,
+                        click: false,
+                    },
+                    Handshake::Reset { barrier: None } => Handshake::Ready,
+                    Handshake::ClickAck(barrier) => Handshake::Mapping {
+                        barrier,
+                        click: true,
+                    },
+                    phase => phase,
+                };
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn queue_pointer(&mut self, header: &VideoHeader, pointer: Pointer) -> Result<()> {
+        let keep = match pointer {
+            Pointer::Button { button, down, .. } => down || self.owns_button(button)
+                || self.gesture.iter().any(|g| matches!(g.pointer, Pointer::Button { button: b, down: true, .. } if b == button)),
+            Pointer::Move(_) => !self.buttons.is_empty() || self.gesture.iter().any(|g| matches!(g.pointer, Pointer::Button { down: true, .. })),
+            Pointer::Wheel { .. } => false,
+        };
+        if !keep {
+            return Ok(());
+        }
+        let value = Gesture {
+            attachment: header.attachment,
+            layout: header.geometry.layout_revision,
+            size: header.size,
+            pointer,
+        };
+        if matches!(pointer, Pointer::Move(_))
+            && let Some(last) = self.gesture.back_mut()
+            && matches!(last.pointer, Pointer::Move(_))
+        {
+            *last = value;
+            return Ok(());
+        }
+        if self.gesture.len() >= GESTURE_LIMIT {
+            bail!("activation gesture overflow; held input must be released");
+        }
+        self.gesture.push_back(value);
+        Ok(())
+    }
+
+    pub fn pointer(&mut self, mapping: u64, pointer: Pointer) -> Option<InputCommand> {
+        Some(match pointer {
+            Pointer::Move(point) => InputCommand::PointerMove {
+                epoch: self.epoch,
+                mapping_id: mapping,
+                point,
+            },
+            Pointer::Button {
+                point,
+                button,
+                down,
+            } => {
+                if !down && !self.owns_button(button) {
+                    return None;
+                }
+                if down {
+                    if !self.owns_button(button) {
+                        self.buttons.push(button);
+                    }
+                } else {
+                    self.buttons.retain(|b| *b != button);
+                }
+                InputCommand::Button {
+                    epoch: self.epoch,
+                    mapping_id: mapping,
+                    point,
+                    button: button.into(),
+                    down,
+                }
+            }
+            Pointer::Wheel {
+                point,
+                delta,
+                horizontal,
+            } => InputCommand::Wheel {
+                epoch: self.epoch,
+                mapping_id: mapping,
+                point,
+                delta,
+                horizontal,
+            },
+        })
+    }
+
+    pub fn poll(
+        &mut self,
+        header: Option<&VideoHeader>,
+        foreground: bool,
+        input_revision: u64,
+        now: Instant,
+    ) -> Result<Vec<PointerEffect>> {
+        let Some(barrier) = self.phase.barrier() else {
+            return Ok(Vec::new());
+        };
+        if now >= barrier.deadline {
+            return Ok(vec![PointerEffect::Release("activation_timeout")]);
+        }
+        let Some(header) = header else {
+            return Ok(Vec::new());
+        };
+        let fresh = header.attachment == barrier.attachment
+            && header.mapping_id > barrier.mapping
+            && header.geometry.input_revision >= input_revision.max(barrier.input_revision);
+        let compatible = self.gesture.iter().all(|g| {
+            g.attachment == header.attachment
+                && g.layout == header.geometry.layout_revision
+                && g.size == header.size
+        });
+        if matches!(self.phase, Handshake::ClickMapping(_)) {
+            if !fresh {
+                return Ok(Vec::new());
+            }
+            if !self.focused || !compatible {
+                return Ok(vec![PointerEffect::Release("gesture_cancelled")]);
+            }
+            let Some(first) = self.gesture.front() else {
+                return Ok(Vec::new());
+            };
+            let Pointer::Button {
+                point,
+                button,
+                down: true,
+            } = first.pointer
+            else {
+                bail!("activation requires initial DOWN");
+            };
+            self.gesture.pop_front();
+            return Ok(vec![PointerEffect::BeginClick { point, button }]);
+        }
+        let Handshake::Mapping { click, .. } = self.phase else {
+            return Ok(Vec::new());
+        };
+        let mut effects = Vec::new();
+        if click && !(fresh && foreground) {
+            if self.gesture.iter().enumerate().any(|(index, g)| index > 0 && matches!(g.pointer, Pointer::Button { button, down: false, .. } if self.owns_button(button))) {
+                return Ok(vec![PointerEffect::Release("gesture_cancelled")]);
+            }
+            while self
+                .gesture
+                .front()
+                .is_some_and(|g| matches!(g.pointer, Pointer::Button { down: false, .. }))
+            {
+                let gesture = self.gesture.pop_front().context("UP exists")?;
+                if let Some(command) = self.pointer(header.mapping_id, gesture.pointer) {
+                    effects.push(PointerEffect::Send(command));
+                }
+            }
+        }
+        if !fresh {
+            return Ok(effects);
+        }
+        if self.gesture.is_empty() {
+            self.phase = Handshake::Ready;
+            return Ok(effects);
+        }
+        if !foreground {
+            return Ok(effects);
+        }
+        if !self.focused || !compatible {
+            effects.push(PointerEffect::Release("gesture_cancelled"));
+            return Ok(effects);
+        }
+        self.phase = Handshake::Ready;
+        while let Some(gesture) = self.gesture.pop_front() {
+            if let Some(command) = self.pointer(header.mapping_id, gesture.pointer) {
+                effects.push(PointerEffect::Send(command));
+            }
+        }
+        Ok(effects)
+    }
+}
+
+#[cfg(test)]
+mod tests;

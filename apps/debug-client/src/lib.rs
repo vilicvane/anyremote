@@ -7,9 +7,9 @@ mod attachment_switch;
 
 #[cfg(windows)]
 mod client;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod frame_queue;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod input_gate;
 #[cfg(windows)]
 mod network;
@@ -20,3 +20,13 @@ mod viewer;
 
 #[cfg(windows)]
 pub use client::run;
+
+#[cfg(any(windows, test))]
+mod core;
+#[cfg(any(windows, test))]
+mod input_state;
+#[cfg(windows)]
+mod video_view;
+
+#[cfg(test)]
+mod test_support;

@@ -1,3 +1,5 @@
+// Linux builds these private state modules for tests without their Windows adapter.
+#![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use anyremote_session::media::VideoFrame;
 use std::collections::VecDeque;
 

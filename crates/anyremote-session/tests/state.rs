@@ -1,6 +1,6 @@
 use anyremote_session::{
     Button, Command, ControlRequest, InputCommand, InputRequest, KeyboardEvent, LeaseState,
-    SessionState,
+    RequestId, SessionState,
 };
 
 #[test]
@@ -85,7 +85,7 @@ fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Resul
     let wire: KeyboardEvent = native.clone().into();
     assert_eq!(anyremote_input::KeyboardEvent::from(wire.clone()), native);
     let mut request = InputRequest {
-        id: 1,
+        id: RequestId::new(1).unwrap(),
         attachment: 1,
         command: InputCommand::Keyboard {
             sequence: 1,
@@ -101,7 +101,7 @@ fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Resul
     assert!(request.validate().is_err());
     assert!(
         ControlRequest {
-            id: 1,
+            id: RequestId::new(1).unwrap(),
             command: Command::Resize {
                 attachment: 1,
                 size: [0, 400]
@@ -116,7 +116,7 @@ fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Resul
 #[test]
 fn begin_click_preserves_reset_identity_and_the_actual_button() -> anyhow::Result<()> {
     let request = InputRequest {
-        id: 91,
+        id: RequestId::new(91).unwrap(),
         attachment: 42,
         command: InputCommand::BeginClick {
             sequence: 33,
@@ -132,7 +132,7 @@ fn begin_click_preserves_reset_identity_and_the_actual_button() -> anyhow::Resul
     assert_eq!(decoded, request);
     decoded.validate()?;
 
-    for zero in 0..5 {
+    for zero in 0..4 {
         let mut invalid = decoded.clone();
         let InputCommand::BeginClick {
             sequence,
@@ -144,11 +144,10 @@ fn begin_click_preserves_reset_identity_and_the_actual_button() -> anyhow::Resul
             unreachable!()
         };
         match zero {
-            0 => invalid.id = 0,
-            1 => invalid.attachment = 0,
-            2 => *sequence = 0,
-            3 => *epoch = 0,
-            4 => *mapping_id = 0,
+            0 => invalid.attachment = 0,
+            1 => *sequence = 0,
+            2 => *epoch = 0,
+            3 => *mapping_id = 0,
             _ => unreachable!(),
         }
         assert!(invalid.validate().is_err());

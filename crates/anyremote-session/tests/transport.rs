@@ -88,11 +88,11 @@ async fn authenticated_channels_and_media_are_independent() -> anyhow::Result<()
     let mut receiver = client.media_receiver();
     let media = frame();
     let control = ControlRequest {
-        id: 1,
+        id: anyremote_session::RequestId::new(1).unwrap(),
         command: Command::ListWindows,
     };
     let input = ControlRequest {
-        id: 2,
+        id: anyremote_session::RequestId::new(2).unwrap(),
         command: Command::Status,
     };
     write_message(&mut client.control.send, &control).await?;
@@ -164,7 +164,7 @@ async fn partial_and_trailing_media_are_stopped_without_blocking_control() -> an
     stream.finish()?;
     assert!(receiver.recv().await.is_err());
     let request = ControlRequest {
-        id: 1,
+        id: anyremote_session::RequestId::new(1).unwrap(),
         command: Command::Status,
     };
     write_message(&mut client.control.send, &request).await?;
@@ -213,7 +213,7 @@ fn super_frame() -> VideoFrame {
 #[tokio::test]
 async fn fragmented_json_and_oversized_lengths_are_bounded() -> anyhow::Result<()> {
     let request = ControlRequest {
-        id: 5,
+        id: anyremote_session::RequestId::new(5).unwrap(),
         command: Command::ListWindows,
     };
     let mut bytes = Vec::new();
