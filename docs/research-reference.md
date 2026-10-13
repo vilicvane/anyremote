@@ -20,7 +20,7 @@
 
 另见 [VirtualDevice 系统权限实测](android-virtual-device-prestudy.md)：在隔离虚拟机临时系统层中验证双显示、定向虚拟输入、播放捕获、麦克风注入和锁屏对照，明确普通安装与系统集成之间的权限门槛。
 
-2026-10-14 的 [macOS 视频延迟预研](mac-remote-video-prestudy.md) 增加 VideoToolbox 低延迟 H.264、Windows GPU surface 解码与呈现入口、有界 QUIC 媒体发送和丢帧恢复。离线码流／颜色／恢复及跨机合成回放已验证；实际屏幕采集与交互体验仍需现场验收。
+2026-10-14 的 [macOS 视频延迟预研](mac-remote-video-prestudy.md) 增加 VideoToolbox 低延迟 H.264、Windows GPU surface 解码与呈现入口、有界 QUIC 媒体发送和丢帧恢复。离线码流／颜色／恢复、跨机合成回放以及真实 Safari 采集、解码／呈现与静帧恢复已有设备证据；交互体验仍待用户验收。
 
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |

@@ -195,11 +195,54 @@ Control。此性能窗口暂不实现 IME，中文输入验收继续使用旧 JP
 Mac 新 bundle 使用独立 `dev.anyremote.research.MacVideoLab` 身份，授权前先冻结构建。
 它需要用户为准确的应用完成屏幕录制授权；输入体验测试还需要辅助功能授权。
 允许通过浏览器内 VNC 操作 Mac 完成本轮设置；不使用全局 Windows 桌面控制。
-需要系统密码或 Touch ID 认证时由用户完成。冻结 build10 已通过 VNC 启动；
-屏幕录制开关触发了 macOS 认证框，现场采集与交互验收尚待权限完成。
+需要系统密码或 Touch ID 认证时由用户完成。冻结 build10 已通过 VNC 启动。
 `live-status01/` 已确认 59444 的 mTLS、host/native 配对和 H.264 60 fps／12 Mbps 配置；
 当时 `screenCapture`、`accessibility`、`postEvent` 均为 false，没有把连通或配置成功
-计为设备采集验收。
+计为设备采集验收。用户分别完成两次系统认证后，`live-status04/` 确认三项权限均为
+true。辅助功能授权后的原进程 `postEvent` 仍为 false，正常退出并启动同一冻结 bundle
+后变为 true；未重新编译或更换签名。
+
+## 真实 Safari 采集与显示
+
+`measure-live01/` 捕获 Safari PID 9215/window 982，逻辑尺寸 1324×1079，Retina 2×
+实际可见图像 2648×2158，编码尺寸 2656×2160。20.001 秒内完整接收 47 AU、观察到
+45 AU；其中 44 帧集中在开始约 1 秒，最后一帧在第 6.98 秒。这段同时存在授权提示、
+窗口遮挡和静止内容，不是持续动态基准，平均 2.25 fps 不代表链路刷新率。
+
+| 同域阶段 | p50 | p95 |
+| --- | --- | --- |
+| SCK displayTime → callback | 2.087 ms | 4.179 ms |
+| callback → encode start | 18.978 ms | 24.232 ms |
+| 暖态编码（排除首帧） | 24.604 ms | 26.931 ms |
+| 暖态 displayTime → encode end | 45.058 ms | 52.819 ms |
+| host 排队 | 0.220 ms | 1.919 ms |
+
+首帧编码为 340.515 ms。`capture_to_encode_start_ms` 的实现是 callback 到 encode
+start，含捕获回调处理及排队，不能把它全部归为 SCK 或网络延迟。传输上下界的中位数
+分别为 5.881/10.608 ms；ping RTT p50 为 7.331 ms，p95 为 103.477 ms，说明本段存在
+尾部波动。后续应在稳定动态场景下比较像素规模，并拆分 CI 转换和 VT 编码耗时。
+
+两帧完整收到后因乱序被丢弃，解释了 received 47 与 observed 45 的差值；不能记为
+两个网络丢包。host 对首 AU 的 supersede 发生时该 AU 已被观察，属于发送／ACK 收尾
+被取消，不能再累计为接收丢失。`measure` 不解码或请求 IDR，因此此记录只证明实际
+捕获和传输，不能证明连续可解码。
+
+随后独立 `video-live01/` 已记录真实帧 `decoded` 和成功的 `present_return`（HRESULT 0、
+`cpu_readback=false`）。启动时的媒体丢失／重置触发了 IDR 请求；最后一个静帧源图像
+被重编码为实际 IDR（seq 23/codec_sequence 24），成功解码并呈现，提供跨机静帧恢复
+证据。此时窗口以 VIEW ONLY 保持打开，由用户通过 F6/F8 开始输入体验验收。
+日志的呈现成功仍不替代用户对画面、输入及延迟的观察。
+
+`video-live01/observed-summary01.json` 保存了启动后的有界只读快照：首个 IDR 解码
+期间收到明确丢帧通知，结果被失效处理；第一次恢复 IDR 又遇到 250 ms 媒体期限，
+第二次成功，之后 6 个 P 帧也成功呈现。这些稀疏 P 帧解码耗时为 0.808–1.126 ms，
+客户端收齐到 Present 返回为 2.58–4.57 ms，不能代替持续动态帧率。
+
+现场还发现启动宽限中的明确丢帧仍等到 2 秒才首次请求 IDR，额外等待约 1509 ms。
+源码已改为明确丢帧立即发起首次恢复，后续仍保留 1 秒重试间隔、最多 4 次尝试和
+原始 8 秒总期限；`recovery-grace-tests01.log` 中 4 项针对性测试通过。
+为保留用户正在验收的窗口，未替换或重启 PID 105084；上述设备证据来自修复前构建，
+修复尚未重新构建为交互程序并进行设备复验。
 
 ## 外部依据
 
