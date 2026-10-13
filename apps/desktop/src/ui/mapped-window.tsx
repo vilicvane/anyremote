@@ -1,28 +1,20 @@
 import { ArrowLeft, X } from 'lucide-react';
 import type { ClientGateway } from '../domain/gateway';
-import type { DirectorySnapshot, Progress, WindowEntry } from '../domain/model';
+import type { Progress, WindowEntry } from '../domain/model';
 import { AppIcon, IconButton } from './primitives';
-import { MediaControls, WindowMenu, type RunAction } from './window-card';
+import { MediaControls, type RunAction } from './window-card';
 
 export function MappedWindow({
   entry,
-  snapshot,
   gateway,
   run,
   pending,
 }: {
   entry: WindowEntry;
-  snapshot: DirectorySnapshot;
   gateway: ClientGateway;
   run: RunAction;
   pending: ReadonlySet<string>;
 }) {
-  const mapping = snapshot.mappings.find(
-    (item) => item.windowId === entry.window.id,
-  );
-  const document = snapshot.documents.find(
-    (item) => item.id === mapping?.documentId,
-  );
   const progress = entry.window.progress;
   function updateProgress(update: Partial<Progress>) {
     if (progress)
@@ -41,15 +33,9 @@ export function MappedWindow({
         </IconButton>
         <AppIcon kind={entry.application.kind} />
         <div className="mapped-heading">
-          <h1>{document?.name ?? entry.window.title}</h1>
+          <h1>{entry.window.title}</h1>
           <p>{entry.application.name}</p>
         </div>
-        <WindowMenu
-          entry={entry}
-          gateway={gateway}
-          run={run}
-          pending={pending}
-        />
         <IconButton
           label="关闭本地映射"
           onClick={() =>

@@ -32,7 +32,7 @@
 }
 .launcher-host.browser > .launcher {
   width: 100%;
-  max-width: 650px;
+  max-width: 800px;
   height: 508px;
   /* Native hosts own their window frame; only the browser draws a substitute. */
   border: 1px solid var(--launcher-line);
@@ -262,17 +262,6 @@ h1 {
 .details-divider {
   margin: 0 8px;
 }
-.window-details-files {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
-  align-content: start;
-  min-height: 0;
-  max-height: min(360px, 50dvh);
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 0 8px 10px;
-  scrollbar-width: thin;
-}
 .window-command {
   display: flex;
   align-items: center;
@@ -290,18 +279,6 @@ h1 {
 .window-command > span {
   min-width: 0;
 }
-.window-command > span > span,
-.window-command small {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.window-command small {
-  margin-top: 3px;
-  font-size: 11px;
-  color: var(--muted);
-}
 .window-command:hover,
 .window-command:focus-visible {
   background: #e9edf5;
@@ -312,10 +289,6 @@ h1 {
 .window-details-footer {
   display: flex;
   padding: 4px 8px 8px;
-}
-.window-details-files + .window-details-footer {
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
 }
 .window-details-footer .window-command {
   width: auto;
@@ -458,54 +431,6 @@ h1 {
     #8394b4 0 8px,
     #b9c4d8 8px 16px
   );
-}
-.dropdown {
-  z-index: 20;
-  min-width: 240px;
-  max-width: calc(100vw - 24px);
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: #fff;
-  box-shadow: 0 10px 35px #24283015;
-}
-.dropdown [role='menuitem'] {
-  padding: 9px 10px;
-  border-radius: 5px;
-  font-size: 13px;
-  outline: none;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-}
-.dropdown [role='menuitem'][data-highlighted] {
-  background: #f1f2f7;
-}
-.dropdown [role='menuitem'] small {
-  display: block;
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 3px;
-}
-.dropdown [role='separator'] {
-  height: 1px;
-  background: var(--line);
-  margin: 5px 4px;
-}
-.dropdown [data-radix-dropdown-menu-item] {
-  user-select: none;
-}
-.dropdown [role='group'] {
-  margin: 0;
-}
-.dropdown [data-radix-collection-item] svg {
-  flex-shrink: 0;
-}
-.dropdown > div:not([role]) {
-  font-size: 11px;
-  color: var(--muted);
-  padding: 8px 10px 5px;
 }
 .danger {
   color: #b05252;

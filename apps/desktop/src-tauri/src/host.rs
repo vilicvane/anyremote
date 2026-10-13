@@ -67,11 +67,10 @@ pub async fn open_mapped_window(
     view: WebviewWindow,
     host: tauri::State<'_, Host>,
     window_id: String,
-    document_id: Option<String>,
 ) -> Result<(), String> {
     authorize(&view, Some(&window_id))?;
     let _operation = host.operations.lock().await;
-    open_window(app, &host, window_id, document_id).await
+    open_window(app, &host, window_id).await
 }
 
 #[cfg(windows)]
@@ -87,18 +86,13 @@ pub(crate) async fn open_taskbar_window(
     if !alive.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    open_window(app.clone(), &host, window_id, None).await
+    open_window(app.clone(), &host, window_id).await
 }
 
 /// Callers hold the operation lock; both entry points validate the same targets.
-async fn open_window(
-    app: AppHandle,
-    host: &Host,
-    window_id: String,
-    document_id: Option<String>,
-) -> Result<(), String> {
+async fn open_window(app: AppHandle, host: &Host, window_id: String) -> Result<(), String> {
     let snapshot = host.snapshot()?;
-    let remote = snapshot.validate_open(&window_id, document_id.as_deref())?;
+    let remote = snapshot.validate_open(&window_id)?;
     let application = snapshot
         .applications
         .iter()
@@ -106,18 +100,6 @@ async fn open_window(
         .ok_or("应用已不可用。")?;
     let label = format!("mapped-{window_id}");
     if let Some(window) = app.get_webview_window(&label) {
-        if let Some(document_id) = document_id {
-            host.update(&app, |state| {
-                if let Some(mapping) = state
-                    .mappings
-                    .iter_mut()
-                    .find(|mapping| mapping.window_id == window_id)
-                {
-                    mapping.document_id = Some(document_id);
-                }
-                Ok(())
-            })?;
-        }
         window.unminimize().map_err(|error| error.to_string())?;
         return window.set_focus().map_err(|error| error.to_string());
     }
@@ -164,10 +146,7 @@ async fn open_window(
     });
     let result = (|| {
         host.update(&app, |state| {
-            state.mappings.push(Mapping {
-                window_id,
-                document_id,
-            });
+            state.mappings.push(Mapping { window_id });
             Ok(())
         })?;
         // Shell actions in another mapped window may have advanced the media

@@ -1,26 +1,24 @@
 use super::*;
 
 #[test]
-fn document_actions_cannot_cross_application_boundaries() {
+fn window_actions_validate_target_and_application() {
     let directory = Directory::demo().unwrap();
-    assert!(
-        directory
-            .validate_open("code-main", Some("workspace-tsx"))
-            .is_ok()
-    );
-    assert!(
-        directory
-            .validate_open("code-main", Some("assets"))
-            .is_err()
-    );
-    assert!(directory.validate_open("../main", None).is_err());
+    assert!(directory.validate_open("code-main").is_ok());
+    assert!(directory.validate_open("missing").is_err());
+    assert!(directory.validate_open("../main").is_err());
+
+    let mut missing_application = directory;
+    missing_application
+        .applications
+        .retain(|app| app.id != "code");
+    assert!(missing_application.validate_open("code-main").is_err());
 }
 
 #[test]
 fn an_offline_backend_cannot_open_windows() {
     let mut directory = Directory::demo().unwrap();
     directory.backends[0].status = "offline".into();
-    assert!(directory.validate_open("code-main", None).is_err());
+    assert!(directory.validate_open("code-main").is_err());
 }
 
 #[test]
@@ -51,12 +49,7 @@ fn fixture_relationships_are_complete_and_identities_are_safe() {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         );
-        directory.validate_open(&window.id, None).unwrap();
-    }
-    for document in &directory.documents {
-        directory
-            .validate_open(&document.window_id, Some(&document.id))
-            .unwrap();
+        directory.validate_open(&window.id).unwrap();
     }
     for session in &directory.media_sessions {
         assert!(session.track_index < session.tracks.len());

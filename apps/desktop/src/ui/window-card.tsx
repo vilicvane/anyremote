@@ -1,8 +1,6 @@
-import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Fragment, useLayoutEffect, useRef, type Ref } from 'react';
+import { useLayoutEffect, useRef, type Ref } from 'react';
 import {
   Check,
-  FileClock,
   MoreHorizontal,
   Pause,
   Play,
@@ -72,56 +70,6 @@ export function MediaControls({
   );
 }
 
-export function WindowMenu({
-  entry,
-  gateway,
-  run,
-  pending,
-}: { entry: WindowEntry } & Actions) {
-  if (!hasWindowDetails(entry)) return null;
-  const commands = windowCommands(entry, gateway, run);
-  const hasDocuments = commands.some((command) => !command.destructive);
-
-  return (
-    <Menu.Root>
-      <Menu.Trigger asChild>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label={`${entry.application.name} 的窗口菜单`}
-          disabled={pending.has(entry.window.id)}
-        >
-          <MoreHorizontal size={19} />
-        </button>
-      </Menu.Trigger>
-      <Menu.Portal>
-        <Menu.Content className="dropdown" align="end" sideOffset={6}>
-          {hasDocuments && <Menu.Label>最近修改的文件</Menu.Label>}
-          {commands.map((command, index) => (
-            <Fragment key={command.id}>
-              {command.destructive && index > 0 && <Menu.Separator />}
-              <Menu.Item
-                className={command.destructive ? 'danger' : undefined}
-                onSelect={command.perform}
-              >
-                <WindowCommandLabel command={command} />
-              </Menu.Item>
-            </Fragment>
-          ))}
-        </Menu.Content>
-      </Menu.Portal>
-    </Menu.Root>
-  );
-}
-
-function hasWindowDetails(entry: WindowEntry) {
-  return (
-    entry.mapped ||
-    (entry.application.capabilities.recentDocuments &&
-      entry.documents.length > 0)
-  );
-}
-
 export function WindowDetails({
   entry,
   gateway,
@@ -145,23 +93,6 @@ export function WindowDetails({
     details.scrollIntoView({ block: 'nearest' });
   }, [entry.window.id]);
 
-  const commands = windowCommands(entry, gateway, run);
-  const documentCommands = commands.filter((command) => !command.destructive);
-  const renderCommand = (command: WindowCommand) => (
-    <button
-      key={command.id}
-      type="button"
-      disabled={pending.has(entry.window.id)}
-      className={`window-command${command.destructive ? ' danger' : ''}`}
-      onClick={() => {
-        onCommand();
-        command.perform();
-      }}
-    >
-      <WindowCommandLabel command={command} />
-    </button>
-  );
-
   return (
     <section
       ref={detailsRef}
@@ -178,7 +109,7 @@ export function WindowDetails({
           <span className="details-divider" aria-hidden="true">
             ·
           </span>
-          {documentCommands.length ? '最近修改的文件' : '窗口操作'}
+          窗口操作
         </h2>
         <button
           type="button"
@@ -189,74 +120,27 @@ export function WindowDetails({
           <X size={17} />
         </button>
       </header>
-      {documentCommands.length > 0 && (
-        <div className="window-details-files">
-          {documentCommands.map(renderCommand)}
-        </div>
-      )}
       {entry.mapped && (
         <footer className="window-details-footer">
-          {commands.filter((command) => command.destructive).map(renderCommand)}
+          <button
+            type="button"
+            disabled={pending.has(entry.window.id)}
+            className="window-command danger"
+            onClick={() => {
+              onCommand();
+              run(
+                entry.window.id,
+                () => gateway.closeWindow(entry.window.id),
+                '本地映射已关闭',
+              );
+            }}
+          >
+            <X size={15} />
+            <span>关闭本地映射</span>
+          </button>
         </footer>
       )}
     </section>
-  );
-}
-
-interface WindowCommand {
-  id: string;
-  name: string;
-  location?: string;
-  destructive?: boolean;
-  perform: () => void;
-}
-
-function windowCommands(
-  entry: WindowEntry,
-  gateway: ClientGateway,
-  run: RunAction,
-): WindowCommand[] {
-  const commands: WindowCommand[] = entry.application.capabilities
-    .recentDocuments
-    ? entry.documents.map((doc) => ({
-        id: `document:${doc.id}`,
-        name: doc.name,
-        location: doc.location,
-        perform: () =>
-          run(entry.window.id, () =>
-            gateway.openWindow(entry.window.id, doc.id),
-          ),
-      }))
-    : [];
-
-  if (entry.mapped) {
-    commands.push({
-      id: 'close-mapping',
-      name: '关闭本地映射',
-      destructive: true,
-      perform: () =>
-        run(
-          entry.window.id,
-          () => gateway.closeWindow(entry.window.id),
-          '本地映射已关闭',
-        ),
-    });
-  }
-
-  return commands;
-}
-
-function WindowCommandLabel({ command }: { command: WindowCommand }) {
-  return (
-    <>
-      {command.destructive ? <X size={15} /> : <FileClock size={15} />}
-      <span>
-        <span title={command.name}>{command.name}</span>
-        {command.location && (
-          <small title={command.location}>{command.location}</small>
-        )}
-      </span>
-    </>
   );
 }
 
@@ -361,7 +245,7 @@ export function WindowCard({
             </span>
           </div>
         )}
-        {hasWindowDetails(entry) && (
+        {entry.mapped && (
           <button
             type="button"
             className="icon-button"

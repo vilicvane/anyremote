@@ -42,7 +42,7 @@ export class BrowserGateway implements ClientGateway {
     };
   }
 
-  async openWindow(windowId: string, documentId?: string) {
+  async openWindow(windowId: string) {
     const window = this.state.windows.find((item) => item.id === windowId);
     if (!window) throw new Error('这个窗口已不可用，请刷新窗口列表。');
     const app = this.state.applications.find(
@@ -54,27 +54,12 @@ export class BrowserGateway implements ClientGateway {
     ) {
       throw new Error('后端已离线，请连接后重试。');
     }
-    if (
-      documentId &&
-      !this.state.documents.some(
-        (doc) => doc.id === documentId && doc.windowId === windowId,
-      )
-    ) {
-      throw new Error('这个文件不属于当前窗口。');
+    if (!this.state.mappings.some((item) => item.windowId === windowId)) {
+      this.commit({
+        ...this.state,
+        mappings: [...this.state.mappings, { windowId }],
+      });
     }
-    const current = this.state.mappings.find(
-      (item) => item.windowId === windowId,
-    );
-    this.commit({
-      ...this.state,
-      mappings: [
-        ...this.state.mappings.filter((item) => item.windowId !== windowId),
-        {
-          windowId,
-          documentId: documentId ?? current?.documentId ?? null,
-        },
-      ],
-    });
     location.hash = `window/${windowId}`;
   }
 

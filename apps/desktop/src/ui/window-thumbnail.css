@@ -1,0 +1,38 @@
+.window-thumbnail {
+  position: relative;
+  flex: 0 0 auto;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border: 1px solid var(--launcher-line);
+  border-radius: 7px;
+  background: light-dark(#f4f4f4, #161616);
+  pointer-events: none;
+  user-select: none;
+}
+
+.window-thumbnail-image {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+}
+
+.window-thumbnail[data-state='ready'] .window-thumbnail-image {
+  opacity: 1;
+}
+
+.window-thumbnail-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--launcher-muted);
+  font-size: 12px;
+}

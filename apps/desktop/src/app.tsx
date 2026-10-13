@@ -93,7 +93,6 @@ export function App({ store }: { store: DirectoryStore }) {
           entry ? (
             <MappedWindow
               entry={entry}
-              snapshot={state.snapshot}
               gateway={store.gateway}
               run={run}
               pending={pending}

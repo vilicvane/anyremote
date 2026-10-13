@@ -32,11 +32,7 @@ export function Workspace({
   const previousExpandedId = useRef<string | null>(null);
   const hasEntries = entries.length > 0;
   const selected = entries.find(
-    (entry) =>
-      entry.window.id === expandedId &&
-      (entry.mapped ||
-        (entry.application.capabilities.recentDocuments &&
-          entry.documents.length > 0)),
+    (entry) => entry.window.id === expandedId && entry.mapped,
   );
   const selectedIndex = entries.findIndex(
     (entry) => entry.window.id === selected?.window.id,

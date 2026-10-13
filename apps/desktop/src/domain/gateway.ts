@@ -7,7 +7,7 @@ export interface ClientGateway {
   subscribe(
     listener: (snapshot: DirectorySnapshot) => void,
   ): Promise<() => void>;
-  openWindow(windowId: string, documentId?: string): Promise<void>;
+  openWindow(windowId: string): Promise<void>;
   closeWindow(windowId: string): Promise<void>;
   controlMedia(sessionId: string, action: MediaAction): Promise<void>;
   setProgress(windowId: string, progress: Progress): Promise<void>;

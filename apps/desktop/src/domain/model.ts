@@ -19,10 +19,14 @@ const applicationSchema = z.object({
   name: z.string(),
   kind: z.enum(['editor', 'browser', 'terminal', 'music', 'files', 'design']),
   capabilities: z.object({
-    recentDocuments: z.boolean(),
     media: z.boolean(),
     progress: z.boolean(),
   }),
+});
+const thumbnailSchema = z.object({
+  url: z.string().min(1),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
 });
 const windowSchema = z.object({
   id,
@@ -30,14 +34,7 @@ const windowSchema = z.object({
   title: z.string(),
   subtitle: z.string(),
   progress: progressSchema.nullable(),
-});
-const documentSchema = z.object({
-  id,
-  applicationId: id,
-  windowId: id,
-  name: z.string(),
-  location: z.string(),
-  modifiedAt: z.iso.datetime(),
+  thumbnail: thumbnailSchema.nullable(),
 });
 const mediaSchema = z
   .object({
@@ -65,16 +62,15 @@ export const snapshotSchema = z.object({
   backends: z.array(backendSchema),
   applications: z.array(applicationSchema),
   windows: z.array(windowSchema),
-  documents: z.array(documentSchema),
   mediaSessions: z.array(mediaSchema),
-  mappings: z.array(z.object({ windowId: id, documentId: id.nullable() })),
+  mappings: z.array(z.object({ windowId: id })),
 });
 
 export type DirectorySnapshot = z.infer<typeof snapshotSchema>;
 export type Backend = z.infer<typeof backendSchema>;
 export type RemoteApplication = z.infer<typeof applicationSchema>;
 export type RemoteWindow = z.infer<typeof windowSchema>;
-export type RecentDocument = z.infer<typeof documentSchema>;
+export type WindowThumbnail = z.infer<typeof thumbnailSchema>;
 export type MediaSession = z.infer<typeof mediaSchema>;
 export type Progress = z.infer<typeof progressSchema>;
 export type MediaAction = 'toggle' | 'previous' | 'next';
@@ -84,7 +80,6 @@ export interface WindowEntry {
   application: RemoteApplication;
   backend: Backend;
   media: MediaSession | undefined;
-  documents: RecentDocument[];
   mapped: boolean;
 }
 
@@ -104,10 +99,6 @@ export function windowEntries(snapshot: DirectorySnapshot): WindowEntry[] {
         backend,
         media: snapshot.mediaSessions.find(
           (media) => media.applicationId === application.id,
-        ),
-        documents: snapshot.documents.filter(
-          (doc) =>
-            doc.applicationId === application.id && doc.windowId === window.id,
         ),
         mapped: snapshot.mappings.some(
           (mapping) => mapping.windowId === window.id,

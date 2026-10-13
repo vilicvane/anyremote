@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800">
+  <title>AnyRemote 客户端编辑器示例</title>
+  <desc>深色代码编辑器，左侧为项目文件，主区域展示窗口列表组件。</desc>
+  <style>
+    text { font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif; }
+    .code { font-family: Consolas, monospace; font-size: 22px; }
+  </style>
+  <path fill="#1f1f1f" d="M0 0h1280v800H0z"/>
+  <path fill="#181818" d="M0 0h1280v48H0zM0 48h60v726H0z"/>
+  <path fill="#202020" d="M60 48h232v726H60z"/>
+  <path stroke="#343434" d="M0 48h1280M60 48v726M292 48v726"/>
+  <text x="640" y="31" fill="#b6b6b6" font-size="18" text-anchor="middle">AnyRemote · 客户端 — Visual Studio Code</text>
+  <g stroke="#969696" stroke-width="2" fill="none">
+    <path d="M18 74h20v25H18zM25 69h20v25M22 134a9 9 0 1 0 13 13m-1-2 9 10M20 195v25m20-33v33m-20-9c20 0 20-11 20-11"/>
+  </g>
+  <path fill="#78a9ff" d="M0 66h3v40H0z"/>
+  <text x="83" y="83" fill="#b6b6b6" font-size="17" letter-spacing="1">资源管理器</text>
+  <text x="82" y="130" fill="#e4e4e4" font-size="18">⌄  ANYREMOTE</text>
+  <g font-size="18" fill="#ababab">
+    <text x="100" y="171">⌄  apps</text>
+    <text x="121" y="210">⌄  desktop</text>
+    <text x="141" y="249">⌄  src</text>
+    <text x="164" y="289">domain</text>
+    <text x="164" y="329">ui</text>
+  </g>
+  <path fill="#2a3549" d="M61 344h230v38H61z"/>
+  <text x="141" y="370" fill="#e4e4e4" font-size="18">workspace.tsx</text>
+  <text x="141" y="409" fill="#ababab" font-size="18">styles.css</text>
+  <text x="121" y="449" fill="#ababab" font-size="18">package.json</text>
+  <text x="101" y="489" fill="#ababab" font-size="18">README.md</text>
+  <path fill="#262626" d="M292 48h246v51H292z"/>
+  <path fill="#78a9ff" d="M292 48h246v2H292z"/>
+  <text x="314" y="81" fill="#78a9ff" font-size="18">TS</text>
+  <text x="350" y="81" fill="#e4e4e4" font-size="18">workspace.tsx</text>
+  <text x="317" y="132" fill="#9c9c9c" font-size="17">src  /  ui  /  workspace.tsx</text>
+  <g class="code" fill="#636363" text-anchor="end">
+    <text x="344" y="181">1</text><text x="344" y="216">2</text>
+    <text x="344" y="251">3</text><text x="344" y="286">4</text>
+    <text x="344" y="321">5</text><text x="344" y="356">6</text>
+    <text x="344" y="391">7</text><text x="344" y="426">8</text>
+    <text x="344" y="461">9</text><text x="344" y="496">10</text>
+    <text x="344" y="531">11</text><text x="344" y="566">12</text>
+    <text x="344" y="601">13</text><text x="344" y="636">14</text>
+  </g>
+  <g class="code">
+    <text x="373" y="181" fill="#c6c6c6"><tspan fill="#be95ff">import</tspan> { WindowCard } <tspan fill="#be95ff">from</tspan> <tspan fill="#a8bd91">'./window-card'</tspan>;</text>
+    <text x="373" y="251" fill="#c6c6c6"><tspan fill="#be95ff">export function</tspan> <tspan fill="#82cfff">Workspace</tspan>({ windows }) {</text>
+    <text x="400" y="286" fill="#c6c6c6"><tspan fill="#be95ff">return</tspan> (</text>
+    <text x="427" y="321" fill="#78a9ff">&lt;section <tspan fill="#a6c8ff">aria-label</tspan><tspan fill="#c6c6c6">=</tspan><tspan fill="#a8bd91">"可用窗口"</tspan>&gt;</text>
+    <text x="454" y="356" fill="#c6c6c6">{windows.<tspan fill="#82cfff">map</tspan>((window) =&gt; (</text>
+    <text x="481" y="391" fill="#78a9ff">&lt;WindowCard</text>
+    <text x="508" y="426" fill="#c6c6c6"><tspan fill="#a6c8ff">key</tspan>={window.id}</text>
+    <text x="508" y="461" fill="#c6c6c6"><tspan fill="#a6c8ff">window</tspan>={window}</text>
+    <text x="481" y="496" fill="#78a9ff">/&gt;</text>
+    <text x="454" y="531" fill="#c6c6c6">))}</text>
+    <text x="427" y="566" fill="#78a9ff">&lt;/section&gt;</text>
+    <text x="400" y="601" fill="#c6c6c6">);</text>
+    <text x="373" y="636" fill="#c6c6c6">}</text>
+  </g>
+  <path fill="#2b2b2b" d="M0 774h1280v26H0z"/>
+  <text x="22" y="793" fill="#c6c6c6" font-size="15">main</text>
+  <text x="1256" y="793" fill="#c6c6c6" font-size="15" text-anchor="end">UTF-8    TypeScript React</text>
+</svg>

@@ -34,7 +34,6 @@
       "name": "Visual Studio Code",
       "kind": "editor",
       "capabilities": {
-        "recentDocuments": true,
         "media": false,
         "progress": false
       }
@@ -45,7 +44,6 @@
       "name": "Microsoft Edge",
       "kind": "browser",
       "capabilities": {
-        "recentDocuments": false,
         "media": false,
         "progress": false
       }
@@ -56,7 +54,6 @@
       "name": "音乐",
       "kind": "music",
       "capabilities": {
-        "recentDocuments": false,
         "media": true,
         "progress": false
       }
@@ -67,7 +64,6 @@
       "name": "文件资源管理器",
       "kind": "files",
       "capabilities": {
-        "recentDocuments": true,
         "media": false,
         "progress": true
       }
@@ -78,7 +74,6 @@
       "name": "Windows Terminal",
       "kind": "terminal",
       "capabilities": {
-        "recentDocuments": false,
         "media": false,
         "progress": false
       }
@@ -89,7 +84,6 @@
       "name": "设计工作台",
       "kind": "design",
       "capabilities": {
-        "recentDocuments": true,
         "media": false,
         "progress": false
       }
@@ -101,28 +95,48 @@
       "applicationId": "code",
       "title": "AnyRemote · 客户端",
       "subtitle": "src / workspace.tsx",
-      "progress": null
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/code-main.svg",
+        "width": 1280,
+        "height": 800
+      }
     },
     {
       "id": "browser-main",
       "applicationId": "edge",
       "title": "把灵感留在这里",
       "subtitle": "团队工作空间 · 项目看板",
-      "progress": null
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/browser-main.svg",
+        "width": 1280,
+        "height": 800
+      }
     },
     {
       "id": "music-main",
       "applicationId": "music",
       "title": "专注，此刻",
       "subtitle": "为心流留一点空间",
-      "progress": null
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/music-main.svg",
+        "width": 720,
+        "height": 900
+      }
     },
     {
       "id": "terminal-main",
       "applicationId": "terminal",
       "title": "anyremote / main",
       "subtitle": "PowerShell · 开发环境",
-      "progress": null
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/terminal-main.svg",
+        "width": 1280,
+        "height": 800
+      }
     },
     {
       "id": "files-main",
@@ -132,6 +146,11 @@
       "progress": {
         "state": "normal",
         "value": 64
+      },
+      "thumbnail": {
+        "url": "/demo-thumbnails/files-main.svg",
+        "width": 1280,
+        "height": 800
       }
     },
     {
@@ -139,41 +158,12 @@
       "applicationId": "design",
       "title": "一个更近的工作空间",
       "subtitle": "AnyRemote · 视觉探索",
-      "progress": null
-    }
-  ],
-  "documents": [
-    {
-      "id": "workspace-tsx",
-      "applicationId": "code",
-      "windowId": "code-main",
-      "name": "workspace.tsx",
-      "location": "AnyRemote / src",
-      "modifiedAt": "2026-10-10T03:24:00Z"
-    },
-    {
-      "id": "readme",
-      "applicationId": "code",
-      "windowId": "code-main",
-      "name": "README.md",
-      "location": "AnyRemote",
-      "modifiedAt": "2026-10-10T02:50:00Z"
-    },
-    {
-      "id": "brand",
-      "applicationId": "design",
-      "windowId": "design-main",
-      "name": "品牌与界面.fig",
-      "location": "Design / AnyRemote",
-      "modifiedAt": "2026-10-10T02:12:00Z"
-    },
-    {
-      "id": "assets",
-      "applicationId": "files",
-      "windowId": "files-main",
-      "name": "产品素材.zip",
-      "location": "项目资源 / 交付",
-      "modifiedAt": "2026-10-09T09:30:00Z"
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/design-main.svg",
+        "width": 1280,
+        "height": 800
+      }
     }
   ],
   "mediaSessions": [

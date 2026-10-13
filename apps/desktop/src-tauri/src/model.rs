@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -8,7 +9,6 @@ pub struct Directory {
     pub backends: Vec<Backend>,
     pub applications: Vec<Application>,
     pub windows: Vec<RemoteWindow>,
-    pub documents: Vec<Document>,
     pub media_sessions: Vec<MediaSession>,
     pub mappings: Vec<Mapping>,
 }
@@ -37,7 +37,6 @@ pub struct Application {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
-    pub recent_documents: bool,
     pub media: bool,
     pub progress: bool,
 }
@@ -50,6 +49,15 @@ pub struct RemoteWindow {
     pub title: String,
     pub subtitle: String,
     pub progress: Option<Progress>,
+    pub thumbnail: Option<WindowThumbnail>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowThumbnail {
+    pub url: String,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -66,17 +74,6 @@ pub enum ProgressState {
     Paused,
     Error,
     Indeterminate,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Document {
-    pub id: String,
-    pub application_id: String,
-    pub window_id: String,
-    pub name: String,
-    pub location: String,
-    pub modified_at: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -109,7 +106,6 @@ pub enum MediaAction {
 #[serde(rename_all = "camelCase")]
 pub struct Mapping {
     pub window_id: String,
-    pub document_id: Option<String>,
 }
 
 impl Directory {
@@ -124,11 +120,7 @@ impl Directory {
             .ok_or_else(|| "这个窗口已不可用，请刷新窗口列表。".into())
     }
 
-    pub fn validate_open(
-        &self,
-        id: &str,
-        document_id: Option<&str>,
-    ) -> Result<&RemoteWindow, String> {
+    pub fn validate_open(&self, id: &str) -> Result<&RemoteWindow, String> {
         let window = self.window(id)?;
         let app = self
             .applications
@@ -141,15 +133,6 @@ impl Directory {
             .any(|backend| backend.id == app.backend_id && backend.status == "online")
         {
             return Err("后端已离线，请连接后重试。".into());
-        }
-        if let Some(document_id) = document_id
-            && (!app.capabilities.recent_documents
-                || !self
-                    .documents
-                    .iter()
-                    .any(|doc| doc.id == document_id && doc.window_id == id))
-        {
-            return Err("这个文件不属于当前窗口。".into());
         }
         Ok(window)
     }

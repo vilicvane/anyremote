@@ -22,14 +22,12 @@ async function setup() {
   const execute = vi.fn<(key: string) => void>();
   let replaceSnapshot!: (snapshot: DirectorySnapshot) => void;
   let activate!: () => void;
-
   function Harness() {
     const [snapshot, setSnapshot] = useState(initial);
     const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
     const [activationCounter, setActivationCounter] = useState(0);
     replaceSnapshot = setSnapshot;
     activate = () => setActivationCounter((value) => value + 1);
-
     useEffect(() => {
       let unsubscribe: (() => void) | undefined;
       void gateway.subscribe(setSnapshot).then((value) => {
@@ -37,7 +35,6 @@ async function setup() {
       });
       return () => unsubscribe?.();
     }, []);
-
     const run: RunAction = (key, action) => {
       execute(key);
       setPending(new Set([key]));
@@ -45,7 +42,6 @@ async function setup() {
         .catch(error)
         .finally(() => setPending(new Set()));
     };
-
     return (
       <Launcher
         snapshot={snapshot}
@@ -57,7 +53,6 @@ async function setup() {
       />
     );
   }
-
   render(<Harness />);
   return {
     gateway,
@@ -74,43 +69,57 @@ async function setup() {
 function query() {
   return screen.getByRole('combobox', { name: '搜索窗口或应用' });
 }
-
-function actionQuery() {
-  return screen.getByRole('combobox', { name: '搜索当前窗口的操作或文件' });
+function preview() {
+  return screen.getByRole('region', { name: '窗口预览' });
 }
 
 describe('Carbon launcher', () => {
-  it('filters windows, moves selection with arrows, and dismisses after opening succeeds', async () => {
+  it('keeps previews passive while arrows select windows and Enter opens them', async () => {
     const { user, gateway, dismiss } = await setup();
     expect(query()).toHaveFocus();
     expect(
-      within(screen.getByRole('listbox', { name: '窗口' })).getAllByRole(
-        'option',
-      ),
-    ).toHaveLength(6);
+      within(preview()).getByText('AnyRemote · 客户端'),
+    ).toBeInTheDocument();
+    expect(within(preview()).queryByRole('button')).not.toBeInTheDocument();
     await user.keyboard('{ArrowDown}');
     expect(query()).toHaveFocus();
-    expect(
-      screen.getByRole('option', { name: /把灵感留在这里/ }),
-    ).toHaveAttribute('aria-selected', 'true');
+    expect(within(preview()).getByText('把灵感留在这里')).toBeInTheDocument();
     await user.type(query(), 'terminal');
     expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(within(preview()).getByText('anyremote / main')).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
     expect((await gateway.snapshot()).mappings).toEqual([
-      { windowId: 'terminal-main', documentId: null },
+      { windowId: 'terminal-main' },
     ]);
+  });
+
+  it('has no document actions, empty action panel, or stale preview after filtering', async () => {
+    const { user, execute } = await setup();
+    expect(screen.queryByText('最近修改的文件')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '操作' }),
+    ).not.toBeInTheDocument();
+    await user.keyboard('{Control>}k{/Control}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.type(query(), 'unavailable-window');
+    expect(preview().querySelector('img')).toBeNull();
+    expect(
+      within(preview()).queryByText('AnyRemote · 客户端'),
+    ).not.toBeInTheDocument();
+    await user.keyboard('{Enter}{Control>}k{/Control}');
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it('ignores composing Enter, Escape, arrows and command K', async () => {
     const { user, execute, dismiss } = await setup();
-    await user.type(query(), '客户端');
+    await user.type(query(), '音乐');
     fireEvent.compositionStart(query());
     fireEvent.keyDown(query(), { key: 'Enter', isComposing: true });
     fireEvent.keyDown(query(), { key: 'Escape' });
     fireEvent.keyDown(query(), { key: 'ArrowDown' });
     fireEvent.keyDown(query(), { key: 'k', ctrlKey: true });
-    expect(query()).toHaveValue('客户端');
+    expect(query()).toHaveValue('音乐');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(execute).not.toHaveBeenCalled();
     expect(dismiss).not.toHaveBeenCalled();
@@ -119,22 +128,21 @@ describe('Carbon launcher', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it('restores query, selection and scroll when escaping the action panel before clearing and dismissing', async () => {
+  it('restores query, selection and scroll after operations before clearing and dismissing', async () => {
     const { user, dismiss } = await setup();
-    await user.type(query(), '客户端');
+    await user.type(query(), '音乐');
     const list = screen.getByRole('listbox', { name: '窗口' });
     list.scrollTop = 70;
     await user.keyboard('{Control>}k{/Control}');
-    expect(actionQuery()).toHaveFocus();
-    await user.type(actionQuery(), 'workspace');
+    const panel = screen.getByRole('dialog', { name: '窗口操作' });
+    expect(within(panel).queryByRole('combobox')).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: /^播放/ })).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(query()).toHaveValue('客户端');
+    expect(query()).toHaveValue('音乐');
     expect(query()).toHaveFocus();
     expect(list.scrollTop).toBe(70);
-    expect(
-      screen.getByRole('option', { name: /AnyRemote · 客户端/ }),
-    ).toHaveAttribute('aria-selected', 'true');
+    expect(within(preview()).getByText('专注，此刻')).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(query()).toHaveValue('');
     expect(dismiss).not.toHaveBeenCalled();
@@ -142,81 +150,56 @@ describe('Carbon launcher', () => {
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
   });
 
-  it('opens filtered recent files through the gateway and preserves the panel on a failed command', async () => {
+  it('preserves the highlighted window on command failure and allows retry', async () => {
     const { user, gateway, dismiss, error } = await setup();
-    let reject!: (reason: Error) => void;
-    const opening = vi.spyOn(gateway, 'openWindow').mockReturnValue(
-      new Promise<void>((_, fail) => {
-        reject = fail;
-      }),
-    );
-    await user.keyboard('{Control>}k{/Control}');
-    await user.type(actionQuery(), 'workspace');
-    await user.keyboard('{Enter}{Enter}');
-    expect(opening).toHaveBeenCalledOnce();
-    expect(opening).toHaveBeenCalledWith('code-main', 'workspace-tsx');
+    const opening = vi
+      .spyOn(gateway, 'openWindow')
+      .mockRejectedValueOnce(new Error('远端窗口暂时无法打开'));
+    await user.type(query(), 'terminal');
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(error).toHaveBeenCalledOnce());
     expect(dismiss).not.toHaveBeenCalled();
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-    await act(async () => reject(new Error('远端窗口暂时无法打开')));
-    expect(error).toHaveBeenCalled();
-    expect(actionQuery()).toHaveValue('workspace');
-    expect(actionQuery()).toHaveFocus();
-    expect(dismiss).not.toHaveBeenCalled();
-    opening.mockRestore();
+    expect(query()).toHaveValue('terminal');
+    expect(within(preview()).getByText('anyremote / main')).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
-    expect((await gateway.snapshot()).mappings[0]?.documentId).toBe(
-      'workspace-tsx',
-    );
+    expect(opening).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps media controls open and follows authoritative snapshot updates', async () => {
+  it('keeps the media target locked and supports consecutive keyboard actions', async () => {
     const { user, gateway, dismiss } = await setup();
     await user.type(query(), '音乐');
     await user.keyboard('{Control>}k{/Control}');
-    await user.click(screen.getByRole('option', { name: /^播放，/ }));
-    await screen.findByRole('option', { name: /^暂停，/ });
+    await user.keyboard('{Enter}');
+    expect(await screen.findByRole('button', { name: /^暂停/ })).toHaveFocus();
     expect((await gateway.snapshot()).mediaSessions[0]?.playing).toBe(true);
+    await user.keyboard('{ArrowDown}{ArrowDown}');
+    expect(screen.getByRole('button', { name: '下一曲' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByRole('dialog')).toHaveTextContent('Between the lines'),
+    );
+    expect(screen.getByRole('button', { name: '下一曲' })).toHaveFocus();
     expect(dismiss).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('option', { name: '下一曲' }));
-    expect(
-      await screen.findByRole('option', { name: /暂停，Between the lines/ }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: '下一曲' })).toHaveFocus();
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
-  it('closes a mapping without dismissing the launcher', async () => {
+  it('closes a mapping and returns to preview without dismissing the launcher', async () => {
     const { user, gateway, dismiss } = await setup();
     await act(async () => gateway.openWindow('code-main'));
     await user.keyboard('{Control>}k{/Control}');
-    await user.click(screen.getByRole('option', { name: '关闭映射' }));
+    await user.click(screen.getByRole('button', { name: '关闭映射' }));
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
     expect(query()).toHaveFocus();
+    expect(preview()).toBeInTheDocument();
     expect((await gateway.snapshot()).mappings).toHaveLength(0);
     expect(dismiss).not.toHaveBeenCalled();
   });
 
-  it('returns focus to action search when a media update removes the filtered action', async () => {
-    const { user, gateway, dismiss } = await setup();
-    const media = (await gateway.snapshot()).mediaSessions[0]!;
-    await act(async () => gateway.controlMedia(media.id, 'toggle'));
-    const open = vi.spyOn(gateway, 'openWindow');
+  it('recovers focus and rejects stale operations after the target disconnects', async () => {
+    const { user, gateway, replace, execute } = await setup();
     await user.type(query(), '音乐');
-    await user.keyboard('{Control>}k{/Control}');
-    await user.type(actionQuery(), '暂停');
-    await user.click(screen.getByRole('option', { name: /^暂停，/ }));
-    await waitFor(() => expect(actionQuery()).toHaveFocus());
-    expect(screen.getByText('没有匹配的操作或文件')).toBeInTheDocument();
-    await user.keyboard('{Enter}');
-    expect(open).not.toHaveBeenCalled();
-    expect(dismiss).not.toHaveBeenCalled();
-  });
-
-  it('recovers focus and cannot execute stale actions after the target disconnects', async () => {
-    const { user, gateway, replace, dismiss, execute } = await setup();
     await user.keyboard('{Control>}k{/Control}');
     const state = await gateway.snapshot();
     replace({
@@ -229,13 +212,12 @@ describe('Carbon launcher', () => {
     });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveFocus();
-    expect(screen.getByText('暂无可用窗口')).toBeInTheDocument();
+    expect(preview().querySelector('img')).toBeNull();
     await user.keyboard('{Enter}{Control>}k{/Control}');
     expect(execute).not.toHaveBeenCalled();
-    expect(dismiss).not.toHaveBeenCalled();
   });
 
-  it('resets on native activation and does not let an older pending command hide a newly activated launcher', async () => {
+  it('does not let an older pending command hide a newly activated launcher', async () => {
     const { user, gateway, activate, dismiss } = await setup();
     let resolve!: () => void;
     vi.spyOn(gateway, 'openWindow').mockReturnValue(
@@ -252,16 +234,17 @@ describe('Carbon launcher', () => {
     expect(dismiss).not.toHaveBeenCalled();
   });
 
-  it('focuses search on reactivation instead of restoring the old action panel trigger', async () => {
+  it('resets focus and returns from actions to preview on native activation', async () => {
     const { user, activate } = await setup();
-    await user.type(query(), '客户端');
+    await user.type(query(), '音乐');
     await user.click(screen.getByRole('button', { name: '操作' }));
-    expect(actionQuery()).toHaveFocus();
-
+    expect(screen.getByRole('button', { name: /^播放/ })).toHaveFocus();
     activate();
-
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveValue('');
     expect(query()).toHaveFocus();
+    expect(
+      within(preview()).getByText('AnyRemote · 客户端'),
+    ).toBeInTheDocument();
   });
 });

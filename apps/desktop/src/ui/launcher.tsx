@@ -1,6 +1,5 @@
 import {
   Fragment,
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -9,9 +8,8 @@ import {
   type PointerEvent,
 } from 'react';
 import {
+  ArrowLeft,
   AudioLines,
-  FileClock,
-  Focus,
   PanelsTopLeft,
   Pause,
   Play,
@@ -30,16 +28,16 @@ import {
 } from '../domain/model';
 import { AppIcon } from './primitives';
 import type { RunAction } from './window-card';
+import { WindowThumbnail } from './window-thumbnail';
 import './launcher.css';
 
 interface LauncherAction {
   id: string;
   label: string;
   detail?: string;
-  group?: string;
+  group: string;
   icon: LucideIcon;
   command:
-    | { type: 'open'; documentId?: string }
     | { type: 'close' }
     | { type: 'media'; sessionId: string; action: MediaAction };
 }
@@ -59,14 +57,7 @@ function primaryLabel(entry: WindowEntry | undefined) {
 }
 
 function windowActions(entry: WindowEntry): LauncherAction[] {
-  const actions: LauncherAction[] = [
-    {
-      id: 'open',
-      label: primaryLabel(entry),
-      icon: entry.mapped ? Focus : PanelsTopLeft,
-      command: { type: 'open' },
-    },
-  ];
+  const actions: LauncherAction[] = [];
   const media = entry.application.capabilities.media && entry.media;
 
   if (media) {
@@ -93,19 +84,6 @@ function windowActions(entry: WindowEntry): LauncherAction[] {
         icon: SkipForward,
         command: { type: 'media', sessionId: media.id, action: 'next' },
       },
-    );
-  }
-
-  if (entry.application.capabilities.recentDocuments) {
-    actions.push(
-      ...entry.documents.map((document): LauncherAction => ({
-        id: `file-${document.id}`,
-        label: document.name,
-        detail: document.location,
-        group: '最近修改的文件',
-        icon: FileClock,
-        command: { type: 'open', documentId: document.id },
-      })),
     );
   }
 
@@ -141,11 +119,8 @@ export function Launcher({
   const rootRef = useRef<HTMLElement>(null);
   const queryRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const actionQueryRef = useRef<HTMLInputElement>(null);
-  const actionListRef = useRef<HTMLDivElement>(null);
-  const moreRef = useRef<HTMLButtonElement>(null);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const actionButtonsRef = useRef(new Map<string, HTMLButtonElement>());
+  const previousTargetRef = useRef<string | null>(null);
   const composingRef = useRef(false);
   const pointerRef = useRef('');
   const currentActivation = useRef(activationCounter);
@@ -153,27 +128,20 @@ export function Launcher({
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [targetId, setTargetId] = useState<string | null>(null);
-  const [actionQuery, setActionQuery] = useState('');
-  const [selectedActionId, setSelectedActionId] = useState('open');
   const entries = windowEntries(snapshot).filter(
     (entry) => entry.backend.status === 'online',
   );
   const visible = entries.filter((entry) =>
     matches(`${entry.window.title} ${entry.application.name}`, query),
   );
-  const selected =
-    visible.find((entry) => entry.window.id === selectedId) ?? visible[0];
   const target = entries.find((entry) => entry.window.id === targetId);
-  const actions = target
-    ? windowActions(target).filter((action) =>
-        matches(
-          `${action.label} ${action.detail ?? ''} ${action.group ?? ''}`,
-          actionQuery,
-        ),
-      )
-    : [];
-  const selectedAction =
-    actions.find((action) => action.id === selectedActionId) ?? actions[0];
+  const selected =
+    target ??
+    visible.find((entry) => entry.window.id === selectedId) ??
+    visible[0];
+  const actions = target ? windowActions(target) : [];
+  const hasActions = !!selected && windowActions(selected).length > 0;
+  const firstActionId = actions[0]?.id;
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
   if (lastActivation !== activationCounter) {
@@ -182,83 +150,58 @@ export function Launcher({
     setSelectedId(null);
     setTargetId(null);
   }
-  if (targetId && !target) setTargetId(null);
+  if (targetId && (!target || !actions.length)) setTargetId(null);
 
   useLayoutEffect(() => {
     currentActivation.current = activationCounter;
     composingRef.current = false;
-    // A fresh activation starts at search, even if the previous popup left an
-    // action panel open. Its old return target belongs to that earlier visit.
-    returnFocusRef.current = null;
+    pointerRef.current = '';
     queryRef.current?.focus({ preventScroll: true });
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
   }, [activationCounter]);
 
   useLayoutEffect(() => {
-    if (targetId) {
-      actionQueryRef.current?.focus({ preventScroll: true });
-    } else if (returnFocusRef.current) {
-      const previous = returnFocusRef.current;
-      returnFocusRef.current = null;
-      const available =
-        previous.isConnected &&
-        !(previous instanceof HTMLButtonElement && previous.disabled);
-      (available ? previous : queryRef.current)?.focus({ preventScroll: true });
-    }
-  }, [targetId]);
-
-  useLayoutEffect(() => {
-    // A media update can remove a focused action from filtered results.
-    if (document.activeElement === document.body) {
-      (targetId ? actionQueryRef : queryRef).current?.focus({
-        preventScroll: true,
-      });
-    }
-  }, [targetId, snapshot.revision]);
-
-  useEffect(() => {
-    if (!targetId) return;
-
-    const closeOutside = (event: globalThis.PointerEvent) => {
-      if (!(event.target instanceof Node)) return;
+    if (targetId && firstActionId) {
+      // Entering actions moves actual keyboard focus, without a second search.
+      // If the focused action disappears, recover to the first remaining one.
       if (
-        panelRef.current?.contains(event.target) ||
-        moreRef.current?.contains(event.target)
+        previousTargetRef.current !== targetId ||
+        document.activeElement === document.body
       ) {
-        return;
+        actionButtonsRef.current
+          .get(firstActionId)
+          ?.focus({ preventScroll: true });
       }
-      // Clicking another application must not pull focus back into this one.
-      if (!rootRef.current?.contains(event.target))
-        returnFocusRef.current = null;
-      setTargetId(null);
-    };
-    document.addEventListener('pointerdown', closeOutside);
-    return () => document.removeEventListener('pointerdown', closeOutside);
-  }, [targetId]);
+    } else if (previousTargetRef.current) {
+      queryRef.current?.focus({ preventScroll: true });
+    }
+    previousTargetRef.current = targetId;
+  }, [targetId, firstActionId, snapshot.revision]);
 
   function openActions(entry = selected) {
-    if (!entry) return;
-    returnFocusRef.current = document.activeElement as HTMLElement | null;
+    if (!entry || !windowActions(entry).length) return;
     setSelectedId(entry.window.id);
-    setActionQuery('');
-    setSelectedActionId('open');
     setTargetId(entry.window.id);
   }
 
   function execute(entry: WindowEntry | undefined, action?: LauncherAction) {
     if (!entry) return;
-    const command = action?.command ?? { type: 'open' as const };
-    const key = command.type === 'media' ? command.sessionId : entry.window.id;
+    const command = action?.command;
+    const key = command?.type === 'media' ? command.sessionId : entry.window.id;
     if (pending.has(key)) return;
     const activation = activationCounter;
 
     run(key, async () => {
-      if (command.type === 'open') {
-        await gateway.openWindow(entry.window.id, command.documentId);
+      if (!command) {
+        await gateway.openWindow(entry.window.id);
         if (activation === currentActivation.current) await onDismiss();
       } else if (command.type === 'close') {
         await gateway.closeWindow(entry.window.id);
-        if (activation === currentActivation.current) setTargetId(null);
+        if (activation === currentActivation.current) {
+          setTargetId((current) =>
+            current === entry.window.id ? null : current,
+          );
+        }
       } else {
         await gateway.controlMedia(command.sessionId, command.action);
       }
@@ -287,9 +230,11 @@ export function Launcher({
     }
     const command = event.ctrlKey || event.metaKey;
     if (command && !event.altKey && event.key.toLowerCase() === 'k') {
-      event.preventDefault();
-      if (target) setTargetId(null);
-      else openActions();
+      if (target || hasActions) {
+        event.preventDefault();
+        if (target) setTargetId(null);
+        else openActions();
+      }
       return;
     }
     if (event.key === 'Escape') {
@@ -302,43 +247,69 @@ export function Launcher({
       } else dismiss();
       return;
     }
-    if (command || event.altKey || event.shiftKey) return;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      const ids = target
-        ? actions.map((action) => action.id)
-        : visible.map((entry) => entry.window.id);
-      const current = target ? selectedAction?.id : selected?.window.id;
-      const index = current ? ids.indexOf(current) : -1;
+    if (target && event.key === 'Tab' && !command && !event.altKey) {
+      const buttons = Array.from(
+        rootRef.current!.querySelectorAll<HTMLButtonElement>(
+          '[data-action-tabstop]',
+        ),
+      );
+      const current = buttons.indexOf(
+        document.activeElement as HTMLButtonElement,
+      );
       const next =
-        ids[
+        (current + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length;
+      event.preventDefault();
+      buttons[next]?.focus({ preventScroll: true });
+      return;
+    }
+    if (command || event.altKey || event.shiftKey) return;
+    if (target && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      const current = actions.findIndex(
+        (action) => actionButtonsRef.current.get(action.id) === event.target,
+      );
+      const next =
+        event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? actions.length - 1
+            : Math.max(
+                0,
+                Math.min(
+                  actions.length - 1,
+                  current + (event.key === 'ArrowDown' ? 1 : -1),
+                ),
+              );
+      event.preventDefault();
+      actionButtonsRef.current
+        .get(actions[next]!.id)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    if (!target && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      const current = visible.findIndex(
+        (entry) => entry.window.id === selected?.window.id,
+      );
+      const next =
+        visible[
           Math.max(
             0,
             Math.min(
-              ids.length - 1,
-              index + (event.key === 'ArrowDown' ? 1 : -1),
+              visible.length - 1,
+              current + (event.key === 'ArrowDown' ? 1 : -1),
             ),
           )
         ];
-      (target ? actionQueryRef : queryRef).current?.focus({
-        preventScroll: true,
-      });
+      event.preventDefault();
+      queryRef.current?.focus({ preventScroll: true });
       if (next) {
-        if (target) setSelectedActionId(next);
-        else setSelectedId(next);
+        setSelectedId(next.window.id);
         document
-          .getElementById(`${id}-${target ? 'action' : 'window'}-${next}`)
+          .getElementById(`${id}-window-${next.window.id}`)
           ?.scrollIntoView({ block: 'nearest' });
       }
-    } else if (
-      event.key === 'Enter' &&
-      (event.target === queryRef.current ||
-        event.target === actionQueryRef.current)
-    ) {
+    } else if (event.key === 'Enter' && event.target === queryRef.current) {
       event.preventDefault();
-      if (target) {
-        if (selectedAction) execute(target, selectedAction);
-      } else execute(selected);
+      execute(selected);
     }
   }
 
@@ -355,241 +326,255 @@ export function Launcher({
         composingRef.current = false;
       }}
     >
-      <div className="launcher-main" inert={!!target}>
-        <div className="launcher-searchbar" data-tauri-drag-region>
-          <Search aria-hidden="true" />
-          <input
-            ref={queryRef}
-            type="search"
-            value={query}
-            placeholder="搜索窗口或应用…"
-            aria-label="搜索窗口或应用"
-            role="combobox"
-            aria-autocomplete="list"
-            aria-expanded="true"
-            aria-controls={`${id}-windows`}
-            aria-activedescendant={
-              selected ? `${id}-window-${selected.window.id}` : undefined
-            }
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => {
-              setQuery(event.target.value);
+      <div
+        className="launcher-searchbar"
+        data-tauri-drag-region
+        inert={!!target}
+      >
+        <Search aria-hidden="true" />
+        <input
+          ref={queryRef}
+          type="search"
+          value={query}
+          placeholder="搜索窗口或应用…"
+          aria-label="搜索窗口或应用"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls={`${id}-windows`}
+          aria-activedescendant={
+            selected ? `${id}-window-${selected.window.id}` : undefined
+          }
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setSelectedId(null);
+            if (resultsRef.current) resultsRef.current.scrollTop = 0;
+          }}
+        />
+        {query && (
+          <button
+            className="launcher-clear"
+            aria-label="清除搜索"
+            onClick={() => {
+              setQuery('');
               setSelectedId(null);
-              if (resultsRef.current) resultsRef.current.scrollTop = 0;
+              queryRef.current?.focus();
             }}
-          />
-          {query && (
-            <button
-              className="launcher-clear"
-              aria-label="清除搜索"
-              onClick={() => {
-                setQuery('');
-                setSelectedId(null);
-                queryRef.current?.focus();
-              }}
-            >
-              <X aria-hidden="true" />
-            </button>
-          )}
-        </div>
-        <div className="launcher-section-label" data-tauri-drag-region>
-          <span>{query ? '搜索结果' : '可用窗口'}</span>
-          <span>{visible.length}</span>
-        </div>
-        <div
-          ref={resultsRef}
-          className="launcher-results"
-          id={`${id}-windows`}
-          role="listbox"
-          aria-label="窗口"
-        >
-          {visible.map((entry) => {
-            const media = entry.application.capabilities.media && entry.media;
-            const progress =
-              entry.application.capabilities.progress && entry.window.progress;
-            return (
-              <button
-                type="button"
-                key={entry.window.id}
-                id={`${id}-window-${entry.window.id}`}
-                className="launcher-row"
-                role="option"
-                aria-selected={selected?.window.id === entry.window.id}
-                aria-label={`${entry.window.title}，${entry.application.name}，${entry.mapped ? '已映射，聚焦窗口' : '映射窗口'}`}
-                aria-disabled={pending.has(entry.window.id)}
-                onFocus={() => setSelectedId(entry.window.id)}
-                onPointerMove={(event) =>
-                  pointerSelect(event, () => setSelectedId(entry.window.id))
-                }
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  openActions(entry);
-                }}
-                onClick={() => execute(entry)}
-              >
-                <AppIcon kind={entry.application.kind} />
-                <span className="launcher-copy">
-                  <span className="launcher-title" title={entry.window.title}>
-                    {entry.window.title}
-                  </span>
-                  <span className="launcher-meta">
-                    <span className="launcher-meta-text">
-                      {entry.application.name}
-                      {media
-                        ? ` · ${media.tracks[media.trackIndex]!.title}`
-                        : ''}
-                    </span>
-                    {progress && (
-                      <span
-                        className="launcher-progress"
-                        data-state={progress.state}
-                        role="progressbar"
-                        aria-label="远端任务进度"
-                        aria-valuenow={
-                          progress.state === 'indeterminate'
-                            ? undefined
-                            : progress.value
-                        }
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                      >
-                        <span
-                          style={{
-                            width:
-                              progress.state === 'indeterminate'
-                                ? '40%'
-                                : `${progress.value}%`,
-                          }}
-                        />
-                      </span>
-                    )}
-                  </span>
-                </span>
-                <span className="launcher-accessory">
-                  {media &&
-                    (media.playing ? (
-                      <AudioLines aria-label="正在播放" />
-                    ) : (
-                      <Pause aria-label="已暂停" />
-                    ))}
-                  {entry.mapped && <span>已映射</span>}
-                </span>
-              </button>
-            );
-          })}
-          {!visible.length && (
-            <div className="launcher-empty">
-              <Search aria-hidden="true" />
-              <span>{query ? '没有找到窗口' : '暂无可用窗口'}</span>
-            </div>
-          )}
-        </div>
+          >
+            <X aria-hidden="true" />
+          </button>
+        )}
       </div>
-      {target && (
-        <div
-          ref={panelRef}
-          className="launcher-panel"
-          id={`${id}-panel`}
-          role="dialog"
-          aria-label="窗口操作"
-        >
-          <div className="launcher-panel-identity">
-            <AppIcon kind={target.application.kind} />
-            <span className="launcher-copy">
-              <span className="launcher-title">{target.window.title}</span>
-              <span className="launcher-meta">{target.application.name}</span>
-            </span>
-          </div>
-          <div className="launcher-panel-search">
-            <Search aria-hidden="true" />
-            <input
-              ref={actionQueryRef}
-              value={actionQuery}
-              type="search"
-              placeholder="搜索操作或文件…"
-              aria-label="搜索当前窗口的操作或文件"
-              role="combobox"
-              aria-autocomplete="list"
-              aria-expanded="true"
-              aria-controls={`${id}-actions`}
-              aria-activedescendant={
-                selectedAction ? `${id}-action-${selectedAction.id}` : undefined
-              }
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => {
-                setActionQuery(event.target.value);
-                setSelectedActionId('open');
-                if (actionListRef.current) actionListRef.current.scrollTop = 0;
-              }}
-            />
+      <div className="launcher-content" data-actions-open={!!target}>
+        <div className="launcher-main" inert={!!target}>
+          <div className="launcher-section-label" data-tauri-drag-region>
+            <span>{query ? '搜索结果' : '可用窗口'}</span>
+            <span>{visible.length}</span>
           </div>
           <div
-            ref={actionListRef}
-            className="launcher-action-list"
-            id={`${id}-actions`}
+            ref={resultsRef}
+            className="launcher-results"
+            id={`${id}-windows`}
             role="listbox"
-            aria-label="操作"
+            aria-label="窗口"
           >
-            {actions.map((action, index) => {
-              const Icon = action.icon;
-              const busy = pending.has(
-                action.command.type === 'media'
-                  ? action.command.sessionId
-                  : target.window.id,
-              );
+            {visible.map((entry) => {
+              const media = entry.application.capabilities.media && entry.media;
+              const progress =
+                entry.application.capabilities.progress &&
+                entry.window.progress;
               return (
-                <Fragment key={action.id}>
-                  {action.group &&
-                    action.group !== actions[index - 1]?.group && (
-                      <div
-                        className="launcher-action-group"
-                        role="presentation"
-                      >
-                        {action.group}
-                      </div>
-                    )}
-                  <button
-                    type="button"
-                    id={`${id}-action-${action.id}`}
-                    className="launcher-row launcher-action"
-                    role="option"
-                    aria-label={`${action.label}${action.detail ? `，${action.detail}` : ''}`}
-                    aria-selected={selectedAction?.id === action.id}
-                    aria-disabled={busy}
-                    data-action={action.command.type}
-                    onFocus={() => setSelectedActionId(action.id)}
-                    onPointerMove={(event) =>
-                      pointerSelect(event, () => setSelectedActionId(action.id))
-                    }
-                    onClick={() => execute(target, action)}
-                  >
-                    <Icon aria-hidden="true" />
-                    <span className="launcher-copy">
-                      <span className="launcher-title">{action.label}</span>
-                      {action.detail && (
-                        <span className="launcher-meta">
-                          <span className="launcher-meta-text">
-                            {action.detail}
-                          </span>
+                <button
+                  type="button"
+                  key={entry.window.id}
+                  id={`${id}-window-${entry.window.id}`}
+                  className="launcher-row"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={selected?.window.id === entry.window.id}
+                  aria-label={`${entry.window.title}，${entry.application.name}，${entry.mapped ? '已映射，聚焦窗口' : '映射窗口'}`}
+                  aria-disabled={pending.has(entry.window.id)}
+                  onFocus={() => setSelectedId(entry.window.id)}
+                  onPointerMove={(event) =>
+                    pointerSelect(event, () => setSelectedId(entry.window.id))
+                  }
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    openActions(entry);
+                  }}
+                  onClick={() => execute(entry)}
+                >
+                  <AppIcon kind={entry.application.kind} />
+                  <span className="launcher-copy">
+                    <span className="launcher-title" title={entry.window.title}>
+                      {entry.window.title}
+                    </span>
+                    <span className="launcher-meta">
+                      <span className="launcher-meta-text">
+                        {entry.application.name}
+                        {media
+                          ? ` · ${media.tracks[media.trackIndex]!.title}`
+                          : ''}
+                      </span>
+                      {progress && (
+                        <span
+                          className="launcher-progress"
+                          data-state={progress.state}
+                          role="progressbar"
+                          aria-label="远端任务进度"
+                          aria-valuenow={
+                            progress.state === 'indeterminate'
+                              ? undefined
+                              : progress.value
+                          }
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
+                          <span
+                            style={{
+                              width:
+                                progress.state === 'indeterminate'
+                                  ? '40%'
+                                  : `${progress.value}%`,
+                            }}
+                          />
                         </span>
                       )}
                     </span>
-                    {action.id === 'open' && <kbd aria-hidden="true">↵</kbd>}
-                  </button>
-                </Fragment>
+                  </span>
+                  <span className="launcher-accessory">
+                    {media &&
+                      (media.playing ? (
+                        <AudioLines aria-label="正在播放" />
+                      ) : (
+                        <Pause aria-label="已暂停" />
+                      ))}
+                    {entry.mapped && <span>已映射</span>}
+                  </span>
+                </button>
               );
             })}
-            {!actions.length && (
+            {!visible.length && (
               <div className="launcher-empty">
                 <Search aria-hidden="true" />
-                <span>没有匹配的操作或文件</span>
+                <span>{query ? '没有找到窗口' : '暂无可用窗口'}</span>
               </div>
             )}
           </div>
         </div>
-      )}
+        {target ? (
+          <section
+            className="launcher-panel"
+            id={`${id}-panel`}
+            role="dialog"
+            aria-label="窗口操作"
+          >
+            <div className="launcher-panel-heading">
+              <button
+                type="button"
+                className="launcher-back"
+                aria-label="返回预览"
+                data-action-tabstop
+                onClick={() => setTargetId(null)}
+              >
+                <ArrowLeft aria-hidden="true" />
+                <span>返回预览</span>
+                <kbd aria-hidden="true">Esc</kbd>
+              </button>
+            </div>
+            <div className="launcher-panel-identity">
+              <AppIcon kind={target.application.kind} />
+              <div className="launcher-copy">
+                <div className="launcher-title" title={target.window.title}>
+                  {target.window.title}
+                </div>
+                <div className="launcher-meta">{target.application.name}</div>
+              </div>
+            </div>
+            <div
+              className="launcher-action-list"
+              role="group"
+              aria-label="操作"
+            >
+              {actions.map((action, index) => {
+                const Icon = action.icon;
+                const busy = pending.has(
+                  action.command.type === 'media'
+                    ? action.command.sessionId
+                    : target.window.id,
+                );
+                return (
+                  <Fragment key={action.id}>
+                    {action.group !== actions[index - 1]?.group && (
+                      <div className="launcher-action-group">
+                        {action.group}
+                      </div>
+                    )}
+                    <button
+                      ref={(button) => {
+                        if (button)
+                          actionButtonsRef.current.set(action.id, button);
+                        else actionButtonsRef.current.delete(action.id);
+                      }}
+                      type="button"
+                      className="launcher-row launcher-action"
+                      aria-label={`${action.label}${action.detail ? `，${action.detail}` : ''}`}
+                      aria-disabled={busy}
+                      data-action={action.command.type}
+                      data-action-tabstop
+                      onClick={() => execute(target, action)}
+                    >
+                      <Icon aria-hidden="true" />
+                      <span className="launcher-copy">
+                        <span className="launcher-title">{action.label}</span>
+                        {action.detail && (
+                          <span className="launcher-meta">
+                            <span className="launcher-meta-text">
+                              {action.detail}
+                            </span>
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  </Fragment>
+                );
+              })}
+            </div>
+          </section>
+        ) : (
+          <section className="launcher-preview" aria-label="窗口预览">
+            {selected ? (
+              <>
+                <div className="launcher-preview-heading">
+                  <span>窗口预览</span>
+                  <span>示例</span>
+                </div>
+                <div className="launcher-preview-image">
+                  <WindowThumbnail
+                    key={`${selected.window.id}:${selected.window.thumbnail?.url ?? ''}`}
+                    entry={selected}
+                  />
+                </div>
+                <div className="launcher-preview-copy">
+                  <h2
+                    className="launcher-preview-title"
+                    title={selected.window.title}
+                  >
+                    {selected.window.title}
+                  </h2>
+                  <div className="launcher-preview-app">
+                    {selected.application.name}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="launcher-preview-empty">暂无窗口预览</div>
+            )}
+          </section>
+        )}
+      </div>
       <footer className="launcher-footer">
         <div className="launcher-brand" data-tauri-drag-region>
           <PanelsTopLeft aria-hidden="true" />
@@ -605,22 +590,26 @@ export function Launcher({
             <span>{primaryLabel(selected)}</span>
             <kbd aria-hidden="true">↵</kbd>
           </button>
-          <span className="launcher-divider" aria-hidden="true" />
-          <button
-            ref={moreRef}
-            type="button"
-            className="launcher-footer-button launcher-more"
-            disabled={!selected}
-            aria-expanded={!!target}
-            aria-controls={`${id}-panel`}
-            onClick={() => (target ? setTargetId(null) : openActions())}
-          >
-            <span>操作</span>
-            <span className="launcher-keys" aria-hidden="true">
-              <kbd>{modifier}</kbd>
-              <kbd>K</kbd>
-            </span>
-          </button>
+          {(hasActions || target) && (
+            <>
+              <span className="launcher-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="launcher-footer-button launcher-more"
+                aria-expanded={!!target}
+                aria-haspopup="dialog"
+                aria-controls={target ? `${id}-panel` : undefined}
+                data-action-tabstop={target ? '' : undefined}
+                onClick={() => (target ? setTargetId(null) : openActions())}
+              >
+                <span>操作</span>
+                <span className="launcher-keys" aria-hidden="true">
+                  <kbd>{modifier}</kbd>
+                  <kbd>K</kbd>
+                </span>
+              </button>
+            </>
+          )}
         </div>
       </footer>
       <span

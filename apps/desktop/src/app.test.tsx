@@ -20,21 +20,20 @@ describe('launcher integration', () => {
     await user.keyboard('{Enter}');
     await screen.findByRole('heading', { name: 'anyremote / main' });
     expect((await gateway.snapshot()).mappings).toEqual([
-      { windowId: 'terminal-main', documentId: null },
+      { windowId: 'terminal-main' },
     ]);
     expect(location.hash).toBe('#window/terminal-main');
   });
 
-  it('opens a recent document and returns after closing its local mapping', async () => {
+  it('opens a window and returns after closing its local mapping', async () => {
     const { user, gateway, query } = await setup();
     await user.type(query, 'code');
-    await user.keyboard('{Control>}k{/Control}');
-    await user.type(screen.getAllByRole('combobox').at(-1)!, 'workspace.tsx');
     await user.keyboard('{Enter}');
-    await screen.findByRole('heading', { name: 'workspace.tsx' });
-    expect((await gateway.snapshot()).mappings[0]?.documentId).toBe(
-      'workspace-tsx',
-    );
+    await screen.findByRole('heading', { name: 'AnyRemote · 客户端' });
+    expect((await gateway.snapshot()).mappings).toEqual([
+      { windowId: 'code-main' },
+    ]);
+    expect(screen.queryByText('最近修改的文件')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '关闭本地映射' }));
     await screen.findByRole('combobox', { name: '搜索窗口或应用' });
     expect((await gateway.snapshot()).mappings).toHaveLength(0);
@@ -73,7 +72,7 @@ describe('launcher integration', () => {
 
   it('resets the launcher when its host requests activation', async () => {
     const { user, gateway, query } = await setup();
-    await user.type(query, 'code');
+    await user.type(query, '音乐');
     await user.keyboard('{Control>}k{/Control}');
     await act(() => gateway.showLibrary());
     await waitFor(() =>

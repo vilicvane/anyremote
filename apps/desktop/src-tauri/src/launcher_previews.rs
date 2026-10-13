@@ -57,7 +57,7 @@ fn entries(directory: &Directory) -> Vec<Entry> {
         .windows
         .iter()
         .filter_map(|window| {
-            directory.validate_open(&window.id, None).ok()?;
+            directory.validate_open(&window.id).ok()?;
             let app = directory
                 .applications
                 .iter()

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800">
+  <title>团队工作空间示例</title>
+  <desc>浏览器内的简洁项目看板，包含收集、进行中和已完成三个栏目。</desc>
+  <style>text { font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif; }</style>
+  <path fill="#fafaf9" d="M0 0h1280v800H0z"/>
+  <path fill="#e4e8e8" d="M0 0h1280v51H0z"/>
+  <path fill="#f8fafa" d="M22 12h280a12 12 0 0 1 12 12v27H10V24a12 12 0 0 1 12-12"/>
+  <circle cx="36" cy="32" r="9" fill="#64878a"/>
+  <text x="58" y="38" fill="#3b4546" font-size="17">把灵感留在这里</text>
+  <path fill="#f8fafa" d="M0 51h1280v63H0z"/>
+  <path d="m30 75-8 8 8 8m-8-8h22m31-8 8 8-8 8" stroke="#677171" stroke-width="2" fill="none"/>
+  <rect x="111" y="62" width="1099" height="40" rx="20" fill="#e9eded"/>
+  <text x="145" y="88" fill="#636c6c" font-size="17">工作空间 / 项目看板</text>
+  <path stroke="#e0e3e1" d="M0 114h1280M215 114v686"/>
+  <path fill="#f0f2ef" d="M0 115h215v685H0z"/>
+  <text x="28" y="167" fill="#2d3b38" font-size="24" font-weight="600">工作空间</text>
+  <rect x="16" y="203" width="183" height="47" rx="7" fill="#dfe7e3"/>
+  <text x="39" y="234" fill="#3c5952" font-size="20">项目看板</text>
+  <text x="39" y="290" fill="#77817b" font-size="20">灵感笔记</text>
+  <text x="39" y="346" fill="#77817b" font-size="20">参考资料</text>
+  <text x="269" y="190" fill="#283b34" font-size="34" font-weight="600">把灵感留在这里</text>
+  <text x="270" y="230" fill="#78827c" font-size="20">一些想法，慢慢变成作品。</text>
+  <path stroke="#e2e5e1" d="M269 263h956"/>
+  <g font-size="19" font-weight="600" fill="#58685f">
+    <text x="280" y="307">收集</text><text x="605" y="307">进行中</text><text x="930" y="307">已完成</text>
+  </g>
+  <g fill="#fff" stroke="#e1e5df">
+    <rect x="269" y="328" width="303" height="178" rx="9"/>
+    <rect x="269" y="522" width="303" height="137" rx="9"/>
+    <rect x="594" y="328" width="303" height="236" rx="9"/>
+    <rect x="919" y="328" width="303" height="148" rx="9"/>
+  </g>
+  <rect x="289" y="349" width="85" height="26" rx="5" fill="#e8eee7"/>
+  <text x="304" y="368" fill="#6c7d65" font-size="15">灵感收集</text>
+  <text x="289" y="410" fill="#344239" font-size="23" font-weight="600">更自然的连接</text>
+  <text x="289" y="448" fill="#828a83" font-size="18">让窗口回到工作的中心</text>
+  <text x="289" y="559" fill="#344239" font-size="23" font-weight="600">留白与节奏</text>
+  <text x="289" y="599" fill="#828a83" font-size="18">界面参考与随手记录</text>
+  <path fill="#e5e9e2" d="M614 348h263v97H614z"/>
+  <path fill="#d1dacd" d="M638 369h95v52h-95z"/>
+  <path fill="#bac9b8" d="M750 369h103v11H750zM750 390h81v8h-81zM750 409h57v8h-57z"/>
+  <text x="614" y="485" fill="#344239" font-size="23" font-weight="600">一个更近的工作空间</text>
+  <text x="614" y="526" fill="#828a83" font-size="18">探索清晰、轻盈的操作方式</text>
+  <text x="939" y="372" fill="#344239" font-size="23" font-weight="600">整理第一轮想法</text>
+  <text x="939" y="414" fill="#828a83" font-size="18">从熟悉的日常开始</text>
+</svg>

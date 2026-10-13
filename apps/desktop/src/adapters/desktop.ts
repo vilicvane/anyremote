@@ -35,11 +35,8 @@ export class DesktopGateway implements ClientGateway {
     });
   }
 
-  async openWindow(windowId: string, documentId?: string) {
-    await invoke('open_mapped_window', {
-      windowId,
-      documentId: documentId ?? null,
-    });
+  async openWindow(windowId: string) {
+    await invoke('open_mapped_window', { windowId });
   }
 
   async closeWindow(windowId: string) {
