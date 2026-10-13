@@ -80,6 +80,14 @@ name = "anyremote-windows-capture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyremote-windows-graphics",
+ "windows",
+]
+
+[[package]]
+name = "anyremote-windows-graphics"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 

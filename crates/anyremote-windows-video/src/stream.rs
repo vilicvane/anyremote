@@ -1,0 +1,614 @@
+use crate::{codec, model::*};
+use anyremote_windows_graphics::{ColorConverter, Device, Image, PixelFormat};
+use std::sync::Arc;
+
+/// Thread-bound, one-input/one-output encoder with no frame queue.
+///
+/// Construct and call it on one COM-compatible thread. `&mut self` supplies
+/// backpressure. Drop unwanted raw frames *before* encoding. After a processing
+/// failure, reconfigure with a newer generation or construct a new encoder.
+pub struct Encoder {
+    codec: codec::Encoder,
+    converter: ColorConverter,
+    device: Arc<Device>,
+    description: StreamDescription,
+    options: EncoderOptions,
+    sequence: u64,
+    timestamp: Option<i64>,
+    force_idr: bool,
+    poisoned: bool,
+}
+impl Encoder {
+    /// Create an encoder, rejecting unsupported native formats/backends explicitly.
+    pub fn new(
+        device: Arc<Device>,
+        description: StreamDescription,
+        options: EncoderOptions,
+    ) -> Result<Self> {
+        let codec = make_encoder(&device, description, &options)?;
+        let converter = ColorConverter::new(device.clone())?;
+        Ok(Self {
+            codec,
+            converter,
+            device,
+            description,
+            options,
+            sequence: 0,
+            timestamp: None,
+            force_idr: true,
+            poisoned: false,
+        })
+    }
+    /// Current stream identity and visible extent.
+    pub fn description(&self) -> StreamDescription {
+        self.description
+    }
+    /// Human-readable native transform selected at initialization.
+    pub fn backend_name(&self) -> &str {
+        &self.codec.backend
+    }
+    /// Require an independently decodable IDR on the next successful encode.
+    pub fn request_keyframe(&mut self) {
+        self.force_idr = true;
+    }
+    /// Replace the reference chain atomically with a strictly newer generation.
+    /// Failure to construct the replacement leaves the previous encoder intact.
+    pub fn reconfigure(
+        &mut self,
+        description: StreamDescription,
+        options: EncoderOptions,
+    ) -> Result<()> {
+        if description.stream_id != self.description.stream_id
+            || description.generation <= self.description.generation
+        {
+            return Err(Error::invalid(
+                "reconfiguration requires the same stream and a newer generation",
+            ));
+        }
+        let replacement = make_encoder(&self.device, description, &options)?;
+        self.codec = replacement;
+        self.description = description;
+        self.options = options;
+        self.sequence = 0;
+        self.timestamp = None;
+        self.force_idr = true;
+        self.poisoned = false;
+        Ok(())
+    }
+    /// Encode one premultiplied BGRA image. There are no B frames or delayed
+    /// packets. Input must belong to this exact shared device and visible extent.
+    /// Preflight validation/cancellation leaves the reference chain untouched;
+    /// failures after processing starts require a newer encoder generation.
+    pub fn encode(
+        &mut self,
+        image: &Image,
+        timing: FrameTiming,
+        wait: Wait<'_>,
+    ) -> Result<EncodedFrame> {
+        if self.poisoned {
+            return Err(Error::message(
+                ErrorKind::ResetRequired,
+                "encoder requires a new generation",
+            ));
+        }
+        timing.validate()?;
+        if image.format() != PixelFormat::Bgra8
+            || image.size() != self.description.size
+            || !Arc::ptr_eq(image.device(), &self.device)
+        {
+            return Err(Error::invalid(
+                "input must be same-device BGRA with the configured visible extent",
+            ));
+        }
+        if self
+            .timestamp
+            .is_some_and(|last| timing.timestamp_100ns <= last)
+        {
+            return Err(Error::message(
+                ErrorKind::StaleFrame,
+                "encoder timestamps must strictly increase",
+            ));
+        }
+        let sequence = self.sequence.checked_add(1).ok_or_else(|| {
+            Error::message(
+                ErrorKind::ResetRequired,
+                "sequence exhausted; start a new generation",
+            )
+        })?;
+        wait.check()?;
+        let result = self.encode_inner(image, timing, sequence, wait);
+        match result {
+            Ok(frame) => {
+                self.sequence = sequence;
+                self.timestamp = Some(timing.timestamp_100ns);
+                self.force_idr = false;
+                Ok(frame)
+            }
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+    fn encode_inner(
+        &mut self,
+        image: &Image,
+        timing: FrameTiming,
+        sequence: u64,
+        wait: Wait<'_>,
+    ) -> Result<EncodedFrame> {
+        let (color, alpha) =
+            if self.options.alpha == AlphaMode::Preserve && !self.converter.is_opaque(image)? {
+                let alpha = self.converter.extract_alpha(image)?.readback()?;
+                if alpha.len() >= self.options.max_packet_bytes {
+                    return Err(Error::invalid("alpha exceeds packet byte limit"));
+                }
+                (
+                    self.converter.unpremultiply(image)?,
+                    AlphaPlane::Full(alpha),
+                )
+            } else {
+                (image.clone(), AlphaPlane::Opaque)
+            };
+        let nv12 = self
+            .converter
+            .to_nv12(&color, self.description.coded_size()?)?;
+        wait.check()?;
+        let data = match self.options.backend {
+            EncoderBackend::Hardware => self.codec.encode_image(
+                &nv12,
+                timing.timestamp_100ns,
+                timing.duration_100ns,
+                self.force_idr,
+                &wait.native(),
+            ),
+            EncoderBackend::Software => self.codec.encode_nv12(
+                &nv12.readback()?,
+                timing.timestamp_100ns,
+                timing.duration_100ns,
+                self.force_idr,
+                &wait.native(),
+            ),
+        }
+        .map_err(Error::from)?;
+        let packet = EncodedFrame::from_parts(
+            self.description,
+            sequence,
+            timing,
+            self.options.frame_rate,
+            data,
+            alpha,
+        )?;
+        if packet.payload_len() > self.options.max_packet_bytes {
+            return Err(Error::invalid(
+                "combined color and alpha exceed packet byte limit",
+            ));
+        }
+        if self.force_idr && !packet.is_keyframe() {
+            return Err(Error::message(
+                ErrorKind::ResetRequired,
+                "encoder did not honor requested IDR",
+            ));
+        }
+        wait.check()?;
+        Ok(packet)
+    }
+}
+fn make_encoder(
+    device: &Arc<Device>,
+    description: StreamDescription,
+    options: &EncoderOptions,
+) -> Result<codec::Encoder> {
+    validate_limits(
+        description,
+        options.frame_rate,
+        options.max_frame_bytes,
+        options.max_packet_bytes,
+    )?;
+    if options.bitrate == 0 || options.gop_frames == 0 || options.qp.is_some_and(|q| q > 51) {
+        return Err(Error::invalid(
+            "bitrate and GOP must be positive; optional QP must be in 0..=51",
+        ));
+    }
+    let (selection, gpu) = match options.backend {
+        EncoderBackend::Hardware => (codec::Selection::Hardware, Some(device.clone())),
+        EncoderBackend::Software => (codec::Selection::Software, None),
+    };
+    codec::Encoder::new(
+        codec::Config {
+            coded_size: description.coded_size()?,
+            frame_rate: options.frame_rate,
+            bitrate: options.bitrate,
+            qp: options.qp,
+            gop: options.gop_frames,
+            max_sample_bytes: options.max_frame_bytes,
+            max_packet_bytes: options.max_packet_bytes,
+        },
+        selection,
+        gpu,
+    )
+    .map_err(Error::from)
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReceiveState {
+    description: Option<StreamDescription>,
+    rate: [u32; 2],
+    sequence: u64,
+    timestamp: Option<i64>,
+    needs_keyframe: bool,
+}
+impl ReceiveState {
+    fn check(&mut self, packet: &EncodedFrame) -> Result<bool> {
+        let description = packet.description();
+        let new_generation = if let Some(current) = self.description {
+            if description.stream_id != current.stream_id {
+                return Err(Error::invalid("decoder is bound to another stream ID"));
+            }
+            if description.generation < current.generation {
+                return Err(Error::message(
+                    ErrorKind::StaleFrame,
+                    "old stream generation",
+                ));
+            }
+            if description.generation == current.generation {
+                if description != current || packet.frame_rate() != self.rate {
+                    return Err(Error::invalid("format changed without a new generation"));
+                }
+                if packet.sequence() <= self.sequence
+                    || self
+                        .timestamp
+                        .is_some_and(|last| packet.timing().timestamp_100ns <= last)
+                {
+                    return Err(Error::message(
+                        ErrorKind::StaleFrame,
+                        "old frame sequence or timestamp",
+                    ));
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if new_generation {
+            // Seeing a validated newer generation permanently retires the old
+            // one, even if its first picture is lost or cannot be decoded.
+            self.description = Some(description);
+            self.rate = packet.frame_rate();
+            self.sequence = 0;
+            self.timestamp = None;
+            self.needs_keyframe = true;
+        }
+        let gap = !new_generation && self.sequence.checked_add(1) != Some(packet.sequence());
+        if (new_generation || self.needs_keyframe || gap) && !packet.is_keyframe() {
+            return Err(Error::message(
+                ErrorKind::MissingKeyframe,
+                "new, reset or discontinuous stream requires IDR with SPS/PPS",
+            ));
+        }
+        Ok(new_generation || self.needs_keyframe || gap)
+    }
+    fn accept(&mut self, packet: &EncodedFrame) {
+        self.description = Some(packet.description());
+        self.rate = packet.frame_rate();
+        self.sequence = packet.sequence();
+        self.timestamp = Some(packet.timing().timestamp_100ns);
+        self.needs_keyframe = false;
+    }
+}
+
+/// Thread-bound decoder for one logical stream, with explicit loss recovery.
+///
+/// Sequence gaps require an IDR. Old/replayed packets are rejected without
+/// damaging the current chain. Observing valid newer-generation metadata retires
+/// the old generation permanently, even if the new picture cannot be decoded.
+/// Native processing failure discards the decoder; the next accepted frame must
+/// be an IDR. Retaining output images does not pin native decoder surfaces.
+pub struct Decoder {
+    codec: Option<codec::Decoder>,
+    converter: ColorConverter,
+    device: Arc<Device>,
+    options: DecoderOptions,
+    state: ReceiveState,
+}
+impl Decoder {
+    /// Selected native decoder diagnostic, available after the first IDR.
+    /// A D3D11 surface is not proof of hardware decode execution.
+    pub fn backend_name(&self) -> Option<&str> {
+        self.codec.as_ref().map(|codec| codec.backend.as_str())
+    }
+
+    /// Create a decoder shell; the first IDR determines its native media type.
+    pub fn new(device: Arc<Device>, options: DecoderOptions) -> Result<Self> {
+        validate_limits(
+            StreamDescription {
+                stream_id: 1,
+                generation: 1,
+                size: [1, 1],
+            },
+            [1, 1],
+            options.max_frame_bytes,
+            options.max_packet_bytes,
+        )?;
+        let converter = ColorConverter::new(device.clone())?;
+        Ok(Self {
+            codec: None,
+            converter,
+            device,
+            options,
+            state: ReceiveState::default(),
+        })
+    }
+    /// Discard native references and require a later IDR. Stream identity and
+    /// observed generation and accepted sequence remain bound so stale packets stay rejected.
+    pub fn reset(&mut self) {
+        self.codec = None;
+        self.state.needs_keyframe = true;
+    }
+    /// Decode one complete packet, preserving timing, dimensions and alpha.
+    pub fn decode(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
+        validate_limits(
+            packet.description(),
+            packet.frame_rate(),
+            self.options.max_frame_bytes,
+            self.options.max_packet_bytes,
+        )?;
+        if packet.payload_len() > self.options.max_packet_bytes {
+            return Err(Error::invalid("packet exceeds decoder byte limit"));
+        }
+        wait.check()?;
+        let rebuild = match self.state.check(packet) {
+            Ok(rebuild) => rebuild,
+            Err(error) => {
+                if error.kind() == ErrorKind::MissingKeyframe {
+                    self.reset();
+                }
+                return Err(error);
+            }
+        };
+        if rebuild || self.codec.is_none() {
+            let (selection, gpu) = match self.options.backend {
+                DecoderBackend::D3d11 => (codec::DecodeSelection::D3d11, Some(self.device.clone())),
+                DecoderBackend::Software => (codec::DecodeSelection::Software, None),
+            };
+            match codec::Decoder::new(
+                packet.description().coded_size()?,
+                packet.frame_rate(),
+                selection,
+                gpu,
+                self.options.max_frame_bytes,
+                self.options.max_packet_bytes,
+            ) {
+                Ok(codec) => self.codec = Some(codec),
+                Err(error) => {
+                    self.reset();
+                    return Err(error.into());
+                }
+            }
+        }
+        match self.decode_inner(packet, wait) {
+            Ok(frame) => {
+                self.state.accept(packet);
+                Ok(frame)
+            }
+            Err(error) => {
+                self.reset();
+                Err(error)
+            }
+        }
+    }
+    fn decode_inner(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
+        let codec = self
+            .codec
+            .as_mut()
+            .expect("decoder initialized before processing");
+        let timing = packet.timing();
+        let size = packet.description().coded_size()?;
+        let nv12 = match self.options.backend {
+            DecoderBackend::D3d11 => codec
+                .decode_image(
+                    packet.data(),
+                    timing.timestamp_100ns,
+                    timing.duration_100ns,
+                    &wait.native(),
+                )
+                .map_err(Error::from)?,
+            DecoderBackend::Software => {
+                let bytes = codec
+                    .decode_nv12(
+                        packet.data(),
+                        timing.timestamp_100ns,
+                        timing.duration_100ns,
+                        &wait.native(),
+                    )
+                    .map_err(Error::from)?;
+                self.device
+                    .upload(PixelFormat::Nv12, size, &bytes, size[0])?
+            }
+        };
+        let color = self
+            .converter
+            .to_bgra(&nv12)?
+            .crop([0, 0], packet.description().size)?;
+        let image = match packet.alpha() {
+            AlphaPlane::Opaque => color,
+            AlphaPlane::Full(bytes) => {
+                let size = packet.description().size;
+                let alpha = self.device.upload(PixelFormat::R8, size, bytes, size[0])?;
+                self.converter.restore_alpha(&color, &alpha)?
+            }
+        };
+        wait.check()?;
+        Ok(DecodedFrame {
+            image,
+            description: packet.description(),
+            sequence: packet.sequence(),
+            timing,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn packet(generation: u64, sequence: u64, keyframe: bool) -> EncodedFrame {
+        let data = if keyframe {
+            vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1]
+        } else {
+            vec![0, 0, 1, 0x41, 1]
+        };
+        EncodedFrame::from_parts(
+            StreamDescription {
+                stream_id: 4,
+                generation,
+                size: [301, 199],
+            },
+            sequence,
+            FrameTiming {
+                timestamp_100ns: sequence as i64 * 100,
+                duration_100ns: 100,
+            },
+            [60, 1],
+            data,
+            AlphaPlane::Opaque,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn reference_chain_requires_idr_after_loss_and_reset() {
+        let mut state = ReceiveState::default();
+        assert_eq!(
+            state.check(&packet(1, 1, false)).unwrap_err().kind(),
+            ErrorKind::MissingKeyframe
+        );
+        assert!(state.check(&packet(1, 1, true)).unwrap());
+        state.accept(&packet(1, 1, true));
+        assert!(!state.check(&packet(1, 2, false)).unwrap());
+        assert_eq!(
+            state.check(&packet(1, 3, false)).unwrap_err().kind(),
+            ErrorKind::MissingKeyframe
+        );
+        assert!(state.check(&packet(1, 3, true)).unwrap());
+        state.needs_keyframe = true;
+        assert_eq!(
+            state.check(&packet(1, 2, false)).unwrap_err().kind(),
+            ErrorKind::MissingKeyframe
+        );
+        assert!(state.check(&packet(1, 2, true)).unwrap());
+    }
+    #[test]
+    fn old_generations_and_replays_do_not_replace_current_state() {
+        let mut state = ReceiveState::default();
+        state.accept(&packet(2, 7, true));
+        for p in [packet(1, 9, true), packet(2, 7, true), packet(2, 6, false)] {
+            assert_eq!(state.check(&p).unwrap_err().kind(), ErrorKind::StaleFrame);
+        }
+        assert!(!state.check(&packet(2, 8, false)).unwrap());
+        assert_eq!(
+            state.check(&packet(3, 1, false)).unwrap_err().kind(),
+            ErrorKind::MissingKeyframe
+        );
+        assert!(state.check(&packet(3, 1, true)).unwrap());
+    }
+
+    #[test]
+    fn observing_new_generation_prevents_rollback_after_failed_decode() {
+        let mut state = ReceiveState::default();
+        state.accept(&packet(1, 7, true));
+        assert_eq!(
+            state.check(&packet(2, 2, false)).unwrap_err().kind(),
+            ErrorKind::MissingKeyframe
+        );
+        assert_eq!(
+            state.check(&packet(1, 8, true)).unwrap_err().kind(),
+            ErrorKind::StaleFrame
+        );
+        assert!(state.check(&packet(2, 3, true)).unwrap());
+        // A native failure after check does not call accept; the floor persists.
+        assert_eq!(
+            state.check(&packet(1, 9, true)).unwrap_err().kind(),
+            ErrorKind::StaleFrame
+        );
+        assert!(state.check(&packet(2, 4, true)).unwrap());
+    }
+    #[test]
+    fn geometry_rate_stream_and_timestamp_cannot_drift_silently() {
+        let mut state = ReceiveState::default();
+        state.accept(&packet(1, 1, true));
+        for (description, rate) in [
+            (
+                StreamDescription {
+                    size: [300, 199],
+                    ..packet(1, 2, false).description()
+                },
+                [60, 1],
+            ),
+            (
+                StreamDescription {
+                    stream_id: 5,
+                    ..packet(1, 2, false).description()
+                },
+                [60, 1],
+            ),
+            (packet(1, 2, false).description(), [30, 1]),
+        ] {
+            let p = EncodedFrame::from_parts(
+                description,
+                2,
+                packet(1, 2, false).timing(),
+                rate,
+                vec![0, 0, 1, 0x41, 1],
+                AlphaPlane::Opaque,
+            )
+            .unwrap();
+            assert_eq!(
+                state.check(&p).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+        }
+        let mut p = packet(1, 2, false);
+        p = EncodedFrame::from_parts(
+            p.description(),
+            p.sequence(),
+            FrameTiming {
+                timestamp_100ns: 100,
+                duration_100ns: 100,
+            },
+            p.frame_rate(),
+            p.data().to_vec(),
+            p.alpha().clone(),
+        )
+        .unwrap();
+        assert_eq!(state.check(&p).unwrap_err().kind(), ErrorKind::StaleFrame);
+    }
+    #[test]
+    fn transport_reconstruction_checks_alpha_and_recovery_headers() {
+        let p = packet(1, 1, true);
+        assert!(
+            EncodedFrame::from_parts(
+                p.description(),
+                1,
+                p.timing(),
+                [60, 1],
+                vec![0, 0, 1, 0x65, 1],
+                AlphaPlane::Opaque
+            )
+            .is_err()
+        );
+        assert!(
+            EncodedFrame::from_parts(
+                p.description(),
+                1,
+                p.timing(),
+                [60, 1],
+                p.data().to_vec(),
+                AlphaPlane::Full(vec![255])
+            )
+            .is_err()
+        );
+        assert_eq!(p.description().coded_size().unwrap(), [304, 208]);
+        assert!(validate_limits(p.description(), [60, 1], 1024, 512).is_err());
+    }
+}

@@ -1,9 +1,11 @@
 # 可复用 crates
 
-正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制适配复用平台无关的输入状态机，其他包保持独立。当前没有执行 crates.io 发布。
+正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；捕获和视频共同依赖图形设备与图像模型；其他包保持独立。当前没有执行 crates.io 发布。
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |
+| `anyremote-windows-graphics` | 共享 D3D11 设备与上下文锁、自有 BGRA/R8/NV12 图像、上传/裁剪/读回、BT.709 转换与 alpha 处理 | 适配器选择策略、显示窗口/交换链、帧调度、设备更换后的应用恢复 |
+| `anyremote-windows-video` | H.264 编解码、GPU/显式软件路径、帧时间与序列、流换代、关键帧恢复、取消/期限、独立 alpha | 网络序列化/可靠性、码率自适应、帧调度、窗口身份绑定、显示与音画同步 |
 | `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限和 UAC 路由 |
 | `anyremote-input` | 原始键盘消息解析、发送/接收批次与 epoch、部分注入计数、键盘/鼠标所有权和失败释放保留 | 有序传输、连接身份、OS 注入、坐标映射、权限及 IME |
 | `anyremote-windows-control` | 强窗口生命周期、事件观测、物理几何与版本、桌面内串行键鼠控制、联合 reset 与失败清理保留 | 窗口发现/APP 家族策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
@@ -23,13 +25,23 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 每个包有独立 metadata、MIT 文件、README、变更记录、rustdoc 和示例。公共条目缺文档会导致编译失败。当前版本为 0.1.0，尚未承诺稳定 API；后续不兼容修改提升 0.x minor，兼容修复提升 patch。发布前单独检查包名、版本和 crates.io 状态。
 
-窗口、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
+窗口、图形、视频、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
 
 库不启动全局 runtime、不引入轮询计时器、不擅自启动提权助手、不改变设备默认设置。阻塞 API 明确标注，回调不承担未界定的后台队列。源关闭、设备变化、取消、输入同步失败与系统错误可由调用方区分；系统错误保留原始 HRESULT 和错误链。
 
 捕获线程拥有 COM 生命周期，输出纹理自有；音频线程持有源进程句柄和取消事件；WebAuthn 操作持有请求字节和取消 ID；键盘通过批次号与 epoch 区分发送快照和后续意图。不得用 `Drop` 替代需要系统交互的输入释放或声称原生认证 UI 已取消。
 
 WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，仅用 channel 阻塞等待可以收到帧，却收不到源关闭；单独保留被捕获窗口的 UI 消息循环仍不足，捕获线程接入消息循环后关闭通知通过。无消息循环的测试还记录过 `GraphicsCapture.dll_unloaded` 异常退出，因此示例和 API 明确要求保持消息循环与资源释放次序。[WebRTC 的 WGC 测试也强调窗口消息循环对关闭事件的重要性](https://webrtc.googlesource.com/src/+/a05e955d17705b25691ef6cfc081f2e2ce921e4b/modules/desktop_capture/win/wgc_capturer_win_unittest.cc)；本项目对捕获线程的要求来自本轮 VM 对照。
+
+## 图形、捕获与视频的状态协同
+
+`anyremote-windows-graphics` 持有 D3D11 设备、即时上下文锁和私有字段的自有图像。`capture` 和 `video` 同向依赖它，应用创建一个 `Arc<Device>`，通过 `Capture::start_with_device` 与编解码器共用。捕获不再保留另一套设备/纹理模型；已有 GPU-PV 捕获同步仍在 WGC 适配层。图像复制后脱离捕获池或解码器样本池，消费者持有图像不会阻塞这些池回收。
+
+`anyremote-windows-video` 管理 H.264 参考帧、序列、时间、编码代际和恢复。编码前可以丢弃过时原始帧；编码后丢包要请求关键帧，解码器发现序列缺口会等待完整 IDR。观察到有效新代后永久拒收旧代，即使新代首帧解码失败也不会回滚。窗口身份、布局版本和编码代际仍由应用关联；窗口平移无需重建编码器，尺寸/配置变化则通过严格递增 generation 重建。
+
+每次编解码只接收一帧并返回对应结果，以可变借用形成背压，无隐藏帧队列。异步原生事件单槽等待支持取消和期限；同步 COM/GPU 调用无法强制中断，期限不冒充驱动调用的硬上限。硬件编码器初始化失败会明确返回；软件路径由调用方显式选择。D3D11 解码输出证明 GPU surface 路径，不单凭它声称实际硬件解码。
+
+颜色为 BT.709 limited NV12/H.264 4:2:0，奇数可见尺寸通过边缘填充编码并在解码后裁剪。透明度在 GPU 上判断是否全不透明；否则传独立、完整、未压缩的 R8 plane，并恢复预乘 alpha。当前未做稀疏 alpha 分块或压缩，高分辨率透明内容会产生明显额外带宽。窗口/交换链/APP 与桌面合成属于应用层，验收入口在 [Video Demo](../demos/video/README.md)。
 
 ## 其他预研模块的边界
 
@@ -39,7 +51,7 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 
 | 模块 | 后续适合的拆分 | 本批未直接打包的原因 |
 | --- | --- | --- |
-| 编解码与渲染 | D3D11 图像/转换、Media Foundation 编解码、Opus 适配分别提供输入输出与背压接口 | 预研 GPU 层仍与 alpha sidecar、特定帧协议和 Demo 统计交叉依赖；不应通过复制整个 host 才能使用 |
+| 音频编码与呈现 | Opus 适配、音频播放，按时钟/缓冲状态划分 | D3D11 图像/转换和 H.264 已抽取；视频窗口、交换链与 APP/桌面合成仍在应用层 |
 | TSF 输入法 | 通用上下文/事务模型、Windows TIP 与安装宿主分开 | COM 注册、DLL 生命周期、跨权限 broker 和客户端事务仍混在实验 crate 中 |
 | 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 驱动、签名和安装器不是普通应用层 rlib，仍有已记录的 RDP 接管限制 |
 | 窗口发现/弹层归属 | 基于已有观测 token 的应用层窗口家族与 APP/桌面视图控制 | owner/PID 不是通用 APP 边界；尚未把产品归属策略固定到基础包 |
@@ -57,7 +69,7 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
-cargo package --workspace --exclude anyremote-terminal-demo --locked
+cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --locked
 ```
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。
@@ -91,3 +103,12 @@ WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动
 - 最终证据在忽略目录 `artifacts/windows-control-20261013/run-06/`：退出码 0、stderr 为空、键鼠所有权归零、任务移除且无测试进程残留。早期启动目录权限和隐藏测试窗口导致的失败也保留记录；没有改变正式输入的桌面/前台校验来绕过它们。`run-01/cleanup.json` 记录早期遗留测试任务的清理。
 
 这批不包含产品连接编排、UAC 注入、IME、视频编码或完整客户端。`SendInput` 的目标检查与系统投递无法原子绑定，且取消消息不是任意 APP 已消费 DOWN 的确认；公共文档明确这些边界，不把测试窗口的回执推广为所有 APP 的保证。
+
+## 图形与视频验证（2026-10-13）
+
+- 新增 `anyremote-windows-graphics` 和 `anyremote-windows-video`，迁移 capture 共享设备/图像。Windows workspace 累计 75 项测试、9 个文档示例通过；新增的 12 项 GPU 测试和 13 项视频测试覆盖实际 WARP 图像/软件 MFT、资源持有、精确 alpha、上下文并发、取消、丢帧与跨代恢复。另有两个需要 VM 的历史测试默认忽略，其中捕获测试本轮单独执行通过。
+- 严格 Clippy/rustdoc、Rust 1.88 全 target、Linux workspace 全 target 编译、八个公共包解包后的独立构建通过。`experiments/shell-preview` 作为独立捕获消费者全 target 编译通过，其 lockfile 只新增图形依赖，没有升级外部版本。
+- 主机 NVIDIA H.264 MFT 和显式软件编码各完成 48 帧、四个尺寸代际的往返；该测试图样最大 RGB MSE 分别约 1.200、1.056，alpha 每字节一致。真实编码测试发现 ForceKeyFrame 的原生参数类型问题，已改为 API 要求的 unsigned integer，并验证输出实际 IDR；没有通过放宽断言掩盖问题。
+- `ANYREMOTE-LAB` 显式软件链路完成 8 次 F24 输入→源窗口 WGC→H.264→DXGI 显示→第二个 WGC 的九点实际像素验收，覆盖 `641×361` 到 `803×451` 的新边缘。源关闭、输入释放、测试任务移除、无测试进程残留均通过。迁移后的捕获自有帧测试也验证缩放、关闭与关闭后读回。
+- 本轮 VM 硬件编码没有通过：注册的 NVIDIA MFT 在激活时返回 `0x8000FFFF`，独立 synthetic 同样失败。AppSandbox 仍配置 RTX 5090 分区，guest 视频控制器枚举未列出 NVIDIA；这些证据不足以断言根因。本轮没有改变 VM 配置或现有服务，也没有静默降级。
+- 验收入口、详细结果及本机证据链接见 [Video Demo](../demos/video/README.md)，证据保存在忽略目录 `artifacts/windows-video-20261013/`。本轮未做真实 GPU reset 故障注入、网络拥塞、自适应码率、音画同步或完整产品客户端验收；透明内容目前使用完整未压缩 alpha plane。

@@ -15,13 +15,24 @@ let mut capture = Capture::start(Target::Window(hwnd), Options::default(), move 
 // Do not replace the Windows message pump with a blocking channel receive.
 if let Some(frame) = capture.try_frame()? {
     println!("{:?} at {}", frame.size(), frame.timestamp_100ns());
-    // Hand frame.texture() to an encoder on the same D3D11 device.
+    // Hand frame.image() to a converter or encoder on the same shared device.
 }
 # }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Requires current Windows 11 with WGC `MinUpdateInterval` support. The capture creates an MTA reference on the calling thread; an existing STA fails without being changed. Capture is neither Send nor Sync. Owned GPU frames may outlive the capture pool; use `with_context` to serialize immediate-context work. The caller must initialize an appropriate COM apartment when using native interfaces from another thread.
+
+GPU ownership is provided by `anyremote-windows-graphics`. Use
+`Capture::start_with_device(device.clone(), target, options, wake)` to share the
+same `Arc<Device>` with color conversion, encoding and presentation. The default
+`start` creates this shared device itself; it does not use a separate GPU layer.
+`options.allow_software` selects the default constructor's fallback policy and
+does not alter a device explicitly supplied to `start_with_device`.
+`Frame::image()` borrows the owned graphics image, and `into_image()` transfers
+it while discarding the frame timestamp. Captured frames expose BGRA8 pixels;
+the capture-specific GPU-PV acquisition wait remains here, before the graphics
+library copies the native source texture.
 
 The creating thread must run a Windows message pump for item closure and native teardown. `CreateFreeThreaded` makes frame notifications independent of that loop, but does not do the same for `GraphicsCaptureItem.Closed`. A channel-only blocking worker can receive frames while missing closure. The CLI example shows an event-driven `MsgWaitForMultipleObjectsEx` loop with an explicit failure deadline. The library does not create a hidden UI thread or runtime.
 

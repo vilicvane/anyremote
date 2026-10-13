@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Share D3D11 devices and owned frame images through `anyremote-windows-graphics`.
+- Add `Capture::start_with_device`, `Frame::image` and `Frame::into_image`.
+
+## Unreleased
+
 - Preserve test crate documentation when its Windows-only code is disabled.
 - Rename the unpublished package to `anyremote-windows-capture` to make its
   Windows-only runtime explicit.

@@ -1,0 +1,128 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+fn config() -> Config {
+    Config {
+        coded_size: [64, 64],
+        frame_rate: [60, 1],
+        bitrate: 500_000,
+        qp: None,
+        gop: 3,
+        max_sample_bytes: 1024 * 1024,
+        max_packet_bytes: 1024 * 1024,
+    }
+}
+fn decoder(size: [u32; 2]) -> Decoder {
+    Decoder::new(
+        size,
+        [60, 1],
+        DecodeSelection::Software,
+        None,
+        1024 * 1024,
+        1024 * 1024,
+    )
+    .unwrap()
+}
+fn wait(cancellation: &Cancellation) -> Wait<'_> {
+    Wait {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation,
+    }
+}
+
+#[test]
+fn software_frames_preserve_order_and_every_idr_restarts_a_decoder() {
+    let config = config();
+    let cancellation = Cancellation::new().unwrap();
+    let mut encoder = Encoder::new(config.clone(), Selection::Software, None).unwrap();
+    let mut decoder = decoder(config.coded_size);
+    let mut natural_idrs = 0;
+    for index in 0..8 {
+        let value = if index % 2 == 0 { 16 } else { 235 };
+        let mut input = vec![value; 64 * 64];
+        input.resize(64 * 64 * 3 / 2, 128);
+        let time = index * 166_667;
+        let wait = wait(&cancellation);
+        let packet = encoder
+            .encode_nv12(&input, time, 166_667, index == 4, &wait)
+            .unwrap();
+        let output = decoder.decode_nv12(&packet, time, 166_667, &wait).unwrap();
+        assert_eq!(output.len(), input.len());
+        assert!(
+            output[..64 * 64]
+                .iter()
+                .all(|&pixel| (i16::from(pixel) - i16::from(value)).abs() <= 4)
+        );
+        let nals = nal_types(&packet);
+        if index == 0 || index == 4 {
+            assert!(nals.contains(&5));
+        }
+        if nals.contains(&5) {
+            assert!(nals.contains(&7) && nals.contains(&8));
+            if index != 0 && index != 4 {
+                natural_idrs += 1;
+            }
+            let mut fresh = self::decoder(config.coded_size);
+            assert_eq!(
+                fresh.decode_nv12(&packet, time, 166_667, &wait).unwrap(),
+                output
+            );
+        }
+    }
+    assert!(
+        natural_idrs > 0,
+        "configured GOP must exercise unrequested IDR recovery"
+    );
+}
+
+#[test]
+fn malformed_samples_and_mismatched_sps_poison_reference_chains() {
+    let cancellation = Cancellation::new().unwrap();
+    let mut encoder = Encoder::new(config(), Selection::Software, None).unwrap();
+    let input = vec![128; 64 * 64 * 3 / 2];
+    let first = encoder
+        .encode_nv12(&input, 0, 166_667, false, &wait(&cancellation))
+        .unwrap();
+    assert!(
+        encoder
+            .encode_nv12(&[0], 166_667, 166_667, false, &wait(&cancellation))
+            .is_err()
+    );
+    assert_eq!(
+        encoder
+            .encode_nv12(&input, 166_667, 166_667, false, &wait(&cancellation))
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(&Failure::Poisoned)
+    );
+
+    let mut malformed = decoder([64, 64]);
+    assert!(
+        malformed
+            .decode_nv12(&[0], 0, 166_667, &wait(&cancellation))
+            .is_err()
+    );
+    assert_eq!(
+        malformed
+            .decode_nv12(&first, 166_667, 166_667, &wait(&cancellation))
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(&Failure::Poisoned)
+    );
+
+    let mut wrong_dimensions = decoder([128, 64]);
+    let error = wrong_dimensions
+        .decode_nv12(&first, 0, 166_667, &wait(&cancellation))
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<Failure>(), Some(Failure::Protocol(_))),
+        "{error:#}"
+    );
+    assert_eq!(
+        wrong_dimensions
+            .decode_nv12(&first, 166_667, 166_667, &wait(&cancellation))
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(&Failure::Poisoned)
+    );
+}

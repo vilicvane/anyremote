@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use anyremote_windows_graphics::{Device, DeviceKind, Image};
 use windows::{
     Foundation::TypedEventHandler,
     Graphics::{
@@ -20,16 +21,12 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::HMODULE,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
-                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-                ID3D11Texture2D,
+                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
             },
-            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIAdapter, IDXGIDevice},
+            Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
         },
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -61,7 +58,7 @@ fn initialize() -> Result<Apartment> {
 }
 
 pub struct CapturedFrame {
-    pub gpu: crate::gpu::Image,
+    pub gpu: Image,
     /// WGC SystemRelativeTime: QPC-based time in 100 ns units, not UTC.
     pub timestamp_100ns: i64,
 }
@@ -77,12 +74,9 @@ pub struct WindowCapture {
     frame_token: Option<i64>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     closed: Arc<AtomicBool>,
-    device: ID3D11Device,
-    gpu_device: Arc<crate::gpu::Device>,
-    context: ID3D11DeviceContext,
+    gpu_device: Arc<Device>,
     winrt_device: IDirect3DDevice,
     pool_size: SizeInt32,
-    device_kind: &'static str,
     acquire_staging: Option<ID3D11Texture2D>,
     _thread_bound: PhantomData<Rc<()>>,
     _apartment: Apartment,
@@ -99,8 +93,8 @@ impl WindowCapture {
     }
 
     /// WARP is a CPU renderer used when the guest has no usable GPU adapter.
-    pub fn device_kind(&self) -> &'static str {
-        self.device_kind
+    pub fn device_kind(&self) -> DeviceKind {
+        self.gpu_device.kind()
     }
 
     /// True once WGC reports that this capture item has closed. This state is
@@ -110,11 +104,13 @@ impl WindowCapture {
     }
 
     pub fn start(
+        device: Arc<Device>,
         target: crate::Target,
         options: crate::Options,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         Self::new_item_configured(
+            device,
             |interop| {
                 // SAFETY: handles are passed opaquely to WGC, which validates the target; interop remains live.
                 unsafe {
@@ -129,17 +125,16 @@ impl WindowCapture {
             Some(options.cursor),
             Some(wake),
             options.max_fps,
-            options.allow_software,
         )
     }
 
     fn new_item_configured(
+        gpu_device: Arc<Device>,
         create_item: impl FnOnce(&IGraphicsCaptureItemInterop) -> Result<GraphicsCaptureItem>,
         include_secondary: bool,
         cursor_enabled: Option<bool>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
         max_fps: u16,
-        allow_software: bool,
     ) -> Result<Self> {
         let interval = crate::rate::interval_100ns(max_fps);
         let apartment = initialize()?;
@@ -148,57 +143,7 @@ impl WindowCapture {
             "Windows Graphics Capture is unavailable in this environment"
         );
 
-        let mut device = None;
-        let mut context = None;
-        // SAFETY: all output pointers reference initialized local Options and the SDK constant is valid.
-        let hardware_result = unsafe {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT
-                    | windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        };
-        let device_kind = if let Err(hardware_error) = hardware_result {
-            if !allow_software {
-                return Err(hardware_error).context("create hardware capture device");
-            }
-            device = None;
-            context = None;
-            // SAFETY: output storage was cleared after failed hardware creation; WARP initializes new owned interfaces.
-            unsafe {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_WARP,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-            }
-            .with_context(|| {
-                format!(
-                    "create WARP D3D11 device after hardware failure: {:?}",
-                    hardware_error
-                )
-            })?;
-            "warp"
-        } else {
-            "hardware"
-        };
-        let device = device.context("D3D11CreateDevice returned no device")?;
-        let gpu_device = crate::gpu::Device::from_raw(device.clone())?;
-        let context = context.context("D3D11CreateDevice returned no immediate context")?;
-        let dxgi_device: IDXGIDevice = device.cast().context("query IDXGIDevice")?;
+        let dxgi_device: IDXGIDevice = gpu_device.raw().cast().context("query IDXGIDevice")?;
         let winrt_device: IDirect3DDevice =
             // SAFETY: dxgi_device remains alive; the API returns an owned WinRT wrapper.
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
@@ -241,12 +186,9 @@ impl WindowCapture {
             frame_token: None,
             wake: wake.clone(),
             closed: Arc::new(AtomicBool::new(false)),
-            device,
             gpu_device,
-            context,
             winrt_device,
             pool_size: size,
-            device_kind,
             acquire_staging: None,
             _thread_bound: PhantomData,
             _apartment: apartment,
@@ -523,7 +465,7 @@ impl WindowCapture {
                     };
                     // SAFETY: the initialized 1x1 staging descriptor requests no initial pixel pointer.
                     unsafe {
-                        self.device.CreateTexture2D(
+                        self.gpu_device.raw().CreateTexture2D(
                             &desc,
                             None,
                             Some(&mut self.acquire_staging),
@@ -542,32 +484,29 @@ impl WindowCapture {
                     back: 1,
                     ..Default::default()
                 };
-                let _guard = self.gpu_device.lock();
-                // SAFETY: both textures remain owned; the box is one in-bounds texel, and Map is paired with Unmap under the device lock.
-                unsafe {
-                    self.context.CopySubresourceRegion(
-                        staging,
-                        0,
-                        0,
-                        0,
-                        0,
-                        &texture,
-                        0,
-                        Some(&region),
-                    );
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    self.context
-                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .context("Acquire shared capture pixels")?;
-                    self.context.Unmap(staging, 0);
-                }
+                self.gpu_device.with_context(|context| -> Result<()> {
+                    // SAFETY: both textures remain owned; the box is one in-bounds texel, and Map is paired with Unmap under the device lock.
+                    unsafe {
+                        context.CopySubresourceRegion(
+                            staging,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &texture,
+                            0,
+                            Some(&region),
+                        );
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        context
+                            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .context("Acquire shared capture pixels")?;
+                        context.Unmap(staging, 0);
+                    }
+                    Ok(())
+                })?;
             }
-            let image = crate::gpu::Image::copy_from(
-                self.gpu_device.clone(),
-                &texture,
-                0,
-                [width, height],
-            )?;
+            let image = Image::copy_from(self.gpu_device.clone(), &texture, 0, [width, height])?;
             Ok(Some(CapturedFrame {
                 gpu: image,
                 timestamp_100ns,

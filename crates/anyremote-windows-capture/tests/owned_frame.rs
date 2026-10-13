@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 use anyremote_windows_capture::{Capture, ErrorKind, Options, Target};
+use anyremote_windows_graphics::{Device, DevicePolicy};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -104,6 +105,17 @@ impl Fixture {
                     Some(HINSTANCE::default()),
                     None,
                 )?;
+                // Explicitly show this owned fixture even when a background task
+                // launcher supplied STARTUPINFO with an initial hidden state.
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
                 let _ = UpdateWindow(hwnd);
                 tx.send((
                     hwnd.0 as usize,
@@ -196,7 +208,9 @@ fn frame_outlives_capture_and_preserves_complete_pixels() {
             let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
             windows::Win32::System::Threading::GetCurrentThreadId()
         };
-        let mut capture = Capture::start(
+        let device = Device::new(DevicePolicy::HardwareOrWarp)?;
+        let mut capture = Capture::start_with_device(
+            device.clone(),
             Target::Window(hwnd),
             Options {
                 allow_software: true,
@@ -217,6 +231,7 @@ fn frame_outlives_capture_and_preserves_complete_pixels() {
             wait_messages(deadline)?;
         };
         eprintln!("initial frame received");
+        assert!(std::sync::Arc::ptr_eq(frame.image().device(), &device));
         let first_size = frame.size();
         window.resize()?;
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -245,7 +260,8 @@ fn frame_outlives_capture_and_preserves_complete_pixels() {
         assert!(capture.is_closed());
         drop(capture);
         assert_fixture_pixels(first_size, &frame.read_bgra()?);
-        assert_fixture_pixels(resized.size(), &resized.read_bgra()?);
+        let resized = resized.into_image();
+        assert_fixture_pixels(resized.size(), &resized.readback()?);
         drop(resized);
         drop(frame);
         drop(window);

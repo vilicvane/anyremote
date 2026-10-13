@@ -87,6 +87,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-video-demo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-input",
+ "anyremote-windows-capture",
+ "anyremote-windows-control",
+ "anyremote-windows-graphics",
+ "anyremote-windows-video",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "anyremote-windows-audio"
 version = "0.1.0"
 dependencies = [
@@ -100,6 +114,7 @@ name = "anyremote-windows-capture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyremote-windows-graphics",
  "windows",
 ]
 
@@ -109,6 +124,23 @@ version = "0.1.0"
 dependencies = [
  "anyremote-input",
  "windows",
+]
+
+[[package]]
+name = "anyremote-windows-graphics"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "anyremote-windows-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-windows-graphics",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

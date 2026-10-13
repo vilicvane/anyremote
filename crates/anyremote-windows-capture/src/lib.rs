@@ -14,7 +14,6 @@
 #![doc = include_str!("../README.md")]
 
 mod backend;
-mod gpu;
 mod rate {
     pub fn interval_100ns(fps: u16) -> i64 {
         if fps == 0 {
@@ -24,6 +23,7 @@ mod rate {
         }
     }
 }
+use anyremote_windows_graphics::{Device, DeviceKind, DevicePolicy, Image};
 use std::{fmt, sync::Arc};
 use windows::Win32::{
     Foundation::HWND,
@@ -51,7 +51,8 @@ pub struct Options {
     /// Native capture producer limit, or zero for unlimited. This sets WGC's
     /// minimum update interval, not the application's display refresh phase.
     pub max_fps: u16,
-    /// Explicitly permit WARP if hardware device creation fails.
+    /// Explicitly permit WARP if hardware device creation fails in [`Capture::start`].
+    /// Ignored by [`Capture::start_with_device`], which uses the supplied device.
     pub allow_software: bool,
 }
 impl Default for Options {
@@ -131,6 +132,30 @@ impl Capture {
         options: Options,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, Error> {
+        Self::validate_target(target, options)?;
+        let policy = if options.allow_software {
+            DevicePolicy::HardwareOrWarp
+        } else {
+            DevicePolicy::Hardware
+        };
+        let device = Device::new(policy).map_err(|e| Error::platform(e.into()))?;
+        Self::start_with_device(device, target, options, wake)
+    }
+    /// Start capture using the same shared device as a converter, encoder or
+    /// compositor. Thread, callback and message-pump requirements match [`Self::start`].
+    /// `options.allow_software` does not replace or change the supplied device.
+    pub fn start_with_device(
+        device: Arc<Device>,
+        target: Target,
+        options: Options,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        Self::validate_target(target, options)?;
+        backend::WindowCapture::start(device, target, options, Arc::new(wake))
+            .map(Self)
+            .map_err(Error::platform)
+    }
+    fn validate_target(target: Target, options: Options) -> Result<(), Error> {
         if matches!(target, Target::Window(h) if h.0.is_null())
             || matches!(target,Target::Monitor(h) if h.0.is_null())
         {
@@ -141,9 +166,7 @@ impl Capture {
                 "secondary windows apply only to a window target",
             ));
         }
-        backend::WindowCapture::start(target, options, Arc::new(wake))
-            .map(Self)
-            .map_err(Error::platform)
+        Ok(())
     }
     /// Return the newest frame without CPU pixel readback. `None` means idle or
     /// an incomplete resize frame. Source closure is terminal for this object.
@@ -174,19 +197,19 @@ impl Capture {
     }
     /// True if this instance fell back to the explicitly permitted WARP device.
     pub fn uses_software_device(&self) -> bool {
-        self.0.device_kind() == "warp"
+        self.0.device_kind() == DeviceKind::Warp
     }
 }
 /// An owned BGRA8 texture, independent of the WGC frame pool.
 #[derive(Clone)]
 pub struct Frame {
-    image: gpu::Image,
+    image: Image,
     timestamp: i64,
 }
 impl Frame {
     /// Content width and height in physical pixels, excluding buffer padding.
     pub fn size(&self) -> [u32; 2] {
-        self.image.size
+        self.image.size()
     }
     /// WGC SystemRelativeTime in 100 ns QPC units; this is not UTC.
     pub fn timestamp_100ns(&self) -> i64 {
@@ -194,22 +217,31 @@ impl Frame {
     }
     /// Owned D3D11 surface for a compatible GPU encoder or compositor.
     pub fn texture(&self) -> &ID3D11Texture2D {
-        &self.image.texture
+        self.image.texture()
     }
     /// D3D11 device that owns this texture. Cross-device use requires an explicit copy.
     pub fn device(&self) -> &ID3D11Device {
-        &self.image.device.raw
+        self.image.device().raw()
     }
     /// Serialize immediate-context operations using the device's D3D11 lock.
     /// Do not retain the context beyond the callback or perform blocking I/O inside it.
     pub fn with_context<T>(&self, f: impl FnOnce(&ID3D11DeviceContext) -> T) -> T {
-        let _guard = self.image.device.lock();
-        f(&self.image.device.context)
+        self.image.device().with_context(f)
     }
     /// Explicit blocking readback to tightly packed, top-down BGRA8, preserving
     /// alpha. Normal encoding should use `texture()` without a CPU round trip.
     pub fn read_bgra(&self) -> Result<Vec<u8>, Error> {
-        self.image.read().map_err(Error::platform)
+        self.image.readback().map_err(|e| Error::platform(e.into()))
+    }
+    /// Shared-graphics image for a converter or encoder, with owned pixels and
+    /// the same device identity as this capture.
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+    /// Transfer the owned image out of this frame. Save the timestamp first if
+    /// it is needed by a downstream media timeline.
+    pub fn into_image(self) -> Image {
+        self.image
     }
 }
 

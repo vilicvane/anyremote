@@ -1,0 +1,31 @@
+[package]
+name = "anyremote-windows-graphics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Owned D3D11 images and explicit GPU color operations for Windows"
+readme = "README.md"
+keywords = ["windows", "d3d11", "graphics", "video"]
+categories = ["os::windows-apis", "multimedia::images"]
+include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

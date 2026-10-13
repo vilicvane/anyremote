@@ -1,0 +1,819 @@
+//! Strict, thread-bound, one-input/one-output H.264 transforms.
+mod events;
+mod media;
+
+use anyhow::{Context, Result, bail, ensure};
+use anyremote_windows_graphics::{Device, Image, PixelFormat};
+pub use events::Cancellation;
+use events::Events;
+pub(crate) use events::Wait;
+pub(crate) use media::nal_types;
+use media::{Runtime, bytes, media_type, output_sample, sample, set, stream_ids};
+use std::{rc::Rc, sync::Arc};
+use windows::{
+    Win32::{
+        Graphics::Direct3D11::ID3D11Texture2D,
+        Media::MediaFoundation::*,
+        System::{Com::*, Variant::VARIANT},
+    },
+    core::Interface,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Cancelled,
+    Deadline,
+    Poisoned,
+    Protocol(&'static str),
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "video operation cancelled",
+            Self::Deadline => "video operation deadline elapsed",
+            Self::Poisoned => "video reference chain is poisoned; recreate the codec",
+            Self::Protocol(message) => message,
+        })
+    }
+}
+impl std::error::Error for Failure {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Selection {
+    Software,
+    Hardware,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeSelection {
+    Software,
+    D3d11,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+    pub coded_size: [u32; 2],
+    pub frame_rate: [u32; 2],
+    pub bitrate: u32,
+    pub qp: Option<u8>,
+    pub gop: u32,
+    pub max_sample_bytes: usize,
+    pub max_packet_bytes: usize,
+}
+fn nv12_len(size: [u32; 2]) -> Result<usize> {
+    ensure!(
+        size.iter().all(|value| *value != 0 && value % 2 == 0),
+        Failure::Protocol("NV12 dimensions must be positive and even")
+    );
+    let pixels = u64::from(size[0]) * u64::from(size[1]);
+    let bytes = pixels
+        .checked_add(pixels / 2)
+        .context("NV12 size overflow")?;
+    ensure!(
+        bytes <= u64::from(u32::MAX),
+        Failure::Protocol("NV12 sample exceeds MF's u32 length")
+    );
+    Ok(bytes as usize)
+}
+fn validate_limits(
+    size: [u32; 2],
+    rate: [u32; 2],
+    sample_limit: usize,
+    packet_limit: usize,
+) -> Result<()> {
+    ensure!(
+        rate.iter().all(|value| *value != 0),
+        Failure::Protocol("frame-rate numerator and denominator must be positive")
+    );
+    ensure!(
+        sample_limit <= u32::MAX as usize && packet_limit > 0 && packet_limit <= sample_limit,
+        Failure::Protocol("invalid sample or packet allocation limit")
+    );
+    ensure!(
+        nv12_len(size)? <= sample_limit,
+        Failure::Protocol("NV12 dimensions exceed the configured allocation limit")
+    );
+    Ok(())
+}
+
+// COM fields precede Runtime. Drop closes callback access before shutdown; field
+// destruction then releases every transform/manager reference before MFShutdown.
+struct Core {
+    transform: IMFTransform,
+    activation: Option<IMFActivate>,
+    events: Option<Events>,
+    manager: Option<IMFDXGIDeviceManager>,
+    device: Option<Arc<Device>>,
+    input: u32,
+    output: u32,
+    _runtime: Rc<Runtime>,
+}
+impl Core {
+    fn new(transform: IMFTransform, activation: Option<IMFActivate>, runtime: Rc<Runtime>) -> Self {
+        Self {
+            transform,
+            activation,
+            events: None,
+            manager: None,
+            device: None,
+            input: 0,
+            output: 0,
+            _runtime: runtime,
+        }
+    }
+    fn configure(&mut self, device: Option<Arc<Device>>) -> Result<bool> {
+        // SAFETY: Configuration precedes streaming and has one owning thread.
+        let attributes =
+            unsafe { self.transform.GetAttributes() }.context("read transform attributes")?;
+        // SAFETY: Attribute reads have no borrowed output data.
+        let asynchronous = unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
+        if asynchronous {
+            // SAFETY: Required opt-in before calling an asynchronous transform.
+            unsafe {
+                attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            }
+        }
+        if let Some(device) = device {
+            // SAFETY: The manager and its D3D device remain retained by this core.
+            unsafe {
+                ensure!(
+                    attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
+                    Failure::Protocol("codec does not support D3D11 surfaces")
+                );
+                let mut token = 0;
+                let mut manager = None;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)
+                    .context("create codec DXGI manager")?;
+                let manager = manager.context("missing DXGI device manager")?;
+                manager
+                    .ResetDevice(device.raw(), token)
+                    .context("associate codec D3D11 device")?;
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                    .context("set transform D3D manager")?;
+                self.manager = Some(manager);
+            }
+            self.device = Some(device);
+        }
+        (self.input, self.output) =
+            stream_ids(&self.transform).context("query codec stream IDs")?;
+        Ok(asynchronous)
+    }
+    fn start(&mut self, asynchronous: bool) -> Result<()> {
+        if asynchronous {
+            self.events = Some(
+                Events::new(&self.transform).context("subscribe to asynchronous codec events")?,
+            );
+        }
+        // SAFETY: Types are negotiated and this core exclusively owns streaming.
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .context("notify codec begin streaming")?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .context("notify codec start of stream")?;
+        }
+        Ok(())
+    }
+    fn input(&mut self, sample: &IMFSample, wait: &Wait<'_>) -> Result<()> {
+        wait.check()?;
+        if let Some(events) = &mut self.events {
+            events.input(wait)?;
+        }
+        wait.check()?;
+        // SAFETY: Sample retains its buffer throughout the synchronous call.
+        unsafe {
+            self.transform.ProcessInput(self.input, sample, 0)?;
+        }
+        wait.check()?;
+        if let Some(events) = &mut self.events {
+            events.output(wait)?;
+        }
+        wait.check()
+    }
+}
+impl Drop for Core {
+    fn drop(&mut self) {
+        if let Some(events) = &self.events {
+            events.close();
+        }
+        // SAFETY: Teardown runs on the owner's MTA thread, before any fields or
+        // Runtime are released. Async Shutdown breaks the pending callback cycle.
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = MFShutdownObject(&self.transform);
+            if let Some(activation) = &self.activation {
+                let _ = activation.ShutdownObject();
+            }
+        }
+    }
+}
+
+pub(crate) struct Encoder {
+    core: Core,
+    config: Config,
+    pub backend: String,
+    time: Option<i64>,
+    poisoned: bool,
+}
+enum EncoderInput<'a> {
+    Nv12(&'a [u8]),
+    Image(&'a Image),
+}
+impl Encoder {
+    pub(crate) fn new(
+        config: Config,
+        selection: Selection,
+        device: Option<Arc<Device>>,
+    ) -> Result<Self> {
+        validate_limits(
+            config.coded_size,
+            config.frame_rate,
+            config.max_sample_bytes,
+            config.max_packet_bytes,
+        )?;
+        ensure!(
+            config.bitrate > 0 && config.qp.is_none_or(|qp| qp <= 51),
+            Failure::Protocol("invalid bitrate or H.264 QP")
+        );
+        ensure!(
+            selection == Selection::Hardware || device.is_none(),
+            Failure::Protocol("software encoder does not accept D3D11 images")
+        );
+        let runtime = Runtime::new()?;
+        if selection == Selection::Hardware {
+            let mut failures = Vec::new();
+            let mut last_error = None;
+            for activation in media::activations()? {
+                // SAFETY: Activation occurs inside this owner's initialized MTA.
+                let transform = unsafe { activation.ActivateObject::<IMFTransform>() };
+                let result =
+                    transform
+                        .context("activate hardware H.264 MFT")
+                        .and_then(|transform| {
+                            let core =
+                                Core::new(transform, Some(activation.clone()), runtime.clone());
+                            Self::configure(core, config.clone(), device.clone())
+                        });
+                match result {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(error) => {
+                        failures.push(format!("{error:#}"));
+                        last_error = Some(error);
+                        // SAFETY: Also balances a partially successful ActivateObject.
+                        unsafe {
+                            let _ = activation.ShutdownObject();
+                        }
+                    }
+                }
+            }
+            let message = format!(
+                "no hardware H.264 encoder accepted this configuration: {}",
+                failures.join("; ")
+            );
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("no hardware H.264 encoder is installed")))
+            .context(message);
+        }
+        // SAFETY: COM and MF are initialized on this MTA thread.
+        let transform =
+            unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)? };
+        Self::configure(Core::new(transform, None, runtime), config, None)
+    }
+    fn configure(mut core: Core, config: Config, device: Option<Arc<Device>>) -> Result<Self> {
+        let asynchronous = core.configure(device)?;
+        let transform = &core.transform;
+        set(transform, &CODECAPI_AVLowLatencyMode, VARIANT::from(true))
+            .context("enable low latency")?;
+        set(
+            transform,
+            &CODECAPI_AVEncCommonRateControlMode,
+            VARIANT::from(if config.qp.is_some() {
+                eAVEncCommonRateControlMode_Quality.0
+            } else {
+                eAVEncCommonRateControlMode_CBR.0
+            } as u32),
+        )?;
+        set(
+            transform,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            VARIANT::from(config.bitrate),
+        )?;
+        if let Some(qp) = config.qp {
+            set(
+                transform,
+                &CODECAPI_AVEncVideoEncodeQP,
+                VARIANT::from(u64::from(qp)),
+            )?;
+        }
+        set(
+            transform,
+            &CODECAPI_AVEncMPVGOPSize,
+            VARIANT::from(config.gop),
+        )?;
+        // Baseline profile forbids B pictures even if this optional property is absent.
+        let _ = set(
+            transform,
+            &CODECAPI_AVEncMPVDefaultBPictureCount,
+            VARIANT::from(0u32),
+        );
+        let output = media_type(&MFVideoFormat_H264, config.coded_size, config.frame_rate)?;
+        let input = media_type(&MFVideoFormat_NV12, config.coded_size, config.frame_rate)?;
+        // SAFETY: Media types and all attributes stay alive until configuration returns.
+        unsafe {
+            output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+            transform
+                .SetOutputType(core.output, &output, 0)
+                .context("set H.264 output type")?;
+            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, config.coded_size[0])?;
+            input.SetUINT32(&MF_MT_SAMPLE_SIZE, nv12_len(config.coded_size)? as u32)?;
+            transform
+                .SetInputType(core.input, &input, 0)
+                .context("set NV12 input type")?;
+        }
+        let backend = if let Some(activation) = &core.activation {
+            // SAFETY: String storage is sized from the activation's reported length.
+            unsafe {
+                let count = activation.GetStringLength(&MFT_FRIENDLY_NAME_Attribute)?;
+                let mut name = vec![
+                    0u16;
+                    usize::try_from(count)?
+                        .checked_add(1)
+                        .context("codec name length overflow")?
+                ];
+                activation.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, None)?;
+                format!(
+                    "hardware: {}",
+                    String::from_utf16_lossy(&name[..count as usize])
+                )
+            }
+        } else {
+            "software: Microsoft H.264".into()
+        };
+        core.start(asynchronous)?;
+        Ok(Self {
+            core,
+            config,
+            backend,
+            time: None,
+            poisoned: false,
+        })
+    }
+    pub(crate) fn encode_nv12(
+        &mut self,
+        data: &[u8],
+        time: i64,
+        duration: i64,
+        force_idr: bool,
+        wait: &Wait<'_>,
+    ) -> Result<Vec<u8>> {
+        self.encode(EncoderInput::Nv12(data), time, duration, force_idr, wait)
+    }
+    pub(crate) fn encode_image(
+        &mut self,
+        image: &Image,
+        time: i64,
+        duration: i64,
+        force_idr: bool,
+        wait: &Wait<'_>,
+    ) -> Result<Vec<u8>> {
+        self.encode(EncoderInput::Image(image), time, duration, force_idr, wait)
+    }
+    fn encode(
+        &mut self,
+        input: EncoderInput<'_>,
+        time: i64,
+        duration: i64,
+        force_idr: bool,
+        wait: &Wait<'_>,
+    ) -> Result<Vec<u8>> {
+        ensure!(!self.poisoned, Failure::Poisoned);
+        self.poisoned = true;
+        let value = self.encode_inner(input, time, duration, force_idr, wait)?;
+        self.time = Some(time);
+        self.poisoned = false;
+        Ok(value)
+    }
+    fn encode_inner(
+        &mut self,
+        input: EncoderInput<'_>,
+        time: i64,
+        duration: i64,
+        force_idr: bool,
+        wait: &Wait<'_>,
+    ) -> Result<Vec<u8>> {
+        wait.check()?;
+        check_time(self.time, time, duration)?;
+        let length = nv12_len(self.config.coded_size)?;
+        let sample = match input {
+            EncoderInput::Image(image) => {
+                ensure!(
+                    self.core
+                        .device
+                        .as_ref()
+                        .is_some_and(|device| device.raw() == image.device().raw())
+                        && image.size() == self.config.coded_size
+                        && image.origin() == [0, 0]
+                        && image.format() == PixelFormat::Nv12,
+                    Failure::Protocol("GPU encoder input device, size, origin or format mismatch")
+                );
+                // SAFETY: The image and sample retain the same live D3D resource.
+                unsafe {
+                    let buffer = MFCreateDXGISurfaceBuffer(
+                        &ID3D11Texture2D::IID,
+                        image.texture(),
+                        image.subresource(),
+                        false,
+                    )?;
+                    buffer.SetCurrentLength(length as u32)?;
+                    let sample = MFCreateSample()?;
+                    sample.AddBuffer(&buffer)?;
+                    sample.SetSampleTime(time)?;
+                    sample.SetSampleDuration(duration)?;
+                    sample
+                }
+            }
+            EncoderInput::Nv12(data) => {
+                ensure!(
+                    data.len() == length,
+                    Failure::Protocol("NV12 input length mismatch")
+                );
+                let mut info = MFT_INPUT_STREAM_INFO::default();
+                // SAFETY: The output structure is correctly initialized and writable.
+                unsafe {
+                    self.core
+                        .transform
+                        .GetInputStreamInfo(self.core.input, &mut info)?;
+                }
+                sample(
+                    data,
+                    time,
+                    duration,
+                    info.cbAlignment,
+                    info.cbSize,
+                    self.config.max_sample_bytes,
+                )?
+            }
+        };
+        let force_idr = force_idr || self.time.is_none();
+        if force_idr {
+            // SAFETY: Attributes apply only to this live input sample.
+            unsafe {
+                sample.SetUINT32(
+                    &MFSampleExtension_Discontinuity,
+                    u32::from(self.time.is_none()),
+                )?;
+            }
+            set(
+                &self.core.transform,
+                &CODECAPI_AVEncVideoForceKeyFrame,
+                // CODECAPI specifies ULONG (VT_UI4), unlike AVLowLatencyMode.
+                VARIANT::from(1u32),
+            )
+            .context("request H.264 IDR")?;
+        }
+        self.core
+            .input(&sample, wait)
+            .context("H.264 encoder input/event")?;
+        let output = output_sample(
+            &self.core.transform,
+            self.core.output,
+            self.config.max_sample_bytes,
+        )?
+        .context(Failure::Protocol("encoder produced no frame for its input"))?;
+        // SAFETY: Sample timestamp is a copied scalar; exact identity is required.
+        let output_time = unsafe { output.GetSampleTime()? };
+        ensure!(
+            output_time == time,
+            Failure::Protocol("encoder reordered or changed a timestamp")
+        );
+        let mut encoded = bytes(&output, self.config.max_packet_bytes)?;
+        let nals = nal_types(&encoded);
+        if force_idr {
+            ensure!(
+                nals.contains(&5),
+                Failure::Protocol("encoder did not honor IDR request")
+            );
+        }
+        // Every random-access point can initialize a new decoder, including
+        // naturally scheduled GOP IDRs, not only explicitly requested ones.
+        if nals.contains(&5) {
+            if !nals.contains(&7) || !nals.contains(&8) {
+                // SAFETY: Read-only blob query, with exact checked output allocation.
+                unsafe {
+                    let output_type = self.core.transform.GetOutputCurrentType(self.core.output)?;
+                    let length = output_type.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)? as usize;
+                    ensure!(
+                        length > 0
+                            && length <= self.config.max_packet_bytes.saturating_sub(encoded.len()),
+                        Failure::Protocol("H.264 sequence header exceeds packet limit")
+                    );
+                    let mut header = vec![0; length];
+                    output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None)?;
+                    header.extend(encoded);
+                    encoded = header;
+                }
+            }
+            let nals = nal_types(&encoded);
+            ensure!(
+                nals.contains(&5) && nals.contains(&7) && nals.contains(&8),
+                Failure::Protocol("IDR access unit requires Annex B SPS and PPS")
+            );
+        }
+        ensure!(
+            !encoded.is_empty(),
+            Failure::Protocol("empty H.264 access unit")
+        );
+        wait.check()?;
+        Ok(encoded)
+    }
+}
+
+pub(crate) struct Decoder {
+    core: Core,
+    size: [u32; 2],
+    max_sample_bytes: usize,
+    max_packet_bytes: usize,
+    pub backend: String,
+    time: Option<i64>,
+    poisoned: bool,
+}
+impl Decoder {
+    pub(crate) fn new(
+        size: [u32; 2],
+        rate: [u32; 2],
+        selection: DecodeSelection,
+        device: Option<Arc<Device>>,
+        max_sample_bytes: usize,
+        max_packet_bytes: usize,
+    ) -> Result<Self> {
+        validate_limits(size, rate, max_sample_bytes, max_packet_bytes)?;
+        ensure!(
+            (selection == DecodeSelection::D3d11) == device.is_some(),
+            Failure::Protocol(
+                "D3D11 decoder requires a device; software decoder must not receive one"
+            )
+        );
+        let runtime = Runtime::new()?;
+        // SAFETY: COM and MF are initialized on this MTA thread.
+        let transform =
+            unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)? };
+        let mut core = Core::new(transform, None, runtime);
+        let asynchronous = core.configure(device)?;
+        // SAFETY: Decoder attributes are set before type negotiation and streaming.
+        unsafe {
+            let attributes = core.transform.GetAttributes()?;
+            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
+            attributes.SetUINT32(
+                &CODECAPI_AVDecVideoAcceleration_H264,
+                u32::from(selection == DecodeSelection::D3d11),
+            )?;
+            attributes.SetUINT32(&CODECAPI_AVDecVideoMaxCodedWidth, size[0])?;
+            attributes.SetUINT32(&CODECAPI_AVDecVideoMaxCodedHeight, size[1])?;
+            core.transform.SetInputType(
+                core.input,
+                &media_type(&MFVideoFormat_H264, size, rate)?,
+                0,
+            )?;
+        }
+        select_nv12(&core.transform, core.output, size)?;
+        core.start(asynchronous)?;
+        Ok(Self {
+            core,
+            size,
+            max_sample_bytes,
+            max_packet_bytes,
+            backend: if selection == DecodeSelection::D3d11 {
+                "d3d11: acceleration requested; surface not yet confirmed"
+            } else {
+                "software: Microsoft H.264"
+            }
+            .into(),
+            time: None,
+            poisoned: false,
+        })
+    }
+    pub(crate) fn decode_nv12(
+        &mut self,
+        encoded: &[u8],
+        time: i64,
+        duration: i64,
+        wait: &Wait<'_>,
+    ) -> Result<Vec<u8>> {
+        ensure!(!self.poisoned, Failure::Poisoned);
+        self.poisoned = true;
+        let sample = self.decode(encoded, time, duration, wait)?;
+        let value = self.read_nv12(&sample)?;
+        wait.check()?;
+        self.time = Some(time);
+        self.poisoned = false;
+        Ok(value)
+    }
+    pub(crate) fn decode_image(
+        &mut self,
+        encoded: &[u8],
+        time: i64,
+        duration: i64,
+        wait: &Wait<'_>,
+    ) -> Result<Image> {
+        ensure!(!self.poisoned, Failure::Poisoned);
+        self.poisoned = true;
+        let sample = self.decode(encoded, time, duration, wait)?;
+        let device = self.core.device.clone().context(Failure::Protocol(
+            "software decoder has no D3D11 image output",
+        ))?;
+        // SAFETY: Retain the sample/buffer until its texture has been independently copied.
+        let buffer = unsafe { sample.GetBufferByIndex(0)? };
+        let dxgi: IMFDXGIBuffer = buffer
+            .cast()
+            .context("decoder did not produce a DXGI surface")?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: GetResource returns one owned texture reference through this pointer.
+        unsafe {
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+        }
+        ensure!(
+            !raw.is_null(),
+            Failure::Protocol("decoder returned a null texture")
+        );
+        // SAFETY: The successful GetResource transferred an ID3D11Texture2D reference.
+        let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
+        // SAFETY: Read-only scalar query on the buffer retained above.
+        let subresource = unsafe { dxgi.GetSubresourceIndex()? };
+        let image = Image::copy_from(device, &texture, subresource, self.size)?;
+        ensure!(
+            image.format() == PixelFormat::Nv12,
+            Failure::Protocol("decoder output texture is not NV12")
+        );
+        self.backend = "d3d11: owned NV12 surface; acceleration requested".into();
+        wait.check()?;
+        self.time = Some(time);
+        self.poisoned = false;
+        Ok(image)
+    }
+    fn decode(
+        &mut self,
+        encoded: &[u8],
+        time: i64,
+        duration: i64,
+        wait: &Wait<'_>,
+    ) -> Result<IMFSample> {
+        wait.check()?;
+        check_time(self.time, time, duration)?;
+        ensure!(
+            !encoded.is_empty() && encoded.len() <= self.max_packet_bytes,
+            Failure::Protocol("invalid H.264 packet length")
+        );
+        if self.time.is_none() {
+            let nals = nal_types(encoded);
+            ensure!(
+                nals.contains(&5) && nals.contains(&7) && nals.contains(&8),
+                Failure::Protocol("new decoder requires an Annex B IDR with SPS/PPS")
+            );
+        }
+        let input = sample(encoded, time, duration, 16, 0, self.max_sample_bytes)?;
+        self.core
+            .input(&input, wait)
+            .context("H.264 decoder input/event")?;
+        for _ in 0..4 {
+            wait.check()?;
+            match output_sample(
+                &self.core.transform,
+                self.core.output,
+                self.max_sample_bytes,
+            ) {
+                Ok(Some(output)) => {
+                    // SAFETY: Output/type are retained during scalar metadata queries.
+                    unsafe {
+                        ensure!(
+                            output.GetSampleTime()? == time,
+                            Failure::Protocol("decoder reordered or changed a timestamp")
+                        );
+                        let media_type =
+                            self.core.transform.GetOutputCurrentType(self.core.output)?;
+                        ensure!(
+                            media_type.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12,
+                            Failure::Protocol("decoder changed output format")
+                        );
+                        let size = media_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                        ensure!(
+                            [(size >> 32) as u32, size as u32] == self.size,
+                            Failure::Protocol("decoder changed coded dimensions")
+                        );
+                        if self.core.device.is_some() {
+                            let buffer = output.GetBufferByIndex(0)?;
+                            let _: IMFDXGIBuffer = buffer
+                                .cast()
+                                .context("D3D11 decoder returned a CPU buffer")?;
+                            self.backend = "d3d11: NV12 surface; acceleration requested".into();
+                        }
+                    }
+                    return Ok(output);
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|error| error.code() == MF_E_TRANSFORM_STREAM_CHANGE) =>
+                {
+                    select_nv12(&self.core.transform, self.core.output, self.size)?
+                }
+                Err(error) => {
+                    return Err(error)
+                        .context("low-latency decoder must produce one frame per input");
+                }
+                Ok(None) => bail!(Failure::Protocol("decoder produced no frame for its input")),
+            }
+        }
+        bail!(Failure::Protocol(
+            "too many decoder format changes for one frame"
+        ))
+    }
+    fn read_nv12(&self, sample: &IMFSample) -> Result<Vec<u8>> {
+        // SAFETY: Check before the conversion may allocate a joined buffer.
+        let sample_length = unsafe { sample.GetTotalLength()? } as usize;
+        ensure!(
+            sample_length <= self.max_sample_bytes,
+            Failure::Protocol("decoded sample exceeds allocation limit")
+        );
+        // SAFETY: Both sample and type remain live throughout the copied readback.
+        let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+        let length = nv12_len(self.size)?;
+        if let Ok(two) = buffer.cast::<IMF2DBuffer>() {
+            // SAFETY: The contiguous destination is exactly the queried packed NV12 size.
+            unsafe {
+                ensure!(
+                    two.GetContiguousLength()? as usize == length,
+                    Failure::Protocol("unexpected contiguous NV12 layout")
+                );
+                let mut result = vec![0; length];
+                two.ContiguousCopyTo(&mut result)?;
+                return Ok(result);
+            }
+        }
+        let data = bytes(sample, self.max_sample_bytes)?;
+        // SAFETY: Read-only metadata on the negotiated current output type.
+        let stride = unsafe {
+            self.core
+                .transform
+                .GetOutputCurrentType(self.core.output)?
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+        }
+        .unwrap_or(self.size[0]);
+        let [width, height] = self.size.map(|value| value as usize);
+        let stride = stride as usize;
+        let rows = height
+            .checked_add(height / 2)
+            .context("NV12 row count overflow")?;
+        let required = stride.checked_mul(rows).context("NV12 stride overflow")?;
+        ensure!(
+            stride >= width && required <= data.len(),
+            Failure::Protocol("invalid NV12 buffer stride")
+        );
+        let mut packed = Vec::with_capacity(length);
+        for row in 0..rows {
+            packed.extend_from_slice(&data[row * stride..row * stride + width]);
+        }
+        Ok(packed)
+    }
+}
+fn check_time(previous: Option<i64>, time: i64, duration: i64) -> Result<()> {
+    ensure!(
+        time >= 0
+            && duration > 0
+            && time.checked_add(duration).is_some()
+            && previous.is_none_or(|previous| time > previous),
+        Failure::Protocol(
+            "timestamps must be nonnegative, increasing, and have a positive nonoverflowing duration"
+        )
+    );
+    Ok(())
+}
+fn select_nv12(transform: &IMFTransform, id: u32, size: [u32; 2]) -> Result<()> {
+    // A malformed transform cannot hold initialization forever by enumerating
+    // unlimited types; Windows' H.264 decoder exposes only a few pixel formats.
+    for index in 0..64 {
+        // SAFETY: Read-only enumeration of a live transform's output type.
+        let media_type = unsafe { transform.GetOutputAvailableType(id, index)? };
+        // SAFETY: Scalar attributes read from this retained media type.
+        unsafe {
+            if media_type.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
+                let dimensions = media_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                ensure!(
+                    [(dimensions >> 32) as u32, dimensions as u32] == size,
+                    Failure::Protocol("decoder negotiated unexpected dimensions")
+                );
+                transform.SetOutputType(id, &media_type, 0)?;
+                return Ok(());
+            }
+        }
+    }
+    bail!(Failure::Protocol("decoder offers no NV12 output"))
+}
+
+#[cfg(test)]
+mod tests;

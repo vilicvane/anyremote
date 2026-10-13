@@ -6,6 +6,8 @@
 
 | 包 | 能力 |
 | --- | --- |
+| [anyremote-windows-graphics](crates/anyremote-windows-graphics/) | 共享 D3D11 设备、自有图像、GPU 颜色转换与透明度处理 |
+| [anyremote-windows-video](crates/anyremote-windows-video/) | Media Foundation H.264 编解码、流换代、关键帧与有界背压 |
 | [anyremote-windows-capture](crates/anyremote-windows-capture/) | Windows 窗口/显示器捕获与自有 GPU 帧 |
 | [anyremote-input](crates/anyremote-input/) | 原始键盘发送/接收同步与键鼠输入所有权 |
 | [anyremote-windows-control](crates/anyremote-windows-control/) | 窗口生命周期、事件与几何观测、共享状态的原生键鼠控制 |
@@ -14,6 +16,8 @@
 | [anyremote-tmux](crates/anyremote-tmux/) | Linux 上的 tmux pane 输入输出、状态快照及 tmux PTY 附着 |
 
 模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
+
+GPU 视频往返及实验 VM 中的输入→捕获→编解码→实际显示像素验收见 [Video Demo](demos/video/README.md)。
 
 Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，
 运行 `./scripts/Start-TerminalDemo.ps1` 打开；使用 QUIC 和 Windows Terminal，独立于图形桌面 Demo。
