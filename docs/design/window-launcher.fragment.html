@@ -1,20 +1,23 @@
 <style>
   #ar-launcher {
-    --al-surface: light-dark(#fcfdff, #142033);
-    --al-footer: light-dark(#f2f6fb, #101b2b);
-    --al-text: light-dark(#20324b, #e8eff9);
-    --al-muted: light-dark(#5f7087, #a6b7ce);
-    --al-line: light-dark(#dce5f0, #2b3d55);
-    --al-selected: light-dark(#e4eefb, #223e61);
-    --al-selected-text: light-dark(#174d8a, #e2eeff);
-    --al-selected-muted: light-dark(#4d6787, #b9cce5);
-    --al-hover: light-dark(#f0f5fc, #1c304a);
-    --al-accent: light-dark(#205fa9, #8bbcf7);
-    --al-primary: light-dark(#205fa9, #2869b4);
-    --al-primary-hover: light-dark(#174e90, #2c71be);
-    --al-primary-text: light-dark(#ffffff, #ffffff);
-    --al-danger: light-dark(#ac4554, #eda6b0);
-    --al-shadow: light-dark(#19375c24, #030a1666);
+    /* Carbon-inspired default. These are AnyRemote role mappings, not library themes. */
+    --al-surface: light-dark(#ffffff, #262626);
+    --al-panel-surface: light-dark(#ffffff, #393939);
+    --al-footer: light-dark(#f4f4f4, #161616);
+    --al-text: light-dark(#161616, #f4f4f4);
+    --al-muted: light-dark(#525252, #c6c6c6);
+    --al-line: light-dark(#e0e0e0, #525252);
+    --al-selected: light-dark(#e0e0e0, #393939);
+    --al-panel-selected: light-dark(#e0e0e0, #525252);
+    --al-selected-text: var(--al-text);
+    --al-selected-muted: var(--al-muted);
+    --al-hover: light-dark(#f4f4f4, #333333);
+    --al-accent: light-dark(#0f62fe, #4589ff);
+    --al-primary: #0f62fe;
+    --al-primary-hover: #0353e9;
+    --al-primary-text: #ffffff;
+    --al-danger: light-dark(#a2191f, #ffb3b8);
+    --al-shadow: light-dark(#00000021, #00000066);
     position: relative;
     isolation: isolate;
     display: grid;
@@ -23,6 +26,36 @@
     padding: 52px 24px 36px;
     color: var(--al-text);
     font: 14px/1.45 system-ui, sans-serif;
+  }
+  #ar-launcher[data-palette="primer"] {
+    --al-surface: light-dark(#ffffff, #0d1117);
+    --al-panel-surface: light-dark(#ffffff, #151b23);
+    --al-footer: light-dark(#f6f8fa, #151b23);
+    --al-text: light-dark(#1f2328, #f0f6fc);
+    --al-muted: light-dark(#59636e, #9198a1);
+    --al-line: light-dark(#d1d9e0, #3d444d);
+    --al-selected: light-dark(#ddf4ff, color-mix(in srgb, #388bfd 10%, var(--al-surface)));
+    --al-panel-selected: light-dark(#ddf4ff, color-mix(in srgb, #388bfd 10%, var(--al-panel-surface)));
+    --al-hover: light-dark(#f6f8fa, #151b23);
+    --al-accent: light-dark(#0969da, #4493f8);
+    --al-primary: light-dark(#0969da, #1f6feb);
+    --al-primary-hover: light-dark(#0550ae, #1158c7);
+    --al-danger: light-dark(#cf222e, #ff7b72);
+  }
+  #ar-launcher[data-palette="spectrum"] {
+    --al-surface: light-dark(#f8f8f8, #1b1b1b);
+    --al-panel-surface: light-dark(#ffffff, #222222);
+    --al-footer: light-dark(#eeeeee, #161616);
+    --al-text: light-dark(#292929, #dbdbdb);
+    --al-muted: light-dark(#505050, #afafaf);
+    --al-line: light-dark(#dadada, #393939);
+    --al-selected: light-dark(#e5f0fe, color-mix(in srgb, #4069fd 12%, var(--al-surface)));
+    --al-panel-selected: light-dark(#e5f0fe, color-mix(in srgb, #4069fd 12%, var(--al-panel-surface)));
+    --al-hover: light-dark(#eeeeee, #2a2a2a);
+    --al-accent: light-dark(#3b63fb, #5681ff);
+    --al-primary: light-dark(#3b63fb, #4069fd);
+    --al-primary-hover: light-dark(#274dea, #345bf8);
+    --al-danger: light-dark(#b02e38, #ff9ca2);
   }
   #ar-launcher * { box-sizing: border-box; }
   #ar-launcher [hidden] { display: none !important; }
@@ -78,7 +111,7 @@
   #ar-launcher .al-divider { height: 15px; width: 1px; background: var(--al-line); }
   #ar-launcher .al-keys { display: inline-flex; gap: 3px; color: var(--al-muted); }
   #ar-launcher kbd { display: inline-grid; place-items: center; min-width: 19px; height: 19px; padding: 0 4px; border: 1px solid var(--al-line); border-radius: 4px; font: 10px/1 system-ui, sans-serif; }
-  #ar-launcher .al-panel { position: absolute; z-index: 2; right: 8px; bottom: 52px; width: 328px; max-width: calc(100% - 16px); border: 1px solid var(--al-line); border-radius: 11px; background: var(--al-surface); box-shadow: 0 12px 34px var(--al-shadow), 0 2px 8px var(--al-shadow); transform-origin: bottom right; animation: al-enter 120ms ease-out; }
+  #ar-launcher .al-panel { --al-selected: var(--al-panel-selected); position: absolute; z-index: 2; right: 8px; bottom: 52px; width: 328px; max-width: calc(100% - 16px); border: 1px solid var(--al-line); border-radius: 11px; background: var(--al-panel-surface); box-shadow: 0 12px 34px var(--al-shadow), 0 2px 8px var(--al-shadow); transform-origin: bottom right; animation: al-enter 120ms ease-out; }
   #ar-launcher .al-panel-identity { display: flex; align-items: center; gap: 9px; padding: 13px 14px 10px; }
   #ar-launcher .al-panel-identity .al-app-icon { width: 28px; height: 28px; border-radius: 7px; }
   #ar-launcher .al-panel-identity .al-app-icon svg { width: 17px; height: 17px; }
@@ -119,7 +152,24 @@
   }
 </style>
 
-<div id="ar-launcher" class="viz-dotted-background">
+<div id="ar-launcher-preview-controls" class="viz-controls" hidden>
+  <label class="form-label">配色
+    <select class="form-select" name="palette">
+      <option value="carbon">Carbon · 中性灰与钴蓝</option>
+      <option value="primer">Primer · 冷灰与工作蓝</option>
+      <option value="spectrum">Spectrum · 纯灰与靛蓝</option>
+    </select>
+  </label>
+  <label class="form-label">明暗
+    <select class="form-select" name="appearance">
+      <option value="system">跟随系统</option>
+      <option value="light">浅色</option>
+      <option value="dark">深色</option>
+    </select>
+  </label>
+</div>
+
+<div id="ar-launcher" class="viz-dotted-background" data-palette="carbon" aria-label="AnyRemote 弹层配色">
   <div class="al-rest" hidden>
     <button class="al-reopen cursor-interaction" type="button"><i data-lucide="panels-top-left" aria-hidden="true"></i>打开 AnyRemote</button>
     <p class="al-outcome"></p>
@@ -154,6 +204,20 @@
 <script>
 (() => {
   const root = document.getElementById('ar-launcher');
+  const previewControls = document.getElementById('ar-launcher-preview-controls');
+  const appearance = { palette: 'carbon', theme: 'system' };
+  const paletteOptions = [
+    { label: 'Carbon · 中性灰与钴蓝', value: 'carbon' },
+    { label: 'Primer · 冷灰与工作蓝', value: 'primer' },
+    { label: 'Spectrum · 纯灰与靛蓝', value: 'spectrum' },
+  ];
+
+  function applyAppearance() {
+    root.dataset.palette = appearance.palette;
+    if (appearance.theme === 'system') root.style.removeProperty('color-scheme');
+    else root.style.colorScheme = appearance.theme;
+  }
+
   const find = selector => root.querySelector(selector);
   const shell = find('.al-shell');
   const main = find('.al-main');
@@ -208,7 +272,7 @@
   function save(message) {
     status.textContent = message;
     window.openai?.setWidgetState({
-      modelContent: { design: 'window-launcher', lastAction: message },
+      modelContent: { design: 'window-launcher', palette: appearance.palette, appearance: appearance.theme, lastAction: message },
       privateContent: { launcher: { mapped: [...mapped], playing, track } },
     }).catch(() => {});
   }
@@ -386,6 +450,7 @@
   more.addEventListener('click', () => target ? closeActions() : openActions());
   reopen.addEventListener('click', openLauncher);
   document.addEventListener('pointerdown', event => {
+    if (previewControls.contains(event.target)) return;
     if (target && !panel.contains(event.target) && !more.contains(event.target)) closeActions(root.contains(event.target));
   });
 
@@ -432,5 +497,26 @@
   });
   if (/Mac|iPhone|iPad/.test(navigator.platform)) find('.al-modifier').textContent = '⌘';
   renderWindows();
+  applyAppearance();
+
+  const tweak = globalThis.Tweak ? new Tweak({ container: root, onChange: applyAppearance }) : null;
+  if (tweak) {
+    tweak.addSelect(appearance, 'palette', { label: '配色', options: paletteOptions });
+    tweak.addSelect(appearance, 'theme', { label: '明暗', options: [
+      { label: '跟随系统', value: 'system' },
+      { label: '浅色', value: 'light' },
+      { label: '深色', value: 'dark' },
+    ] });
+  }
+
+  // Standalone previews have no host design controls. Keep their fallback outside the product.
+  if (!tweak?.supported) {
+    previewControls.hidden = false;
+    previewControls.addEventListener('change', event => {
+      if (event.target.name === 'palette') appearance.palette = event.target.value;
+      else if (event.target.name === 'appearance') appearance.theme = event.target.value;
+      applyAppearance();
+    });
+  }
 })();
 </script>
