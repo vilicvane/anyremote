@@ -134,8 +134,10 @@ describe('Carbon launcher', () => {
   it('restores query, selection and scroll after operations before clearing and dismissing', async () => {
     const { user, dismiss } = await setup();
     await user.type(query(), '音乐');
-    const list = screen.getByRole('listbox', { name: '窗口' });
-    list.scrollTop = 70;
+    const scroller = screen.getByRole('listbox', {
+      name: '窗口',
+    }).parentElement!;
+    scroller.scrollTop = 70;
     await user.keyboard('{Control>}k{/Control}');
     const panel = screen.getByRole('dialog', { name: '窗口操作' });
     expect(within(panel).queryByRole('combobox')).not.toBeInTheDocument();
@@ -144,12 +146,13 @@ describe('Carbon launcher', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveValue('音乐');
     expect(query()).toHaveFocus();
-    expect(list.scrollTop).toBe(70);
+    expect(scroller.scrollTop).toBe(70);
     expect(
       within(preview()).getByAltText('专注，此刻的缩略图'),
     ).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(query()).toHaveValue('');
+    expect(scroller.scrollTop).toBe(0);
     expect(dismiss).not.toHaveBeenCalled();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());

@@ -51,10 +51,12 @@
 }
 
 .launcher-main {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--launcher-line) transparent;
 }
 
 .launcher-searchbar {
@@ -124,7 +126,6 @@
 .launcher-section-label {
   display: flex;
   justify-content: space-between;
-  flex: 0 0 auto;
   padding: 13px 20px 7px;
   color: var(--launcher-muted);
   font-size: 11px;
@@ -132,13 +133,17 @@
 }
 
 .launcher-results {
-  flex: 1;
-  min-height: 0;
   padding: 0 8px 8px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--launcher-line) transparent;
+}
+
+.launcher-main:has(.launcher-empty) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.launcher-results:has(.launcher-empty) {
+  display: grid;
+  min-height: 0;
 }
 
 .launcher-preview,
@@ -485,7 +490,7 @@
   justify-items: center;
   align-content: center;
   gap: 8px;
-  min-height: 220px;
+  min-height: 0;
   color: var(--launcher-muted);
   font-size: 13px;
 }

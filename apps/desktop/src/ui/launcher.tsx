@@ -243,6 +243,7 @@ export function Launcher({
       else if (query) {
         setQuery('');
         setSelectedId(null);
+        if (resultsRef.current) resultsRef.current.scrollTop = 0;
         queryRef.current?.focus({ preventScroll: true });
       } else dismiss();
       return;
@@ -303,9 +304,13 @@ export function Launcher({
       queryRef.current?.focus({ preventScroll: true });
       if (next) {
         setSelectedId(next.window.id);
-        document
-          .getElementById(`${id}-window-${next.window.id}`)
-          ?.scrollIntoView({ block: 'nearest' });
+        if (next === visible[0] && resultsRef.current) {
+          resultsRef.current.scrollTop = 0;
+        } else {
+          document
+            .getElementById(`${id}-window-${next.window.id}`)
+            ?.scrollIntoView({ block: 'nearest' });
+        }
       }
     } else if (event.key === 'Enter' && event.target === queryRef.current) {
       event.preventDefault();
@@ -360,6 +365,7 @@ export function Launcher({
             onClick={() => {
               setQuery('');
               setSelectedId(null);
+              if (resultsRef.current) resultsRef.current.scrollTop = 0;
               queryRef.current?.focus();
             }}
           >
@@ -368,13 +374,12 @@ export function Launcher({
         )}
       </div>
       <div className="launcher-content" data-actions-open={!!target}>
-        <div className="launcher-main" inert={!!target}>
+        <div ref={resultsRef} className="launcher-main" inert={!!target}>
           <div className="launcher-section-label" data-tauri-drag-region>
             <span>{query ? '搜索结果' : '可用窗口'}</span>
             <span>{visible.length}</span>
           </div>
           <div
-            ref={resultsRef}
             className="launcher-results"
             id={`${id}-windows`}
             role="listbox"
