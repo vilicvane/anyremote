@@ -27,6 +27,8 @@ mod core;
 mod input_state;
 #[cfg(windows)]
 mod video_view;
+#[cfg(any(windows, test))]
+mod window_catalog;
 
 #[cfg(test)]
 mod test_support;

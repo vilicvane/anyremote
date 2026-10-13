@@ -12,6 +12,7 @@ pub(crate) struct ActiveAttachment {
     pub input: InputController,
     pub stream: WindowStream,
     pub previous: WindowSnapshot,
+    pub family_foreground: bool,
 }
 
 impl ActiveAttachment {
@@ -100,13 +101,13 @@ mod tests {
     fn retired_view_cannot_let_another_controller_acquire_pending_ownership() {
         let mut state = SessionState::new(1).unwrap();
         let connection = state.connect("fixture".into()).unwrap();
-        let a = state.attach(connection, 10).unwrap();
+        let a = state.attach(connection, 1, 10).unwrap();
         state.claim_control(connection, a.id).unwrap();
         state.detach(connection, a.id).unwrap();
         let failed = release_lease(&mut state, a.id, || anyhow::bail!("native UP failed"));
         assert!(matches!(failed, CleanupResult::Pending { .. }));
         assert!(state.snapshot().attachments.is_empty());
-        let b = state.attach(connection, 20).unwrap();
+        let b = state.attach(connection, 1, 20).unwrap();
         assert!(state.claim_control(connection, b.id).is_err());
         assert!(matches!(
             release_lease(&mut state, a.id, || Ok(())),

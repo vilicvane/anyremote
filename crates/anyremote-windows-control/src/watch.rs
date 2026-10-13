@@ -51,10 +51,18 @@ pub(crate) fn event_scope(
     object: i32,
     child: i32,
 ) -> Option<(usize, bool)> {
-    if matches!(event, EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND) {
-        // A successful DOWN commonly starts capture without changing the image
-        // geometry. Wake observers, while pointer delivery checks native capture
-        // ownership live; do not invalidate the frame supporting that gesture.
+    if matches!(
+        event,
+        EVENT_SYSTEM_CAPTURESTART
+            | EVENT_SYSTEM_CAPTUREEND
+            | EVENT_SYSTEM_MENUSTART
+            | EVENT_SYSTEM_MENUEND
+            | EVENT_SYSTEM_MENUPOPUPSTART
+            | EVENT_SYSTEM_MENUPOPUPEND
+    ) {
+        // Capture/menu mode changes are discovery hints, not new geometry.
+        // Pointer delivery checks native capture ownership live; do not expire
+        // the frame supporting a gesture merely because it started capture.
         return Some((0, false));
     }
     let global = matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH);
@@ -79,11 +87,18 @@ impl Hooks {
             EVENT_OBJECT_REORDER,
             EVENT_OBJECT_STATECHANGE,
             EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_PARENTCHANGE,
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
             EVENT_OBJECT_FOCUS,
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_DESKTOPSWITCH,
             EVENT_SYSTEM_CAPTURESTART,
             EVENT_SYSTEM_CAPTUREEND,
+            EVENT_SYSTEM_MENUSTART,
+            EVENT_SYSTEM_MENUEND,
+            EVENT_SYSTEM_MENUPOPUPSTART,
+            EVENT_SYSTEM_MENUPOPUPEND,
             EVENT_SYSTEM_MINIMIZESTART,
             EVENT_SYSTEM_MINIMIZEEND,
             EVENT_SYSTEM_MOVESIZESTART,

@@ -1,22 +1,57 @@
 use anyhow::{Context, Result, ensure};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use windows::{
-    Win32::{
-        Foundation::{HWND, LPARAM, RECT, WPARAM},
-        Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
-            Threading::GetCurrentThreadId,
-        },
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+use windows::Win32::{
+    Foundation::{LPARAM, RECT, WPARAM},
+    Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    System::{
+        Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        Threading::GetCurrentThreadId,
     },
-    core::PCWSTR,
+    UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
 pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
 pub(crate) struct Apartment;
+
+/// Retains the selected process lifetime so a reused PID cannot inherit a grant.
+pub(crate) struct ProcessLease {
+    handle: windows::Win32::Foundation::HANDLE,
+    pid: u32,
+}
+impl ProcessLease {
+    pub fn open(pid: u32) -> Result<Self> {
+        use windows::Win32::System::Threading::*;
+        // SAFETY: read/wait only; the handle is owned and closed exactly once.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }?;
+        Ok(Self { handle, pid })
+    }
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub fn alive(&self) -> bool {
+        // SAFETY: querying the retained process lifetime never blocks.
+        unsafe {
+            windows::Win32::System::Threading::WaitForSingleObject(self.handle, 0)
+                == windows::Win32::Foundation::WAIT_TIMEOUT
+        }
+    }
+}
+impl Drop for ProcessLease {
+    fn drop(&mut self) {
+        // SAFETY: this owns the process handle.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
 pub(crate) fn trace(stage: &str, attachment: Option<u64>) {
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,17 +227,5 @@ pub(crate) fn wake_thread(thread_id: u32, message: u32) {
     // SAFETY: a pointer-free wake message is posted only after the runtime creates its queue.
     unsafe {
         let _ = PostThreadMessageW(thread_id, message, WPARAM(0), LPARAM(0));
-    }
-}
-
-pub(crate) fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
-}
-
-pub(crate) fn set_title(hwnd: HWND, title: &str) {
-    let text = wide(title);
-    // SAFETY: title storage is terminated and lives through this synchronous call.
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(text.as_ptr()));
     }
 }

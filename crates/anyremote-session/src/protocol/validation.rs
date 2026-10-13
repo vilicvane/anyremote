@@ -1,6 +1,6 @@
 use super::{
     ActivationOutcome, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome,
-    InputRequest, InputSnapshot, KeyboardEvent, ServerEvent,
+    InputRequest, InputSnapshot, KeyboardEvent, ServerEvent, WindowInfo, WindowRole,
 };
 
 impl ControlRequest {
@@ -21,6 +21,25 @@ impl ControlRequest {
             ),
             _ => (),
         }
+        Ok(())
+    }
+}
+
+impl WindowInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.window_id != 0 && self.app_id != 0,
+            "window and APP identities must be nonzero"
+        );
+        anyhow::ensure!(
+            self.parent_window_id
+                .is_none_or(|parent| parent != 0 && parent != self.window_id),
+            "invalid parent window identity"
+        );
+        anyhow::ensure!(
+            self.role != WindowRole::Independent || self.parent_window_id.is_none(),
+            "independent window cannot have an owner"
+        );
         Ok(())
     }
 }
@@ -137,12 +156,52 @@ impl ServerEvent {
     /// that a wire result does not contradict its own observed state.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
+            Self::Windows { windows, .. } => {
+                for window in windows {
+                    window.validate()?;
+                }
+            }
+            Self::WindowOpened { window } | Self::WindowChanged { window } => window.validate()?,
+            Self::WindowClosed { window_id } => {
+                anyhow::ensure!(*window_id != 0, "window identity must be nonzero")
+            }
+            Self::AppClosed { app_id } => {
+                anyhow::ensure!(*app_id != 0, "APP identity must be nonzero")
+            }
+            Self::Attached {
+                attachment, window, ..
+            } => {
+                window.validate()?;
+                anyhow::ensure!(
+                    attachment.id != 0
+                        && attachment.connection_id != 0
+                        && attachment.app_id == window.app_id
+                        && attachment.window_id == window.window_id,
+                    "attachment and root window identities differ"
+                );
+            }
+            Self::Mapping {
+                attachment,
+                mapping_id,
+                geometry,
+                size,
+                surfaces,
+            } => {
+                anyhow::ensure!(
+                    *attachment != 0
+                        && *mapping_id != 0
+                        && size.iter().all(|n| *n > 0 && *n <= 16384),
+                    "invalid mapping identity or extent"
+                );
+                crate::media::validate_surfaces(surfaces, geometry.capture_origin)?;
+            }
             Self::Activation {
                 attachment,
                 outcome,
                 window,
                 ..
             } => {
+                window.validate()?;
                 anyhow::ensure!(
                     *attachment != 0 && window.window_id != 0,
                     "activation requires an attachment and window"
@@ -179,9 +238,15 @@ impl ServerEvent {
                 attachment,
                 state,
                 cleanup,
+                resume_after_mapping,
             } => {
                 anyhow::ensure!(*attachment != 0, "input state requires an attachment");
                 validate_cleanup(state, cleanup.as_ref())?;
+                anyhow::ensure!(
+                    resume_after_mapping.is_none()
+                        || matches!(cleanup, Some(CleanupResult::Complete)),
+                    "resume mapping barrier requires completed cleanup"
+                );
             }
             Self::Detached { attachment, .. } | Self::AttachmentRetired { attachment, .. } => {
                 anyhow::ensure!(*attachment != 0, "retirement requires an attachment");

@@ -13,6 +13,20 @@ pub fn header(mapping: u64, revision: u64) -> VideoHeader {
             client: [0, 0, 100, 100],
             capture_origin: [0, 0],
         },
+        surfaces: vec![anyremote_session::media::SurfaceMapping {
+            window_id: 20,
+            geometry: Geometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: revision,
+                window: [0, 0, 100, 100],
+                client: [0, 0, 100, 100],
+                capture_origin: [0, 0],
+            },
+            enabled: true,
+            foreground: true,
+            capture_timestamp_100ns: 1,
+        }],
         stream_id: 10,
         generation: 1,
         sequence: mapping,
@@ -27,6 +41,9 @@ pub fn header(mapping: u64, revision: u64) -> VideoHeader {
 pub fn window(foreground: bool, revision: u64) -> WindowInfo {
     WindowInfo {
         window_id: 20,
+        app_id: 1,
+        role: anyremote_session::WindowRole::Independent,
+        parent_window_id: None,
         title: "fixture".into(),
         process_id: 1,
         geometry: header(1, revision).geometry,

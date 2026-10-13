@@ -12,8 +12,11 @@
 # 仅首次生成。默认目录为 artifacts/debug-identities。
 ./scripts/Start-RemoteDebug.ps1 -Mode Identity
 
-# 显式授权一个现有窗口的十进制 HWND；可重复添加窗口。
+# 显式授权一个现有 root 与同进程 owner/menu 家族；可重复添加窗口。
 ./scripts/Start-RemoteDebug.ps1 -Mode Host -Window 123456
+
+# 或显式授权该窗口的进程生命周期内出现的独立顶层窗口。
+./scripts/Start-RemoteDebug.ps1 -Mode Host -AppWindow 123456
 
 # 另一个终端：默认连接 127.0.0.1:47990。
 ./scripts/Start-RemoteDebug.ps1 -Mode Client
@@ -23,7 +26,9 @@
 
 客户端默认是独立 GUI，不读取 stdin，不会因为缺少终端输入而退出。单击列表中的源窗口即可显示或切换，或向启动脚本传入 `-Attach WINDOW_ID`（exe 参数为 `--attach`），在收到 Welcome 后自动附着。自动化调用显式添加 `-Stdio`（exe 参数为 `--stdio`）：此时除了 GUI 内命令，还逐行读取 stdin；stdin EOF 会关闭客户端。
 
-host 只接纳启动时明确授权的窗口，客户端不能传任意 HWND。host `ready` 事件提供允许访问的 `window_id`。窗口关闭后该身份永久失效；断连、分离和重连不会关闭外部应用。当前 host 同时呈现一个附着窗口，调试客户端在切换时自动顺序执行 detach 和 attach；会话模型保留多视图的发展空间。
+host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Window`（exe `--window`）接纳指定 root 及其同进程 owner/menu 后代；`-AppWindow`（exe `--app-window`）额外保留原进程句柄，接纳该进程生命周期中的独立顶层窗口。后者是明确选择的调试策略，不把任意 PID 等同 APP，也不授权其他进程。host `ready` 给出初始 `window_id`，之后通过 `WindowOpened`、`WindowChanged`、`WindowClosed` 更新带 `app_id`、`role` 和 `parent_window_id` 的目录；最后一个已接纳窗口关闭时发送 `AppClosed`。
+
+窗口关闭后该身份永久失效；断连、分离和重连不会关闭外部应用。当前 host 同时呈现一个 attachment，其 root、菜单及关联弹层合成一幅画面。切换独立窗口时客户端顺序执行 detach 和 attach；在进程授权下，关闭最初窗口不会结束仍有其他窗口的 APP。会话模型保留多视图的发展空间。
 
 ## 协议调用与画面交互
 
@@ -44,9 +49,9 @@ host 只接纳启动时明确授权的窗口，客户端不能传任意 HWND。h
 {"id":12,"cmd":"quit"}
 ```
 
-`focus` 请求远端激活；`Activation` 结果包含前台资格和本次窗口几何。结果为 `Foreground` 时客户端自动发送键盘 reset，收到 accepted `InputResult` 且 `state.keyboard.synchronized=true` 后才可输入。`resize` 改远端物理客户区，`view` 只改本地显示比例。几何变化或失焦会释放远端持键并关闭输入屏障；可以再次 `focus` 或显式 `inputreset`，且仍须等待 reset 确认。Windows 前台资格限制不会被绕过。
+`focus` 请求远端激活；host 只调用一次原生激活，最多等待三秒取得稳定观察，`Activation` 同时返回前台资格和窗口几何。结果为 `Foreground` 时客户端自动发送键盘 reset，收到 accepted `InputResult` 且 `state.keyboard.synchronized=true` 后才可输入。该期限不强行中断同步 Windows 调用。`resize` 改远端 root 物理客户区，`view` 只改本地显示比例。失焦或需要清理的状态变化会释放远端持键并关闭输入屏障；可以再次 `focus` 或显式 `inputreset`，且仍须等待 reset 确认。Windows 前台资格限制不会被绕过。
 
-画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际图像。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。窗口缩放由本地交换链处理。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。
+画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际合成图像。每帧和 `Mapping` 的 `surfaces` 按前到后列出窗口身份、物理几何、enabled/foreground 状态及各自捕获时间，host 据此选择实际输入目标，阻止点击穿过禁用 owner 或遮挡层。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。窗口缩放由本地交换链处理。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。
 
 点击远端客户区时，首次点击会等待远端激活、reset ACK 和更新后的图像映射；输入状态栏显示等待、就绪或暂停。等待中的手势有界，五秒内未就绪、失焦、分离、断连或画面布局改变会取消。图像包含的远端标题栏与边框不属于客户区，原生悬停和按下在本地过滤，避免无意触发远端输入失同步；已按下按钮在画面外松开时仍发送释放。
 
@@ -71,9 +76,11 @@ host 只接纳启动时明确授权的窗口，客户端不能传任意 HWND。h
 - 控制和输入使用独立可靠双向流；每帧视频使用可单独取消的单向流，同一链路只有一个发送中的帧。底层共享 QUIC 拥塞控制，无每 APP 独立连接。
 - 服务端保留最新原始图像，编码后不任意丢弃 P 帧。客户端编码队列容量为三；丢帧或解码错误后等待新 IDR 并请求恢复。透明度使用独立无损 R8 plane，在线上选择原始数据或 LZ4，解析前检查长度。
 - 编码任务绑定其提交时的像素与窗口快照，完成后再次检查附着和几何；失效的编码结果不发布，下一帧要求 IDR。分离不等待编码线程，退出时先清理输入再等待线程结束。编码的三秒期限是协作式取消；同步驱动调用和共享 D3D11 设备争用仍不能保证硬性时间上限。
-- 窗口、网络命令与捕获通过事件唤醒原生线程。超时只用于握手、网络存活、受阻传输和恢复，不用于批处理输入。突然终止客户端时，host 最迟在 QUIC 的 30 秒存活期限后进入断连清理；正常 disconnect 主动关闭连接。
+- 一个 family 复用一个 `KeyboardReceiver` 和按钮所有权。`set_targets` 增加成员保留 epoch；删除成员先释放全部输入并失同步，清理失败保留旧 scope。`InputState` 只有清理 `Complete` 才提供 `resume_after_mapping`。host 主动请求关键帧；保持本地焦点的 viewer 先等实际呈现的映射严格大于该上界且有 enabled foreground surface，再 reset 新 epoch，并等待 ACK 与映射屏障。无本地焦点的 stdio 流程显式恢复输入。
+- 合成使用共享 D3D11 设备、透明画布和预乘 alpha，不做 CPU 合成读回。目录最多 256 个窗口，每 family 最多 64 个输入目标、16 个可见 surface；最近 64 条映射只保存元数据。画布每轴最多 16384 像素、BGRA 最多 256 MiB。
+- 窗口、网络命令与捕获正常通过事件唤醒原生线程。遇到不完整窗口观察时，每 10 ms 重试、总计最多一秒；期间释放输入并拒绝新的注入，仍允许释放操作。持续失败会报告 fault 并退休附件。超时用于握手、网络存活、受阻传输和恢复，不用于批处理输入。突然终止客户端时，host 最迟在 QUIC 的 30 秒存活期限后进入断连清理；正常 disconnect 主动关闭连接。
 
-本阶段尚不提供音频、IME、UAC/安全桌面、APP 家族发现、完整桌面切换、带宽自适应或部署服务。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。
+本阶段尚不提供音频、IME、UAC/安全桌面、跨进程 APP 归属、完整桌面切换、带宽自适应或部署服务。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
 
 ## 验收入口
 
@@ -88,9 +95,17 @@ cargo build -p anyremote-windows-host -p anyremote-debug-client --locked
 
 ```powershell
 ./Test-RemoteDebug.ps1 -BinaryDirectory C:/AnyRemoteLab/remote-debug/run-new -EvidenceDirectory C:/AnyRemoteLab/remote-debug/run-new/evidence
+
+# 动态菜单、模态框、独立顶层窗口与 APP 生命周期。
+./Test-RemoteWindowFamily.ps1 -BinaryDirectory C:/AnyRemoteLab/window-family/run-new -EvidenceDirectory C:/AnyRemoteLab/window-family/run-new/evidence
+
+# 额外以自有 viewer WndProc 点击建立焦点，验证关闭弹层后的自动恢复。
+./Test-RemoteWindowFamily.ps1 -BinaryDirectory C:/AnyRemoteLab/window-family/run-ui -EvidenceDirectory C:/AnyRemoteLab/window-family/run-ui/evidence -ViewerFocus
 ```
 
 证据目录必须不存在。脚本以 `--stdio` 启动客户端并生成本轮独立身份，检查原生 F24 DOWN/UP、QUIC 画面和真实显示像素、物理坐标、奇数尺寸变更、持键断连与重连、客户端突然退出、源关闭和进程清理。还会校验进程身份后向视频子窗口投递鼠标消息，覆盖首次聚焦点击、标题栏悬停后点击及画面外松开；这证明 WndProc 到远端输入路径，真实系统鼠标点击另行验收，不能把两者混为同一项证据。使用软件编解码路径。`--fixture` 限定实验 VM，不关闭任何外部窗口；手动调试时 client 可传 `--no-activate`，避免同桌面验收抢走源窗口前台。
+
+fixture 初始两个窗口共享显式进程授权，各自保留 F24 黑白像素区域。F8 打开原生菜单，F9 打开禁用 owner 的模态窗口，F10 新建独立顶层窗口，F11 只关闭当前窗口，Esc 关闭模态窗口。其独立 UI 线程运行原生菜单循环，host 输入线程可继续处理网络命令；日志记录原生输入、绘制和窗口/菜单生命周期。窗口家族脚本检查菜单真实选项、模态客户区精确点击与实际显示像素，以及关闭原窗口后兄弟窗口存活、最后窗口触发 `AppClosed`。`-ViewerFocus` 不在弹层关闭后调用 Focus/Inputreset，而检查清理映射上界、实际呈现、新 epoch 与 ACK 的恢复顺序。
 
 ## 验证记录（2026-10-13）
 
@@ -160,3 +175,35 @@ CapturePicker DLL 版本为 `10.0.26100.9278`（文件的显示版本字符串�
 检查受支持 Windows 稳定版本上的表现，并验证关闭事件与服务清理的真实顺序。
 在得到证据前，`Capture::is_closed()` 不视为服务清理屏障；若需要系统组件
 卡住时仍保持 host 响应，则另行设计捕获进程的故障隔离与回收边界。
+
+### 窗口家族实现与验收（同日）
+
+本轮增加公开的原生 discovery 与显式输入 scope；APP 目录及授权仍保留在 host
+私有 `family::Catalog`。root、owned 弹层和原生菜单共享一个 attachment、GPU
+合成视频流及键鼠所有权；独立顶层窗口使用同一 APP 身份、通过列表选择切换。
+`--window` 不因为同 PID 接纳独立窗口，`--app-window` 明确保留进程生命周期授权。
+
+窗口家族 VM `run-05` 完成 9 项检查，两端退出码均为 0：原生菜单及实际菜单项
+点击、同 attachment 的模态显示和客户区 `(60,60)` 输入、F24 解码/实际呈现像素、
+Esc 恢复 owner、F10 独立窗口、原窗口关闭后兄弟存活，以及最后窗口的 `AppClosed`。
+旧远程回归 `run-06` 的 15 项检查通过；独立 input-scope `run-03` 的范围、释放与
+隔离恢复检查通过，鼠标 DOWN/UP 各 4 次，最终所有权归零。
+
+最终 Windows workspace 全 target 测试、文档示例、严格 Clippy/rustdoc、Rust 1.88
+检查通过；client 为 41 项单测与 2 项集成测试，host 为 16 项，session 为 25 项。
+Linux client 为 40 项单测与 2 项集成测试、session 为 25 项，workspace 严格 Clippy
+通过。控制库与 input 的联合打包及解包后的独立构建通过。
+
+自动恢复屏障要求 `InputState.resume_after_mapping` 仅在清理 Complete
+时提供；host 请求新关键帧，focused viewer 必须实际呈现超过上界的 enabled
+foreground surface 才发送 reset，随后继续等待 ACK 与映射。最终 `run-07` 的
+`-ViewerFocus` 原生 WndProc 场景共 12 项检查通过，两端退出码 0；菜单与模态框
+关闭后均验证超过清理上界的实际呈现，再自动 reset，无显式 Focus/Inputreset。
+本轮完整日志保存在忽略目录 `artifacts/window-family-20261013/`。
+同一最终二进制的 `run-08` 再次通过原有 15 项回归；强杀客户端的退出码为 -1，
+其余进程正常退出，断连持键释放与重新连接通过。
+本轮八个实验任务已移除，确认没有本轮测试进程残留；日志与失败轮次均保留。
+
+上述验收使用专属 VM、自有窗口、显式软件路径。WndProc 消息投递与远端原生
+输入回执不冒充本机物理鼠标覆盖。原先记录的 CaptureService 关闭死锁仍未修复，
+成功运行不改变该结论；没有重启系统服务或放宽输入安全检查。

@@ -252,6 +252,7 @@ fn check_state(state: &Observation) -> Result<(), Error> {
 pub struct WindowTracker {
     shared: Arc<Shared>,
     observer: Option<Observer>,
+    discovered: Mutex<HashMap<usize, TrackedWindow>>,
 }
 
 impl WindowTracker {
@@ -306,6 +307,7 @@ impl WindowTracker {
         Ok(Self {
             shared,
             observer: Some(observer),
+            discovered: Mutex::new(HashMap::new()),
         })
     }
 
@@ -313,6 +315,18 @@ impl WindowTracker {
     /// A private window property is required; access denial is never downgraded.
     pub fn track(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
         Self::track_shared(&self.shared, hwnd)
+    }
+
+    /// Enumerate top-level windows on the original desktop, without APP filtering.
+    ///
+    /// Successful entries retain the same strong identities as [`Self::track`].
+    /// The tracker keeps discovered leases until a later enumeration removes them
+    /// or the tracker is dropped. Per-window access and observation failures are
+    /// returned in `unavailable`; they never become weaker control identities.
+    /// Call once initially, then after the existing revision/event notification.
+    pub fn discover(&self) -> Result<crate::DesktopSnapshot, Error> {
+        let mut retained = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
+        crate::discovery::discover(self, &self.shared, &mut retained)
     }
 
     fn track_shared(shared: &Arc<Shared>, hwnd: HWND) -> Result<TrackedWindow, Error> {
@@ -492,6 +506,33 @@ impl Drop for WindowTracker {
 pub struct TrackedWindow(Arc<Lease>);
 
 impl TrackedWindow {
+    pub(crate) fn same_tracker(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.shared, &other.0.shared)
+    }
+
+    pub(crate) fn validate_cleanup_identity(&self) -> Result<(), Error> {
+        // Unlike cancellation of an ended original target, authorizing the
+        // currently observed capture HWND requires a still-live strong identity.
+        self.0.validate_native(true)
+    }
+
+    // Cleanup may outlive the observer, but never the original native identity.
+    pub(crate) fn capture_for_cleanup(&self) -> Result<Option<HWND>, Error> {
+        if self.0.original_ended() {
+            return Ok(None);
+        }
+        self.0.validate_native(true)?;
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Identity-validated original thread and correctly sized output.
+        unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
+            .map_err(|e| Error::native("read scoped capture for cleanup", e))?;
+        self.0.validate_native(true)?;
+        Ok((!info.hwndCapture.0.is_null()).then_some(info.hwndCapture))
+    }
+
     // Short-lived owner-family members use the same strong lifetime registry.
     pub(crate) fn track_related(&self, hwnd: HWND) -> Result<Self, Error> {
         self.validate()?;
@@ -940,13 +981,20 @@ mod tests {
     }
 
     #[test]
-    fn pointer_capture_wakes_without_expiring_the_gesture_geometry() {
+    fn capture_and_menu_hints_wake_without_expiring_the_gesture_geometry() {
         let (mut state, first, second) = observation();
-        for event in [EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND] {
+        for event in [
+            EVENT_SYSTEM_CAPTURESTART,
+            EVENT_SYSTEM_CAPTUREEND,
+            EVENT_SYSTEM_MENUSTART,
+            EVENT_SYSTEM_MENUEND,
+            EVENT_SYSTEM_MENUPOPUPSTART,
+            EVENT_SYSTEM_MENUPOPUPEND,
+        ] {
             let (target, global) = crate::watch::event_scope(event, 10, OBJID_WINDOW.0, 0).unwrap();
             state.observe(target, global);
         }
-        assert_eq!(state.revision, 3);
+        assert_eq!(state.revision, 7);
         assert_eq!(first.load(Ordering::Acquire), 1);
         assert_eq!(second.load(Ordering::Acquire), 1);
 
@@ -957,6 +1005,10 @@ mod tests {
             EVENT_OBJECT_STATECHANGE,
             EVENT_OBJECT_HIDE,
             EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_PARENTCHANGE,
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
         ] {
             let (target, global) = crate::watch::event_scope(event, 10, OBJID_WINDOW.0, 0).unwrap();
             state.observe(target, global);
@@ -987,6 +1039,35 @@ mod tests {
             Err(Error::StaleTarget)
         ));
         assert!(check_identity(&AtomicBool::new(false), true).is_ok());
+    }
+
+    #[test]
+    fn ended_origin_cleanup_does_not_authorize_a_reused_capture_handle() {
+        let tracker = WindowTracker::new().unwrap();
+        // A signaled waitable handle deterministically models an exited process.
+        // No window is created or touched: both identity paths stop at the wait.
+        // SAFETY: This test owns the unnamed kernel event until Lease drop.
+        let ended = OwnedHandle(unsafe { CreateEventW(None, true, true, None) }.unwrap());
+        let target = TrackedWindow(Arc::new(Lease {
+            shared: tracker.shared.clone(),
+            hwnd: 1,
+            pid: 1,
+            thread_id: 1,
+            process: ended,
+            id: WindowId(1),
+            cookie: 1,
+            property: vec![0],
+            retired: AtomicBool::new(false),
+            events: Arc::new(AtomicU64::new(1)),
+            geometry: Mutex::new(None),
+        }));
+        drop(tracker);
+        assert!(target.cancel_capture().is_ok());
+        assert!(target.capture_for_cleanup().unwrap().is_none());
+        assert!(matches!(
+            target.validate_cleanup_identity(),
+            Err(Error::StaleTarget)
+        ));
     }
 
     fn snapshot() -> WindowSnapshot {

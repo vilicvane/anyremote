@@ -12,6 +12,8 @@ pub enum Error {
     InvalidTarget(&'static str),
     /// The observer can no longer guarantee continuity; create a new tracker.
     ObservationLost,
+    /// Desktop enumeration exceeded the bounded 4096-window discovery capacity.
+    DiscoveryLimit,
     /// A relevant event arrived while taking the snapshot; take a fresh one.
     StateChanged,
     /// The calling thread is not on the original active, unlocked input desktop.
@@ -72,6 +74,7 @@ impl fmt::Display for Error {
             Self::StaleTarget => f.write_str("window lifetime has ended"),
             Self::InvalidTarget(reason) => write!(f, "invalid window: {reason}"),
             Self::ObservationLost => f.write_str("window observation continuity was lost"),
+            Self::DiscoveryLimit => f.write_str("desktop window discovery capacity exceeded"),
             Self::StateChanged => f.write_str("window changed during observation"),
             Self::WrongDesktop => f.write_str("original input desktop is not active and unlocked"),
             Self::ControllerBusy => f.write_str("desktop input controller already exists"),

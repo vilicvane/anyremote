@@ -1,0 +1,266 @@
+//! Bounded desktop enumeration, backed by the tracker's existing lifetime registry.
+
+use crate::{Error, TrackedWindow, WindowSnapshot, WindowTracker, window::Shared};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+use windows::{
+    Win32::{
+        Foundation::{GetLastError, HWND, LPARAM, SetLastError, WIN32_ERROR},
+        System::StationsAndDesktops::{EnumDesktopWindows, HDESK},
+        UI::WindowsAndMessaging::*,
+    },
+    core::BOOL,
+};
+
+const LIMIT: usize = 4096;
+
+/// One best-effort desktop observation, not an atomic native transaction.
+pub struct DesktopSnapshot {
+    /// Revision sampled before enumeration. Waiting after this value cannot
+    /// swallow notifications that arrived while reading the desktop.
+    pub revision: u64,
+    /// Successfully tracked windows, ordered from highest to lowest in native z-order.
+    pub windows: Vec<DiscoveredWindow>,
+    /// Enumerated windows which could not be strongly tracked or read.
+    pub unavailable: Vec<UnavailableWindow>,
+}
+
+/// Native facts about one top-level window. None determines APP membership.
+pub struct DiscoveredWindow {
+    /// The same strong lifetime returned by `WindowTracker::track`.
+    pub target: TrackedWindow,
+    /// Geometry, owner HWND, PID/TID, visibility and interaction state.
+    pub snapshot: WindowSnapshot,
+    /// Native `GA_ROOT` handle. Relationship handles are observations, not tokens.
+    pub root: HWND,
+    /// Native `GA_ROOTOWNER` handle; resolve it against strong discovered entries
+    /// before authorizing another window. PID equality is not authorization.
+    pub root_owner: HWND,
+    /// Native standard style bits.
+    pub style: WINDOW_STYLE,
+    /// Native extended style bits, including tool-window/topmost/no-activate flags.
+    pub extended_style: WINDOW_EX_STYLE,
+    /// Native class name, read without calling application window procedures.
+    pub class_name: String,
+    /// Position in the observed desktop z-order, including unavailable entries.
+    pub z_order: u32,
+}
+
+/// An explicit gap in desktop discovery, never a usable input/capture target.
+#[derive(Debug)]
+pub struct UnavailableWindow {
+    /// Handle observed during enumeration; it may already have been destroyed.
+    pub hwnd: HWND,
+    /// Position in the observed desktop z-order.
+    pub z_order: u32,
+    /// Original access, identity or concurrent-observation failure.
+    pub error: Error,
+}
+
+struct Enumeration {
+    windows: Vec<HWND>,
+    overflow: bool,
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, parameter: LPARAM) -> BOOL {
+    // SAFETY: EnumDesktopWindows synchronously borrows this Enumeration.
+    let enumeration = unsafe { &mut *(parameter.0 as *mut Enumeration) };
+    if enumeration.windows.len() == LIMIT {
+        enumeration.overflow = true;
+        return BOOL(0);
+    }
+    enumeration.windows.push(hwnd);
+    BOOL(1)
+}
+
+fn enumerate(desktop: HDESK) -> Result<Vec<HWND>, Error> {
+    let mut enumeration = Enumeration {
+        windows: Vec::new(),
+        overflow: false,
+    };
+    // SAFETY: Callback state stays live for the synchronous native call.
+    let result = unsafe {
+        SetLastError(WIN32_ERROR(0));
+        EnumDesktopWindows(
+            Some(desktop),
+            Some(collect),
+            LPARAM((&mut enumeration as *mut Enumeration) as isize),
+        )
+    };
+    if enumeration.overflow {
+        return Err(Error::DiscoveryLimit);
+    }
+    // A valid empty desktop reports FALSE without setting an error on current
+    // Windows. Clearing last-error above distinguishes this from access failure.
+    if enumeration.windows.is_empty() && result.as_ref().is_err_and(|error| error.code().0 == 0) {
+        return Ok(Vec::new());
+    }
+    result.map_err(|error| Error::native("enumerate discovered desktop", error))?;
+    Ok(enumeration.windows)
+}
+
+// EnumDesktopWindows does not document ordering. Read the actual sibling chain,
+// bounded by the enumerated set, and reject a cycle/change instead of guessing.
+fn ordered(windows: Vec<HWND>) -> Result<Vec<HWND>, Error> {
+    let Some(first) = windows.first() else {
+        return Ok(windows);
+    };
+    let members: HashSet<_> = windows.iter().map(|hwnd| hwnd.0 as usize).collect();
+    // SAFETY: This queries a handle from the original desktop without activating it.
+    let first = unsafe { GetWindow(*first, GW_HWNDFIRST) }.map_err(|_| Error::StateChanged)?;
+    order_chain(first.0 as usize, &members, |hwnd| {
+        // SAFETY: GetWindow supports stale handles; inconsistent results are rejected.
+        unsafe { GetWindow(HWND(hwnd as *mut _), GW_HWNDNEXT) }
+            .ok()
+            .map(|h| h.0 as usize)
+    })
+    .map(|order| order.into_iter().map(|hwnd| HWND(hwnd as *mut _)).collect())
+}
+
+fn order_chain(
+    first: usize,
+    members: &HashSet<usize>,
+    mut next: impl FnMut(usize) -> Option<usize>,
+) -> Result<Vec<usize>, Error> {
+    let mut ordered = Vec::with_capacity(members.len());
+    let mut seen = HashSet::with_capacity(members.len());
+    let mut current = Some(first);
+    while let Some(hwnd) = current {
+        if !members.contains(&hwnd) || !seen.insert(hwnd) {
+            return Err(Error::StateChanged);
+        }
+        ordered.push(hwnd);
+        current = next(hwnd);
+    }
+    if ordered.len() != members.len() {
+        return Err(Error::StateChanged);
+    }
+    Ok(ordered)
+}
+
+pub(crate) fn discover(
+    tracker: &WindowTracker,
+    shared: &Arc<Shared>,
+    retained: &mut HashMap<usize, TrackedWindow>,
+) -> Result<DesktopSnapshot, Error> {
+    shared.check()?;
+    let revision = tracker.revision();
+    let handles = match ordered(enumerate(shared.desktop.0)?) {
+        Ok(handles) => handles,
+        Err(error) => {
+            // Guarantee a retry wake even when a reorder event has not arrived yet.
+            shared.observe(0, false);
+            return Err(error);
+        }
+    };
+    let present: HashSet<_> = handles.iter().map(|hwnd| hwnd.0 as usize).collect();
+    retained.retain(|hwnd, _| present.contains(hwnd));
+    let mut result = DesktopSnapshot {
+        revision,
+        windows: Vec::new(),
+        unavailable: Vec::new(),
+    };
+    for (index, hwnd) in handles.into_iter().enumerate() {
+        let z_order = index as u32;
+        let entry = (|| {
+            let target = tracker.track(hwnd)?;
+            retained.insert(hwnd.0 as usize, target.clone());
+            read(target, z_order)
+        })();
+        match entry {
+            Ok(window) => result.windows.push(window),
+            Err(error) => result.unavailable.push(UnavailableWindow {
+                hwnd,
+                z_order,
+                error,
+            }),
+        }
+    }
+    shared.check()?;
+    Ok(result)
+}
+
+fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32, Error> {
+    // SAFETY: Style queries do not call user code; zero can be a valid bitset.
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let value = GetWindowLongPtrW(hwnd, index);
+        if value == 0 && GetLastError().0 != 0 {
+            return Err(Error::native(
+                "read discovered window style",
+                windows::core::Error::from_thread(),
+            ));
+        }
+        Ok(value as u32)
+    }
+}
+
+fn read(target: TrackedWindow, z_order: u32) -> Result<DiscoveredWindow, Error> {
+    let before = target.snapshot()?;
+    let hwnd = target.hwnd();
+    let mut class = [0u16; 256];
+    // SAFETY: The class buffer is valid. Ancestor/class queries do not send messages.
+    let (root, root_owner, length) = unsafe {
+        (
+            GetAncestor(hwnd, GA_ROOT),
+            GetAncestor(hwnd, GA_ROOTOWNER),
+            GetClassNameW(hwnd, &mut class),
+        )
+    };
+    if root.0.is_null() || root_owner.0.is_null() || length == 0 {
+        target.validate()?;
+        return Err(Error::native(
+            "read discovered window metadata",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    let style = WINDOW_STYLE(style(hwnd, GWL_STYLE)?);
+    let extended_style = WINDOW_EX_STYLE(self::style(hwnd, GWL_EXSTYLE)?);
+    let snapshot = target.snapshot()?;
+    if before.input_revision != snapshot.input_revision || before.owner != snapshot.owner {
+        return Err(Error::StateChanged);
+    }
+    Ok(DiscoveredWindow {
+        target,
+        snapshot,
+        root,
+        root_owner,
+        style,
+        extended_style,
+        class_name: String::from_utf16_lossy(&class[..length as usize]),
+        z_order,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_z_order_is_bounded_and_never_silently_partial() {
+        let members = HashSet::from([1, 2, 3]);
+        assert_eq!(
+            order_chain(3, &members, |h| match h {
+                3 => Some(1),
+                1 => Some(2),
+                _ => None,
+            })
+            .unwrap(),
+            [3, 1, 2]
+        );
+        assert!(matches!(
+            order_chain(1, &members, |_| Some(1)),
+            Err(Error::StateChanged)
+        ));
+        assert!(matches!(
+            order_chain(1, &members, |_| None),
+            Err(Error::StateChanged)
+        ));
+        assert!(matches!(
+            order_chain(1, &members, |_| Some(4)),
+            Err(Error::StateChanged)
+        ));
+    }
+}

@@ -142,13 +142,9 @@ impl Client {
                     self.viewer.clear_surface();
                 }
                 Effect::SelectWindow(window) => self.viewer.select_window(window),
-                Effect::WindowsChanged => self.viewer.set_windows(
-                    self.core
-                        .windows
-                        .iter()
-                        .map(|w| (w.window_id, w.title.clone()))
-                        .collect(),
-                ),
+                Effect::WindowsChanged => self
+                    .viewer
+                    .set_windows(crate::window_catalog::rows(&self.core.windows)),
                 Effect::Log(value) => emit(value)?,
             }
         }
@@ -192,7 +188,7 @@ impl Client {
         self.core.attached()?;
         let header = self.video.header().context("no displayed frame mapping")?;
         ensure!(
-            in_client(point, header.size, &header.geometry),
+            in_client(point, header.size, &header.surfaces),
             "click outside remote client area"
         );
         self.core
@@ -232,7 +228,7 @@ impl Client {
             "displayed frame belongs to another attachment"
         );
         ensure!(
-            release || in_client(point, header.size, &header.geometry),
+            release || in_client(point, header.size, &header.surfaces),
             "point outside remote client area"
         );
         Ok(header.mapping_id)
@@ -294,7 +290,7 @@ impl Client {
                 emit(
                     json!({"event":"state","id":id,"connected":self.core.connected(),"attachment":self.core.attachment,
                     "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.window),
-                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"frame":self.video.header(),
+                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"frame":self.video.header(),"windows":self.core.windows,
                     "queued":queue.len(),"dropped":queue.dropped(),"pending":self.core.pending_count(),"focused":self.core.input.focused()}),
                 )?;
                 drop(queue);
@@ -478,7 +474,7 @@ impl Client {
         let point = image_point(local, self.viewer.size()?, header.size);
         let release = matches!(event, viewer::Event::Button(_, _, false));
         // Captured caption/shadow is display-only; an owned UP may be outside.
-        if !release && point.is_none_or(|p| !in_client(p, header.size, &header.geometry)) {
+        if !release && point.is_none_or(|p| !in_client(p, header.size, &header.surfaces)) {
             return Ok(());
         }
         let point = point.unwrap_or([0, 0]);
@@ -522,10 +518,12 @@ impl Client {
         self.pointer(0, pointer)
     }
     fn flush_pointer(&mut self) -> Result<()> {
+        self.core
+            .resume_input(self.video.header(), Instant::now())?;
         let effects = self.core.input.poll(
             self.video.header(),
             self.core.foreground(),
-            self.core.input_revision(),
+            &self.core.windows,
             Instant::now(),
         )?;
         for effect in effects {

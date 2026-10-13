@@ -8,7 +8,7 @@
 | `anyremote-windows-video` | H.264 编解码、GPU/显式软件路径、帧时间与序列、流换代、关键帧恢复、取消/期限、独立 alpha | 网络序列化/可靠性、码率自适应、帧调度、窗口身份绑定、显示与音画同步 |
 | `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限和 UAC 路由 |
 | `anyremote-input` | 原始键盘消息解析、发送/接收批次与 epoch、部分注入计数、键盘/鼠标所有权和失败释放保留 | 有序传输、连接身份、OS 注入、坐标映射、权限及 IME |
-| `anyremote-windows-control` | 强窗口生命周期、事件观测、物理几何与版本、桌面内串行键鼠控制、联合 reset 与失败清理保留 | 窗口发现/APP 家族策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
+| `anyremote-windows-control` | 强窗口生命周期、事件观测与桌面发现事实、物理几何与版本、显式窗口 scope 内的串行键鼠控制、联合 reset 与失败清理保留 | APP 家族归属/授权策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
 | `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-windows-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
 | `anyremote-tmux` | Linux 上的 tmux Control Mode、pane 输入输出与状态快照、tmux PTY 附着、明确 detach/reap | 认证、网络、控制端租约、终端渲染与完整状态恢复、布局与会话结束策略 |
@@ -23,7 +23,7 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 `anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。
 
-应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `ActiveAttachment` 管理原生输入清理，`WindowStream` 管理捕获绑定和视频发送状态，独立有界线程持有编码器。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
+应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理原生输入清理，`WindowStream` 管理多表面捕获绑定、私有 GPU 合成与视频发送，独立有界线程持有编码器。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
 
 ## 公共 API 约定
 
@@ -45,11 +45,13 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 
 每次编解码只接收一帧并返回对应结果，以可变借用形成背压，无隐藏帧队列。异步原生事件单槽等待支持取消和期限；同步 COM/GPU 调用无法强制中断，期限不冒充驱动调用的硬上限。硬件编码器初始化失败会明确返回；软件路径由调用方显式选择。D3D11 解码输出证明 GPU surface 路径，不单凭它声称实际硬件解码。
 
-颜色为 BT.709 limited NV12/H.264 4:2:0，奇数可见尺寸通过边缘填充编码并在解码后裁剪。透明度在 GPU 上判断是否全不透明；否则传独立、完整、未压缩的 R8 plane，并恢复预乘 alpha。当前未做稀疏 alpha 分块或压缩，高分辨率透明内容会产生明显额外带宽。窗口/交换链/APP 与桌面合成属于应用层，验收入口在 [Video Demo](../demos/video/README.md)。
+颜色为 BT.709 limited NV12/H.264 4:2:0，奇数可见尺寸通过边缘填充编码并在解码后裁剪。透明度在 GPU 上判断是否全不透明；否则视频库返回独立、完整的原始 R8 plane，并恢复预乘 alpha。内部会话层在线上选择 LZ4 或原始数据；公共视频库不绑定线协议，当前没有稀疏 alpha 分块。窗口/交换链/APP 与桌面合成属于应用层，独立视频验收入口在 [Video Demo](../demos/video/README.md)。
 
 ## 其他预研模块的边界
 
 窗口观测和 Windows 输入放在同一个 `anyremote-windows-control`：两者共享 `TrackedWindow`，避免各包分别保存 HWND 生命周期、DPI 和目标资格。它依赖 `anyremote-input` 的接收状态机，不复制键盘所有权。捕获继续独立，只由应用将其源和帧关联到同一窗口身份；编解码、传输仍不进入控制包。
+
+公开的 `WindowTracker::discover` 返回有界桌面观察、原生 owner/root/z-order/style 事实及无法读取的条目，不决定 APP 归属。`InputController::set_targets` 接收同一 tracker 的显式强窗口身份；增加成员保留 epoch，删除成员先联合释放并使其失同步，失败时保留原 scope 和未释放的输入。一个 family 共用原有接收器与按钮所有权，不按表面另建控制器。host 的 `--window` 只授权指定 root 及同进程 owner/menu 后代；`--app-window` 额外保留进程生命周期授权其独立顶层窗口。这是内部应用策略，不把 PID 等同通用 APP，也不扩展为跨进程家族。
 
 需要协调的状态有三个不同层次：窗口 `WindowId` 防止句柄复用；位置/布局/输入版本判断当前几何是否可用；连接内部的键盘 epoch 与批次号管理远端持键，鼠标也携带同一 epoch。它们不能互相替代。普通平移不改变布局版本，已投递的原生事件仍使旧输入几何失效；新 reset 会联合清理键盘和鼠标。输入控制器每个进程/桌面仅允许一个，失败 UP 保留，Drop 后未清理完的状态转入隔离记录并阻止接管。具体线程、事件交错和原生注入限制见包 README。
 
@@ -58,11 +60,13 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 | 音频编码与呈现 | Opus 适配、音频播放，按时钟/缓冲状态划分 | D3D11 图像/转换和 H.264 已抽取；视频窗口、交换链与 APP/桌面合成仍在应用层 |
 | TSF 输入法 | 通用上下文/事务模型、Windows TIP 与安装宿主分开 | COM 注册、DLL 生命周期、跨权限 broker 和客户端事务仍混在实验 crate 中 |
 | 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 驱动、签名和安装器不是普通应用层 rlib，仍有已记录的 RDP 接管限制 |
-| 窗口发现/弹层归属 | 基于已有观测 token 的应用层窗口家族与 APP/桌面视图控制 | owner/PID 不是通用 APP 边界；尚未把产品归属策略固定到基础包 |
+| 更广泛的 APP/桌面归属 | 基于公开 discovery token 扩展应用层策略 | 当前 host 已实现显式 root/进程授权的同进程窗口家族；跨进程 APP、完整桌面及启动器策略不固定到基础包 |
 | QUIC | 复用 Quinn，应用层只抽象所需通道语义 | 预研同步适配器自带全局 runtime、固定 ALPN、证书名和每 APP 连接约定，不直接作为公共 API |
 | 文件/剪贴板与协议 | 消息模型、文件接收状态机和 Windows 剪贴板适配分开 | 预研代码含固定实验限额、同步应答和磁盘 staging 策略，需要结合正式数据通道设计 |
 
 这些是后续抽取边界，不是已实现的占位 crate。预研仍可运行和查阅，未把它的旧协议作为正式版兼容负担。基础库应被独立示例或应用实际调用后，再按依赖顺序继续拆分。
+
+host 当前以一个 attachment 合成 root 与关联弹层，再交给现有视频库编码；每帧携带按 z-order 排列的 surface 身份与几何，合成没有 CPU 读回。应用限额为目录 256 个窗口、family 64 个输入目标、16 个可见 surface、64 条只含元数据的历史映射；画布每轴最多 16384 像素、BGRA 最多 256 MiB。它们属于 host/内部协议，不是公共图形库的能力限额。
 
 ## 验证入口
 
@@ -116,3 +120,13 @@ WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动
 - `ANYREMOTE-LAB` 显式软件链路完成 8 次 F24 输入→源窗口 WGC→H.264→DXGI 显示→第二个 WGC 的九点实际像素验收，覆盖 `641×361` 到 `803×451` 的新边缘。源关闭、输入释放、测试任务移除、无测试进程残留均通过。迁移后的捕获自有帧测试也验证缩放、关闭与关闭后读回。
 - 本轮 VM 硬件编码没有通过：注册的 NVIDIA MFT 在激活时返回 `0x8000FFFF`，独立 synthetic 同样失败。AppSandbox 仍配置 RTX 5090 分区，guest 视频控制器枚举未列出 NVIDIA；这些证据不足以断言根因。本轮没有改变 VM 配置或现有服务，也没有静默降级。
 - 验收入口、详细结果及本机证据链接见 [Video Demo](../demos/video/README.md)，证据保存在忽略目录 `artifacts/windows-video-20261013/`。本轮未做真实 GPU reset 故障注入、网络拥塞、自适应码率、音画同步或完整产品客户端验收；透明内容目前使用完整未压缩 alpha plane。
+
+## 窗口家族与输入 scope 验证（2026-10-13）
+
+- 控制包新增公开 desktop discovery 事实与 `set_targets` 协同；host 私有 APP 目录、单 attachment 多 surface GPU 合成和逐 surface 输入映射已接入正式 QUIC 链路，没有新增公共合成或 APP 策略 crate。WARP 合成测试覆盖层序、预乘 alpha、裁剪、透明空隙、输出独立持有与限额。
+- 最终 Windows workspace 全 target 测试、文档示例、严格 Clippy/rustdoc、Rust 1.88 检查通过；Linux session/client 测试与 workspace 严格 Clippy 通过。控制库与 input 的联合打包及解包后的独立构建通过。
+- VM 窗口家族 `run-05` 的 9 项检查通过，两端退出码 0；旧远程回归 `run-06` 的 15 项通过。独立 input-scope `run-03` 验证范围切换、释放失败保留与隔离恢复，鼠标 DOWN/UP 各 4 次，结束所有权归零。
+- `Test-RemoteWindowFamily.ps1 -ViewerFocus` 的 `run-07` 共 12 项检查通过，包含菜单和模态框关闭后，先呈现超过清理映射上界的新画面、再自动建立新 epoch；两端正常退出。入口及详细记录见 [远程调试](remote-debug.md#窗口家族实现与验收同日)。
+- 最终二进制的 `run-08` 再次通过原有 15 项切换、断连和输入释放回归。
+
+这些成功结果不构成 Windows CaptureService 源关闭死锁的修复。故障仍可能阻塞原生 actor 与退出；保留原始转储和诊断，未重启服务或用延时规避来声称解决。

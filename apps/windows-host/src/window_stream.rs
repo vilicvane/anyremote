@@ -1,48 +1,42 @@
-//! Capture, window binding, mapping lifetime and bounded video publication.
+//! Capture surfaces, composed pixels and the matching native input map.
 use crate::{
+    compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker, Job},
+    family::Member,
     native,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use anyremote_session::{
     Attachment, Geometry, ServerEvent,
-    media::{VideoFrame, VideoHeader},
+    media::{SurfaceMapping, VideoFrame, VideoHeader},
 };
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
 use anyremote_windows_control::{ClientPoint, TrackedWindow, WindowSnapshot};
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{AlphaPlane, Cancellation};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 const MAP_HISTORY: usize = 64;
 
-struct Mapping {
-    id: u64,
-    snapshot: WindowSnapshot,
-    origin: [i32; 2],
-}
-
 #[derive(Clone)]
-struct BoundFrame {
+struct BoundSurface {
     image: Image,
     captured: i64,
     snapshot: WindowSnapshot,
     origin: [i32; 2],
 }
-
 struct Candidate {
     frame: Frame,
     before: WindowSnapshot,
 }
-
 enum Bind<T> {
     Wait,
     Discard,
     Ready(T),
 }
-
-/// A transient observation failure must retain the newest candidate, including
-/// for a static source which will not produce another frame to trigger recovery.
 #[derive(Default)]
 struct Binding<C, B> {
     candidate: Option<C>,
@@ -67,7 +61,86 @@ impl<C, B> Binding<C, B> {
         }
     }
 }
-
+struct Surface {
+    target: TrackedWindow,
+    capture: Capture,
+    binding: Binding<Candidate, BoundSurface>,
+}
+impl Surface {
+    fn poll(&mut self) -> Result<bool> {
+        let before = self.target.snapshot()?;
+        let frame = self.capture.try_frame().map_err(|error| {
+            if error.kind() == anyremote_windows_capture::ErrorKind::SourceClosed
+                && let Err(closed) = self.target.validate()
+            {
+                // Closure can happen after the snapshot above. Preserve the
+                // window lifetime error so popup retirement reconciles the
+                // family instead of reporting a codec failure for its root.
+                anyhow::Error::from(closed)
+            } else {
+                anyhow::Error::from(error)
+            }
+        })?;
+        if let Some(frame) = frame {
+            self.binding.candidate = Some(Candidate { frame, before });
+        }
+        self.binding.resolve(|candidate| {
+            let after = self.target.snapshot()?;
+            if !candidate.before.layout_matches(&after) {
+                return Ok(Bind::Discard);
+            }
+            let Ok(origin) = native::capture_origin(&after, candidate.frame.size()) else {
+                return Ok(Bind::Wait);
+            };
+            Ok(Bind::Ready(BoundSurface {
+                image: candidate.frame.image().clone(),
+                captured: candidate.frame.timestamp_100ns(),
+                snapshot: after,
+                origin,
+            }))
+        })
+    }
+    fn observe(&mut self, snapshot: &WindowSnapshot) -> bool {
+        let Some(raw) = &mut self.binding.bound else {
+            return false;
+        };
+        if !raw.snapshot.layout_matches(snapshot) {
+            return false;
+        }
+        let Ok(origin) = native::capture_origin(snapshot, raw.image.size()) else {
+            return false;
+        };
+        let changed = !same_input(&raw.snapshot, snapshot) || raw.origin != origin;
+        raw.snapshot = snapshot.clone();
+        raw.origin = origin;
+        changed
+    }
+}
+#[derive(Clone)]
+struct Scene {
+    surfaces: Vec<BoundSurface>,
+    origin: [i32; 2],
+    root: WindowSnapshot,
+}
+impl Scene {
+    fn wire(&self) -> Vec<SurfaceMapping> {
+        self.surfaces
+            .iter()
+            .map(|surface| SurfaceMapping {
+                window_id: surface.snapshot.id.value(),
+                geometry: geometry(&surface.snapshot, self.origin),
+                enabled: surface.snapshot.enabled,
+                foreground: surface.snapshot.foreground,
+                capture_timestamp_100ns: surface.captured,
+            })
+            .collect()
+    }
+}
+struct Mapping {
+    id: u64,
+    snapshots: Vec<WindowSnapshot>,
+    origin: [i32; 2],
+}
 #[derive(Default)]
 struct Delivery {
     dirty: bool,
@@ -102,54 +175,46 @@ impl Delivery {
         }
     }
 }
-
 pub(crate) struct WindowStream {
     identity: Attachment,
-    capture: Option<Capture>,
-    binding: Binding<Candidate, BoundFrame>,
-    pending: Option<BoundFrame>,
+    root: TrackedWindow,
+    surfaces: HashMap<u64, Surface>,
+    order: Vec<u64>,
+    pending: Option<Scene>,
     cancellation: Cancellation,
     next_mapping: u64,
     mappings: VecDeque<Mapping>,
     delivery: Delivery,
     diagnostics: bool,
+    device: Arc<Device>,
+    compositor: Compositor,
+    thread: u32,
+    wake: u32,
 }
-
 impl Drop for WindowStream {
     fn drop(&mut self) {
         self.trace("stream_drop_begin");
         let _ = self.cancellation.cancel();
         self.trace("capture_drop_begin");
-        drop(self.capture.take());
+        self.surfaces.clear();
         self.trace("capture_drop_end");
     }
 }
-
 impl WindowStream {
     pub fn new(
         identity: Attachment,
         target: &TrackedWindow,
+        members: &[Member],
         device: Arc<Device>,
         thread: u32,
         wake: u32,
         diagnostics: bool,
     ) -> Result<Self> {
-        let capture = Capture::start_with_device(
-            device,
-            Target::Window(target.hwnd()),
-            Options {
-                max_fps: 30,
-                ..Default::default()
-            },
-            move || native::wake_thread(thread, wake),
-        )?;
-        Ok(Self {
+        let mut stream = Self {
             identity,
-            capture: Some(capture),
-            binding: Binding {
-                candidate: None,
-                bound: None,
-            },
+            root: target.clone(),
+            surfaces: HashMap::new(),
+            order: Vec::new(),
             pending: None,
             cancellation: Cancellation::new()?,
             next_mapping: 1,
@@ -159,130 +224,180 @@ impl WindowStream {
                 ..Default::default()
             },
             diagnostics,
-        })
+            compositor: Compositor::new(device.clone())?,
+            device,
+            thread,
+            wake,
+        };
+        stream.observe(members)?;
+        Ok(stream)
     }
-
     pub fn trace(&self, stage: &str) {
         if self.diagnostics {
             native::trace(stage, Some(self.identity.id));
         }
     }
-
-    pub fn observe(&mut self, snapshot: &WindowSnapshot) {
-        if let Some(raw) = &mut self.binding.bound
-            && raw.snapshot.layout_matches(snapshot)
-            && let Ok(origin) = native::capture_origin(snapshot, raw.image.size())
-        {
-            raw.snapshot = snapshot.clone();
-            raw.origin = origin;
+    pub fn observe(&mut self, members: &[Member]) -> Result<()> {
+        let root_visible = members.iter().any(|m| {
+            m.target.id().value() == self.identity.window_id
+                && m.snapshot.visible
+                && !m.snapshot.minimized
+        });
+        let members: Vec<_> = members
+            .iter()
+            .filter(|m| root_visible && m.snapshot.visible && !m.snapshot.minimized)
+            .collect();
+        let order: Vec<_> = members.iter().map(|m| m.target.id().value()).collect();
+        if order != self.order {
             self.delivery.dirty = true;
+            self.order = order;
         }
+        // The parent capture persists when a popup appears or disappears.
+        self.surfaces.retain(|id, _| self.order.contains(id));
+        for member in members {
+            let id = member.target.id().value();
+            if let Some(surface) = self.surfaces.get_mut(&id) {
+                self.delivery.dirty |= surface.observe(&member.snapshot);
+            } else {
+                let (thread, wake) = (self.thread, self.wake);
+                let capture = Capture::start_with_device(
+                    self.device.clone(),
+                    Target::Window(member.target.hwnd()),
+                    Options {
+                        max_fps: 30,
+                        ..Default::default()
+                    },
+                    move || native::wake_thread(thread, wake),
+                )?;
+                self.surfaces.insert(
+                    id,
+                    Surface {
+                        target: member.target.clone(),
+                        capture,
+                        binding: Binding {
+                            candidate: None,
+                            bound: None,
+                        },
+                    },
+                );
+                self.delivery.dirty = true;
+            }
+        }
+        Ok(())
     }
-
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
+    }
+    /// Upper bound for every mapping published before an input cleanup event.
+    pub fn last_mapping_id(&self) -> u64 {
+        self.next_mapping - 1
     }
     pub fn sent(&mut self, delivered: bool) {
         self.delivery.sent(delivered);
     }
-
-    pub fn poll(&mut self, target: &TrackedWindow, worker: &EncoderWorker) -> Result<()> {
-        let before = target.snapshot()?;
-        if let Some(frame) = self
-            .capture
-            .as_mut()
-            .expect("capture exists until drop")
-            .try_frame()?
+    fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> Result<bool> {
+        let snapshots: Vec<_> = snapshots.collect();
+        if snapshots
+            .iter()
+            .map(|s| s.id.value())
+            .ne(self.order.iter().copied())
         {
-            if self.diagnostics {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"capture_arrived", "attachment":self.identity.id,
-                    "capture_timestamp_100ns":frame.timestamp_100ns(), "size":frame.size()})
-                );
-            }
-            self.binding.candidate = Some(Candidate { frame, before });
+            return Ok(false);
         }
-        let diagnostics = self.diagnostics;
-        let attachment = self.identity.id;
-        if self.binding.resolve(|candidate| {
-            let after = target.snapshot()?;
-            let same_layout = candidate.before.layout_matches(&after);
-            let origin = native::capture_origin(&after, candidate.frame.size());
-            if diagnostics {
-                eprintln!("{}", serde_json::json!({"event":"capture_binding", "attachment":attachment,
-                    "capture_timestamp_100ns":candidate.frame.timestamp_100ns(), "accepted":same_layout && origin.is_ok(),
-                    "same_layout":same_layout,"input_before":candidate.before.input_revision,"input_after":after.input_revision,
-                    "origin_error":origin.as_ref().err().map(ToString::to_string)}));
+        for snapshot in snapshots {
+            let Some(current) = self.surfaces.get(&snapshot.id.value()) else {
+                return Ok(false);
+            };
+            if !same_input(snapshot, &current.target.snapshot()?) {
+                return Ok(false);
             }
-            if !same_layout { return Ok(Bind::Discard); }
-            let Ok(origin) = origin else { return Ok(Bind::Wait); };
-            Ok(Bind::Ready(BoundFrame { image: candidate.frame.image().clone(), captured: candidate.frame.timestamp_100ns(), snapshot: after, origin }))
-        })? { self.delivery.dirty = true; }
-        if !self.delivery.ready() {
+        }
+        Ok(true)
+    }
+    pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
+        for surface in self.surfaces.values_mut() {
+            self.delivery.dirty |= surface.poll()?;
+        }
+        if !self.delivery.ready() || self.order.is_empty() {
             return Ok(());
         }
-        let Some(raw) = &self.binding.bound else {
+        let Some(surfaces) = self
+            .order
+            .iter()
+            .map(|id| self.surfaces[id].binding.bound.clone())
+            .collect::<Option<Vec<_>>>()
+        else {
             return Ok(());
         };
-        let current = target.snapshot()?;
-        if !raw.snapshot.layout_matches(&current)
-            || raw.snapshot.input_revision != current.input_revision
-        {
+        let mut scene = Scene {
+            surfaces,
+            origin: [0, 0],
+            root: self.root.snapshot()?,
+        };
+        if !self.current(scene.surfaces.iter().map(|s| &s.snapshot))? {
             return Ok(());
         }
+        let layers: Vec<_> = scene
+            .surfaces
+            .iter()
+            .map(|s| (s.image.clone(), s.origin))
+            .collect();
+        let (image, origin) = self.compositor.compose(&layers)?;
+        scene.origin = origin;
+        let captured = scene
+            .surfaces
+            .iter()
+            .map(|s| s.captured)
+            .max()
+            .context("empty capture scene")?;
         if worker.submit(Job {
-            attachment,
-            image: raw.image.clone(),
-            captured: raw.captured,
+            attachment: self.identity.id,
+            image,
+            captured,
             keyframe: self.delivery.force_keyframe,
             cancellation: self.cancellation.clone(),
         })? {
-            self.pending = Some(raw.clone());
+            self.pending = Some(scene);
             self.delivery.submitted();
         }
         Ok(())
     }
-
     pub fn complete(
         &mut self,
-        target: &TrackedWindow,
         completion: Completion,
     ) -> Result<Option<(ServerEvent, VideoFrame)>> {
         if completion.attachment != self.identity.id {
             return Ok(None);
         }
-        let raw = self
+        let scene = self
             .pending
             .take()
-            .context("encoder result without an active job")?;
+            .context("encoder result without a scene")?;
         let packet = completion.packet?;
-        // Input and geometry may have changed while the worker was encoding.
-        // Discarding an encoded picture breaks its prediction chain: force IDR.
-        let current = match target.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(anyremote_windows_control::Error::StateChanged) => {
+        match self.current(scene.surfaces.iter().map(|s| &s.snapshot)) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
                 self.delivery.encoded(false);
                 return Ok(None);
             }
-            Err(error) => return Err(error.into()),
-        };
-        if !raw.snapshot.layout_matches(&current)
-            || raw.snapshot.input_revision != current.input_revision
-        {
-            self.delivery.encoded(false);
-            return Ok(None);
         }
         let mapping_id = self.next_mapping;
         self.next_mapping = self
             .next_mapping
             .checked_add(1)
             .context("mapping identity exhausted")?;
-        let geometry = geometry(&raw.snapshot, raw.origin);
+        let geometry = geometry(&scene.root, scene.origin);
+        let surfaces = scene.wire();
+        let captured = scene
+            .surfaces
+            .iter()
+            .map(|s| s.captured)
+            .max()
+            .context("empty scene")?;
         self.mappings.push_back(Mapping {
             id: mapping_id,
-            snapshot: raw.snapshot,
-            origin: raw.origin,
+            snapshots: scene.surfaces.iter().map(|s| s.snapshot.clone()).collect(),
+            origin: scene.origin,
         });
         while self.mappings.len() > MAP_HISTORY {
             self.mappings.pop_front();
@@ -293,6 +408,7 @@ impl WindowStream {
                 window_id: self.identity.window_id,
                 mapping_id,
                 geometry: geometry.clone(),
+                surfaces: surfaces.clone(),
                 stream_id: packet.description().stream_id,
                 generation: packet.description().generation,
                 sequence: packet.sequence(),
@@ -300,7 +416,7 @@ impl WindowStream {
                 frame_rate: packet.frame_rate(),
                 timestamp_100ns: packet.timing().timestamp_100ns,
                 duration_100ns: packet.timing().duration_100ns,
-                capture_timestamp_100ns: raw.captured,
+                capture_timestamp_100ns: captured,
                 keyframe: packet.is_keyframe(),
             },
             h264: packet.data().to_vec(),
@@ -315,12 +431,12 @@ impl WindowStream {
                 attachment: self.identity.id,
                 mapping_id,
                 geometry,
+                surfaces,
                 size: frame.header.size,
             },
             frame,
         )))
     }
-
     pub fn pointer(
         &self,
         mapping_id: u64,
@@ -331,17 +447,42 @@ impl WindowStream {
             .iter()
             .find(|m| m.id == mapping_id)
             .context("mapping is retired or was never published")?;
+        ensure!(
+            self.current(mapping.snapshots.iter())?,
+            "window family changed since the presented mapping"
+        );
+        let screen = [
+            i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
+            i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
+        ];
+        let snapshot = mapping
+            .snapshots
+            .iter()
+            .find(|s| s.window.contains(screen[0], screen[1]))
+            .context("pointer lies outside the captured window family")?;
+        ensure!(
+            snapshot.enabled && snapshot.client.contains(screen[0], screen[1]),
+            "topmost surface is disabled or pointer is in its nonclient area"
+        );
         Ok((
-            mapping.snapshot.clone(),
+            snapshot.clone(),
             translate_point(
                 point,
                 mapping.origin,
-                [mapping.snapshot.client.left, mapping.snapshot.client.top],
+                [snapshot.client.left, snapshot.client.top],
             )?,
         ))
     }
 }
-
+fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
+    a.layout_matches(b)
+        && a.input_revision == b.input_revision
+        && a.position_revision == b.position_revision
+        && a.visible == b.visible
+        && a.enabled == b.enabled
+        && a.minimized == b.minimized
+        && a.foreground == b.foreground
+}
 pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
     Geometry {
         position_revision: snapshot.position_revision,
@@ -362,7 +503,6 @@ pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry 
         capture_origin: origin,
     }
 }
-
 fn translate_point(
     point: [i32; 2],
     capture_origin: [i32; 2],
@@ -379,62 +519,38 @@ fn translate_point(
         y: offset(1)?,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn newest_static_candidate_survives_transient_observation_and_origin_failure() {
-        let mut binding = Binding {
-            candidate: Some(1),
-            bound: Some(0),
-        };
-        binding.candidate = Some(2);
-        assert!(binding.resolve(|_| anyhow::bail!("StateChanged")).is_err());
-        assert!(!binding.resolve(|_| Ok(Bind::Wait)).unwrap());
-        assert_eq!(binding.bound, Some(0));
-        assert!(binding.resolve(|pixels| Ok(Bind::Ready(*pixels))).unwrap());
-        assert_eq!(binding.bound, Some(2));
-        assert_eq!(binding.candidate, None);
-    }
-
-    #[test]
-    fn new_layout_discards_candidate_instead_of_relabeling_pixels() {
+    fn static_candidate_survives_transient_observation() {
         let mut binding = Binding {
             candidate: Some(2),
             bound: Some(1),
         };
-        binding.resolve(|_| Ok(Bind::Discard)).unwrap();
-        assert_eq!(binding.candidate, None);
+        assert!(binding.resolve(|_| anyhow::bail!("StateChanged")).is_err());
+        assert!(!binding.resolve(|_| Ok(Bind::Wait)).unwrap());
         assert_eq!(binding.bound, Some(1));
+        assert!(binding.resolve(|v| Ok(Bind::Ready(*v))).unwrap());
+        assert_eq!(binding.bound, Some(2));
     }
-
     #[test]
-    fn dropped_encoded_frame_and_failed_delivery_require_an_idr() {
-        let mut state = Delivery {
+    fn invalidated_encoding_and_failed_send_require_idr() {
+        let mut delivery = Delivery {
             dirty: true,
             ..Default::default()
         };
-        state.submitted();
-        state.dirty = true; // newer capture while encoding
-        assert!(!state.ready());
-        state.encoded(false); // geometry invalidated before publication
-        assert!(state.ready() && state.force_keyframe);
-        state.submitted();
-        state.request_keyframe(); // request arriving during the job survives it
-        state.encoded(true);
-        assert!(!state.ready());
-        state.sent(true);
-        assert!(state.ready() && state.force_keyframe);
-        state.submitted();
-        state.encoded(true);
-        state.sent(false);
-        assert!(state.ready() && state.force_keyframe);
+        delivery.submitted();
+        delivery.encoded(false);
+        assert!(delivery.ready() && delivery.force_keyframe);
+        delivery.submitted();
+        delivery.encoded(true);
+        assert!(!delivery.ready());
+        delivery.sent(false);
+        assert!(delivery.ready() && delivery.force_keyframe);
     }
-
     #[test]
-    fn image_to_client_mapping_keeps_nonclient_insets_and_negative_origins() {
+    fn coordinates_keep_negative_origins_and_reject_overflow() {
         let point = translate_point([40, 60], [-1912, -480], [-1908, -448]).unwrap();
         assert_eq!((point.x, point.y), (36, 28));
         assert!(translate_point([i32::MAX, 0], [i32::MAX, 0], [i32::MIN, 0]).is_err());

@@ -1,16 +1,29 @@
-use anyhow::{Result, ensure};
-use std::{cell::RefCell, collections::HashMap};
+use anyhow::{Context, Result, ensure};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::mpsc,
+    thread::JoinHandle,
+};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::*,
         UI::{
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture, SetFocus},
             WindowsAndMessaging::*,
         },
     },
     core::w,
 };
+
+const SHUTDOWN: u32 = WM_APP + 40;
+const ACTION: u32 = WM_APP + 41;
+const MENU: usize = 1;
+const MODAL: usize = 2;
+const NEW_WINDOW: usize = 3;
+const TOGGLE: usize = 4;
+const MAX_WINDOWS: usize = 8;
 
 #[derive(Clone, Default)]
 struct State {
@@ -22,8 +35,14 @@ struct State {
     last: String,
     mouse: bool,
     white: bool,
+    owner: Option<usize>,
+    closing: bool,
 }
-thread_local! { static STATES: RefCell<HashMap<usize, State>> = RefCell::default(); }
+thread_local! {
+    static STATES: RefCell<HashMap<usize, State>> = RefCell::default();
+    static NEXT_WINDOW: Cell<u32> = const { Cell::new(0) };
+    static STOPPING: Cell<bool> = const { Cell::new(false) };
+}
 
 unsafe extern "system" fn procedure(
     hwnd: HWND,
@@ -31,8 +50,47 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == SHUTDOWN {
+        STOPPING.set(true);
+        // SAFETY: only this fixture thread's menu and recorded windows are touched.
+        unsafe {
+            let _ = EndMenu();
+            let windows = STATES.with_borrow(|states| states.keys().copied().collect::<Vec<_>>());
+            for handle in windows {
+                let window = HWND(handle as _);
+                if IsWindow(Some(window)).as_bool() {
+                    let _ = DestroyWindow(window);
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
+    if message == ACTION {
+        if let Err(error) = action(hwnd, wparam.0) {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"fixture_family","action":"error","hwnd":hwnd.0 as usize,"message":format!("{error:#}")})
+            );
+        }
+        return LRESULT(0);
+    }
+    if matches!(message, WM_ENTERMENULOOP | WM_EXITMENULOOP) {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"fixture_family","action":if message == WM_ENTERMENULOOP {"menu_enter"} else {"menu_exit"},"hwnd":hwnd.0 as usize})
+        );
+    }
     let lifecycle = matches!(message, WM_CLOSE | WM_DESTROY | WM_NCDESTROY);
     if lifecycle {
+        if message == WM_CLOSE {
+            STATES.with_borrow_mut(|states| {
+                if let Some(state) = states.get_mut(&(hwnd.0 as usize)) {
+                    state.closing = true;
+                }
+            });
+        }
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_micros())
@@ -109,6 +167,54 @@ unsafe extern "system" fn procedure(
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        let is_modal = STATES.with_borrow(|states| {
+            states
+                .get(&(hwnd.0 as usize))
+                .is_some_and(|state| state.owner.is_some())
+        });
+        let command =
+            if matches!(message, WM_KEYUP | WM_SYSKEYUP) && (lparam.0 as u64 & (1 << 30)) != 0 {
+                match wparam.0 {
+                    0x77 if !is_modal => Some(MENU),       // F8
+                    0x78 if !is_modal => Some(MODAL),      // F9
+                    0x79 if !is_modal => Some(NEW_WINDOW), // F10
+                    _ => None,
+                }
+            } else if message == WM_LBUTTONUP {
+                let x = i32::from(lparam.0 as u16 as i16);
+                let y = i32::from((lparam.0 >> 16) as u16 as i16);
+                if (190..214).contains(&y) && !is_modal {
+                    match x {
+                        34..=102 => Some(MENU),
+                        112..=180 => Some(MODAL),
+                        190..=258 => Some(NEW_WINDOW),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        // Queue after the actual UP so no held-key/button state crosses the native menu/modal boundary.
+        // SAFETY: posts only to the currently executing fixture window.
+        unsafe {
+            if let Some(command) = command {
+                let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(command), LPARAM(0));
+            }
+            if matches!(message, WM_KEYUP | WM_SYSKEYUP)
+                && (wparam.0 == 0x7a || (is_modal && wparam.0 == 0x1b))
+            {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if is_modal && message == WM_LBUTTONUP {
+                let x = i32::from(lparam.0 as u16 as i16);
+                let y = i32::from((lparam.0 >> 16) as u16 as i16);
+                if (34..130).contains(&x) && (190..214).contains(&y) {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
         return LRESULT(0);
     }
     if message == WM_CANCELMODE {
@@ -125,7 +231,9 @@ unsafe extern "system" fn procedure(
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        return LRESULT(0);
+        // SAFETY: DefWindowProc also cancels Windows' native menu tracking;
+        // the fixture's own drag display was cleared above.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     if message == WM_ERASEBKGND {
         return LRESULT(1);
@@ -211,6 +319,12 @@ unsafe extern "system" fn procedure(
                 let text: Vec<u16> = text.encode_utf16().collect();
                 let _ = TextOutW(dc, 34, y, &text);
             }
+            let actions = if state.owner.is_some() {
+                "Close (Esc)"
+            } else {
+                "Menu F8     Modal F9     New F10"
+            };
+            let _ = TextOutW(dc, 34, 194, &actions.encode_utf16().collect::<Vec<_>>());
             let _ = SelectObject(dc, previous_font);
             let _ = EndPaint(hwnd, &paint);
             eprintln!(
@@ -221,9 +335,30 @@ unsafe extern "system" fn procedure(
         return LRESULT(0);
     }
     if message == WM_NCDESTROY {
-        STATES.with_borrow_mut(|states| {
-            states.remove(&(hwnd.0 as usize));
-        });
+        let state = STATES.with_borrow_mut(|states| states.remove(&(hwnd.0 as usize)));
+        if let Some(state) = state {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"fixture_family","action":"destroyed","hwnd":hwnd.0 as usize,"owner":state.owner,"kind":if state.owner.is_some(){"modal"}else{"top_level"}})
+            );
+            if let Some(owner) = state.owner.filter(|owner| {
+                !STOPPING.get()
+                    && STATES
+                        .with_borrow(|states| states.get(owner).is_some_and(|state| !state.closing))
+            }) {
+                // SAFETY: this owner is still a live non-closing fixture on the current UI thread.
+                unsafe {
+                    let owner = HWND(owner as _);
+                    let _ = EnableWindow(owner, true);
+                    let _ = SetForegroundWindow(owner);
+                    let _ = SetFocus(Some(owner));
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"fixture_family","action":"owner_enabled","hwnd":owner,"enabled":true})
+                );
+            }
+        }
     }
     // SAFETY: unhandled native parameters are passed unchanged to Windows.
     let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
@@ -240,15 +375,183 @@ unsafe extern "system" fn procedure(
     result
 }
 
-pub(crate) struct Fixture {
-    windows: Vec<HWND>,
-}
-impl Fixture {
-    pub(crate) fn new() -> Result<Self> {
-        ensure!(
-            std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
-            "--fixture is restricted to the dedicated ANYREMOTE-LAB VM"
+fn create_window(owner: Option<HWND>, activate: bool) -> Result<HWND> {
+    ensure!(
+        STATES.with_borrow(|states| states.len()) < MAX_WINDOWS,
+        "fixture window limit reached"
+    );
+    let ordinal = NEXT_WINDOW.get() + 1;
+    NEXT_WINDOW.set(ordinal);
+    let title = if owner.is_some() {
+        format!("AnyRemote modal {ordinal}")
+    } else {
+        format!("AnyRemote source {ordinal}")
+    };
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let mut position = POINT {
+        x: 40 + ((ordinal - 1) % 3) as i32 * 360,
+        y: 80 + ((ordinal - 1) / 3) as i32 * 60,
+    };
+    // SAFETY: owner, if supplied, is a live fixture on this same UI thread.
+    unsafe {
+        if let Some(owner) = owner {
+            position = POINT { x: 24, y: 120 };
+            ensure!(
+                ClientToScreen(owner, &mut position).as_bool(),
+                "locate modal owner"
+            );
+        }
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("AnyRemoteHostFixture"),
+            windows::core::PCWSTR(title.as_ptr()),
+            if owner.is_some() {
+                WS_POPUP | WS_CAPTION | WS_SYSMENU
+            } else {
+                WS_OVERLAPPEDWINDOW
+            },
+            position.x,
+            position.y,
+            340,
+            280,
+            owner,
+            None,
+            Some(HINSTANCE::default()),
+            None,
+        )?;
+        STATES.with_borrow_mut(|states| {
+            states.insert(
+                hwnd.0 as usize,
+                State {
+                    owner: owner.map(|owner| owner.0 as usize),
+                    ..Default::default()
+                },
+            );
+        });
+        if let Some(owner) = owner {
+            let _ = EnableWindow(owner, false);
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"fixture_family","action":"owner_enabled","hwnd":owner.0 as usize,"enabled":false})
+            );
+        }
+        if let Err(error) = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) {
+            let _ = DestroyWindow(hwnd);
+            return Err(error.into());
+        }
+        let _ = UpdateWindow(hwnd);
+        if activate {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"fixture_family","action":"created","hwnd":hwnd.0 as usize,"owner":owner.map(|owner|owner.0 as usize),"kind":if owner.is_some(){"modal"}else{"top_level"},"ordinal":ordinal})
         );
+        Ok(hwnd)
+    }
+}
+
+fn action(hwnd: HWND, command: usize) -> Result<()> {
+    if STOPPING.get() {
+        return Ok(());
+    }
+    match command {
+        NEW_WINDOW => {
+            create_window(None, true)?;
+        }
+        MODAL => {
+            let existing = STATES.with_borrow(|states| {
+                states
+                    .iter()
+                    .find(|(_, state)| state.owner == Some(hwnd.0 as usize))
+                    .map(|(window, _)| *window)
+            });
+            if let Some(window) = existing {
+                // SAFETY: this modal remains recorded on the fixture UI thread.
+                unsafe {
+                    let _ = SetForegroundWindow(HWND(window as _));
+                }
+            } else {
+                create_window(Some(hwnd), true)?;
+            }
+        }
+        TOGGLE => {
+            STATES.with_borrow_mut(|states| {
+                if let Some(state) = states.get_mut(&(hwnd.0 as usize)) {
+                    state.white = !state.white;
+                }
+            });
+            // SAFETY: repaint the fixture that owns this menu command.
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        MENU => {
+            struct Menu(HMENU);
+            impl Drop for Menu {
+                fn drop(&mut self) {
+                    // SAFETY: menu was created here and TrackPopupMenuEx has returned.
+                    unsafe {
+                        let _ = DestroyMenu(self.0);
+                    }
+                }
+            }
+            // SAFETY: native menu and its nested message loop stay on the fixture UI thread.
+            // The host native actor is a different thread and can keep processing remote input.
+            unsafe {
+                let menu = Menu(CreatePopupMenu()?);
+                AppendMenuW(menu.0, MF_STRING, TOGGLE, w!("&Toggle black / white"))?;
+                AppendMenuW(menu.0, MF_STRING, MODAL, w!("Open &modal dialog"))?;
+                AppendMenuW(menu.0, MF_STRING, NEW_WINDOW, w!("&New independent window"))?;
+                let mut point = POINT { x: 34, y: 150 };
+                ensure!(
+                    ClientToScreen(hwnd, &mut point).as_bool(),
+                    "locate native menu"
+                );
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"fixture_family","action":"menu_open","hwnd":hwnd.0 as usize,"point":[point.x,point.y]})
+                );
+                let selected = TrackPopupMenuEx(
+                    menu.0,
+                    (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                    point.x,
+                    point.y,
+                    hwnd,
+                    None,
+                )
+                .0 as usize;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"fixture_family","action":"menu_selected","hwnd":hwnd.0 as usize,"command":selected})
+                );
+                if selected != 0 && !STOPPING.get() {
+                    action(hwnd, selected)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn window_thread(ready: mpsc::SyncSender<Result<(Vec<usize>, usize)>>) {
+    // Native menus own a nested pump; keeping fixture UI separate from the host
+    // actor lets remote commands continue while those menus are open.
+    let mut controller_window = None;
+    let mut pixels = None;
+    let initialized = (|| -> Result<(Vec<usize>, HWND)> {
+        // DPI awareness is thread-local; the host actor's guard does not cover this UI thread.
+        pixels = Some(crate::native::PhysicalPixels::new()?);
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             lpszClassName: w!("AnyRemoteHostFixture"),
@@ -259,47 +562,100 @@ impl Fixture {
             unsafe { RegisterClassW(&class) } != 0,
             "register host fixture class"
         );
-        let mut fixture = Self {
-            windows: Vec::new(),
-        };
-        for index in 0..2 {
-            // SAFETY: this creates only a fixture-owned top-level source on its own thread.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    class.lpszClassName,
-                    w!("AnyRemote source"),
-                    WS_OVERLAPPEDWINDOW,
-                    40 + index * 360,
-                    80,
-                    340,
-                    280,
-                    None,
-                    None,
-                    Some(HINSTANCE::default()),
-                    None,
-                )
-            }?;
-            fixture.windows.push(hwnd);
-            STATES.with_borrow_mut(|states| {
-                states.insert(hwnd.0 as usize, State::default());
-            });
-            super::native::set_title(hwnd, &format!("AnyRemote source {}", index + 1));
-            // SAFETY: explicit show handles hidden process-startup flags in the lab runner.
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                )?;
-                let _ = UpdateWindow(hwnd);
+        // SAFETY: an invisible message-only controller lets shutdown be dispatched
+        // even inside TrackPopupMenuEx's nested pump.
+        let controller = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class.lpszClassName,
+                w!("AnyRemote fixture controller"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(HINSTANCE::default()),
+                None,
+            )
+        }?;
+        controller_window = Some(controller);
+        let windows = vec![
+            create_window(None, false)?.0 as usize,
+            create_window(None, false)?.0 as usize,
+        ];
+        Ok((windows, controller))
+    })();
+    match initialized {
+        Ok((windows, controller)) => {
+            if ready.send(Ok((windows, controller.0 as usize))).is_ok() {
+                // SAFETY: conventional GetMessage pump for windows owned by this thread.
+                unsafe {
+                    let mut message = MSG::default();
+                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
             }
         }
-        Ok(fixture)
+        Err(error) => {
+            let _ = ready.send(Err(error));
+        }
+    }
+    STOPPING.set(true);
+    // SAFETY: cleanup also covers partial initialization; only this thread's recorded windows.
+    unsafe {
+        let windows = STATES.with_borrow(|states| states.keys().copied().collect::<Vec<_>>());
+        for hwnd in windows {
+            if IsWindow(Some(HWND(hwnd as _))).as_bool() {
+                let _ = DestroyWindow(HWND(hwnd as _));
+            }
+        }
+        if let Some(controller) =
+            controller_window.filter(|window| IsWindow(Some(*window)).as_bool())
+        {
+            let _ = DestroyWindow(controller);
+        }
+        let _ = UnregisterClassW(w!("AnyRemoteHostFixture"), Some(HINSTANCE::default()));
+    }
+    drop(pixels);
+}
+
+pub(crate) struct Fixture {
+    windows: Vec<HWND>,
+    controller: HWND,
+    thread: Option<JoinHandle<()>>,
+}
+impl Fixture {
+    pub(crate) fn new() -> Result<Self> {
+        ensure!(
+            std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
+            "--fixture is restricted to the dedicated ANYREMOTE-LAB VM"
+        );
+        let (ready, receiver) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("anyremote-fixture".into())
+            .spawn(move || window_thread(ready))?;
+        let initialized = receiver
+            .recv()
+            .context("fixture UI thread stopped before initialization")
+            .and_then(|result| result);
+        match initialized {
+            Ok((windows, controller)) => Ok(Self {
+                windows: windows
+                    .into_iter()
+                    .map(|window| HWND(window as _))
+                    .collect(),
+                controller: HWND(controller as _),
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                let _ = thread.join();
+                Err(error)
+            }
+        }
     }
     pub(crate) fn windows(&self) -> &[HWND] {
         &self.windows
@@ -307,14 +663,14 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // SAFETY: host-owned fixtures only; externally authorized applications are never destroyed.
-        unsafe {
-            for &hwnd in &self.windows {
-                if IsWindow(Some(hwnd)).as_bool() {
-                    let _ = DestroyWindow(hwnd);
+        if let Some(thread) = self.thread.take() {
+            if !thread.is_finished() {
+                // SAFETY: the controller is owned by this still-running fixture UI thread.
+                unsafe {
+                    let _ = PostMessageW(Some(self.controller), SHUTDOWN, WPARAM(0), LPARAM(0));
                 }
             }
-            let _ = UnregisterClassW(w!("AnyRemoteHostFixture"), Some(HINSTANCE::default()));
+            let _ = thread.join();
         }
     }
 }

@@ -1,15 +1,12 @@
 use crate::{
-    attachment::ActiveAttachment,
-    encoder_worker::EncoderWorker,
-    fixture::Fixture,
-    native,
-    window_stream::{WindowStream, geometry},
+    attachment::ActiveAttachment, encoder_worker::EncoderWorker, family::Catalog, fixture::Fixture,
+    native, window_stream::WindowStream,
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
     ActivationOutcome, CleanupResult, Command, ControlRequest, ErrorCode, Failure, InputCommand,
-    InputOutcome, InputRequest, LeaseState, RetirementReason, ServerEvent, SessionState,
-    WindowInfo, media::VideoFrame,
+    InputOutcome, InputRequest, LeaseState, RequestId, RetirementReason, ServerEvent, SessionState,
+    WindowInfo, WindowRole, media::VideoFrame,
 };
 use anyremote_windows_control::{InputController, TrackedWindow, WindowSnapshot, WindowTracker};
 use anyremote_windows_graphics::{Device, DevicePolicy};
@@ -17,7 +14,7 @@ use anyremote_windows_video::Cancellation;
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot};
 use windows::Win32::{
@@ -79,6 +76,7 @@ impl Bridge {
 
 pub(crate) struct Settings {
     pub(crate) windows: Vec<usize>,
+    pub(crate) app_windows: Vec<usize>,
     pub(crate) fixture: bool,
     pub(crate) software: bool,
 }
@@ -88,9 +86,22 @@ struct Client {
     media: mpsc::Sender<VideoFrame>,
     cancellation: Cancellation,
 }
+struct Activation {
+    connection: u64,
+    request: RequestId,
+    attachment: u64,
+    target: TrackedWindow,
+    deadline: Instant,
+}
+struct ObservationRecovery {
+    started: Instant,
+    next: Instant,
+}
 struct Runtime {
     tracker: WindowTracker,
-    targets: HashMap<u64, TrackedWindow>,
+    catalog: Catalog,
+    observed: u64,
+    announced: HashMap<u64, WindowInfo>,
     clients: HashMap<u64, Client>,
     state: SessionState,
     active: Option<ActiveAttachment>,
@@ -100,6 +111,9 @@ struct Runtime {
     diagnostics: bool,
     thread_id: u32,
     failed_clients: Vec<u64>,
+    activation: Option<Activation>,
+    observation_recovery: Option<ObservationRecovery>,
+    catalog_fault: Option<Failure>,
 }
 
 impl Drop for Runtime {
@@ -150,22 +164,27 @@ pub(crate) fn run(
         };
         let fixture = settings.fixture.then(Fixture::new).transpose()?;
         let tracker = WindowTracker::new()?;
-        let mut targets = HashMap::new();
-        let mut handles = settings.windows;
+        let mut catalog = Catalog::default();
+        let mut handles: Vec<_> = settings
+            .app_windows
+            .into_iter()
+            .map(|h| (h, true))
+            .chain(settings.windows.into_iter().map(|h| (h, false)))
+            .collect();
         if let Some(fixture) = &fixture {
-            handles.extend(fixture.windows().iter().map(|h| h.0 as usize));
+            handles.extend(fixture.windows().iter().map(|h| (h.0 as usize, true)));
         }
         ensure!(
             !handles.is_empty(),
-            "provide at least one --window HWND or --fixture"
+            "provide --window HWND, --app-window HWND or --fixture"
         );
-        for hwnd in handles {
+        for (hwnd, process_windows) in handles {
             let target = tracker.track(HWND(hwnd as *mut _))?;
             eprintln!(
                 "{}",
                 serde_json::json!({"event":"target","window_id":target.id().value(),"hwnd":hwnd})
             );
-            targets.insert(target.id().value(), target);
+            catalog.authorize(target, process_windows)?;
         }
         let device = Device::new(if settings.software {
             DevicePolicy::Warp
@@ -174,10 +193,12 @@ pub(crate) fn run(
         })?;
         let session_id =
             u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?.max(1);
-        let ready_targets=targets.values().map(|target|serde_json::json!({"window_id":target.id().value(),"hwnd":target.hwnd().0 as usize})).collect();
+        let ready_targets=catalog.members.values().map(|member|serde_json::json!({"window_id":member.target.id().value(),"app_id":member.app_id,"hwnd":member.target.hwnd().0 as usize})).collect();
         let runtime = Runtime {
             tracker,
-            targets,
+            catalog,
+            observed: 0,
+            announced: HashMap::new(),
             clients: HashMap::new(),
             state: SessionState::new(session_id)?,
             active: None,
@@ -193,6 +214,9 @@ pub(crate) fn run(
             diagnostics: settings.fixture,
             thread_id,
             failed_clients: Vec::new(),
+            activation: None,
+            observation_recovery: None,
+            catalog_fault: None,
         };
         let (sender, receiver) = mpsc::channel(64);
         Ok((
@@ -249,6 +273,7 @@ pub(crate) fn run(
             break;
         }
         runtime.observe();
+        runtime.complete_activation();
         runtime.video();
         for connection in std::mem::take(&mut runtime.failed_clients) {
             runtime.disconnect(connection);
@@ -260,7 +285,7 @@ pub(crate) fn run(
         let result = unsafe {
             MsgWaitForMultipleObjectsEx(
                 Some(&[runtime.tracker.change_event()]),
-                INFINITE,
+                runtime.wait_timeout(),
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )
@@ -281,6 +306,31 @@ pub(crate) fn run(
 }
 
 impl Runtime {
+    fn wait_timeout(&self) -> u32 {
+        self.activation
+            .as_ref()
+            .map(|a| a.deadline)
+            .into_iter()
+            .chain(self.observation_recovery.as_ref().map(|r| r.next))
+            .min()
+            .map_or(INFINITE, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(u32::MAX - 1)) as u32
+            })
+    }
+    fn require_observed(&mut self) -> Result<()> {
+        self.observe();
+        if self.catalog_fault.is_some()
+            || self.observation_recovery.is_some()
+            || self.observed != self.tracker.revision()
+        {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        Ok(())
+    }
+
     fn emit(&mut self, connection: u64, event: Outbound) {
         if let Some(client) = self.clients.get(&connection)
             && client.events.try_send(event).is_err()
@@ -382,21 +432,25 @@ impl Runtime {
         }
     }
 
-    fn info(target: &TrackedWindow, snapshot: &WindowSnapshot) -> Result<WindowInfo> {
-        Ok(WindowInfo {
-            window_id: target.id().value(),
-            title: native::title(target)?,
-            process_id: snapshot.pid,
-            geometry: geometry(snapshot, [snapshot.window.left, snapshot.window.top]),
-            visible: snapshot.visible,
-            enabled: snapshot.enabled,
-            minimized: snapshot.minimized,
-            foreground: snapshot.foreground,
-        })
+    fn info(&self, target: &TrackedWindow, snapshot: &WindowSnapshot) -> Result<WindowInfo> {
+        let mut member = self
+            .catalog
+            .members
+            .get(&target.id().value())
+            .context("retired window")?
+            .clone();
+        member.snapshot = snapshot.clone();
+        member.info()
     }
 
     fn control(&mut self, connection: u64, request: &ControlRequest) -> Result<()> {
         request.validate()?;
+        if !matches!(
+            request.command,
+            Command::Status | Command::ListWindows | Command::Detach { .. }
+        ) {
+            self.require_observed()?;
+        }
         ensure!(
             self.clients.contains_key(&connection),
             "connection is retired"
@@ -404,15 +458,14 @@ impl Runtime {
         match request.command {
             Command::ListWindows => {
                 let windows = self
-                    .targets
+                    .catalog
+                    .members
                     .values()
-                    .filter_map(|target| {
-                        target
-                            .snapshot()
-                            .ok()
-                            .and_then(|s| Self::info(target, &s).ok())
+                    .map(|member| {
+                        let snapshot = member.target.snapshot()?;
+                        self.info(&member.target, &snapshot)
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 self.control_event(
                     connection,
                     ServerEvent::Windows {
@@ -443,17 +496,26 @@ impl Runtime {
                     self.lease_changed();
                 }
                 let target = self
-                    .targets
+                    .catalog
+                    .members
                     .get(&window_id)
                     .context("unknown or retired window ID")?
+                    .target
                     .clone();
                 let snapshot = target.snapshot()?;
-                let window = Self::info(&target, &snapshot)?;
-                let input = InputController::new(target.clone())?;
-                let identity = self.state.attach(connection, window_id)?;
+                let window = self.info(&target, &snapshot)?;
+                ensure!(
+                    window.role == anyremote_session::WindowRole::Independent,
+                    "attach the independent ancestor of this surface"
+                );
+                let members = self.catalog.family(window_id)?;
+                let mut input = InputController::new(target.clone())?;
+                input.set_targets(&members.iter().map(|m| m.target.clone()).collect::<Vec<_>>())?;
+                let identity = self.state.attach(connection, window.app_id, window_id)?;
                 let stream = match WindowStream::new(
                     identity.clone(),
                     &target,
+                    &members,
                     self.device.clone(),
                     self.thread_id,
                     WAKE,
@@ -471,6 +533,7 @@ impl Runtime {
                     input,
                     stream,
                     previous: snapshot,
+                    family_foreground: members.iter().any(|m| m.snapshot.foreground),
                 });
                 self.control_event(
                     connection,
@@ -499,7 +562,23 @@ impl Runtime {
                     .active
                     .as_ref()
                     .context("attachment is no longer active")?;
-                let activation = native::activate(&active.target, connection, request.id.get());
+                let members = self.catalog.family(active.identity.window_id)?;
+                let target = members
+                    .iter()
+                    .find(|m| m.snapshot.enabled && m.snapshot.foreground)
+                    .or_else(|| {
+                        members.iter().find(|m| {
+                            m.snapshot.enabled && m.role != anyremote_session::WindowRole::Menu
+                        })
+                    })
+                    .context("window family has no activatable surface")?
+                    .target
+                    .clone();
+                ensure!(
+                    self.activation.is_none(),
+                    "another activation is awaiting its observation"
+                );
+                let activation = native::activate(&target, connection, request.id.get());
                 if let Err(error) = &activation
                     && !matches!(
                         error.downcast_ref::<anyremote_windows_control::Error>(),
@@ -508,23 +587,13 @@ impl Runtime {
                 {
                     return activation;
                 }
-                let snapshot = active.target.snapshot()?;
-                let window = Self::info(&active.target, &snapshot)?;
-                let outcome = if snapshot.foreground {
-                    ActivationOutcome::Foreground
-                } else {
-                    ActivationOutcome::NotForeground
-                };
-                self.apply_snapshot(snapshot)?;
-                self.control_event(
+                self.activation = Some(Activation {
                     connection,
-                    ServerEvent::Activation {
-                        request_id: request.id,
-                        attachment,
-                        outcome,
-                        window,
-                    },
-                );
+                    request: request.id,
+                    attachment,
+                    target,
+                    deadline: Instant::now() + Duration::from_secs(3),
+                });
             }
             Command::Resize { attachment, size } => {
                 self.state.attachment(connection, attachment)?;
@@ -579,12 +648,16 @@ impl Runtime {
         let connection = active.identity.connection_id;
         let cleanup = active.release(&mut self.state);
         let state = active.input_snapshot();
+        let resume_after_mapping =
+            matches!(cleanup, CleanupResult::Complete).then(|| active.stream.last_mapping_id());
+        active.stream.request_keyframe();
         self.input_event(
             connection,
             ServerEvent::InputState {
                 attachment,
                 state,
                 cleanup: Some(cleanup.clone()),
+                resume_after_mapping,
             },
         );
         self.lease_changed();
@@ -663,6 +736,13 @@ impl Runtime {
         let mut cleanup = None;
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
+            let release_only = matches!(
+                request.command,
+                InputCommand::Release | InputCommand::Button { down: false, .. }
+            ) || matches!(&request.command, InputCommand::Keyboard { events, .. } if events.iter().all(|e| matches!(e, anyremote_session::KeyboardEvent::KeyEvent { down: false, .. })));
+            if !release_only {
+                self.require_observed()?;
+            }
             self.state.attachment(connection, request.attachment)?;
             ensure!(
                 self.active
@@ -784,61 +864,226 @@ impl Runtime {
     }
 
     fn observe(&mut self) {
-        let closed = self
-            .targets
-            .iter()
-            .filter_map(|(&id, target)| target.validate().err().map(|_| id))
-            .collect::<Vec<_>>();
-        for window_id in closed {
-            self.targets.remove(&window_id);
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|a| a.identity.window_id == window_id)
-            {
-                self.retire_unsolicited(RetirementReason::SourceClosed);
+        if self.observed == self.tracker.revision() && self.observation_recovery.is_none() {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let desktop = self.tracker.discover()?;
+            let revision = desktop.revision;
+            let changes = self.catalog.reconcile(desktop)?;
+            for window_id in changes.closed {
+                if let Some(active) = self
+                    .active
+                    .as_ref()
+                    .filter(|a| a.identity.window_id == window_id)
+                {
+                    let reason = if active.target.validate().is_err() {
+                        RetirementReason::SourceClosed
+                    } else {
+                        RetirementReason::Failure(Failure {
+                            code: ErrorCode::InvalidRequest,
+                            message: "window left the authorized application".into(),
+                        })
+                    };
+                    self.retire_unsolicited(reason);
+                }
+                self.announced.remove(&window_id);
+                self.broadcast(ServerEvent::WindowClosed { window_id });
             }
-            self.broadcast(ServerEvent::WindowClosed { window_id });
-        }
-        let Some(active) = &self.active else {
-            return;
-        };
-        let Ok(snapshot) = active.target.snapshot() else {
-            return;
-        };
-        if snapshot.input_revision == active.previous.input_revision
-            && snapshot.position_revision == active.previous.position_revision
-            && snapshot.layout_matches(&active.previous)
-            && snapshot.visible == active.previous.visible
-            && snapshot.enabled == active.previous.enabled
-            && snapshot.minimized == active.previous.minimized
-            && snapshot.foreground == active.previous.foreground
-        {
-            return;
-        }
-        if let Err(error) = self.apply_snapshot(snapshot) {
-            eprintln!("window observation: {error:#}");
+            for app_id in changes.applications_closed {
+                self.broadcast(ServerEvent::AppClosed { app_id });
+            }
+            let infos = self
+                .catalog
+                .members
+                .values()
+                .map(|m| m.info())
+                .collect::<Result<Vec<_>>>()?;
+            for window in infos {
+                let id = window.window_id;
+                if self.announced.get(&id) != Some(&window) {
+                    let new = !self.announced.contains_key(&id);
+                    self.announced.insert(id, window.clone());
+                    if new || changes.opened.contains(&id) {
+                        self.broadcast(ServerEvent::WindowOpened { window });
+                    } else {
+                        self.broadcast(ServerEvent::WindowChanged { window });
+                    }
+                }
+            }
+            self.refresh_family()?;
+            self.observed = revision;
+            if self.observation_recovery.is_some()
+                && let Some(active) = &mut self.active
+            {
+                active.stream.request_keyframe();
+            }
+            self.observation_recovery = None;
+            self.catalog_fault = None;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if matches!(
+                error.downcast_ref::<anyremote_windows_control::Error>(),
+                Some(
+                    anyremote_windows_control::Error::StateChanged
+                        | anyremote_windows_control::Error::Closed
+                        | anyremote_windows_control::Error::StaleTarget
+                )
+            ) {
+                let now = Instant::now();
+                let first = self.observation_recovery.is_none();
+                let recovery = self
+                    .observation_recovery
+                    .get_or_insert(ObservationRecovery {
+                        started: now,
+                        next: now,
+                    });
+                if now.duration_since(recovery.started) < Duration::from_secs(1) {
+                    // A partial enumeration need not have a subsequent WinEvent.
+                    // Bounded retry is recovery, never normal input batching.
+                    recovery.next = now + Duration::from_millis(10);
+                    if first {
+                        self.release_view();
+                    }
+                    return;
+                }
+            }
+            self.observation_recovery = None;
+            self.observed = self.tracker.revision();
+            eprintln!("window family observation: {error:#}");
+            let failure = Self::failure(ErrorCode::Platform, error);
+            self.catalog_fault = Some(failure.clone());
+            self.broadcast(ServerEvent::Fault {
+                attachment: None,
+                error: failure.clone(),
+            });
+            self.retire_unsolicited(RetirementReason::Failure(failure));
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: WindowSnapshot) -> Result<()> {
-        let active = self
-            .active
-            .as_ref()
-            .context("attachment is no longer active")?;
-        let window = Self::info(&active.target, &snapshot)?;
-        if active.previous.foreground && !snapshot.foreground {
+    fn refresh_family(&mut self) -> Result<()> {
+        let Some(active) = &self.active else {
+            return Ok(());
+        };
+        if !self
+            .catalog
+            .members
+            .get(&active.identity.window_id)
+            .is_some_and(|member| {
+                member.app_id == active.identity.app_id && member.role == WindowRole::Independent
+            })
+        {
+            self.retire_unsolicited(RetirementReason::Failure(Failure {
+                code: ErrorCode::InvalidRequest,
+                message: "attachment root changed application or window role".into(),
+            }));
+            return Ok(());
+        }
+        let members = self.catalog.family(active.identity.window_id)?;
+        let foreground = members.iter().any(|m| m.snapshot.foreground);
+        if active.family_foreground && !foreground {
             self.release_view();
         }
-        let active = self.active.as_mut().expect("observe retained attachment");
-        active.stream.observe(&snapshot);
-        active.previous = snapshot;
-        self.broadcast(ServerEvent::WindowChanged { window });
+        let active = self.active.as_mut().expect("retained attachment");
+        let before = active.input_snapshot();
+        active
+            .input
+            .set_targets(&members.iter().map(|m| m.target.clone()).collect::<Vec<_>>())?;
+        let scope_cleaned =
+            before != active.input_snapshot() && !active.input.keyboard_state().synchronized;
+        active.stream.observe(&members)?;
+        active.previous = active.target.snapshot()?;
+        active.family_foreground = foreground;
+        if scope_cleaned {
+            self.release_view();
+        }
         Ok(())
     }
 
+    // SetForegroundWindow can trigger several WinEvents. Observe the result
+    // without repeating activation or sleeping in the native actor. This timeout
+    // bounds a pending protocol reply only; it does not batch window events.
+    fn complete_activation(&mut self) {
+        let Some(pending) = self.activation.take() else {
+            return;
+        };
+        let result = (|| -> Result<_> {
+            self.state
+                .attachment(pending.connection, pending.attachment)?;
+            if self.catalog_fault.is_some()
+                || self.observation_recovery.is_some()
+                || self.observed != self.tracker.revision()
+            {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            let active = self
+                .active
+                .as_ref()
+                .context("attachment is no longer active")?;
+            ensure!(
+                active.identity.id == pending.attachment
+                    && self
+                        .catalog
+                        .family(active.identity.window_id)?
+                        .iter()
+                        .any(|member| {
+                            member.target.id() == pending.target.id()
+                                && member.app_id == active.identity.app_id
+                        }),
+                "activation target left the attached window family"
+            );
+            let snapshot = pending.target.snapshot()?;
+            let window = self.info(&pending.target, &snapshot)?;
+            if let Some(member) = self.catalog.members.get_mut(&pending.target.id().value()) {
+                member.snapshot = snapshot;
+            }
+            Ok(window)
+        })();
+        match result {
+            Ok(window) => {
+                let outcome = if window.foreground {
+                    ActivationOutcome::Foreground
+                } else {
+                    ActivationOutcome::NotForeground
+                };
+                self.broadcast(ServerEvent::WindowChanged {
+                    window: window.clone(),
+                });
+                self.control_event(
+                    pending.connection,
+                    ServerEvent::Activation {
+                        request_id: pending.request,
+                        attachment: pending.attachment,
+                        outcome,
+                        window,
+                    },
+                );
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<anyremote_windows_control::Error>(),
+                    Some(anyremote_windows_control::Error::StateChanged)
+                ) && Instant::now() < pending.deadline =>
+            {
+                self.activation = Some(pending);
+            }
+            Err(error) => self.control_event(
+                pending.connection,
+                ServerEvent::Error {
+                    request_id: pending.request,
+                    attachment: Some(pending.attachment),
+                    error: Self::failure(control_error_code(&error), error),
+                },
+            ),
+        }
+    }
+
     fn video(&mut self) {
-        if self.worker_error.is_some() {
+        if self.worker_error.is_some()
+            || self.observation_recovery.is_some()
+            || self.catalog_fault.is_some()
+        {
             return;
         }
         let completed = match self
@@ -866,7 +1111,7 @@ impl Runtime {
                 return Ok(None);
             };
             if let Some(output) = completed
-                .map(|completion| active.stream.complete(&active.target, completion))
+                .map(|completion| active.stream.complete(completion))
                 .transpose()?
                 .flatten()
             {
@@ -875,7 +1120,7 @@ impl Runtime {
                 // leaving the stream waiting forever for its send completion.
                 return Ok(Some((active.identity.connection_id, output.0, output.1)));
             }
-            active.stream.poll(&active.target, &self.worker)?;
+            active.stream.poll(&self.worker)?;
             Ok(None)
         })();
         match result {
@@ -894,6 +1139,25 @@ impl Runtime {
                     error.downcast_ref::<anyremote_windows_control::Error>(),
                     Some(anyremote_windows_control::Error::StateChanged)
                 ) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<anyremote_windows_control::Error>(),
+                    Some(
+                        anyremote_windows_control::Error::Closed
+                            | anyremote_windows_control::Error::StaleTarget
+                    )
+                ) =>
+            {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.target.validate().is_err())
+                {
+                    self.retire_unsolicited(RetirementReason::SourceClosed);
+                }
+                self.observed = 0;
+                native::wake_thread(self.thread_id, WAKE);
+            }
             Err(error) => self.retire_unsolicited(RetirementReason::Failure(Self::failure(
                 ErrorCode::Codec,
                 error,

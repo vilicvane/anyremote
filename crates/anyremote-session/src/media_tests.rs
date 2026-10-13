@@ -17,6 +17,20 @@ fn frame(alpha: Option<Vec<u8>>) -> VideoFrame {
                 client: [-45, -10, 45, 70],
                 capture_origin: [-50, -20],
             },
+            surfaces: vec![SurfaceMapping {
+                window_id: 2,
+                geometry: Geometry {
+                    position_revision: 1,
+                    layout_revision: 2,
+                    input_revision: 3,
+                    window: [-50, -20, 50, 80],
+                    client: [-45, -10, 45, 70],
+                    capture_origin: [-50, -20],
+                },
+                enabled: true,
+                foreground: true,
+                capture_timestamp_100ns: 1,
+            }],
             size: [100, 100],
             frame_rate: [60, 1],
             timestamp_100ns: 100,
@@ -113,4 +127,36 @@ async fn framed_reader_consumes_exactly_one_picture() {
     assert_eq!(read_frame(&mut input).await.unwrap(), first);
     assert_eq!(read_frame(&mut input).await.unwrap(), second);
     assert!(input.is_empty());
+}
+
+#[tokio::test]
+async fn composed_surface_order_and_independent_capture_times_roundtrip() {
+    let mut frame = frame(None);
+    let mut popup = frame.header.surfaces[0].clone();
+    popup.window_id = 42;
+    popup.geometry.window = [-40, -10, 20, 40];
+    popup.geometry.client = [-38, 0, 18, 38];
+    popup.capture_timestamp_100ns = 88;
+    frame.header.surfaces[0].enabled = false;
+    frame.header.surfaces[0].foreground = false;
+    frame.header.surfaces.insert(0, popup);
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &frame).await.unwrap();
+    assert_eq!(read_frame(&mut &bytes[..]).await.unwrap(), frame);
+}
+
+#[test]
+fn malformed_surface_routes_cannot_become_a_pointer_mapping() {
+    for mutation in 0..6 {
+        let mut header = frame(None).header;
+        match mutation {
+            0 => header.surfaces.clear(),
+            1 => header.surfaces.push(header.surfaces[0].clone()),
+            2 => header.surfaces[0].geometry.capture_origin[0] += 1,
+            3 => header.surfaces[0].window_id = 42,
+            4 => header.surfaces[0].capture_timestamp_100ns = -1,
+            _ => header.surfaces[0].geometry.client = [0; 4],
+        }
+        assert!(header.validate().is_err());
+    }
 }

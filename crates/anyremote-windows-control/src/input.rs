@@ -1,11 +1,11 @@
 //! One serial desktop input owner, using the transport-independent receiver.
-use crate::{Error, TrackedWindow, WindowSnapshot, desktop::Desktop};
+use crate::{Error, TrackedWindow, WindowId, WindowSnapshot, desktop::Desktop};
 use anyremote_input::{
     Button, ButtonBackend, Buttons, KeyIdentity, KeyboardBackend, KeyboardEvent, KeyboardReceiver,
     KeyboardState, ReceiveError, ReceiveFailure,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     error, fmt,
     marker::PhantomData,
@@ -109,7 +109,8 @@ struct Gate {
     active: bool,
     keys: Vec<KeyIdentity>,
     buttons: Vec<Button>,
-    target: Option<TrackedWindow>,
+    pointer_targets: Vec<TrackedWindow>,
+    scope: Vec<TrackedWindow>,
 }
 impl Gate {
     fn clean(&self) -> bool {
@@ -139,7 +140,7 @@ impl Drop for Recovery {
     }
 }
 
-/// Thread-bound control of one tracked foreground window on WinSta0/Default.
+/// Thread-bound control of explicitly authorized windows on WinSta0/Default.
 ///
 /// A process may have only one live controller per desktop. Reset/acknowledgment
 /// establishes a keyboard epoch also used by pointer operations. Input errors
@@ -160,6 +161,9 @@ impl Drop for Recovery {
 pub struct InputController {
     keyboard: KeyboardReceiver<NativeKeyboard>,
     buttons: Buttons,
+    // Provenance only. Buttons remains the sole accepted-DOWN state.
+    pointer_targets: Vec<(Button, TrackedWindow)>,
+    scope: Rc<RefCell<Vec<TrackedWindow>>>,
     desktop: Desktop,
     // SendInput and the desktop eligibility checks must run on the same UI thread.
     _thread: PhantomData<Rc<()>>,
@@ -181,13 +185,17 @@ impl InputController {
             return Err(Error::CleanupPending);
         }
         gate.active = true;
+        let scope = Rc::new(RefCell::new(vec![target.clone()]));
         Ok(Self {
             keyboard: KeyboardReceiver::new(NativeKeyboard {
                 target,
+                scope: scope.clone(),
                 desktop: desktop.clone(),
-                click_reset: Rc::new(Cell::new(false)),
+                click_reset: Rc::new(Cell::new(None)),
             }),
             buttons: Buttons::default(),
+            pointer_targets: Vec::new(),
+            scope,
             desktop,
             _thread: PhantomData,
         })
@@ -196,6 +204,67 @@ impl InputController {
     /// Shared window identity used for both observation and native input.
     pub fn target(&self) -> &TrackedWindow {
         &self.keyboard.backend().target
+    }
+
+    /// Replaces the explicitly authorized window scope; no process or owner
+    /// relationship implicitly authorizes a window. All 1..=64 distinct targets
+    /// must come from the primary target's tracker and include that primary target.
+    ///
+    /// Adding targets preserves input ownership and the current epoch. Removing
+    /// any target first releases all input and invalidates synchronization; send
+    /// a fresh keyboard reset afterwards. If validation or cleanup fails, the old
+    /// scope remains installed. Cleanup failures retain accepted ownership for retry.
+    /// A closed member may be removed; new members must have valid identities.
+    pub fn set_targets(&mut self, targets: &[TrackedWindow]) -> Result<(), ControlError> {
+        let validated = (|| {
+            if targets.is_empty() || targets.len() > 64 {
+                return Err(Error::InvalidTarget("input scope requires 1..=64 windows"));
+            }
+            if !targets
+                .iter()
+                .any(|target| target.id() == self.target().id())
+            {
+                return Err(Error::InvalidTarget(
+                    "input scope must retain the primary target",
+                ));
+            }
+            for (index, target) in targets.iter().enumerate() {
+                if !target.same_tracker(self.target()) {
+                    return Err(Error::InvalidTarget("input scope spans window trackers"));
+                }
+                if targets[..index].iter().any(|old| old.id() == target.id()) {
+                    return Err(Error::InvalidTarget("duplicate input scope target"));
+                }
+                // Existing members may have closed while the caller processes
+                // retirement. Retaining that identity grants no native access.
+                if !self
+                    .scope
+                    .borrow()
+                    .iter()
+                    .any(|old| old.id() == target.id())
+                {
+                    target.validate()?;
+                }
+            }
+            Ok(())
+        })();
+        validated.map_err(|cause| ControlError {
+            cause: ControlFailure::Native(cause),
+            cleanup: None,
+        })?;
+        let removed = self
+            .scope
+            .borrow()
+            .iter()
+            .any(|old| !targets.iter().any(|target| target.id() == old.id()));
+        if removed && let Err(cleanup) = self.release_all() {
+            return Err(ControlError {
+                cause: ControlFailure::Native(Error::CleanupPending),
+                cleanup: Some(Box::new(cleanup)),
+            });
+        }
+        *self.scope.borrow_mut() = targets.to_vec();
+        Ok(())
     }
 
     /// Actual accepted keyboard ownership, including incomplete cleanup.
@@ -241,26 +310,27 @@ impl InputController {
     ) -> Result<KeyboardState, ControlError> {
         // The receiver owns sequence/epoch validation. In particular, run its
         // stale check before touching any newer keyboard or pointer ownership.
-        let scope = ClickReset::new(self.keyboard.backend().click_reset.clone());
+        let scope = ClickReset::new(self.keyboard.backend().click_reset.clone(), geometry.id);
         let reset = self.keyboard(sequence, &[KeyboardEvent::KeyboardReset { epoch }]);
         drop(scope);
         reset?;
         let result = (|| {
-            self.keyboard.backend().eligible(&[], false)?;
-            self.foreign_click_input()?;
-            let before = self.target().snapshot()?;
+            let target = self.keyboard.backend().find(geometry.id)?;
+            let before = target.snapshot()?;
+            self.keyboard.backend().eligible_target(&before, &[])?;
+            self.foreign_click_input(&before)?;
             check_geometry(geometry, &before)?;
             let screen = screen_point(&before, point)?;
             if !before.client.contains(screen.x, screen.y) {
                 return Err(Error::OutsideTarget);
             }
             let _dpi = DpiScope::new()?;
-            crate::click::raise(self.target(), before.pid, screen)?;
+            crate::click::raise(&target, before.pid, screen)?;
             // Raising can deliver our own z-order events. Accept only unchanged
             // physical layout/position and a still-eligible, strongly held target.
-            self.keyboard.backend().eligible(&[], false)?;
-            self.foreign_click_input()?;
-            let current = self.target().snapshot()?;
+            let current = target.snapshot()?;
+            self.keyboard.backend().eligible_target(&current, &[])?;
+            self.foreign_click_input(&current)?;
             if current.position_revision != before.position_revision
                 || !current.layout_matches(&before)
                 || current.client != before.client
@@ -275,7 +345,9 @@ impl InputController {
                     desktop: &self.desktop,
                     motion: Some(motion),
                 },
-            )
+            )?;
+            self.pointer_targets.push((button, target));
+            Ok(())
         })();
         result.map_err(|error| self.fail(error))?;
         Ok(self.keyboard.state())
@@ -342,7 +414,8 @@ impl InputController {
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
         let result = (|| {
-            let motion = if down && !self.buttons.contains(button) {
+            let newly_owned = down && !self.buttons.contains(button);
+            let motion = if newly_owned {
                 let current = self.pointer_geometry(geometry)?;
                 Some(self.absolute_mouse(&current, point)?)
             } else {
@@ -355,7 +428,14 @@ impl InputController {
                     desktop: &self.desktop,
                     motion,
                 },
-            )
+            )?;
+            if newly_owned {
+                self.pointer_targets
+                    .push((button, self.keyboard.backend().find(geometry.id)?));
+            } else if !self.buttons.contains(button) {
+                self.pointer_targets.retain(|(owned, _)| *owned != button);
+            }
+            Ok(())
         })();
         result.map_err(|error| self.fail(error))
     }
@@ -456,12 +536,9 @@ impl InputController {
             motion: None,
         };
         if !gate.buttons.is_empty() {
-            let cancel = desktop.ensure_active().and_then(|()| {
-                gate.target
-                    .as_ref()
-                    .ok_or(Error::StaleTarget)?
-                    .cancel_capture()
-            });
+            let cancel = desktop
+                .ensure_active()
+                .and_then(|()| cancel_pointer(&gate.pointer_targets, &gate.scope));
             if let Err(error) = cancel {
                 pointer = Some(error);
             } else {
@@ -493,11 +570,19 @@ impl InputController {
             return Ok(());
         }
         self.desktop.ensure_active()?;
-        self.target().cancel_capture()?;
-        self.buttons.release_all(&mut NativeButtons {
+        let origins: Vec<_> = self
+            .pointer_targets
+            .iter()
+            .map(|(_, target)| target.clone())
+            .collect();
+        cancel_pointer(&origins, &self.scope.borrow())?;
+        let result = self.buttons.release_all(&mut NativeButtons {
             desktop: &self.desktop,
             motion: None,
-        })
+        });
+        self.pointer_targets
+            .retain(|(button, _)| self.buttons.contains(*button));
+        result
     }
     fn check_epoch(&self, epoch: u64) -> Result<(), ControlError> {
         let state = self.keyboard.state();
@@ -522,12 +607,15 @@ impl InputController {
                 return Err(Error::ForeignInput(button.virtual_key()));
             }
         }
-        let current = self.target().snapshot()?;
+        let current = self.keyboard.backend().find(geometry.id)?.snapshot()?;
+        self.keyboard
+            .backend()
+            .eligible_target(&current, &self.keyboard.state().pressed)?;
         check_geometry(geometry, &current)?;
         Ok(current)
     }
 
-    fn foreign_click_input(&self) -> Result<(), Error> {
+    fn foreign_click_input(&self, target: &WindowSnapshot) -> Result<(), Error> {
         // A new click carries no keyboard ownership. Even an ordinary foreign
         // key may be used by an application's drag gesture, so reject all held keys.
         for code in 8..=254 {
@@ -542,7 +630,6 @@ impl InputController {
                 return Err(Error::ForeignInput(button.virtual_key()));
             }
         }
-        let target = self.target().snapshot()?;
         // Thread zero inspects the foreground queue, which can differ from a
         // background click target's queue. Neither may own an existing capture.
         if !gui_info(0)?.hwndCapture.0.is_null()
@@ -554,11 +641,17 @@ impl InputController {
     }
     fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
         let _dpi = DpiScope::new()?;
-        let info = gui_info(current.thread_id)?;
-        if !info.hwndCapture.0.is_null() && !belongs(current.hwnd, info.hwndCapture) {
-            return Err(Error::OutsideTarget);
+        let mut scoped_capture = false;
+        for thread in [current.thread_id, 0] {
+            let capture = gui_info(thread)?.hwndCapture;
+            if !capture.0.is_null() {
+                if !self.keyboard.backend().contains_native(capture)? {
+                    return Err(Error::OutsideTarget);
+                }
+                scoped_capture = true;
+            }
         }
-        if !self.buttons.is_empty() && belongs(current.hwnd, info.hwndCapture) {
+        if !self.buttons.is_empty() && scoped_capture {
             return Ok(());
         }
         if !current.client.contains(point.x, point.y) {
@@ -612,7 +705,12 @@ impl Drop for InputController {
                 .into_iter()
                 .filter(|&b| self.buttons.contains(b))
                 .collect(),
-            target: (!self.buttons.is_empty()).then(|| self.target().clone()),
+            pointer_targets: self
+                .pointer_targets
+                .iter()
+                .map(|(_, target)| target.clone())
+                .collect(),
+            scope: self.scope.borrow().clone(),
         };
         if gate.clean() {
             registry.remove(&self.desktop);
@@ -622,22 +720,107 @@ impl Drop for InputController {
     }
 }
 
+fn cancel_pointer(origins: &[TrackedWindow], scope: &[TrackedWindow]) -> Result<(), Error> {
+    if origins.is_empty() {
+        return Err(Error::StaleTarget);
+    }
+    // A real menu may have taken capture from the window that accepted DOWN.
+    // Cancel only a strongly retained, explicitly authorized capture owner. This
+    // also works after the observer stops, using cleanup-only identity checks.
+    let mut cancelled = Vec::new();
+    for target in scope {
+        if let Some(capture) = target.capture_for_cleanup()? {
+            let owner = scope
+                .iter()
+                .find(|member| belongs(member.hwnd(), capture))
+                .ok_or(Error::InvalidTarget(
+                    "native capture is outside the input scope",
+                ))?;
+            // An exited process's old HWND may now name somebody else's capture.
+            // cancel_capture treats an ended original as already cleaned, which
+            // is not sufficient authorization for this currently observed HWND.
+            owner.validate_cleanup_identity()?;
+            owner.cancel_capture()?;
+            cancelled.push(owner.id());
+        }
+    }
+    // Without current capture, the DOWN may still be in the native queue. Keep
+    // the existing bounded WM_CANCELMODE precaution for each actual DOWN target.
+    for target in origins {
+        if !cancelled.contains(&target.id()) {
+            target.cancel_capture()?;
+            cancelled.push(target.id());
+        }
+    }
+    // Cancellation can destroy a target or hand capture to another window. Do
+    // not turn a closed-origin no-op into permission to send UP into new capture.
+    for target in scope {
+        if target.capture_for_cleanup()?.is_some() {
+            return Err(Error::CleanupPending);
+        }
+    }
+    if !gui_info(0)?.hwndCapture.0.is_null() {
+        return Err(Error::CleanupPending);
+    }
+    Ok(())
+}
+
 struct NativeKeyboard {
     target: TrackedWindow,
+    scope: Rc<RefCell<Vec<TrackedWindow>>>,
     desktop: Desktop,
-    click_reset: Rc<Cell<bool>>,
+    click_reset: Rc<Cell<Option<WindowId>>>,
 }
 impl NativeKeyboard {
-    fn eligible(&self, owned: &[KeyIdentity], foreground: bool) -> Result<(), Error> {
+    fn find(&self, id: WindowId) -> Result<TrackedWindow, Error> {
+        self.scope
+            .borrow()
+            .iter()
+            .find(|target| target.id() == id)
+            .cloned()
+            .ok_or(Error::InvalidTarget(
+                "window is outside the explicit input scope",
+            ))
+    }
+
+    fn contains_native(&self, hwnd: HWND) -> Result<bool, Error> {
+        if hwnd.0.is_null() {
+            return Ok(false);
+        }
+        for target in self.scope.borrow().iter() {
+            if belongs(target.hwnd(), hwnd) {
+                target.validate()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn destination(&self) -> Result<WindowSnapshot, Error> {
+        if let Some(id) = self.click_reset.get() {
+            return self.find(id)?.snapshot();
+        }
+        // SAFETY: Read-only native foreground query. Authorization is checked
+        // against explicit strong identities, never PID or inferred ownership.
+        let foreground = unsafe { GetForegroundWindow() };
+        let target = self
+            .scope
+            .borrow()
+            .iter()
+            .find(|target| target.hwnd() == foreground)
+            .cloned()
+            .ok_or(Error::NotForeground)?;
+        let snapshot = target.snapshot()?;
+        let info = gui_info(snapshot.thread_id)?;
+        if !snapshot.foreground || !self.contains_native(info.hwndFocus)? {
+            return Err(Error::NotForeground);
+        }
+        Ok(snapshot)
+    }
+
+    fn eligible_target(&self, target: &WindowSnapshot, owned: &[KeyIdentity]) -> Result<(), Error> {
         self.desktop.ensure_active()?;
-        let target = self.target.snapshot()?;
-        if !target.visible
-            || !target.enabled
-            || target.minimized
-            || (foreground
-                && (!target.foreground
-                    || !belongs(target.hwnd, gui_info(target.thread_id)?.hwndFocus)))
-        {
+        if !target.visible || !target.enabled || target.minimized {
             return Err(Error::NotForeground);
         }
         // SAFETY: Read-only layout query for the validated target thread.
@@ -654,28 +837,28 @@ impl NativeKeyboard {
         Ok(())
     }
 }
-struct ClickReset(Rc<Cell<bool>>);
+struct ClickReset(Rc<Cell<Option<WindowId>>>);
 impl ClickReset {
-    fn new(context: Rc<Cell<bool>>) -> Self {
-        context.set(true);
+    fn new(context: Rc<Cell<Option<WindowId>>>, target: WindowId) -> Self {
+        context.set(Some(target));
         Self(context)
     }
 }
 impl Drop for ClickReset {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.set(None);
     }
 }
 impl KeyboardBackend for NativeKeyboard {
     type Error = Error;
     fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Error> {
-        self.eligible(owned, !self.click_reset.get())
+        self.eligible_target(&self.destination()?, owned)
     }
     fn ensure_release(&self) -> Result<(), Error> {
         self.desktop.ensure_active()
     }
     fn key_code(&self, key: KeyIdentity) -> Result<u16, Error> {
-        let target = self.target.snapshot()?;
+        let target = self.destination()?;
         // SAFETY: Read-only layout query for the validated target thread.
         map_key(key, unsafe { GetKeyboardLayout(target.thread_id) })
     }

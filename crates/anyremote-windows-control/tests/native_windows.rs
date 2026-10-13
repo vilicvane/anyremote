@@ -1,7 +1,9 @@
 //! Native window observation on a never-activated desktop, without input injection.
 #![cfg(windows)]
 
-use anyremote_windows_control::{Error, TrackedWindow, WindowSnapshot, WindowTracker};
+use anyremote_windows_control::{
+    DesktopSnapshot, Error, TrackedWindow, WindowSnapshot, WindowTracker,
+};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
@@ -137,7 +139,11 @@ impl Window {
                 style,
                 w!("AnyRemoteControlCrateFixture"),
                 w!("Window observation fixture"),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                if owner.is_some() {
+                    WS_POPUP | WS_CAPTION | WS_VISIBLE
+                } else {
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE
+                },
                 40,
                 50,
                 360,
@@ -232,12 +238,38 @@ fn inspect(tracker: &WindowTracker, window: &TrackedWindow) -> TestResult {
     Ok(())
 }
 
+fn discover(tracker: &WindowTracker) -> TestResult<DesktopSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let revision = tracker.revision();
+        match tracker.discover() {
+            Ok(desktop) if desktop.unavailable.is_empty() => return Ok(desktop),
+            Ok(desktop)
+                if desktop
+                    .unavailable
+                    .iter()
+                    .all(|w| matches!(w.error, Error::StateChanged | Error::StaleTarget)) => {}
+            Ok(desktop) => {
+                return Err(format!("unexpected discovery gaps: {:?}", desktop.unavailable).into());
+            }
+            Err(Error::StateChanged) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("desktop discovery did not stabilize".into());
+        }
+        tracker.wait_for_change(revision, Some(remaining))?;
+    }
+}
+
 #[test]
 fn isolated_windows_keep_identity_and_separate_position_from_layout() {
     std::thread::spawn(|| -> TestResult {
         let _desktop = IsolatedDesktop::new()?;
         let _pixels = PhysicalPixels::new()?;
         let tracker = WindowTracker::new()?;
+        assert!(discover(&tracker)?.windows.is_empty());
         let _class = WindowClass::register()?;
         let mut root = Window::new(None)?;
         let independent = Window::new(None)?;
@@ -253,6 +285,81 @@ fn isolated_windows_keep_identity_and_separate_position_from_layout() {
         assert_ne!(tracked.id(), owned.id());
         assert_eq!(snapshot(&tracker, &owned)?.owner, Some(root.0));
         assert_eq!(snapshot(&tracker, &other)?.owner, None);
+
+        let desktop = discover(&tracker)?;
+        // Windows may also create native IME helper windows on this desktop.
+        assert_eq!(
+            desktop
+                .windows
+                .iter()
+                .filter(|window| window.class_name == "AnyRemoteControlCrateFixture")
+                .count(),
+            3
+        );
+        let discovered_root = desktop
+            .windows
+            .iter()
+            .find(|window| window.target.hwnd() == root.0)
+            .unwrap();
+        assert_eq!(discovered_root.target.id(), tracked.id());
+        assert_eq!(discovered_root.root, root.0);
+        assert_eq!(discovered_root.root_owner, root.0);
+        assert_eq!(discovered_root.class_name, "AnyRemoteControlCrateFixture");
+        assert!(discovered_root.style.contains(WS_VISIBLE));
+        assert!(discovered_root.extended_style.contains(WS_EX_NOACTIVATE));
+        let discovered_popup = desktop
+            .windows
+            .iter()
+            .find(|window| window.target.hwnd() == popup.0)
+            .unwrap();
+        assert_eq!(discovered_popup.root, popup.0);
+        assert_eq!(discovered_popup.root_owner, root.0);
+        assert!(discovered_popup.z_order < discovered_root.z_order);
+        drop(desktop);
+        // Discovery itself retains a lease even if callers discard every result.
+        let discovered_only = Window::new(None)?;
+        let id = discover(&tracker)?
+            .windows
+            .iter()
+            .find(|window| window.target.hwnd() == discovered_only.0)
+            .unwrap()
+            .target
+            .id();
+        assert_eq!(tracker.track(discovered_only.0)?.id(), id);
+        assert_eq!(
+            discover(&tracker)?
+                .windows
+                .iter()
+                .find(|window| window.target.hwnd() == discovered_only.0)
+                .unwrap()
+                .target
+                .id(),
+            id
+        );
+        // A child control must not become a top-level discovery entry.
+        // SAFETY: only our never-activated desktop and test class are used.
+        let child = Window(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("AnyRemoteControlCrateFixture"),
+                w!("child"),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                20,
+                20,
+                Some(root.0),
+                None,
+                Some(HINSTANCE::default()),
+                None,
+            )?
+        });
+        assert!(
+            !discover(&tracker)?
+                .windows
+                .iter()
+                .any(|window| window.target.hwnd() == child.0)
+        );
 
         let mirrored = Window::with_style(None, WS_EX_NOACTIVATE | WS_EX_LAYOUTRTL)?;
         let mirrored = tracker.track(mirrored.0)?;
@@ -322,6 +429,15 @@ fn isolated_windows_keep_identity_and_separate_position_from_layout() {
         }
         expect_notification(&tracker, before_hide)?;
         changed_until(&tracker, || Ok(!snapshot(&tracker, &tracked)?.visible))?;
+        assert!(
+            !discover(&tracker)?
+                .windows
+                .iter()
+                .find(|window| window.target.id() == tracked.id())
+                .unwrap()
+                .snapshot
+                .visible
+        );
         let hidden = snapshot(&tracker, &tracked)?;
         assert!(hidden.input_revision > resized.input_revision);
         let before_show = tracker.revision();
@@ -338,6 +454,11 @@ fn isolated_windows_keep_identity_and_separate_position_from_layout() {
         expect_notification(&tracker, before_destroy)?;
         changed_until(&tracker, || Ok(tracked.validate().is_err()))?;
         assert!(owned.validate().is_err());
+        assert!(
+            !discover(&tracker)?.windows.iter().any(
+                |window| window.target.id() == tracked.id() || window.target.id() == owned.id()
+            )
+        );
         inspect(&tracker, &other)?;
 
         let replacement_window = Window::new(None)?;

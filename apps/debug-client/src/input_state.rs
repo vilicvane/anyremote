@@ -4,7 +4,10 @@
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use anyhow::{Context, Result, bail};
 use anyremote_input::{Button, Keyboard, KeyboardEvent, KeyboardState, RawKey};
-use anyremote_session::{ActivationOutcome, InputCommand, media::VideoHeader};
+use anyremote_session::{
+    ActivationOutcome, InputCommand, WindowInfo,
+    media::{SurfaceMapping, VideoHeader},
+};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -17,6 +20,7 @@ const KEY_LIMIT: usize = 256;
 struct Barrier {
     attachment: u64,
     mapping: u64,
+    window: u64,
     input_revision: u64,
     deadline: Instant,
 }
@@ -60,11 +64,12 @@ pub(crate) enum Pointer {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Gesture {
     attachment: u64,
     layout: u64,
     size: [u32; 2],
+    surfaces: Vec<SurfaceMapping>,
     pointer: Pointer,
 }
 
@@ -162,12 +167,29 @@ impl InputState {
         self.keys.push_back((reset, id));
     }
 
+    pub fn queue_resume(&mut self, reset: KeyboardEvent, header: &VideoHeader, now: Instant) {
+        self.phase = Handshake::Reset {
+            barrier: Some(Barrier {
+                attachment: header.attachment,
+                mapping: header.mapping_id,
+                // Membership cleanup can precede the control-channel catalog
+                // update. No activation target is promised here: the fresh
+                // presented family, plus reset ACK, establishes where to resume.
+                window: 0,
+                input_revision: 0,
+                deadline: now + Duration::from_secs(5),
+            }),
+        };
+        self.keys.push_back((reset, 0));
+    }
+
     pub fn activate(&mut self, request: u64, attachment: u64, mapping: u64, now: Instant) {
         self.phase = Handshake::Activating {
             request,
             barrier: Barrier {
                 attachment,
                 mapping,
+                window: 0,
                 input_revision: 0,
                 deadline: now + Duration::from_secs(5),
             },
@@ -179,6 +201,7 @@ impl InputState {
         &mut self,
         wire: u64,
         outcome: ActivationOutcome,
+        window: u64,
         input_revision: u64,
     ) -> Result<bool> {
         let Handshake::Activating {
@@ -192,6 +215,7 @@ impl InputState {
             return Ok(false);
         }
         barrier.input_revision = input_revision;
+        barrier.window = window;
         match outcome {
             ActivationOutcome::Foreground => {
                 let reset = self.reset_sender()?;
@@ -208,9 +232,15 @@ impl InputState {
     pub fn begin_click(
         &mut self,
         header: &VideoHeader,
+        window: u64,
         button: Button,
         now: Instant,
     ) -> Result<(u64, Vec<u64>)> {
+        let target = header
+            .surfaces
+            .iter()
+            .find(|surface| surface.window_id == window)
+            .context("activation click target is absent from presented surfaces")?;
         // Only a denied activation owns a deferred gesture to continue. An
         // explicit new click retires all previous unsent keyboard/pointer intent.
         if !matches!(self.phase, Handshake::ClickMapping(_)) {
@@ -230,7 +260,8 @@ impl InputState {
         self.phase = Handshake::ClickAck(Barrier {
             attachment: header.attachment,
             mapping: header.mapping_id,
-            input_revision: header.geometry.input_revision,
+            window,
+            input_revision: target.geometry.input_revision,
             deadline: now + Duration::from_secs(5),
         });
         Ok((sequence, cancelled))
@@ -325,6 +356,7 @@ impl InputState {
             attachment: header.attachment,
             layout: header.geometry.layout_revision,
             size: header.size,
+            surfaces: header.surfaces.clone(),
             pointer,
         };
         if matches!(pointer, Pointer::Move(_))
@@ -389,7 +421,7 @@ impl InputState {
         &mut self,
         header: Option<&VideoHeader>,
         foreground: bool,
-        input_revision: u64,
+        windows: &[WindowInfo],
         now: Instant,
     ) -> Result<Vec<PointerEffect>> {
         let Some(barrier) = self.phase.barrier() else {
@@ -401,14 +433,31 @@ impl InputState {
         let Some(header) = header else {
             return Ok(Vec::new());
         };
+        let input_revision = windows
+            .iter()
+            .find(|window| window.window_id == barrier.window)
+            .map_or(0, |window| window.geometry.input_revision);
         let fresh = header.attachment == barrier.attachment
             && header.mapping_id > barrier.mapping
-            && header.geometry.input_revision >= input_revision.max(barrier.input_revision);
+            && header.surfaces.iter().any(|surface| {
+                if barrier.window == 0 {
+                    surface.enabled && surface.foreground
+                } else {
+                    surface.window_id == barrier.window
+                        && surface.geometry.input_revision
+                            >= input_revision.max(barrier.input_revision)
+                }
+            });
+        let foreground = foreground && header.surfaces.iter().any(|surface| surface.foreground);
         let compatible = self.gesture.iter().all(|g| {
             g.attachment == header.attachment
                 && g.layout == header.geometry.layout_revision
                 && g.size == header.size
+                && same_scene(&g.surfaces, &header.surfaces)
         });
+        if !compatible {
+            return Ok(vec![PointerEffect::Release("gesture_scene_changed")]);
+        }
         if matches!(self.phase, Handshake::ClickMapping(_)) {
             if !fresh {
                 return Ok(Vec::new());
@@ -471,6 +520,18 @@ impl InputState {
         }
         Ok(effects)
     }
+}
+
+fn same_scene(before: &[SurfaceMapping], after: &[SurfaceMapping]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(a, b)| {
+            a.window_id == b.window_id
+                && a.enabled == b.enabled
+                && a.geometry.window == b.geometry.window
+                && a.geometry.client == b.geometry.client
+                && a.geometry.capture_origin == b.geometry.capture_origin
+                && a.geometry.layout_revision == b.geometry.layout_revision
+        })
 }
 
 #[cfg(test)]

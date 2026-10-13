@@ -58,13 +58,60 @@ frame freshness. Owner HWND is native metadata; APP/popup membership remains
 the application's decision. Child-control focus, caret and IME events are not a
 separate public stream in this version.
 
+## Desktop discovery
+
+`WindowTracker::discover()` initially enumerates every top-level window on the
+tracker's original desktop, including hidden and tool windows. Refresh after
+the same `change_event` / `wait_for_change` notifications used by explicit
+tracking. CREATE, SHOW, HIDE, DESTROY, parent, reorder, cloak and menu hints
+coalesce into the existing revision counter; there is no discovery event queue
+or polling timer. Native events are hints to re-read current facts, not a lossless
+history of every short-lived popup. Windows does not promise an owner-change
+event for every custom application, and unrelated events may also wake discovery.
+
+Each successful `DiscoveredWindow` contains the existing `TrackedWindow` lifetime,
+geometry/state, owner/root/root-owner handles, class, style and native z-order.
+The tracker retains discovered leases between calls; explicitly tracking that
+HWND shares its identity. A later enumeration releases leases for absent windows.
+Enumeration is bounded to 4096 windows. A racing z-order chain returns
+`StateChanged`; individual access/identity/read failures remain explicit in
+`DesktopSnapshot::unavailable`. Strong tracking requires the same private cookie
+and process rights as `track`, so protected/elevated windows may be unavailable.
+The snapshot revision is sampled before enumeration, preserving wakes that race
+the read. The snapshot is not an atomic desktop transaction; revalidate a target
+before use. Relationship HWNDs are native facts, not authorization or identity
+tokens. The caller resolves them against strong entries and decides APP/window
+membership; matching a PID alone never authorizes control.
+
+`cargo run -p anyremote-windows-control --example discover -- 30` prints desktop
+facts and per-window gaps without activating windows or injecting input.
+
 ## One coordinated input owner
 
 `InputController` is neither Send nor Sync and claims one controller per process
 and desktop. It runs only on the original active, unlocked WinSta0/Default
 desktop. It never switches a desktop or elevates privileges.
-Ordinary input requires the exact tracked foreground window and a focus descendant.
-It rejects foreign held modifiers/buttons and foreign mouse capture.
+Initially, ordinary input requires the primary tracked foreground window and a
+focus descendant. `set_targets(&[...])` explicitly authorizes additional modal,
+menu or other top-level windows from the same tracker. The scope contains 1..=64
+distinct members and must retain `target()`, the original primary identity.
+Matching a PID, owner chain or window class never grants input permission.
+Hidden/minimized members may remain authorized but cannot receive new input.
+
+Keyboard input follows the actual foreground and focus inside this scope; a
+disabled primary does not prevent an authorized modal from receiving input.
+Pointers select a scope member by the supplied snapshot's strong identity and
+hit-test that member or its child. A menu can receive input while its authorized
+owner retains foreground/focus. Capture in either the foreground queue or the
+selected target's queue must belong to an explicit member or its descendant.
+Foreign held modifiers/buttons and foreign capture are rejected.
+
+Adding members preserves the current epoch and accepted input. Removing any
+member first releases all input and invalidates the epoch, requiring a new reset.
+The old scope remains installed if cleanup fails; retry cleanup without replacing
+the controller. Cancellation follows explicit capture identities and retains the
+original DOWN targets. Closed members do not prevent release, and a reused HWND
+cannot acquire their former authorization. `set_targets` does not infer APP policy.
 
 Feed ordered keyboard batches from `anyremote_input::Keyboard`. Return the
 request sequence plus `keyboard_state()` to the sender even after an error;
@@ -79,7 +126,7 @@ Coordinates use physical client pixels. Button DOWN and wheel operations submit
 their position in the same native record, without waiting for an earlier cursor
 move. Button UP uses the current position resulting from preceding ordered moves
 and ignores stale geometry, so it can release accepted ownership. Outside-client
-moves require an owned button and native capture belonging to the target.
+moves require an owned button and native capture belonging to an authorized member.
 Keyboard injection preserves scan codes, E0, left/right modifiers and repeats;
 partial insertion records the accepted prefix and never replays the remainder.
 Text/IME and privileged input are separate future capabilities.
@@ -116,7 +163,7 @@ cleanup attempts to cancel it. Windows cannot generally acknowledge whether an
 arbitrary application has consumed a queued DOWN: cancellation cannot retract
 already completed actions or guarantee cancellation of unconsumed input.
 
-Drop attempts cleanup; any remaining keys/buttons and their target lease move
+Drop attempts cleanup; any remaining keys/buttons, their DOWN targets and scope leases move
 into a process-local quarantine. `InputController::recover_pending` retries only
 those UPs, outside the registry lock. A live controller or incomplete cleanup
 blocks a new controller. Explicit cleanup is the only way to observe errors;
@@ -150,7 +197,9 @@ acceptance entry on the interactive desktop of the dedicated `ANYREMOTE-LAB` VM
 only. It creates its own window and checks actual keyboard/mouse message receipts,
 reset cleanup and stale-epoch isolation; it also covers ordinary background-reset
 rejection, foreign capture, stale click geometry, a background first DOWN, and
-old begin-click requests preserving its accepted mouse ownership. The example
+old begin-click requests preserving its accepted mouse ownership. Its scope case
+also checks a disabled primary with a focused modal, failed removal retaining
+owned capture and authorization, and successful removal invalidating the epoch. The example
 refuses other computers. A passing same-process fixture does not establish that
 every application's `WM_MOUSEACTIVATE` policy accepts the first click.
 

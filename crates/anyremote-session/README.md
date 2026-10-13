@@ -12,6 +12,15 @@ stable window identity. Reconnecting produces new connection and attachment IDs.
 One connection may attach several windows. IDs are nonzero and never reused
 within the session; a host restart must use a fresh session identity.
 
+`WindowInfo` identifies the host-admitted APP lifetime, native window role
+(`Independent`, `Owned`, or `Menu`), and confirmed parent window when available.
+These are host policy/lifetime identities; the protocol does not equate a PID
+with an APP or claim every owned window is modal. `WindowOpened`, `WindowChanged`
+and `WindowClosed` update the catalog. `AppClosed` means that APP has no remaining
+admitted windows and does not close the transport or other APPs. An attachment
+names its APP and independent root; closing a root does not imply closing its
+other independent windows.
+
 Views and input ownership are separate. `claim_control` allows one attachment at
 a time. Switching, detaching, or disconnecting moves the lease to `Releasing`.
 Only the native host calls `confirm_released`, after input cleanup succeeds.
@@ -37,11 +46,19 @@ and reset acknowledgement before input. Only an explicit `NotForeground` outcome
 the real-click bootstrap for a pending user DOWN; platform, identity and geometry
 errors must not trigger this fallback. Ordinary key and pointer operations still
 require the native foreground checks.
+The activation snapshot may name an owned/modal window instead of the attached
+root. Its own window ID and input revision form the presentation barrier.
 
 Wire requests use nonzero `RequestId` values; zero is never an unsolicited-reply
 sentinel. `InputResult` terminates one input request with accepted/rejected outcome
 and the available post-operation keyboard/button snapshot. `InputState` reports
 unsolicited native state changes and does not acknowledge a keyboard sequence.
+After completed cleanup, its optional `resume_after_mapping` records the highest
+mapping already published by the host (`Some(0)` when none was published). A
+client may automatically reset only after presenting a strictly newer mapping;
+the host must publish a recoverable fresh image when observation is stable again.
+`None` grants no automatic-resume permission. Repeated cleanup notifications may
+raise this barrier, and a pending cleanup cannot carry it.
 `CleanupResult` distinguishes confirmed release from pending native cleanup;
 absence of a cleanup result means the operation did not perform cleanup.
 `Detached` confirms logical view retirement and reports its cleanup result in the
@@ -53,6 +70,16 @@ must not be treated as permission to acquire a replacement input lease.
 are physical image pixels. Only the host resolves a saved mapping into its native
 window snapshot; received geometry never creates a native window token. Resize
 requests specify physical client area. This phase has no text/IME channel.
+
+`VideoHeader.surfaces` and `Mapping.surfaces` describe one composed family in
+top-to-bottom order, bounded to 16 surfaces. Each surface retains its native
+window/client geometry, enabled/foreground observations and capture timestamp.
+All capture origins equal the composed canvas origin. The root is present even
+when disabled by a modal window. A client tests the first surface containing
+the point in its **window** rectangle, then requires that surface's enabled
+client area; disabled and nonclient areas cannot fall through to lower windows.
+Surface metadata belongs to those exact pixels, independently of catalog event
+delivery. The host alone validates the saved native snapshots before injecting.
 
 ## Transport and credentials
 

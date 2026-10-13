@@ -43,6 +43,14 @@ client area in the video to send input. Attach / switch also displays the select
 row. Switching releases and detaches the old target before attaching the new one;
 rapid selections keep only the latest requested target. The status line names
 the current window and shows the pending target during a switch.
+The list groups native relationships by APP and parent, showing `Independent`,
+`Owned`, and `Menu` roles plus disabled/foreground observations. Selecting an
+owned/menu row selects its confirmed independent ancestor. New popups are
+composited into the current video by the host without changing the attachment;
+closing one reveals the underlying window. Another independent window in the
+same APP remains selectable after the original root closes. Catalog pushes
+(`WindowOpened`, `WindowChanged`, `WindowClosed`, `AppClosed`) remain visible in
+the protocol log; `state` includes the full current catalog and presented header.
 The status line distinguishes activation/reset in progress from ready or
 paused input. A first click is held in a bounded pending gesture until the remote
 activation and reset are acknowledged and an updated image mapping is ready.
@@ -60,6 +68,21 @@ If an owned UP is blocked behind motion or another DOWN while activation is
 still pending, the gesture is cancelled and owned input is released immediately.
 An activation result carries its own fresh geometry; the click waits
 for a new picture carrying that revision instead of reusing its pre-focus map.
+For modal activation this is the actual activated window's revision, not the
+root's. Every presented frame carries a top-to-bottom surface table. Input hits
+the first window rectangle, then checks that window's enabled client area;
+disabled windows and visible nonclient pixels block input to windows below them.
+Opening, removing, moving, disabling or reordering a surface cancels an old
+pending gesture. A confirmed host cleanup after family membership changes may
+permit one fresh reset while the viewer remains focused and that family remains
+foreground. The client first presents a mapping strictly newer than the host's
+`resume_after_mapping` barrier, with an enabled foreground surface, then sends
+that reset. Input still waits for its acknowledgement and a subsequent updated
+picture. Old in-flight pictures and acknowledgements cannot reopen input;
+repeated cleanup notifications can raise the barrier without extending its
+five-second deadline. Pending cleanup, failed reset, local focus loss and
+attachment changes never trigger a reset loop. Scripted sessions without native
+viewer focus must explicitly use `focus` or `inputreset` after cleanup.
 
 Wait for `connected` and the server `Welcome` event before sending requests.
 Each command has a caller-assigned nonzero `id`; IDs must be unique while a
@@ -140,13 +163,13 @@ opaque; it does not implement a shaped or translucent product window.
 
 Events use the `event` discriminator: `ready`, `connected`, `reply`, `server`,
 `frame`, `state`, `sample`, `queue`, `focus`, `input_ignored`, `error`,
-`disconnected`, `session_changed`, `view`, and `quit`. `reply.message` and
+`disconnected`, `session_changed`, `input_resume`, `view`, and `quit`. `reply.message` and
 `server.message` contain `anyremote-session::ServerEvent` with its native serde
 representation. `sample.points` entries contain `point` and `[B,G,R,A]` in
 `bgra`; presented samples additionally include `capture_point`, client origin,
 client size, and capture timestamp.
 
-Frame diagnostics include generation, sequence, mapping, dimensions, timing,
+Frame diagnostics include generation, sequence, mapping, surface routing, dimensions, timing,
 compressed picture/raw alpha bytes and queue counters. They are emitted on the
 first presented frame, IDRs, and each 60th presentation. `state` provides current
 metadata on demand. There are no recurring diagnostic/presentation timers.

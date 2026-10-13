@@ -22,8 +22,8 @@ mod native {
                     SetThreadDpiAwarenessContext,
                 },
                 Input::KeyboardAndMouse::{
-                    GetAsyncKeyState, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
-                    VK_F24, VK_LBUTTON,
+                    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, ReleaseCapture,
+                    SetCapture, SetFocus, VK_F24, VK_LBUTTON,
                 },
                 WindowsAndMessaging::*,
             },
@@ -324,6 +324,90 @@ mod native {
         [DOWNS.get(), UPS.get(), LEFT_DOWNS.get(), LEFT_UPS.get()]
     }
 
+    fn verify_scope(
+        input: &mut InputController,
+        tracker: &WindowTracker,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let primary = input.target().clone();
+        let modal = Cover::new()?;
+        let member = tracker.track(modal.0)?;
+        let before = input.keyboard_state();
+        input.set_targets(&[primary.clone(), member.clone()])?;
+        if input.keyboard_state() != before {
+            return Err("adding a scope member changed keyboard ownership".into());
+        }
+        if input.set_targets(std::slice::from_ref(&member)).is_ok()
+            || input
+                .set_targets(&[primary.clone(), member.clone(), member.clone()])
+                .is_ok()
+            || input.keyboard_state() != before
+        {
+            return Err("invalid scope update changed existing ownership".into());
+        }
+        // SAFETY: This VM fixture owns both windows. Simulate a disabled owner
+        // and an independently focused modal member without another controller.
+        unsafe {
+            let _ = EnableWindow(primary.hwnd(), false);
+            let _ = SetForegroundWindow(modal.0);
+            let _ = SetFocus(Some(modal.0));
+        }
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut expected = receipts();
+            input.keyboard(20, &[KeyboardEvent::KeyboardReset { epoch: 20 }])?;
+            input.keyboard(21, &[key(20, true)])?;
+            expected[0] += 1;
+            wait_receipt(expected)?;
+            let geometry = snapshot(&member)?;
+            input.button(
+                20,
+                &geometry,
+                ClientPoint { x: 60, y: 60 },
+                Button::Left,
+                true,
+            )?;
+            expected[2] += 1;
+            wait_receipt(expected)?;
+            ALLOW_CANCEL.set(false);
+            let removal = input.set_targets(std::slice::from_ref(&primary));
+            if !matches!(removal, Err(ref error) if error.cleanup.is_some())
+                || !input.owns_button(Button::Left)
+                || input.keyboard_state().synchronized
+            {
+                return Err("failed member removal discarded scoped ownership".into());
+            }
+            expected[1] += 1;
+            wait_receipt(expected)?;
+            ALLOW_CANCEL.set(true);
+            // The failed replacement must retain the old modal authorization,
+            // so this reset can finish the previously rejected pointer cleanup.
+            input.keyboard(22, &[KeyboardEvent::KeyboardReset { epoch: 21 }])?;
+            expected[3] += 1;
+            wait_receipt(expected)?;
+            if input.owns_button(Button::Left) {
+                return Err("scoped reset did not release the modal button".into());
+            }
+            input.set_targets(std::slice::from_ref(&primary))?;
+            if input.keyboard_state().synchronized {
+                return Err("scope removal did not invalidate the old input epoch".into());
+            }
+            println!(
+                "scope=true disabled_primary_modal_input=true removal_failure_preserved_scope=true scoped_capture_cleanup=true"
+            );
+            Ok(())
+        })();
+        ALLOW_CANCEL.set(true);
+        let cleanup = input.release_all();
+        // SAFETY: Restore only this fixture's owner after the modal test, on all
+        // result paths, before the modal and controller are destroyed.
+        unsafe {
+            let _ = EnableWindow(primary.hwnd(), true);
+            let _ = SetForegroundWindow(primary.hwnd());
+            let _ = SetFocus(Some(primary.hwnd()));
+        }
+        cleanup?;
+        result
+    }
+
     fn wait_receipt(expected: [u32; 4]) -> Result<(), Box<dyn std::error::Error>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -588,6 +672,7 @@ mod native {
                 return Err("left mouse button remains held after reset".into());
             }
             verify_begin_click(&mut input)?;
+            verify_scope(&mut input, &tracker)?;
             Ok(())
         })();
         if result.is_err() {

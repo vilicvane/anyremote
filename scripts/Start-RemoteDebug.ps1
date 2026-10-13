@@ -5,6 +5,7 @@ param(
     [string]$Endpoint = '127.0.0.1:47990',
     [string]$IdentityDirectory,
     [UInt64[]]$Window = @(),
+    [UInt64[]]$AppWindow = @(),
     [switch]$Fixture,
     [switch]$Software,
     [switch]$NoActivate,
@@ -36,11 +37,12 @@ switch ($Mode) {
         & $binary identities --directory $IdentityDirectory
     }
     'Host' {
-        if (-not $Fixture -and $Window.Count -eq 0) {
-            throw 'Select one or more -Window HWND values, or -Fixture in ANYREMOTE-LAB.'
+        if (-not $Fixture -and $Window.Count -eq 0 -and $AppWindow.Count -eq 0) {
+            throw 'Select -Window HWND (owned family), -AppWindow HWND (process windows), or -Fixture in ANYREMOTE-LAB.'
         }
         $arguments = @('--listen', $Endpoint, '--identity', (Join-Path $IdentityDirectory 'server.json'))
         foreach ($handle in $Window) { $arguments += @('--window', [string]$handle) }
+        foreach ($handle in $AppWindow) { $arguments += @('--app-window', [string]$handle) }
         if ($Fixture) { $arguments += '--fixture' }
         if ($Software) { $arguments += '--software' }
         & $binary @arguments

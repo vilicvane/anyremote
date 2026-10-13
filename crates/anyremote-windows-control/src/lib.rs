@@ -6,6 +6,8 @@ mod click;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod discovery;
+#[cfg(windows)]
 mod error;
 #[cfg(windows)]
 mod geometry;
@@ -16,6 +18,8 @@ mod watch;
 #[cfg(windows)]
 mod window;
 
+#[cfg(windows)]
+pub use discovery::{DesktopSnapshot, DiscoveredWindow, UnavailableWindow};
 #[cfg(windows)]
 pub use error::Error;
 #[cfg(windows)]

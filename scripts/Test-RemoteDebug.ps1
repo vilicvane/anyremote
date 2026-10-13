@@ -2,10 +2,13 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BinaryDirectory,
-    [Parameter(Mandatory)][string]$EvidenceDirectory
+    [Parameter(Mandatory)][string]$EvidenceDirectory,
+    [switch]$WindowFamily,
+    [switch]$ViewerFocus
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ViewerFocus -and -not $WindowFamily) { throw '-ViewerFocus requires -WindowFamily.' }
 if ($env:COMPUTERNAME -cne 'ANYREMOTE-LAB') { throw 'Run only on the dedicated ANYREMOTE-LAB interactive desktop.' }
 if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { throw 'An interactive desktop is required.' }
 $BinaryDirectory = [IO.Path]::GetFullPath($BinaryDirectory)
@@ -211,6 +214,34 @@ function Reply([hashtable]$Command, [string]$Variant) {
 function Focus-Target {
     $mark = $script:observed.Count
     $activation = Reply @{ cmd = 'focus' } 'Activation'
+    if ($WindowFamily -and $activation.outcome -eq 'NotForeground') {
+        # This VM-owned test deliberately posts native viewer messages. Windows
+        # may deny programmatic activation; the resulting BeginClick must still
+        # carry one actual test DOWN/UP through the remote guarded input path.
+        # This is WndProc coverage, not a claim of local physical SendInput.
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            $frameMark = $script:observed.Count
+            $null = Reply @{ cmd = 'keyframe' } 'KeyframeRequested'
+            $null = Wait-Lab 'client' { param($e) $e.event -eq 'frame' -and $e.presented } $frameMark
+            $header = (Read-Pixels 'sample' @(1, 1)).header
+            $surface = @($header.surfaces | Where-Object window_id -eq $activation.window.window_id)
+            $fresh = $header.attachment -eq $activation.attachment -and $surface.Count -eq 1 -and $surface[0].enabled -and $surface[0].geometry.input_revision -ge $activation.window.geometry.input_revision
+            if ($fresh) { break }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $fresh) { throw 'Activation fallback did not obtain its matching presented geometry' }
+        $imagePoint = Family-Point $header $activation.window.window_id @(60, 60)
+        $point = Surface-Point $imagePoint $header
+        $clickMark = $script:observed.Count
+        $client.PostOwnedClick($surfaceHwnd, $point[0], $point[1])
+        $down = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 -and $e.point[0] -eq 60 -and $e.point[1] -eq 60 } $clickMark
+        $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 -and $e.hwnd -eq $down.hwnd } $clickMark
+        $null = Wait-Lab 'client' { param($e) $e.message.InputResult.attachment -eq $activation.attachment -and $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -and $e.message.InputResult.state.buttons -contains 'Left' } $clickMark
+        $null = Wait-Lab 'client' { param($e) $e.message.InputResult.attachment -eq $activation.attachment -and $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -and $null -eq $e.message.InputResult.sequence -and $e.message.InputResult.state.buttons.Count -eq 0 } $clickMark
+        $mark = $script:observed.Count
+        $activation = Reply @{ cmd = 'focus' } 'Activation'
+        $checks.Add('VM-owned viewer WndProc test DOWN/UP activates a fixture after programmatic activation was denied; native receipt and empty button ownership confirmed')
+    }
     if ($activation.outcome -ne 'Foreground' -or -not $activation.window.foreground -or $activation.window.geometry.input_revision -eq 0) {
         throw ('Focus did not confirm current foreground geometry: ' + ($activation | ConvertTo-Json -Depth 20 -Compress))
     }
@@ -399,6 +430,237 @@ function Assert-UiWindowSwitch($Target, $Other, $OriginalAttachment) {
     $checks.Add('owned listbox WndProc: B-to-A returns to the original live source, with one fresh attachment and A white pixels; no system SendInput claim')
 }
 
+function Tap-FamilyKey([int]$VirtualKey) {
+    $null = Reply @{ cmd = 'key'; message = 256; virtual_key = $VirtualKey; lparam = 1 } 'InputResult'
+    $null = Reply @{ cmd = 'key'; message = 257; virtual_key = $VirtualKey; lparam = 3221225473 } 'InputResult'
+}
+
+function Family-Frame([ulong]$AttachmentId, [ulong[]]$SurfaceIds) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $mark = $script:observed.Count
+        $null = Reply @{ cmd = 'keyframe' } 'KeyframeRequested'
+        $null = Wait-Lab 'client' { param($e) $e.event -eq 'frame' -and $e.presented } $mark
+        $sample = Read-Pixels 'sample' @(1, 1)
+        $ids = @($sample.header.surfaces | ForEach-Object window_id | Sort-Object)
+        $expected = @($SurfaceIds | Sort-Object)
+        if ($sample.header.attachment -eq $AttachmentId -and ($ids -join ',') -eq ($expected -join ',')) {
+            return $sample.header
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'No presented frame contained the expected exact window family'
+}
+
+function Family-Point($Header, [ulong]$WindowId, [int[]]$ClientPoint) {
+    $surface = @($Header.surfaces | Where-Object window_id -eq $WindowId)
+    if ($surface.Count -ne 1 -or -not $surface[0].enabled) { throw 'Requested family surface is absent or disabled' }
+    $geometry = $surface[0].geometry
+    $point = @([int]($geometry.client[0] + $ClientPoint[0] - $geometry.capture_origin[0]), [int]($geometry.client[1] + $ClientPoint[1] - $geometry.capture_origin[1]))
+    if ($point[0] -lt 0 -or $point[1] -lt 0 -or $point[0] -ge $Header.size[0] -or $point[1] -ge $Header.size[1]) { throw 'Family client point falls outside the composed image' }
+    return ,$point
+}
+
+function Click-FamilyPoint([int[]]$Point) {
+    # These commands travel through QUIC to guarded native SendInput in the VM.
+    $null = Reply @{ cmd = 'button'; point = $Point; button = 'left'; down = $true } 'InputResult'
+    $null = Reply @{ cmd = 'button'; point = $Point; button = 'left'; down = $false } 'InputResult'
+}
+
+function Assert-FamilyAttachment($Attachment, [int]$After) {
+    Assert-SingleAttachment (Reply @{ cmd = 'state' } 'Status').status $Attachment
+    for ($index = $After; $index -lt $script:observed.Count; $index++) {
+        $entry = $script:observed[$index]
+        if ($entry.Name -ne 'client') { continue }
+        if ($null -ne $entry.Value.message.Attached -or $null -ne $entry.Value.message.Detached -or $null -ne $entry.Value.message.AttachmentRetired) {
+            throw 'Opening or closing an associated popup replaced the attachment'
+        }
+    }
+    Assert-NoInputFailure $After
+}
+
+function Assert-FamilyList([ulong]$AppId, [ulong[]]$ExpectedIds) {
+    $listed = @((Reply @{ cmd = 'list' } 'Windows').windows)
+    if (@($listed | Where-Object app_id -ne $AppId).Count -ne 0) { throw 'An unrelated application entered the explicit fixture catalog' }
+    $actual = @($listed | ForEach-Object window_id | Sort-Object)
+    $expected = @($ExpectedIds | Sort-Object)
+    if (($actual -join ',') -ne ($expected -join ',')) { throw 'ListWindows does not match the observed dynamic window lifetime events' }
+    return ,$listed
+}
+
+function Focus-FamilyViewer($Target, $Attachment) {
+    $header = Family-Frame $Attachment.id @($Target.window_id)
+    $point = Surface-Point (Family-Point $header $Target.window_id @(60, 60)) $header
+    $before = Client-State
+    $source = $ready.windows | Where-Object window_id -eq $Target.window_id
+    $mark = $script:observed.Count
+    # Deliberate native WndProc test injection into this VM-owned viewer. The
+    # surface's own DOWN handling calls SetFocus; no fake Focus event is sent.
+    $client.PostOwnedClick($surfaceHwnd, $point[0], $point[1])
+    if (-not $before.focused) {
+        $null = Wait-Lab 'client' { param($e) $e.event -eq 'focus' -and $e.focused } $mark
+    }
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 513 -and $e.point[0] -eq 60 -and $e.point[1] -eq 60 } $mark
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 514 } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.attachment -eq $Attachment.id -and $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -and $e.message.InputResult.state.buttons -contains 'Left' } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputResult.attachment -eq $Attachment.id -and $e.message.InputResult.outcome -eq 'Accepted' -and $e.message.InputResult.state.keyboard.synchronized -and $null -eq $e.message.InputResult.sequence -and $e.message.InputResult.state.buttons.Count -eq 0 } $mark
+    $focused = Client-State
+    if (-not $focused.focused -or -not $focused.synchronized -or $focused.attachment.id -ne $Attachment.id) { throw 'Native surface click did not leave the same viewer focused and synchronized' }
+    Assert-NoInputFailure $mark
+    $checks.Add('VM-owned viewer WndProc DOWN/UP establishes local surface focus and confirmed remote input; no local physical SendInput claim')
+}
+
+function Resume-FamilyInput([ulong]$AttachmentId, [int]$After, [ulong]$PreviousMapping) {
+    # Scope removal invalidates its shared epoch after native releases complete.
+    # Stdio cannot assume that a local viewer is focused; only a focused native
+    # viewer may automatically resume. Establish the next epoch explicitly even
+    # if an earlier fallback test click happened to focus the local video surface.
+    $notice = (Wait-Lab 'client' { param($e) $e.message.InputState.attachment -eq $AttachmentId -and $e.message.InputState.cleanup -eq 'Complete' } $After).message.InputState
+    $cleaned = $notice.state
+    if ($cleaned.keyboard.synchronized -or $cleaned.keyboard.pressed.Count -ne 0 -or $cleaned.buttons.Count -ne 0) { throw 'Family membership cleanup did not report empty, unsynchronized ownership' }
+    if ($ViewerFocus) {
+        # No Focus/Inputreset request or sample/keyframe request may supply this
+        # recovery. The actual focused-viewer path must schedule it itself.
+        $automatic = Wait-Lab 'client' { param($e) $e.event -eq 'input_resume' -and $e.attachment -eq $AttachmentId -and $e.epoch -gt $cleaned.keyboard.epoch } $After
+        if ($null -eq $notice.resume_after_mapping -or $notice.resume_after_mapping -lt $PreviousMapping -or $automatic.resume_after_mapping -ne $notice.resume_after_mapping -or $automatic.presented_mapping -le $notice.resume_after_mapping) { throw 'Automatic resume did not wait beyond the host cleanup mapping floor' }
+        $afterResume = $After
+        for ($index = $After; $index -lt $script:observed.Count; $index++) {
+            if ([object]::ReferenceEquals($script:observed[$index].Value, $automatic)) { $afterResume = $index + 1; break }
+        }
+        $presentedBeforeResume = $false
+        # Media and input notifications are independent QUIC streams: their
+        # arrival order may differ, but the newer picture must actually have
+        # been presented before input_resume, never merely received or queued.
+        for ($index = $After; $index -lt $afterResume - 1; $index++) {
+            $entry = $script:observed[$index]
+            $e = $entry.Value
+            if ($entry.Name -eq 'client' -and $e.event -eq 'frame' -and $e.presented -and $e.attachment -eq $AttachmentId -and $e.mapping_id -eq $automatic.presented_mapping -and $e.surfaces.Count -eq 1 -and $e.surfaces[0].enabled -and $e.surfaces[0].foreground) { $presentedBeforeResume = $true; break }
+        }
+        if (-not $presentedBeforeResume) { throw 'Input resumed before a matching newer foreground picture was presented' }
+        $null = Wait-Lab 'client' { param($e) $e.message.InputResult.attachment -eq $AttachmentId -and $e.message.InputResult.outcome -eq 'Accepted' -and $null -ne $e.message.InputResult.sequence -and $e.message.InputResult.state.keyboard.epoch -eq $automatic.epoch -and $e.message.InputResult.state.keyboard.synchronized -and $e.message.InputResult.state.keyboard.pressed.Count -eq 0 -and $e.message.InputResult.state.buttons.Count -eq 0 } $afterResume
+        $null = Wait-Lab 'client' { param($e) $e.event -eq 'frame' -and $e.presented -and $e.attachment -eq $AttachmentId -and $e.mapping_id -gt $PreviousMapping -and $e.surfaces.Count -eq 1 -and $e.surfaces[0].enabled -and $e.surfaces[0].foreground } $afterResume
+    } else {
+        Focus-Target
+    }
+    $resumed = Client-State
+    if ($resumed.attachment.id -ne $AttachmentId -or -not $resumed.synchronized -or $resumed.epoch -le $cleaned.keyboard.epoch) { throw 'Family input resume did not confirm a newer epoch on the same attachment' }
+    if ($ViewerFocus) {
+        if (-not $resumed.focused -or $resumed.epoch -ne $automatic.epoch) { throw 'Automatic family resume did not retain local viewer focus and its confirmed epoch' }
+        $checks.Add('focused viewer presents beyond the cleanup mapping floor before automatic input_resume and new-epoch reset ACK; no explicit Focus/Inputreset')
+    }
+}
+
+function Assert-WindowFamily($Target, $InitialWindows, $Attachment) {
+    $app = [ulong]$Target.app_id
+    $source = $ready.windows | Where-Object window_id -eq $Target.window_id
+    $other = $InitialWindows | Where-Object window_id -ne $Target.window_id
+    if ($app -eq 0 -or $other.app_id -ne $app -or $Target.role -ne 'Independent' -or $other.role -ne 'Independent') { throw 'Initial independent windows did not share the authorized APP lifetime' }
+    $initialIds = @($InitialWindows | ForEach-Object window_id)
+
+    $mark = $script:observed.Count
+    Tap-FamilyKey 119 # F8, actual native key UP opens a native popup menu.
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'menu_open' -and $e.hwnd -eq $source.hwnd } $mark
+    $menu = (Wait-Lab 'client' { param($e) $e.message.WindowOpened.window.role -eq 'Menu' } $mark).message.WindowOpened.window
+    if ($menu.app_id -ne $app -or $menu.parent_window_id -ne $Target.window_id) { throw 'Native menu relationship was not preserved' }
+    $header = Family-Frame $Attachment.id @($Target.window_id, $menu.window_id)
+    if ($header.surfaces[0].window_id -ne $menu.window_id) { throw 'Menu is not the frontmost composed input surface' }
+    $null = Assert-FamilyList $app ($initialIds + @($menu.window_id))
+    Assert-FamilyAttachment $Attachment $mark
+    $checks.Add('native F8 popup publishes Menu identity/parent and appears above its root in one attachment and composed frame')
+
+    # The first native menu row begins immediately below its client edge. Use
+    # its own geometry, not the root image extent or an assumed canvas origin.
+    $point = Family-Point $header $menu.window_id @(20, 12)
+    $menuCloseMark = $script:observed.Count
+    Click-FamilyPoint $point
+    $selected = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'menu_selected' -and $e.hwnd -eq $source.hwnd } $mark
+    if ($selected.command -ne 4) { throw 'Native menu click did not select its first Toggle item' }
+    $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $menu.window_id } $mark
+    Resume-FamilyInput $Attachment.id $menuCloseMark $header.mapping_id
+    $null = Family-Frame $Attachment.id @($Target.window_id)
+    $null = Assert-Color $true $Target.window_id $Attachment.id
+    $null = Assert-FamilyList $app $initialIds
+    Assert-FamilyAttachment $Attachment $mark
+    $checks.Add('remote pointer selects the real native menu item; root changes to white and menu retires without replacing its attachment')
+
+    $mark = $script:observed.Count
+    Tap-FamilyKey 120 # F9 opens a native owned window and disables its owner.
+    $created = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'created' -and $e.kind -eq 'modal' -and $e.owner -eq $source.hwnd } $mark
+    $modal = (Wait-Lab 'client' { param($e) $e.message.WindowOpened.window.role -eq 'Owned' -and $e.message.WindowOpened.window.parent_window_id -eq $Target.window_id } $mark).message.WindowOpened.window
+    if ($modal.app_id -ne $app) { throw 'Owned modal belongs to a different APP lifetime' }
+    $header = Family-Frame $Attachment.id @($Target.window_id, $modal.window_id)
+    $rootSurface = $header.surfaces | Where-Object window_id -eq $Target.window_id
+    if ($rootSurface.enabled -or $header.surfaces[0].window_id -ne $modal.window_id) { throw 'Disabled owner/modal composition order is wrong' }
+    $null = Assert-FamilyList $app ($initialIds + @($modal.window_id))
+    $clickMark = $script:observed.Count
+    $point = Family-Point $header $modal.window_id @(60, 60)
+    Click-FamilyPoint $point
+    $click = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $created.hwnd -and $e.message -eq 514 } $clickMark
+    if ($click.point[0] -ne 60 -or $click.point[1] -ne 60) { throw 'Composed modal click was not routed to its exact native client pixel' }
+    Tap-FamilyKey 135 # Modal's independent black/white oracle.
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $header = Family-Frame $Attachment.id @($Target.window_id, $modal.window_id)
+        $point = Family-Point $header $modal.window_id @(60, 60)
+        $decoded = Read-Pixels 'sample' $point
+        $presented = Read-Pixels 'sample-presented' $point
+        $white = @($decoded.points[0].bgra[0..2] + $presented.points[0].bgra[0..2] | Where-Object { $_ -le 235 }).Count -eq 0
+        if ($white) { break }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not $white) { throw 'Modal native F24 change did not reach decoded and presented composed pixels' }
+    Assert-FamilyAttachment $Attachment $mark
+    $checks.Add('owned modal disables its owner, stays in the same attachment, receives the exact remote client click and keyboard, and presents its own changed pixels')
+
+    $modalCloseMark = $script:observed.Count
+    Tap-FamilyKey 27 # Esc closes the owned modal, re-enabling its original owner.
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'owner_enabled' -and $e.hwnd -eq $source.hwnd -and $e.enabled } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $modal.window_id } $mark
+    Resume-FamilyInput $Attachment.id $modalCloseMark $header.mapping_id
+    $header = Family-Frame $Attachment.id @($Target.window_id)
+    if (-not $header.surfaces[0].enabled) { throw 'Modal closure left the owner disabled in the frame mapping' }
+    $null = Assert-FamilyList $app $initialIds
+    Assert-FamilyAttachment $Attachment $mark
+    $checks.Add('Esc retires only the modal and restores the original enabled window in the existing attachment')
+
+    $mark = $script:observed.Count
+    Tap-FamilyKey 121 # F10 creates a separate ownerless top-level in the same APP.
+    $createdTop = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'created' -and $e.kind -eq 'top_level' } $mark
+    $independent = (Wait-Lab 'client' { param($e) $e.message.WindowOpened.window.role -eq 'Independent' } $mark).message.WindowOpened.window
+    if ($independent.app_id -ne $app -or $null -ne $independent.parent_window_id -or $independent.window_id -in $initialIds) { throw 'New independent window was not assigned a fresh ID in the same APP' }
+    $null = Assert-FamilyList $app ($initialIds + @($independent.window_id))
+    Assert-FamilyAttachment $Attachment $mark
+    $selected = Reply @{ cmd = 'attach'; window_id = $independent.window_id } 'Attached'
+    Focus-Target
+    $null = Assert-Color $false $independent.window_id $selected.attachment.id
+    if ($selected.attachment.app_id -ne $app -or $selected.attachment.id -eq $Attachment.id) { throw 'Independent selection did not keep the APP with a fresh single attachment' }
+    $checks.Add('native F10 announces a new independent top-level in the same APP; selecting it presents its own black pixels through one fresh attachment')
+
+    $mark = $script:observed.Count
+    $hostProcess.CloseOwnedWindow([long]$source.hwnd)
+    $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $Target.window_id } $mark
+    Assert-SingleAttachment (Reply @{ cmd = 'state' } 'Status').status $selected.attachment
+    $null = Assert-FamilyList $app @($other.window_id, $independent.window_id)
+    $null = Assert-Color $false $independent.window_id $selected.attachment.id
+    for ($index = $mark; $index -lt $script:observed.Count; $index++) {
+        if ($script:observed[$index].Value.message.AppClosed.app_id -eq $app) { throw 'Closing the original window incorrectly retired the still-live APP' }
+    }
+    $checks.Add('closing the original window leaves its independently selected sibling, APP identity, attachment and rendered pixels alive')
+
+    $otherNative = $ready.windows | Where-Object window_id -eq $other.window_id
+    $hostProcess.CloseOwnedWindow([long]$otherNative.hwnd)
+    $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $other.window_id } $mark
+    $null = Assert-FamilyList $app @($independent.window_id)
+    $mark = $script:observed.Count
+    Tap-FamilyKey 122 # F11 closes only the selected last top-level.
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'destroyed' -and $e.hwnd -eq $createdTop.hwnd } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $independent.window_id } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.AppClosed.app_id -eq $app } $mark
+    $retired = (Wait-Lab 'client' { param($e) $e.message.AttachmentRetired.attachment -eq $selected.attachment.id } $mark).message.AttachmentRetired
+    if ($retired.reason -ne 'SourceClosed' -or $retired.cleanup -ne 'Complete') { throw 'Last window did not retire with confirmed input cleanup' }
+    $null = Assert-FamilyList $app @()
+    if ((Reply @{ cmd = 'state' } 'Status').status.attachments.Count -ne 0) { throw 'Last APP window left an attachment alive' }
+    $checks.Add('closing the last native top-level emits WindowClosed and AppClosed, retires its attachment, and leaves the authenticated session usable')
+}
+
 try {
     $identity = Join-Path $EvidenceDirectory 'identities'
     & (Join-Path $BinaryDirectory 'anyremote-debug-client.exe') identities --directory $identity
@@ -423,6 +685,10 @@ try {
     $null = Assert-Color $false
     $checks.Add('authenticated QUIC, explicit window enumeration, attach, native presentation')
 
+    if ($WindowFamily) {
+        if ($ViewerFocus) { Focus-FamilyViewer $target $attached.attachment }
+        Assert-WindowFamily $target $windows $attached.attachment
+    } else {
     $nativeMark = $script:observed.Count
     $down = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputResult'
     if ($down.state.keyboard.pressed.Count -ne 1) { throw 'DOWN not held in receiver state' }
@@ -512,6 +778,7 @@ try {
     if ($retired.cleanup -ne 'Complete') { throw 'Source closed with native cleanup pending' }
     $null = Wait-Lab 'client' { param($e) $e.message.WindowClosed.window_id -eq $target.window_id } $mark
     $checks.Add('source closure reported, active attachment retired')
+    }
     $quitId = Send-Debug @{ cmd = 'quit' }
     if (-not $client.Process.WaitForExit(10000) -or $client.Process.ExitCode -ne 0) { throw 'Client clean exit failed' }
     $hostProcess.Send('quit')

@@ -47,6 +47,9 @@ pub struct Geometry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub window_id: u64,
+    pub app_id: u64,
+    pub role: WindowRole,
+    pub parent_window_id: Option<u64>,
     pub title: String,
     pub process_id: u32,
     pub geometry: Geometry,
@@ -56,11 +59,20 @@ pub struct WindowInfo {
     pub foreground: bool,
 }
 
-/// One connection's view of a stable server-side window lifetime.
+/// Confirmed native relationship; `Owned` does not imply modal behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowRole {
+    Independent,
+    Owned,
+    Menu,
+}
+
+/// One connection's view of an independent window and its composed popup family.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: u64,
     pub connection_id: u64,
+    pub app_id: u64,
     pub window_id: u64,
 }
 
@@ -307,6 +319,10 @@ pub enum ServerEvent {
         attachment: u64,
         state: InputSnapshot,
         cleanup: Option<CleanupResult>,
+        /// Highest mapping published before completed cleanup. Automatic resume
+        /// must first present a strictly newer mapping. `Some(0)` means no frame
+        /// was published yet; `None` provides no automatic-resume permission.
+        resume_after_mapping: Option<u64>,
     },
     /// Unsolicited logical retirement, independently of native cleanup success.
     AttachmentRetired {
@@ -314,17 +330,25 @@ pub enum ServerEvent {
         reason: RetirementReason,
         cleanup: CleanupResult,
     },
+    WindowOpened {
+        window: WindowInfo,
+    },
     WindowChanged {
         window: WindowInfo,
     },
     WindowClosed {
         window_id: u64,
     },
+    /// Last admitted window of this APP lifetime closed; the connection stays live.
+    AppClosed {
+        app_id: u64,
+    },
     Mapping {
         attachment: u64,
         mapping_id: u64,
         geometry: Geometry,
         size: [u32; 2],
+        surfaces: Vec<crate::media::SurfaceMapping>,
     },
     Lease {
         lease: LeaseState,
@@ -357,8 +381,10 @@ impl ServerEvent {
             Self::Welcome { .. }
             | Self::InputState { .. }
             | Self::AttachmentRetired { .. }
+            | Self::WindowOpened { .. }
             | Self::WindowChanged { .. }
             | Self::WindowClosed { .. }
+            | Self::AppClosed { .. }
             | Self::Mapping { .. }
             | Self::Lease { .. }
             | Self::Fault { .. } => None,

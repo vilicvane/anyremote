@@ -9,8 +9,56 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum uncompressed visible BGRA bytes represented by one frame.
 pub const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+/// Bounded number of native surfaces represented by one composed picture.
+pub const MAX_SURFACES: usize = 16;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAGIC: [u8; 4] = *b"ARV1";
+
+/// One captured surface in the composed picture's top-to-bottom input order.
+/// Window/client rectangles retain their native physical screen geometry;
+/// every capture origin is the same composed canvas origin.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceMapping {
+    pub window_id: u64,
+    pub geometry: Geometry,
+    pub enabled: bool,
+    pub foreground: bool,
+    /// Time of these surface pixels, even when another surface changes later.
+    pub capture_timestamp_100ns: i64,
+}
+
+/// Check routing metadata independently of a media payload.
+pub fn validate_surfaces(surfaces: &[SurfaceMapping], origin: [i32; 2]) -> Result<()> {
+    ensure!(
+        !surfaces.is_empty() && surfaces.len() <= MAX_SURFACES,
+        "invalid composed surface count"
+    );
+    for (index, surface) in surfaces.iter().enumerate() {
+        ensure!(
+            surface.window_id != 0
+                && !surfaces[..index]
+                    .iter()
+                    .any(|old| old.window_id == surface.window_id),
+            "zero or duplicate surface identity"
+        );
+        ensure!(
+            surface.geometry.capture_origin == origin,
+            "surface canvas origin differs"
+        );
+        ensure!(
+            surface.capture_timestamp_100ns >= 0,
+            "invalid surface capture time"
+        );
+        for rect in [surface.geometry.window, surface.geometry.client] {
+            ensure!(
+                rect[2] > rect[0] && rect[3] > rect[1],
+                "empty or inverted surface geometry"
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Metadata that must travel with exactly one video picture.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -24,6 +72,8 @@ pub struct VideoHeader {
     pub mapping_id: u64,
     /// Snapshot associated with these pixels; clients cannot create control tokens from it.
     pub geometry: Geometry,
+    /// Exact composition and input routing associated with these pixels.
+    pub surfaces: Vec<SurfaceMapping>,
     /// Logical video stream identity.
     pub stream_id: u64,
     /// Encoder incarnation, incremented on resize or recreation.
@@ -101,6 +151,13 @@ impl VideoHeader {
                 "empty or inverted video geometry"
             );
         }
+        validate_surfaces(&self.surfaces, self.geometry.capture_origin)?;
+        ensure!(
+            self.surfaces
+                .iter()
+                .any(|surface| surface.window_id == self.window_id),
+            "composed picture is missing its root window"
+        );
         Ok(())
     }
 }

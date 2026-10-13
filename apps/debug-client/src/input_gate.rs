@@ -1,32 +1,65 @@
-use anyremote_session::Geometry;
+use anyremote_session::media::SurfaceMapping;
 
-/// Whether an image pixel belongs to the captured window's native client area.
-/// Captures can contain title bars, resize borders, or only part of the client.
+/// Resolve the frontmost window, including disabled windows and nonclient areas.
+/// Those areas block surfaces below them rather than allowing click-through.
+pub(crate) fn hit_surface(
+    point: [i32; 2],
+    size: [u32; 2],
+    surfaces: &[SurfaceMapping],
+) -> Option<&SurfaceMapping> {
+    if (0..2).any(|axis| point[axis] < 0 || point[axis] as u32 >= size[axis]) {
+        return None;
+    }
+    surfaces.iter().find(|surface| {
+        contains(
+            point,
+            surface.geometry.capture_origin,
+            surface.geometry.window,
+        )
+    })
+}
+
+fn contains(point: [i32; 2], origin: [i32; 2], rect: [i32; 4]) -> bool {
+    (0..2).all(|axis| {
+        let screen = i64::from(origin[axis]) + i64::from(point[axis]);
+        screen >= i64::from(rect[axis]) && screen < i64::from(rect[axis + 2])
+    })
+}
+
+/// Whether an image pixel belongs to the topmost surface's enabled client area.
 /// This gate is for positioning/presses; an owned button UP must not be dropped
 /// merely because its pointer moved outside this rectangle.
-pub(crate) fn in_client(point: [i32; 2], size: [u32; 2], geometry: &Geometry) -> bool {
-    (0..2).all(|axis| {
-        if point[axis] < 0 || point[axis] as u32 >= size[axis] {
-            return false;
-        }
-        let screen = i64::from(geometry.capture_origin[axis]) + i64::from(point[axis]);
-        screen >= i64::from(geometry.client[axis]) && screen < i64::from(geometry.client[axis + 2])
+pub(crate) fn in_client(point: [i32; 2], size: [u32; 2], surfaces: &[SurfaceMapping]) -> bool {
+    hit_surface(point, size, surfaces).is_some_and(|surface| {
+        surface.enabled
+            && contains(
+                point,
+                surface.geometry.capture_origin,
+                surface.geometry.client,
+            )
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyremote_session::Geometry;
 
-    fn geometry(origin: [i32; 2], client: [i32; 4]) -> Geometry {
-        Geometry {
-            position_revision: 1,
-            layout_revision: 1,
-            input_revision: 1,
-            window: [0, 0, 1, 1],
-            client,
-            capture_origin: origin,
-        }
+    fn geometry(origin: [i32; 2], client: [i32; 4]) -> [SurfaceMapping; 1] {
+        [SurfaceMapping {
+            window_id: 1,
+            enabled: true,
+            foreground: true,
+            capture_timestamp_100ns: 1,
+            geometry: Geometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 1,
+                window: [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
+                client,
+                capture_origin: origin,
+            },
+        }]
     }
 
     #[test]
@@ -59,5 +92,37 @@ mod tests {
         assert!(!in_client([20, 25], [100, 100], &empty));
         let normal = geometry([0, 0], [0, 0, 100, 100]);
         assert!(!in_client([0, 0], [0, 100], &normal));
+    }
+
+    #[test]
+    fn topmost_disabled_or_nonclient_surface_blocks_underlying_root() {
+        let mut root = geometry([0, 0], [0, 0, 100, 100])[0].clone();
+        root.geometry.window = [0, 0, 100, 100];
+        let mut popup = root.clone();
+        popup.window_id = 2;
+        popup.geometry.window = [20, 20, 70, 70];
+        popup.geometry.client = [22, 30, 68, 68];
+        let mut surfaces = vec![popup, root];
+        assert!(!in_client([40, 25], [100, 100], &surfaces));
+        assert!(in_client([40, 40], [100, 100], &surfaces));
+        surfaces[0].enabled = false;
+        assert!(!in_client([40, 40], [100, 100], &surfaces));
+        assert!(in_client([10, 10], [100, 100], &surfaces));
+        surfaces.reverse();
+        assert!(in_client([40, 40], [100, 100], &surfaces));
+    }
+
+    #[test]
+    fn popup_outside_root_and_empty_canvas_have_distinct_routing() {
+        let mut root = geometry([-20, -20], [0, 0, 60, 60])[0].clone();
+        root.geometry.window = [0, 0, 60, 60];
+        let mut popup = root.clone();
+        popup.window_id = 2;
+        popup.geometry.window = [-20, -20, 20, 20];
+        popup.geometry.client = popup.geometry.window;
+        let surfaces = vec![popup, root];
+        assert!(in_client([5, 5], [100, 100], &surfaces));
+        assert!(!in_client([90, 90], [100, 100], &surfaces));
+        assert!(!in_client([5, 5], [100, 100], &[]));
     }
 }

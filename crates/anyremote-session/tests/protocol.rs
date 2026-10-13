@@ -18,6 +18,9 @@ fn failure(code: ErrorCode) -> Failure {
 fn window(foreground: bool) -> WindowInfo {
     WindowInfo {
         window_id: 8,
+        app_id: 1,
+        role: anyremote_session::WindowRole::Independent,
+        parent_window_id: None,
         title: "source".into(),
         process_id: 20,
         geometry: Geometry {
@@ -41,6 +44,30 @@ fn roundtrip(event: &ServerEvent) -> anyhow::Result<ServerEvent> {
     decoded.validate()?;
     assert_eq!(&decoded, event);
     Ok(decoded)
+}
+
+#[test]
+fn catalog_lifetimes_and_roles_are_explicit_pushes() -> anyhow::Result<()> {
+    let mut popup = window(true);
+    popup.role = anyremote_session::WindowRole::Menu;
+    popup.parent_window_id = Some(7);
+    let opened = ServerEvent::WindowOpened {
+        window: popup.clone(),
+    };
+    assert_eq!(roundtrip(&opened)?.request_id(), None);
+    assert_eq!(
+        roundtrip(&ServerEvent::AppClosed {
+            app_id: popup.app_id
+        })?
+        .request_id(),
+        None
+    );
+    popup.parent_window_id = Some(popup.window_id);
+    assert!(popup.validate().is_err());
+    popup.parent_window_id = None;
+    popup.app_id = 0;
+    assert!(popup.validate().is_err());
+    Ok(())
 }
 
 #[test]
@@ -151,6 +178,7 @@ fn asynchronous_cleanup_and_retirement_cannot_acknowledge_a_request() -> anyhow:
         error: failure(ErrorCode::CleanupPending),
     };
     let state = ServerEvent::InputState {
+        resume_after_mapping: None,
         attachment: 42,
         state: InputSnapshot {
             keyboard: KeyboardState {
@@ -177,6 +205,29 @@ fn asynchronous_cleanup_and_retirement_cannot_acknowledge_a_request() -> anyhow:
         .request_id(),
         Some(request())
     );
+    Ok(())
+}
+
+#[test]
+fn automatic_resume_barrier_requires_confirmed_cleanup_and_allows_no_prior_frame()
+-> anyhow::Result<()> {
+    let mut event = ServerEvent::InputState {
+        attachment: 42,
+        state: InputSnapshot::default(),
+        cleanup: Some(CleanupResult::Complete),
+        resume_after_mapping: Some(0),
+    };
+    roundtrip(&event)?;
+    if let ServerEvent::InputState { cleanup, .. } = &mut event {
+        *cleanup = Some(CleanupResult::Pending {
+            error: failure(ErrorCode::CleanupPending),
+        });
+    }
+    assert!(event.validate().is_err());
+    if let ServerEvent::InputState { cleanup, .. } = &mut event {
+        *cleanup = None;
+    }
+    assert!(event.validate().is_err());
     Ok(())
 }
 

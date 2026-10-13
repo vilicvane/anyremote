@@ -1,6 +1,57 @@
 use super::*;
 use crate::test_support::header;
 
+#[test]
+fn modal_activation_waits_for_that_surface_revision_not_the_root_revision() {
+    let mut input = InputState::default();
+    input.focus(true);
+    input.invalidate().unwrap();
+    input.activate(1, 10, 1, Instant::now());
+    input
+        .activation(1, ActivationOutcome::Foreground, 21, 7)
+        .unwrap();
+    acknowledge_reset(&mut input);
+    let mut frame = header(2, 100);
+    frame.surfaces[0].foreground = false;
+    let mut popup = frame.surfaces[0].clone();
+    popup.window_id = 21;
+    popup.geometry.input_revision = 6;
+    popup.foreground = true;
+    frame.surfaces.insert(0, popup);
+    input.poll(Some(&frame), true, &[], Instant::now()).unwrap();
+    assert!(input.arming());
+    frame.surfaces[0].geometry.input_revision = 7;
+    input.poll(Some(&frame), true, &[], Instant::now()).unwrap();
+    assert!(!input.arming());
+}
+
+#[test]
+fn popup_open_close_disable_or_canvas_move_cancels_old_gesture() {
+    for mutation in 0..4 {
+        let mut input = begin_activation();
+        input
+            .activation(1, ActivationOutcome::NotForeground, 20, 2)
+            .unwrap();
+        let mut frame = header(2, 2);
+        match mutation {
+            0 => {
+                let mut popup = frame.surfaces[0].clone();
+                popup.window_id = 21;
+                frame.surfaces.insert(0, popup);
+            }
+            1 => frame.surfaces.clear(),
+            2 => frame.surfaces[0].enabled = false,
+            _ => frame.surfaces[0].geometry.capture_origin[0] += 1,
+        }
+        assert!(matches!(
+            &input
+                .poll(Some(&frame), false, &[], Instant::now())
+                .unwrap()[..],
+            [PointerEffect::Release("gesture_scene_changed")]
+        ));
+    }
+}
+
 fn down() -> Pointer {
     Pointer::Button {
         point: [30, 30],
@@ -47,18 +98,28 @@ fn foreground_handshake_preserves_same_batch_first_click_and_up() {
     input.queue_pointer(&header(1, 1), up()).unwrap();
     assert!(
         input
-            .activation(1, ActivationOutcome::Foreground, 3)
+            .activation(1, ActivationOutcome::Foreground, 20, 3)
             .unwrap()
     );
     acknowledge_reset(&mut input);
     assert!(
         input
-            .poll(Some(&header(2, 2)), true, 2, Instant::now())
+            .poll(
+                Some(&header(2, 2)),
+                true,
+                &[crate::test_support::window(true, 2)],
+                Instant::now()
+            )
             .unwrap()
             .is_empty()
     );
     let effects = input
-        .poll(Some(&header(3, 3)), true, 3, Instant::now())
+        .poll(
+            Some(&header(3, 3)),
+            true,
+            &[crate::test_support::window(true, 3)],
+            Instant::now(),
+        )
         .unwrap();
     assert!(matches!(
         &effects[..],
@@ -80,7 +141,7 @@ fn activation_after_focus_loss_or_switch_cannot_reopen_input() {
         let epoch = input.epoch();
         assert!(
             !input
-                .activation(1, ActivationOutcome::Foreground, 3)
+                .activation(1, ActivationOutcome::Foreground, 20, 3)
                 .unwrap()
         );
         assert_eq!(input.epoch(), epoch);
@@ -94,18 +155,28 @@ fn denied_activation_uses_its_own_geometry_without_window_push() {
     let mut input = begin_activation();
     assert!(
         input
-            .activation(1, ActivationOutcome::NotForeground, 7)
+            .activation(1, ActivationOutcome::NotForeground, 20, 7)
             .unwrap()
     );
     assert!(
         input
-            .poll(Some(&header(2, 6)), false, 1, Instant::now())
+            .poll(
+                Some(&header(2, 6)),
+                false,
+                &[crate::test_support::window(false, 1)],
+                Instant::now()
+            )
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
         &input
-            .poll(Some(&header(3, 7)), false, 1, Instant::now())
+            .poll(
+                Some(&header(3, 7)),
+                false,
+                &[crate::test_support::window(false, 1)],
+                Instant::now()
+            )
             .unwrap()[..],
         [PointerEffect::BeginClick {
             button: Button::Left,
@@ -118,20 +189,32 @@ fn denied_activation_uses_its_own_geometry_without_window_push() {
 fn accepted_begin_click_up_does_not_wait_for_another_frame_or_foreground() {
     let mut input = begin_activation();
     input
-        .activation(1, ActivationOutcome::NotForeground, 2)
+        .activation(1, ActivationOutcome::NotForeground, 20, 2)
         .unwrap();
     input.queue_pointer(&header(1, 1), up()).unwrap();
     let frame = header(2, 2);
     assert!(matches!(
-        &input.poll(Some(&frame), false, 2, Instant::now()).unwrap()[..],
+        &input
+            .poll(
+                Some(&frame),
+                false,
+                &[crate::test_support::window(false, 2)],
+                Instant::now()
+            )
+            .unwrap()[..],
         [PointerEffect::BeginClick { .. }]
     ));
     let (sequence, _) = input
-        .begin_click(&frame, Button::Left, Instant::now())
+        .begin_click(&frame, 20, Button::Left, Instant::now())
         .unwrap();
     assert!(
         input
-            .poll(Some(&frame), false, 2, Instant::now())
+            .poll(
+                Some(&frame),
+                false,
+                &[crate::test_support::window(false, 2)],
+                Instant::now()
+            )
             .unwrap()
             .is_empty()
     );
@@ -140,7 +223,14 @@ fn accepted_begin_click_up_does_not_wait_for_another_frame_or_foreground() {
             .snapshot(Some(sequence), &state(input.epoch(), true))
             .unwrap()
     );
-    let effects = input.poll(Some(&frame), false, 2, Instant::now()).unwrap();
+    let effects = input
+        .poll(
+            Some(&frame),
+            false,
+            &[crate::test_support::window(false, 2)],
+            Instant::now(),
+        )
+        .unwrap();
     assert!(matches!(
         &effects[..],
         [PointerEffect::Send(InputCommand::Button {
@@ -158,7 +248,7 @@ fn early_drag_up_releases_instead_of_replaying_unsendable_motion() {
     input.focus(true);
     let frame = header(1, 1);
     let (sequence, _) = input
-        .begin_click(&frame, Button::Left, Instant::now())
+        .begin_click(&frame, 20, Button::Left, Instant::now())
         .unwrap();
     input
         .queue_pointer(&frame, Pointer::Move([50, 50]))
@@ -168,7 +258,14 @@ fn early_drag_up_releases_instead_of_replaying_unsendable_motion() {
         .snapshot(Some(sequence), &state(input.epoch(), true))
         .unwrap();
     assert!(matches!(
-        &input.poll(Some(&frame), false, 1, Instant::now()).unwrap()[..],
+        &input
+            .poll(
+                Some(&frame),
+                false,
+                &[crate::test_support::window(false, 1)],
+                Instant::now()
+            )
+            .unwrap()[..],
         [PointerEffect::Release("gesture_cancelled")]
     ));
 }
@@ -212,7 +309,12 @@ fn gesture_is_bounded_motion_coalesces_and_deadline_releases() {
     assert!(input.queue_pointer(&header(1, 1), up()).is_err());
     assert!(matches!(
         &input
-            .poll(None, false, 1, Instant::now() + Duration::from_secs(6))
+            .poll(
+                None,
+                false,
+                &[crate::test_support::window(false, 1)],
+                Instant::now() + Duration::from_secs(6)
+            )
             .unwrap()[..],
         [PointerEffect::Release("activation_timeout")]
     ));
@@ -222,13 +324,20 @@ fn gesture_is_bounded_motion_coalesces_and_deadline_releases() {
 fn layout_change_cancels_initial_activation_click() {
     let mut input = begin_activation();
     input
-        .activation(1, ActivationOutcome::NotForeground, 2)
+        .activation(1, ActivationOutcome::NotForeground, 20, 2)
         .unwrap();
     let mut frame = header(2, 2);
     frame.geometry.layout_revision = 2;
     assert!(matches!(
-        &input.poll(Some(&frame), false, 2, Instant::now()).unwrap()[..],
-        [PointerEffect::Release("gesture_cancelled")]
+        &input
+            .poll(
+                Some(&frame),
+                false,
+                &[crate::test_support::window(false, 2)],
+                Instant::now()
+            )
+            .unwrap()[..],
+        [PointerEffect::Release("gesture_scene_changed")]
     ));
 }
 
@@ -254,7 +363,7 @@ fn explicit_begin_click_discards_old_queued_keys_and_gesture() {
         )
         .unwrap();
     let (sequence, cancelled) = input
-        .begin_click(&header(1, 1), Button::Left, Instant::now())
+        .begin_click(&header(1, 1), 20, Button::Left, Instant::now())
         .unwrap();
     assert_eq!(cancelled, vec![8]);
     input

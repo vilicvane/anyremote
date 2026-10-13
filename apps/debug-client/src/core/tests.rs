@@ -20,6 +20,7 @@ fn active() -> ClientCore {
     core.attachment = Some(Attachment {
         id: 10,
         connection_id: 1,
+        app_id: 1,
         window_id: 20,
     });
     core.windows.push(window(true, 1));
@@ -148,6 +149,7 @@ fn old_input_reply_push_and_old_attachment_cannot_invalidate_new_epoch() {
     .unwrap();
     core.server(
         ServerEvent::InputState {
+            resume_after_mapping: None,
             attachment: 10,
             state: state(epoch, false),
             cleanup: None,
@@ -157,6 +159,7 @@ fn old_input_reply_push_and_old_attachment_cannot_invalidate_new_epoch() {
     .unwrap();
     core.server(
         ServerEvent::InputState {
+            resume_after_mapping: None,
             attachment: 9,
             state: state(new_epoch, false),
             cleanup: None,
@@ -252,6 +255,7 @@ fn first_idr_before_attached_survives_clear_effect_before_presentation() {
             attachment: Attachment {
                 id: 10,
                 connection_id: 1,
+                app_id: 1,
                 window_id: 20,
             },
             window: window(true, 1),
@@ -341,4 +345,408 @@ fn core_rejects_malformed_server_event_without_mutating_state() {
         .is_err()
     );
     assert_eq!(core.input.epoch(), epoch);
+}
+
+#[test]
+fn popup_discovery_and_closure_keep_the_attachment_and_other_independent_windows() {
+    let mut core = active();
+    let mut popup = window(true, 2);
+    popup.window_id = 21;
+    popup.role = anyremote_session::WindowRole::Owned;
+    popup.parent_window_id = Some(20);
+    core.windows[0].foreground = false;
+    core.server(
+        ServerEvent::WindowOpened {
+            window: popup.clone(),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(core.foreground());
+    assert_eq!(core.attachment.as_ref().unwrap().id, 10);
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Control(_)))
+    );
+    core.select(5, Some(21), Instant::now()).unwrap();
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Control(_)))
+    );
+    core.server(ServerEvent::WindowClosed { window_id: 21 }, Instant::now())
+        .unwrap();
+    assert_eq!(core.attachment.as_ref().unwrap().id, 10);
+    let mut independent = window(true, 2);
+    independent.window_id = 22;
+    core.server(
+        ServerEvent::WindowOpened {
+            window: independent,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(
+        !core.foreground(),
+        "same APP independent window is not this family"
+    );
+    core.server(ServerEvent::WindowClosed { window_id: 20 }, Instant::now())
+        .unwrap();
+    assert!(core.attachment.is_none());
+    assert!(core.connected());
+    assert_eq!(
+        core.windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
+        [22]
+    );
+}
+
+#[test]
+fn app_closure_only_retires_that_app_and_never_disconnects_transport() {
+    let mut core = active();
+    let mut other = window(true, 1);
+    other.app_id = 2;
+    other.window_id = 30;
+    core.windows.push(other);
+    core.server(ServerEvent::AppClosed { app_id: 2 }, Instant::now())
+        .unwrap();
+    assert_eq!(core.attachment.as_ref().unwrap().id, 10);
+    core.server(ServerEvent::AppClosed { app_id: 1 }, Instant::now())
+        .unwrap();
+    assert!(core.attachment.is_none());
+    assert!(core.windows.is_empty());
+    assert!(core.connected());
+}
+
+#[test]
+fn completed_membership_cleanup_resumes_once_and_waits_for_a_new_mapping() {
+    let mut core = active();
+    core.input.focus(true);
+    let (request, sequence, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputResult {
+            request_id: request,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.take_effects();
+    core.server(
+        ServerEvent::InputState {
+            resume_after_mapping: Some(4),
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Complete),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    // Pictures published before cleanup can arrive afterward on media streams.
+    for mapping in 1..=4 {
+        core.resume_input(Some(&header(mapping, 1)), Instant::now())
+            .unwrap();
+    }
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Input(_)))
+    );
+    assert!(!core.input.synchronized());
+    core.resume_input(Some(&header(5, 1)), Instant::now())
+        .unwrap();
+    let effects = core.take_effects();
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Input(_)))
+            .count(),
+        1
+    );
+    assert!(core.input.arming());
+    core.resume_input(Some(&header(5, 1)), Instant::now())
+        .unwrap();
+    core.server(
+        ServerEvent::InputState {
+            resume_after_mapping: Some(4),
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Complete),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Input(_)))
+    );
+    let request = effects
+        .into_iter()
+        .find_map(|effect| {
+            if let Effect::Input(request) = effect {
+                Some(request)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let InputCommand::Keyboard { sequence, .. } = request.command else {
+        panic!()
+    };
+    core.server(
+        ServerEvent::InputResult {
+            request_id: request.id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(core.input.epoch(), true)),
+            cleanup: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.input
+        .poll(Some(&header(5, 1)), true, &core.windows, Instant::now())
+        .unwrap();
+    assert!(core.input.arming());
+    core.input
+        .poll(Some(&header(6, 1)), true, &core.windows, Instant::now())
+        .unwrap();
+    assert!(!core.input.arming());
+}
+
+#[test]
+fn cleanup_resume_is_cancelled_by_focus_loss_and_never_used_for_pending_cleanup() {
+    for pending in [false, true] {
+        let mut core = active();
+        core.input.focus(true);
+        let (_, _, epoch) = reset(&mut core);
+        core.server(
+            ServerEvent::InputState {
+                resume_after_mapping: if pending { None } else { Some(4) },
+                attachment: 10,
+                state: state(epoch, false),
+                cleanup: Some(if pending {
+                    CleanupResult::Pending { error: error() }
+                } else {
+                    CleanupResult::Complete
+                }),
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        core.input.focus(false);
+        core.take_effects();
+        core.resume_input(Some(&header(5, 1)), Instant::now())
+            .unwrap();
+        assert!(
+            !core
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Input(_)))
+        );
+    }
+}
+
+#[test]
+fn cleanup_before_control_catalog_update_does_not_wait_for_the_closed_modal() {
+    let mut core = active();
+    core.input.focus(true);
+    let (request, sequence, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputResult {
+            request_id: request,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.windows[0].foreground = false;
+    let mut popup = window(true, 10);
+    popup.window_id = 21;
+    popup.role = anyremote_session::WindowRole::Owned;
+    popup.parent_window_id = Some(20);
+    core.windows.push(popup);
+    core.take_effects();
+    core.server(
+        ServerEvent::InputState {
+            resume_after_mapping: Some(4),
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Complete),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.resume_input(Some(&header(5, 1)), Instant::now())
+        .unwrap();
+    let request = core
+        .take_effects()
+        .into_iter()
+        .find_map(|effect| {
+            if let Effect::Input(request) = effect {
+                Some(request)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let InputCommand::Keyboard { sequence, .. } = request.command else {
+        panic!()
+    };
+    core.server(
+        ServerEvent::InputResult {
+            request_id: request.id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(core.input.epoch(), true)),
+            cleanup: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    // The independent video stream already shows the root-only scene while the
+    // catalog still names the now-closed modal as foreground.
+    core.input
+        .poll(Some(&header(6, 2)), true, &core.windows, Instant::now())
+        .unwrap();
+    assert!(!core.input.arming());
+}
+
+#[test]
+fn repeated_cleanup_tightens_floor_and_old_ack_cannot_resume_the_sender() {
+    let mut core = active();
+    core.input.focus(true);
+    let (old_request, old_sequence, epoch) = reset(&mut core);
+    let cleanup = |mapping| ServerEvent::InputState {
+        attachment: 10,
+        state: state(epoch, false),
+        cleanup: Some(CleanupResult::Complete),
+        resume_after_mapping: Some(mapping),
+    };
+    core.server(cleanup(4), Instant::now()).unwrap();
+    core.server(cleanup(8), Instant::now()).unwrap();
+    core.server(cleanup(5), Instant::now()).unwrap();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: old_request,
+            attachment: 10,
+            sequence: Some(old_sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.take_effects();
+    core.resume_input(Some(&header(8, 1)), Instant::now())
+        .unwrap();
+    assert!(!core.input.synchronized());
+    assert!(core.take_effects().is_empty());
+    let mut background = header(9, 1);
+    background.surfaces[0].foreground = false;
+    core.resume_input(Some(&background), Instant::now())
+        .unwrap();
+    assert!(core.take_effects().is_empty());
+    core.resume_input(Some(&header(9, 1)), Instant::now())
+        .unwrap();
+    let requests = core
+        .take_effects()
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Input(_)))
+        .count();
+    assert_eq!(requests, 1);
+    core.resume_input(Some(&header(10, 1)), Instant::now())
+        .unwrap();
+    assert!(core.take_effects().is_empty());
+}
+
+#[test]
+fn cleanup_without_barrier_and_expired_or_cancelled_barriers_never_reset() {
+    for cancellation in 0..5 {
+        let mut core = active();
+        core.input.focus(true);
+        let (_, _, epoch) = reset(&mut core);
+        let now = Instant::now();
+        core.server(
+            ServerEvent::InputState {
+                attachment: 10,
+                state: state(epoch, false),
+                cleanup: Some(CleanupResult::Complete),
+                resume_after_mapping: if cancellation == 0 { None } else { Some(0) },
+            },
+            now,
+        )
+        .unwrap();
+        match cancellation {
+            1 => core.input.focus(false),
+            2 => core.disconnect(0).unwrap(),
+            3 => {
+                core.select(1, Some(40), now).unwrap();
+            }
+            _ => {}
+        }
+        core.take_effects();
+        core.resume_input(
+            Some(&header(1, 1)),
+            if cancellation == 4 {
+                now + Duration::from_secs(6)
+            } else {
+                now
+            },
+        )
+        .unwrap();
+        assert!(
+            !core
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Input(_)))
+        );
+    }
+}
+
+#[test]
+fn cleanup_pending_push_withdraws_a_previous_automatic_resume() {
+    let mut core = active();
+    core.input.focus(true);
+    let (_, _, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputState {
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Complete),
+            resume_after_mapping: Some(4),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.server(
+        ServerEvent::InputState {
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Pending { error: error() }),
+            resume_after_mapping: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    core.take_effects();
+    core.resume_input(Some(&header(5, 1)), Instant::now())
+        .unwrap();
+    assert!(core.take_effects().is_empty());
 }

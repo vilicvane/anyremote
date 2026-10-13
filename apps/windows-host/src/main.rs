@@ -3,7 +3,11 @@
 #[cfg(windows)]
 mod attachment;
 #[cfg(windows)]
+mod compositor;
+#[cfg(windows)]
 mod encoder_worker;
+#[cfg(windows)]
+mod family;
 #[cfg(windows)]
 mod fixture;
 #[cfg(windows)]
@@ -24,6 +28,7 @@ fn main() -> anyhow::Result<()> {
     let mut identity: Option<PathBuf> = None;
     let mut settings = runtime::Settings {
         windows: Vec::new(),
+        app_windows: Vec::new(),
         fixture: false,
         software: false,
     };
@@ -42,6 +47,13 @@ fn main() -> anyhow::Result<()> {
                 let hwnd = args.next().context("--window needs a decimal HWND")?;
                 settings.windows.push(hwnd.parse()?);
             }
+            "--app-window" => {
+                settings.app_windows.push(
+                    args.next()
+                        .context("--app-window needs a decimal HWND")?
+                        .parse()?,
+                );
+            }
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
             "--init-identities" => {
@@ -57,12 +69,12 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND]... [--fixture] [--software]; or --init-identities NEW_DIRECTORY"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--fixture] [--software]; or --init-identities NEW_DIRECTORY"
             ),
         }
     }
     ensure!(
-        settings.windows.len() <= 64,
+        settings.windows.len() + settings.app_windows.len() <= 64,
         "at most 64 explicitly authorized windows are supported"
     );
     let identity = anyremote_session::Identity::load(

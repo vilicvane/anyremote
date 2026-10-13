@@ -43,12 +43,22 @@ struct Pending {
     started: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct ResumeAfterCleanup {
+    /// Host epoch that was cleaned. Repeated observations of this same epoch
+    /// can tighten the mapping floor after the local sender has been invalidated.
+    epoch: u64,
+    mapping: u64,
+    deadline: Instant,
+}
+
 pub(crate) struct ClientCore {
     pub connection: Connection,
     session: Option<u64>,
     pub attachment: Option<Attachment>,
     pub switching: AttachmentSwitch,
     remembered: Option<u64>,
+    resume_after_cleanup: Option<ResumeAfterCleanup>,
     wire: u64,
     pending: HashMap<u64, Pending>,
     pub input: InputState,
@@ -64,6 +74,7 @@ impl ClientCore {
             attachment: None,
             switching: AttachmentSwitch::default(),
             remembered,
+            resume_after_cleanup: None,
             wire: 0,
             pending: HashMap::new(),
             input: InputState::default(),
@@ -101,14 +112,10 @@ impl ClientCore {
     }
     pub fn foreground(&self) -> bool {
         self.windows.iter().any(|w| {
-            w.foreground && Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id)
+            w.foreground
+                && crate::window_catalog::root(&self.windows, w.window_id)
+                    .is_some_and(|root| Some(root) == self.attachment.as_ref().map(|a| a.window_id))
         })
-    }
-    pub fn input_revision(&self) -> u64 {
-        self.windows
-            .iter()
-            .find(|w| Some(w.window_id) == self.attachment.as_ref().map(|a| a.window_id))
-            .map_or(0, |w| w.geometry.input_revision)
     }
     fn next_id(&mut self, ids: Vec<u64>, epoch: Option<u64>, now: Instant) -> Result<RequestId> {
         ensure!(self.connected(), "not connected");
@@ -156,6 +163,7 @@ impl ClientCore {
         Ok(())
     }
     pub fn invalidate(&mut self) -> Result<anyremote_input::KeyboardEvent> {
+        self.resume_after_cleanup = None;
         let (reset, cancelled) = self.input.invalidate()?;
         for id in cancelled {
             self.error(id, "input_reset", "queued input invalidated by reset");
@@ -174,6 +182,50 @@ impl ClientCore {
         let reset = self.invalidate()?;
         self.input.queue_reset(reset, id);
         self.flush_keys(now)
+    }
+
+    /// A completed family-membership cleanup may resume exactly once while the
+    /// viewer stays focused. Rejection/focus loss retires this intent normally.
+    pub fn resume_input(
+        &mut self,
+        header: Option<&anyremote_session::media::VideoHeader>,
+        now: Instant,
+    ) -> Result<()> {
+        let Some(resume) = self.resume_after_cleanup else {
+            return Ok(());
+        };
+        if now >= resume.deadline
+            || !self.input.focused()
+            || !self.connected()
+            || self.switching.busy()
+        {
+            self.resume_after_cleanup = None;
+            return Ok(());
+        }
+        let Some(attachment) = self.attachment.as_ref() else {
+            return Ok(());
+        };
+        let Some(header) = header.filter(|header| header.attachment == attachment.id) else {
+            return Ok(());
+        };
+        if header.mapping_id <= resume.mapping
+            || !self.foreground()
+            || !header
+                .surfaces
+                .iter()
+                .any(|surface| surface.enabled && surface.foreground)
+        {
+            return Ok(());
+        }
+        let attachment = attachment.id;
+        let reset = self.invalidate()?;
+        self.input.queue_resume(reset, header, now);
+        self.flush_keys(now)?;
+        self.control(0, Command::RequestKeyframe { attachment }, now)?;
+        self.log(
+            json!({"event":"input_resume","attachment":attachment,"epoch":self.input.epoch(),"resume_after_mapping":resume.mapping,"presented_mapping":header.mapping_id}),
+        );
+        Ok(())
     }
     pub fn flush_keys(&mut self, now: Instant) -> Result<()> {
         if self.attachment.is_some()
@@ -197,7 +249,11 @@ impl ClientCore {
             header.attachment == attachment,
             "displayed mapping belongs to another attachment"
         );
-        let (sequence, cancelled) = self.input.begin_click(header, button, now)?;
+        let target = crate::input_gate::hit_surface(point, header.size, &header.surfaces)
+            .context("click has no captured native target")?;
+        let (sequence, cancelled) =
+            self.input
+                .begin_click(header, target.window_id, button, now)?;
         for id in cancelled {
             self.error(
                 id,
@@ -230,6 +286,13 @@ impl ClientCore {
     pub fn select(&mut self, id: u64, window: Option<u64>, now: Instant) -> Result<()> {
         ensure!(self.connected(), "not connected");
         ensure!(window != Some(0), "window id must be nonzero");
+        let window = match window {
+            Some(id) if self.windows.iter().any(|w| w.window_id == id) => Some(
+                crate::window_catalog::root(&self.windows, id)
+                    .context("popup has no confirmed independent owner")?,
+            ),
+            other => other,
+        };
         if let Some(old) = self.switching.select(Selection { id, window }) {
             self.error(
                 old.id,
@@ -331,9 +394,16 @@ impl ClientCore {
         self.pending
             .values()
             .map(|p| p.started + Duration::from_secs(10))
+            .chain(self.resume_after_cleanup.map(|resume| resume.deadline))
             .min()
     }
     pub fn timeout(&mut self, now: Instant) -> Result<()> {
+        if self
+            .resume_after_cleanup
+            .is_some_and(|resume| now >= resume.deadline)
+        {
+            self.resume_after_cleanup = None;
+        }
         if self.deadline().is_some_and(|deadline| now >= deadline) {
             self.error(
                 0,
@@ -426,7 +496,9 @@ impl ClientCore {
                 self.windows.clone_from(windows);
                 self.effects.push(Effect::WindowsChanged);
             }
-            ServerEvent::WindowChanged { window } => self.update_window(window),
+            ServerEvent::WindowOpened { window } | ServerEvent::WindowChanged { window } => {
+                self.update_window(window)
+            }
             ServerEvent::Detached {
                 request_id,
                 attachment,
@@ -466,6 +538,7 @@ impl ClientCore {
                 if self.input.activation(
                     request_id.get(),
                     *outcome,
+                    window.window_id,
                     window.geometry.input_revision,
                 )? {
                     self.update_window(window);
@@ -506,15 +579,46 @@ impl ClientCore {
                     }
                 }
             }
-            ServerEvent::InputState { state, cleanup, .. } if relevant_input => {
-                if self.input.snapshot(None, &state.keyboard.clone().into())? {
+            ServerEvent::InputState {
+                state,
+                cleanup,
+                resume_after_mapping,
+                ..
+            } if relevant_input => {
+                let repeated_cleanup = !state.keyboard.synchronized
+                    && self
+                        .resume_after_cleanup
+                        .is_some_and(|resume| resume.epoch == state.keyboard.epoch);
+                if repeated_cleanup {
+                    if let Some(mapping) = resume_after_mapping {
+                        let resume = self
+                            .resume_after_cleanup
+                            .as_mut()
+                            .expect("pending cleanup checked");
+                        resume.mapping = resume.mapping.max(*mapping);
+                    } else {
+                        self.resume_after_cleanup = None;
+                    }
+                } else if self.input.snapshot(None, &state.keyboard.clone().into())? {
                     self.invalidate()?;
+                    if self.input.focused()
+                        && let Some(mapping) = resume_after_mapping
+                    {
+                        self.resume_after_cleanup = Some(ResumeAfterCleanup {
+                            epoch: state.keyboard.epoch,
+                            mapping: *mapping,
+                            deadline: now + Duration::from_secs(5),
+                        });
+                    }
                     if cleanup.is_none() {
                         self.send_input(vec![0], InputCommand::Release, now)?;
                     }
                 }
             }
             ServerEvent::WindowClosed { window_id } => {
+                if self.remembered == Some(*window_id) {
+                    self.remembered = None;
+                }
                 self.windows.retain(|w| w.window_id != *window_id);
                 self.effects.push(Effect::WindowsChanged);
                 if self
@@ -533,6 +637,37 @@ impl ClientCore {
                         "window_closed",
                         "current source closed during transition",
                     );
+                    self.clear_attachment(true)?;
+                }
+            }
+            ServerEvent::AppClosed { app_id } => {
+                let removed = |id| {
+                    self.windows
+                        .iter()
+                        .any(|w| w.window_id == id && w.app_id == *app_id)
+                };
+                let remembered_closed = self.remembered.is_some_and(removed);
+                let selection_closed = self
+                    .switching
+                    .desired()
+                    .and_then(|s| s.window)
+                    .is_some_and(removed);
+                let attachment_closed = self
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|a| a.app_id == *app_id);
+                self.windows.retain(|w| w.app_id != *app_id);
+                self.effects.push(Effect::WindowsChanged);
+                if remembered_closed || attachment_closed {
+                    self.remembered = None;
+                }
+                if selection_closed || attachment_closed {
+                    self.cancel_selection(
+                        "app_closed",
+                        "selected APP has no remaining admitted windows",
+                    );
+                }
+                if attachment_closed {
                     self.clear_attachment(true)?;
                 }
             }
