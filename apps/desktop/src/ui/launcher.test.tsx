@@ -78,15 +78,19 @@ describe('Carbon launcher', () => {
     const { user, gateway, dismiss } = await setup();
     expect(query()).toHaveFocus();
     expect(
-      within(preview()).getByText('AnyRemote · 客户端'),
+      within(preview()).getByAltText('AnyRemote · 客户端的缩略图'),
     ).toBeInTheDocument();
     expect(within(preview()).queryByRole('button')).not.toBeInTheDocument();
     await user.keyboard('{ArrowDown}');
     expect(query()).toHaveFocus();
-    expect(within(preview()).getByText('把灵感留在这里')).toBeInTheDocument();
+    expect(
+      within(preview()).getByAltText('把灵感留在这里的缩略图'),
+    ).toBeInTheDocument();
     await user.type(query(), 'terminal');
     expect(screen.getAllByRole('option')).toHaveLength(1);
-    expect(within(preview()).getByText('anyremote / main')).toBeInTheDocument();
+    expect(
+      within(preview()).getByAltText('anyremote / main的缩略图'),
+    ).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
     expect((await gateway.snapshot()).mappings).toEqual([
@@ -104,9 +108,6 @@ describe('Carbon launcher', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await user.type(query(), 'unavailable-window');
     expect(preview().querySelector('img')).toBeNull();
-    expect(
-      within(preview()).queryByText('AnyRemote · 客户端'),
-    ).not.toBeInTheDocument();
     await user.keyboard('{Enter}{Control>}k{/Control}');
     expect(execute).not.toHaveBeenCalled();
   });
@@ -142,7 +143,9 @@ describe('Carbon launcher', () => {
     expect(query()).toHaveValue('音乐');
     expect(query()).toHaveFocus();
     expect(list.scrollTop).toBe(70);
-    expect(within(preview()).getByText('专注，此刻')).toBeInTheDocument();
+    expect(
+      within(preview()).getByAltText('专注，此刻的缩略图'),
+    ).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(query()).toHaveValue('');
     expect(dismiss).not.toHaveBeenCalled();
@@ -160,7 +163,9 @@ describe('Carbon launcher', () => {
     await waitFor(() => expect(error).toHaveBeenCalledOnce());
     expect(dismiss).not.toHaveBeenCalled();
     expect(query()).toHaveValue('terminal');
-    expect(within(preview()).getByText('anyremote / main')).toBeInTheDocument();
+    expect(
+      within(preview()).getByAltText('anyremote / main的缩略图'),
+    ).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
     expect(opening).toHaveBeenCalledTimes(2);
@@ -244,7 +249,7 @@ describe('Carbon launcher', () => {
     expect(query()).toHaveValue('');
     expect(query()).toHaveFocus();
     expect(
-      within(preview()).getByText('AnyRemote · 客户端'),
+      within(preview()).getByAltText('AnyRemote · 客户端的缩略图'),
     ).toBeInTheDocument();
   });
 });

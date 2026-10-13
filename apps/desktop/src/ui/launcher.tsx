@@ -557,17 +557,6 @@ export function Launcher({
                     entry={selected}
                   />
                 </div>
-                <div className="launcher-preview-copy">
-                  <h2
-                    className="launcher-preview-title"
-                    title={selected.window.title}
-                  >
-                    {selected.window.title}
-                  </h2>
-                  <div className="launcher-preview-app">
-                    {selected.application.name}
-                  </div>
-                </div>
               </>
             ) : (
               <div className="launcher-preview-empty">暂无窗口预览</div>

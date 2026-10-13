@@ -169,31 +169,6 @@
   width: 100%;
 }
 
-.launcher-preview-copy {
-  min-width: 0;
-}
-
-.launcher-preview-title {
-  display: -webkit-box;
-  margin: 0;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow-wrap: anywhere;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.5;
-}
-
-.launcher-preview-app {
-  margin-top: 5px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--launcher-muted);
-  font-size: 12px;
-}
-
 .launcher-preview-empty {
   display: grid;
   place-items: center;
@@ -570,7 +545,6 @@
   .launcher-preview {
     display: grid;
     grid-template-columns: 160px minmax(0, 1fr);
-    grid-template-rows: auto auto;
     align-content: center;
     align-items: center;
     column-gap: 16px;
@@ -581,15 +555,10 @@
   }
   .launcher-preview-heading {
     grid-column: 2;
-    align-self: end;
   }
   .launcher-preview-image {
     grid-column: 1;
-    grid-row: 1 / 3;
-  }
-  .launcher-preview-copy {
-    grid-column: 2;
-    align-self: start;
+    grid-row: 1;
   }
   .launcher-preview-empty {
     grid-column: 1 / -1;
