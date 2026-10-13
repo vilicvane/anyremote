@@ -14,6 +14,8 @@
 
 同日追加 [任务栏与 Shell 能力总览](taskbar-shell-validation.md)：传统／现代标签、Jump List、托盘、AppID 分组、overlay 与提醒分别验证，提供独立验收入口，并区分实际 Shell、进程内观测和本机镜像的证据范围。
 
+2026-10-13 新增 Android 被控端预研：[技术路线与权限边界](android-capability-options.md)、[Android 16 虚拟机实测](android-remote-prestudy.md)。独立入口位于 `experiments/android-remote/`；覆盖主屏和两个独立显示、输入、任务迁移、缩放、锁屏及普通 APK 权限对照，尚未构成正式 Android 后端。
+
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
 | 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |
