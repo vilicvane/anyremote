@@ -62,8 +62,8 @@ separate public stream in this version.
 
 `InputController` is neither Send nor Sync and claims one controller per process
 and desktop. It runs only on the original active, unlocked WinSta0/Default
-desktop. It never activates a window, switches a desktop or elevates privileges.
-New input requires the exact tracked foreground window and a focus descendant.
+desktop. It never switches a desktop or elevates privileges.
+Ordinary input requires the exact tracked foreground window and a focus descendant.
 It rejects foreign held modifiers/buttons and foreign mouse capture.
 
 Feed ordered keyboard batches from `anyremote_input::Keyboard`. Return the
@@ -83,6 +83,27 @@ moves require an owned button and native capture belonging to the target.
 Keyboard injection preserves scan codes, E0, left/right modifiers and repeats;
 partial insertion records the accepted prefix and never replays the remainder.
 Text/IME and privileged input are separate future capabilities.
+
+`begin_click(sequence, epoch, geometry, point, button)` is the explicit exception
+for a user's first real DOWN on a background window. Supply a new standalone
+keyboard reset's sequence/epoch and the displayed frame's exact snapshot. It
+cleans previous ownership, rejects foreign held keys/buttons/capture, validates
+the target, and raises it only as needed for `WindowFromPoint` to hit that target
+or its child. It preserves the existing topmost flags of its same-process owner
+family using strong tracked lifetimes; cross-process owner families are rejected.
+The temporary topmost roundtrip, if needed, is restored before DOWN. A restoration
+failure is explicit and no DOWN is sent. The changed stacking order is deliberate.
+
+Success acknowledges that reset and exactly one positioned DOWN were accepted.
+Return its `KeyboardState` with the supplied sequence; use the same epoch for UP.
+Do **not** reset again after success, because reset cancels the accepted drag.
+The application may activate, remain inactive, or consume the click through
+`WM_MOUSEACTIVATE`; success does not claim foreground. Subsequent ordinary keys
+and pointer movement still require actual foreground, while owned UP remains
+available after focus changes. Never call `begin_click` for hover or manufacture
+an extra click to request activation. No Alt trick, shared input queue, or
+`SetForegroundWindow` call is used. Synchronous `SetWindowPos` may call application
+code and has no bounded synchronous timeout; an unresponsive APP can delay it.
 
 On disconnect, focus/target change or cancellation, call `release_all` on the
 controller thread. It invalidates synchronization, releases keys in reverse
@@ -127,6 +148,10 @@ activated isolated desktop. It does not inject input into the user's desktop.
 `cargo run -p anyremote-windows-control --example input_fixture` is an operational
 acceptance entry on the interactive desktop of the dedicated `ANYREMOTE-LAB` VM
 only. It creates its own window and checks actual keyboard/mouse message receipts,
-reset cleanup and stale-epoch isolation; the example refuses other computers.
+reset cleanup and stale-epoch isolation; it also covers ordinary background-reset
+rejection, foreign capture, stale click geometry, a background first DOWN, and
+old begin-click requests preserving its accepted mouse ownership. The example
+refuses other computers. A passing same-process fixture does not establish that
+every application's `WM_MOUSEACTIVATE` policy accepts the first click.
 
 Version 0.1 is an initial API. No crates.io publication has been performed.

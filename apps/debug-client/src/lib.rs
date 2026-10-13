@@ -7,6 +7,8 @@ mod client;
 #[cfg(windows)]
 mod frame_queue;
 #[cfg(windows)]
+mod input_gate;
+#[cfg(windows)]
 mod network;
 #[cfg(windows)]
 mod presenter;

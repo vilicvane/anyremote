@@ -48,9 +48,34 @@ public sealed class RemoteDebugProcess : IDisposable {
     }
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessageW(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l);
-    public void CloseOwnedWindow(long hwnd) {
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetClientRect(IntPtr hwnd, out Rect rectangle);
+    void CheckOwnedWindow(long hwnd) {
+        if(Process.HasExited) throw new Exception("Owned process has exited");
         uint pid; GetWindowThreadProcessId(new IntPtr(hwnd), out pid);
-        if(pid != (uint)Process.Id) throw new Exception("Window does not belong to this fixture host");
+        if(pid != (uint)Process.Id) throw new Exception("Window does not belong to this test-owned process");
+    }
+    public int[] ClientSize(long hwnd) {
+        CheckOwnedWindow(hwnd);
+        Rect rectangle;
+        if(!GetClientRect(new IntPtr(hwnd), out rectangle)) throw new Exception("GetClientRect failed");
+        return new [] { rectangle.Right - rectangle.Left, rectangle.Bottom - rectangle.Top };
+    }
+    // This exercises the application's real WndProc, focus/capture handling and
+    // network input path. It deliberately does not claim system SendInput coverage.
+    public void PostOwnedPointer(long hwnd, uint message, int x, int y, uint buttons) {
+        CheckOwnedWindow(hwnd);
+        if(message != 0x0200 && message != 0x0201 && message != 0x0202) throw new Exception("Unsupported test pointer message");
+        if(x < short.MinValue || x > short.MaxValue || y < short.MinValue || y > short.MaxValue) throw new Exception("Pointer coordinate exceeds Win32 message range");
+        int position = unchecked((int)((uint)(ushort)(short)x | ((uint)(ushort)(short)y << 16)));
+        if(!PostMessageW(new IntPtr(hwnd), message, new UIntPtr(buttons), new IntPtr(position))) throw new Exception("Posting owned pointer message failed");
+    }
+    public void PostOwnedClick(long hwnd, int x, int y) {
+        PostOwnedPointer(hwnd, 0x0201, x, y, 1);
+        PostOwnedPointer(hwnd, 0x0202, x, y, 0);
+    }
+    public void CloseOwnedWindow(long hwnd) {
+        CheckOwnedWindow(hwnd);
         if(!PostMessageW(new IntPtr(hwnd), 0x0010, UIntPtr.Zero, IntPtr.Zero)) throw new Exception("WM_CLOSE failed");
     }
 }
@@ -129,6 +154,84 @@ function Assert-Color([bool]$White) {
     throw 'Decoded/displayed color does not match the source fixture'
 }
 
+function Surface-Point([int[]]$Point, $Header) {
+    $extent = $client.ClientSize($surfaceHwnd)
+    $mapped = @(0, 0)
+    for ($axis = 0; $axis -lt 2; $axis++) {
+        if ($Point[$axis] -lt 0 -or $Point[$axis] -ge $Header.size[$axis] -or $extent[$axis] -le 0) { throw 'Invalid source/viewport coordinate' }
+        $mapped[$axis] = [int][Math]::Floor((([double]$Point[$axis] + 0.5) * $extent[$axis]) / $Header.size[$axis])
+    }
+    return ,$mapped
+}
+
+function Client-State {
+    $id = Send-Debug @{ cmd = 'state' }
+    $state = Wait-Lab 'client' { param($e) $e.event -eq 'state' -and $e.id -eq $id }
+    $null = Wait-Lab 'client' { param($e) $e.event -eq 'reply' -and $e.id -eq $id -and $null -ne $e.message.Status }
+    return $state
+}
+
+function Assert-NoInputFailure([int]$After) {
+    for ($index = $After; $index -lt $script:observed.Count; $index++) {
+        $entry = $script:observed[$index]
+        if ($entry.Name -ne 'client') { continue }
+        $event = $entry.Value
+        if ($event.message.Error.code -eq 'InputRejected' -or ($event.event -eq 'error' -and $event.code -eq 'native_input')) {
+            throw ('Viewer native input failed: ' + ($event | ConvertTo-Json -Depth 20 -Compress))
+        }
+    }
+}
+
+function Assert-NativeViewerInput($Header) {
+    # The first posted DOWN calls SetFocus(surface) in the real WndProc, so its
+    # Focus/Activate/reset handshake starts before this same queued DOWN/UP pair.
+    # No JSON pointer/button command is used by any case in this function.
+    $point = @([int]($Header.geometry.client[0] - $Header.geometry.capture_origin[0] + 60), [int]($Header.geometry.client[1] - $Header.geometry.capture_origin[1] + 60))
+    $surfacePoint = Surface-Point $point $Header
+    $before = Client-State
+    if ($before.focused) { throw 'First-click regression requires a surface that has not yet received focus' }
+    $mark = $script:observed.Count
+    $client.PostOwnedClick($surfaceHwnd, $surfacePoint[0], $surfacePoint[1])
+    $null = Wait-Lab 'client' { param($e) $e.event -eq 'focus' -and $e.focused } $mark
+    $null = Wait-Lab 'client' { param($e) $null -ne $e.message.Active } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $null -ne $e.message.InputAck.sequence } $mark
+    $firstDown = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 } $mark
+    $firstUp = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $mark
+    if ($firstUp.count -ne $firstDown.count + 1) { throw 'First viewer click was duplicated or reordered' }
+    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $e.message.InputAck.buttons -contains 'Left' } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $null -eq $e.message.InputAck.sequence -and $e.message.InputAck.buttons.Count -eq 0 } $mark
+    if (-not (Client-State).synchronized) { throw 'First-click handshake left input unsynchronized' }
+    Assert-NoInputFailure $mark
+    $checks.Add('viewer WndProc: first surface focus activates/reset-ACKs then preserves the queued native DOWN/UP pair')
+
+    $titleHeight = [int]($Header.geometry.client[1] - $Header.geometry.capture_origin[1])
+    if ($titleHeight -lt 2) { throw 'Fixture capture has no title bar for nonclient regression' }
+    $caption = Surface-Point @([int]($Header.size[0] / 2), [int]($titleHeight / 2)) $Header
+    $epoch = (Client-State).epoch
+    $mark = $script:observed.Count
+    $client.PostOwnedPointer($surfaceHwnd, 512, $caption[0], $caption[1], 0)
+    $client.PostOwnedClick($surfaceHwnd, $surfacePoint[0], $surfacePoint[1])
+    $nextDown = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 } $mark
+    $nextUp = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $mark
+    if ($nextDown.count -ne $firstUp.count + 1 -or $nextUp.count -ne $nextDown.count + 1) { throw 'Caption hover changed the expected native click count' }
+    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.state.synchronized -eq $true -and $null -eq $e.message.InputAck.sequence -and $e.message.InputAck.buttons.Count -eq 0 } $mark
+    $after = Client-State
+    if (-not $after.synchronized -or $after.epoch -ne $epoch) { throw 'Caption hover invalidated the input epoch' }
+    Assert-NoInputFailure $mark
+    $checks.Add('viewer WndProc: capture-title WM_MOUSEMOVE is ignored without breaking the next client-area click or epoch')
+
+    $mark = $script:observed.Count
+    $client.PostOwnedPointer($surfaceHwnd, 513, $surfacePoint[0], $surfacePoint[1], 1)
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 513 } $mark
+    $null = Wait-Lab 'client' { param($e) $e.message.InputAck.buttons -contains 'Left' } $mark
+    $releaseMark = $script:observed.Count
+    $client.PostOwnedPointer($surfaceHwnd, 514, -12, -12, 0)
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $releaseMark
+    $null = Wait-Lab 'client' { param($e) $null -ne $e.message.InputAck -and $e.message.InputAck.buttons.Count -eq 0 } $releaseMark
+    Assert-NoInputFailure $mark
+    $checks.Add('viewer WndProc: captured button UP outside the video viewport releases native ownership')
+}
+
 try {
     $identity = Join-Path $EvidenceDirectory 'identities'
     & (Join-Path $BinaryDirectory 'anyremote-debug-client.exe') identities --directory $identity
@@ -136,7 +239,10 @@ try {
     $hostProcess = Start-Lab 'host' 'anyremote-windows-host.exe' @('--listen', '127.0.0.1:0', '--identity', (Join-Path $identity 'server.json'), '--fixture', '--software')
     $ready = Wait-Lab 'host' { param($e) $e.event -eq 'ready' }
     if ($ready.windows.Count -ne 2) { throw 'Expected two owned fixture windows' }
-    $client = Start-Lab 'client' 'anyremote-debug-client.exe' @('--connect', $ready.listen, '--identity', (Join-Path $identity 'client.json'), '--software', '--no-activate')
+    $client = Start-Lab 'client' 'anyremote-debug-client.exe' @('--connect', $ready.listen, '--identity', (Join-Path $identity 'client.json'), '--software', '--no-activate', '--stdio')
+    $viewerReady = Wait-Lab 'client' { param($e) $e.event -eq 'ready' }
+    $surfaceHwnd = [Convert]::ToInt64(([string]$viewerReady.surface_hwnd -replace '^0x', ''), 16)
+    if ($surfaceHwnd -eq 0) { throw 'Client did not report its video surface HWND' }
     $null = Wait-Lab 'client' { param($e) $e.event -eq 'connected' }
     $welcome = Wait-Lab 'client' { param($e) $null -ne $e.message.Welcome }
     $initialConnection = $welcome.message.Welcome.connection_id
@@ -170,6 +276,8 @@ try {
     $click = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.message -eq 514 } $nativeMark
     if (($click.lparam -band 65535) -ne 60 -or (($click.lparam -shr 16) -band 65535) -ne 60) { throw 'Pointer did not reach client pixel (60,60)' }
     $checks.Add('viewer scale and physical image-to-window pointer mapping, native click at (60,60)')
+
+    Assert-NativeViewerInput $pixels.header
 
     $mark = $script:observed.Count
     $null = Reply @{ cmd = 'resize'; size = @(641, 361) } 'Resized'
@@ -212,7 +320,7 @@ try {
     $checks.Add('abrupt client process death releases held native key within transport liveness deadline')
 
     $mark = $script:observed.Count
-    $client = Start-Lab 'client' 'anyremote-debug-client.exe' @('--connect', $ready.listen, '--identity', (Join-Path $identity 'client.json'), '--software', '--no-activate')
+    $client = Start-Lab 'client' 'anyremote-debug-client.exe' @('--connect', $ready.listen, '--identity', (Join-Path $identity 'client.json'), '--software', '--no-activate', '--stdio')
     $null = Wait-Lab 'client' { param($e) $e.event -eq 'connected' } $mark
     $null = Reply @{ cmd = 'attach'; window_id = $target.window_id } 'Attached'
     Focus-Target

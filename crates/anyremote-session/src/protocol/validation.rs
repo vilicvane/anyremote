@@ -60,6 +60,15 @@ impl InputRequest {
                     }
                 }
             }
+            InputCommand::BeginClick {
+                sequence,
+                epoch,
+                mapping_id,
+                ..
+            } => anyhow::ensure!(
+                *sequence != 0 && *epoch != 0 && *mapping_id != 0,
+                "begin-click sequence/epoch/mapping must be nonzero"
+            ),
             InputCommand::PointerMove {
                 epoch, mapping_id, ..
             }

@@ -111,10 +111,9 @@ pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64)
         })
     );
     validation?;
-    ensure!(
-        after == target.hwnd(),
-        "Windows denied foreground activation; no input was injected"
-    );
+    if after != target.hwnd() {
+        return Err(anyremote_windows_control::Error::NotForeground.into());
+    }
     Ok(())
 }
 

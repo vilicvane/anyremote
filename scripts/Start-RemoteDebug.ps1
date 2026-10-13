@@ -8,6 +8,8 @@ param(
     [switch]$Fixture,
     [switch]$Software,
     [switch]$NoActivate,
+    [switch]$Stdio,
+    [UInt64]$Attach,
     [switch]$Rebuild
 )
 
@@ -47,7 +49,20 @@ switch ($Mode) {
         $arguments = @('--connect', $Endpoint, '--identity', (Join-Path $IdentityDirectory 'client.json'))
         if ($Software) { $arguments += '--software' }
         if ($NoActivate) { $arguments += '--no-activate' }
-        & $binary @arguments
+        if ($Attach) { $arguments += @('--attach', [string]$Attach) }
+        if ($Stdio) {
+            $arguments += '--stdio'
+            & $binary @arguments
+        } else {
+            $logDirectory = Join-Path $workspace ('artifacts/debug-client-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-ffff'))
+            $null = New-Item -ItemType Directory -Path $logDirectory
+            $quotedArguments = $arguments | ForEach-Object { '"' + $_ + '"' }
+            $process = Start-Process -FilePath $binary -ArgumentList $quotedArguments -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $logDirectory 'client.jsonl') `
+                -RedirectStandardError (Join-Path $logDirectory 'errors.log')
+            [pscustomobject]@{ ProcessId = $process.Id; LogDirectory = $logDirectory }
+            exit 0
+        }
     }
 }
 exit $LASTEXITCODE

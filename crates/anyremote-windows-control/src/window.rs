@@ -312,17 +312,19 @@ impl WindowTracker {
     /// Bind a native window on this desktop. Repeated live bindings share one lifetime.
     /// A private window property is required; access denial is never downgraded.
     pub fn track(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
-        let _registration = self
-            .shared
+        Self::track_shared(&self.shared, hwnd)
+    }
+
+    fn track_shared(shared: &Arc<Shared>, hwnd: HWND) -> Result<TrackedWindow, Error> {
+        let _registration = shared
             .registration
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.shared.check()?;
+        shared.check()?;
         if hwnd.0.is_null() {
             return Err(Error::InvalidTarget("null window"));
         }
-        let existing = self
-            .shared
+        let existing = shared
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -335,7 +337,7 @@ impl WindowTracker {
                 return Ok(existing);
             }
         }
-        if !desktop_contains(self.shared.desktop.0, hwnd)? {
+        if !desktop_contains(shared.desktop.0, hwnd)? {
             return Err(Error::InvalidTarget(
                 "window is not a top-level window on this desktop",
             ));
@@ -359,11 +361,15 @@ impl WindowTracker {
         );
         let id = WindowId(next_id()?);
         let cookie = usize::try_from(id.0).map_err(|_| Error::ObservationLost)?;
-        let revision = self.revision();
-        let mut property = self.shared.property[..self.shared.property.len() - 1].to_vec();
+        let revision = shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision;
+        let mut property = shared.property[..shared.property.len() - 1].to_vec();
         property.extend(format!(".{}", id.0).encode_utf16().chain(Some(0)));
         let lease = Arc::new(Lease {
-            shared: self.shared.clone(),
+            shared: shared.clone(),
             hwnd: hwnd.0 as usize,
             pid,
             thread_id,
@@ -387,7 +393,7 @@ impl WindowTracker {
         .map_err(|e| Error::native("mark controlled window lifetime", e))?;
         lease.validate_native(true)?;
         {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             check_state(&state)?;
             state
                 .windows
@@ -486,6 +492,12 @@ impl Drop for WindowTracker {
 pub struct TrackedWindow(Arc<Lease>);
 
 impl TrackedWindow {
+    // Short-lived owner-family members use the same strong lifetime registry.
+    pub(crate) fn track_related(&self, hwnd: HWND) -> Result<Self, Error> {
+        self.validate()?;
+        WindowTracker::track_shared(&self.0.shared, hwnd)
+    }
+
     /// Opaque lifetime identity shared by all clones.
     pub fn id(&self) -> WindowId {
         self.0.id

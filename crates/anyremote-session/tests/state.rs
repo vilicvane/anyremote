@@ -1,5 +1,6 @@
 use anyremote_session::{
-    Command, ControlRequest, InputCommand, InputRequest, KeyboardEvent, LeaseState, SessionState,
+    Button, Command, ControlRequest, InputCommand, InputRequest, KeyboardEvent, LeaseState,
+    SessionState,
 };
 
 #[test]
@@ -109,5 +110,48 @@ fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Resul
         .validate()
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn begin_click_preserves_reset_identity_and_the_actual_button() -> anyhow::Result<()> {
+    let request = InputRequest {
+        id: 91,
+        attachment: 42,
+        command: InputCommand::BeginClick {
+            sequence: 33,
+            epoch: 7,
+            mapping_id: 19,
+            point: [-120, 456],
+            button: Button::X2,
+        },
+    };
+    request.validate()?;
+    let wire = serde_json::to_vec(&request)?;
+    let decoded: InputRequest = serde_json::from_slice(&wire)?;
+    assert_eq!(decoded, request);
+    decoded.validate()?;
+
+    for zero in 0..5 {
+        let mut invalid = decoded.clone();
+        let InputCommand::BeginClick {
+            sequence,
+            epoch,
+            mapping_id,
+            ..
+        } = &mut invalid.command
+        else {
+            unreachable!()
+        };
+        match zero {
+            0 => invalid.id = 0,
+            1 => invalid.attachment = 0,
+            2 => *sequence = 0,
+            3 => *epoch = 0,
+            4 => *mapping_id = 0,
+            _ => unreachable!(),
+        }
+        assert!(invalid.validate().is_err());
+    }
     Ok(())
 }

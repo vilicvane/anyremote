@@ -17,14 +17,25 @@ a time. Switching, detaching, or disconnecting moves the lease to `Releasing`.
 Only the native host calls `confirm_released`, after input cleanup succeeds.
 Cleanup failure keeps the lease unavailable, including after its view disappears.
 The state model does not duplicate keyboard epochs, held keys, or held buttons:
-those remain in the native input controller. A new controller must complete an
-acknowledged keyboard reset before pointer or keyboard input is accepted.
+those remain in the native input controller. A new controller establishes its
+epoch through an acknowledged keyboard reset or an explicit `BeginClick`.
+`BeginClick` consumes that reset sequence/epoch together with the user's actual
+button DOWN. It checks the presented mapping and native hit target before
+injecting and owns the matching release. Its acknowledgement does not promise
+that the application accepted activation; the application may reject or consume
+the click through normal Windows mouse-activation behavior. Send its UP as an
+ordinary `Button` in the same epoch, even if the target did not become foreground.
+Never follow a successful `BeginClick` with another reset for that click.
 
 Request IDs correlate responses; they do not make native operations idempotent.
 The host serializes operations through its native actor. Control and input have
 independent ordering, so input always carries the attachment, epoch, and (for
 pointer input) a server-created mapping ID. Input for an old view cannot follow a
-control switch. Clients wait for `Active` and reset acknowledgement before input.
+control switch. Normally clients wait for `Active` and reset acknowledgement
+before input. Only an explicit foreground refusal (`NotForeground`) may select
+the real-click bootstrap for a pending user DOWN; platform, identity and geometry
+errors must not trigger this fallback. Ordinary key and pointer operations still
+require the native foreground checks.
 
 `Geometry` carries physical screen rectangles and capture origin. Pointer points
 are physical image pixels. Only the host resolves a saved mapping into its native
@@ -83,5 +94,5 @@ cargo clippy -p anyremote-session --all-targets -- -D warnings
 Tests use temporary credentials and loopback UDP. They cover both directions of
 TLS rejection, independent channels, bounded/fragmented framing, blocked media
 deadline and reset, truncated/trailing media, lossless alpha, raw keyboard fields,
-stale attachments, and cleanup-gated takeover. Native host/client acceptance is
+stale attachments, explicit-click reset identity, and cleanup-gated takeover. Native host/client acceptance is
 provided separately by `apps/windows-host` and `apps/debug-client`.

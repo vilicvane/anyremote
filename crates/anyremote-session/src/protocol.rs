@@ -77,6 +77,17 @@ pub enum InputCommand {
         sequence: u64,
         events: Vec<KeyboardEvent>,
     },
+    /// Begin a new input epoch with the user's actual button DOWN. The sequence
+    /// and epoch replace one keyboard reset; do not send another reset afterward.
+    /// The host validates the presented mapping and native hit target before
+    /// injecting. Acknowledgement confirms ownership, not application activation.
+    BeginClick {
+        sequence: u64,
+        epoch: u64,
+        mapping_id: u64,
+        point: [i32; 2],
+        button: Button,
+    },
     /// Point is relative to the image identified by the server's mapping ID.
     PointerMove {
         epoch: u64,

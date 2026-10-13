@@ -32,6 +32,14 @@ pub enum Error {
     ForeignInput(u16),
     /// Native input accepted no transition. Windows may withhold a UIPI reason.
     InputRejected,
+    /// Restoring an explicit click's owner-family topmost flags failed. No DOWN
+    /// was injected; the native z-order may need application-level recovery.
+    ZOrderRestore {
+        /// Failure during preparation, if restoration was not the only failure.
+        operation: Option<Box<Error>>,
+        /// First restoration failure; other family members were still attempted.
+        restore: Box<Error>,
+    },
     /// A Windows API failed with its original diagnostic.
     Native {
         /// API or operation name.
@@ -76,6 +84,12 @@ impl fmt::Display for Error {
                 write!(f, "native key or button {key} is held by another source")
             }
             Self::InputRejected => f.write_str("Windows accepted no input transition"),
+            Self::ZOrderRestore { operation, restore } => {
+                if let Some(operation) = operation {
+                    write!(f, "click preparation failed: {operation}; ")?;
+                }
+                write!(f, "owner-family z-order restoration failed: {restore}")
+            }
             Self::Native { operation, source } => write!(f, "{operation}: {source}"),
             Self::Io { operation, source } => write!(f, "{operation}: {source}"),
         }
@@ -87,6 +101,7 @@ impl error::Error for Error {
         match self {
             Self::Native { source, .. } => Some(source),
             Self::Io { source, .. } => Some(source),
+            Self::ZOrderRestore { restore, .. } => Some(restore.as_ref()),
             _ => None,
         }
     }

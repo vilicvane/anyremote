@@ -2,7 +2,9 @@
 
 This private Windows application exercises the session protocol and native
 viewer. It is separate from the product launcher and `apps/desktop`.
-Commands arrive as JSON lines on standard input; events are JSON lines on
+The native window contains the video surface, window list and command buttons,
+input status, a JSON command editor, and a bounded protocol event log. Commands
+can be entered in that editor; protocol events are also emitted as JSON lines on
 standard output. Standard error is reserved for process diagnostics. No media
 payload, certificate private key or per-frame pixel dump is logged.
 
@@ -10,7 +12,16 @@ payload, certificate private key or per-frame pixel dump is logged.
 cargo build -p anyremote-debug-client
 target/debug/anyremote-debug-client identities --directory artifacts/new-debug-identity
 target/debug/anyremote-debug-client --connect 127.0.0.1:44330 --identity artifacts/new-debug-identity/client.json
+# Optional: attach a known host window after the Welcome message.
+target/debug/anyremote-debug-client --connect 127.0.0.1:44330 --identity artifacts/new-debug-identity/client.json --attach 42
+# Automation mode: additionally read JSON lines from stdin; EOF exits.
+target/debug/anyremote-debug-client --connect 127.0.0.1:44330 --identity artifacts/new-debug-identity/client.json --stdio
 ```
+
+The default GUI does not read stdin and remains open without a terminal input
+pipe. `--stdio` explicitly enables the machine command stream; closing that
+stream also closes the client. Both modes retain the same native viewer and
+protocol log. Toolbar actions use the same requests as the JSON editor.
 
 Identity generation creates a new directory containing mutually authenticated
 server/client identities. Give the host `server.json` and the client
@@ -21,10 +32,30 @@ back silently. D3D11 surfaces do not themselves prove hardware codec execution.
 
 `--no-activate` keeps the visible native viewer from taking foreground focus.
 It is intended for automated tests where host and client share the experiment
-VM's desktop. The viewer still presents real pixels. The ordinary viewer accepts
+VM's desktop. The viewer still presents real pixels. The video child accepts
 keyboard, pointer buttons and wheel messages, preserves raw key metadata, and
-stretches its image to the current client size. Resizing the local viewer does
-not resize the remote window.
+stretches its image to the current video surface size. The local controls and
+JSON editor keep their own keyboard input; Tab on the video surface remains a
+remote raw key. Resizing the local viewer does not resize the remote window.
+
+Use the window list and Attach action, then click the remote client area in the
+video. The status line distinguishes activation/reset in progress from ready or
+paused input. A first click is held in a bounded pending gesture until the remote
+activation and reset are acknowledged and an updated image mapping is ready.
+If Windows rejects programmatic activation, a real pending button DOWN uses
+`BeginClick`: the host validates and raises the selected window, hit-tests the
+point, establishes a fresh epoch, and owns that exact DOWN. Its UP is delivered
+after acknowledgment even while new video geometry is pending. Pure focus,
+hover and wheel requests never manufacture a click. Keyboard input still waits
+for the source to become foreground; an application can refuse mouse activation.
+A five-second deadline, or a change of focus, attachment, or image layout,
+cancels that gesture. Captured title bars and borders remain visible but
+are excluded from ordinary pointer positioning. Releasing a button outside the
+video still releases the corresponding owned remote button.
+If an owned UP is blocked behind motion or another DOWN while activation is
+still pending, the gesture is cancelled and owned input is released immediately.
+An activation denial carries fresh geometry before its error; the click waits
+for a new picture carrying that revision instead of reusing its pre-focus map.
 
 Wait for `connected` and the server `Welcome` event before sending requests.
 Each command has a caller-assigned nonzero `id`; IDs must be unique while a
@@ -37,6 +68,7 @@ also include their internal `wire_id`.
 | `{"id":2,"cmd":"attach","window_id":42}` | Attach one window; does not grant foreground/input. |
 | `{"id":3,"cmd":"focus"}` | Activate the attached host window; on success send a fresh keyboard reset. |
 | `{"id":4,"cmd":"inputreset"}` | Explicitly reset input and acquire the current epoch. |
+| `{"id":13,"cmd":"begin-click","point":[60,100],"button":"left"}` | Send a real initial DOWN, including when programmatic foreground activation was denied; send the matching ordinary button UP afterward. |
 | `{"id":5,"cmd":"resize","size":[803,451]}` | Request remote physical client size. |
 | `{"id":6,"cmd":"keyframe"}` | Request an IDR with recovery parameters. |
 | `{"id":7,"cmd":"state"}` | Emit local queue/input/display state and request server state. |
@@ -44,7 +76,7 @@ also include their internal `wire_id`.
 | `{"id":9,"cmd":"detach"}` | Release the attachment and forget automatic reconnect target. |
 | `{"id":10,"cmd":"disconnect"}` | Close QUIC; host performs owned input cleanup. |
 | `{"id":11,"cmd":"reconnect"}` | Reconnect after `disconnected`; reattach the previous ID only in the same host session. |
-| `{"id":12,"cmd":"quit"}` | Close connection/window and terminate. EOF also terminates. |
+| `{"id":12,"cmd":"quit"}` | Close connection/window and terminate. In `--stdio` mode, EOF also terminates. |
 
 After `focus`, wait for the automatic reset's `InputAck` with
 `state.synchronized=true` before sending input. `resize`, foreground loss or
@@ -70,7 +102,9 @@ repeat count, extended scan code, previous-down and system-key metadata are
 preserved. Pointer coordinates are physical pixels in the displayed image,
 including its captured non-client region. The client sends the frame's
 `mapping_id`; only the host maps it into a native target and validates geometry.
-An outside-client point can therefore be rejected even when inside the image.
+Scripted coordinates must fall inside the source client region. Native viewer
+movement over the captured title bar or border is ignored before transmission,
+so simply crossing those visible pixels does not invalidate the input epoch.
 IME/text composition is not part of this debug protocol yet.
 
 Native focus loss invalidates sender intent and releases remote ownership.
@@ -127,6 +161,10 @@ cargo clippy -p anyremote-debug-client --all-targets -- -D warnings -D clippy::u
 ```
 
 Tests cover command/raw metadata validation, physical pixel-center mapping,
-and prediction-chain recovery after bounded-queue overflow. Full native input
-and presentation acceptance is performed in the dedicated experiment VM through
-the root debug-session scripts; ordinary tests do not inject input on the host.
+client-region clipping and prediction-chain recovery after bounded-queue
+overflow. The root debug-session script uses `--stdio` in the dedicated VM,
+checks protocol input and compositor pixels, and posts PID-guarded mouse messages
+to the owned video child to exercise its WndProc, focus, activation, and release
+paths. Those posted-message checks do not claim system `SendInput` coverage;
+actual visible-window clicking is a separate acceptance step. Ordinary tests do
+not inject input on the host.

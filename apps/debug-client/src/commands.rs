@@ -42,6 +42,12 @@ pub enum Command {
         button: Button,
         down: bool,
     },
+    /// A real initial button DOWN that may activate the visible target.
+    #[serde(rename = "begin-click")]
+    BeginClick {
+        point: [i32; 2],
+        button: Button,
+    },
     Wheel {
         point: [i32; 2],
         delta: i16,

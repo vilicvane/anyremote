@@ -5,6 +5,7 @@ use anyremote_input::{
     KeyboardState, ReceiveError, ReceiveFailure,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     error, fmt,
     marker::PhantomData,
@@ -184,6 +185,7 @@ impl InputController {
             keyboard: KeyboardReceiver::new(NativeKeyboard {
                 target,
                 desktop: desktop.clone(),
+                click_reset: Rc::new(Cell::new(false)),
             }),
             buttons: Buttons::default(),
             desktop,
@@ -204,6 +206,79 @@ impl InputController {
     /// Whether this controller owns an accepted button DOWN.
     pub fn owns_button(&self, button: Button) -> bool {
         self.buttons.contains(button)
+    }
+
+    /// Starts the user's explicit click on a visible, enabled target that need
+    /// not yet be foreground. Never call this for hover, focus, or a synthetic
+    /// activation gesture: it inserts exactly the requested real button DOWN.
+    ///
+    /// `sequence` and `epoch` describe a fresh standalone keyboard reset. Older
+    /// requests leave current ownership unchanged. A fresh request cleans all
+    /// previous ownership, validates the exact supplied geometry and rejects
+    /// foreign keys, buttons or capture before preparing z-order. Temporary
+    /// owner-family topmost flags are restored before the native hit test and
+    /// DOWN. Cross-process owner families are not supported.
+    ///
+    /// Success means the reset and one DOWN were accepted, with the button owned
+    /// for subsequent [`Self::button`] UP or cancellation. Return `sequence` and
+    /// this state to the sender. Do not reset again after this method: doing so
+    /// cancels the new drag. Windows/the application decides whether the click
+    /// activates the target or is consumed by WM_MOUSEACTIVATE. Ordinary input
+    /// still requires actual foreground; accepted DOWN is not an activation ACK.
+    ///
+    /// Preparation can change z-order but never synthesizes modifiers, an extra
+    /// click, SetForegroundWindow, or a shared input queue. SetWindowPos can call
+    /// the target synchronously; Windows provides no bounded synchronous variant.
+    /// On error, inspect [`Self::keyboard_state`] and the cleanup result rather
+    /// than replaying DOWN. All OS checks retain SendInput's documented races.
+    pub fn begin_click(
+        &mut self,
+        sequence: u64,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        button: Button,
+    ) -> Result<KeyboardState, ControlError> {
+        // The receiver owns sequence/epoch validation. In particular, run its
+        // stale check before touching any newer keyboard or pointer ownership.
+        let scope = ClickReset::new(self.keyboard.backend().click_reset.clone());
+        let reset = self.keyboard(sequence, &[KeyboardEvent::KeyboardReset { epoch }]);
+        drop(scope);
+        reset?;
+        let result = (|| {
+            self.keyboard.backend().eligible(&[], false)?;
+            self.foreign_click_input()?;
+            let before = self.target().snapshot()?;
+            check_geometry(geometry, &before)?;
+            let screen = screen_point(&before, point)?;
+            if !before.client.contains(screen.x, screen.y) {
+                return Err(Error::OutsideTarget);
+            }
+            let _dpi = DpiScope::new()?;
+            crate::click::raise(self.target(), before.pid, screen)?;
+            // Raising can deliver our own z-order events. Accept only unchanged
+            // physical layout/position and a still-eligible, strongly held target.
+            self.keyboard.backend().eligible(&[], false)?;
+            self.foreign_click_input()?;
+            let current = self.target().snapshot()?;
+            if current.position_revision != before.position_revision
+                || !current.layout_matches(&before)
+                || current.client != before.client
+            {
+                return Err(Error::StaleGeometry);
+            }
+            let motion = self.absolute_mouse(&current, point)?;
+            self.buttons.set(
+                button,
+                true,
+                &mut NativeButtons {
+                    desktop: &self.desktop,
+                    motion: Some(motion),
+                },
+            )
+        })();
+        result.map_err(|error| self.fail(error))?;
+        Ok(self.keyboard.state())
     }
 
     /// Processes an ordered batch and returns the receiver state to acknowledge.
@@ -448,15 +523,34 @@ impl InputController {
             }
         }
         let current = self.target().snapshot()?;
-        if geometry.id != current.id
-            || geometry.input_revision != current.input_revision
-            || geometry.position_revision != current.position_revision
-            || !geometry.layout_matches(&current)
-            || geometry.client != current.client
-        {
-            return Err(Error::StaleGeometry);
-        }
+        check_geometry(geometry, &current)?;
         Ok(current)
+    }
+
+    fn foreign_click_input(&self) -> Result<(), Error> {
+        // A new click carries no keyboard ownership. Even an ordinary foreign
+        // key may be used by an application's drag gesture, so reject all held keys.
+        for code in 8..=254 {
+            // SAFETY: Fixed valid virtual-key range; this only reads physical state.
+            if unsafe { GetAsyncKeyState(code) } < 0 {
+                return Err(Error::ForeignInput(code as u16));
+            }
+        }
+        for button in Button::ALL {
+            // SAFETY: Physical button VK is fixed by the platform-independent enum.
+            if unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0 {
+                return Err(Error::ForeignInput(button.virtual_key()));
+            }
+        }
+        let target = self.target().snapshot()?;
+        // Thread zero inspects the foreground queue, which can differ from a
+        // background click target's queue. Neither may own an existing capture.
+        if !gui_info(0)?.hwndCapture.0.is_null()
+            || !gui_info(target.thread_id)?.hwndCapture.0.is_null()
+        {
+            return Err(Error::OutsideTarget);
+        }
+        Ok(())
     }
     fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
         let _dpi = DpiScope::new()?;
@@ -483,10 +577,7 @@ impl InputController {
         current: &WindowSnapshot,
         point: ClientPoint,
     ) -> Result<MOUSEINPUT, Error> {
-        let x = i32::try_from(i64::from(current.client.left) + i64::from(point.x))
-            .map_err(|_| Error::OutsideTarget)?;
-        let y = i32::try_from(i64::from(current.client.top) + i64::from(point.y))
-            .map_err(|_| Error::OutsideTarget)?;
+        let POINT { x, y } = screen_point(current, point)?;
         self.pointer_destination(current, POINT { x, y })?;
         let _dpi = DpiScope::new()?;
         // SAFETY: Value-only metrics queried under physical-pixel awareness.
@@ -534,17 +625,18 @@ impl Drop for InputController {
 struct NativeKeyboard {
     target: TrackedWindow,
     desktop: Desktop,
+    click_reset: Rc<Cell<bool>>,
 }
-impl KeyboardBackend for NativeKeyboard {
-    type Error = Error;
-    fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Error> {
+impl NativeKeyboard {
+    fn eligible(&self, owned: &[KeyIdentity], foreground: bool) -> Result<(), Error> {
         self.desktop.ensure_active()?;
         let target = self.target.snapshot()?;
-        if !target.foreground
-            || !target.visible
+        if !target.visible
             || !target.enabled
             || target.minimized
-            || !belongs(target.hwnd, gui_info(target.thread_id)?.hwndFocus)
+            || (foreground
+                && (!target.foreground
+                    || !belongs(target.hwnd, gui_info(target.thread_id)?.hwndFocus)))
         {
             return Err(Error::NotForeground);
         }
@@ -560,6 +652,24 @@ impl KeyboardBackend for NativeKeyboard {
             }
         }
         Ok(())
+    }
+}
+struct ClickReset(Rc<Cell<bool>>);
+impl ClickReset {
+    fn new(context: Rc<Cell<bool>>) -> Self {
+        context.set(true);
+        Self(context)
+    }
+}
+impl Drop for ClickReset {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+impl KeyboardBackend for NativeKeyboard {
+    type Error = Error;
+    fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Error> {
+        self.eligible(owned, !self.click_reset.get())
     }
     fn ensure_release(&self) -> Result<(), Error> {
         self.desktop.ensure_active()
@@ -656,6 +766,26 @@ fn gui_info(thread: u32) -> Result<GUITHREADINFO, Error> {
 fn belongs(parent: HWND, window: HWND) -> bool {
     // SAFETY: Native identity query only; invalid handles simply fail the check.
     window == parent || unsafe { IsChild(parent, window).as_bool() }
+}
+fn check_geometry(geometry: &WindowSnapshot, current: &WindowSnapshot) -> Result<(), Error> {
+    if geometry.id != current.id
+        || geometry.input_revision != current.input_revision
+        || geometry.position_revision != current.position_revision
+        || !geometry.layout_matches(current)
+        || geometry.client != current.client
+    {
+        Err(Error::StaleGeometry)
+    } else {
+        Ok(())
+    }
+}
+fn screen_point(current: &WindowSnapshot, point: ClientPoint) -> Result<POINT, Error> {
+    Ok(POINT {
+        x: i32::try_from(i64::from(current.client.left) + i64::from(point.x))
+            .map_err(|_| Error::OutsideTarget)?,
+        y: i32::try_from(i64::from(current.client.top) + i64::from(point.y))
+            .map_err(|_| Error::OutsideTarget)?,
+    })
 }
 fn map_key(key: KeyIdentity, layout: HKL) -> Result<u16, Error> {
     if key.scan_code == 0 {

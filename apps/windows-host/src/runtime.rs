@@ -4,7 +4,9 @@ use anyremote_session::{
     KeyboardState, LeaseState, ServerEvent, SessionState, WindowInfo,
     media::{VideoFrame, VideoHeader},
 };
-use anyremote_windows_capture::{Capture, Options as CaptureOptions, Target};
+use anyremote_windows_capture::{
+    Capture, Frame as CaptureFrame, Options as CaptureOptions, Target,
+};
 use anyremote_windows_control::{
     ClientPoint, InputController, TrackedWindow, WindowSnapshot, WindowTracker,
 };
@@ -98,6 +100,10 @@ struct RawFrame {
     snapshot: WindowSnapshot,
     origin: [i32; 2],
 }
+struct CandidateFrame {
+    frame: CaptureFrame,
+    snapshot: WindowSnapshot,
+}
 struct Active {
     identity: Attachment,
     target: TrackedWindow,
@@ -109,6 +115,7 @@ struct Active {
     next_mapping: u64,
     mappings: VecDeque<Mapping>,
     raw: Option<RawFrame>,
+    candidate: Option<CandidateFrame>,
     dirty: bool,
     in_flight: bool,
     force_keyframe: bool,
@@ -123,6 +130,7 @@ struct Runtime {
     active: Option<Active>,
     device: Arc<Device>,
     software: bool,
+    diagnostics: bool,
     thread_id: u32,
     failed_clients: Vec<u64>,
 }
@@ -189,6 +197,7 @@ pub(crate) fn run(
             active: None,
             device,
             software: settings.software,
+            diagnostics: settings.fixture,
             thread_id,
             failed_clients: Vec::new(),
         };
@@ -350,7 +359,7 @@ impl Runtime {
                         connection,
                         Some(request.id),
                         None,
-                        ErrorCode::InvalidRequest,
+                        control_error_code(&error),
                         error,
                     );
                 }
@@ -476,6 +485,7 @@ impl Runtime {
                     next_mapping: 1,
                     mappings: VecDeque::new(),
                     raw: None,
+                    candidate: None,
                     dirty: false,
                     in_flight: false,
                     force_keyframe: true,
@@ -496,7 +506,7 @@ impl Runtime {
             }
             Command::Activate { attachment } => {
                 self.state.attachment(connection, attachment)?;
-                native::activate(
+                let activation = native::activate(
                     &self
                         .active
                         .as_ref()
@@ -504,7 +514,31 @@ impl Runtime {
                         .target,
                     connection,
                     request.id,
-                )?;
+                );
+                if let Err(error) = &activation
+                    && !matches!(
+                        error.downcast_ref::<anyremote_windows_control::Error>(),
+                        Some(anyremote_windows_control::Error::NotForeground)
+                    )
+                {
+                    return activation;
+                }
+                let snapshot = self
+                    .active
+                    .as_ref()
+                    .expect("activation retained attachment")
+                    .target
+                    .snapshot()?;
+                let foreground = snapshot.foreground;
+                // These events share the ordered control stream. A client must
+                // know the resulting geometry before Active permits its reset
+                // or NotForeground permits a real-click bootstrap. Even a
+                // refused activation can invalidate the last presented mapping.
+                self.apply_snapshot(snapshot)?;
+                activation?;
+                if !foreground {
+                    return Err(anyremote_windows_control::Error::NotForeground.into());
+                }
                 self.emit(
                     connection,
                     ServerEvent::Active {
@@ -659,7 +693,8 @@ impl Runtime {
             self.release_view(request.id)?;
             return Ok(());
         }
-        let resetting = matches!(&request.command,InputCommand::Keyboard {events,..} if matches!(events.as_slice(),[anyremote_session::KeyboardEvent::KeyboardReset {..}]));
+        let resetting = matches!(&request.command,InputCommand::Keyboard {events,..} if matches!(events.as_slice(),[anyremote_session::KeyboardEvent::KeyboardReset {..}]))
+            || matches!(request.command, InputCommand::BeginClick { .. });
         if resetting {
             self.state.claim_control(connection, request.attachment)?;
         } else {
@@ -675,6 +710,23 @@ impl Runtime {
                         .map(keyboard_event)
                         .collect::<Vec<_>>();
                     active.input.keyboard(*sequence, &events)?;
+                    Ok(Some(*sequence))
+                }
+                InputCommand::BeginClick {
+                    sequence,
+                    epoch,
+                    mapping_id,
+                    point,
+                    button,
+                } => {
+                    let (snapshot, point) = pointer(active, *mapping_id, *point, false)?;
+                    active.input.begin_click(
+                        *sequence,
+                        *epoch,
+                        &snapshot,
+                        point,
+                        native_button(*button),
+                    )?;
                     Ok(Some(*sequence))
                 }
                 InputCommand::PointerMove {
@@ -798,6 +850,14 @@ impl Runtime {
         {
             return;
         }
+        let _ = self.apply_snapshot(snapshot);
+    }
+    fn apply_snapshot(&mut self, snapshot: WindowSnapshot) -> Result<()> {
+        let active = self
+            .active
+            .as_ref()
+            .context("attachment is no longer active")?;
+        let window = Self::info(&active.target, &snapshot)?;
         let focus_lost = active.previous.foreground && !snapshot.foreground;
         if focus_lost && let Err(error) = self.release_view(0) {
             eprintln!("focus-loss cleanup: {error:#}");
@@ -811,10 +871,9 @@ impl Runtime {
             raw.origin = origin;
             active.dirty = true;
         }
-        active.previous = snapshot.clone();
-        if let Ok(window) = Self::info(&active.target, &snapshot) {
-            self.broadcast(ServerEvent::WindowChanged { window });
-        }
+        active.previous = snapshot;
+        self.broadcast(ServerEvent::WindowChanged { window });
+        Ok(())
     }
     fn video(&mut self) {
         let Some(active) = &mut self.active else {
@@ -825,18 +884,55 @@ impl Runtime {
         let result = (|| -> Result<Option<(ServerEvent, VideoFrame)>> {
             let before = active.target.snapshot()?;
             if let Some(frame) = active.capture.try_frame()? {
+                if self.diagnostics {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event":"capture_arrived", "attachment":attachment,
+                            "capture_timestamp_100ns":frame.timestamp_100ns(), "size":frame.size(),
+                        })
+                    );
+                }
+                // Keep the newest owned pixels before any fallible observation.
+                // A static source may never produce another frame after a
+                // transient StateChanged. The candidate is bounded to one image.
+                active.candidate = Some(CandidateFrame {
+                    frame,
+                    snapshot: before,
+                });
+            }
+            if let Some(candidate) = &active.candidate {
                 let after = active.target.snapshot()?;
-                if before.layout_matches(&after)
-                    && before.input_revision == after.input_revision
-                    && let Ok(origin) = native::capture_origin(&after, frame.size())
-                {
+                let same_layout = candidate.snapshot.layout_matches(&after);
+                let origin = native::capture_origin(&after, candidate.frame.size());
+                if self.diagnostics {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event":"capture_binding", "attachment":attachment,
+                            "capture_timestamp_100ns":candidate.frame.timestamp_100ns(),
+                            "accepted":same_layout && origin.is_ok(), "same_layout":same_layout,
+                            "input_before":candidate.snapshot.input_revision, "input_after":after.input_revision,
+                            "origin_error":origin.as_ref().err().map(ToString::to_string),
+                        })
+                    );
+                }
+                if same_layout && let Ok(origin) = origin {
+                    // Like the existing cached-frame re-presentation, position
+                    // and focus may be rebound only within the same layout.
+                    // Acquisition time remains the time of these actual pixels.
+                    let candidate = active.candidate.take().expect("candidate checked");
                     active.raw = Some(RawFrame {
-                        captured: frame.timestamp_100ns(),
-                        image: frame.into_image(),
+                        captured: candidate.frame.timestamp_100ns(),
+                        image: candidate.frame.into_image(),
                         snapshot: after,
                         origin,
                     });
                     active.dirty = true;
+                } else if !same_layout {
+                    // A resize/DPI/nonclient layout transition requires pixels
+                    // acquired for that new layout, rather than relabeling this one.
+                    active.candidate = None;
                 }
             }
             if active.in_flight || !active.dirty {
@@ -993,6 +1089,18 @@ impl Runtime {
     }
 }
 
+fn control_error_code(error: &anyhow::Error) -> ErrorCode {
+    use anyremote_windows_control::Error;
+    match error.downcast_ref::<Error>() {
+        Some(Error::NotForeground) => ErrorCode::NotForeground,
+        Some(Error::StaleTarget | Error::Closed) => ErrorCode::SourceClosed,
+        Some(Error::StateChanged | Error::StaleGeometry) => ErrorCode::StaleGeometry,
+        Some(_) => ErrorCode::Platform,
+        None if error.downcast_ref::<windows::core::Error>().is_some() => ErrorCode::Platform,
+        None => ErrorCode::InvalidRequest,
+    }
+}
+
 fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
     Geometry {
         position_revision: snapshot.position_revision,
@@ -1064,7 +1172,8 @@ fn keyboard_state(state: anyremote_input::KeyboardState) -> KeyboardState {
 
 #[cfg(test)]
 mod tests {
-    use super::translate_point;
+    use super::{control_error_code, translate_point};
+    use anyremote_session::ErrorCode;
 
     #[test]
     fn frame_points_account_for_nonclient_insets_and_negative_monitor_coordinates() {
@@ -1078,5 +1187,28 @@ mod tests {
     fn forged_coordinates_cannot_wrap_into_the_client_area() {
         assert!(translate_point([i32::MAX, 0], [i32::MAX, 0], [i32::MIN, 0]).is_err());
         assert!(translate_point([0, i32::MIN], [0, i32::MIN], [0, i32::MAX]).is_err());
+    }
+
+    #[test]
+    fn activation_fallback_requires_an_explicit_foreground_error() {
+        use anyremote_windows_control::Error;
+        let denied = anyhow::Error::from(Error::NotForeground).context("activate target");
+        assert_eq!(control_error_code(&denied), ErrorCode::NotForeground);
+        assert_eq!(
+            control_error_code(&Error::StaleTarget.into()),
+            ErrorCode::SourceClosed
+        );
+        assert_eq!(
+            control_error_code(&Error::StateChanged.into()),
+            ErrorCode::StaleGeometry
+        );
+        assert_eq!(
+            control_error_code(&Error::WrongDesktop.into()),
+            ErrorCode::Platform
+        );
+        assert_eq!(
+            control_error_code(&anyhow::anyhow!("invalid attachment")),
+            ErrorCode::InvalidRequest
+        );
     }
 }

@@ -16,6 +16,10 @@ use windows::{
     core::w,
 };
 
+#[path = "viewer_ui.rs"]
+mod ui;
+pub use ui::Action;
+
 pub const WAKE: u32 = WM_APP + 31;
 const MAX_EVENTS: usize = 256;
 
@@ -28,11 +32,14 @@ pub enum Event {
     CaptureLost,
     Overflow,
     Close,
+    Command(String),
+    Action(Action),
 }
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
+    static EXACT_VIDEO_RESIZE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn enqueue(event: Event) {
@@ -56,7 +63,7 @@ fn point(value: LPARAM) -> [i32; 2] {
     [i32::from(value.0 as i16), i32::from((value.0 >> 16) as i16)]
 }
 
-unsafe extern "system" fn window_proc(
+unsafe extern "system" fn surface_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -132,8 +139,78 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_SIZE => ui::layout(hwnd),
+        WM_GETMINMAXINFO if !EXACT_VIDEO_RESIZE.get() => {
+            if let Ok(work) = work_area(hwnd) {
+                // SAFETY: this message supplies a writable MINMAXINFO for this callback.
+                let minimum = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                // SAFETY: query the live owning top-level window's monitor DPI.
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                minimum.ptMinTrackSize.x =
+                    ((800 * u64::from(dpi) / 96) as i32).min(work.right - work.left);
+                minimum.ptMinTrackSize.y =
+                    ((440 * u64::from(dpi) / 96) as i32).min(work.bottom - work.top);
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            // SAFETY: WM_DPICHANGED provides a live RECT for the duration of this callback.
+            let suggested = unsafe { *(lparam.0 as *const RECT) };
+            // SAFETY: resize only this owned top-level window to the system's suggested bounds.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            ui::update_font(hwnd);
+            ui::layout(hwnd);
+        }
+        WM_COMMAND => {
+            ui::command(wparam);
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            enqueue(Event::Close);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    // SAFETY: unhandled parent messages retain their original native arguments.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn work_area(hwnd: HWND) -> Result<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: monitor lookup and correctly sized output are read-only, on a PMv2 thread.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        ensure!(
+            GetMonitorInfoW(monitor, &mut info).as_bool(),
+            "cannot query monitor work area"
+        );
+    }
+    Ok(info.rcWork)
+}
+
 pub struct Viewer {
     hwnd: HWND,
+    surface: HWND,
     previous_dpi: DPI_AWARENESS_CONTEXT,
 }
 
@@ -151,12 +228,26 @@ impl Viewer {
             lpszClassName: w!("AnyRemoteDebugViewer"),
             // SAFETY: system arrow resource lives for the process lifetime.
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
             ..Default::default()
         };
         ensure!(
             // SAFETY: the static class/procedure remain live through all owned windows.
             unsafe { RegisterClassW(&class) } != 0,
             "cannot register viewer class"
+        );
+        let surface_class = WNDCLASSW {
+            lpfnWndProc: Some(surface_proc),
+            lpszClassName: w!("AnyRemoteDebugVideoSurface"),
+            hCursor: class.hCursor,
+            // SAFETY: stock brush lifetime is managed by Windows.
+            hbrBackground: unsafe { HBRUSH(GetStockObject(BLACK_BRUSH).0) },
+            ..Default::default()
+        };
+        ensure!(
+            // SAFETY: the surface class/procedure remain live until all owned windows close.
+            unsafe { RegisterClassW(&surface_class) } != 0,
+            "cannot register video surface class"
         );
         // SAFETY: create one owned window; no raw user data or callbacks escape the thread.
         let hwnd = unsafe {
@@ -168,18 +259,58 @@ impl Viewer {
                 },
                 class.lpszClassName,
                 w!("AnyRemote protocol debug viewer"),
-                WS_OVERLAPPEDWINDOW,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                960,
-                640,
+                1280,
+                820,
                 None,
                 None,
                 None,
                 None,
             )?
         };
-        let viewer = Self { hwnd, previous_dpi };
+        let mut viewer = Self {
+            hwnd,
+            surface: HWND::default(),
+            previous_dpi,
+        };
+        let work = work_area(hwnd)?;
+        // SAFETY: the native window now has its actual monitor DPI, before being shown.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let width = ((1100 * u64::from(dpi) / 96) as i32).min(work.right - work.left);
+        let height = ((760 * u64::from(dpi) / 96) as i32).min(work.bottom - work.top);
+        // SAFETY: size/center only the new owned window, fitting the current work area.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                work.left + (work.right - work.left - width) / 2,
+                work.top + (work.bottom - work.top - height) / 2,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        // SAFETY: this video child belongs to our top-level window and owning thread.
+        viewer.surface = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                surface_class.lpszClassName,
+                w!("Remote video — click to control"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                0,
+                0,
+                1,
+                1,
+                Some(hwnd),
+                None,
+                None,
+                None,
+            )?
+        };
+        ui::create(hwnd, viewer.surface)?;
+        ui::layout(hwnd);
         // SAFETY: explicit show prevents inherited hidden startup state from suppressing the viewer.
         unsafe {
             SetWindowPos(
@@ -199,11 +330,50 @@ impl Viewer {
         self.hwnd
     }
 
+    pub fn surface_hwnd(&self) -> HWND {
+        self.surface
+    }
+
+    pub fn set_windows(&self, windows: Vec<(u64, String)>) {
+        ui::set_windows(windows);
+    }
+
+    pub fn selected_window(&self) -> Option<u64> {
+        ui::selected_window()
+    }
+
+    pub fn set_status(&self, status: &str) {
+        ui::set_status(status);
+    }
+
+    pub fn focus_surface(&self) -> Result<()> {
+        // SAFETY: focus only this application's video surface; no local input is synthesized.
+        unsafe {
+            let _ = SetFocus(Some(self.surface));
+            ensure!(
+                GetFocus() == self.surface,
+                "video surface did not acquire focus"
+            );
+        }
+        Ok(())
+    }
+
+    /// Handle Tab navigation only in local controls. The video surface keeps raw Tab.
+    pub fn local_message(&self, message: &MSG) -> bool {
+        // SAFETY: inspect focus and let Windows navigate only our local child controls.
+        let handled =
+            unsafe { GetFocus() != self.surface && IsDialogMessageW(self.hwnd, message).as_bool() };
+        if handled {
+            ui::reveal_focus();
+        }
+        handled
+    }
+
     pub fn size(&self) -> Result<[u32; 2]> {
         let mut rect = RECT::default();
         // SAFETY: HWND is owned and remains live through this method.
         unsafe {
-            GetClientRect(self.hwnd, &mut rect)?;
+            GetClientRect(self.surface, &mut rect)?;
         }
         Ok([
             (rect.right - rect.left) as u32,
@@ -216,21 +386,25 @@ impl Viewer {
             size.into_iter().all(|n| n > 0 && n <= 16384),
             "invalid viewer size"
         );
+        // SAFETY: query DPI of our live top-level window.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let client = ui::client_extent_for_video(size, dpi);
         let mut rect = RECT {
-            right: size[0] as i32,
-            bottom: size[1] as i32,
+            right: client[0],
+            bottom: client[1],
             ..Default::default()
         };
         // SAFETY: calculate the current DPI non-client inset and resize only our window.
         unsafe {
             AdjustWindowRectExForDpi(
                 &mut rect,
-                WS_OVERLAPPEDWINDOW,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 false,
                 WINDOW_EX_STYLE::default(),
-                GetDpiForWindow(self.hwnd),
+                dpi,
             )?;
-            SetWindowPos(
+            EXACT_VIDEO_RESIZE.set(true);
+            let result = SetWindowPos(
                 self.hwnd,
                 None,
                 0,
@@ -238,7 +412,9 @@ impl Viewer {
                 rect.right - rect.left,
                 rect.bottom - rect.top,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
+            );
+            EXACT_VIDEO_RESIZE.set(false);
+            result?;
         }
         Ok(())
     }
@@ -255,7 +431,7 @@ impl Viewer {
                 std::mem::size_of::<RECT>() as u32,
             )?;
             ensure!(
-                ClientToScreen(self.hwnd, &mut origin).as_bool(),
+                ClientToScreen(self.surface, &mut origin).as_bool(),
                 "ClientToScreen failed"
             );
         }
@@ -268,10 +444,17 @@ impl Drop for Viewer {
         // SAFETY: the owner thread destroys only its window and restores its prior DPI context.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
+            ui::destroy();
+            let _ = UnregisterClassW(w!("AnyRemoteDebugVideoSurface"), None);
             let _ = UnregisterClassW(w!("AnyRemoteDebugViewer"), None);
             SetThreadDpiAwarenessContext(self.previous_dpi);
         }
     }
+}
+
+/// Append a protocol event to the bounded local console without moving focus.
+pub fn log(line: &str) {
+    ui::log(line);
 }
 
 pub fn wake(thread_id: u32) {

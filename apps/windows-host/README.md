@@ -28,8 +28,11 @@ The default graphics and encoder policy requires hardware. `--software`
 explicitly selects WARP plus the software H.264 encoder. There is no silent
 backend fallback. `--fixture` is restricted to the dedicated `ANYREMOTE-LAB`
 machine and creates two owned source windows for acceptance. F24 toggles their
-black/white content, and received input updates a small visual receipt; neither
-source uses a periodic animation timer. Never run the fixture on a normal user
+black/white content. Visible panels show input counts, pointer coordinates and
+the last key/button action; a small receipt also changes with every input. The
+black/white sampling region remains clear for acceptance checks. Fixture mode
+logs source paints, capture arrivals and geometry binding results to diagnose stale
+pixels. Neither source uses a periodic animation timer. Never run the fixture on a normal user
 desktop by bypassing that machine check.
 
 The runtime owns one MTA thread, a Windows message pump and one shared D3D11
@@ -48,10 +51,24 @@ are bounded to 64; stale or unknown mappings cannot create a native input target
 When position/focus changes without a new capture, the host can re-present an
 owned image only while its layout still matches. Presentation time advances,
 while `capture_timestamp_100ns` retains the original pixel acquisition time.
+The newest unbound capture is retained across transient window observation
+changes, so a static source's only update is not lost. It can be bound only to
+the same layout; resize/DPI/nonclient changes still require a matching new frame.
 
 Keyboard reset establishes the input epoch and control lease. Activate requests
-must satisfy Windows foreground policy. Pointer/key operations use the formal
-controller's current desktop, target, epoch and geometry checks. Focus loss,
+must satisfy Windows foreground policy; an observed foreground refusal is
+reported as `NotForeground`, distinct from identity, geometry and platform errors.
+The resulting `WindowChanged` precedes either `Active` or `NotForeground` on the
+control stream, allowing the client to wait for a presented mapping with that geometry before its first
+pointer action. If Windows refuses activation, `BeginClick` can establish a new
+epoch using a pending real user DOWN. The controller validates the mapped target,
+raises it with guarded owner-family topmost restoration if needed, and verifies
+the hit target before inserting that one DOWN. There is no extra synthetic click.
+Windows and the application decide whether this click activates the source;
+the ACK reports native input ownership. Its matching ordinary UP releases the
+owned button in the same epoch even without foreground. No reset follows the DOWN.
+Ordinary pointer/key operations use the formal controller's current desktop,
+target, epoch and geometry checks. Focus loss,
 resize, input release, detach and disconnect release owned input and invalidate
 its epoch. Failed cleanup keeps the lease in `Releasing` and blocks replacement;
 a later attach retries the native pending cleanup before claiming a target.

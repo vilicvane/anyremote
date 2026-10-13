@@ -2,6 +2,8 @@
 #![doc = include_str!("../README.md")]
 
 #[cfg(windows)]
+mod click;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod error;

@@ -2,9 +2,10 @@
 
 #[cfg(windows)]
 mod native {
-    use anyremote_input::{Button, KeyIdentity, KeyboardEvent};
+    use anyremote_input::{Button, KeyIdentity, KeyboardEvent, ReceiveFailure};
     use anyremote_windows_control::{
-        ClientPoint, Error, InputController, TrackedWindow, WindowSnapshot, WindowTracker,
+        ClientPoint, ControlFailure, Error, InputController, TrackedWindow, WindowSnapshot,
+        WindowTracker,
     };
     use std::{
         cell::Cell,
@@ -185,6 +186,140 @@ mod native {
         }
     }
 
+    struct Cover(HWND);
+    impl Cover {
+        fn new() -> windows::core::Result<Self> {
+            // SAFETY: Reuse the live fixture class for a second owned VM window.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("AnyRemoteControlInputFixture"),
+                    w!("AnyRemote first-click foreground cover"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    80,
+                    80,
+                    620,
+                    240,
+                    None,
+                    None,
+                    Some(HINSTANCE::default()),
+                    None,
+                )?
+            };
+            Ok(Self(hwnd))
+        }
+    }
+    impl Drop for Cover {
+        fn drop(&mut self) {
+            // SAFETY: Only destroy the second window owned by this VM example.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn snapshot(target: &TrackedWindow) -> Result<WindowSnapshot, Error> {
+        // Retry observation only; never retry an injected input operation.
+        for _ in 0..16 {
+            match target.snapshot() {
+                Err(Error::StateChanged) => continue,
+                result => return result,
+            }
+        }
+        Err(Error::StateChanged)
+    }
+
+    fn verify_begin_click(input: &mut InputController) -> Result<(), Box<dyn std::error::Error>> {
+        let cover = Cover::new()?;
+        // SAFETY: Select only this example's own new window in the dedicated VM.
+        unsafe {
+            let _ = SetForegroundWindow(cover.0);
+            let _ = SetFocus(Some(cover.0));
+        }
+        // SAFETY: Read the current foreground HWND without mutating any window.
+        if unsafe { GetForegroundWindow() } != cover.0 {
+            return Err("first-click cover did not acquire foreground".into());
+        }
+        let rejected = input
+            .keyboard(8, &[KeyboardEvent::KeyboardReset { epoch: 5 }])
+            .expect_err("ordinary reset must reject a background target");
+        if !matches!(rejected.cause, ControlFailure::Keyboard(ref e)
+            if matches!(e.cause, ReceiveFailure::Backend(Error::NotForeground)))
+        {
+            return Err(format!("unexpected background-reset failure: {rejected}").into());
+        }
+        let before_receipts = receipts();
+        let point = ClientPoint { x: 60, y: 60 };
+        let geometry = snapshot(input.target())?;
+        // SAFETY: Simulate foreign capture with this example's second owned window.
+        unsafe {
+            SetCapture(cover.0);
+        }
+        let foreign = input.begin_click(9, 6, &geometry, point, Button::Left);
+        // SAFETY: Release the capture established immediately above even on rejection.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if !matches!(foreign, Err(ref e) if matches!(e.cause, ControlFailure::Native(Error::OutsideTarget)))
+        {
+            return Err(format!("foreign-capture click was not rejected: {foreign:?}").into());
+        }
+        if input
+            .keyboard(10, &[KeyboardEvent::KeyboardReset { epoch: 7 }])
+            .is_ok()
+        {
+            return Err("begin-click background permission escaped into ordinary reset".into());
+        }
+        let mut stale = snapshot(input.target())?;
+        stale.client.left -= 1;
+        let rejected = input.begin_click(11, 8, &stale, point, Button::Left);
+        if !matches!(rejected, Err(ref e) if matches!(e.cause, ControlFailure::Native(Error::StaleGeometry)))
+        {
+            return Err(format!("stale click geometry was not rejected: {rejected:?}").into());
+        }
+        wait_receipt(before_receipts)?;
+        let geometry = snapshot(input.target())?;
+        let cancel_modes = CANCEL_MODES.get();
+        let accepted = input.begin_click(12, 9, &geometry, point, Button::Left)?;
+        if !accepted.synchronized || accepted.epoch != 9 || !input.owns_button(Button::Left) {
+            return Err("begin-click did not retain synchronized DOWN ownership".into());
+        }
+        let mut expected = before_receipts;
+        expected[2] += 1;
+        wait_receipt(expected)?;
+        verify_down_position(&geometry, point)?;
+        if CANCEL_MODES.get() != cancel_modes {
+            return Err("begin-click reset after DOWN cancelled the new drag".into());
+        }
+        let held = input.keyboard_state();
+        for (sequence, epoch) in [(12, 10), (13, 9)] {
+            if input
+                .begin_click(sequence, epoch, &geometry, point, Button::Left)
+                .is_ok()
+                || input.keyboard_state() != held
+                || !input.owns_button(Button::Left)
+            {
+                return Err("stale begin-click disturbed current mouse ownership".into());
+            }
+        }
+        input.button(
+            9,
+            &stale,
+            ClientPoint { x: -100, y: -100 },
+            Button::Left,
+            false,
+        )?;
+        expected[3] += 1;
+        wait_receipt(expected)?;
+        if input.owns_button(Button::Left) || CANCEL_MODES.get() != cancel_modes {
+            return Err("begin-click normal UP did not finish without cancellation".into());
+        }
+        println!(
+            "begin_click=true background_reset_rejected=true foreign_capture_rejected=true stale_geometry_rejected=true stale_click_preserved_drag=true exactly_one_down_up=true"
+        );
+        Ok(())
+    }
+
     fn receipts() -> [u32; 4] {
         [DOWNS.get(), UPS.get(), LEFT_DOWNS.get(), LEFT_UPS.get()]
     }
@@ -284,6 +419,7 @@ mod native {
     }
 
     fn verify_pending_cleanup(tracked: TrackedWindow) -> Result<(), Box<dyn std::error::Error>> {
+        let mut expected = receipts();
         let mut input = Some(InputController::new(tracked.clone())?);
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let controller = input.as_mut().unwrap();
@@ -296,7 +432,8 @@ mod native {
                 Button::Left,
                 true,
             )?;
-            wait_receipt([3, 3, 2, 1])?;
+            expected[2] += 1;
+            wait_receipt(expected)?;
             verify_down_position(&geometry, ClientPoint { x: 60, y: 60 })?;
 
             // Simulate an application refusing to cancel its drag. Cleanup must
@@ -305,7 +442,7 @@ mod native {
             if controller.release_all().is_ok() || !controller.owns_button(Button::Left) {
                 return Err("failed capture cancellation lost mouse cleanup ownership".into());
             }
-            wait_receipt([3, 3, 2, 1])?;
+            wait_receipt(expected)?;
             // SAFETY: only this thread's own fixture acquired mouse capture.
             if unsafe { GetCapture() } != tracked.hwnd() {
                 return Err("rejected cancellation unexpectedly released native capture".into());
@@ -319,7 +456,8 @@ mod native {
             }
             ALLOW_CANCEL.set(true);
             InputController::recover_pending()?;
-            wait_receipt([3, 3, 2, 2])?;
+            expected[3] += 1;
+            wait_receipt(expected)?;
             // SAFETY: recovery has dispatched the fixture's native button UP.
             let released = unsafe {
                 GetCapture() == HWND::default() && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) >= 0
@@ -449,6 +587,7 @@ mod native {
             if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
                 return Err("left mouse button remains held after reset".into());
             }
+            verify_begin_click(&mut input)?;
             Ok(())
         })();
         if result.is_err() {
