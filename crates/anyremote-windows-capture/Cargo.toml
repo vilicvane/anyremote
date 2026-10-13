@@ -38,7 +38,11 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+serde_json.workspace = true
 windows = { workspace = true, features = [
+    "Win32_System_Performance",
+    "Win32_System_RemoteDesktop",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
     "Win32_System_Threading",
 ] }

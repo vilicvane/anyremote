@@ -207,3 +207,31 @@ foreground surface 才发送 reset，随后继续等待 ACK 与映射。最终 `
 上述验收使用专属 VM、自有窗口、显式软件路径。WndProc 消息投递与远端原生
 输入回执不冒充本机物理鼠标覆盖。原先记录的 CaptureService 关闭死锁仍未修复，
 成功运行不改变该结论；没有重启系统服务或放宽输入安全检查。
+
+### CaptureService 故障隔离与验收（同日后续）
+
+最小复现和匹配符号的配对转储确认系统服务内部的源关闭/StopCapture 锁循环。
+等待 item Closed 或先关闭 frame pool 都不能提供可靠的停止屏障。完整原因、
+对照实验及边界见 [CaptureService 关闭死锁](capture-service-deadlock.md)。
+
+host 现在把 WGC、GPU 合成和编码放入同一个受监督子进程，输入、目录和映射
+权限留在主进程。超时后终止媒体进程并保留故障状态，禁止自动重建，主进程
+仍可释放键鼠、响应状态、断开会话和退出。此处解决系统故障拖死 host 的问题，
+不宣称修复 Windows 服务内部死锁，也不保证终止客户端能清除服务中的锁环。
+
+专用隔离验收入口：
+
+```powershell
+./Test-RemoteMediaIsolation.ps1 -BinaryDirectory C:/AnyRemoteLab/media-isolation/run-new -EvidenceDirectory C:/AnyRemoteLab/media-isolation/run-new/evidence
+```
+
+脚本验证精确进程身份后只挂起本轮媒体子进程，不操作系统服务。最终构建的
+`host-06` 通过全部 7 项检查，原生键盘/鼠标释放约 39/40 ms，约 5 秒主动报告
+故障并确认子进程退出；后续状态查询和正常退出通过，没有媒体子进程重建。
+同一构建的 `host-05` 常规 15 项、`host-07 -ViewerFocus` 家族 12 项全部通过。
+host 最终 38 项单测、严格 Clippy、Rust 1.88 和格式检查通过；本轮 workspace
+检查与公共包验证详见上述诊断文档。
+
+证据保存在 `artifacts/capture-close-20261013/`，含失败轮次、转储和最终验收。
+本轮 13 个任务已移除，无本轮进程残留，系统 CaptureService 未重启。以上仍
+限定 VM、软件路径与消息投递验收；没有增加跨机器或物理鼠标覆盖的声明。

@@ -117,7 +117,9 @@ impl std::error::Error for Error {
     }
 }
 
-/// An active window or monitor capture. Drop unsubscribes and closes the pool.
+/// An active window or monitor capture. Drop unsubscribes and synchronously
+/// closes the session and pool. Windows teardown can block without a deadline;
+/// applications needing bounded shutdown must isolate the capture process.
 /// This type is deliberately neither Send nor Sync.
 pub struct Capture(backend::WindowCapture);
 impl Capture {

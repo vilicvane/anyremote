@@ -57,9 +57,11 @@ pub(crate) fn trace(stage: &str, attachment: Option<u64>) {
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_micros())
         .unwrap_or(0);
+    // SAFETY: queries the calling thread without changing its state.
+    let thread = unsafe { GetCurrentThreadId() };
     eprintln!(
         "{}",
-        serde_json::json!({"event":"lifecycle","stage":stage,"attachment":attachment,"at_unix_us":at})
+        serde_json::json!({"event":"lifecycle","stage":stage,"attachment":attachment,"at_unix_us":at,"pid":std::process::id(),"tid":thread})
     );
 }
 impl Apartment {

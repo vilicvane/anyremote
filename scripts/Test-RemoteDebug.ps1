@@ -4,11 +4,13 @@ param(
     [Parameter(Mandatory)][string]$BinaryDirectory,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [switch]$WindowFamily,
-    [switch]$ViewerFocus
+    [switch]$ViewerFocus,
+    [switch]$MediaIsolation
 )
 
 $ErrorActionPreference = 'Stop'
 if ($ViewerFocus -and -not $WindowFamily) { throw '-ViewerFocus requires -WindowFamily.' }
+if ($MediaIsolation -and ($WindowFamily -or $ViewerFocus)) { throw '-MediaIsolation is a separate acceptance scenario.' }
 if ($env:COMPUTERNAME -cne 'ANYREMOTE-LAB') { throw 'Run only on the dedicated ANYREMOTE-LAB interactive desktop.' }
 if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { throw 'An interactive desktop is required.' }
 $BinaryDirectory = [IO.Path]::GetFullPath($BinaryDirectory)
@@ -26,7 +28,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 public sealed class RemoteDebugProcess : IDisposable {
-    public sealed class Line { public string Name; public string Text; }
+    public sealed class Line { public string Name; public string Text; public long Timestamp; }
     public static BlockingCollection<Line> Lines = new BlockingCollection<Line>(4096);
     public static volatile bool Overflow;
     public readonly Process Process;
@@ -40,7 +42,7 @@ public sealed class RemoteDebugProcess : IDisposable {
         DataReceivedEventHandler receive = (sender, e) => {
             if (e.Data == null) return;
             lock(log) log.WriteLine(e.Data);
-            if (!Lines.TryAdd(new Line { Name = name, Text = e.Data })) Overflow = true;
+            if (!Lines.TryAdd(new Line { Name = name, Text = e.Data, Timestamp = Stopwatch.GetTimestamp() })) Overflow = true;
         };
         Process.OutputDataReceived += receive; Process.ErrorDataReceived += receive;
         Process.Start(); Process.BeginOutputReadLine(); Process.BeginErrorReadLine();
@@ -159,12 +161,72 @@ public sealed class RemoteDebugProcess : IDisposable {
         if(!PostMessageW(new IntPtr(hwnd), 0x0010, UIntPtr.Zero, IntPtr.Zero)) throw new Exception("WM_CLOSE failed");
     }
 }
+// A handle pins this single test-created process incarnation. PowerShell first
+// verifies CIM parent PID, exact image, command line and session; the handle then
+// checks creation time/image/session again before any suspend or terminate call.
+public sealed class RemoteDebugMediaPause : IDisposable {
+    IntPtr handle;
+    bool suspended;
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder name, ref uint size);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool ProcessIdToSessionId(uint pid, out uint session);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr process);
+    [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr process);
+    public RemoteDebugMediaPause(uint pid, string executable, long creationTicks) {
+        // PROCESS_SUSPEND_RESUME | QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
+        // PROCESS_TERMINATE; termination is only an unexpected-test-failure cleanup.
+        handle = OpenProcess(0x0800 | 0x1000 | 0x00100000 | 0x0001, false, pid);
+        if(handle == IntPtr.Zero) throw new Exception("OpenProcess owned media child failed: " + Marshal.GetLastWin32Error());
+        try {
+            long created, exited, kernel, user;
+            if(!GetProcessTimes(handle, out created, out exited, out kernel, out user)) throw new Exception("Reading media child creation time failed");
+            // CIM datetime has microsecond precision, native FILETIME has 100 ns.
+            if(DateTime.FromFileTimeUtc(created).Ticks / 10 != creationTicks / 10) throw new Exception("Media child PID incarnation changed");
+            var image = new StringBuilder(32768); uint length = (uint)image.Capacity;
+            if(!QueryFullProcessImageNameW(handle, 0, image, ref length) || !string.Equals(Path.GetFullPath(image.ToString()), Path.GetFullPath(executable), StringComparison.OrdinalIgnoreCase))
+                throw new Exception("Media child image changed");
+            uint session;
+            if(!ProcessIdToSessionId(pid, out session) || session != 1 || WaitForSingleObject(handle, 0) != 258)
+                throw new Exception("Media child is not live in session 1");
+        } catch { CloseHandle(handle); handle = IntPtr.Zero; throw; }
+    }
+    public void Suspend() {
+        if(handle == IntPtr.Zero || suspended || WaitForSingleObject(handle, 0) != 258) throw new Exception("Owned media child cannot be suspended");
+        int status = NtSuspendProcess(handle);
+        if(status < 0) throw new Exception("NtSuspendProcess failed: 0x" + status.ToString("X8"));
+        suspended = true;
+    }
+    public bool WaitExited(int milliseconds) {
+        if(handle == IntPtr.Zero) throw new ObjectDisposedException("RemoteDebugMediaPause");
+        uint result = WaitForSingleObject(handle, (uint)milliseconds);
+        if(result != 0 && result != 258) throw new Exception("Waiting for owned media child failed");
+        return result == 0;
+    }
+    public void Dispose() {
+        if(handle == IntPtr.Zero) return;
+        try {
+            if(WaitForSingleObject(handle, 0) == 258) {
+                // A failed assertion must not leave a suspended child preventing
+                // the outer harness from cleaning up its own process tree.
+                if(suspended) { NtResumeProcess(handle); suspended = false; }
+                if(!TerminateProcess(handle, 0xD1) && WaitForSingleObject(handle, 0) != 0)
+                    throw new Exception("Terminating owned media child during failed-test cleanup failed");
+                if(WaitForSingleObject(handle, 5000) != 0) throw new Exception("Owned media child cleanup deadline");
+            }
+        } finally { CloseHandle(handle); handle = IntPtr.Zero; }
+    }
+}
 '@
 
 $script:observed = [Collections.Generic.List[object]]::new()
 $script:request = 0
 $checks = [Collections.Generic.List[string]]::new()
 $children = [Collections.Generic.List[RemoteDebugProcess]]::new()
+$script:mediaPause = $null
 $result = [ordered]@{ passed = $false; checks = $checks; error = $null; intentional_kill_pid = $null; children = @() }
 function Wait-Lab([string]$Name, [scriptblock]$Predicate, [int]$After = 0, [int]$TimeoutSeconds = 15) {
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -180,7 +242,7 @@ function Wait-Lab([string]$Name, [scriptblock]$Predicate, [int]$After = 0, [int]
         $line = $null
         if (-not [RemoteDebugProcess]::Lines.TryTake([ref]$line, $remaining)) { continue }
         try { $value = $line.Text | ConvertFrom-Json -AsHashtable } catch { $value = @{ event = 'text'; text = $line.Text } }
-        $script:observed.Add(@{ Name = $line.Name; Value = $value })
+        $script:observed.Add(@{ Name = $line.Name; Value = $value; Timestamp = $line.Timestamp })
     }
 }
 function Start-Lab([string]$Name, [string]$Executable, [string[]]$Arguments) {
@@ -214,7 +276,7 @@ function Reply([hashtable]$Command, [string]$Variant) {
 function Focus-Target {
     $mark = $script:observed.Count
     $activation = Reply @{ cmd = 'focus' } 'Activation'
-    if ($WindowFamily -and $activation.outcome -eq 'NotForeground') {
+    if (($WindowFamily -or $MediaIsolation) -and $activation.outcome -eq 'NotForeground') {
         # This VM-owned test deliberately posts native viewer messages. Windows
         # may deny programmatic activation; the resulting BeginClick must still
         # carry one actual test DOWN/UP through the remote guarded input path.
@@ -549,6 +611,100 @@ function Resume-FamilyInput([ulong]$AttachmentId, [int]$After, [ulong]$PreviousM
     }
 }
 
+function Get-OwnedMediaChild {
+    $executable = [IO.Path]::GetFullPath((Join-Path $BinaryDirectory 'anyremote-windows-host.exe'))
+    $owned = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($hostProcess.Process.Id)" | Where-Object {
+        $_.SessionId -eq 1 -and
+        [string]::Equals([string]$_.ExecutablePath, $executable, [StringComparison]::OrdinalIgnoreCase) -and
+        $_.CommandLine -match '(?:^|\s)--media-worker(?:\s|$)'
+    })
+    return $owned
+}
+
+function Observed-Time([string]$Name, [scriptblock]$Predicate, [int]$After) {
+    for ($index = $After; $index -lt $script:observed.Count; $index++) {
+        $entry = $script:observed[$index]
+        if ($entry.Name -eq $Name -and (& $Predicate $entry.Value)) { return [long]$entry.Timestamp }
+    }
+    throw 'Required event has no observation timestamp'
+}
+
+function Assert-MediaIsolation($Target, $InitialWindows, $Attachment) {
+    $owned = @(Get-OwnedMediaChild)
+    if ($owned.Count -ne 1) { throw "Expected exactly one owned media child; found $($owned.Count)" }
+    $worker = $owned[0]
+    $script:mediaPause = [RemoteDebugMediaPause]::new([uint32]$worker.ProcessId, [string]$worker.ExecutablePath, $worker.CreationDate.ToUniversalTime().Ticks)
+    $details = [ordered]@{
+        host_pid = $hostProcess.Process.Id; worker_pid = [uint32]$worker.ProcessId
+        parent_pid = [uint32]$worker.ParentProcessId; session_id = [uint32]$worker.SessionId
+        executable = $worker.ExecutablePath; creation_utc = $worker.CreationDate.ToUniversalTime().ToString('O')
+        mechanism = 'NtSuspendProcess of the verified test-owned media child; no system-service operation'
+    }
+    $result.media_isolation = $details
+    $checks.Add("verified owned media child PID $($worker.ProcessId), exact host image, --media-worker, parent PID $($hostProcess.Process.Id), session 1")
+
+    # Verify useful media before introducing the deterministic fault.
+    $mark = $script:observed.Count
+    Tap-FamilyKey 135
+    $source = @($ready.windows | Where-Object window_id -eq $Target.window_id)[0]
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 257 -and $e.wparam -eq 135 } $mark
+    $pixels = Assert-Color $true $Target.window_id $Attachment.id
+    $checks.Add('media-isolation baseline: F24 reaches the native source and white pixels are decoded and presented')
+
+    # Establish ownership before suspension. No CIM calls or pixel waits occur
+    # between the held-input acknowledgments, suspension, and Detach request.
+    $point = Family-Point $pixels.header $Target.window_id @(60, 60)
+    $mark = $script:observed.Count
+    $heldKey = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputResult'
+    if ($heldKey.state.keyboard.pressed.Count -ne 1) { throw 'F24 was not held before media suspension' }
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 256 -and $e.wparam -eq 135 } $mark
+    $heldPointer = Reply @{ cmd = 'button'; point = $point; button = 'left'; down = $true } 'InputResult'
+    if ($heldPointer.state.buttons -notcontains 'Left' -or $heldPointer.state.keyboard.pressed.Count -ne 1) { throw 'Combined key/button ownership was not established' }
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 513 -and $e.point[0] -eq 60 -and $e.point[1] -eq 60 } $mark
+
+    $mark = $script:observed.Count
+    $script:mediaPause.Suspend()
+    $suspended = [Diagnostics.Stopwatch]::GetTimestamp()
+    $details.suspended_qpc = $suspended
+    $detachId = Send-Debug @{ cmd = 'detach' }
+    $detached = Wait-Lab 'client' { param($e) $e.id -eq $detachId -and $e.event -in @('reply', 'error') } $mark 5
+    if ($detached.event -ne 'reply' -or $detached.message.Detached.attachment -ne $Attachment.id -or $detached.message.Detached.cleanup -ne 'Complete') { throw 'Suspended media child prevented confirmed Detach/input cleanup' }
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 257 -and $e.wparam -eq 135 } $mark 5
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 514 } $mark 5
+    $detachTime = Observed-Time 'client' { param($e) $e.id -eq $detachId -and $null -ne $e.message.Detached } $mark
+    $keyTime = Observed-Time 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 257 -and $e.wparam -eq 135 } $mark
+    $buttonTime = Observed-Time 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 514 } $mark
+    $milliseconds = 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    $details.detach_observed_ms = ($detachTime - $suspended) * $milliseconds
+    $details.key_up_observed_ms = ($keyTime - $suspended) * $milliseconds
+    $details.button_up_observed_ms = ($buttonTime - $suspended) * $milliseconds
+    if (@($details.detach_observed_ms, $details.key_up_observed_ms, $details.button_up_observed_ms | Where-Object { $_ -lt 0 -or $_ -ge 5000 }).Count -ne 0) { throw 'Detach or native input release exceeded the five-second media watchdog budget' }
+    $checks.Add("suspended worker PID $($worker.ProcessId): Detach and native F24/Left UP completed before the five-second watchdog")
+
+    $fault = Wait-Lab 'client' { param($e) $e.event -eq 'server' -and $null -ne $e.message.Fault } $mark 8
+    if ($fault.message.Fault.error.code -ne 'Codec' -or $fault.message.Fault.error.message -notmatch '(?i)deadline|timed.?out|timeout') { throw ('Expected explicit media deadline Fault: ' + ($fault | ConvertTo-Json -Depth 12 -Compress)) }
+    $faultTime = Observed-Time 'client' { param($e) $e.event -eq 'server' -and $null -ne $e.message.Fault } $mark
+    $details.fault_observed_ms = ($faultTime - $suspended) * $milliseconds
+    $details.fault = $fault.message.Fault
+    if ($detachTime -ge $faultTime -or $keyTime -ge $faultTime -or $buttonTime -ge $faultTime) { throw 'Media Fault was observed before the independent Detach/input-release completion' }
+    if (-not $script:mediaPause.WaitExited(5000)) { throw 'Owned suspended media child survived its watchdog failure by five seconds' }
+    $details.worker_exit_confirmed_ms = ([Diagnostics.Stopwatch]::GetTimestamp() - $suspended) * $milliseconds
+    $checks.Add('watchdog reports an unsolicited media timeout Fault and terminates only the suspended owned worker')
+
+    $status = (Reply @{ cmd = 'state' } 'Status').status
+    if ($status.lease -ne 'Available' -or $status.attachments.Count -ne 0) { throw 'Media failure left input lease/attachment ownership behind' }
+    $other = @($InitialWindows | Where-Object window_id -ne $Target.window_id)[0]
+    $attachId = Send-Debug @{ cmd = 'attach'; window_id = $other.window_id }
+    $rejected = Wait-Lab 'client' { param($e) $e.id -eq $attachId -and $e.event -in @('reply', 'error') } $mark
+    if ($rejected.event -ne 'reply' -or $null -eq $rejected.message.Error -or $rejected.message.Error.error.message -notmatch '(?i)media') { throw 'Attach after media failure was not explicitly rejected by the host' }
+    $after = (Reply @{ cmd = 'state' } 'Status').status
+    if ($after.session_id -ne $status.session_id -or $after.lease -ne 'Available' -or $after.attachments.Count -ne 0 -or $hostProcess.Process.HasExited) { throw 'The original host session did not remain responsive after media failure' }
+    $remaining = @(Get-OwnedMediaChild)
+    $details.remaining_worker_pids = @($remaining | ForEach-Object { [uint32]$_.ProcessId })
+    if ($remaining.Count -ne 0) { throw 'Failed media worker was automatically replaced or remained alive' }
+    $checks.Add('same host/session continues Status with Available lease and no attachments; further Attach is rejected and no media child is respawned')
+}
+
 function Assert-WindowFamily($Target, $InitialWindows, $Attachment) {
     $app = [ulong]$Target.app_id
     $source = $ready.windows | Where-Object window_id -eq $Target.window_id
@@ -685,7 +841,9 @@ try {
     $null = Assert-Color $false
     $checks.Add('authenticated QUIC, explicit window enumeration, attach, native presentation')
 
-    if ($WindowFamily) {
+    if ($MediaIsolation) {
+        Assert-MediaIsolation $target $windows $attached.attachment
+    } elseif ($WindowFamily) {
         if ($ViewerFocus) { Focus-FamilyViewer $target $attached.attachment }
         Assert-WindowFamily $target $windows $attached.attachment
     } else {
@@ -788,6 +946,9 @@ try {
 } catch {
     $result.error = $_.ToString() + "`n" + $_.ScriptStackTrace
 } finally {
+    if ($null -ne $script:mediaPause) {
+        try { $script:mediaPause.Dispose() } catch { $result.media_cleanup_error = $_.ToString(); $result.passed = $false }
+    }
     foreach ($child in $children) {
         try {
             if (-not $child.Process.HasExited) {

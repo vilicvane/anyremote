@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `anyremote-windows-graphics` | 共享 D3D11 设备与上下文锁、自有 BGRA/R8/NV12 图像、上传/裁剪/读回、BT.709 转换与 alpha 处理 | 适配器选择策略、显示窗口/交换链、帧调度、设备更换后的应用恢复 |
 | `anyremote-windows-video` | H.264 编解码、GPU/显式软件路径、帧时间与序列、流换代、关键帧恢复、取消/期限、独立 alpha | 网络序列化/可靠性、码率自适应、帧调度、窗口身份绑定、显示与音画同步 |
-| `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限和 UAC 路由 |
+| `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限、UAC 路由及系统调用的进程隔离 |
 | `anyremote-input` | 原始键盘消息解析、发送/接收批次与 epoch、部分注入计数、键盘/鼠标所有权和失败释放保留 | 有序传输、连接身份、OS 注入、坐标映射、权限及 IME |
 | `anyremote-windows-control` | 强窗口生命周期、事件观测与桌面发现事实、物理几何与版本、显式窗口 scope 内的串行键鼠控制、联合 reset 与失败清理保留 | APP 家族归属/授权策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
 | `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
@@ -22,6 +22,8 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 这些包尚未发布，重命名后使用新包名和 Rust crate 路径，不保留旧名转发包。Terminal Demo 仍叫 `anyremote-terminal-demo`；它的服务名、socket 名及协议标识属于演示程序，不随基础库重命名。
 
 `anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。
+
+host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，主进程保留窗口强身份、APP 目录、输入与映射验证。这个边界处理已复现的 CaptureService 同步关闭死锁，保持同设备 GPU 图像协同；它属于应用层故障策略，不把进程管理或私有 IPC 加入公共捕获库。故障后不自动重建以免继续遗留服务端资源，具体期限、状态与验收见 [关闭死锁诊断](capture-service-deadlock.md)。
 
 应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理原生输入清理，`WindowStream` 管理多表面捕获绑定、私有 GPU 合成与视频发送，独立有界线程持有编码器。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
 

@@ -1,6 +1,10 @@
 use crate::{
-    attachment::ActiveAttachment, encoder_worker::EncoderWorker, family::Catalog, fixture::Fixture,
-    native, window_stream::WindowStream,
+    attachment::ActiveAttachment,
+    family::Catalog,
+    fixture::Fixture,
+    media_process::{MediaProcess, Output},
+    native,
+    window_stream::WindowStream,
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
@@ -9,11 +13,11 @@ use anyremote_session::{
     WindowInfo, WindowRole, media::VideoFrame,
 };
 use anyremote_windows_control::{InputController, TrackedWindow, WindowSnapshot, WindowTracker};
-use anyremote_windows_graphics::{Device, DevicePolicy};
 use anyremote_windows_video::Cancellation;
 use std::{
+    cell::RefCell,
     collections::HashMap,
-    sync::Arc,
+    rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -105,8 +109,7 @@ struct Runtime {
     clients: HashMap<u64, Client>,
     state: SessionState,
     active: Option<ActiveAttachment>,
-    device: Arc<Device>,
-    worker: EncoderWorker,
+    worker: Rc<RefCell<MediaProcess>>,
     worker_error: Option<Failure>,
     diagnostics: bool,
     thread_id: u32,
@@ -136,16 +139,16 @@ impl Drop for Runtime {
                 Err(error) => eprintln!("attachment teardown: {error:#}"),
             }
         }
-        // Native input is released above before joining the encoder. Driver calls
-        // are not forcibly interrupted by their cooperative timeout.
+        // Input teardown never waits on capture or GPU resources. Worker shutdown
+        // has a process deadline, including synchronous OS/driver calls.
         if self.diagnostics {
-            native::trace("encoder_shutdown_begin", None);
+            native::trace("media_shutdown_begin", None);
         }
-        if let Err(error) = self.worker.shutdown() {
-            eprintln!("encoder teardown: {error:#}");
+        if let Err(error) = self.worker.borrow_mut().shutdown() {
+            eprintln!("media teardown: {error:#}");
         }
         if self.diagnostics {
-            native::trace("encoder_shutdown_end", None);
+            native::trace("media_shutdown_end", None);
             native::trace("runtime_drop_end", None);
         }
     }
@@ -186,11 +189,6 @@ pub(crate) fn run(
             );
             catalog.authorize(target, process_windows)?;
         }
-        let device = Device::new(if settings.software {
-            DevicePolicy::Warp
-        } else {
-            DevicePolicy::Hardware
-        })?;
         let session_id =
             u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?.max(1);
         let ready_targets=catalog.members.values().map(|member|serde_json::json!({"window_id":member.target.id().value(),"app_id":member.app_id,"hwnd":member.target.hwnd().0 as usize})).collect();
@@ -202,14 +200,12 @@ pub(crate) fn run(
             clients: HashMap::new(),
             state: SessionState::new(session_id)?,
             active: None,
-            device: device.clone(),
-            worker: EncoderWorker::new(
-                device.clone(),
+            worker: Rc::new(RefCell::new(MediaProcess::new(
                 settings.software,
+                settings.fixture,
                 thread_id,
                 WAKE,
-                settings.fixture,
-            )?,
+            )?)),
             worker_error: None,
             diagnostics: settings.fixture,
             thread_id,
@@ -312,6 +308,7 @@ impl Runtime {
             .map(|a| a.deadline)
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
+            .chain(self.worker.borrow().deadline())
             .min()
             .map_or(INFINITE, |deadline| {
                 deadline
@@ -388,6 +385,15 @@ impl Runtime {
                             connection_id: connection,
                         },
                     );
+                    if let Some(error) = &self.worker_error {
+                        self.control_event(
+                            connection,
+                            ServerEvent::Fault {
+                                attachment: None,
+                                error: error.clone(),
+                            },
+                        );
+                    }
                     let _ = result.send(connection);
                     eprintln!(
                         "{}",
@@ -484,7 +490,7 @@ impl Runtime {
             Command::Attach { window_id } => {
                 ensure!(
                     self.worker_error.is_none(),
-                    "encoder worker is unavailable; restart the host"
+                    "media worker is unavailable; inspect the reported capture failure"
                 );
                 ensure!(
                     self.active.is_none(),
@@ -516,9 +522,7 @@ impl Runtime {
                     identity.clone(),
                     &target,
                     &members,
-                    self.device.clone(),
-                    self.thread_id,
-                    WAKE,
+                    self.worker.clone(),
                     self.diagnostics,
                 ) {
                     Ok(stream) => stream,
@@ -1080,22 +1084,19 @@ impl Runtime {
     }
 
     fn video(&mut self) {
-        if self.worker_error.is_some()
-            || self.observation_recovery.is_some()
-            || self.catalog_fault.is_some()
-        {
+        if self.worker_error.is_some() {
             return;
         }
-        let completed = match self
-            .worker
-            .take(self.active.as_ref().map(|active| active.identity.id))
-        {
+        // Supervision runs even with no attachment or unstable catalog geometry:
+        // those are precisely the times a capture teardown can hang.
+        let completed = self.worker.borrow_mut().take();
+        let completed = match completed {
             Ok(completed) => completed,
             Err(error) => {
                 let error = Self::failure(ErrorCode::Codec, error);
                 eprintln!(
                     "{}",
-                    serde_json::json!({"event":"encoder_failed","error":error})
+                    serde_json::json!({"event":"media_failed","error":error})
                 );
                 self.worker_error = Some(error.clone());
                 self.broadcast(ServerEvent::Fault {
@@ -1110,18 +1111,30 @@ impl Runtime {
             let Some(active) = &mut self.active else {
                 return Ok(None);
             };
-            if let Some(output) = completed
-                .map(|completion| active.stream.complete(completion))
-                .transpose()?
-                .flatten()
-            {
-                // Publish a completed frame before any further fallible capture
-                // observation, otherwise a transient snapshot could lose it while
-                // leaving the stream waiting forever for its send completion.
-                return Ok(Some((active.identity.connection_id, output.0, output.1)));
+            match completed {
+                Some(Output::Frame { revision, frame }) => {
+                    if self.observation_recovery.is_some() || self.catalog_fault.is_some() {
+                        if frame.header.attachment == active.identity.id {
+                            active.stream.sent(false);
+                        }
+                        return Ok(None);
+                    }
+                    Ok(active
+                        .stream
+                        .complete(revision, *frame)?
+                        .map(|(mapping, frame)| (active.identity.connection_id, mapping, frame)))
+                }
+                Some(Output::Invalidated {
+                    attachment,
+                    revision,
+                }) if attachment == active.identity.id => {
+                    active.stream.invalidated(revision)?;
+                    self.observed = 0;
+                    native::wake_thread(self.thread_id, WAKE);
+                    Ok(None)
+                }
+                _ => Ok(None),
             }
-            active.stream.poll(&self.worker)?;
-            Ok(None)
         })();
         match result {
             Ok(Some((connection, mapping, frame))) => {

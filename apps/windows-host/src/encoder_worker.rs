@@ -37,12 +37,13 @@ pub(crate) struct EncoderWorker {
 }
 
 impl EncoderWorker {
-    pub fn new(
+    pub fn new_supervised(
         device: Arc<Device>,
         software: bool,
         thread_id: u32,
         wake: u32,
         diagnostics: bool,
+        notify: impl Fn(u64, bool) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let (jobs, receiver) = mpsc::sync_channel::<Job>(1);
         let result = Arc::new(Mutex::new(None));
@@ -82,6 +83,9 @@ impl EncoderWorker {
                             native::trace("encode_begin", Some(job.attachment));
                         }
                         let packet = (|| -> Result<EncodedFrame> {
+                            // Includes encoder initialization and GPU conversion,
+                            // which can block outside the codec's cooperative wait.
+                            notify(job.attachment, true)?;
                             ensure!(
                                 !job.cancellation.is_cancelled(),
                                 "attachment retired before encode"
@@ -145,6 +149,10 @@ impl EncoderWorker {
                         if diagnostics {
                             native::trace("encode_end", Some(job.attachment));
                         }
+                        let packet = match notify(job.attachment, false) {
+                            Ok(()) => packet,
+                            Err(error) => Err(error),
+                        };
                         Completion {
                             attachment: job.attachment,
                             packet,

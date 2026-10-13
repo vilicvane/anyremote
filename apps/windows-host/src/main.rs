@@ -11,6 +11,14 @@ mod family;
 #[cfg(windows)]
 mod fixture;
 #[cfg(windows)]
+mod media_ipc;
+#[cfg(windows)]
+mod media_process;
+#[cfg(windows)]
+mod media_stream;
+#[cfg(windows)]
+mod media_worker;
+#[cfg(windows)]
 mod native;
 #[cfg(windows)]
 mod network;
@@ -24,6 +32,20 @@ fn main() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
     let mut args = std::env::args().skip(1);
+    // Private stdin/stdout worker: it never loads a QUIC identity or owns input.
+    if std::env::args().nth(1).as_deref() == Some("--media-worker") {
+        args.next();
+        let mut software = false;
+        let mut diagnostics = false;
+        for arg in args {
+            match arg.as_str() {
+                "--software" => software = true,
+                "--diagnostics" => diagnostics = true,
+                _ => anyhow::bail!("unknown media worker argument"),
+            }
+        }
+        return media_worker::run(software, diagnostics);
+    }
     let mut listen: SocketAddr = "127.0.0.1:4433".parse()?;
     let mut identity: Option<PathBuf> = None;
     let mut settings = runtime::Settings {

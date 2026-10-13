@@ -49,35 +49,47 @@ fixture has its own UI thread so native menu tracking does not block the host
 input actor. Neither source uses a periodic animation timer. Never run the fixture on a normal user
 desktop by bypassing that machine check.
 
-The runtime owns the native MTA thread and Windows message pump. Network tasks
-run on Tokio and communicate through a bounded command queue. `ActiveAttachment`
-owns one controller and funnels release, retirement and disconnect through one
-cleanup path. Public `WindowTracker::discover` supplies strong identities and
-native facts; APP admission remains host policy. `WindowStream` owns per-surface
-capture/bindings, composition, mapping history and delivery state. Normal work
-waits on window changes and message wakeups. An incomplete observation retries
-at 10 ms intervals for at most one second, releasing input and rejecting new
-input until observation recovers; releases remain available. This bounded
-recovery is not a normal polling or input batching loop.
+The parent runtime owns the native MTA thread, Windows message pump, strong
+window identities and input controller. Network tasks communicate with it
+through a bounded command queue. `ActiveAttachment` funnels release, retirement
+and disconnect through one cleanup path. Public `WindowTracker::discover`
+supplies native facts; APP admission remains host policy. Parent `WindowStream`
+retains only authorized scene snapshots and input mapping history.
+An incomplete catalog observation retries at 10 ms intervals for at most one
+second, releasing input and rejecting new input until observation recovers;
+releases remain available. This is bounded recovery, not normal polling.
 
-A separate MTA worker owns the encoder, with one queued job and one completion
-slot. Encoding therefore does not occupy the native actor. A completion is
-published only for the current attachment and the job's still-valid geometry;
-discarding an encoded picture forces a fresh IDR. Capture retains the newest
-owned raw image while encoding or transmission is busy. Control/input replies
-and media use separate QUIC streams. Capture/codec failures retire the attachment
-and remain observable in the event stream.
+A single supervised `--media-worker` child owns WGC, the GPU compositor and the
+encoder. It receives only explicit authorized scenes over private stdin/stdout
+pipes, and returns bounded H.264/alpha packets. Raw BGRA images remain on its
+shared D3D11 device. The child receives no QUIC identity or input authority.
+Its local window identities cannot create parent input targets: the parent
+checks scene revision, retained window lifetimes, surface order and native
+geometry before publishing a picture and its mapping.
 
-Detaching cancels the attachment's encoding without waiting for the worker.
-Process shutdown releases native input before joining it. The encoder's
-three-second deadline is cooperative: synchronous driver calls and contention
-on the shared D3D11 device cannot be given a hard termination bound.
+There is one pending scene update, one encoded picture awaiting delivery credit,
+one queued encode job and one encoder completion. Native work is event driven;
+static windows need no periodic capture or heartbeat. Discarded pictures return
+credit and require an IDR. Control/input replies and media retain separate QUIC
+streams. Startup, scene application (including capture removal), native media
+work, encoding and shutdown each have a five-second supervision deadline.
+The encoder also retains its three-second cooperative codec deadline.
 
-The lab also confirmed an unresolved Windows CaptureService deadlock when source
-closure races with stopping capture. `GraphicsCaptureSession::Close` can block
-the native actor, preventing retirement notifications and normal shutdown.
-This is tracked separately from the refactor; see the
-[source-close diagnosis and follow-up](../../docs/remote-debug.md#状态所有权重构与关闭故障同日).
+Detaching releases owned input and retires its mapping immediately; the child
+acknowledges media cleanup separately. `CleanupResult` describes native input
+ownership, not CaptureService health. A stalled/failed media worker produces a
+`Fault`, terminates only that owned child and prevents further attachments in
+this host incarnation. No automatic worker restart occurs. Status, window
+catalog, connection control and host exit remain available. Process shutdown
+waits a bounded interval to confirm child exit, and reports failure if it cannot
+confirm termination. A kill-on-close Windows job also contains the child if the
+parent crashes.
+
+This contains a confirmed Windows CaptureService source-close/stop deadlock;
+it does not patch the system service. Killing a client process does not prove
+service-side resources recovered, so repeated retries are deliberately disabled.
+Waiting for the public item `Closed` event or reversing pool/session Close order
+is not a proven repair. See [diagnosis and regression cases](../../docs/capture-service-deadlock.md).
 
 The root and visible associated windows share one attachment and encoded video
 stream. A private GPU compositor draws premultiplied BGRA layers in native

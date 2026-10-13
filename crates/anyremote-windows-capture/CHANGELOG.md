@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Document unbounded synchronous Windows teardown and add a VM-only source-close
+  race reproducer with matched native close-order controls.
 - Share D3D11 devices and owned frame images through `anyremote-windows-graphics`.
 - Add `Capture::start_with_device`, `Frame::image` and `Frame::into_image`.
 

@@ -36,6 +36,16 @@ library copies the native source texture.
 
 The creating thread must run a Windows message pump for item closure and native teardown. `CreateFreeThreaded` makes frame notifications independent of that loop, but does not do the same for `GraphicsCaptureItem.Closed`. A channel-only blocking worker can receive frames while missing closure. The CLI example shows an event-driven `MsgWaitForMultipleObjectsEx` loop with an explicit failure deadline. The library does not create a hidden UI thread or runtime.
 
+Destruction calls synchronous Windows `GraphicsCaptureSession.Close` and has no
+hard deadline. Windows build 26300.9457 (CapturePicker/CaptureService fixed file
+version 10.0.26100.9278) has a reproduced service deadlock when source destruction
+races with stopping capture. Pumping messages is necessary but does not repair
+that service lock cycle. `is_closed()` reports target closure, not completion of
+the recording session's native teardown. Closing the frame pool first also
+reproduced the hang. Applications requiring bounded shutdown must isolate the
+capture and dependent GPU pipeline in a supervised process. Ending that process
+reclaims its local resources; it does not prove a stuck system service recovered.
+
 The callback only wakes the owner and may run concurrently or during construction. It must not block, panic or call back into capture. In-flight notifications can race with destruction. `try_frame` drains at most the two pool buffers, retains the newest complete image, and does not build a FIFO. The default producer cap is 60 fps; zero is unlimited. WARP fallback requires explicit opt-in and is observable. A shared GPU-PV surface can require a dependency wait before copying; this is not a pacing timer.
 
 `Frame::read_bgra` is a blocking diagnostic/CPU fallback. Output is tightly packed top-down BGRA8 with alpha; it excludes GPU row padding. Resize frames larger than the old pool are discarded while the pool is recreated. Closure returns `SourceClosed`; other failures preserve the source chain and Windows HRESULT. Device loss requires a new capture instance.
@@ -45,3 +55,16 @@ This library does not select an APP's popup family, change DPI, manage sessions,
 Run `cargo run -p anyremote-windows-capture --example capture -- window DECIMAL_HWND` or use `monitor DECIMAL_HMONITOR`. This captures only the explicitly supplied target and saves no pixels. Unit tests run without user capture. The ignored `owned_frame` integration test creates only its own window and requires the dedicated `ANYREMOTE-LAB` VM's interactive desktop.
 
 Version 0.1 is an initial API. No crates.io publication has been performed.
+
+The VM-only `close_race` example provides event-synchronized reproduction with
+flushed lifecycle JSON lines. Run it under an external process watchdog: its
+own deadline cannot interrupt a blocking native destructor. For example:
+
+```powershell
+cargo run -p anyremote-windows-capture --example close_race -- --mode source-close-drop --iterations 100 --software
+```
+
+`live-stop`, `closed-event-drop`, and `concurrent-close` provide timing controls.
+The default `--close-order library` exercises this crate; `session-first`,
+`pool-first`, and `item-first` use the same minimal native diagnostic backend to
+compare resource orders. They are experiments, not alternate library policies.
