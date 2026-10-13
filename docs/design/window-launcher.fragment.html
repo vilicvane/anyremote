@@ -1,0 +1,424 @@
+<style>
+  #ar-launcher {
+    --al-surface: light-dark(#fdfdfd, #222328);
+    --al-footer: light-dark(#f6f6f8, #1e1f23);
+    --al-text: light-dark(#282932, #efeff2);
+    --al-muted: light-dark(#72737e, #a5a5b0);
+    --al-line: light-dark(#e7e7eb, #37383f);
+    --al-selected: light-dark(#eeeef3, #35353e);
+    --al-hover: light-dark(#f5f5f8, #2c2d34);
+    --al-accent: light-dark(#686594, #b4aedb);
+    --al-danger: light-dark(#ae4b58, #e99ba5);
+    --al-shadow: light-dark(#25223818, #00000055);
+    position: relative;
+    isolation: isolate;
+    display: grid;
+    align-items: center;
+    min-height: 576px;
+    padding: 52px 24px 36px;
+    color: var(--al-text);
+    font: 14px/1.45 system-ui, sans-serif;
+  }
+  #ar-launcher * { box-sizing: border-box; }
+  #ar-launcher [hidden] { display: none !important; }
+  #ar-launcher button, #ar-launcher input { color: inherit; font: inherit; }
+  #ar-launcher button { border: 0; background: none; }
+  #ar-launcher svg { flex: 0 0 auto; width: 18px; height: 18px; stroke-width: 1.7; }
+  #ar-launcher .al-shell {
+    position: relative;
+    width: 100%;
+    max-width: 650px;
+    margin: auto;
+    border: 1px solid var(--al-line);
+    border-radius: 15px;
+    background: var(--al-surface);
+    box-shadow: 0 18px 52px -14px var(--al-shadow), 0 3px 12px -5px var(--al-shadow);
+  }
+  #ar-launcher .al-searchbar { display: flex; align-items: center; gap: 13px; height: 64px; padding: 0 20px; border-bottom: 1px solid var(--al-line); }
+  #ar-launcher .al-searchbar > svg { width: 20px; height: 20px; color: var(--al-muted); }
+  #ar-launcher input { min-width: 0; width: 100%; height: 40px; padding: 5px 0; border: 0; background: transparent; font-size: 16px; }
+  #ar-launcher input::placeholder { color: var(--al-muted); opacity: .85; }
+  #ar-launcher .al-clear { display: grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; border-radius: 6px; color: var(--al-muted); }
+  #ar-launcher .al-clear:hover { background: var(--al-hover); }
+  #ar-launcher .al-section-label { display: flex; justify-content: space-between; padding: 13px 20px 7px; color: var(--al-muted); font-size: 11px; letter-spacing: .03em; }
+  #ar-launcher .al-results { height: 360px; padding: 0 8px 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--al-line) transparent; }
+  #ar-launcher .al-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 58px; padding: 9px 12px; border-radius: 8px; text-align: left; }
+  #ar-launcher .al-row:hover { background: var(--al-hover); }
+  #ar-launcher .al-row[aria-selected="true"] { background: var(--al-selected); }
+  #ar-launcher .al-app-icon { display: grid; place-items: center; flex: 0 0 auto; width: 34px; height: 34px; border-radius: 9px; background: color-mix(in srgb, var(--app-color) 11%, var(--al-surface)); color: var(--app-color); }
+  #ar-launcher .al-app-icon svg { width: 21px; height: 21px; }
+  #ar-launcher .al-copy { display: block; flex: 1; min-width: 0; }
+  #ar-launcher .al-title { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+  #ar-launcher .al-meta { display: flex; align-items: center; gap: 9px; min-width: 0; margin-top: 2px; color: var(--al-muted); font-size: 12px; }
+  #ar-launcher .al-meta-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #ar-launcher .al-progress { flex: 0 0 46px; height: 3px; border-radius: 2px; overflow: hidden; background: var(--al-line); }
+  #ar-launcher .al-progress-fill { display: block; width: 64%; height: 100%; background: var(--al-accent); }
+  #ar-launcher .al-accessory { display: flex; flex: 0 0 auto; align-items: center; gap: 9px; color: var(--al-muted); font-size: 11px; }
+  #ar-launcher .al-accessory svg { width: 15px; height: 15px; }
+  #ar-launcher .al-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 46px; padding: 6px 12px 6px 20px; border-top: 1px solid var(--al-line); border-radius: 0 0 15px 15px; background: var(--al-footer); }
+  #ar-launcher .al-brand { display: flex; align-items: center; gap: 6px; color: var(--al-muted); font-size: 12px; letter-spacing: -.15px; }
+  #ar-launcher .al-brand svg { width: 17px; height: 17px; }
+  #ar-launcher .al-footer-actions { display: flex; align-items: center; gap: 5px; }
+  #ar-launcher .al-footer-button { display: flex; align-items: center; gap: 9px; min-height: 30px; padding: 5px 7px; border-radius: 6px; font-size: 12px; white-space: nowrap; }
+  #ar-launcher .al-footer-button:hover, #ar-launcher .al-footer-button[aria-expanded="true"] { background: var(--al-selected); }
+  #ar-launcher .al-footer-button:disabled { opacity: .4; }
+  #ar-launcher .al-footer-button:disabled:hover { background: none; }
+  #ar-launcher .al-divider { height: 15px; width: 1px; background: var(--al-line); }
+  #ar-launcher .al-keys { display: inline-flex; gap: 3px; color: var(--al-muted); }
+  #ar-launcher kbd { display: inline-grid; place-items: center; min-width: 19px; height: 19px; padding: 0 4px; border: 1px solid var(--al-line); border-radius: 4px; font: 10px/1 system-ui, sans-serif; }
+  #ar-launcher .al-panel { position: absolute; z-index: 2; right: 8px; bottom: 52px; width: 328px; max-width: calc(100% - 16px); border: 1px solid var(--al-line); border-radius: 11px; background: var(--al-surface); box-shadow: 0 12px 34px var(--al-shadow), 0 2px 8px var(--al-shadow); transform-origin: bottom right; animation: al-enter 120ms ease-out; }
+  #ar-launcher .al-panel-identity { display: flex; align-items: center; gap: 9px; padding: 13px 14px 10px; }
+  #ar-launcher .al-panel-identity .al-app-icon { width: 28px; height: 28px; border-radius: 7px; }
+  #ar-launcher .al-panel-identity .al-app-icon svg { width: 17px; height: 17px; }
+  #ar-launcher .al-panel-identity .al-title { font-size: 12px; }
+  #ar-launcher .al-panel-identity .al-meta { font-size: 11px; }
+  #ar-launcher .al-panel-search { display: flex; align-items: center; gap: 8px; margin: 0 12px 8px; padding: 0 9px; border: 1px solid var(--al-line); border-radius: 6px; color: var(--al-muted); }
+  #ar-launcher .al-panel-search svg { width: 15px; height: 15px; }
+  #ar-launcher .al-panel-search input { height: 32px; font-size: 13px; color: var(--al-text); }
+  #ar-launcher .al-action-list { max-height: 258px; padding: 0 6px 6px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--al-line) transparent; }
+  #ar-launcher .al-action { min-height: 36px; gap: 9px; padding: 8px; border-radius: 5px; font-size: 12px; }
+  #ar-launcher .al-action > svg { width: 16px; height: 16px; color: var(--al-muted); }
+  #ar-launcher .al-action .al-meta { font-size: 11px; }
+  #ar-launcher .al-action-group { margin: 6px 8px 3px; padding-top: 7px; border-top: 1px solid var(--al-line); color: var(--al-muted); font-size: 11px; }
+  #ar-launcher .al-action[data-action="close"] { color: var(--al-danger); }
+  #ar-launcher .al-empty { display: grid; justify-items: center; align-content: center; gap: 8px; min-height: 220px; color: var(--al-muted); font-size: 13px; }
+  #ar-launcher .al-empty svg { width: 25px; height: 25px; opacity: .7; }
+  #ar-launcher .al-action-list .al-empty { min-height: 100px; }
+  #ar-launcher .al-rest { display: grid; justify-items: center; gap: 18px; padding: 40px 0; }
+  #ar-launcher .al-reopen { display: flex; align-items: center; gap: 10px; padding: 13px 20px; border: 1px solid var(--al-line); border-radius: 11px; background: var(--al-surface); box-shadow: 0 5px 20px var(--al-shadow); }
+  #ar-launcher .al-reopen:hover { background: var(--al-hover); }
+  #ar-launcher .al-outcome { max-width: 100%; margin: 0; color: var(--al-muted); font-size: 12px; text-align: center; overflow-wrap: anywhere; }
+  #ar-launcher .al-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+  @keyframes al-enter { from { opacity: 0; transform: translateY(4px) scale(.985); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { #ar-launcher .al-panel { animation: none; } }
+  @media (max-width: 480px) {
+    #ar-launcher { padding: 52px 8px 28px; }
+    #ar-launcher .al-searchbar { gap: 10px; padding: 0 15px; }
+    #ar-launcher .al-row { padding-left: 9px; padding-right: 9px; gap: 10px; }
+    #ar-launcher .al-footer { padding-left: 13px; }
+    #ar-launcher .al-brand span { display: none; }
+    #ar-launcher .al-accessory { gap: 4px; }
+  }
+  @media (pointer: coarse) {
+    #ar-launcher .al-footer-button, #ar-launcher .al-action { min-height: 44px; }
+    #ar-launcher .al-panel { bottom: 65px; }
+    #ar-launcher .al-panel-search input { height: 40px; font-size: 16px; }
+    #ar-launcher .al-clear { width: 44px; height: 44px; }
+  }
+</style>
+
+<div id="ar-launcher" class="viz-dotted-background">
+  <div class="al-rest" hidden>
+    <button class="al-reopen cursor-interaction" type="button"><i data-lucide="panels-top-left" aria-hidden="true"></i>打开 AnyRemote</button>
+    <p class="al-outcome"></p>
+  </div>
+  <section class="al-shell" aria-label="AnyRemote 窗口启动器">
+    <div class="al-main">
+      <div class="al-searchbar">
+        <i data-lucide="search" aria-hidden="true"></i>
+        <input class="al-query" type="search" placeholder="搜索窗口或应用…" aria-label="搜索窗口或应用" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="al-windows" autocomplete="off" spellcheck="false">
+        <button class="al-clear cursor-interaction" type="button" aria-label="清除搜索" hidden><i data-lucide="x" aria-hidden="true"></i></button>
+      </div>
+      <div class="al-section-label"><span class="al-result-label">可用窗口</span><span class="al-count">6</span></div>
+      <div class="al-results" id="al-windows" role="listbox" aria-label="窗口"></div>
+    </div>
+    <div class="al-panel" role="dialog" aria-label="窗口操作" hidden>
+      <div class="al-panel-identity"></div>
+      <div class="al-panel-search"><i data-lucide="search" aria-hidden="true"></i><input class="al-action-query" type="search" placeholder="搜索操作或文件…" aria-label="搜索当前窗口的操作或文件" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="al-actions" autocomplete="off" spellcheck="false"></div>
+      <div class="al-action-list" id="al-actions" role="listbox" aria-label="操作"></div>
+    </div>
+    <footer class="al-footer">
+      <div class="al-brand"><i data-lucide="panels-top-left" aria-hidden="true"></i><span>AnyRemote</span></div>
+      <div class="al-footer-actions">
+        <button class="al-footer-button al-primary cursor-interaction" type="button"><span>映射窗口</span><kbd>↵</kbd></button>
+        <span class="al-divider" aria-hidden="true"></span>
+        <button class="al-footer-button al-more cursor-interaction" type="button" aria-expanded="false" aria-controls="al-action-panel"><span>操作</span><span class="al-keys" aria-hidden="true"><kbd class="al-modifier">Ctrl</kbd><kbd>K</kbd></span></button>
+      </div>
+    </footer>
+  </section>
+  <div class="al-sr" role="status" aria-live="polite" aria-atomic="true"></div>
+</div>
+
+<script>
+(() => {
+  const root = document.getElementById('ar-launcher');
+  const find = selector => root.querySelector(selector);
+  const shell = find('.al-shell');
+  const main = find('.al-main');
+  const query = find('.al-query');
+  const results = find('.al-results');
+  const panel = find('.al-panel');
+  const actionQuery = find('.al-action-query');
+  const actionList = find('.al-action-list');
+  const primary = find('.al-primary');
+  const more = find('.al-more');
+  const rest = find('.al-rest');
+  const reopen = find('.al-reopen');
+  const status = find('[role="status"]');
+  panel.id = 'al-action-panel';
+
+  const apps = [
+    { id: 'code', title: 'AnyRemote · 客户端', app: 'Visual Studio Code', icon: 'code-xml', color: '#658ac1', files: ['workspace.tsx', 'README.md', 'window-card.tsx', 'styles.css', 'gateway.ts', 'directory.ts', 'model.ts', 'tauri.conf.json', 'shell_windows.rs', 'taskbar.rs', 'icons.rs', 'Cargo.toml'].map(name => ({ name, path: name.endsWith('.rs') ? 'AnyRemote / src-tauri' : 'AnyRemote / src' })) },
+    { id: 'browser', title: '把灵感留在这里', app: 'Microsoft Edge', icon: 'compass', color: '#529997', files: [] },
+    { id: 'music', title: '专注，此刻', app: '音乐', icon: 'music-2', color: '#ae77a7', files: [] },
+    { id: 'terminal', title: 'anyremote / main', app: 'Windows Terminal', icon: 'terminal', color: '#868eac', files: [] },
+    { id: 'files', title: '项目资源', app: '文件资源管理器', icon: 'folder', color: '#ad9458', progress: 64, files: [{ name: '产品素材.zip', path: '项目资源 / 交付' }, { name: '使用说明.pdf', path: '项目资源 / 文档' }, { name: '图标资源.svg', path: '项目资源 / 品牌' }] },
+    { id: 'design', title: '一个更近的工作空间', app: '设计工作台', icon: 'palette', color: '#9b83bd', files: [{ name: '品牌与界面.fig', path: 'Design / AnyRemote' }] },
+  ];
+  const tracks = ['A quieter place', 'Between the lines', 'Somewhere, closer'];
+  let mapped = new Set(['files']);
+  let playing = true;
+  let track = 0;
+  let selected = 'code';
+  let target = null;
+  let selectedAction = 'open';
+  let composing = false;
+  let returnFocus = query;
+  let pointerPosition = null;
+
+  const escape = value => String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
+  const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+  const appIcon = app => `<span class="al-app-icon" style="--app-color:${app.color}">${icon(app.icon)}</span>`;
+  const refreshIcons = () => window.lucide?.createIcons({ attrs: { width: 18, height: 18 } });
+  const normalize = value => value.normalize('NFKC').toLocaleLowerCase();
+  const matches = (value, search) => normalize(search).trim().split(/\s+/).every(term => normalize(value).includes(term));
+  const visibleApps = () => apps.filter(app => matches(`${app.title} ${app.app}`, query.value));
+  const primaryLabel = app => mapped.has(app.id) ? '聚焦窗口' : '映射窗口';
+
+  function restore(saved) {
+    const state = saved?.privateContent?.launcher;
+    if (!state) return;
+    if (Array.isArray(state.mapped)) mapped = new Set(state.mapped.filter(id => apps.some(app => app.id === id)));
+    if (typeof state.playing === 'boolean') playing = state.playing;
+    if (Number.isInteger(state.track) && state.track >= 0 && state.track < tracks.length) track = state.track;
+  }
+
+  function save(message) {
+    status.textContent = message;
+    window.openai?.setWidgetState({
+      modelContent: { design: 'window-launcher', lastAction: message },
+      privateContent: { launcher: { mapped: [...mapped], playing, track } },
+    }).catch(() => {});
+  }
+
+  function syncSelection(list, input, id, prefix) {
+    for (const button of list.querySelectorAll('[role="option"]')) button.setAttribute('aria-selected', String(button.id === `${prefix}${id}`));
+    if (id) input.setAttribute('aria-activedescendant', `${prefix}${id}`);
+    else input.removeAttribute('aria-activedescendant');
+  }
+
+  function selectWindow(id, scroll = false) {
+    selected = id;
+    syncSelection(results, query, id, 'al-window-');
+    const app = apps.find(app => app.id === id);
+    primary.disabled = !app || !!target;
+    primary.querySelector('span').textContent = app ? primaryLabel(app) : '映射窗口';
+    more.disabled = !app;
+    if (scroll && id) document.getElementById(`al-window-${id}`).scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderWindows() {
+    const visible = visibleApps();
+    if (!visible.some(app => app.id === selected)) selected = visible[0]?.id ?? null;
+    results.innerHTML = visible.length ? visible.map(app => {
+      const media = app.id === 'music';
+      const subtitle = media ? `${app.app} · ${tracks[track]}` : app.app;
+      return `<button type="button" class="al-row cursor-interaction" role="option" id="al-window-${app.id}" data-window="${app.id}" aria-label="${escape(`${app.title}，${app.app}，${mapped.has(app.id) ? '已映射，聚焦窗口' : '映射窗口'}`)}">
+        ${appIcon(app)}<span class="al-copy"><span class="al-title" data-tooltip="${escape(app.title)}">${escape(app.title)}</span><span class="al-meta"><span class="al-meta-text">${escape(subtitle)}</span>${app.progress ? `<span class="al-progress" role="progressbar" aria-label="远端任务进度" aria-valuenow="${app.progress}" aria-valuemin="0" aria-valuemax="100"><span class="al-progress-fill"></span></span>` : ''}</span></span>
+        <span class="al-accessory">${media ? icon(playing ? 'audio-lines' : 'pause') : ''}${mapped.has(app.id) ? '<span>已映射</span>' : ''}</span></button>`;
+    }).join('') : `<div class="al-empty">${icon('search')}<span>没有找到窗口</span></div>`;
+    find('.al-count').textContent = visible.length;
+    find('.al-result-label').textContent = query.value ? '搜索结果' : '可用窗口';
+    find('.al-clear').hidden = !query.value;
+    selectWindow(selected);
+    refreshIcons();
+  }
+
+  function actionsFor(app) {
+    const actions = [{ id: 'open', label: primaryLabel(app), icon: mapped.has(app.id) ? 'focus' : 'panels-top-left', group: '' }];
+    if (app.id === 'music') actions.push(
+      { id: 'play', label: playing ? '暂停' : '播放', detail: tracks[track], icon: playing ? 'pause' : 'play', group: '播放控制' },
+      { id: 'previous', label: '上一曲', icon: 'skip-back', group: '播放控制' },
+      { id: 'next', label: '下一曲', icon: 'skip-forward', group: '播放控制' },
+    );
+    actions.push(...app.files.map((file, index) => ({ id: `file-${index}`, label: file.name, detail: file.path, icon: 'file-clock', group: '最近修改的文件' })));
+    if (mapped.has(app.id)) actions.push({ id: 'close', label: '关闭映射', icon: 'x', group: '映射' });
+    return actions.filter(action => matches(`${action.label} ${action.detail ?? ''} ${action.group}`, actionQuery.value));
+  }
+
+  function selectAction(id, scroll = false) {
+    selectedAction = id;
+    syncSelection(actionList, actionQuery, id, 'al-action-');
+    if (scroll && id) document.getElementById(`al-action-${id}`).scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderActions() {
+    if (!target) return;
+    const actions = actionsFor(target);
+    if (!actions.some(action => action.id === selectedAction)) selectedAction = actions[0]?.id ?? null;
+    let group = '';
+    actionList.innerHTML = actions.map(action => {
+      const heading = action.group && action.group !== group ? `<div class="al-action-group" role="presentation">${escape(action.group)}</div>` : '';
+      group = action.group;
+      return `${heading}<button type="button" class="al-row al-action cursor-interaction" role="option" id="al-action-${action.id}" data-action="${action.id}">${icon(action.icon)}<span class="al-copy"><span class="al-title">${escape(action.label)}</span>${action.detail ? `<span class="al-meta"><span class="al-meta-text">${escape(action.detail)}</span></span>` : ''}</span>${action.id === 'open' ? '<kbd aria-hidden="true">↵</kbd>' : ''}</button>`;
+    }).join('') || `<div class="al-empty">${icon('search')}<span>没有匹配的操作或文件</span></div>`;
+    selectAction(selectedAction);
+    refreshIcons();
+  }
+
+  function openActions() {
+    if (!selected) return;
+    returnFocus = document.activeElement;
+    target = apps.find(app => app.id === selected);
+    actionQuery.value = '';
+    selectedAction = 'open';
+    find('.al-panel-identity').innerHTML = `${appIcon(target)}<span class="al-copy"><span class="al-title">${escape(target.title)}</span><span class="al-meta">${escape(target.app)}</span></span>`;
+    renderActions();
+    panel.hidden = false;
+    main.inert = true;
+    primary.disabled = true;
+    more.setAttribute('aria-expanded', 'true');
+    actionList.scrollTop = 0;
+    actionQuery.focus({ preventScroll: true });
+  }
+
+  function closeActions(restoreFocus = true) {
+    target = null;
+    panel.hidden = true;
+    main.inert = false;
+    more.setAttribute('aria-expanded', 'false');
+    selectWindow(selected);
+    if (restoreFocus) (returnFocus?.isConnected && !returnFocus.disabled ? returnFocus : query).focus({ preventScroll: true });
+  }
+
+  function dismiss(message = '') {
+    closeActions(false);
+    shell.hidden = true;
+    rest.hidden = false;
+    find('.al-outcome').textContent = message;
+    reopen.focus({ preventScroll: true });
+  }
+
+  function openLauncher() {
+    rest.hidden = true;
+    shell.hidden = false;
+    query.value = '';
+    renderWindows();
+    if (selected) selectWindow(selected, true);
+    query.focus({ preventScroll: true });
+  }
+
+  function execute(app, action) {
+    if (!app || !action) return;
+    let message;
+    if (action === 'open' || action.startsWith('file-')) {
+      message = action === 'open' ? `${mapped.has(app.id) ? '已聚焦' : '已映射'} · ${app.title}` : `已打开 · ${app.files[Number(action.slice(5))].name}`;
+      mapped.add(app.id);
+      save(message);
+      dismiss(message);
+      return;
+    }
+    if (action === 'close') {
+      mapped.delete(app.id);
+      message = `已关闭映射 · ${app.title}`;
+      closeActions(false);
+      renderWindows();
+      query.focus({ preventScroll: true });
+    } else {
+      if (action === 'play') playing = !playing;
+      else track = (track + (action === 'next' ? 1 : tracks.length - 1)) % tracks.length;
+      message = `${playing ? '正在播放' : '已暂停'} · ${tracks[track]}`;
+      const scrollTop = actionList.scrollTop;
+      const focusedAction = document.activeElement.closest('[data-action]')?.dataset.action;
+      renderWindows();
+      renderActions();
+      actionList.scrollTop = scrollTop;
+      if (focusedAction) (document.getElementById(`al-action-${focusedAction}`) ?? actionQuery).focus({ preventScroll: true });
+    }
+    save(message);
+  }
+
+  root.addEventListener('compositionstart', () => { composing = true; });
+  root.addEventListener('compositionend', () => { composing = false; });
+  query.addEventListener('input', () => { renderWindows(); results.scrollTop = 0; status.textContent = `${visibleApps().length} 个窗口`; });
+  actionQuery.addEventListener('input', () => { renderActions(); actionList.scrollTop = 0; status.textContent = `${actionsFor(target).length} 个操作`; });
+  find('.al-clear').addEventListener('click', () => { query.value = ''; renderWindows(); query.focus(); });
+  results.addEventListener('focusin', event => { const button = event.target.closest('[data-window]'); if (button) selectWindow(button.dataset.window); });
+  results.addEventListener('pointermove', event => {
+    if (event.pointerType !== 'mouse') return;
+    const position = `${event.clientX},${event.clientY}`;
+    if (pointerPosition === position) return;
+    pointerPosition = position;
+    const button = event.target.closest('[data-window]');
+    if (button) selectWindow(button.dataset.window);
+  });
+  results.addEventListener('contextmenu', event => {
+    const button = event.target.closest('[data-window]');
+    if (!button) return;
+    event.preventDefault();
+    selectWindow(button.dataset.window);
+    openActions();
+  });
+  results.addEventListener('click', event => { const button = event.target.closest('[data-window]'); if (button) execute(apps.find(app => app.id === button.dataset.window), 'open'); });
+  actionList.addEventListener('focusin', event => { const button = event.target.closest('[data-action]'); if (button) selectAction(button.dataset.action); });
+  actionList.addEventListener('pointermove', event => {
+    if (event.pointerType !== 'mouse') return;
+    const position = `${event.clientX},${event.clientY}`;
+    if (pointerPosition === position) return;
+    pointerPosition = position;
+    const button = event.target.closest('[data-action]');
+    if (button) selectAction(button.dataset.action);
+  });
+  actionList.addEventListener('click', event => { const button = event.target.closest('[data-action]'); if (button) execute(target, button.dataset.action); });
+  primary.addEventListener('click', () => execute(apps.find(app => app.id === selected), 'open'));
+  more.addEventListener('click', () => target ? closeActions() : openActions());
+  reopen.addEventListener('click', openLauncher);
+  document.addEventListener('pointerdown', event => {
+    if (target && !panel.contains(event.target) && !more.contains(event.target)) closeActions(root.contains(event.target));
+  });
+
+  root.addEventListener('keydown', event => {
+    if (shell.hidden || composing || event.isComposing || event.keyCode === 229) return;
+    const isCommand = event.ctrlKey || event.metaKey;
+    if (isCommand && !event.altKey && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      target ? closeActions() : openActions();
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (target) closeActions();
+      else if (query.value) { query.value = ''; renderWindows(); query.focus(); }
+      else dismiss();
+      return;
+    }
+    if (isCommand || event.altKey || event.shiftKey) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const ids = target ? actionsFor(target).map(action => action.id) : visibleApps().map(app => app.id);
+      const current = target ? selectedAction : selected;
+      const next = ids[Math.max(0, Math.min(ids.length - 1, ids.indexOf(current) + (event.key === 'ArrowDown' ? 1 : -1)))];
+      (target ? actionQuery : query).focus({ preventScroll: true });
+      if (next) target ? selectAction(next, true) : selectWindow(next, true);
+    } else if (event.key === 'Enter' && (event.target === query || event.target === actionQuery)) {
+      event.preventDefault();
+      execute(target ?? apps.find(app => app.id === selected), target ? selectedAction : 'open');
+    }
+  });
+
+  restore(window.openai?.widgetState);
+  window.addEventListener('openai:set_globals', event => {
+    if (!event.detail?.globals?.widgetState) return;
+    const before = JSON.stringify([[...mapped], playing, track]);
+    restore(event.detail.globals.widgetState);
+    if (before !== JSON.stringify([[...mapped], playing, track])) {
+      const activeId = document.activeElement.id;
+      renderWindows();
+      renderActions();
+      if (activeId) (document.getElementById(activeId) ?? (target ? actionQuery : query)).focus({ preventScroll: true });
+    }
+  });
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) find('.al-modifier').textContent = '⌘';
+  renderWindows();
+})();
+</script>
