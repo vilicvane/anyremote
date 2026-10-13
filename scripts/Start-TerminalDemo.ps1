@@ -3,6 +3,7 @@ param(
     [string]$Distribution = 'Ubuntu',
     [switch]$Rebuild,
     [switch]$Validate,
+    [switch]$EnableByobu,
     [switch]$NoWindow,
     [Nullable[uint32]]$Pane = $null
 )
@@ -65,6 +66,15 @@ try {
         if ($LASTEXITCODE -eq 0) {
             Invoke-WslChecked tmux -L anyremote-terminal-demo source-file "$linuxRoot/demos/terminal/tmux.conf"
         }
+    }
+    if ($EnableByobu) {
+        # Create only if absent, so opting in does not need a network client to
+        # have connected first and never replaces an existing shell.
+        & wsl.exe -d $Distribution --exec tmux -L anyremote-terminal-demo has-session -t demo 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-WslChecked tmux -L anyremote-terminal-demo -f "$linuxRoot/demos/terminal/tmux.conf" new-session -d -s demo
+        }
+        Invoke-WslChecked bash "$linuxRoot/scripts/Configure-TerminalByobu.sh" enable anyremote-terminal-demo demo
     }
     $clientIdentity = Join-Path $tlsRoot 'client.json'
     # This launcher targets a local WSL instance with mirrored networking.

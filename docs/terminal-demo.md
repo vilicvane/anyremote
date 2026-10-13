@@ -37,6 +37,54 @@ wsl.exe -d Ubuntu --exec tmux -L anyremote-terminal-demo list-panes -s -t demo
 wsl.exe -d Ubuntu --exec tmux -L anyremote-terminal-demo attach -t demo
 ```
 
+### 输入 byobu 直接进入同一会话
+
+在 Windows 上启用当前 WSL 用户的默认入口：
+
+```powershell
+./scripts/Start-TerminalDemo.ps1 -EnableByobu -NoWindow
+```
+
+随后在该 Linux 用户的普通终端或 SSH 登录终端中运行 `byobu`，无须记住 socket
+或会话名，就会进入 AnyRemote 的 `demo` 会话。可以先在 AnyRemote 里运行程序，
+按 Ctrl+] 断开，再从 Byobu 继续；原 Shell、工作目录和程序仍然存在。Byobu 入口
+沿用这个 tmux 服务的现有主题和键位；当前 Demo 使用 **Ctrl+B，再按 D** 退出本地
+连接。这次配置不把正在运行的 tmux 服务转换为完整 Byobu 主题／功能键配置。
+
+Linux 端也可以显式配置其他已经存在的会话：
+
+```bash
+bash scripts/Configure-TerminalByobu.sh enable anyremote-terminal-demo demo
+```
+
+使用 Byobu 原生的 `windows.tmux` 启动配置指定准确的 socket 和会话，同时选择
+tmux 后端。原 `windows.tmux` 和 `backend` 保存在同目录的
+`.anyremote-default-session/` 中。仅改变当前用户的无参数默认入口，不修改系统
+可执行文件、Shell alias 或 PATH；显式的 Byobu 参数仍由 Byobu 处理。
+`BYOBU_CONFIG_DIR` 可指定配置目录；否则沿用 Byobu 的 `~/.byobu`／XDG 目录选择。
+若在 `.byoburc` 中自定义了配置目录，启用及恢复时也应设置相同的
+`BYOBU_CONFIG_DIR`。不要同时使用 `BYOBU_WINDOWS` 命名窗口集覆盖默认入口。
+
+目标会话不存在时直接报错，不重建 Shell 或连接其他会话。普通连接不会踢掉
+AnyRemote；双方同时输入和改变尺寸仍会作用于同一终端，独占交接策略尚未实现。
+Byobu 中创建了分屏后，也仍受下方 Demo 的分屏限制约束。
+
+恢复原默认行为，不结束 tmux 或其管理的程序：
+
+```bash
+bash scripts/Configure-TerminalByobu.sh disable
+```
+
+如果启用后用户又改动了受管理的文件，恢复会停止并指出备份位置，避免覆盖修改。
+专项验收使用独立配置、独立 tmux 服务和隐藏 PTY，不向当前用户会话输入内容：
+
+```bash
+bash scripts/Test-TerminalByobu.sh
+```
+
+覆盖无参数 Byobu 的准确会话选择、真实终端输入、断开／重接的 Shell PID 和环境
+保持、目标缺失、重复安装、配置冲突保护，以及原文件和符号链接恢复。
+
 ## 实现边界
 
 - 公共库：`anyremote-terminal::linux::control`。提供 pane 枚举、类型化 ID、
