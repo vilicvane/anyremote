@@ -1788,7 +1788,7 @@ html&gt;body{padding:0}&lt;/style&gt;
 &lt;/script&gt;
 &lt;style&gt;
   #ar-launcher {
-    /* Carbon-inspired default. These are AnyRemote role mappings, not library themes. */
+    /* Carbon-inspired AnyRemote roles, shared by the light and dark previews. */
     --al-surface: light-dark(#ffffff, #262626);
     --al-panel-surface: light-dark(#ffffff, #393939);
     --al-footer: light-dark(#f4f4f4, #161616);
@@ -1814,36 +1814,6 @@ html&gt;body{padding:0}&lt;/style&gt;
     padding: 52px 24px 36px;
     color: var(--al-text);
     font: 14px/1.45 system-ui, sans-serif;
-  }
-  #ar-launcher[data-palette=&quot;primer&quot;] {
-    --al-surface: light-dark(#ffffff, #0d1117);
-    --al-panel-surface: light-dark(#ffffff, #151b23);
-    --al-footer: light-dark(#f6f8fa, #151b23);
-    --al-text: light-dark(#1f2328, #f0f6fc);
-    --al-muted: light-dark(#59636e, #9198a1);
-    --al-line: light-dark(#d1d9e0, #3d444d);
-    --al-selected: light-dark(#ddf4ff, color-mix(in srgb, #388bfd 10%, var(--al-surface)));
-    --al-panel-selected: light-dark(#ddf4ff, color-mix(in srgb, #388bfd 10%, var(--al-panel-surface)));
-    --al-hover: light-dark(#f6f8fa, #151b23);
-    --al-accent: light-dark(#0969da, #4493f8);
-    --al-primary: light-dark(#0969da, #1f6feb);
-    --al-primary-hover: light-dark(#0550ae, #1158c7);
-    --al-danger: light-dark(#cf222e, #ff7b72);
-  }
-  #ar-launcher[data-palette=&quot;spectrum&quot;] {
-    --al-surface: light-dark(#f8f8f8, #1b1b1b);
-    --al-panel-surface: light-dark(#ffffff, #222222);
-    --al-footer: light-dark(#eeeeee, #161616);
-    --al-text: light-dark(#292929, #dbdbdb);
-    --al-muted: light-dark(#505050, #afafaf);
-    --al-line: light-dark(#dadada, #393939);
-    --al-selected: light-dark(#e5f0fe, color-mix(in srgb, #4069fd 12%, var(--al-surface)));
-    --al-panel-selected: light-dark(#e5f0fe, color-mix(in srgb, #4069fd 12%, var(--al-panel-surface)));
-    --al-hover: light-dark(#eeeeee, #2a2a2a);
-    --al-accent: light-dark(#3b63fb, #5681ff);
-    --al-primary: light-dark(#3b63fb, #4069fd);
-    --al-primary-hover: light-dark(#274dea, #345bf8);
-    --al-danger: light-dark(#b02e38, #ff9ca2);
   }
   #ar-launcher * { box-sizing: border-box; }
   #ar-launcher [hidden] { display: none !important; }
@@ -1941,13 +1911,6 @@ html&gt;body{padding:0}&lt;/style&gt;
 &lt;/style&gt;
 
 &lt;div id=&quot;ar-launcher-preview-controls&quot; class=&quot;viz-controls&quot; hidden&gt;
-  &lt;label class=&quot;form-label&quot;&gt;配色
-    &lt;select class=&quot;form-select&quot; name=&quot;palette&quot;&gt;
-      &lt;option value=&quot;carbon&quot;&gt;Carbon · 中性灰与钴蓝&lt;/option&gt;
-      &lt;option value=&quot;primer&quot;&gt;Primer · 冷灰与工作蓝&lt;/option&gt;
-      &lt;option value=&quot;spectrum&quot;&gt;Spectrum · 纯灰与靛蓝&lt;/option&gt;
-    &lt;/select&gt;
-  &lt;/label&gt;
   &lt;label class=&quot;form-label&quot;&gt;明暗
     &lt;select class=&quot;form-select&quot; name=&quot;appearance&quot;&gt;
       &lt;option value=&quot;system&quot;&gt;跟随系统&lt;/option&gt;
@@ -1957,7 +1920,7 @@ html&gt;body{padding:0}&lt;/style&gt;
   &lt;/label&gt;
 &lt;/div&gt;
 
-&lt;div id=&quot;ar-launcher&quot; class=&quot;viz-dotted-background&quot; data-palette=&quot;carbon&quot; aria-label=&quot;AnyRemote 弹层配色&quot;&gt;
+&lt;div id=&quot;ar-launcher&quot; class=&quot;viz-dotted-background&quot; aria-label=&quot;AnyRemote · Carbon&quot;&gt;
   &lt;div class=&quot;al-rest&quot; hidden&gt;
     &lt;button class=&quot;al-reopen cursor-interaction&quot; type=&quot;button&quot;&gt;&lt;i data-lucide=&quot;panels-top-left&quot; aria-hidden=&quot;true&quot;&gt;&lt;/i&gt;打开 AnyRemote&lt;/button&gt;
     &lt;p class=&quot;al-outcome&quot;&gt;&lt;/p&gt;
@@ -1993,15 +1956,9 @@ html&gt;body{padding:0}&lt;/style&gt;
 (() =&gt; {
   const root = document.getElementById(&#x27;ar-launcher&#x27;);
   const previewControls = document.getElementById(&#x27;ar-launcher-preview-controls&#x27;);
-  const appearance = { palette: &#x27;carbon&#x27;, theme: &#x27;system&#x27; };
-  const paletteOptions = [
-    { label: &#x27;Carbon · 中性灰与钴蓝&#x27;, value: &#x27;carbon&#x27; },
-    { label: &#x27;Primer · 冷灰与工作蓝&#x27;, value: &#x27;primer&#x27; },
-    { label: &#x27;Spectrum · 纯灰与靛蓝&#x27;, value: &#x27;spectrum&#x27; },
-  ];
+  const appearance = { theme: &#x27;system&#x27; };
 
   function applyAppearance() {
-    root.dataset.palette = appearance.palette;
     if (appearance.theme === &#x27;system&#x27;) root.style.removeProperty(&#x27;color-scheme&#x27;);
     else root.style.colorScheme = appearance.theme;
   }
@@ -2060,7 +2017,7 @@ html&gt;body{padding:0}&lt;/style&gt;
   function save(message) {
     status.textContent = message;
     window.openai?.setWidgetState({
-      modelContent: { design: &#x27;window-launcher&#x27;, palette: appearance.palette, appearance: appearance.theme, lastAction: message },
+      modelContent: { design: &#x27;window-launcher&#x27;, palette: &#x27;carbon&#x27;, appearance: appearance.theme, lastAction: message },
       privateContent: { launcher: { mapped: [...mapped], playing, track } },
     }).catch(() =&gt; {});
   }
@@ -2289,7 +2246,6 @@ html&gt;body{padding:0}&lt;/style&gt;
 
   const tweak = globalThis.Tweak ? new Tweak({ container: root, onChange: applyAppearance }) : null;
   if (tweak) {
-    tweak.addSelect(appearance, &#x27;palette&#x27;, { label: &#x27;配色&#x27;, options: paletteOptions });
     tweak.addSelect(appearance, &#x27;theme&#x27;, { label: &#x27;明暗&#x27;, options: [
       { label: &#x27;跟随系统&#x27;, value: &#x27;system&#x27; },
       { label: &#x27;浅色&#x27;, value: &#x27;light&#x27; },
@@ -2301,8 +2257,7 @@ html&gt;body{padding:0}&lt;/style&gt;
   if (!tweak?.supported) {
     previewControls.hidden = false;
     previewControls.addEventListener(&#x27;change&#x27;, event =&gt; {
-      if (event.target.name === &#x27;palette&#x27;) appearance.palette = event.target.value;
-      else if (event.target.name === &#x27;appearance&#x27;) appearance.theme = event.target.value;
+      appearance.theme = event.target.value;
       applyAppearance();
     });
   }
