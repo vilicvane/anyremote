@@ -133,9 +133,9 @@
       "subtitle": "PowerShell · 开发环境",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/terminal-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/terminal-wide.svg",
+        "width": 1800,
+        "height": 600
       }
     },
     {
@@ -148,9 +148,9 @@
         "value": 64
       },
       "thumbnail": {
-        "url": "/demo-thumbnails/files-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/files-square.svg",
+        "width": 960,
+        "height": 960
       }
     },
     {
