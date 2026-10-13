@@ -21,6 +21,8 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 这些包尚未发布，重命名后使用新包名和 Rust crate 路径，不保留旧名转发包。Terminal Demo 仍叫 `anyremote-terminal-demo`；它的服务名、socket 名及协议标识属于演示程序，不随基础库重命名。
 
+`anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。
+
 ## 公共 API 约定
 
 每个包有独立 metadata、MIT 文件、README、变更记录、rustdoc 和示例。公共条目缺文档会导致编译失败。当前版本为 0.1.0，尚未承诺稳定 API；后续不兼容修改提升 0.x minor，兼容修复提升 patch。发布前单独检查包名、版本和 crates.io 状态。
@@ -69,7 +71,7 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
-cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --locked
+cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --locked
 ```
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。

@@ -1,0 +1,253 @@
+use anyremote_session::media::{VideoFrame, VideoHeader};
+use anyremote_session::{
+    Command, ControlRequest, Geometry, Identity, Link, Server, connect, generate_identity_pair,
+    read_message, write_message,
+};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt;
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+struct Credentials {
+    directory: PathBuf,
+    server: Identity,
+    client: Identity,
+}
+impl Credentials {
+    fn new() -> anyhow::Result<Self> {
+        let directory = std::env::temp_dir().join(format!(
+            "anyremote-session-test-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        generate_identity_pair(&directory)?;
+        Ok(Self {
+            server: Identity::load(&directory.join("server.json"))?,
+            client: Identity::load(&directory.join("client.json"))?,
+            directory,
+        })
+    }
+}
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+async fn pair(credentials: &Credentials) -> anyhow::Result<(Server, Link, Link)> {
+    let server = Server::bind("127.0.0.1:0".parse()?, &credentials.server)?;
+    let (client, host) = tokio::try_join!(
+        connect(server.local_addr()?, &credentials.client),
+        server.accept()
+    )?;
+    assert_eq!(client.peer_id, credentials.server.fingerprint());
+    assert_eq!(host.peer_id, credentials.client.fingerprint());
+    Ok((server, host, client))
+}
+fn frame() -> VideoFrame {
+    VideoFrame {
+        header: VideoHeader {
+            attachment: 1,
+            window_id: 2,
+            mapping_id: 3,
+            geometry: Geometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 1,
+                window: [0, 0, 64, 64],
+                client: [0, 0, 64, 64],
+                capture_origin: [0, 0],
+            },
+            stream_id: 1,
+            generation: 1,
+            sequence: 1,
+            size: [64, 64],
+            frame_rate: [60, 1],
+            timestamp_100ns: 1,
+            capture_timestamp_100ns: 1,
+            duration_100ns: 166667,
+            keyframe: true,
+        },
+        h264: vec![
+            0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80,
+        ],
+        alpha: Some(vec![127; 4096]),
+    }
+}
+
+#[tokio::test]
+async fn authenticated_channels_and_media_are_independent() -> anyhow::Result<()> {
+    let credentials = Credentials::new()?;
+    let (_server, mut host, mut client) = pair(&credentials).await?;
+    let mut sender = host.media_sender();
+    let mut receiver = client.media_receiver();
+    let media = frame();
+    let control = ControlRequest {
+        id: 1,
+        command: Command::ListWindows,
+    };
+    let input = ControlRequest {
+        id: 2,
+        command: Command::Status,
+    };
+    write_message(&mut client.control.send, &control).await?;
+    write_message(&mut client.input.send, &input).await?;
+    assert_eq!(
+        read_message::<_, ControlRequest>(&mut host.input.recv).await?,
+        input
+    );
+    assert_eq!(
+        read_message::<_, ControlRequest>(&mut host.control.recv).await?,
+        control
+    );
+    let (sent, received) = tokio::join!(
+        sender.send(&media, Instant::now() + Duration::from_secs(3)),
+        receiver.recv()
+    );
+    sent?;
+    assert_eq!(received?, media);
+    host.connection.close(0u32.into(), b"test complete");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_authority_and_wrong_client_certificate_are_rejected() -> anyhow::Result<()> {
+    let trusted = Credentials::new()?;
+    let other = Credentials::new()?;
+    let server = Server::bind("127.0.0.1:0".parse()?, &trusted.server)?;
+    let (client, host) = tokio::join!(
+        connect(server.local_addr()?, &other.client),
+        server.accept()
+    );
+    assert!(client.is_err());
+    assert!(host.is_err());
+    // Trust the actual server, but retain a client leaf from another CA. This
+    // isolates the server's mandatory client-certificate verification.
+    let mut untrusted = serde_json::to_value(&other.client)?;
+    untrusted["authority"] = serde_json::to_value(&trusted.client)?["authority"].clone();
+    let untrusted: Identity = serde_json::from_value(untrusted)?;
+    let (client, host) = tokio::join!(connect(server.local_addr()?, &untrusted), server.accept());
+    assert!(host.is_err());
+    if let Ok(client) = client {
+        tokio::time::timeout(Duration::from_secs(3), client.connection.closed()).await?;
+    }
+    assert!(generate_identity_pair(&trusted.directory).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_and_trailing_media_are_stopped_without_blocking_control() -> anyhow::Result<()> {
+    let credentials = Credentials::new()?;
+    let (_server, mut host, mut client) = pair(&credentials).await?;
+    let mut receiver = client.media_receiver();
+    let mut stream = host.connection.open_uni().await?;
+    stream.write_all(b"ARV1").await?;
+    assert!(
+        receiver
+            .recv_with_timeout(Duration::from_millis(50))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), stream.stopped())
+            .await??
+            .is_some()
+    );
+    let mut stream = host.connection.open_uni().await?;
+    anyremote_session::media::write_frame(&mut stream, &frame()).await?;
+    stream.write_all(b"extra").await?;
+    stream.finish()?;
+    assert!(receiver.recv().await.is_err());
+    let request = ControlRequest {
+        id: 1,
+        command: Command::Status,
+    };
+    write_message(&mut client.control.send, &request).await?;
+    assert_eq!(
+        read_message::<_, ControlRequest>(&mut host.control.recv).await?,
+        request
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sender_deadline_resets_a_flow_control_blocked_frame() -> anyhow::Result<()> {
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+    let mut sender = host.media_sender();
+    let mut frame = frame();
+    frame.h264.resize(12 * 1024 * 1024, 0x80);
+    // No application reader: 12MiB cannot fit in the 8MiB stream window.
+    assert!(
+        sender
+            .send(&frame, Instant::now() + Duration::from_millis(100))
+            .await
+            .is_err()
+    );
+    let mut receiver = client.media_receiver();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await?
+            .is_err()
+    );
+    let recovered = super_frame();
+    let (sent, read) = tokio::join!(
+        sender.send(&recovered, Instant::now() + Duration::from_secs(3)),
+        receiver.recv()
+    );
+    sent?;
+    assert_eq!(read?, recovered);
+    Ok(())
+}
+fn super_frame() -> VideoFrame {
+    let mut value = frame();
+    value.header.sequence = 2;
+    value
+}
+
+#[tokio::test]
+async fn fragmented_json_and_oversized_lengths_are_bounded() -> anyhow::Result<()> {
+    let request = ControlRequest {
+        id: 5,
+        command: Command::ListWindows,
+    };
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &request).await?;
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    let task = tokio::spawn(async move {
+        for byte in bytes {
+            writer.write_u8(byte).await.unwrap();
+        }
+    });
+    assert_eq!(
+        read_message::<_, ControlRequest>(&mut reader).await?,
+        request
+    );
+    task.await?;
+    for bytes in [&[255, 255, 255, 255][..], &[0, 0, 0, 0], &[0, 0, 0, 9, 123]] {
+        assert!(
+            read_message::<_, ControlRequest>(&mut &*bytes)
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn started_message_deadline_covers_an_incomplete_length_prefix() -> anyhow::Result<()> {
+    let (mut writer, mut reader) = tokio::io::duplex(8);
+    writer.write_u8(0).await?;
+    let result = anyremote_session::transport::read_message_with_timeout::<_, ControlRequest>(
+        &mut reader,
+        Duration::from_millis(25),
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("deadline"));
+    Ok(())
+}

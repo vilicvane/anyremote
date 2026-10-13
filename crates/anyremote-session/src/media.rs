@@ -1,0 +1,267 @@
+//! Bounded video framing with lossless alpha compression. No native GPU API.
+
+use crate::protocol::Geometry;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Maximum wire payload and uncompressed H.264 plus alpha bytes in one frame.
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum uncompressed visible BGRA bytes represented by one frame.
+pub const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAGIC: [u8; 4] = *b"ARV1";
+
+/// Metadata that must travel with exactly one video picture.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VideoHeader {
+    /// Window mapping incarnation owned by the current connection.
+    pub attachment: u64,
+    /// Stable host window lifetime, never a raw HWND.
+    pub window_id: u64,
+    /// Host-owned geometry binding used to validate pointer coordinates.
+    pub mapping_id: u64,
+    /// Snapshot associated with these pixels; clients cannot create control tokens from it.
+    pub geometry: Geometry,
+    /// Logical video stream identity.
+    pub stream_id: u64,
+    /// Encoder incarnation, incremented on resize or recreation.
+    pub generation: u64,
+    /// Nonzero picture sequence within this generation.
+    pub sequence: u64,
+    /// Visible picture extent, before H.264 padding.
+    pub size: [u32; 2],
+    /// Nominal frame-rate numerator and denominator.
+    pub frame_rate: [u32; 2],
+    /// Nonnegative presentation timestamp, in 100 ns units.
+    pub timestamp_100ns: i64,
+    /// Original WGC capture time. Re-presenting stable pixels retains this value
+    /// while presentation time advances; it does not claim newly sampled pixels.
+    pub capture_timestamp_100ns: i64,
+    /// Positive duration, in 100 ns units.
+    pub duration_100ns: i64,
+    /// IDR containing SPS and PPS; verified against the access unit.
+    pub keyframe: bool,
+}
+
+/// A bounded, complete access unit. Alpha is raw after reading and before writing;
+/// wire framing chooses lossless LZ4 or raw bytes, whichever is smaller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoFrame {
+    /// Stream, presentation and coordinate metadata.
+    pub header: VideoHeader,
+    /// One Annex B H.264 picture, without JSON/base64 expansion.
+    pub h264: Vec<u8>,
+    /// Exact visible alpha plane, or `None` for fully opaque content.
+    pub alpha: Option<Vec<u8>>,
+}
+
+impl VideoHeader {
+    /// Validate size/identity/timing before accepting or allocating a payload.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            [
+                self.attachment,
+                self.window_id,
+                self.mapping_id,
+                self.stream_id,
+                self.generation,
+                self.sequence
+            ]
+            .iter()
+            .all(|id| *id != 0),
+            "zero video identity"
+        );
+        ensure!(
+            self.size.iter().all(|&n| n > 0 && n <= 16384),
+            "invalid video dimensions"
+        );
+        ensure!(
+            self.frame_rate.iter().all(|&n| n != 0),
+            "invalid video frame rate"
+        );
+        ensure!(
+            u64::from(self.size[0]) * u64::from(self.size[1]) * 4 <= MAX_IMAGE_BYTES as u64,
+            "video image exceeds allocation limit"
+        );
+        ensure!(
+            self.timestamp_100ns >= 0
+                && self.capture_timestamp_100ns >= 0
+                && self.duration_100ns > 0
+                && self
+                    .timestamp_100ns
+                    .checked_add(self.duration_100ns)
+                    .is_some(),
+            "invalid video timing"
+        );
+        for rectangle in [self.geometry.window, self.geometry.client] {
+            ensure!(
+                rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1],
+                "empty or inverted video geometry"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl VideoFrame {
+    /// Validate payload lengths and the recovery hint against actual NAL headers.
+    /// This is elementary framing validation, not a complete H.264 parser.
+    pub fn validate(&self) -> Result<()> {
+        self.header.validate()?;
+        let alpha_len = self.alpha.as_ref().map_or(0, Vec::len);
+        validate_lengths(
+            &self.header,
+            self.h264.len(),
+            alpha_len,
+            alpha_len,
+            u8::from(self.alpha.is_some()),
+        )?;
+        let mut types = [false; 32];
+        for (index, prefix) in self.h264.windows(3).enumerate() {
+            if prefix == [0, 0, 1]
+                && let Some(&nal) = self.h264.get(index + 3)
+            {
+                ensure!(nal & 0x80 == 0, "invalid H.264 forbidden bit");
+                types[usize::from(nal & 31)] = true;
+            }
+        }
+        ensure!(types[1] || types[5], "H.264 access unit has no picture");
+        ensure!(
+            self.header.keyframe == types[5],
+            "keyframe hint differs from actual H.264 NAL"
+        );
+        ensure!(
+            !types[5] || (types[7] && types[8]),
+            "IDR lacks recovery parameters"
+        );
+        Ok(())
+    }
+}
+
+fn validate_lengths(
+    header: &VideoHeader,
+    h264: usize,
+    raw_alpha: usize,
+    wire_alpha: usize,
+    encoding: u8,
+) -> Result<()> {
+    ensure!(
+        h264 > 0 && h264 <= MAX_FRAME_BYTES,
+        "invalid H.264 payload length"
+    );
+    let pixels = u64::from(header.size[0]) * u64::from(header.size[1]);
+    match encoding {
+        0 => ensure!(
+            raw_alpha == 0 && wire_alpha == 0,
+            "opaque alpha must have no payload"
+        ),
+        1 => ensure!(
+            raw_alpha as u64 == pixels && wire_alpha == raw_alpha,
+            "raw alpha layout mismatch"
+        ),
+        2 => ensure!(
+            raw_alpha as u64 == pixels && wire_alpha > 0 && wire_alpha < raw_alpha,
+            "compressed alpha layout mismatch"
+        ),
+        _ => anyhow::bail!("unknown alpha encoding"),
+    }
+    ensure!(
+        raw_alpha <= MAX_FRAME_BYTES.saturating_sub(h264),
+        "decoded frame exceeds allocation limit"
+    );
+    ensure!(
+        wire_alpha <= MAX_FRAME_BYTES.saturating_sub(h264),
+        "wire frame exceeds allocation limit"
+    );
+    Ok(())
+}
+
+fn encode_alpha(alpha: &Option<Vec<u8>>) -> (u8, Vec<u8>, usize) {
+    match alpha {
+        None => (0, Vec::new(), 0),
+        Some(raw) => {
+            let packed = lz4_flex::block::compress(raw);
+            if packed.len() < raw.len() {
+                (2, packed, raw.len())
+            } else {
+                (1, raw.clone(), raw.len())
+            }
+        }
+    }
+}
+
+/// Write one frame to its own QUIC stream. The caller owns the transmission
+/// deadline and must reset that stream on expiry; never reuse a partial stream.
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &VideoFrame) -> Result<()> {
+    frame.validate()?;
+    let header = serde_json::to_vec(&frame.header)?;
+    ensure!(
+        header.len() <= MAX_HEADER_BYTES,
+        "video header exceeds limit"
+    );
+    let (encoding, alpha, raw_len) = encode_alpha(&frame.alpha);
+    writer.write_all(&MAGIC).await?;
+    writer.write_u32(header.len() as u32).await?;
+    writer.write_u32(frame.h264.len() as u32).await?;
+    writer.write_u32(raw_len as u32).await?;
+    writer.write_u32(alpha.len() as u32).await?;
+    writer.write_u8(encoding).await?;
+    writer.write_all(&header).await?;
+    writer.write_all(&frame.h264).await?;
+    writer.write_all(&alpha).await?;
+    Ok(())
+}
+
+/// Read one frame. All lengths and dimensions are checked before payload
+/// allocation/decompression; transport must bound read time and stream count.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VideoFrame> {
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic).await?;
+    ensure!(magic == MAGIC, "invalid video framing version");
+    let header_len = reader.read_u32().await? as usize;
+    let h264_len = reader.read_u32().await? as usize;
+    let raw_len = reader.read_u32().await? as usize;
+    let wire_len = reader.read_u32().await? as usize;
+    let encoding = reader.read_u8().await?;
+    ensure!(
+        header_len > 0 && header_len <= MAX_HEADER_BYTES,
+        "invalid video metadata length"
+    );
+    let mut json = vec![0; header_len];
+    reader.read_exact(&mut json).await?;
+    let header: VideoHeader = serde_json::from_slice(&json).context("decode video header")?;
+    header.validate()?;
+    validate_lengths(&header, h264_len, raw_len, wire_len, encoding)?;
+    let mut h264 = vec![0; h264_len];
+    reader.read_exact(&mut h264).await?;
+    let mut payload = vec![0; wire_len];
+    reader.read_exact(&mut payload).await?;
+    let alpha = match encoding {
+        0 => None,
+        1 => Some(payload),
+        2 => {
+            let mut raw = vec![0; raw_len];
+            let count =
+                lz4_flex::block::decompress_into(&payload, &mut raw).context("decode alpha LZ4")?;
+            ensure!(
+                count == raw_len,
+                "alpha decompression length differs from visible image"
+            );
+            Some(raw)
+        }
+        _ => unreachable!("validated alpha encoding"),
+    };
+    let frame = VideoFrame {
+        header,
+        h264,
+        alpha,
+    };
+    frame.validate()?;
+    Ok(frame)
+}
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;

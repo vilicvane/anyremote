@@ -1,0 +1,91 @@
+//! Explicit-target Windows host for AnyRemote sessions.
+
+#[cfg(windows)]
+mod fixture;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod network;
+#[cfg(windows)]
+mod runtime;
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use std::{net::SocketAddr, path::PathBuf};
+    let mut args = std::env::args().skip(1);
+    let mut listen: SocketAddr = "127.0.0.1:4433".parse()?;
+    let mut identity: Option<PathBuf> = None;
+    let mut settings = runtime::Settings {
+        windows: Vec::new(),
+        fixture: false,
+        software: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--listen" => {
+                listen = args
+                    .next()
+                    .context("--listen needs ADDRESS:PORT")?
+                    .parse()?
+            }
+            "--identity" => {
+                identity = Some(args.next().context("--identity needs server.json")?.into())
+            }
+            "--window" => {
+                let hwnd = args.next().context("--window needs a decimal HWND")?;
+                settings.windows.push(hwnd.parse()?);
+            }
+            "--fixture" => settings.fixture = true,
+            "--software" => settings.software = true,
+            "--init-identities" => {
+                let path = PathBuf::from(
+                    args.next()
+                        .context("--init-identities needs a new directory")?,
+                );
+                anyremote_session::generate_identity_pair(&path)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"identities_created","directory":path})
+                );
+                return Ok(());
+            }
+            _ => anyhow::bail!(
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND]... [--fixture] [--software]; or --init-identities NEW_DIRECTORY"
+            ),
+        }
+    }
+    ensure!(
+        settings.windows.len() <= 64,
+        "at most 64 explicitly authorized windows are supported"
+    );
+    let identity = anyremote_session::Identity::load(
+        &identity.context("--identity server.json is required")?,
+    )?;
+    let (ready, result) = std::sync::mpsc::sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .name("anyremote-windows".into())
+        .spawn(move || runtime::run(settings, ready))?;
+    let bridge = result
+        .recv()
+        .context("Windows host initialization stopped")??;
+    let tokio = tokio::runtime::Runtime::new()?;
+    let result = tokio.block_on(async {
+        let result = match anyremote_session::Server::bind(listen, &identity) {
+            Ok(server) => network::serve(server, bridge.clone()).await,
+            Err(error) => Err(error),
+        };
+        let _ = bridge.send(runtime::Message::Stop).await;
+        result
+    });
+    let cleanup = thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("Windows host thread panicked"))?;
+    cleanup?;
+    result
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("anyremote-windows-host requires Windows 11");
+}

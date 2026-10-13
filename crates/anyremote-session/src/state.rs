@@ -1,0 +1,162 @@
+//! The host confirms native input cleanup; transport closure alone cannot clear it.
+use crate::protocol::*;
+use anyhow::{Result, bail, ensure};
+use std::collections::BTreeMap;
+
+pub struct SessionState {
+    session_id: u64,
+    next_connection: u64,
+    next_attachment: u64,
+    connections: BTreeMap<u64, String>,
+    attachments: BTreeMap<u64, Attachment>,
+    lease: LeaseState,
+    lease_connection: Option<u64>,
+}
+impl SessionState {
+    pub fn new(session_id: u64) -> Result<Self> {
+        ensure!(session_id != 0, "session ID must be nonzero");
+        Ok(Self {
+            session_id,
+            next_connection: 1,
+            next_attachment: 1,
+            connections: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+            lease: LeaseState::Available,
+            lease_connection: None,
+        })
+    }
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+    pub fn connect(&mut self, authenticated_peer: String) -> Result<u64> {
+        ensure!(
+            !authenticated_peer.is_empty(),
+            "authenticated peer identity is required"
+        );
+        ensure!(
+            self.connections.len() < 32,
+            "session connection limit reached"
+        );
+        let id = next(&mut self.next_connection)?;
+        self.connections.insert(id, authenticated_peer);
+        Ok(id)
+    }
+    pub fn attach(&mut self, connection: u64, window_id: u64) -> Result<Attachment> {
+        ensure!(
+            self.connections.contains_key(&connection),
+            "connection is retired"
+        );
+        ensure!(window_id != 0, "window lifetime identity must be nonzero");
+        ensure!(
+            self.attachments.len() < 64,
+            "session attachment limit reached"
+        );
+        let value = Attachment {
+            id: next(&mut self.next_attachment)?,
+            connection_id: connection,
+            window_id,
+        };
+        self.attachments.insert(value.id, value.clone());
+        Ok(value)
+    }
+    pub fn attachment(&self, connection: u64, attachment: u64) -> Result<&Attachment> {
+        ensure!(
+            self.connections.contains_key(&connection),
+            "connection is retired"
+        );
+        self.attachments
+            .get(&attachment)
+            .filter(|value| value.connection_id == connection)
+            .ok_or_else(|| anyhow::anyhow!("attachment is stale or belongs to another connection"))
+    }
+    pub fn claim_control(&mut self, connection: u64, attachment: u64) -> Result<()> {
+        self.attachment(connection, attachment)?;
+        match self.lease {
+            LeaseState::Available => {
+                self.lease = LeaseState::Held { attachment };
+                self.lease_connection = Some(connection);
+            }
+            LeaseState::Held {
+                attachment: current,
+            } if current == attachment => {}
+            LeaseState::Held { .. } => bail!("another attachment owns control"),
+            LeaseState::Releasing { .. } => bail!("native input cleanup remains pending"),
+        }
+        Ok(())
+    }
+    pub fn require_control(&self, connection: u64, attachment: u64) -> Result<()> {
+        self.attachment(connection, attachment)?;
+        ensure!(
+            self.lease == (LeaseState::Held { attachment }),
+            "attachment does not own active control"
+        );
+        Ok(())
+    }
+    pub fn begin_release(&mut self, attachment: u64) -> Result<()> {
+        match self.lease {
+            LeaseState::Held {
+                attachment: current,
+            }
+            | LeaseState::Releasing {
+                attachment: current,
+            } if current == attachment => self.lease = LeaseState::Releasing { attachment },
+            _ => bail!("attachment does not own the control lease"),
+        }
+        Ok(())
+    }
+    /// Only the native host may call this after successful release_all / recovery.
+    pub fn confirm_released(&mut self, attachment: u64) -> Result<()> {
+        ensure!(
+            self.lease == (LeaseState::Releasing { attachment }),
+            "release confirmation does not match pending ownership"
+        );
+        self.lease = LeaseState::Available;
+        self.lease_connection = None;
+        Ok(())
+    }
+    /// Retires the view immediately; returns whether native cleanup is required.
+    pub fn detach(&mut self, connection: u64, attachment: u64) -> Result<bool> {
+        self.attachment(connection, attachment)?;
+        self.attachments.remove(&attachment);
+        if self.lease == (LeaseState::Held { attachment })
+            || self.lease == (LeaseState::Releasing { attachment })
+        {
+            self.begin_release(attachment)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    /// Retires all connection mappings. Returns the lease requiring native cleanup.
+    pub fn disconnect(&mut self, connection: u64) -> Option<u64> {
+        self.connections.remove(&connection);
+        let release = match self.lease {
+            LeaseState::Held { attachment } | LeaseState::Releasing { attachment }
+                if self.lease_connection == Some(connection) =>
+            {
+                Some(attachment)
+            }
+            _ => None,
+        };
+        self.attachments
+            .retain(|_, value| value.connection_id != connection);
+        if let Some(attachment) = release {
+            self.lease = LeaseState::Releasing { attachment };
+        }
+        release
+    }
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            session_id: self.session_id,
+            attachments: self.attachments.values().cloned().collect(),
+            lease: self.lease.clone(),
+        }
+    }
+}
+fn next(value: &mut u64) -> Result<u64> {
+    let current = *value;
+    *value = value
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("session identity exhausted"))?;
+    Ok(current)
+}

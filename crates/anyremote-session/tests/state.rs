@@ -1,0 +1,113 @@
+use anyremote_session::{
+    Command, ControlRequest, InputCommand, InputRequest, KeyboardEvent, LeaseState, SessionState,
+};
+
+#[test]
+fn disconnected_view_cannot_reenter_and_cleanup_blocks_takeover() -> anyhow::Result<()> {
+    let mut session = SessionState::new(9)?;
+    let old = session.connect("authenticated certificate A".into())?;
+    let view = session.attach(old, 88)?;
+    session.claim_control(old, view.id)?;
+    assert_eq!(session.disconnect(old), Some(view.id));
+    assert!(session.attachment(old, view.id).is_err());
+    let fresh = session.connect("authenticated certificate A".into())?;
+    let next = session.attach(fresh, 88)?;
+    assert_eq!(view.window_id, next.window_id);
+    assert_ne!(old, fresh);
+    assert_ne!(view.id, next.id);
+    assert!(session.claim_control(fresh, next.id).is_err());
+    assert!(session.confirm_released(next.id).is_err());
+    session.confirm_released(view.id)?;
+    session.claim_control(fresh, next.id)?;
+    assert!(session.require_control(fresh, view.id).is_err());
+    session.require_control(fresh, next.id)?;
+    assert_eq!(session.snapshot().session_id, 9);
+    Ok(())
+}
+
+#[test]
+fn detached_cleanup_survives_disconnect_and_cannot_release_new_owner() -> anyhow::Result<()> {
+    let mut session = SessionState::new(1)?;
+    let first = session.connect("A".into())?;
+    let second = session.connect("B".into())?;
+    let view = session.attach(first, 1)?;
+    let other = session.attach(second, 2)?;
+    session.claim_control(first, view.id)?;
+    assert!(session.attachment(second, view.id).is_err());
+    assert!(session.detach(first, view.id)?);
+    assert_eq!(session.disconnect(first), Some(view.id));
+    assert_eq!(
+        session.snapshot().lease,
+        LeaseState::Releasing {
+            attachment: view.id
+        }
+    );
+    assert!(session.claim_control(second, other.id).is_err());
+    session.confirm_released(view.id)?;
+    session.claim_control(second, other.id)?;
+    assert!(session.confirm_released(view.id).is_err());
+    session.require_control(second, other.id)?;
+    Ok(())
+}
+
+#[test]
+fn switching_views_requires_release_confirmation() -> anyhow::Result<()> {
+    let mut session = SessionState::new(1)?;
+    let connection = session.connect("A".into())?;
+    let a = session.attach(connection, 1)?;
+    let b = session.attach(connection, 2)?;
+    session.claim_control(connection, a.id)?;
+    assert!(session.claim_control(connection, b.id).is_err());
+    session.begin_release(a.id)?;
+    assert!(session.require_control(connection, a.id).is_err());
+    assert!(session.claim_control(connection, b.id).is_err());
+    session.confirm_released(a.id)?;
+    session.claim_control(connection, b.id)?;
+    assert_eq!(session.snapshot().attachments.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Result<()> {
+    let native = anyremote_input::KeyboardEvent::KeyEvent {
+        epoch: 1,
+        key: anyremote_input::KeyIdentity {
+            virtual_key: 0x41,
+            scan_code: 0x1e,
+            extended: false,
+        },
+        down: true,
+        repeat: true,
+        repeat_count: u16::MAX,
+        system: true,
+    };
+    let wire: KeyboardEvent = native.clone().into();
+    assert_eq!(anyremote_input::KeyboardEvent::from(wire.clone()), native);
+    let mut request = InputRequest {
+        id: 1,
+        attachment: 1,
+        command: InputCommand::Keyboard {
+            sequence: 1,
+            events: vec![wire],
+        },
+    };
+    request.validate()?;
+    if let InputCommand::Keyboard { events, .. } = &mut request.command
+        && let KeyboardEvent::KeyEvent { down, .. } = &mut events[0]
+    {
+        *down = false;
+    }
+    assert!(request.validate().is_err());
+    assert!(
+        ControlRequest {
+            id: 1,
+            command: Command::Resize {
+                attachment: 1,
+                size: [0, 400]
+            }
+        }
+        .validate()
+        .is_err()
+    );
+    Ok(())
+}

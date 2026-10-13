@@ -19,6 +19,8 @@
 
 GPU 视频往返及实验 VM 中的输入→捕获→编解码→实际显示像素验收见 [Video Demo](demos/video/README.md)。
 
+Windows host 与独立协议调试客户端的启动、JSONL 调用、可交互画面及完整链路验收见 [远程调试入口](docs/remote-debug.md)。它们使用内部 `anyremote-session` 包协调 QUIC、附着、输入租约和视频状态。
+
 Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，
 运行 `./scripts/Start-TerminalDemo.ps1` 打开；使用 QUIC 和 Windows Terminal，独立于图形桌面 Demo。
 

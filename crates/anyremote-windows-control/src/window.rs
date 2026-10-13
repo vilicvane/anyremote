@@ -19,8 +19,8 @@ use windows::{
         System::{
             StationsAndDesktops::*,
             Threading::{
-                GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, WaitForSingleObject,
+                CreateEventW, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
             },
         },
         UI::{
@@ -201,12 +201,21 @@ impl Observation {
 pub(crate) struct Shared {
     pub(crate) state: Mutex<Observation>,
     pub(crate) changed: Condvar,
+    changed_event: OwnedHandle,
     pub(crate) desktop: Arc<Desktop>,
     property: Vec<u16>,
     registration: Mutex<()>,
 }
 
 impl Shared {
+    fn notify(&self) {
+        self.changed.notify_all();
+        // SAFETY: Shared retains this event for every observer and waiter.
+        // Signaling is nonblocking and invokes no application callbacks.
+        unsafe {
+            let _ = SetEvent(self.changed_event.0);
+        }
+    }
     pub(crate) fn check(&self) -> Result<(), Error> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         check_state(&state)
@@ -217,14 +226,14 @@ impl Shared {
         state.closed = true;
         state.lost |= lost;
         state.revision = state.revision.saturating_add(1);
-        self.changed.notify_all();
+        self.notify();
     }
 
-    /// No native calls or user callbacks occur while holding the registry lock.
+    /// Signaling the event is nonblocking; no user callbacks run under the lock.
     pub(crate) fn observe(&self, hwnd: usize, global: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.observe(hwnd, global);
-        self.changed.notify_all();
+        self.notify();
     }
 }
 
@@ -284,6 +293,11 @@ impl WindowTracker {
                 windows: HashMap::new(),
             }),
             changed: Condvar::new(),
+            // SAFETY: An unnamed auto-reset event with no borrowed security data.
+            changed_event: OwnedHandle(
+                unsafe { CreateEventW(None, false, false, None) }
+                    .map_err(|error| Error::native("create window change event", error))?,
+            ),
             desktop,
             property,
             registration: Mutex::new(()),
@@ -401,6 +415,17 @@ impl WindowTracker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .revision
+    }
+
+    /// Borrow an auto-reset notification event for a native message/wait loop.
+    ///
+    /// Changes may coalesce; after waking, inspect snapshots or `wait_for_change`
+    /// to determine the current revision and whether observation failed. Exactly
+    /// one native waiter should consume this event. Do not close/reset the handle,
+    /// or retain/use it after this tracker is dropped. This event and the
+    /// condition-variable API observe the same registry without an extra thread.
+    pub fn change_event(&self) -> HANDLE {
+        self.shared.changed_event.0
     }
 
     /// Wait without polling until the sequence changes, the deadline expires, or observation stops.
@@ -614,7 +639,7 @@ impl TrackedWindow {
                 .checked_add(1)
                 .ok_or(Error::ObservationLost)?;
             self.0.events.store(state.revision, Ordering::Release);
-            self.0.shared.changed.notify_all();
+            self.0.shared.notify();
         }
         snapshot.input_revision = self.0.events.load(Ordering::Acquire);
         snapshot.revision = state.revision;

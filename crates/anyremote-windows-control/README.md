@@ -35,6 +35,11 @@ Notifications coalesce into revision counters, with a maximum of 4096 live
 registrations and no unbounded event queue or polling timer. `wait_for_change`
 blocks until a newer revision, shutdown, observation failure or caller deadline;
 timeout returns the unchanged revision. Re-read snapshots after wakeup.
+Native GUI loops can instead include the borrowed `change_event()` handle in
+`MsgWaitForMultipleObjectsEx`. This auto-reset event has one consuming waiter;
+notifications coalesce and snapshots/revisions remain authoritative. Do not
+close/reset the handle or wait on it after dropping the tracker. No additional
+notification thread or shutdown polling timer is needed.
 `StateChanged` means an event raced the read: retry the observation, not an input
 operation that already reached Windows. Dropping the tracker joins its observer
 and invalidates snapshots/control; surviving leases retain their marker for

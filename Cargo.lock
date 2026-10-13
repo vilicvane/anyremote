@@ -59,8 +59,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "anyremote-debug-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-windows-capture",
+ "anyremote-windows-graphics",
+ "anyremote-windows-video",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "anyremote-input"
 version = "0.1.0"
+
+[[package]]
+name = "anyremote-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-input",
+ "lz4_flex",
+ "quinn",
+ "rcgen",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "anyremote-terminal-demo"
@@ -130,6 +161,23 @@ dependencies = [
 name = "anyremote-windows-graphics"
 version = "0.1.0"
 dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "anyremote-windows-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-input",
+ "anyremote-session",
+ "anyremote-windows-capture",
+ "anyremote-windows-control",
+ "anyremote-windows-graphics",
+ "anyremote-windows-video",
+ "serde",
+ "serde_json",
+ "tokio",
  "windows",
 ]
 
@@ -522,6 +570,15 @@ name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "memchr"
@@ -1008,6 +1065,12 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "unicode-ident"

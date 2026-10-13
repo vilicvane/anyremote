@@ -5,8 +5,11 @@ use anyremote_windows_control::{Error, TrackedWindow, WindowSnapshot, WindowTrac
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM},
+        System::{
+            StationsAndDesktops::*,
+            Threading::{GetCurrentThreadId, WaitForSingleObject},
+        },
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -188,6 +191,10 @@ fn changed_until(
 }
 
 fn expect_notification(tracker: &WindowTracker, before: u64) -> TestResult {
+    // SAFETY: The tracker retains its borrowed event during this bounded wait.
+    if unsafe { WaitForSingleObject(tracker.change_event(), 5000) } != WAIT_OBJECT_0 {
+        return Err("native change event did not wake the message-loop consumer".into());
+    }
     if tracker.wait_for_change(before, Some(Duration::from_secs(5)))? == before {
         return Err("native window change did not wake the observer".into());
     }

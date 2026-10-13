@@ -1,0 +1,87 @@
+# anyremote-session
+
+Internal (`publish = false`) session protocol and mutually authenticated QUIC
+transport for the Windows host and independent debug client. It has no native
+Windows dependency, desktop UI dependency, or dependency on `research/`.
+
+## Ownership and recovery
+
+`SessionState` lives for the host process. Disconnect retires the authenticated
+connection and all its attachments, while the host retains the application and
+stable window identity. Reconnecting produces new connection and attachment IDs.
+One connection may attach several windows. IDs are nonzero and never reused
+within the session; a host restart must use a fresh session identity.
+
+Views and input ownership are separate. `claim_control` allows one attachment at
+a time. Switching, detaching, or disconnecting moves the lease to `Releasing`.
+Only the native host calls `confirm_released`, after input cleanup succeeds.
+Cleanup failure keeps the lease unavailable, including after its view disappears.
+The state model does not duplicate keyboard epochs, held keys, or held buttons:
+those remain in the native input controller. A new controller must complete an
+acknowledged keyboard reset before pointer or keyboard input is accepted.
+
+Request IDs correlate responses; they do not make native operations idempotent.
+The host serializes operations through its native actor. Control and input have
+independent ordering, so input always carries the attachment, epoch, and (for
+pointer input) a server-created mapping ID. Input for an old view cannot follow a
+control switch. Clients wait for `Active` and reset acknowledgement before input.
+
+`Geometry` carries physical screen rectangles and capture origin. Pointer points
+are physical image pixels. Only the host resolves a saved mapping into its native
+window snapshot; received geometry never creates a native window token. Resize
+requests specify physical client area. This phase has no text/IME channel.
+
+## Transport and credentials
+
+`generate_identity_pair(directory)` creates `server.json` and `client.json` with
+distinct private keys and server/client certificate usage. Both trust the same
+CA; its signing key is discarded. Existing credentials are never overwritten.
+Unix files are mode 0600; Windows files inherit the chosen directory's ACL.
+Use a private directory and transfer only the client credential through a trusted
+path. TLS verifies the authority, usage, and server name. There is no skip-verify
+mode, password, or additional bearer token. `Identity::fingerprint()` and
+`Link::peer_id` expose only the SHA-256 certificate fingerprint.
+
+`Server::bind(address, &identity)` / `Server::accept()` and
+`connect(address, &identity)` produce a `Link`. Create its media sender/receiver
+before moving `control` and `input` stream halves into reader/writer tasks.
+Control requests and server events use `control`; input requests and their ACKs
+use `input`. `read_message` and `write_message` frame JSON with a checked 128 KiB
+length. Call the request's `validate()` before native dispatch.
+Idle reads may wait indefinitely; once the first framing byte arrives, the rest
+has a ten-second deadline (`read_message_with_timeout` allows a different value).
+
+Keep each control/input reader alive until connection shutdown. Cancelling and
+restarting a read or write can abandon a partial JSON frame and is unsupported;
+retire that channel/connection instead. No per-window connection is created.
+
+Each video frame gets its own unidirectional stream, so cancellation resets only
+that frame. `MediaSender::send(frame, deadline)` permits one outstanding frame per
+link and waits for transport acknowledgement. This is not decoder/presentation
+acknowledgement. There are at most two incoming media streams, an 8 MiB per-stream
+receive window and a 16 MiB connection receive/send budget. `recv()` allows idle
+waiting but gives a started frame ten seconds; `recv_with_timeout` makes that
+recovery deadline explicit. Lengths are bounded before allocation and a single
+byte EOF check rejects trailing data. Dropping either operation resets/stops its
+stream. Control, input and video still share QUIC congestion control.
+
+Applications must bound their raw/encoded/decoded queues. After sending fails,
+discard dependent P pictures and request a fresh IDR. A receiver detecting a gap,
+decode error or local queue loss must wait for IDR and request a keyframe. Every
+IDR includes SPS/PPS. A new encoder generation also requires an IDR. Lossless
+alpha is an optional raw plane in memory; media framing chooses raw or LZ4 on
+the wire, verifies its exact dimensions, and never substitutes opaque pixels for
+corrupt alpha.
+
+## Checks
+
+```console
+cargo test -p anyremote-session
+cargo clippy -p anyremote-session --all-targets -- -D warnings
+```
+
+Tests use temporary credentials and loopback UDP. They cover both directions of
+TLS rejection, independent channels, bounded/fragmented framing, blocked media
+deadline and reset, truncated/trailing media, lossless alpha, raw keyboard fields,
+stale attachments, and cleanup-gated takeover. Native host/client acceptance is
+provided separately by `apps/windows-host` and `apps/debug-client`.
