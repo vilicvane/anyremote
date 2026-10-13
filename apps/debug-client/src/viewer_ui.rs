@@ -22,6 +22,7 @@ const SEND: usize = 1102;
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
     List,
+    SelectWindow(u64),
     Attach,
     Detach,
     Focus,
@@ -36,7 +37,7 @@ const BUTTONS: [(&str, Action); 9] = [
     ("Connect", Action::Connect),
     ("Disconnect", Action::Disconnect),
     ("List windows", Action::List),
-    ("Attach", Action::Attach),
+    ("Attach / switch", Action::Attach),
     ("Detach", Action::Detach),
     ("Focus / input", Action::Focus),
     ("State", Action::State),
@@ -168,7 +169,7 @@ pub fn create(parent: HWND, surface: HWND) -> Result<()> {
     let list_label = child(
         panel,
         w!("STATIC"),
-        "Remote windows",
+        "Remote windows — select to switch",
         WINDOW_STYLE::default(),
         0,
     )?;
@@ -531,8 +532,10 @@ pub fn reveal_focus() {
 pub fn command(wparam: WPARAM) {
     let id = wparam.0 & 0xffff;
     let notification = (wparam.0 >> 16) as u16;
-    if id == LIST && notification == LBN_DBLCLK as u16 {
-        enqueue(Event::Action(Action::Attach));
+    if id == LIST && matches!(notification as u32, LBN_SELCHANGE | LBN_DBLCLK) {
+        if let Some(window_id) = selected_window() {
+            enqueue(Event::Action(Action::SelectWindow(window_id)));
+        }
         return;
     }
     if notification != BN_CLICKED as u16 {
@@ -565,6 +568,25 @@ pub fn selected_window() -> Option<u64> {
         return None;
     }
     UI.with_borrow(|ui| ui.as_ref()?.windows.get(selected as usize).copied())
+}
+
+pub fn select_window(window_id: u64) {
+    let Some(handles) = handles() else {
+        return;
+    };
+    let index = UI.with_borrow(|ui| {
+        ui.as_ref()?
+            .windows
+            .iter()
+            .position(|candidate| *candidate == window_id)
+    });
+    if let Some(index) = index {
+        // SAFETY: the selected index belongs to the owned listbox. LB_SETCURSEL
+        // does not send LBN_SELCHANGE, so a protocol reply cannot initiate a switch.
+        unsafe {
+            SendMessageW(handles.list, LB_SETCURSEL, Some(WPARAM(index)), None);
+        }
+    }
 }
 
 pub fn set_windows(windows: Vec<(u64, String)>) {

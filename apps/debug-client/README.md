@@ -38,8 +38,12 @@ stretches its image to the current video surface size. The local controls and
 JSON editor keep their own keyboard input; Tab on the video surface remains a
 remote raw key. Resizing the local viewer does not resize the remote window.
 
-Use the window list and Attach action, then click the remote client area in the
-video. The status line distinguishes activation/reset in progress from ready or
+Click a row in Remote windows to display that window, then click its remote
+client area in the video to send input. Attach / switch also displays the selected
+row. Switching releases and detaches the old target before attaching the new one;
+rapid selections keep only the latest requested target. The status line names
+the current window and shows the pending target during a switch.
+The status line distinguishes activation/reset in progress from ready or
 paused input. A first click is held in a bounded pending gesture until the remote
 activation and reset are acknowledged and an updated image mapping is ready.
 If Windows rejects programmatic activation, a real pending button DOWN uses

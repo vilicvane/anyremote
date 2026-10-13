@@ -21,6 +21,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 public sealed class RemoteDebugProcess : IDisposable {
     public sealed class Line { public string Name; public string Text; }
     public static BlockingCollection<Line> Lines = new BlockingCollection<Line>(4096);
@@ -50,6 +51,14 @@ public sealed class RemoteDebugProcess : IDisposable {
     [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessageW(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll", SetLastError=true)] static extern bool GetClientRect(IntPtr hwnd, out Rect rectangle);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr parent, int id);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int capacity);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", SetLastError=true)] static extern IntPtr SendValue(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr SendText(IntPtr hwnd, uint msg, UIntPtr w, StringBuilder l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", SetLastError=true)] static extern IntPtr SendRect(IntPtr hwnd, uint msg, UIntPtr w, ref Rect l, uint flags, uint timeout, out IntPtr result);
     void CheckOwnedWindow(long hwnd) {
         if(Process.HasExited) throw new Exception("Owned process has exited");
         uint pid; GetWindowThreadProcessId(new IntPtr(hwnd), out pid);
@@ -73,6 +82,74 @@ public sealed class RemoteDebugProcess : IDisposable {
     public void PostOwnedClick(long hwnd, int x, int y) {
         PostOwnedPointer(hwnd, 0x0201, x, y, 1);
         PostOwnedPointer(hwnd, 0x0202, x, y, 0);
+    }
+    void CheckClass(IntPtr hwnd, string expected) {
+        CheckOwnedWindow(hwnd.ToInt64());
+        var name = new StringBuilder(256);
+        if(GetClassNameW(hwnd, name, name.Capacity) == 0 || !string.Equals(name.ToString(), expected, StringComparison.OrdinalIgnoreCase))
+            throw new Exception("Unexpected owned window class: " + name);
+    }
+    IntPtr ConsoleControl(long top, int id, string className) {
+        var parent = new IntPtr(top);
+        CheckClass(parent, "AnyRemoteDebugViewer");
+        var panel = FindWindowExW(parent, IntPtr.Zero, "AnyRemoteDebugConsole", null);
+        CheckClass(panel, "AnyRemoteDebugConsole");
+        if(GetParent(panel) != parent) throw new Exception("Console parent mismatch");
+        var control = GetDlgItem(panel, id);
+        CheckClass(control, className);
+        if(GetParent(control) != panel) throw new Exception("Console control parent mismatch");
+        return control;
+    }
+    static long ListValue(IntPtr list, uint message, uint index) {
+        IntPtr result;
+        if(SendValue(list, message, new UIntPtr(index), IntPtr.Zero, 2, 2000, out result) == IntPtr.Zero)
+            throw new Exception("Owned listbox read timed out");
+        return result.ToInt64();
+    }
+    // Click the actual LISTBOX row. Its default WndProc performs selection and
+    // emits LBN_SELCHANGE; do not synthesize WM_COMMAND or change LB_SETCURSEL.
+    public void PostOwnedWindowSelection(long top, ulong windowId) {
+        var previousDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if(previousDpi == IntPtr.Zero) throw new Exception("Setting test thread DPI awareness failed");
+        try {
+            var list = ConsoleControl(top, 1100, "ListBox");
+            var count = ListValue(list, 0x018B, 0); // LB_GETCOUNT
+            if(count < 1 || count > 4096) throw new Exception("Unexpected owned listbox item count");
+            var prefix = windowId.ToString(System.Globalization.CultureInfo.InvariantCulture) + "  ";
+            for(uint index = 0; index < count; index++) {
+                var length = ListValue(list, 0x018A, index); // LB_GETTEXTLEN
+                if(length < 0 || length > 32767) throw new Exception("Unexpected listbox row length");
+                var text = new StringBuilder((int)length + 1);
+                IntPtr result;
+                if(SendText(list, 0x0189, new UIntPtr(index), text, 2, 2000, out result) == IntPtr.Zero || result.ToInt64() != length)
+                    throw new Exception("Reading owned listbox row failed");
+                if(!text.ToString().StartsWith(prefix, StringComparison.Ordinal)) continue;
+                var row = new Rect();
+                if(SendRect(list, 0x0198, new UIntPtr(index), ref row, 2, 2000, out result) == IntPtr.Zero || result.ToInt64() == -1)
+                    throw new Exception("Reading owned listbox row rectangle failed");
+                Rect client;
+                if(!GetClientRect(list, out client)) throw new Exception("Reading listbox client rectangle failed");
+                int x = (row.Left + row.Right) / 2, y = (row.Top + row.Bottom) / 2;
+                if(x < client.Left || x >= client.Right || y < client.Top || y >= client.Bottom)
+                    throw new Exception("Requested listbox row is not visible");
+                PostOwnedClick(list.ToInt64(), x, y);
+                return;
+            }
+            throw new Exception("Requested window ID is absent from the owned listbox");
+        } finally { SetThreadDpiAwarenessContext(previousDpi); }
+    }
+    // Queued behind the listbox click on the same UI thread: its State reply is
+    // a processing barrier for the preceding native selection, without sleeps.
+    public void PostOwnedState(long top) {
+        var previousDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if(previousDpi == IntPtr.Zero) throw new Exception("Setting test thread DPI awareness failed");
+        try {
+            var button = ConsoleControl(top, 1006, "Button");
+            Rect client;
+            if(!GetClientRect(button, out client) || client.Right <= 0 || client.Bottom <= 0)
+                throw new Exception("Reading State button rectangle failed");
+            PostOwnedClick(button.ToInt64(), client.Right / 2, client.Bottom / 2);
+        } finally { SetThreadDpiAwarenessContext(previousDpi); }
     }
     public void CloseOwnedWindow(long hwnd) {
         CheckOwnedWindow(hwnd);
@@ -135,17 +212,23 @@ function Read-Pixels([string]$Command, [int[]]$Point) {
     if ($reply.event -ne 'sample') { throw ($reply | ConvertTo-Json -Compress) }
     return $reply
 }
-function Assert-Color([bool]$White) {
+function Assert-Color([bool]$White, [ulong]$WindowId = 0, [ulong]$AttachmentId = 0) {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
         $mark = $script:observed.Count
         $null = Reply @{ cmd = 'keyframe' } 'KeyframeRequested'
         $null = Wait-Lab 'client' { param($e) $e.event -eq 'frame' -and $e.presented } $mark
         $decoded = Read-Pixels 'sample' @(100, 100)
+        if ($WindowId -ne 0 -and ($decoded.header.window_id -ne $WindowId -or $decoded.header.attachment -ne $AttachmentId)) {
+            throw 'Decoded pixels belong to a retired or incorrect attachment'
+        }
         $pixel = $decoded.points[0].bgra
         $matches = if ($White) { $pixel[0] -gt 235 -and $pixel[1] -gt 235 -and $pixel[2] -gt 235 } else { $pixel[0] -lt 20 -and $pixel[1] -lt 20 -and $pixel[2] -lt 20 }
         if ($matches) {
             $presented = Read-Pixels 'sample-presented' @(100, 100)
+            if ($WindowId -ne 0 -and ($presented.header.window_id -ne $WindowId -or $presented.header.attachment -ne $AttachmentId)) {
+                throw 'Presented pixels belong to a retired or incorrect attachment'
+            }
             $pixel = $presented.points[0].bgra
             $matches = if ($White) { $pixel[0] -gt 235 -and $pixel[1] -gt 235 -and $pixel[2] -gt 235 } else { $pixel[0] -lt 20 -and $pixel[1] -lt 20 -and $pixel[2] -lt 20 }
             if ($matches) { return $presented }
@@ -230,6 +313,74 @@ function Assert-NativeViewerInput($Header) {
     $null = Wait-Lab 'client' { param($e) $null -ne $e.message.InputAck -and $e.message.InputAck.buttons.Count -eq 0 } $releaseMark
     Assert-NoInputFailure $mark
     $checks.Add('viewer WndProc: captured button UP outside the video viewport releases native ownership')
+}
+
+function Assert-SingleAttachment($Status, $Expected) {
+    if ($Status.attachments.Count -ne 1) { throw 'Window selection must leave exactly one server attachment' }
+    $actual = $Status.attachments[0]
+    if ($actual.id -ne $Expected.id -or $actual.connection_id -ne $Expected.connection_id -or $actual.window_id -ne $Expected.window_id) {
+        throw 'Server attachment does not match the selected window instance'
+    }
+}
+
+function Assert-UiWindowSwitch($Target, $Other, $OriginalAttachment) {
+    # A remains white after the earlier F24/death test; B has never received F24
+    # and remains black. Check both actual pixels and frame identity on each hop.
+    $null = Reply @{ cmd = 'list' } 'Windows'
+    $null = Assert-Color $true $Target.window_id $OriginalAttachment.id
+    $source = $ready.windows | Where-Object window_id -eq $Target.window_id
+    $mark = $script:observed.Count
+    $held = Reply @{ cmd = 'key'; message = 256; virtual_key = 134; lparam = 1 } 'InputAck'
+    if ($held.state.pressed.Count -ne 1) { throw 'Listbox switch setup did not hold F23 on A' }
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 256 -and $e.wparam -eq 134 } $mark
+
+    $mark = $script:observed.Count
+    $client.PostOwnedWindowSelection($viewerHwnd, $Other.window_id)
+    $null = Wait-Lab 'client' { param($e) $e.message.Detached.attachment -eq $OriginalAttachment.id } $mark
+    $switched = (Wait-Lab 'client' { param($e) $e.message.Attached.window.window_id -eq $Other.window_id } $mark).message.Attached
+    $null = Wait-Lab 'host' { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $source.hwnd -and $e.message -eq 257 -and $e.wparam -eq 134 } $mark
+    if ($switched.attachment.id -eq $OriginalAttachment.id -or $switched.attachment.connection_id -ne $OriginalAttachment.connection_id -or $switched.window.process_id -ne $Other.process_id) {
+        throw 'Selecting B did not create a fresh attachment on the existing connection'
+    }
+    Assert-SingleAttachment (Reply @{ cmd = 'state' } 'Status').status $switched.attachment
+    $null = Assert-Color $false $Other.window_id $switched.attachment.id
+    Assert-NoInputFailure $mark
+    $checks.Add('owned listbox WndProc: A-to-B selection releases A native held F23, attaches B once, and presents B black pixels with the new frame identity')
+
+    # A real click on the already-selected row must be harmless. Queue State on
+    # the same UI thread after the row click; its reply proves the native work
+    # has run before checking for unintended detach/attach requests.
+    $mark = $script:observed.Count
+    $client.PostOwnedWindowSelection($viewerHwnd, $Other.window_id)
+    $client.PostOwnedState($viewerHwnd)
+    $local = Wait-Lab 'client' { param($e) $e.event -eq 'state' -and -not $e.ContainsKey('id') } $mark
+    $status = (Wait-Lab 'client' { param($e) $e.event -eq 'server' -and $null -ne $e.message.Status } $mark).message.Status.status
+    if ($local.attachment.id -ne $switched.attachment.id) { throw 'Repeated listbox selection changed the local attachment' }
+    Assert-SingleAttachment $status $switched.attachment
+    for ($index = $mark; $index -lt $script:observed.Count; $index++) {
+        $entry = $script:observed[$index]
+        if ($entry.Name -eq 'client' -and ($null -ne $entry.Value.message.Attached -or $null -ne $entry.Value.message.Detached)) {
+            throw 'Repeated listbox selection created or retired an attachment'
+        }
+    }
+    Assert-NoInputFailure $mark
+    $checks.Add('owned listbox WndProc: reselecting B preserves the same sole attachment after the native State-button barrier')
+
+    $mark = $script:observed.Count
+    $client.PostOwnedWindowSelection($viewerHwnd, $Target.window_id)
+    $null = Wait-Lab 'client' { param($e) $e.message.Detached.attachment -eq $switched.attachment.id } $mark
+    $returned = (Wait-Lab 'client' { param($e) $e.message.Attached.window.window_id -eq $Target.window_id } $mark).message.Attached
+    if ($returned.attachment.id -in @($OriginalAttachment.id, $switched.attachment.id) -or $returned.attachment.connection_id -ne $OriginalAttachment.connection_id -or $returned.window.process_id -ne $Target.process_id) {
+        throw 'Returning to A did not preserve its source window with a fresh attachment'
+    }
+    Assert-SingleAttachment (Reply @{ cmd = 'state' } 'Status').status $returned.attachment
+    $null = Assert-Color $true $Target.window_id $returned.attachment.id
+    # End the local physical-key bookkeeping too; switching already proved the
+    # remote UP above. A stale UP must not be forwarded into the new attachment.
+    $releaseId = Send-Debug @{ cmd = 'key'; message = 257; virtual_key = 134; lparam = 3221225473 }
+    $null = Wait-Lab 'client' { param($e) $e.event -eq 'input_ignored' -and $e.id -eq $releaseId }
+    Assert-NoInputFailure $mark
+    $checks.Add('owned listbox WndProc: B-to-A returns to the original live source, with one fresh attachment and A white pixels; no system SendInput claim')
 }
 
 try {
@@ -321,6 +472,10 @@ try {
 
     $mark = $script:observed.Count
     $client = Start-Lab 'client' 'anyremote-debug-client.exe' @('--connect', $ready.listen, '--identity', (Join-Path $identity 'client.json'), '--software', '--no-activate', '--stdio')
+    $viewerReady = Wait-Lab 'client' { param($e) $e.event -eq 'ready' } $mark
+    $viewerHwnd = [Convert]::ToInt64(([string]$viewerReady.viewer_hwnd -replace '^0x', ''), 16)
+    $surfaceHwnd = [Convert]::ToInt64(([string]$viewerReady.surface_hwnd -replace '^0x', ''), 16)
+    if ($viewerHwnd -eq 0 -or $surfaceHwnd -eq 0) { throw 'Reconnected client did not report its owned viewer HWNDs' }
     $null = Wait-Lab 'client' { param($e) $e.event -eq 'connected' } $mark
     $null = Reply @{ cmd = 'attach'; window_id = $target.window_id } 'Attached'
     Focus-Target
@@ -330,9 +485,10 @@ try {
     Focus-Target
     $null = Assert-Color $false
     $null = Reply @{ cmd = 'detach' } 'Detached'
-    $null = Reply @{ cmd = 'attach'; window_id = $target.window_id } 'Attached'
+    $switchStart = Reply @{ cmd = 'attach'; window_id = $target.window_id } 'Attached'
     Focus-Target
     $checks.Add('detach/attach switches owned window targets within one connection without closing either source')
+    Assert-UiWindowSwitch $target $other $switchStart.attachment
     $mark = $script:observed.Count
     $nativeTarget = $ready.windows | Where-Object window_id -eq $target.window_id
     $hostProcess.CloseOwnedWindow([long]$nativeTarget.hwnd)

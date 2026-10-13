@@ -2,6 +2,9 @@
 pub mod commands;
 pub mod mapping;
 
+#[cfg(any(windows, test))]
+mod attachment_switch;
+
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]

@@ -1,4 +1,5 @@
 use crate::{
+    attachment_switch::{AttachmentSwitch, Plan, Selection, Step},
     commands::{self, Command, Request},
     frame_queue::FrameQueue,
     input_gate::in_client,
@@ -151,6 +152,7 @@ struct Client {
     connected: bool,
     session_id: Option<u64>,
     attachment: Option<Attachment>,
+    switching: AttachmentSwitch,
     remembered_window: Option<u64>,
     wire_id: u64,
     pending: HashMap<u64, Pending>,
@@ -229,6 +231,7 @@ impl Client {
     }
 
     fn attached(&self) -> Result<u64> {
+        ensure!(!self.switching.busy(), "window switch is in progress");
         self.attachment
             .as_ref()
             .map(|a| a.id)
@@ -237,6 +240,98 @@ impl Client {
 
     fn error(id: u64, code: &str, error: impl std::fmt::Display) -> Result<()> {
         emit(json!({"event":"error","id":id,"code":code,"message":error.to_string()}))
+    }
+
+    fn select_window(&mut self, id: u64, window: Option<u64>) -> Result<()> {
+        ensure!(self.connected, "not connected");
+        ensure!(window != Some(0), "window id must be nonzero");
+        if let Some(previous) = self.switching.select(Selection { id, window }) {
+            Self::error(
+                previous.id,
+                "superseded",
+                "a newer window selection replaced this request",
+            )?;
+        }
+        emit(json!({"event":"selection","id":id,"window_id":window,"attachment":self.attachment}))?;
+        self.drive_switch(None)
+    }
+
+    fn cancel_selection(&mut self, code: &str, reason: &str) -> Result<()> {
+        if let Some(selection) = self.switching.cancel() {
+            Self::error(selection.id, code, reason)?;
+        }
+        Ok(())
+    }
+
+    fn clear_display(&mut self, clear_queue: bool) -> Result<()> {
+        self.header = None;
+        self.image = None;
+        if let Some(sample) = self.sample.take() {
+            Self::error(
+                sample.id,
+                "attachment_changed",
+                "pixel sample cancelled by window transition",
+            )?;
+        }
+        self.presenter = None;
+        self.viewer.clear_surface();
+        if clear_queue {
+            self.frames.lock().expect("frame queue poisoned").clear();
+        }
+        self.decoder = Decoder::new(self.device.clone(), self.decoder_options.clone())?;
+        self.recovery_requested = None;
+        Ok(())
+    }
+
+    fn drive_switch(&mut self, completion: Option<&ServerEvent>) -> Result<()> {
+        let current = self.attachment.as_ref().map(|a| (a.id, a.window_id));
+        let Some(plan) = self.switching.plan(current) else {
+            return Ok(());
+        };
+        match plan {
+            Plan::Send(step) => {
+                self.invalidate_input()?;
+                self.remembered_window = None;
+                self.clear_display(true)?;
+                let command = match step {
+                    Step::Detach(attachment) => Control::Detach { attachment },
+                    Step::Attach(window_id) => Control::Attach { window_id },
+                };
+                self.control(0, command)?;
+                self.switching.sent(self.wire_id, step);
+            }
+            Plan::Complete(selection) => {
+                self.remembered_window = selection.window;
+                if let Some(window) = selection.window {
+                    self.viewer.select_window(window);
+                }
+                let event = match completion {
+                    Some(event) => Some(event.clone()),
+                    None => self.attachment.as_ref().and_then(|attachment| {
+                        self.windows
+                            .iter()
+                            .find(|w| w.window_id == attachment.window_id)
+                            .map(|window| ServerEvent::Attached {
+                                request_id: 0,
+                                attachment: attachment.clone(),
+                                window: window.clone(),
+                            })
+                    }),
+                };
+                if selection.id != 0
+                    && let Some(event) = event
+                {
+                    emit(
+                        json!({"event":"reply","id":selection.id,"wire_id":request_id(&event),"message":event,"unchanged":completion.is_none()}),
+                    )?;
+                } else {
+                    emit(
+                        json!({"event":"selection_complete","id":selection.id,"window_id":selection.window,"attachment":self.attachment,"unchanged":completion.is_none()}),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn invalidate_input(&mut self) -> Result<KeyboardEvent> {
@@ -281,6 +376,8 @@ impl Client {
     fn refresh_status(&mut self) {
         let input = if !self.connected {
             "Disconnected - Connect to retry"
+        } else if self.switching.busy() {
+            "Switching window - waiting for attachment cleanup / acknowledgment"
         } else if self.attachment.is_none() {
             "Select a remote window and Attach"
         } else if self.arming {
@@ -295,7 +392,9 @@ impl Client {
             "Input ready - remote client area accepts mouse and keyboard"
         };
         let status = format!(
-            "{input} | attachment {} | epoch {} | frame {} | pending {}",
+            "{input} | window {} | switching to {:?} | attachment {} | epoch {} | frame {} | pending {}",
+            self.attachment.as_ref().map_or(0, |a| a.window_id),
+            self.switching.desired().and_then(|s| s.window),
             self.attachment.as_ref().map_or(0, |a| a.id),
             self.epoch,
             self.rendered,
@@ -404,7 +503,7 @@ impl Client {
         }
         if let Some(event) = self.keyboard.observe(
             raw,
-            forwarding && self.connected && self.attachment.is_some(),
+            forwarding && self.connected && self.attachment.is_some() && !self.switching.busy(),
         )? {
             self.keys.push_back((event, id));
             self.flush_keys()?;
@@ -417,6 +516,7 @@ impl Client {
     }
 
     fn pointer_context(&self, point: [i32; 2]) -> Result<(u64, u64)> {
+        self.attached()?;
         ensure!(
             self.keyboard.is_synchronized(),
             "input reset has not been acknowledged"
@@ -438,23 +538,21 @@ impl Client {
         ensure!(
             !self.pending.values().any(|p| p.ids.contains(&id))
                 && !self.keys.iter().any(|(_, old)| *old == id)
+                && self
+                    .switching
+                    .desired()
+                    .is_none_or(|selection| selection.id != id)
                 && self.sample.as_ref().is_none_or(|s| s.id != id),
             "duplicate pending request id"
         );
         match request.command {
             Command::List => self.control(id, Control::ListWindows)?,
             Command::Attach { window_id } => {
-                ensure!(
-                    self.attachment.is_none(),
-                    "detach before attaching another window"
-                );
-                self.control(id, Control::Attach { window_id })?;
+                self.select_window(id, Some(window_id))?;
             }
             Command::Detach => {
                 self.remembered_window = None;
-                let attachment = self.attached()?;
-                self.invalidate_input()?;
-                self.control(id, Control::Detach { attachment })?;
+                self.select_window(id, None)?;
             }
             Command::Focus => self.activate(id)?,
             Command::BeginClick { point, button } => self.begin_click(id, point, button.into())?,
@@ -480,7 +578,7 @@ impl Client {
             Command::State => {
                 let queue = self.frames.lock().expect("frame queue poisoned");
                 emit(
-                    json!({"event":"state","id":id,"connected":self.connected,"attachment":self.attachment,"epoch":self.epoch,"synchronized":self.keyboard.is_synchronized(),"frame":self.header,"queued":queue.len(),"dropped":queue.dropped(),"pending":self.pending.len(),"focused":self.focused}),
+                    json!({"event":"state","id":id,"connected":self.connected,"attachment":self.attachment,"switching":self.switching.busy(),"switching_to":self.switching.desired().and_then(|s|s.window),"epoch":self.epoch,"synchronized":self.keyboard.is_synchronized(),"frame":self.header,"queued":queue.len(),"dropped":queue.dropped(),"pending":self.pending.len(),"focused":self.focused}),
                 )?;
                 drop(queue);
                 if self.connected {
@@ -492,6 +590,7 @@ impl Client {
                 self.reset_input(id)?;
             }
             Command::Disconnect => {
+                self.cancel_selection("disconnected", "window selection cancelled by disconnect")?;
                 self.invalidate_input()?;
                 self.send(Outgoing::Disconnect(id))?;
             }
@@ -573,13 +672,7 @@ impl Client {
     fn clear_attachment(&mut self) -> Result<()> {
         self.invalidate_input()?;
         self.attachment = None;
-        self.header = None;
-        self.image = None;
-        self.sample = None;
-        self.frames.lock().expect("frame queue poisoned").clear();
-        self.decoder = Decoder::new(self.device.clone(), self.decoder_options.clone())?;
-        self.recovery_requested = None;
-        Ok(())
+        self.clear_display(true)
     }
 
     fn server(&mut self, event: ServerEvent) -> Result<()> {
@@ -588,6 +681,34 @@ impl Client {
         if let ServerEvent::WindowClosed { window_id } = &event {
             self.windows.retain(|w| w.window_id != *window_id);
             self.update_windows();
+            if self
+                .switching
+                .desired()
+                .is_some_and(|s| s.window == Some(*window_id))
+            {
+                self.cancel_selection(
+                    "window_closed",
+                    "selected window closed during the transition",
+                )?;
+            }
+        }
+        if matches!(event, ServerEvent::Error { .. })
+            && wire.is_some_and(|wire| self.switching.failed(wire))
+        {
+            if let Some(selection) = self.switching.cancel() {
+                emit(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event}))?;
+            }
+            // A failed detach may leave the old attachment live. Restore only
+            // its display; input remains invalidated until an explicit reset.
+            if let Some(attachment) = &self.attachment {
+                self.viewer.select_window(attachment.window_id);
+                self.control(
+                    0,
+                    Control::RequestKeyframe {
+                        attachment: attachment.id,
+                    },
+                )?;
+            }
         }
         match &event {
             ServerEvent::Welcome { session_id, .. } => {
@@ -605,20 +726,30 @@ impl Client {
                 if self.attachment.is_none()
                     && let Some(window_id) = self.remembered_window
                 {
-                    self.control(0, Control::Attach { window_id })?;
+                    self.select_window(0, Some(window_id))?;
                 }
             }
             ServerEvent::Attached {
-                attachment, window, ..
+                attachment,
+                window,
+                request_id,
             } => {
+                if !self
+                    .switching
+                    .confirmed(*request_id, Step::Attach(attachment.window_id))
+                {
+                    Self::error(
+                        0,
+                        "unexpected_attachment",
+                        "unmatched attachment reply; closing connection",
+                    )?;
+                    self.send(Outgoing::Disconnect(0))?;
+                    return Ok(());
+                }
                 // Control and video use independent QUIC streams. Preserve an initial
                 // IDR that reached the bounded media queue before this attach reply.
                 self.invalidate_input()?;
-                self.header = None;
-                self.image = None;
-                self.decoder = Decoder::new(self.device.clone(), self.decoder_options.clone())?;
-                self.recovery_requested = None;
-                self.remembered_window = Some(attachment.window_id);
+                self.clear_display(false)?;
                 self.attachment = Some(attachment.clone());
                 if let Some(previous) = self
                     .windows
@@ -626,7 +757,12 @@ impl Client {
                     .find(|w| w.window_id == window.window_id)
                 {
                     *previous = window.clone();
+                } else {
+                    self.windows.push(window.clone());
                 }
+                self.update_windows();
+                self.viewer.select_window(attachment.window_id);
+                self.drive_switch(Some(&event))?;
             }
             ServerEvent::Windows { windows, .. } => {
                 self.windows.clone_from(windows);
@@ -642,10 +778,28 @@ impl Client {
                     self.update_windows();
                 }
             }
-            ServerEvent::Detached { attachment, .. }
-                if Some(*attachment) == self.attachment.as_ref().map(|a| a.id) =>
-            {
-                self.clear_attachment()?
+            ServerEvent::Detached {
+                attachment,
+                request_id,
+            } => {
+                let confirmed = self
+                    .switching
+                    .confirmed(*request_id, Step::Detach(*attachment));
+                if Some(*attachment) == self.attachment.as_ref().map(|a| a.id) {
+                    self.clear_attachment()?;
+                    if !confirmed {
+                        // id=0 means logical retirement, including failed cleanup.
+                        // It cannot authorize a replacement Attach.
+                        self.remembered_window = None;
+                        self.cancel_selection(
+                            "attachment_retired",
+                            "attachment retired without matching cleanup confirmation",
+                        )?;
+                    }
+                }
+                if confirmed {
+                    self.drive_switch(Some(&event))?;
+                }
             }
             ServerEvent::Active {
                 attachment,
@@ -674,7 +828,9 @@ impl Client {
                 state,
                 buttons,
                 ..
-            } if Some(*attachment) == self.attachment.as_ref().map(|a| a.id) => {
+            } if Some(*attachment) == self.attachment.as_ref().map(|a| a.id)
+                && !self.switching.busy() =>
+            {
                 // A delayed old ACK must not release the new epoch's barrier or
                 // overwrite its button ownership. Pointer/release ACKs can also
                 // invalidate the keyboard even though they have no sequence.
@@ -696,6 +852,10 @@ impl Client {
                 if Some(*window_id) == self.attachment.as_ref().map(|a| a.window_id) =>
             {
                 self.remembered_window = None;
+                self.cancel_selection(
+                    "window_closed",
+                    "current source closed during window transition",
+                )?;
                 self.clear_attachment()?;
             }
             ServerEvent::Error {
@@ -761,6 +921,12 @@ impl Client {
             }
             Incoming::Disconnected { id, reason } => {
                 self.connected = false;
+                if self.switching.busy() {
+                    self.remembered_window = None;
+                }
+                if let Some(selection) = self.switching.disconnected() {
+                    Self::error(selection.id, "disconnected", &reason)?;
+                }
                 for pending in self.pending.drain().map(|(_, p)| p) {
                     for id in pending.ids {
                         if id != 0 {
@@ -793,7 +959,8 @@ impl Client {
     }
 
     fn request_recovery(&mut self, revision: u64) -> Result<()> {
-        if self.recovery_requested != Some(revision)
+        if !self.switching.busy()
+            && self.recovery_requested != Some(revision)
             && let Some(attachment) = self.attachment.as_ref().map(|a| a.id)
         {
             self.recovery_requested = Some(revision);
@@ -805,7 +972,7 @@ impl Client {
     fn frame(&mut self) -> Result<()> {
         // Keep the displayed image stable until its compositor sample is captured.
         // Also retain initial media until the independently delivered attach reply.
-        if self.sample.is_some() || self.attachment.is_none() {
+        if self.sample.is_some() || self.attachment.is_none() || self.switching.busy() {
             return Ok(());
         }
         let notice = self.frames.lock().expect("frame queue poisoned").notice();
@@ -874,6 +1041,7 @@ impl Client {
             .as_mut()
             .expect("presenter initialized")
             .present(decoded.image())?;
+        self.viewer.surface_presented();
         self.image = Some(decoded.image().clone());
         self.header = Some(header.clone());
         self.rendered += 1;
@@ -994,27 +1162,22 @@ impl Client {
                 use viewer::Action;
                 match action {
                     Action::List => self.control(0, Control::ListWindows)?,
+                    Action::SelectWindow(window_id) => self.select_window(0, Some(window_id))?,
                     Action::Attach => {
-                        ensure!(
-                            self.attachment.is_none(),
-                            "detach before attaching another window"
-                        );
                         let window_id = self
                             .viewer
                             .selected_window()
                             .context("select a window first")?;
-                        self.control(0, Control::Attach { window_id })?;
+                        self.select_window(0, Some(window_id))?;
                     }
                     Action::Detach => {
                         self.remembered_window = None;
-                        let attachment = self.attached()?;
-                        self.invalidate_input()?;
-                        self.control(0, Control::Detach { attachment })?;
+                        self.select_window(0, None)?;
                     }
                     Action::Focus => self.viewer.focus_surface()?,
                     Action::State => {
                         emit(
-                            json!({"event":"state","connected":self.connected,"attachment":self.attachment,"epoch":self.epoch,"synchronized":self.keyboard.is_synchronized(),"frame":self.header,"focused":self.focused}),
+                            json!({"event":"state","connected":self.connected,"attachment":self.attachment,"switching":self.switching.busy(),"switching_to":self.switching.desired().and_then(|s|s.window),"epoch":self.epoch,"synchronized":self.keyboard.is_synchronized(),"frame":self.header,"focused":self.focused}),
                         )?;
                         self.control(0, Control::Status)?;
                     }
@@ -1029,6 +1192,10 @@ impl Client {
                         self.send(Outgoing::Connect(0))?;
                     }
                     Action::Disconnect => {
+                        self.cancel_selection(
+                            "disconnected",
+                            "window selection cancelled by disconnect",
+                        )?;
                         self.invalidate_input()?;
                         self.send(Outgoing::Disconnect(0))?;
                     }
@@ -1053,10 +1220,10 @@ impl Client {
                         .filter(|key| unsafe { GetAsyncKeyState(i32::from(*key)) } < 0)
                         .collect::<Vec<_>>();
                     self.keyboard.block_held(held);
-                    if self.attachment.is_some() {
+                    if self.attachment.is_some() && !self.switching.busy() {
                         self.activate(0)?;
                     }
-                } else if self.attachment.is_some() {
+                } else if self.attachment.is_some() && !self.switching.busy() {
                     self.invalidate_input()?;
                     self.input(vec![0], InputCommand::Release, false)?;
                 } else {
@@ -1065,6 +1232,10 @@ impl Client {
                 emit(json!({"event":"focus","focused":focused,"epoch":self.epoch}))?;
             }
             viewer::Event::Overflow => {
+                if self.switching.busy() {
+                    self.invalidate_input()?;
+                    return Ok(());
+                }
                 self.reset_input(0)?;
                 Self::error(
                     0,
@@ -1073,13 +1244,13 @@ impl Client {
                 )?;
             }
             viewer::Event::CaptureLost => {
-                if self.attachment.is_some() && self.focused {
+                if self.attachment.is_some() && self.focused && !self.switching.busy() {
                     self.reset_input(0)?;
                 }
             }
             viewer::Event::Close => self.running = false,
             event => {
-                if !self.focused {
+                if !self.focused || self.switching.busy() {
                     return Ok(());
                 }
                 let Some(header) = &self.header else {
@@ -1521,6 +1692,7 @@ pub fn run() -> Result<()> {
         connected: false,
         session_id: None,
         attachment: None,
+        switching: AttachmentSwitch::default(),
         remembered_window: arguments.attach,
         wire_id: 0,
         pending: HashMap::new(),
@@ -1617,6 +1789,7 @@ pub fn run() -> Result<()> {
             }
             if (client.sample.is_none()
                 && client.attachment.is_some()
+                && !client.switching.busy()
                 && client.frames.lock().expect("frame queue poisoned").len() > 0)
                 || !event_receiver.is_empty()
             {

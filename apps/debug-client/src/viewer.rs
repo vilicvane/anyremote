@@ -40,6 +40,7 @@ thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
     static EXACT_VIDEO_RESIZE: Cell<bool> = const { Cell::new(false) };
+    static SURFACE_EMPTY: Cell<bool> = const { Cell::new(true) };
 }
 
 fn enqueue(event: Event) {
@@ -125,10 +126,14 @@ unsafe extern "system" fn surface_proc(
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
-            // SAFETY: paint validation is paired; DXGI owns the client pixels.
+            // SAFETY: paint validation is paired. DXGI owns live video pixels;
+            // without an attached image the owned surface paints its empty state.
             unsafe {
                 let mut paint = PAINTSTRUCT::default();
-                BeginPaint(hwnd, &mut paint);
+                let dc = BeginPaint(hwnd, &mut paint);
+                if SURFACE_EMPTY.get() {
+                    FillRect(dc, &paint.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                }
                 let _ = EndPaint(hwnd, &paint);
             }
             return LRESULT(0);
@@ -334,12 +339,29 @@ impl Viewer {
         self.surface
     }
 
+    pub fn clear_surface(&self) {
+        SURFACE_EMPTY.set(true);
+        // SAFETY: the old swapchain has been dropped; redraw only our child window.
+        unsafe {
+            let _ = InvalidateRect(Some(self.surface), None, false);
+            let _ = UpdateWindow(self.surface);
+        }
+    }
+
+    pub fn surface_presented(&self) {
+        SURFACE_EMPTY.set(false);
+    }
+
     pub fn set_windows(&self, windows: Vec<(u64, String)>) {
         ui::set_windows(windows);
     }
 
     pub fn selected_window(&self) -> Option<u64> {
         ui::selected_window()
+    }
+
+    pub fn select_window(&self, window_id: u64) {
+        ui::select_window(window_id);
     }
 
     pub fn set_status(&self, status: &str) {
