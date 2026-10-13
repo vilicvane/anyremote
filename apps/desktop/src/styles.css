@@ -10,6 +10,32 @@
   --line: #e9eaed;
   --accent: #6264cb;
 }
+:root:has(.launcher-host) {
+  color-scheme: light dark;
+  scrollbar-gutter: auto;
+  background: light-dark(#ffffff, #262626);
+  --accent: light-dark(#0f62fe, #4589ff);
+}
+.launcher-host {
+  font-family: system-ui, sans-serif;
+}
+.launcher-host.desktop {
+  height: 100dvh;
+  overflow: hidden;
+}
+.launcher-host.browser {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 32px 16px;
+  background: light-dark(#f4f4f4, #161616);
+}
+.launcher-host.browser > .launcher {
+  width: 100%;
+  max-width: 650px;
+  height: 508px;
+  box-shadow: 0 18px 52px -14px light-dark(#00000021, #00000066);
+}
 * {
   box-sizing: border-box;
 }
@@ -608,6 +634,15 @@ h1 {
 }
 .notice.error {
   color: #b05252;
+}
+.launcher-host ~ .notice {
+  color: light-dark(#161616, #f4f4f4);
+  background: light-dark(#ffffff, #393939);
+  border-color: light-dark(#e0e0e0, #525252);
+  overflow-wrap: anywhere;
+}
+.launcher-host ~ .notice.error {
+  color: light-dark(#a2191f, #ffb3b8);
 }
 @media (max-width: 680px) {
   .workspace {

@@ -12,12 +12,27 @@ export class BrowserGateway implements ClientGateway {
   readonly environment = 'browser' as const;
   private state = snapshotSchema.parse(workspace);
   private readonly listeners = new Set<(snapshot: DirectorySnapshot) => void>();
+  private readonly activationListeners = new Set<() => void>();
 
   async snapshot() {
     return this.state;
   }
   async showLibrary() {
     location.hash = '';
+    for (const listener of this.activationListeners) listener();
+  }
+
+  async dismissLauncher() {
+    // Browser mappings share this tab; dismissing their source must not erase the route.
+    if (!location.hash.startsWith('#window/'))
+      location.hash = 'launcher-closed';
+  }
+
+  async subscribeLauncherActivation(listener: () => void) {
+    this.activationListeners.add(listener);
+    return () => {
+      this.activationListeners.delete(listener);
+    };
   }
 
   async subscribe(listener: (snapshot: DirectorySnapshot) => void) {

@@ -1,5 +1,7 @@
 # 客户端入口交互样机
 
+Carbon 搜索弹层现已实现于 [桌面客户端](../../apps/desktop/README.md)，使用 React 与原生宿主交互；本目录继续保留独立设计样机和网格备选，以下模拟动作及验收边界仅指这些 HTML 样机。
+
 ## 配色调研
 
 用户否定了上一轮蓝色风格，要求先研究色卡，随后在界面对照中认为 Carbon 最合适。来源参考为 [`color-study.fragment.html`](color-study.fragment.html)，对照 Carbon、Primer、Spectrum 2、Atlassian、Radix 的官方颜色与角色，支持浅／深主题切换；透明色保留 alpha，特殊 token 的含义在色卡中注明。来源、版本与历史设计判断见 [调研记录](../../.agents/project-memory/36.md)。

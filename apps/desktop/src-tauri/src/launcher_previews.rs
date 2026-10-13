@@ -31,8 +31,8 @@ use windows::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateIcon, CreateWindowExW, DefWindowProcW,
                 DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HICON,
-                ICON_BIG, ICON_SMALL, RegisterClassW, RegisterWindowMessageW, SC_CLOSE,
-                SendMessageW, SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+                ICON_BIG, ICON_SMALL, IsWindowVisible, RegisterClassW, RegisterWindowMessageW,
+                SC_CLOSE, SendMessageW, SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCCREATE,
                 WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW, WS_POPUP,
@@ -148,14 +148,28 @@ struct Group {
 }
 
 impl Group {
+    fn can_register(&self) -> bool {
+        // SAFETY: a live group owns its parent until WM_NCDESTROY; a hidden
+        // launcher has no taskbar button even if an old notification is queued.
+        self.alive.load(Ordering::Acquire) && unsafe { IsWindowVisible(self.parent).as_bool() }
+    }
+
     fn register(&self) -> Result<()> {
         for (index, proxy) in self.proxies.iter().enumerate() {
-            if !self.alive.load(Ordering::Acquire) {
+            if !self.can_register() {
                 return Ok(());
             }
             // SAFETY: both HWNDs belong to this UI thread. Replay on every
             // TaskbarButtonCreated, including a newly started Explorer.
             unsafe {
+                // Hiding the launcher removes its button, but the tab relation
+                // can survive. RegisterTab rejects that duplicate with E_FAIL.
+                // Remove the old relation before binding to the current button;
+                // a restarted Explorer may already have forgotten it.
+                let _ = self.taskbar.UnregisterTab(proxy.hwnd.get());
+                if !self.can_register() {
+                    return Ok(());
+                }
                 self.taskbar
                     .RegisterTab(proxy.hwnd.get(), self.parent)
                     .map_err(|error| {
@@ -168,7 +182,7 @@ impl Group {
                             ),
                         )
                     })?;
-                if !self.alive.load(Ordering::Acquire) {
+                if !self.can_register() {
                     return Ok(());
                 }
                 self.taskbar
@@ -185,7 +199,9 @@ impl Group {
                     })?;
             }
         }
-        eprintln!("Launcher taskbar previews ready: {}", self.proxies.len());
+        if self.can_register() {
+            eprintln!("Launcher taskbar previews ready: {}", self.proxies.len());
+        }
         Ok(())
     }
 

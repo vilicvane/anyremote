@@ -18,6 +18,14 @@ export class DesktopGateway implements ClientGateway {
     await invoke('show_library');
   }
 
+  async dismissLauncher() {
+    await invoke('dismiss_launcher');
+  }
+
+  async subscribeLauncherActivation(listener: () => void) {
+    return listen('launcher-activated', listener);
+  }
+
   async subscribe(listener: (snapshot: DirectorySnapshot) => void) {
     return listen<unknown>('directory-changed', (event) => {
       const result = snapshotSchema.safeParse(event.payload);

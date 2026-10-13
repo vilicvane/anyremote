@@ -258,24 +258,11 @@ pub async fn set_window_progress(
 #[tauri::command]
 pub async fn show_library(app: AppHandle, host: tauri::State<'_, Host>) -> Result<(), String> {
     let _operation = host.operations.lock().await;
-    let window = match app.get_webview_window("main") {
-        Some(window) => {
-            window.unminimize().map_err(|error| error.to_string())?;
-            return window.set_focus().map_err(|error| error.to_string());
-        }
-        None => WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
-            .title("AnyRemote")
-            .inner_size(820.0, 680.0)
-            .min_inner_size(540.0, 480.0)
-            .visible(false)
-            .build()
-            .map_err(|error| error.to_string())?,
-    };
-    if let Err(error) = crate::shell::prepare(&window, None, None, None).await {
-        let _ = window.destroy();
-        return Err(error);
-    }
-    window.show().map_err(|error| error.to_string())?;
-    window.unminimize().map_err(|error| error.to_string())?;
-    window.set_focus().map_err(|error| error.to_string())
+    crate::launcher::show(&app)
+}
+
+#[tauri::command]
+pub fn dismiss_launcher(view: WebviewWindow) -> Result<(), String> {
+    authorize(&view, None)?;
+    view.hide().map_err(|error| error.to_string())
 }

@@ -12,4 +12,8 @@ export interface ClientGateway {
   controlMedia(sessionId: string, action: MediaAction): Promise<void>;
   setProgress(windowId: string, progress: Progress): Promise<void>;
   showLibrary(): Promise<void>;
+  /** Dismiss the launcher without closing mappings or ending the session. */
+  dismissLauncher(): Promise<void>;
+  /** A native shortcut or entry point requested a fresh launcher interaction. */
+  subscribeLauncherActivation(listener: () => void): Promise<() => void>;
 }

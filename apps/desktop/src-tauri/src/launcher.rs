@@ -1,0 +1,168 @@
+//! The launcher stays resident; dismissing it never closes mapped windows.
+use tauri::{
+    AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    window::Color,
+};
+
+#[cfg(windows)]
+#[path = "launcher_hotkey.rs"]
+mod hotkey;
+
+#[cfg(windows)]
+pub struct Shortcut(std::sync::Mutex<Option<hotkey::Shortcut>>);
+
+pub fn initialize(
+    app: &AppHandle,
+    window: &WebviewWindow,
+) -> Result<(), Box<dyn std::error::Error>> {
+    update_background(window, window.theme()?);
+    #[cfg(windows)]
+    round_native_corners(window)?;
+    let owned = window.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if let Err(error) = owned.hide() {
+                eprintln!("Cannot dismiss launcher: {error}");
+            }
+        }
+        WindowEvent::Focused(false) => {
+            if let Err(error) = dismiss_if_inactive(&owned) {
+                eprintln!("Cannot dismiss inactive launcher: {error}");
+            }
+        }
+        WindowEvent::ThemeChanged(theme) => update_background(&owned, *theme),
+        _ => {}
+    });
+
+    let open = MenuItem::with_id(app, "open-launcher", "打开 AnyRemote", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 AnyRemote", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    TrayIconBuilder::with_id("anyremote")
+        .icon(crate::icons::application("anyremote"))
+        .tooltip("AnyRemote")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open-launcher" => show_or_report(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                show_or_report(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    #[cfg(windows)]
+    {
+        let shortcut = match hotkey::Shortcut::start(app.clone()) {
+            Ok(shortcut) => Some(shortcut),
+            Err(error) => {
+                eprintln!("Launcher remains available without Win+R: {error}");
+                report_shortcut_unavailable(app);
+                None
+            }
+        };
+        app.manage(Shortcut(std::sync::Mutex::new(shortcut)));
+    }
+
+    Ok(())
+}
+
+fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
+    // WebView focus events can be queued behind a native activation (for
+    // example the single-instance WM_COPYDATA callback). Do not hide a window
+    // that has already regained foreground by the time its old event arrives.
+    #[cfg(windows)]
+    let focused = {
+        let hwnd = window.hwnd()?;
+        // SAFETY: GetForegroundWindow only reads the current desktop's HWND.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+    };
+    #[cfg(not(windows))]
+    let focused = window.is_focused()?;
+    if !focused {
+        window.hide()?;
+    }
+    Ok(())
+}
+
+fn update_background(window: &WebviewWindow, theme: Theme) {
+    let color = match theme {
+        Theme::Dark => Color(38, 38, 38, 255),
+        _ => Color(255, 255, 255, 255),
+    };
+    if let Err(error) = window.set_background_color(Some(color)) {
+        eprintln!("Cannot update launcher background: {error}");
+    }
+}
+
+#[cfg(windows)]
+fn round_native_corners(window: &WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+
+    let hwnd = window.hwnd()?;
+    // SAFETY: the setup callback owns this live window on the UI thread and
+    // supplies a correctly sized DWM_WINDOW_CORNER_PREFERENCE value.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&DWMWCP_ROUND as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of_val(&DWMWCP_ROUND) as u32,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn report_shortcut_unavailable(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("anyremote")
+        && let Err(error) = tray.set_tooltip(Some("AnyRemote · Win+R 不可用"))
+    {
+        eprintln!("Cannot report unavailable launcher shortcut: {error}");
+    }
+}
+
+pub fn show(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
+    window.unminimize().map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    window
+        .emit("launcher-activated", ())
+        .map_err(|error| error.to_string())
+}
+
+pub fn show_or_report(app: &AppHandle) {
+    if let Err(error) = show(app) {
+        eprintln!("Cannot activate launcher: {error}");
+    }
+}
+
+pub fn shutdown(app: &AppHandle) {
+    #[cfg(windows)]
+    if let Some(shortcut) = app.try_state::<Shortcut>() {
+        // Drop joins only the independent message thread. The hook never waits
+        // for this UI thread, so shutdown cannot deadlock behind an activation.
+        if let Ok(mut guard) = shortcut.0.lock() {
+            guard.take();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}

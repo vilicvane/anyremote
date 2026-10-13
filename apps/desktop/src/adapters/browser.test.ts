@@ -2,6 +2,30 @@ import { describe, expect, it } from 'vitest';
 import { BrowserGateway } from './browser';
 
 describe('demo interaction contract', () => {
+  it('dismisses only the launcher and preserves a newly opened mapping route', async () => {
+    const gateway = new BrowserGateway();
+    await gateway.dismissLauncher();
+    expect(location.hash).toBe('#launcher-closed');
+    await gateway.showLibrary();
+    expect(location.hash).toBe('');
+    await gateway.openWindow('code-main');
+    await gateway.dismissLauncher();
+    expect(location.hash).toBe('#window/code-main');
+  });
+
+  it('notifies launcher activation until the listener is disposed', async () => {
+    const gateway = new BrowserGateway();
+    let activations = 0;
+    const unsubscribe = await gateway.subscribeLauncherActivation(() => {
+      activations += 1;
+    });
+    await gateway.showLibrary();
+    expect(activations).toBe(1);
+    unsubscribe();
+    await gateway.showLibrary();
+    expect(activations).toBe(1);
+  });
+
   it('reuses a mapping and preserves document selection when refocused', async () => {
     const gateway = new BrowserGateway();
     await gateway.openWindow('code-main', 'workspace-tsx');

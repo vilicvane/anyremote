@@ -1,0 +1,515 @@
+.launcher {
+  color-scheme: light dark;
+  --launcher-surface: light-dark(#ffffff, #262626);
+  --launcher-panel-surface: light-dark(#ffffff, #393939);
+  --launcher-footer: light-dark(#f4f4f4, #161616);
+  --launcher-text: light-dark(#161616, #f4f4f4);
+  --launcher-muted: light-dark(#525252, #c6c6c6);
+  --launcher-line: light-dark(#e0e0e0, #525252);
+  --launcher-selected: light-dark(#e0e0e0, #393939);
+  --launcher-panel-selected: light-dark(#e0e0e0, #525252);
+  --launcher-hover: light-dark(#f4f4f4, #333333);
+  --launcher-accent: light-dark(#0f62fe, #4589ff);
+  --launcher-danger: light-dark(#a2191f, #ffb3b8);
+  --launcher-shadow: light-dark(#00000021, #00000066);
+  --accent: var(--launcher-accent);
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 300px;
+  overflow: hidden;
+  border: 1px solid var(--launcher-line);
+  border-radius: 15px;
+  background: var(--launcher-surface);
+  color: var(--launcher-text);
+  font:
+    14px/1.45 system-ui,
+    sans-serif;
+}
+
+.launcher :where(button, input) {
+  color: inherit;
+  font: inherit;
+}
+
+.launcher svg {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.7;
+}
+
+.launcher-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.launcher-searchbar {
+  display: flex;
+  flex: 0 0 64px;
+  align-items: center;
+  gap: 13px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--launcher-line);
+}
+
+.launcher-searchbar > svg {
+  width: 20px;
+  height: 20px;
+  color: var(--launcher-muted);
+}
+
+.launcher input {
+  min-width: 0;
+  width: 100%;
+  height: 40px;
+  padding: 5px 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  font-size: 16px;
+}
+
+.launcher input::placeholder {
+  color: var(--launcher-muted);
+  opacity: 0.85;
+}
+
+.launcher input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.launcher-clear {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--launcher-muted);
+}
+
+.launcher-clear:hover {
+  background: var(--launcher-hover);
+}
+
+.launcher-section-label {
+  display: flex;
+  justify-content: space-between;
+  flex: 0 0 auto;
+  padding: 13px 20px 7px;
+  color: var(--launcher-muted);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+}
+
+.launcher-results {
+  flex: 1;
+  min-height: 0;
+  padding: 0 8px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--launcher-line) transparent;
+}
+
+.launcher-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 58px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  text-align: left;
+}
+
+.launcher-row:hover {
+  background: var(--launcher-hover);
+}
+
+.launcher-row[aria-selected='true'] {
+  background: var(--launcher-selected);
+}
+
+.launcher-row[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: progress;
+}
+
+.launcher .app-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+}
+
+.launcher-copy {
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+
+.launcher-title {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.launcher-meta {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin-top: 2px;
+  color: var(--launcher-muted);
+  font-size: 12px;
+}
+
+.launcher-meta-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.launcher-progress {
+  flex: 0 0 46px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--launcher-line);
+}
+
+.launcher-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--launcher-accent);
+}
+
+.launcher-progress[data-state='paused'] > span {
+  background: light-dark(#8a3800, #ffb784);
+}
+
+.launcher-progress[data-state='error'] > span {
+  background: var(--launcher-danger);
+}
+
+.launcher-progress[data-state='indeterminate'] > span {
+  animation: launcher-progress 1.2s ease-in-out infinite alternate;
+}
+
+.launcher-accessory {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 9px;
+  color: var(--launcher-muted);
+  font-size: 11px;
+}
+
+.launcher-accessory svg {
+  width: 15px;
+  height: 15px;
+}
+
+.launcher-footer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 46px;
+  padding: 6px 12px 6px 20px;
+  border-top: 1px solid var(--launcher-line);
+  background: var(--launcher-footer);
+}
+
+.launcher-brand,
+.launcher-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.launcher-brand {
+  color: var(--launcher-muted);
+  font-size: 12px;
+  letter-spacing: -0.15px;
+}
+
+.launcher-brand svg {
+  width: 17px;
+  height: 17px;
+  color: var(--launcher-accent);
+}
+
+.launcher-footer-button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 30px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.launcher-footer-button:hover,
+.launcher-footer-button[aria-expanded='true'] {
+  background: var(--launcher-selected);
+}
+
+.launcher-footer-button:disabled:hover {
+  background: none;
+}
+
+.launcher-primary:not(:disabled) {
+  background: #0f62fe;
+  color: #ffffff;
+}
+
+.launcher-primary:not(:disabled):hover {
+  background: #0353e9;
+}
+
+.launcher-primary:not(:disabled) kbd {
+  border-color: #ffffff4d;
+}
+
+.launcher-more[aria-expanded='true'] {
+  color: var(--launcher-accent);
+}
+
+.launcher-divider {
+  height: 15px;
+  width: 1px;
+  background: var(--launcher-line);
+}
+
+.launcher-keys {
+  display: inline-flex;
+  gap: 3px;
+  color: var(--launcher-muted);
+}
+
+.launcher kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 4px;
+  border: 1px solid var(--launcher-line);
+  border-radius: 4px;
+  font:
+    10px/1 system-ui,
+    sans-serif;
+}
+
+.launcher-panel {
+  --launcher-selected: var(--launcher-panel-selected);
+  position: absolute;
+  z-index: 2;
+  right: 8px;
+  bottom: 52px;
+  display: flex;
+  flex-direction: column;
+  width: 328px;
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 64px);
+  border: 1px solid var(--launcher-line);
+  border-radius: 11px;
+  background: var(--launcher-panel-surface);
+  box-shadow:
+    0 12px 34px var(--launcher-shadow),
+    0 2px 8px var(--launcher-shadow);
+  transform-origin: bottom right;
+  animation: launcher-enter 120ms ease-out;
+}
+
+.launcher-panel-identity {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 9px;
+  padding: 13px 14px 10px;
+}
+
+.launcher-panel-identity .app-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+.launcher-panel-identity .launcher-title {
+  font-size: 12px;
+}
+
+.launcher-panel-identity .launcher-meta {
+  font-size: 11px;
+}
+
+.launcher-panel-search {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 8px;
+  padding: 0 9px;
+  border: 1px solid var(--launcher-line);
+  border-radius: 6px;
+  color: var(--launcher-muted);
+}
+
+.launcher-panel-search svg {
+  width: 15px;
+  height: 15px;
+}
+
+.launcher-panel-search input {
+  height: 32px;
+  font-size: 13px;
+  color: var(--launcher-text);
+}
+
+.launcher-action-list {
+  min-height: 0;
+  max-height: 258px;
+  padding: 0 6px 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--launcher-line) transparent;
+}
+
+.launcher-action {
+  min-height: 36px;
+  gap: 9px;
+  padding: 8px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+.launcher-action > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--launcher-muted);
+}
+
+.launcher-action .launcher-meta {
+  font-size: 11px;
+}
+
+.launcher-action-group {
+  margin: 6px 8px 3px;
+  padding-top: 7px;
+  border-top: 1px solid var(--launcher-line);
+  color: var(--launcher-muted);
+  font-size: 11px;
+}
+
+.launcher-action[data-action='close'] {
+  color: var(--launcher-danger);
+}
+
+.launcher-empty {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  min-height: 220px;
+  color: var(--launcher-muted);
+  font-size: 13px;
+}
+
+.launcher-empty svg {
+  width: 25px;
+  height: 25px;
+  opacity: 0.7;
+}
+
+.launcher-action-list .launcher-empty {
+  min-height: 100px;
+}
+
+.launcher-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@keyframes launcher-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes launcher-progress {
+  to {
+    transform: translateX(150%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .launcher-panel,
+  .launcher-progress[data-state='indeterminate'] > span {
+    animation: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .launcher-searchbar {
+    gap: 10px;
+    padding: 0 15px;
+  }
+  .launcher-row {
+    padding-left: 9px;
+    padding-right: 9px;
+    gap: 10px;
+  }
+  .launcher-footer {
+    padding-left: 13px;
+  }
+  .launcher-brand span {
+    display: none;
+  }
+  .launcher-accessory {
+    gap: 4px;
+  }
+}
+
+@media (pointer: coarse) {
+  .launcher-footer-button,
+  .launcher-action {
+    min-height: 44px;
+  }
+  .launcher-panel {
+    bottom: 65px;
+    max-height: calc(100% - 77px);
+  }
+  .launcher-panel-search input {
+    height: 40px;
+    font-size: 16px;
+  }
+  .launcher-clear {
+    width: 44px;
+    height: 44px;
+  }
+}

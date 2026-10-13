@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './app';
@@ -8,137 +8,93 @@ import { DirectoryStore } from './state/directory';
 async function setup() {
   const gateway = new BrowserGateway();
   render(<App store={new DirectoryStore(gateway)} />);
-  await screen.findByRole('heading', { name: '可用窗口' });
-  return { gateway, user: userEvent.setup() };
+  const query = await screen.findByRole('combobox', { name: '搜索窗口或应用' });
+  return { gateway, query, user: userEvent.setup() };
 }
 
-describe('workspace acceptance', () => {
-  it('lists available windows and opens the selected application', async () => {
-    const { user, gateway } = await setup();
-    expect(screen.getAllByRole('article')).toHaveLength(6);
-    await user.click(
-      screen.getByRole('button', { name: '映射 anyremote / main' }),
-    );
+describe('launcher integration', () => {
+  it('opens the selected application through the gateway', async () => {
+    const { user, gateway, query } = await setup();
+    expect(screen.getAllByRole('option')).toHaveLength(6);
+    await user.type(query, 'terminal');
+    await user.keyboard('{Enter}');
     await screen.findByRole('heading', { name: 'anyremote / main' });
     expect((await gateway.snapshot()).mappings).toEqual([
       { windowId: 'terminal-main', documentId: null },
     ]);
+    expect(location.hash).toBe('#window/terminal-main');
   });
-  it('opens a recent document from its window menu and closes the local mapping', async () => {
-    const { user, gateway } = await setup();
-    await user.click(
-      screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
-    );
-    const panel = await screen.findByRole('region', { name: /的窗口操作/ });
-    expect(
-      within(panel).queryByRole('button', { name: /映射到本地|聚焦本地窗口/ }),
-    ).not.toBeInTheDocument();
-    await user.click(
-      within(panel).getByRole('button', { name: /workspace.tsx/ }),
-    );
+
+  it('opens a recent document and returns after closing its local mapping', async () => {
+    const { user, gateway, query } = await setup();
+    await user.type(query, 'code');
+    await user.keyboard('{Control>}k{/Control}');
+    await user.type(screen.getAllByRole('combobox').at(-1)!, 'workspace.tsx');
+    await user.keyboard('{Enter}');
     await screen.findByRole('heading', { name: 'workspace.tsx' });
     expect((await gateway.snapshot()).mappings[0]?.documentId).toBe(
       'workspace-tsx',
     );
     await user.click(screen.getByRole('button', { name: '关闭本地映射' }));
-    await screen.findByRole('heading', { name: '可用窗口' });
+    await screen.findByRole('combobox', { name: '搜索窗口或应用' });
     expect((await gateway.snapshot()).mappings).toHaveLength(0);
   });
-  it('preserves media intent when returning through the launcher', async () => {
-    const { user } = await setup();
-    await user.click(screen.getByRole('button', { name: '播放' }));
-    await user.click(screen.getByRole('button', { name: '映射 专注，此刻' }));
-    await screen.findByRole('heading', { name: '专注，此刻' });
-    expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '下一曲' }));
-    await user.click(screen.getByRole('button', { name: '返回窗口列表' }));
-    expect(screen.getByRole('button', { name: '暂停' })).toBeInTheDocument();
-    await waitFor(() =>
-      expect(screen.getByText('Between the lines')).toBeInTheDocument(),
-    );
-  });
-  it('restores keyboard focus after dismissing the window menu', async () => {
-    const { user } = await setup();
-    const trigger = screen.getByRole('button', {
-      name: 'Visual Studio Code 的窗口菜单',
-    });
-    trigger.focus();
+
+  it('keeps failed commands visible and allows retry', async () => {
+    const { user, gateway, query } = await setup();
+    const open = vi
+      .spyOn(gateway, 'openWindow')
+      .mockRejectedValueOnce(new Error('远端窗口暂时无法打开'));
+    await user.type(query, 'terminal');
     await user.keyboard('{Enter}');
-    await screen.findByRole('region', { name: /的窗口操作/ });
-    await user.keyboard('{Escape}');
-    await waitFor(() =>
-      expect(
-        screen.queryByRole('region', { name: /的窗口操作/ }),
-      ).not.toBeInTheDocument(),
-    );
-    expect(trigger).toHaveFocus();
-  });
-  it('dismisses the panel and opens another window with a single click', async () => {
-    const { user, gateway } = await setup();
-    await user.click(
-      screen.getByRole('button', { name: 'Visual Studio Code 的窗口菜单' }),
-    );
-    await screen.findByRole('region', { name: /的窗口操作/ });
-    await user.click(
-      screen.getByRole('button', { name: '映射 anyremote / main' }),
-    );
-    await screen.findByRole('heading', { name: 'anyremote / main' });
-    expect(
-      screen.queryByRole('region', { name: /的窗口操作/ }),
-    ).not.toBeInTheDocument();
-    expect((await gateway.snapshot()).mappings).toEqual([
-      { windowId: 'terminal-main', documentId: null },
-    ]);
-  });
-  it('keeps focus on the source while a command is pending or fails', async () => {
-    const { user, gateway } = await setup();
-    let rejectCommand!: (reason: Error) => void;
-    vi.spyOn(gateway, 'openWindow').mockReturnValue(
-      new Promise<void>((_, reject) => {
-        rejectCommand = reject;
-      }),
-    );
-    const trigger = screen.getByRole('button', {
-      name: 'Visual Studio Code 的窗口菜单',
-    });
-    const card = trigger.closest('article');
-    await user.click(trigger);
-    await user.click(
-      within(
-        await screen.findByRole('region', { name: /的窗口操作/ }),
-      ).getByRole('button', {
-        name: /workspace.tsx/,
-      }),
-    );
-    await waitFor(() => expect(card).toHaveFocus());
-    expect(
-      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
-    ).toBeDisabled();
-    await act(async () => rejectCommand(new Error('远端窗口暂时无法打开')));
     expect(await screen.findByRole('alert')).toHaveTextContent(
       '远端窗口暂时无法打开',
     );
-    expect(card).toHaveFocus();
-    expect(
-      screen.getByRole('button', { name: '映射 AnyRemote · 客户端' }),
-    ).toBeEnabled();
+    expect(query).toHaveValue('terminal');
+    expect(location.hash).toBe('');
+    await user.keyboard('{Enter}');
+    await screen.findByRole('heading', { name: 'anyremote / main' });
+    expect(open).toHaveBeenCalledTimes(2);
   });
-  it('restores card focus when its last menu action disappears', async () => {
-    const { user, gateway } = await setup();
-    await user.click(screen.getByRole('button', { name: '映射 专注，此刻' }));
+
+  it('dismisses with Escape and reopens a focused launcher', async () => {
+    const { user, query } = await setup();
+    expect(query).toHaveFocus();
+    await user.keyboard('{Escape}');
     await user.click(
-      await screen.findByRole('button', { name: '返回窗口列表' }),
+      await screen.findByRole('button', { name: '打开 AnyRemote' }),
     );
-    const trigger = screen.getByRole('button', { name: '音乐 的窗口菜单' });
-    const card = trigger.closest('article');
-    await user.click(trigger);
-    await screen.findByRole('region', { name: /的窗口操作/ });
-    await act(async () => gateway.closeWindow('music-main'));
     await waitFor(() =>
       expect(
-        screen.queryByRole('region', { name: /的窗口操作/ }),
-      ).not.toBeInTheDocument(),
+        screen.getByRole('combobox', { name: '搜索窗口或应用' }),
+      ).toHaveFocus(),
     );
-    await waitFor(() => expect(card).toHaveFocus());
+  });
+
+  it('resets the launcher when its host requests activation', async () => {
+    const { user, gateway, query } = await setup();
+    await user.type(query, 'code');
+    await user.keyboard('{Control>}k{/Control}');
+    await act(() => gateway.showLibrary());
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    expect(query).toHaveValue('');
+    expect(query).toHaveFocus();
+  });
+
+  it('disposes a host subscription that resolves after the app unmounts', async () => {
+    const gateway = new BrowserGateway();
+    const stop = vi.fn();
+    let finish!: (unsubscribe: () => void) => void;
+    vi.spyOn(gateway, 'subscribeLauncherActivation').mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const view = render(<App store={new DirectoryStore(gateway)} />);
+    view.unmount();
+    await act(async () => finish(stop));
+    expect(stop).toHaveBeenCalledOnce();
   });
 });

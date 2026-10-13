@@ -165,6 +165,9 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     };
     let proxies: Vec<_> = group.proxies.iter().map(|proxy| proxy.hwnd.get()).collect();
     assert_eq!(proxies.len(), 2);
+    // A late TaskbarButtonCreated after dismissal must not call Shell APIs
+    // against the hidden parent's absent button or retire any proxy.
+    group.register().unwrap();
 
     // SAFETY: these are live, same-thread HWNDs. Directly exercising their
     // message handlers does not show them or register any tab with Explorer.

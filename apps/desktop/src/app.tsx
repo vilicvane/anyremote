@@ -9,7 +9,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { windowEntries } from './domain/model';
 import { type DirectoryStore, errorMessage } from './state/directory';
-import { Workspace } from './ui/workspace';
+import { Launcher } from './ui/launcher';
 import { MappedWindow } from './ui/mapped-window';
 import { Brand } from './ui/primitives';
 import type { RunAction } from './ui/window-card';
@@ -30,7 +30,37 @@ export function App({ store }: { store: DirectoryStore }) {
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(
     null,
   );
+  const [activationCounter, setActivationCounter] = useState(0);
   useEffect(() => store.connect(), [store]);
+
+  useEffect(() => {
+    if (mappedId) return;
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void store.gateway
+      .subscribeLauncherActivation(() => {
+        if (!disposed) {
+          setNotice(null);
+          setActivationCounter((counter) => counter + 1);
+        }
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unsubscribe = stop;
+      })
+      .catch((error: unknown) => {
+        if (!disposed) setNotice({ text: errorMessage(error), error: true });
+      });
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [store, mappedId]);
+
+  const dismissLauncher = useCallback(
+    () => store.gateway.dismissLauncher(),
+    [store],
+  );
 
   const run: RunAction = useCallback((key, action, success) => {
     if (pendingRef.current.has(key)) return;
@@ -83,12 +113,28 @@ export function App({ store }: { store: DirectoryStore }) {
             </div>
           )
         ) : (
-          <Workspace
-            snapshot={state.snapshot}
-            gateway={store.gateway}
-            run={run}
-            pending={pending}
-          />
+          <div className={`launcher-host ${store.gateway.environment}`}>
+            {store.gateway.environment === 'browser' &&
+            route === '#launcher-closed' ? (
+              <button
+                className="button primary"
+                onClick={() =>
+                  run('library', () => store.gateway.showLibrary())
+                }
+              >
+                打开 AnyRemote
+              </button>
+            ) : (
+              <Launcher
+                snapshot={state.snapshot}
+                gateway={store.gateway}
+                run={run}
+                pending={pending}
+                onDismiss={dismissLauncher}
+                activationCounter={activationCounter}
+              />
+            )}
+          </div>
         )
       ) : (
         <div className="boot-state">
