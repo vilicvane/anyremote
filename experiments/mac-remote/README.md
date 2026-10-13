@@ -120,3 +120,18 @@ Interpretation limits:
   virtual displays, IMK, audio, codecs, QUIC or full remote desktop integration.
 
 Capability sources and research priorities: [macOS capability study](../../docs/mac-remote-capabilities.md).
+
+Separate second-stage tools preserve the authorized capture/input probe binary:
+
+- [Session observer](session/README.md): public session/display observations and
+  one explicitly requested private switch to the login window.
+- [Virtual display](virtual-display/README.md): one bounded private display,
+  runtime ABI checks, and cleanup verification.
+- [Fixture move sender](fixture-command/README.md): explicit relocation of the
+  fixture's own Canvas to a non-main display, with fixture-owned restoration.
+
+Device results: [capture and input](../../docs/mac-remote-prestudy.md),
+[lock, sleep, and session return](../../docs/mac-remote-session-prestudy.md), and
+[virtual display lifecycle](../../docs/mac-remote-virtual-display-prestudy.md).
+These experiments do not implement product control arbitration, adaptive capture
+geometry, or a remote client transport.

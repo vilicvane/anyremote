@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 
 struct Options {
@@ -256,6 +257,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var animationDeadline: TimeInterval = 0
     private var nextTextWindow = 1
     private var coverState: (textWindow: NSWindow, canvasWindow: NSWindow, previousFrame: NSRect)?
+    private var displayMoveState: (window: NSWindow, previousFrame: NSRect,
+                                   previousDisplayID: CGDirectDisplayID, targetDisplayID: CGDirectDisplayID)?
+    private var displayRestoreTimer: Timer?
 
     init(options: Options, eventLog: EventLog) {
         self.options = options
@@ -269,6 +273,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleCommand(_:)), name: Self.commandNotification,
             object: String(ProcessInfo.processInfo.processIdentifier), suspensionBehavior: .deliverImmediately)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenParametersChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let textWindow = makeTextWindow()
         makeCanvasWindow()
         textWindow.makeKeyAndOrderFront(nil)
@@ -313,9 +320,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        restoreCanvasFrame(reason: "application_terminating")
         stopAnimation()
         exitTimer?.invalidate()
         DistributedNotificationCenter.default().removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
 
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -608,6 +617,15 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             coverCanvas()
         case "uncover":
             uncoverCanvas()
+        case "move-to-display":
+            moveCanvasToDisplay(notification.userInfo ?? [:], target: target)
+        case "restore-frame":
+            guard let window = canvas?.window, target === window, displayMoveState != nil else {
+                eventLog.emit("command_rejected", fields: ["action": action, "reason": "no active canvas display move"])
+                return
+            }
+
+            restoreCanvasFrame(reason: "restore_frame_command")
         case "open-window":
             makeTextWindow()
         case "quit":
@@ -618,6 +636,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     private func coverCanvas() {
+        guard displayMoveState == nil else {
+            eventLog.emit("command_rejected", fields: ["action": "cover", "reason": "canvas display move active"])
+            return
+        }
+
         guard coverState == nil else {
             eventLog.emit("command_rejected", fields: ["action": "cover", "reason": "cover already active"])
             return
@@ -660,6 +683,145 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             "canvas_window_number": state.canvasWindow.windowNumber,
             "text_frame_restored": state.textWindow.frame == state.previousFrame
         ])
+    }
+
+    private func displayID(for screen: NSScreen?) -> CGDirectDisplayID? {
+        (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    private func frameFields(_ frame: NSRect) -> [String: CGFloat] {
+        ["x": frame.minX, "y": frame.minY, "width": frame.width, "height": frame.height]
+    }
+
+    private func moveCanvasToDisplay(_ userInfo: [AnyHashable: Any], target: NSWindow?) {
+        func reject(_ reason: String) {
+            eventLog.emit("command_rejected", window: target,
+                          fields: ["action": "move-to-display", "reason": reason])
+        }
+
+        guard let window = canvas?.window, target === window else {
+            reject("only the fixture canvas can move to a display")
+            return
+        }
+
+        guard displayMoveState == nil, coverState == nil else {
+            reject("a canvas display move or cover is already active")
+            return
+        }
+
+        guard window.isVisible, !window.isMiniaturized, !NSApp.isHidden, window.attachedSheet == nil else {
+            reject("canvas must be visible, restored, and without a sheet")
+            return
+        }
+
+        guard let number = userInfo["display_id"] as? NSNumber else {
+            reject("display_id must be an explicit numeric CGDirectDisplayID")
+            return
+        }
+
+        let numericID = number.doubleValue
+        guard numericID.isFinite, numericID > 0, numericID <= Double(UInt32.max),
+              numericID.rounded(.towardZero) == numericID else {
+            reject("display_id must be a positive UInt32 integer")
+            return
+        }
+
+        let targetID = CGDirectDisplayID(numericID)
+        guard targetID != CGMainDisplayID(), CGDisplayIsOnline(targetID) != 0,
+              CGDisplayIsActive(targetID) != 0,
+              let targetScreen = NSScreen.screens.first(where: { displayID(for: $0) == targetID }) else {
+            reject("target display must be online, active, non-main, and present in NSScreen")
+            return
+        }
+
+        guard let previousID = displayID(for: window.screen), previousID != targetID else {
+            reject("canvas must currently belong to a different known display")
+            return
+        }
+
+        if let value = userInfo["duration"], !(value is NSNumber) {
+            reject("duration must be numeric")
+            return
+        }
+
+        let duration = (userInfo["duration"] as? NSNumber)?.doubleValue ?? 30
+        guard duration.isFinite, duration > 0, duration <= 60 else {
+            reject("duration must be in (0, 60]")
+            return
+        }
+
+        let previousFrame = window.frame
+        let bounds = targetScreen.visibleFrame
+        guard previousFrame.width <= bounds.width, previousFrame.height <= bounds.height else {
+            reject("target visible frame cannot contain the unchanged canvas size")
+            return
+        }
+
+        let requestedFrame = NSRect(x: bounds.midX - previousFrame.width / 2,
+                                    y: bounds.midY - previousFrame.height / 2,
+                                    width: previousFrame.width, height: previousFrame.height)
+        displayMoveState = (window, previousFrame, previousID, targetID)
+        let restoreDeadline = ProcessInfo.processInfo.systemUptime + duration
+        // The deadline only restores this experiment's window; it does not drive product input or capture.
+        displayRestoreTimer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
+            self?.restoreCanvasFrame(reason: "display_move_deadline")
+        }
+        RunLoop.main.add(displayRestoreTimer!, forMode: .common)
+        window.setFrame(requestedFrame, display: true, animate: false)
+        guard displayMoveState != nil else {
+            reject("display layout changed during the move; canvas restoration was triggered")
+            return
+        }
+
+        let actualID = displayID(for: window.screen)
+        let moved = actualID == targetID && bounds.contains(window.frame) && window.frame.size == previousFrame.size
+        eventLog.emit("canvas_moved_to_display", window: window, fields: [
+            "previous_display_id": previousID, "target_display_id": targetID,
+            "actual_display_id": actualID ?? 0, "main_display_id": CGMainDisplayID(),
+            "previous_frame": frameFields(previousFrame), "requested_frame": frameFields(requestedFrame),
+            "target_visible_frame": frameFields(bounds), "duration": duration,
+            "restore_deadline_uptime": restoreDeadline,
+            "requested_frame_matched": window.frame == requestedFrame, "move_verified": moved
+        ])
+
+        if !moved {
+            restoreCanvasFrame(reason: "move_verification_failed")
+        }
+    }
+
+    private func restoreCanvasFrame(reason: String) {
+        guard let state = displayMoveState else { return }
+        displayMoveState = nil
+        displayRestoreTimer?.invalidate()
+        displayRestoreTimer = nil
+        let screens = NSScreen.screens
+        let sourceScreen = screens.first { displayID(for: $0) == state.previousDisplayID }
+        let restoreScreen = sourceScreen ?? screens.first { displayID(for: $0) == CGMainDisplayID() } ?? screens.first
+        // Preserve the exact old frame when possible; constrain it if the original display's layout changed.
+        let restoreFrame = restoreScreen.map {
+            $0.visibleFrame.contains(state.previousFrame)
+                ? state.previousFrame : state.window.constrainFrameRect(state.previousFrame, to: $0)
+        } ?? state.previousFrame
+        state.window.setFrame(restoreFrame, display: true, animate: false)
+        eventLog.emit("canvas_frame_restored", window: state.window, fields: [
+            "reason": reason, "previous_display_id": state.previousDisplayID,
+            "target_display_id": state.targetDisplayID,
+            "actual_display_id": displayID(for: state.window.screen) ?? 0,
+            "source_display_present": sourceScreen != nil,
+            "previous_frame": frameFields(state.previousFrame), "requested_frame": frameFields(restoreFrame),
+            "exact_previous_frame_restored": state.window.frame == state.previousFrame,
+            "requested_frame_restored": state.window.frame == restoreFrame
+        ])
+    }
+
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        guard let state = displayMoveState else { return }
+        eventLog.emit("display_layout_changed", window: state.window, fields: [
+            "target_display_id": state.targetDisplayID,
+            "target_display_online": CGDisplayIsOnline(state.targetDisplayID) != 0,
+            "display_ids": NSScreen.screens.compactMap { displayID(for: $0) }
+        ])
+        restoreCanvasFrame(reason: "screen_parameters_changed")
     }
 
     @objc private func showPopup(_ sender: NSButton) {
@@ -738,6 +900,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func windowDidMiniaturize(_ notification: Notification) { logWindow("window_minimized", notification) }
     func windowDidDeminiaturize(_ notification: Notification) { logWindow("window_restored", notification) }
     func windowDidChangeBackingProperties(_ notification: Notification) { logWindow("window_backing_changed", notification) }
+    func windowDidChangeScreen(_ notification: Notification) {
+        let window = notification.object as? NSWindow
+        eventLog.emit("window_screen_changed", window: window,
+                      fields: ["display_id": displayID(for: window?.screen) ?? 0])
+    }
 
     func windowWillClose(_ notification: Notification) {
         logWindow("window_closed", notification)
@@ -748,6 +915,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
 
         if canvas?.window === window {
+            restoreCanvasFrame(reason: "canvas_closing")
             stopAnimation()
             canvas = nil
         }

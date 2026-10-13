@@ -31,8 +31,8 @@ cat > "$fixture_bundle/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc \
-    -swift-version 5 -O -framework AppKit \
+xcrun swiftc -target arm64-apple-macos14.0 \
+    -swift-version 5 -O -framework AppKit -framework CoreGraphics \
     "$fixture_source_dir/main.swift" \
     -o "$fixture_bundle/Contents/MacOS/MacFixture"
 
