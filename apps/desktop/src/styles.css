@@ -34,6 +34,9 @@
   width: 100%;
   max-width: 650px;
   height: 508px;
+  /* Native hosts own their window frame; only the browser draws a substitute. */
+  border: 1px solid var(--launcher-line);
+  border-radius: 15px;
   box-shadow: 0 18px 52px -14px light-dark(#00000021, #00000066);
 }
 * {
