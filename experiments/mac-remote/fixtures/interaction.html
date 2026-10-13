@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>AnyRemote Input Lab</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; color: #172233; background: #f0f4f8; font: 16px system-ui; }
+  main { max-width: 900px; margin: auto; }
+  h1 { margin: 0 0 8px; }
+  section { margin: 18px 0; padding: 18px; background: white; border: 1px solid #bbc9d8; border-radius: 10px; }
+  button, input, textarea { font: inherit; padding: 8px; }
+  button { margin-right: 12px; }
+  textarea { width: 100%; min-height: 90px; margin-top: 8px; }
+  #events { min-height: 150px; font: 12px ui-monospace, monospace; }
+  #drag-area { position: relative; height: 160px; background: #e4edf7; overflow: hidden; }
+  #drag { position: absolute; left: 18px; top: 24px; padding: 16px; background: #245fa6; color: white; touch-action: none; user-select: none; }
+  #scroll { height: 140px; overflow: auto; border: 1px solid #a8bacd; }
+  #scroll-content { height: 800px; padding: 18px; background: linear-gradient(#e2f2e8, #f6dfbf); }
+  .spacer { height: 600px; }
+  output { display: inline-block; font-weight: 600; }
+</style>
+<main>
+  <h1>AnyRemote Input Lab</h1>
+  <p>Dedicated Safari test page. Use test text only.</p>
+  <section>
+    <button id="click">Click target</button><output id="click-count">Clicks: 0</output>
+    <button id="dialog">Open native alert</button>
+    <button id="clear">Clear event log</button>
+  </section>
+  <section>
+    <label for="text">Text / selection / Chinese input</label>
+    <textarea id="text" spellcheck="false" placeholder="Type or send a text commit here"></textarea>
+    <output id="text-state">Length: 0; selection: 0..0</output>
+  </section>
+  <section>
+    <div id="drag-area"><div id="drag">Drag target</div></div>
+    <output id="drag-state">Drag: 18,24; releases: 0</output>
+  </section>
+  <section>
+    <div id="scroll"><div id="scroll-content">Scroll target<br>Top marker<div style="height:650px"></div>Bottom marker</div></div>
+    <output id="scroll-state">Scroll: 0</output>
+  </section>
+  <section><label for="events">Observed browser events</label><textarea id="events" readonly></textarea></section>
+  <div class="spacer"></div><p>Page bottom marker</p>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  let sequence = 0;
+  const history = [];
+  function record(type, fields = {}) {
+    history.push(JSON.stringify({ sequence: ++sequence, type, ...fields }));
+    if (history.length > 40) history.shift();
+    byId('events').value = history.join('\n');
+    byId('events').scrollTop = byId('events').scrollHeight;
+  }
+  let clicks = 0;
+  byId('click').onclick = () => { byId('click-count').textContent = `Clicks: ${++clicks}`; record('click', { clicks }); };
+  byId('dialog').onclick = () => { record('alert_open'); alert('AnyRemote test alert'); record('alert_closed'); };
+  byId('clear').onclick = () => { history.length = 0; byId('events').value = ''; };
+  const text = byId('text');
+  function textState() { byId('text-state').textContent = `Length: ${text.value.length}; selection: ${text.selectionStart}..${text.selectionEnd}`; }
+  for (const type of ['keydown', 'keyup', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'select']) {
+    text.addEventListener(type, event => {
+      record(type, { key: event.key, code: event.code, data: event.data, inputType: event.inputType,
+        isComposing: event.isComposing, meta: event.metaKey, control: event.ctrlKey, shift: event.shiftKey,
+        length: text.value.length, selection: [text.selectionStart, text.selectionEnd] });
+      textState();
+    });
+  }
+  let dragging = null;
+  let releases = 0;
+  byId('drag').addEventListener('pointerdown', event => {
+    dragging = { x: event.clientX - byId('drag').offsetLeft, y: event.clientY - byId('drag').offsetTop };
+    byId('drag').setPointerCapture(event.pointerId);
+    record('drag_down', { buttons: event.buttons });
+  });
+  byId('drag').addEventListener('pointermove', event => {
+    if (!dragging) return;
+    const x = Math.max(0, Math.min(650, event.clientX - dragging.x));
+    const y = Math.max(0, Math.min(95, event.clientY - dragging.y));
+    byId('drag').style.left = `${x}px`; byId('drag').style.top = `${y}px`;
+    byId('drag-state').textContent = `Drag: ${x},${y}; releases: ${releases}`;
+  });
+  byId('drag').addEventListener('pointerup', event => {
+    dragging = null; releases++;
+    byId('drag-state').textContent = `Drag: ${byId('drag').offsetLeft},${byId('drag').offsetTop}; releases: ${releases}`;
+    record('drag_up', { buttons: event.buttons, releases });
+  });
+  byId('scroll').addEventListener('scroll', () => {
+    byId('scroll-state').textContent = `Scroll: ${byId('scroll').scrollTop}`;
+  });
+  record('ready');
+</script>
+</html>

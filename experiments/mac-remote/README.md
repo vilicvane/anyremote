@@ -133,5 +133,12 @@ Separate second-stage tools preserve the authorized capture/input probe binary:
 Device results: [capture and input](../../docs/mac-remote-prestudy.md),
 [lock, sleep, and session return](../../docs/mac-remote-session-prestudy.md), and
 [virtual display lifecycle](../../docs/mac-remote-virtual-display-prestudy.md).
-These experiments do not implement product control arbitration, adaptive capture
-geometry, or a remote client transport.
+Those first- and second-stage tools do not implement product control arbitration,
+adaptive capture geometry, or a remote client transport.
+
+Third-stage experiments add a separate [native bridge](bridge/README.md) and
+[Rust QUIC link / Windows viewer](link/README.md). They test changing capture
+geometry, explicit control leases, and real TextEdit/Safari interaction without
+changing the previously authorized probe. See the [device evidence and remaining
+boundaries](../../docs/mac-remote-interaction-prestudy.md); this remains an isolated
+research client, not formal macOS product support.

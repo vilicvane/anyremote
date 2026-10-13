@@ -4,7 +4,7 @@
 
 本轮研究从任意客户端平台控制 Mac Remote 上的 APP 或桌面，允许技术限制下的本机／远端互斥控制，目标是两端切换时保留原会话和 APP 实例。本文只记载设备证据和实验状态；公开 API、私有接口及 Apple 自带产品的资料依据见 [技术路线与证据边界](mac-remote-capabilities.md)。资料中的能力不算本机已经通过的验收。
 
-后续设备实验另见 [锁屏、显示睡眠与会话切回](mac-remote-session-prestudy.md) 和 [虚拟显示器生命周期](mac-remote-virtual-display-prestudy.md)。本文保留首轮构建及测试状态，不将后续结果倒填为首轮验收。
+后续设备实验另见 [锁屏、显示睡眠与会话切回](mac-remote-session-prestudy.md)、[虚拟显示器生命周期](mac-remote-virtual-display-prestudy.md) 和 [跨机交互与控制权](mac-remote-interaction-prestudy.md)。本文保留首轮构建及测试状态，不将后续结果倒填为首轮验收。
 
 ## 设备与工具环境
 
