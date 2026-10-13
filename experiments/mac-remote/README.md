@@ -142,3 +142,8 @@ geometry, explicit control leases, and real TextEdit/Safari interaction without
 changing the previously authorized probe. See the [device evidence and remaining
 boundaries](../../docs/mac-remote-interaction-prestudy.md); this remains an isolated
 research client, not formal macOS product support.
+
+Fourth-stage experiments add an [InputMethodKit proxy](ime-proxy/README.md),
+[TIS source helper](ime-source/README.md), and the viewer's local Windows IME path.
+They test native marked text through QUIC with TextEdit and Safari. See the
+[IME evidence and candidate-anchor limitations](../../docs/mac-remote-ime-prestudy.md).

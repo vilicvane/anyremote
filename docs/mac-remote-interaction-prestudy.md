@@ -4,6 +4,8 @@
 
 本轮确认 Windows 客户端可经 QUIC 控制 Mac 上的 TextEdit 和 Safari，用户已验收点击与中文提交；原 APP 在本机切出、切回后保留，旧控制权被撤销。可行路径依赖前台会话输入和两端互斥；任意后台 APP 的独立输入、透明浮层的准确命中及产品视频性能仍未解决。
 
+后续的原生 IME marked text、候选定位和输入序列实验见[第四阶段报告](mac-remote-ime-prestudy.md)；下文保留本阶段提交文本路径的原始验收范围。
+
 ## 实验结构与复现入口
 
 - [原生桥](../experiments/mac-remote/bridge/README.md)：Swift/AppKit/ScreenCaptureKit，负责权限、捕获、坐标与输入。独立 bundle `dev.anyremote.research.MacBridge`，没有重建旧授权 Probe。

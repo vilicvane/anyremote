@@ -12,6 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "gui_ime.rs"]
+mod gui_ime;
+use gui_ime::{DeferredInput, LocalImeGate, OrderedInput, RemoteIme};
+
 pub fn run(address: SocketAddr, identity: PathBuf) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -197,6 +201,12 @@ struct Viewer {
     input_route: String,
     ctrl_to_command: bool,
     ime_active: bool,
+    ime_enabled: bool,
+    remote_ime: RemoteIme,
+    ordered_input: OrderedInput,
+    local_ime: LocalImeGate,
+    video_focused: bool,
+    candidate_positioned: bool,
     held_keys: BTreeSet<u16>,
     held_buttons: BTreeSet<u8>,
     images: ImageSession,
@@ -234,6 +244,12 @@ impl Viewer {
             input_route: "session".into(),
             ctrl_to_command: true,
             ime_active: false,
+            ime_enabled: false,
+            remote_ime: RemoteIme::default(),
+            ordered_input: OrderedInput::default(),
+            local_ime: LocalImeGate::default(),
+            video_focused: false,
+            candidate_positioned: false,
             held_keys: BTreeSet::new(),
             held_buttons: BTreeSet::new(),
             images: ImageSession::default(),
@@ -280,6 +296,7 @@ impl Viewer {
         self.connecting = None;
         self.client.take();
         self.clear_ownership();
+        self.remote_ime.disconnected();
         self.pending.clear();
         self.reset_images(None);
     }
@@ -300,7 +317,11 @@ impl Viewer {
         self.log.push_back(message);
     }
     fn clear_ownership(&mut self) {
+        // The host's native lifecycle barrier cancels the independent IMK
+        // session. Do not let a late IME ACK revive a revoked input lease.
+        self.abandon_ime("input ownership ended");
         self.owner.revoke();
+        self.ime_active = false;
         self.held_keys.clear();
         self.held_buttons.clear();
     }
@@ -336,6 +357,133 @@ impl Viewer {
             self.send(json!({"op":"release"}));
         }
         self.clear_ownership();
+    }
+
+    fn ime_target_pid(&self) -> Option<i64> {
+        self.images.target.as_ref().map(|target| target.pid)
+    }
+
+    fn pump_ime(&mut self) {
+        if self.client.is_some()
+            && let Some(request) = self.remote_ime.next_request(self.next_id)
+        {
+            self.send(request);
+        }
+    }
+
+    fn cancel_ime(&mut self) {
+        if !self.local_ime.input_blocked() {
+            self.local_ime.invalidate();
+        }
+        self.clear_ordered_input("video IME focus/geometry ended");
+        self.note_cancelled_commits("video IME focus/geometry ended");
+        self.remote_ime.cancel();
+        self.pump_ime();
+    }
+
+    fn note_cancelled_commits(&mut self, reason: &str) {
+        let count = self.remote_ime.unsent_commits();
+        if count > 0 {
+            self.note(format!("IME: {count} locally confirmed but unsent commit(s) cancelled: {reason}; no replay."));
+        }
+    }
+
+    fn abandon_ime(&mut self, reason: &str) {
+        self.local_ime.invalidate();
+        self.clear_ordered_input(reason);
+        self.note_cancelled_commits(reason);
+        self.remote_ime.forget_transactions();
+    }
+
+    fn clear_ordered_input(&mut self, reason: &str) {
+        let count = self.ordered_input.clear();
+        if count > 0 {
+            self.note(format!(
+                "IME: cancelled {count} queued input record(s): {reason}; no replay."
+            ));
+        }
+    }
+
+    fn native_keys_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|(operation, _, _)| operation == "key")
+    }
+
+    fn enqueue_input(&mut self, input: DeferredInput) {
+        if let Err(error) = self.ordered_input.push(input) {
+            self.ime_failed(error);
+        }
+    }
+
+    fn physical_input(&mut self, input: DeferredInput) {
+        if self.remote_ime.busy() || !self.ordered_input.is_empty() {
+            self.enqueue_input(input);
+        } else {
+            self.apply_input(input);
+        }
+    }
+
+    fn ime_events(&mut self, events: Vec<egui::ImeEvent>) {
+        if !self.ordered_input.is_empty() || self.native_keys_pending() {
+            self.enqueue_input(DeferredInput::Ime(events));
+        } else {
+            self.apply_input(DeferredInput::Ime(events));
+        }
+    }
+
+    fn apply_input(&mut self, input: DeferredInput) {
+        match input {
+            DeferredInput::Key {
+                code,
+                down,
+                repeat,
+                modifiers,
+            } => {
+                self.modifiers(modifiers);
+                self.key(code, down, repeat);
+            }
+            DeferredInput::Modifiers(modifiers) => self.modifiers(modifiers),
+            DeferredInput::Ime(events) => {
+                if let (Some(epoch), Some(pid)) = (self.owner.epoch, self.ime_target_pid())
+                    && let Err(error) = self.remote_ime.events(&events, epoch, pid)
+                {
+                    self.ime_failed(error);
+                }
+            }
+        }
+    }
+
+    fn drain_ordered_input(&mut self) {
+        // Keys queued after a previous Commit may have introduced modifiers.
+        // Release those before the next IME batch, then wait for their receipts.
+        if self.ordered_input.next_is_ime() {
+            let keys: Vec<_> = self.held_keys.iter().copied().collect();
+            for key in keys {
+                self.key(key, false, false);
+            }
+        }
+        while let Some(input) = self
+            .ordered_input
+            .pop_ready(self.remote_ime.busy(), self.native_keys_pending())
+        {
+            self.apply_input(input);
+            if self.ordered_input.next_is_ime() && !self.held_keys.is_empty() {
+                let keys: Vec<_> = self.held_keys.iter().copied().collect();
+                for key in keys {
+                    self.key(key, false, false);
+                }
+            }
+        }
+    }
+
+    fn ime_failed(&mut self, error: anyhow::Error) {
+        // A lost/rejected commit has no replay-safe interpretation. EOF asks
+        // the service to cancel its own marked text and the bridge to release.
+        self.disconnect();
+        self.ime_enabled = false;
+        self.status = format!("IME stopped; disconnected without replay: {error:#}");
+        self.note(self.status.clone());
     }
     fn key(&mut self, code: u16, down: bool, repeat: bool) {
         let Some(epoch) = self.owner.epoch else {
@@ -378,6 +526,7 @@ impl Viewer {
                     self.status = "Connected; select a target".into();
                     self.send(json!({"op":"list"}));
                     self.send(json!({"op":"status"}));
+                    self.send(json!({"op":"ime_status"}));
                 }
                 Err(error) => self.status = format!("Connect failed: {error:#}"),
             }
@@ -405,6 +554,7 @@ impl Viewer {
                 self.status = format!("Disconnected: {}", event["reason"]);
                 self.client.take();
                 self.clear_ownership();
+                self.remote_ime.disconnected();
                 self.pending.clear();
                 self.reset_images(None);
             }
@@ -418,12 +568,31 @@ impl Viewer {
                 }
                 self.owner.observe(generation);
             }
-            if event["event"]
-                .as_str()
-                .is_some_and(|s| s.contains("released") || s.contains("invalidated"))
-                || event["owned"] == false
+            if event["event"].as_str().is_some_and(|s| {
+                !s.starts_with("ime_") && (s.contains("released") || s.contains("invalidated"))
+            }) || event["owned"] == false
             {
                 self.clear_ownership();
+            }
+            if let Some(id) = event["id"].as_u64()
+                && let Err(error) = self.remote_ime.reply(id, &event)
+            {
+                self.ime_failed(error);
+                break;
+            }
+            let context_identity = |context: &Value| {
+                (
+                    context["context_generation"].as_u64(),
+                    context["pid"].as_i64(),
+                    context["available"].as_bool(),
+                )
+            };
+            let previous_context = context_identity(&self.remote_ime.context);
+            self.remote_ime.observe(&event);
+            self.remote_ime.observe(&event["result"]);
+            if previous_context != context_identity(&self.remote_ime.context) {
+                self.local_ime.invalidate();
+                self.clear_ordered_input("IMK context generation changed");
             }
             if let Some(id) = event["id"].as_u64()
                 && let Some((op, _, image_generation)) = self.pending.remove(&id)
@@ -489,6 +658,7 @@ impl Viewer {
             if left.is_zero() {
                 self.client.take();
                 self.clear_ownership();
+                self.remote_ime.disconnected();
                 self.pending.clear();
                 self.reset_images(None);
                 self.status =
@@ -555,10 +725,63 @@ impl Viewer {
             })
             .unwrap_or([0, 0]);
         let mut focused = response.has_focus();
+        if focused {
+            ctx.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
         let ime_this_frame = events.iter().any(|e| matches!(e, Event::Ime(_)));
         for event in &events {
             if let Event::Ime(ime) = event {
                 self.ime_active = !matches!(ime, egui::ImeEvent::Disabled);
+            }
+        }
+        let candidate = self
+            .meta
+            .as_ref()
+            .and_then(|meta| self.remote_ime.candidate_rect(meta, response.rect));
+        let native_ime_allowed = self.ime_enabled
+            && focused
+            && candidate.is_some()
+            && self
+                .remote_ime
+                .available(self.owner.epoch, self.ime_target_pid());
+        if focused && self.ime_enabled && ime_this_frame {
+            let keys: Vec<_> = self.held_keys.iter().copied().collect();
+            for key in keys {
+                self.key(key, false, false);
+            }
+            let ime_events: Vec<_> = events
+                .iter()
+                .filter_map(|event| {
+                    if let Event::Ime(event) = event {
+                        Some(event.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let accepted = self.local_ime.filter(&ime_events);
+            if accepted.len() < ime_events.len()
+                && ime_events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)
+                    )
+                })
+            {
+                self.note("IME: discarded old local composition events; waiting for a fresh Enabled boundary.");
+            }
+            if native_ime_allowed && !accepted.is_empty() {
+                self.ime_events(accepted);
             }
         }
         for event in events.iter().cloned() {
@@ -575,6 +798,9 @@ impl Viewer {
                     if pressed && response.rect.contains(pos) {
                         response.request_focus();
                         focused = true;
+                        // Pointer-down can change the IMK text context. The
+                        // host awaits its IME cancel barrier before native input.
+                        self.abandon_ime("pointer-down may change remote text focus");
                         self.modifiers(modifiers);
                         if self.owner.epoch.is_some()
                             && let Some(point) = image_point(pos, response.rect, size, false)
@@ -621,17 +847,60 @@ impl Viewer {
                 Event::Key {
                     key,
                     physical_key,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(code) = mac_key(physical_key.unwrap_or(key)) {
+                        if self.ime_active
+                            || ime_this_frame
+                            || !focused
+                            || self.ime_enabled && self.local_ime.input_blocked()
+                        {
+                            match self.ordered_input.complete_queued_key(code, modifiers) {
+                                Ok(true) => continue,
+                                Ok(false) => (),
+                                Err(error) => {
+                                    self.ime_failed(error);
+                                    return;
+                                }
+                            }
+                            self.key(code, false, false);
+                        } else {
+                            self.physical_input(DeferredInput::Key {
+                                code,
+                                down: false,
+                                repeat: false,
+                                modifiers,
+                            });
+                        }
+                    }
+                }
+                Event::Key {
+                    key,
+                    physical_key,
                     pressed,
                     repeat,
                     modifiers,
-                } if focused && !self.ime_active && !ime_this_frame => {
-                    self.modifiers(modifiers);
+                } if focused
+                    && !self.ime_active
+                    && !ime_this_frame
+                    && !(self.ime_enabled && self.local_ime.input_blocked()) =>
+                {
                     if let Some(code) = mac_key(physical_key.unwrap_or(key)) {
-                        self.key(code, pressed, repeat);
+                        self.physical_input(DeferredInput::Key {
+                            code,
+                            down: pressed,
+                            repeat,
+                            modifiers,
+                        });
                     }
                 }
                 Event::Copy | Event::Cut | Event::Paste(_)
-                    if focused && !self.ime_active && !ime_this_frame =>
+                    if focused
+                        && !self.ime_active
+                        && !ime_this_frame
+                        && !(self.ime_enabled && self.local_ime.input_blocked()) =>
                 {
                     let key = match event {
                         Event::Copy => Key::C,
@@ -642,24 +911,59 @@ impl Viewer {
                         .iter()
                         .any(|e| matches!(e, Event::Key { key: k, pressed: true, .. } if *k == key))
                     {
-                        self.modifiers(ctx.input(|i| i.modifiers));
                         let code = mac_key(key).unwrap();
-                        self.key(code, true, false);
-                        self.key(code, false, false);
+                        let modifiers = ctx.input(|i| i.modifiers);
+                        self.physical_input(DeferredInput::Key {
+                            code,
+                            down: true,
+                            repeat: false,
+                            modifiers,
+                        });
+                        self.physical_input(DeferredInput::Key {
+                            code,
+                            down: false,
+                            repeat: false,
+                            modifiers,
+                        });
                     }
                 }
-                // Text/IME belongs to the local text editor, never a second injection path.
+                // Committed IME is handled only by the transaction path above.
+                // Text is never also sent through CGEvent/Send Text.
                 _ => (),
             }
         }
-        if focused && !self.ime_active && !ime_this_frame {
-            self.modifiers(ctx.input(|i| i.modifiers));
+        if focused
+            && !self.ime_active
+            && !ime_this_frame
+            && !(self.ime_enabled && self.local_ime.input_blocked())
+        {
+            self.physical_input(DeferredInput::Modifiers(ctx.input(|i| i.modifiers)));
         }
         if response.lost_focus() && !self.held_keys.is_empty() {
             let keys: Vec<_> = self.held_keys.iter().copied().collect();
             for key in keys {
                 self.key(key, false, false);
             }
+        }
+        self.video_focused = focused && !response.lost_focus();
+        self.candidate_positioned = self.video_focused
+            && self.ime_enabled
+            && self
+                .remote_ime
+                .available(self.owner.epoch, self.ime_target_pid())
+            && candidate.is_some()
+            && self.local_ime.output_allowed();
+        if self.candidate_positioned {
+            let rect = candidate.unwrap();
+            // egui-winit 0.31 positions the native candidate from `rect` (not
+            // cursor_rect), and converts viewport points to physical pixels.
+            // This is an IMK composition-start anchor, not an end caret.
+            ctx.output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    rect,
+                    cursor_rect: rect,
+                })
+            });
         }
     }
 }
@@ -679,7 +983,7 @@ impl eframe::App for Viewer {
                 ui.label(self.address.to_string());
                 if ui.button("Reconnect").clicked() { self.connect(ctx); }
                 if ui.button("List windows").clicked() { self.send(json!({"op":"list"})); }
-                if ui.button("Status").clicked() { self.send(json!({"op":"status"})); }
+                if ui.button("Status").clicked() { self.send(json!({"op":"status"})); self.send(json!({"op":"ime_status"})); }
                 if ui.button("Disconnect").clicked() { self.disconnect(); self.status = "Disconnected".into(); }
             });
             ui.horizontal(|ui| {
@@ -715,6 +1019,19 @@ impl eframe::App for Viewer {
                 }
             });
             ui.label(&self.status);
+            ui.horizontal(|ui| {
+                let available = self.remote_ime.available(self.owner.epoch, self.ime_target_pid());
+                let previous = self.ime_enabled;
+                ui.add_enabled(available || self.ime_enabled, egui::Checkbox::new(&mut self.ime_enabled, "Native IME experiment"));
+                if previous != self.ime_enabled { self.local_ime.invalidate(); if !self.ime_enabled { self.cancel_ime(); } }
+                if ui.button("Refresh IME context").clicked() { self.send(json!({"op":"ime_status"})); }
+                ui.small(format!("context {} / pid {} / available {}", self.remote_ime.context["context_generation"], self.remote_ime.context["pid"], self.remote_ime.context["available"]));
+            });
+            if self.ime_enabled {
+                ui.small("Click video to use Windows candidates with Mac marked text. Preedit selection is fixed at its end; clause attributes are not forwarded.");
+                ui.small(if self.candidate_positioned { "Windows candidates are anchored at the Mac composition start (insertion point before composition), not the end caret." } else { "Remote IME waits for video focus, control, matching target context and an on-image composition anchor." });
+                if self.local_ime.input_blocked() { ui.small("Start a new Windows IME composition; previous composition input is isolated after focus/control change."); }
+            }
             ui.small("Click video to direct physical US-key positions. Ctrl maps to Cmd when checked, otherwise Control; Alt → Option; Shift → Shift. Claim is explicit.");
         });
         egui::SidePanel::left("windows").default_width(230.0).show(ctx, |ui| {
@@ -772,6 +1089,8 @@ impl eframe::App for Viewer {
                         }
                     });
             });
+        self.video_focused = false;
+        self.candidate_positioned = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(texture) = &self.texture {
                 if let Some(meta) = &self.meta {
@@ -799,6 +1118,21 @@ impl eframe::App for Viewer {
                 ui.label("Select a target and attach to receive its image.");
             }
         });
+        if !self.candidate_positioned && (self.remote_ime.busy() || !self.ordered_input.is_empty())
+        {
+            self.cancel_ime();
+        }
+        if !self.video_focused {
+            self.ime_active = false;
+            self.local_ime.focus_lost();
+        }
+        if self.video_focused && self.owner.epoch.is_some() {
+            self.drain_ordered_input();
+        }
+        self.pump_ime();
+        if self.local_ime.finish_pass() {
+            ctx.request_repaint();
+        }
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.release();

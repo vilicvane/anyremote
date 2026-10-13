@@ -103,3 +103,23 @@ ALPN `anyremote-mac-lab-1`。连接后第一条双向流发送 `{"type":"hello",
 最终 Windows `cargo check` / `cargo build` / `cargo test` 通过，**11 项测试全部成功**；格式检查通过。覆盖碎片化帧边界、超限长度、截断 JSON/中文保真、mTLS 接受同组与拒绝异组身份、控制回执、迟到 Claim 不得重新接管、1x/2x 图像坐标，以及本次新增的四项 GUI 检查：先到首帧保留与旧解码结果隔离、同窗重新 Attach/Detach 的迟到帧与回执隔离、列表重排和窗口 ID 复用后的选择身份、系统中文字体字形覆盖。本机字体测试通过无窗口的 egui pass 验证了微软雅黑对比例与等宽字体中的“中文测试”均有字形，没有启动测试 GUI。
 
 WSL Unix `cargo check` / `cargo test` 已通过，7 项测试包含真实 QUIC 关闭后 native 两根 socket 均收到 EOF；Windows 专用 GUI 检查不在 Unix 构建中运行。真实 Mac TCC、目标 APP 输入消费、菜单/弹窗、跨倍率呈现及用户实际 IME/GUI 操作另由设备实验验收，不能由这些单元/回环测试替代。
+
+## 后续 IMK 专项：Windows 原生候选与 Mac marked text
+
+本节新增可选实验入口；上面的左侧 **Send Text** 保留为 1–64 UTF-16 已提交文本对照。原 native bridge build04 不因 IME 改写或重新授权。Mac host 配置 `--ime-socket /private/path/ime.sock` 后，现有 mTLS/QUIC 控制连接的 `ime_*` 请求经独立、本机权限为 0600 的 Unix socket 转发至 IMK 服务；GUI 不直接连接 Mac IMK socket。没有该配置时普通捕获/输入仍可使用，`ime_status` 返回明确不可用错误。
+
+GUI 默认关闭 **Native IME experiment**。Attach → Claim → Activate 后，确认 IME context 的 PID 与附着目标一致且 `available=true`，勾选实验开关，再点击视频中的编辑位置。只有视频焦点、本机窗口焦点、native 控制权、匹配 IMK context 与可用的画内组词锚点矩形同时成立时，才启用视频的 Windows 原生候选界面。**Refresh IME context** 可手动重新读取服务状态。左侧文本框仍使用它自己的本机 IME；不会把其预编辑发送到远端。
+
+egui 0.31 的 `ImeEvent::Preedit(String)` 没有保留 winit 的光标/选择范围或 clause 属性。本实验把预编辑选区固定在 UTF-16 文本末尾、长度为 0，不宣称完整 IME 语义重定向。预编辑经 `ime_begin` / `ime_update` 成为 Mac 目标的 marked text；确认经 `ime_commit`，取消经 `ime_cancel`。无 Preedit 的 Commit 也先建立 Begin；同一 Commit 不再走 CGEvent `text` 或原始键的第二条提交路径。每条文本上限为 4096 UTF-16 code units，不切块。
+
+GUI 同时最多一条 IME 操作等待回执；同一组合的待发送 Preedit 只保留最新值，最多保留 8 个组合事务的终态，Commit 不会被后来的更新或提交覆盖。Begin/Update ACK 的 `next_sequence` 必须匹配；队列溢出、操作拒绝或未知结果会明确停止并断连，依赖 EOF 清理，不自动重发。Windows 可能产生 `Disabled → Commit → Disabled`；实现按本轮事件批次处理，末尾 Disabled 不撤销已确认的 Commit，后续片段使用新 composition ID。
+
+本机 Commit 结束不代表远端事务已结束。其后的 ASCII、Enter、修饰键及对应 UP 经最多 64 条记录的顺序队列等待远端终态；不会直接经 native 键路径超越尚未确认的 IMK Commit。下一段 IME 事件也保留在这些键之后，等待 native key 回执后才进入 IMK 事务；这里的 key 回执仍不等于目标 APP 消费确认。队首 IME Update/Commit 可继续推进当前事务，不会因等待自身终态形成死锁。新 IME 帧收到物理 UP，而相应 DOWN 还未发出时，将 UP 与其实际修饰键快照归入该 DOWN 所在的物理键段末尾、后续 IME 之前；保留 DOWN、重复及其他键，不用丢弃 ASCII 来避免持键。顺序队列满会明确断连，失焦或撤回会清理并记录取消。
+
+视频失焦、缺少可信几何、关闭开关会取消本 GUI 拥有的组合；Begin/Update 仍在途时等其回执，再发送该组合的 Cancel。失焦或撤回发生时，本机虽已确认、但尚未发往服务的 Commit 会明确记录“cancelled / no replay”，不会在新的焦点继续补发。已经发出的 Commit 不重发，也不能声称其结果可撤回。APP 失焦、Release、目标变化和断连仍按原有控制权生命周期清理；host 在会改变目标/控制权的操作及 pointer-down 前等待独立 IMK 取消屏障。上下文代次改变后，旧回执不能恢复组合。视频焦点锁定方向键、Tab、Escape，避免这些输入改为 GUI 焦点导航；IME 处理期间抑制重复原始键，并允许已持键的 UP 清理。
+
+远端代次不足以识别仍在 Windows 运行的旧组词。GUI 在上下文/控制权失效、目标点击或开关变化后至少撤掉一轮视频 IME 输出；若本机仍有组合，则等待 Disabled，再只接受新 Enabled 后的 Preedit/Commit。真实视频/APP 失焦也形成结束边界，重新聚焦仍须新的 Enabled。屏障期间不把旧本机组词绑定到新 context/epoch，也不把其原始键作为普通输入补发。
+
+服务 `candidate_anchor_rect` 与帧 `source_rect` 都须声明 `coordinate_space=quartz_global_points_top_left`，并给出 `candidate_anchor_kind=composition_start` 或 `insertion_point`。位置采用 IMK 的**组词起点锚定**；没有组词时锚定插入点，不声称预编辑末尾的精确 caret。GUI 用已裁剪 JPEG 的源点范围映射到实际视频显示矩形；这已经包含 Mac 倍率与视频缩放，Windows DPI 由 egui-winit 再转换一次。空值、非有限数、无效范围、未知锚点类型或画外锚点不会伪造候选位置。输出同时设置 `IMEOutput.rect` / `cursor_rect` 为映射后的锚点矩形，适配 egui-winit 0.31 实际读取 `rect` 的行为。GUI 明示起点锚定；真实 Windows 候选在 1x/2x 画面上的效果仍需联合设备验收。
+
+本阶段 Windows `cargo build --locked --manifest-path experiments/mac-remote/link/Cargo.toml --target-dir artifacts/mac-remote-link-target` 与同参数 `cargo test -- --nocapture` 已通过；最终状态机版本的 **22 项测试成功**，其中新增 11 项覆盖迟到 Begin/Update 后取消、Disabled/Commit 与续段顺序、上下文切换及断连后的迟回复、更新合并与提交队列边界、未知 Commit 不重放、1x/2x 候选锚点几何映射、Commit 后物理键排队与下一组词完整终态、跨 IME 帧 Shift+A 的完整 DOWN/UP 与 ACK 屏障、失焦时清队列，以及本机 IME 结束/新开始屏障。测试未启动 GUI，不能替代 Windows 原生候选、Mac marked range 和两端失焦的联合设备验收。

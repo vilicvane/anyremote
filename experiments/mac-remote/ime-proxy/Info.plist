@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.anyremote.inputmethod.lab</string>
+<key>CFBundleExecutable</key><string>AnyRemoteInputLab</string>
+<key>CFBundleName</key><string>AnyRemote Input Lab</string>
+<key>CFBundleDisplayName</key><string>AnyRemote Input Lab</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>LSBackgroundOnly</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>InputMethodConnectionName</key><string>AnyRemoteInputLab_Connection</string>
+<key>InputMethodServerControllerClass</key><string>AnyRemoteInputController</string>
+<key>tsInputMethodCharacterRepertoireKey</key><array><string>Latn</string><string>Hans</string><string>Hant</string><string>Jpan</string><string>Kore</string></array>
+<key>TISInputSourceID</key><string>dev.anyremote.inputmethod.lab</string>
+<key>TISIntendedLanguage</key><string>en</string>
+</dict></plist>

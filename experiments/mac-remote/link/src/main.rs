@@ -51,6 +51,9 @@ enum Command {
         identity: PathBuf,
         #[arg(long)]
         native_base: PathBuf,
+        /// Optional mode-0600 InputMethodKit agent socket for composition research.
+        #[arg(long)]
+        ime_socket: Option<PathBuf>,
         /// Optional whole-host experiment deadline; zero keeps it running until Ctrl+C.
         #[arg(long, default_value_t = 0)]
         duration: u64,
@@ -123,6 +126,7 @@ fn run() -> Result<()> {
                         listen,
                         identity,
                         native_base,
+                        ime_socket,
                         duration,
                     } => {
                         #[cfg(unix)]
@@ -131,13 +135,14 @@ fn run() -> Result<()> {
                                 listen,
                                 Identity::load(&identity)?,
                                 native_base,
+                                ime_socket,
                                 duration,
                             )
                             .await
                         }
                         #[cfg(not(unix))]
                         {
-                            let _ = (listen, identity, native_base, duration);
+                            let _ = (listen, identity, native_base, ime_socket, duration);
                             bail!("host requires macOS/Unix native sockets")
                         }
                     }
@@ -255,6 +260,7 @@ struct Scenario {
     next_id: u64,
     epoch: Option<u64>,
     control_generation: Option<u64>,
+    ime_context_generation: Option<u64>,
     frame: Option<Arc<Frame>>,
     timeout: Duration,
 }
@@ -273,6 +279,7 @@ impl Scenario {
             next_id: 1,
             epoch: None,
             control_generation: None,
+            ime_context_generation: None,
             frame: None,
             timeout: Duration::from_secs(timeout),
         })
@@ -320,6 +327,12 @@ impl Scenario {
     }
 
     fn observe(&mut self, event: &Value) {
+        if let Some(generation) = event["context_generation"]
+            .as_u64()
+            .or_else(|| event["result"]["context_generation"].as_u64())
+        {
+            self.ime_context_generation = Some(generation);
+        }
         if let Some(generation) = event["control_generation"]
             .as_u64()
             .or_else(|| event["result"]["control_generation"].as_u64())
@@ -340,6 +353,11 @@ impl Scenario {
                 let key = &token[2..token.len() - 1];
                 *value = if key == "epoch" {
                     json!(self.epoch.context("claim before using ${epoch}")?)
+                } else if key == "ime_context_generation" {
+                    json!(
+                        self.ime_context_generation
+                            .context("ime_status before using ${ime_context_generation}")?
+                    )
                 } else if key == "control_generation" {
                     json!(
                         self.control_generation
