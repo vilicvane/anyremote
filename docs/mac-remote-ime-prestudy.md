@@ -1,6 +1,6 @@
 # macOS Remote：原生 IME 代理实验
 
-日期：2026-10-13。设备为 `wsh-mbp`（M1 Max，macOS 27.0.1 / 26A434），SDK 15.5。承接[跨机交互实验](mac-remote-interaction-prestudy.md)，独立实验不代表正式客户端已经支持 macOS。
+初次实验：2026-10-13；Windows GUI 用户验收补充：2026-10-14。设备为 `wsh-mbp`（M1 Max，macOS 27.0.1 / 26A434），SDK 15.5。承接[跨机交互实验](mac-remote-interaction-prestudy.md)，独立实验不代表正式客户端已经支持 macOS。
 
 本轮采用 Windows 本地输入法候选界面，通过 QUIC 把组词、更新、确认和取消交给 Mac 的 InputMethodKit 输入法。TextEdit 与 Safari 已实测保留真正的原生 marked text；这条路径不再只有最终 Unicode 文本提交。应用仍需处于同一图形会话的前台，Mac 本机与远端输入互斥。
 
@@ -73,11 +73,17 @@ host 校验当前输入 epoch，绑定 attach 的 PID；代理再核对当前前
 
 Windows 客户端把后续普通键与新组词排在前一轮远端终态之后，避免确认中文后英文/回车抢先到达。上下文撤销还关闭本地旧组词的接收，须经过新的本机 IME 生命周期才能绑定新上下文；仅丢弃远端队列不足以保证这一点。
 
-## 后续验收
+## Windows GUI 用户验收与剩余范围
 
 Windows GUI 已在本机启动，附着 Safari PID 9215 / window 982，开启 **Native IME experiment**。验收入口为 `AnyRemote Mac — JPEG interaction lab` 右侧远端文本框；窗口失焦会释放控制权，返回后按 **Claim control → Activate**，再点击文本框。请用本机中文输入法分别检查选词提交、Escape 取消、确认后快速英文/回车及下一段中文，核对候选位置、重复/漏字和取消残留。准备状态截图为 `gui01-ready.png`。按用户要求保留 VNC 页面、连接和测试窗口；临时 `caffeinate -di -t 7200` 保持唤醒，不修改自动锁屏设置。
 
-Windows 原生候选界面、快速中英文连续输入、用户实际取消/切焦点仍需本轮 GUI 验收；上述 CLI、VNC 和 AX 结果不代替用户 GUI 验收。后续还应覆盖任意第三方应用、非折叠选区替换、多行/多屏/缩放、完整 UTF-16 选区和 TSF 属性、密码控件、稳定安装升级，以及本机接管的其他事件路径；没有用 TextEdit/Safari 两个样本代表全部应用兼容性。
+2026-10-14 用户确认：右侧远端 Safari 编辑时已有 Windows 本地候选界面，英文直接输入正常。本次沿用原 GUI 进程 PID 98680 和下表原二进制，没有部署新修复。设备 IMK 日志同时记录 `gui-3-1` 的原生 marked range 从 `[40,1]` 经 2、4、5 更新到 `[40,6]`，随后一次提交 2 个 UTF-16 单位；`gui-3-2` 在 Begin 后另一次直接提交 2 个单位。这补上了实际 Windows IME → QUIC → Mac IMK 的联合设备证据。日志快照为 `retry20261014/gui01-user-success.log`、`ime-user-success.jsonl`。
+
+用户最初两次反馈中英文均无响应但 Send Text 可用；早期网络日志没有相应组词或普通按键回执。关闭实验开关后代理执行的单个 `n` 对照成功，id 1165/1166 为 Mac keycode 45 的 DOWN/UP，Safari 长度 37→38；用户重新打开实验开关并聚焦后确认上述成功。源码中等待 Enabled 的 gate 存在阻挡普通键的状态路径，但旧日志没有本机 Enabled/Disabled、焦点和 gate 状态，**不能将其认定为前两次失败的根因，也不能因本次成功声称该问题已修复**。没有为此添加未验证的 IMM 取消逻辑或替换当前可用程序。
+
+候选框精确位置、快速中英文/回车/下一段组词顺序、用户 Escape 取消后是否无残留及反复切焦点尚未逐项验收。日志 id 1317 另有一次 pointer 被 `Session point is covered by another app or a non-target overlay` 拒绝，这是已有命中保护；现有证据不确定具体遮挡对象，不把它归为输入法提交失败。后续还应覆盖任意第三方应用、非折叠选区替换、多行/多屏/缩放、完整 UTF-16 选区和 TSF 属性、密码控件、稳定安装升级，以及本机接管的其他事件路径；没有用 TextEdit/Safari 两个样本代表全部应用兼容性。
+
+后续由用户操作测试窗口，代理仅做后台代码、日志及连接检查，不再自行操作、切换或重启用户正在使用的窗口。
 
 ## 构建与检查
 
