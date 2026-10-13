@@ -147,3 +147,7 @@ Fourth-stage experiments add an [InputMethodKit proxy](ime-proxy/README.md),
 [TIS source helper](ime-source/README.md), and the viewer's local Windows IME path.
 They test native marked text through QUIC with TextEdit and Safari. See the
 [IME evidence and candidate-anchor limitations](../../docs/mac-remote-ime-prestudy.md).
+
+The separate H.264/D3D11 performance experiment, offline codec checks and latency
+boundaries are documented in [video research](../../docs/mac-remote-video-prestudy.md).
+It preserves the existing JPEG/IME acceptance window and uses a separate Mac bundle.

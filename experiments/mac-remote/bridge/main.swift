@@ -12,10 +12,29 @@ func option(_ name: String) -> String? {
     return CommandLine.arguments[index + 1]
 }
 
+let videoOptions: VideoOptions
+do {
+    guard let fps = Int(option("--fps") ?? "15"), let bitrate = Int(option("--bitrate") ?? "8000000") else {
+        throw bridgeError("Invalid fps/bitrate")
+    }
+    videoOptions = try VideoOptions(codec: option("--codec") ?? "jpeg", fps: fps, bitrate: bitrate,
+                                   h264Mode: option("--h264-mode") ?? "high-low-latency")
+} catch { fputs("\(error.localizedDescription)\n", stderr); exit(64) }
+
+if let directory = option("--encoder-self-test") {
+    do {
+        try runEncoderSelfTest(directory: directory, options: videoOptions,
+            frames: Int(option("--test-frames") ?? "60") ?? 0,
+            width: Int(option("--test-width") ?? "641") ?? 0,
+            height: Int(option("--test-height") ?? "359") ?? 0)
+        exit(0)
+    } catch { fputs("Encoder self-test failed: \(error.localizedDescription)\n", stderr); exit(1) }
+}
+
 guard let socketBase = option("--socket-base"), socketBase.hasPrefix("/"),
       let logPath = option("--log"), logPath.hasPrefix("/"),
       let duration = Double(option("--duration") ?? "3600"), duration > 0, duration <= 7200 else {
-    fputs("NativeBridge --socket-base ABSOLUTE_BASE --log NEW_JSONL [--duration 1..7200]\n", stderr)
+    fputs("NativeBridge --socket-base ABSOLUTE_BASE --log NEW_JSONL [--duration 1..7200] [--codec jpeg|h264 --fps 1..60 --bitrate BITS_PER_SECOND]\n", stderr)
     exit(64)
 }
 umask(0o077)
@@ -82,7 +101,7 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        capture = CaptureEngine(log: { [weak self] event, fields in
+        capture = CaptureEngine(videoOptions: videoOptions, log: { [weak self] event, fields in
             log(event, fields)
             if event == "capture_error" {
                 DispatchQueue.main.async {
@@ -91,9 +110,10 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
                     _ = self?.input.release(reason: "capture_failed")
                 }
             }
-        }, frame: { [weak self] frame in self?.ipc.frame(frame) }, mappingChanged: { [weak self] in
+        }, frame: { [weak self] frame in self?.ipc.frame(frame) ?? false }, mappingChanged: { [weak self] in
             self?.ipc.reply(["event": "mapping_changed"])
         })
+        ipc.onFrameDropped = { [weak self] in self?.capture.noteOutputLoss() }
         ipc.onRequest = { [weak self] peer, request in self?.enqueue(peer, request) }
         ipc.onDisconnect = { [weak self] in
             guard let self else { return }
@@ -117,7 +137,8 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
             source.resume()
             signalSources.append(source)
         }
-        log("bridge_ready", ["socket_base": socketBase, "permissions": permissions(), "duration": duration])
+        log("bridge_ready", ["socket_base": socketBase, "permissions": permissions(), "duration": duration,
+                             "codec": videoOptions.codec, "fps": videoOptions.fps, "bitrate": videoOptions.bitrate])
     }
 
     func permissions() -> [String: Bool] {
@@ -126,7 +147,7 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
 
     func buildWindow() {
         let panel = NSWindow(contentRect: NSRect(x: 140, y: 120, width: 590, height: 240), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        panel.title = "AnyRemote Mac Bridge — Research"
+        panel.title = "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "AnyRemote Mac Bridge") — Research"
         panel.isReleasedWhenClosed = false
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -216,6 +237,7 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
             }
         }
         switch op {
+        case "request_keyframe": return capture.requestKeyframe()
         case "status": return ["permissions": permissions(), "input": input.snapshot(), "capture": capture.snapshot(), "control_generation": controlGeneration]
         case "list": return ["windows": await capture.inventory()]
         case "attach":

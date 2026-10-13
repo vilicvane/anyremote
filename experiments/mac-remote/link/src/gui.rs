@@ -532,6 +532,7 @@ impl Viewer {
             }
         }
         let mut events = Vec::new();
+        let mut unsupported_codec = None;
         if let Some(client) = &mut self.client {
             for _ in 0..128 {
                 match client.events.try_recv() {
@@ -544,9 +545,20 @@ impl Viewer {
             }
             if client.frames.has_changed().unwrap_or(false) {
                 if let Some(frame) = client.frames.borrow_and_update().clone() {
-                    self.images.offer(frame);
+                    if frame.codec() == "jpeg" {
+                        self.images.offer(frame);
+                    } else {
+                        unsupported_codec = Some(frame.codec().to_owned());
+                    }
                 }
             }
+        }
+        if let Some(codec) = unsupported_codec {
+            self.disconnect();
+            self.status =
+                format!("This JPEG/IME viewer does not support {codec}; use the video command");
+            self.note(self.status.clone());
+            return;
         }
         for event in events {
             println!("{event}");
@@ -1141,7 +1153,12 @@ impl eframe::App for Viewer {
 }
 
 fn decode(frame: &Frame) -> Result<egui::ColorImage> {
-    let decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(&frame.jpeg))?;
+    ensure!(
+        frame.codec() == "jpeg",
+        "JPEG viewer cannot decode {}",
+        frame.codec()
+    );
+    let decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(&frame.payload))?;
     let (width, height) = decoder.dimensions();
     ensure!(
         [width, height] == frame.dimensions()
@@ -1274,7 +1291,7 @@ mod tests {
     fn frame(pid: i64, window_id: u64, generation: u64, seq: u64) -> Arc<Frame> {
         Arc::new(Frame {
             meta: json!({"pid":pid,"window_id":window_id,"mode":"window","generation":generation,"seq":seq}),
-            jpeg: Vec::new(),
+            payload: Vec::new(),
         })
     }
 

@@ -21,7 +21,7 @@ use tokio::{
 };
 
 #[derive(Parser)]
-#[command(about = "Independent macOS JPEG/QUIC interaction experiment")]
+#[command(about = "Independent macOS video/QUIC interaction experiment")]
 struct Arguments {
     #[command(subcommand)]
     command: Command,
@@ -62,6 +62,40 @@ enum Command {
     Gui {
         #[command(flatten)]
         remote: Remote,
+    },
+    /// Separate Windows H.264/D3D11 viewer. Attach only; F6 claims input, F8 activates.
+    Video {
+        #[command(flatten)]
+        remote: Remote,
+        #[arg(long)]
+        pid: i64,
+        #[arg(long)]
+        window_id: u64,
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// Zero keeps the interactive window open until the user closes it.
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
+    /// Decode a native synthetic H.264 manifest on Windows without opening a window.
+    DecodeCheck {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
+    /// Attach without claiming input; measure capture/encode/transport, without display.
+    Measure {
+        #[command(flatten)]
+        remote: Remote,
+        #[arg(long)]
+        pid: i64,
+        #[arg(long)]
+        window_id: u64,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        duration: u64,
     },
     /// One short connection. Its end releases native input; use scenario for a sequence.
     Request {
@@ -116,12 +150,67 @@ fn run() -> Result<()> {
                 bail!("the experiment GUI currently requires Windows")
             }
         }
+        Command::Video {
+            remote,
+            pid,
+            window_id,
+            output_dir,
+            duration,
+        } => {
+            #[cfg(windows)]
+            {
+                anyremote_mac_link::video_viewer::run(
+                    remote.connect,
+                    remote.identity,
+                    pid,
+                    window_id,
+                    output_dir,
+                    duration,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (remote, pid, window_id, output_dir, duration);
+                bail!("video viewer requires Windows")
+            }
+        }
+        Command::DecodeCheck {
+            manifest,
+            output_dir,
+        } => {
+            #[cfg(windows)]
+            {
+                anyremote_mac_link::video_viewer::decode_check(manifest, output_dir)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (manifest, output_dir);
+                bail!("decode-check requires Windows")
+            }
+        }
         command => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             let result = runtime.block_on(async move {
                 match command {
+                    Command::Measure {
+                        remote,
+                        pid,
+                        window_id,
+                        output_dir,
+                        duration,
+                    } => {
+                        anyremote_mac_link::metrics::measure(
+                            remote.connect,
+                            remote.identity,
+                            pid,
+                            window_id,
+                            output_dir,
+                            duration,
+                        )
+                        .await
+                    }
                     Command::Host {
                         listen,
                         identity,
@@ -218,15 +307,24 @@ impl Reporter {
     }
     fn frame(&mut self, frame: &Frame) -> Result<()> {
         self.observed += 1;
-        self.event(&json!({"event":"frame","meta":frame.meta,"jpeg_bytes":frame.jpeg.len()}))?;
+        self.event(
+            &json!({"event":"frame","meta":frame.meta,"payload_bytes":frame.payload.len()}),
+        )?;
         if !self.saved
             && let Some(output) = &self.output
         {
             File::options()
                 .write(true)
                 .create_new(true)
-                .open(output.join("first-frame.jpg"))?
-                .write_all(&frame.jpeg)?;
+                .open(output.join(format!(
+                    "first-frame.{}",
+                    if frame.codec() == "h264" {
+                        "h264"
+                    } else {
+                        "jpg"
+                    }
+                )))?
+                .write_all(&frame.payload)?;
             self.saved = true;
         }
         Ok(())
@@ -244,12 +342,19 @@ impl Reporter {
             .output
             .as_ref()
             .context("snapshot needs --output-dir")?;
-        let path = output.join(format!("{name}.jpg"));
+        let path = output.join(format!(
+            "{name}.{}",
+            if frame.codec() == "h264" {
+                "h264"
+            } else {
+                "jpg"
+            }
+        ));
         File::options()
             .write(true)
             .create_new(true)
             .open(&path)?
-            .write_all(&frame.jpeg)?;
+            .write_all(&frame.payload)?;
         self.event(&json!({"event":"snapshot_saved","path":path,"meta":frame.meta}))
     }
 }
@@ -309,7 +414,7 @@ impl Scenario {
                     if reply.is_some() && value["id"].as_u64() == reply { return Ok(Some(value)); }
                 }
                 changed = self.client.frames.changed() => {
-                    changed.context("JPEG channel closed")?;
+                    changed.context("media channel closed")?;
                     let frame = self.client.frames.borrow_and_update().clone();
                     if let Some(frame) = frame {
                         self.reporter.frame(&frame)?;

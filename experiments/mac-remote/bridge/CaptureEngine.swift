@@ -6,10 +6,10 @@ import ScreenCaptureKit
 
 struct BridgeFrame {
     let metadata: [String: Any]
-    let jpeg: Data
+    let payload: Data
 }
 
-// Experimental JPEG bridge. Public methods run on the main actor; frame/log
+// Experimental video bridge. Public methods run on the main actor; frame/log
 // callbacks may run on the serial capture queue and must not block on the UI.
 final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     private struct Target {
@@ -40,11 +40,17 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private let log: (String, [String: Any]) -> Void
-    private let deliver: (BridgeFrame) -> Void
+    private let deliver: (BridgeFrame) -> Bool
+    private let videoOptions: VideoOptions
+    private lazy var encoder = VideoEncoder(options: videoOptions, log: log) { [weak self] frame in
+        guard let self else { return false }
+        self.lock.lock()
+        let valid = self.acceptingFrames && (frame.metadata["generation"] as? UInt64) == self.revision
+        self.lock.unlock()
+        return valid && self.deliver(frame)
+    }
     private let mappingChanged: () -> Void
     private let queue = DispatchQueue(label: "dev.anyremote.research.bridge.capture", qos: .userInitiated)
-    private let context = CIContext()
-    private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let lock = NSLock()
     private var stream: SCStream?
     private var target: Target?
@@ -69,14 +75,20 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         "com.apple.TextEdit", "com.apple.Safari", "dev.anyremote.research.MacFixture"
     ]
 
-    init(log: @escaping (String, [String: Any]) -> Void,
-         frame: @escaping (BridgeFrame) -> Void,
+    init(videoOptions: VideoOptions, log: @escaping (String, [String: Any]) -> Void,
+         frame: @escaping (BridgeFrame) -> Bool,
          mappingChanged: @escaping () -> Void) {
         self.log = log
         self.deliver = frame
+        self.videoOptions = videoOptions
         self.mappingChanged = mappingChanged
         super.init()
+        // Initialize on the creator thread before capture/IPC callbacks race.
+        _ = encoder
     }
+
+    func requestKeyframe() -> [String: Any] { encoder.requestKeyframe(reason: "receiver_request") }
+    func noteOutputLoss() { encoder.noteOutputLoss(reason: "ipc_latest_frame_replaced") }
 
     private static func error(_ message: String) -> NSError {
         NSError(domain: "AnyRemoteCaptureBridge", code: 1,
@@ -207,7 +219,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.height = max(1, Int(ceil(filterRect.height * scale)))
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.queueDepth = 3
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(videoOptions.fps))
         configuration.showsCursor = false
         configuration.preservesAspectRatio = true
         configuration.scalesToFit = false
@@ -254,6 +266,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor
     func detach() async {
+        encoder.clear()
         operation &+= 1
         refreshTask?.cancel()
         refreshTask = nil
@@ -281,7 +294,8 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.lock()
         defer { lock.unlock() }
         var value: [String: Any] = ["attached": stream != nil, "mapping_ready": mapping != nil,
-                                    "generation": revision, "frames": sequence, "accepting_frames": acceptingFrames]
+                                    "generation": revision, "frames": sequence, "accepting_frames": acceptingFrames,
+                                    "codec": videoOptions.codec, "fps": videoOptions.fps, "bitrate": videoOptions.bitrate]
         if let selected = target {
             value["pid"] = selected.pid
             value["mode"] = selected.mode
@@ -317,7 +331,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         try validate(selected.pid)
         guard x.isFinite, y.isFinite, x >= 0, y >= 0,
               x < Double(current.width), y < Double(current.height) else {
-            throw Self.error("Point must be inside the cropped JPEG in image pixels")
+            throw Self.error("Point must be inside the visible image in image pixels")
         }
 
         if selected.mode == "window", let identifier = selected.windowID {
@@ -375,6 +389,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         mapping = nil
         revision &+= 1
         lock.unlock()
+        encoder.clear()
         notifyMappingChanged()
         refreshPending = true
         log("geometry_invalidated", ["reason": reason])
@@ -483,12 +498,14 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         if current { acceptingFrames = false; mapping = nil; revision &+= 1 }
         lock.unlock()
         if current {
+            encoder.clear()
             log("capture_error", ["error": String(describing: error)])
             notifyMappingChanged()
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        let callbackNS = VideoClock.now()
         guard type == .screen, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let attachment = attachments.first else { return }
@@ -552,11 +569,6 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             let ciCrop = CGRect(x: crop.minX, y: CGFloat(bufferHeight) - crop.maxY, width: crop.width, height: crop.height)
             let image = CIImage(cvPixelBuffer: pixels).cropped(to: ciCrop)
                 .transformed(by: CGAffineTransform(translationX: -ciCrop.minX, y: -ciCrop.minY))
-            let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            guard let jpeg = context.jpegRepresentation(of: image, colorSpace: colorSpace, options: [quality: 0.8]) else {
-                log("jpeg_encoding_failed", [:])
-                return
-            }
             lock.lock()
             guard acceptingFrames, self.stream === stream, revision == frameRevision else { lock.unlock(); return }
             let oldMapping = mapping
@@ -573,22 +585,33 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             lock.unlock()
             if changed { notifyMappingChanged() }
             var metadata: [String: Any] = [
-                "type": "frame", "seq": seq, "width": current.width, "height": current.height,
+                "type": "frame", "capture_seq": seq, "width": current.width, "height": current.height,
                 "mapping_id": current.id, "generation": frameRevision, "mode": selected.mode, "pid": selected.pid,
                 "source_rect": Self.array(sourceRect), "content_rect": Self.array(contentRect),
                 "pixel_crop_rect": Self.array(crop), "scale_factor": scale, "content_scale": contentScale,
                 "point_pixel_scale": prepared.scale, "filter_content_rect": Self.array(prepared.filterRect),
                 "display_id": prepared.displayID, "buffer_width": bufferWidth, "buffer_height": bufferHeight,
                 "uptime": ProcessInfo.processInfo.systemUptime, "pts": sampleBuffer.presentationTimeStamp.seconds,
-                "coordinate_space": "quartz_global_points_top_left", "image_coordinate_space": "cropped_jpeg_pixels_top_left",
+                "coordinate_space": "quartz_global_points_top_left",
+                "image_coordinate_space": videoOptions.codec == "jpeg" ? "cropped_jpeg_pixels_top_left" : "visible_image_pixels_top_left",
                 "geometry_validation": "configuration_and_attachments_checked_input_rechecks_current_geometry",
-                "encoding": "experimental_full_frame_jpeg_quality_0.8"
+                "timings_clock": "mac_mach_absolute_time_ns",
+                "timings_clock_note": "host clock excludes sleep; not Rust host/client process-relative time"
             ]
             if let identifier = selected.windowID { metadata["window_id"] = identifier }
             if let rectangle = Self.attachmentRect(attachment[.screenRect]) { metadata["screen_rect_attachment"] = Self.array(rectangle) }
             if let rectangle = Self.attachmentRect(attachment[.boundingRect]) { metadata["bounding_rect_attachment"] = Self.array(rectangle) }
-            if let displayTime = attachment[.displayTime] as? NSNumber { metadata["display_time"] = displayTime }
-            deliver(BridgeFrame(metadata: metadata, jpeg: jpeg))
+            // Use SCK's documented mach display time rather than assuming a
+            // foreign sample timebase is identical to the local host clock.
+            guard let displayTime = attachment[.displayTime] as? NSNumber else {
+                log("capture_timing_missing", [:]); return
+            }
+            let ptsNS = VideoClock.systemUnits(displayTime.uint64Value)
+            metadata["display_time"] = displayTime
+            metadata["capture_pts_source"] = "SCStreamFrameInfo.displayTime"
+            metadata["timings"] = ["capture_pts_ns": ptsNS, "capture_callback_ns": callbackNS]
+            encoder.submit(VideoImage(image: image, metadata: metadata,
+                                      presentationTime: CMTime(value: ptsNS, timescale: 1_000_000_000)))
         }
     }
 }

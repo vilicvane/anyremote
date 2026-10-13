@@ -1,7 +1,7 @@
 # macOS NativeBridge 实验程序
 
 NativeBridge 是运行在已有 macOS GUI 登录会话中的长期 AppKit helper，为独立
-Rust QUIC 实验链路提供本地控制 IPC、ScreenCaptureKit JPEG 帧及两种输入路由。
+Rust QUIC 实验链路提供本地控制 IPC、ScreenCaptureKit JPEG／硬件 H.264 帧及两种输入路由。
 它是研究工具，不是正式产品后台或通用桌面控制服务。
 
 允许绑定的应用仅为 TextEdit（`com.apple.TextEdit`）、Safari（`com.apple.Safari`）
@@ -29,14 +29,24 @@ bash experiments/mac-remote/bridge/build.sh /path/to/lab/build
 
 输出为 `/path/to/lab/build/AnyRemote Mac Bridge.app`，bundle ID 为
 `dev.anyremote.research.MacBridge`。编译使用 Swift 5 language mode、显式
-`arm64-apple-macos14.0` target，并使用 AppKit、ApplicationServices、ScreenCaptureKit
-和 CoreImage。最低部署目标不等于已经在 macOS 14 完成运行兼容性验证。
+`arm64-apple-macos14.0` target，并使用 AppKit、ApplicationServices、ScreenCaptureKit、
+CoreImage 和 VideoToolbox。最低部署目标不等于已经在 macOS 14 完成运行兼容性验证。
 
-构建脚本会覆盖输出 bundle 并重新 ad-hoc 签名。它与旧 Mac Probe 是独立身份；
+构建脚本拒绝覆盖已有输出 bundle，对新目录中的 bundle 使用 ad-hoc 签名。它与旧 Mac Probe 是独立身份；
 不要为扩展本桥而重建旧 probe。当前已授权的桥构建在本轮设备矩阵中保持冻结，
 不要再次运行构建命令覆盖它。相同 bundle ID 不保证重签名后保留 TCC 授权；
 此前实验已经出现 System Settings 仍显示启用、但新进程实际无权限的情况。
 后续版本需要重新检查运行进程的权限与签名身份，稳定证书签名的升级行为也需另测。
+
+视频实验使用独立构建身份，不替换已授权的 phase3 桥：
+
+```bash
+bash experiments/mac-remote/bridge/build.sh /path/to/new-video-build video
+```
+
+输出 `AnyRemote Mac Video Lab.app`，bundle ID 为
+`dev.anyremote.research.MacVideoLab`。新身份的完整构建、合成自测及解码互通检查完成后，
+才冻结该二进制并进行录屏／输入权限授权。仅合成编码自测无需 TCC 或 GUI 启动。
 
 桥显示自己的权限窗口。使用 **Request Screen Capture** 与
 **Request Accessibility / Input**，并由设备用户在系统界面允许这个准确的应用。
@@ -69,6 +79,114 @@ open -g -n -W '/path/to/lab/build/AnyRemote Mac Bridge.app' --args \
 `bridge_ready`，包含 PID、socket base、权限快照和配置期限。GUI helper 必须位于
 被研究用户的图形登录会话中；普通 SSH 进程与该会话不能直接视为等价。
 
+视频选项为 `--codec jpeg|h264 --fps 1..60 --bitrate 100000..200000000`；码率单位为
+bits/s。默认 `jpeg`、15 fps、8,000,000 bits/s；JPEG 仍使用 quality 0.8，码率选项只
+用于 H.264。SCK 的最短帧间隔不是实际帧率保证，静止内容可以没有新回调。
+
+## H.264 编码与离线互通实验
+
+H.264 使用 VideoToolbox 的 `RequireHardwareAcceleratedVideoEncoder=true`，不回退软件。
+默认 `--h264-mode high-low-latency`，在 session 创建时指定
+`EnableLowLatencyRateControl=true`，设置 `RealTime=true`、`AllowFrameReordering=false`
+和 `H264_High_AutoLevel`。`--h264-mode constrained-baseline|high` 保留普通模式的受控对照入口，
+其中普通模式在本轮 Windows MF 解码器上不能即时输出首帧，不作为默认互通路径。
+
+`hardware_verified` 专指 `UsingHardwareAcceleratedVideoEncoder` 布尔属性成功读回为 true。
+实测低延迟模式选中的 `com.apple.videotoolbox.videoencoder.h264.rtvc` 在创建、配置、准备、
+首帧输出后均返回 `kVTPropertyNotSupportedErr`（-12900），encoder list 也没有相应硬件标志。
+这一精确组合允许继续，记录 `hardware_required=true`、`hardware_verified=false`、
+`hardware_evidence=apple_low_latency_contract_and_rtvc_encoder_id`、实际 `encoder_id` 和
+`verification_unavailable_reason`；不把属性不可用写成 true。依据是 Apple 对该模式的
+硬件编码契约与实际编码器身份，而非成功的布尔读回。明确 false、其他错误、未知 ID 或
+未选择低延迟模式仍拒绝；普通模式必须读回 true，证据字段为 `using_hardware_property_readback`。
+
+编码结果按实际 NAL type 5 判断 IDR；每个 IDR 前附 format description 中的 SPS/PPS，
+每个 payload 是一个完整 Annex B access unit。没有手改 SPS 或把 force-keyframe 请求当作已恢复。
+
+SCK queue depth 为 3；编码侧最多一帧在途、一帧尚未编码的最新画面，另保留最近源图像
+供静态画面恢复（通常与待编码画面共享）。在编码前覆盖待处理图像不会丢参考帧。
+测试 M1 编码器拒绝可选 `MaxFrameDelayCount` 的 0 和 1（OSStatus -12900）；实现以
+每次仅提交一帧并立即 `VTCompressionSessionCompleteFrames(当前PTS)` 排空来约束在途量，
+这个调用在私有编码队列执行，不使用睡眠或等待下一幅源画面凑批。
+
+`request_keyframe` 控制操作记录恢复请求；若没有新 SCK 画面，它对唯一保留的最近图像
+重新编码，使用新的单调 `pts_100ns` 和传输 `seq`。返回 `recovery_confirmed=false`，
+接收方仍须等到真实 IDR。编码后丢帧、IPC 最新帧替换会使下次实际编码强制 IDR；
+不会为了向阻塞 socket 重试而循环编码。接收方检测 `codec_sequence` 缺口后请求恢复，
+并在收到 IDR 前拒绝依赖缺失参考帧的增量帧。
+
+可见图像在编码缓冲的左上，右／下区域补黑；`coded_width/height` 各为
+`max(48, align16(visible))`，与 Windows 公共 video 库的 `StreamDescription.coded_size`
+约定相同。`width/height` 和输入映射仍表示可见图像，不能用补齐尺寸映射鼠标。
+
+| 字段 | 视频语义 |
+| --- | --- |
+| `codec` | `jpeg` 或 `h264`。本地 IPC 的 payload 格式据此选择。 |
+| `seq` / `capture_seq` | `seq` 在每个实际输出图像／AU 处递增，包括静帧恢复；`capture_seq` 保留来源 SCK 回调编号，恢复时可以重复。 |
+| `codec_generation` / `codec_sequence` | H.264 session 重建时新建正递增代次；编码提交序号从 1 开始，丢弃后保留缺口。几何／源代次变化会重建 session。 |
+| `is_keyframe` | 实际 AU 含 NAL type 5；不取 force 请求值或仅依赖 sample attachment。 |
+| `frame_rate` | `[fps,1]` 的配置值，不是测得的实际交付率。 |
+| `pts_100ns` / `duration_100ns` | AU 的单调展示时间与配置帧间隔，100 ns 单位。 |
+| `reencoded_latest_image` | 静态恢复重新编码了旧源图像，不能据此统计成一次新捕获。 |
+| `hardware_required` / `hardware_verified` / `hardware_evidence` | 要求硬件、布尔属性是否读回 true、实际采用的硬件证据三者分别记录；RTVC 的属性不可用不伪装成读回成功。 |
+
+`timings` 包含 `capture_pts_ns`、`capture_callback_ns`、`encode_start_ns`、`encode_end_ns`。
+`timings_clock=mac_mach_absolute_time_ns`；`capture_pts_ns` 由 SDK 明确属于 mach absolute
+time 的 SCK `displayTime` 转换，其他时点使用同域 host clock，睡眠不计入此时钟。
+`encode_start_ns` 在图像转换／session 初始化前，`encode_end_ns` 在编码完成回调进入时。
+静帧恢复保留原捕获时点，另记录本次编码时点。Mac 这些时间不能直接与 Rust host 或 Windows
+进程相对时间相减；网络时钟估计也不会自动把独立 native 时钟变成 host 进程时钟。
+
+合成自测直接调用 bundle 内可执行文件；不创建 NSApplication、socket 或录屏对象：
+
+```bash
+'/path/to/new-video-build/AnyRemote Mac Video Lab.app/Contents/MacOS/MacBridge' \
+  --encoder-self-test /absolute/new-output-directory \
+  --codec h264 --fps 30 --bitrate 8000000 \
+  --test-frames 60 --test-width 641 --test-height 359
+```
+
+输出目录须不存在、父目录已存在。帧数为 2..600，尺寸为 48..4096。生成
+`manifest.jsonl`、每帧独立的 `frame-NNNN.h264` 和 `encoder.jsonl`。manifest 为线上帧
+metadata 加相对 `file` 路径；含四个内部颜色样点、BGRA 期望和有损容差 40，供 Windows
+离线硬件解码回读验证方向、颜色及可见裁剪。中间一帧只发 keyframe 请求而不提交新图像，
+断言实际 IDR、总帧数及传输序号严格递增。编码成功不代替 Windows 解码成功。
+
+2026-10-14 的普通 Baseline `phase5/synthetic03/`、Constrained Baseline `synthetic04/`
+与普通 High `synthetic-high01/` 均出现 Windows 首帧 `MF_E_TRANSFORM_NEED_MORE_INPUT`。
+Constrained Baseline 修正 DXVA profile 兼容性，但不能消除首帧延迟。普通 CB 连续输入至第
+9 帧才输出第 1 帧；SPS 没有 bitstream restriction 声明。只改独立诊断样本的 SPS
+重排声明可即时解码，这个实验没有进入源码或最终码流。
+
+官方低延迟 High 的 `synthetic-high-ll03/` 则直接生成 `bitstream_restriction_flag=1`、
+`max_num_reorder_frames=0`、`max_dec_frame_buffering=8`。未经修改的 60 个 AU 均在 Windows
+逐次输入后立即输出，四个颜色样点通过；IDR 为 1、31，包含无新捕获的静帧恢复。
+这些结果验证离线编码／解码互通，不代替 SCK、QUIC、窗口呈现或交互延迟验收。
+
+最终 `phase5/build10` 使用同一低延迟配置；后台合成自测如下。耗时为 Mac 同一时钟下
+`encode_end_ns - encode_start_ns`，包含像素转换，首帧还包含 session 初始化；下表依
+`phase5/timing-summary.json` 排除首帧统计 p50/p95。自测逐帧等待输出且没有按帧率休眠，配置 60 fps
+不是已证明实时捕获／交付 60 fps。
+
+| 数据集 | 可见／编码尺寸 | 配置／数量 | 实际 IDR | 首帧编码／解码 | 热态编码 p50 / p95 | 热态解码 p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `synthetic-small-final01` | 641×359 / 656×368 | 30 fps / 60 | 1、31 | 360.84 / 46.61 ms | 5.78 / 7.87 ms | 0.446 / 0.884 ms |
+| `synthetic-1080-ll01` | 1921×1079 / 1936×1088 | 60 fps / 120 | 1、61 | 372.67 / 41.26 ms | 11.76 / 14.48 ms | 0.348 / 0.546 ms |
+
+两组都断言输出 `seq` 递增；静帧恢复的 `capture_seq` 分别保留 30、60，输出 `seq` 为
+31、61。Windows `decode-small-final01` 和 `decode-1080-final01` 已分别完成 60/60、120/120
+逐输入立即解码及四点颜色验证；主动跳过真实 P 帧后先返回 `MissingKeyframe`，后续 IDR
+恢复通过（`recovery_checked=true`）。manifest 保留逐帧时间及硬件证据。Windows 测得的是
+本机解码耗时，不能与 Mac 编码时间直接跨时钟相减，也不包含 QUIC 或显示呈现等待。
+
+API 依据：[硬件编码属性](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_usinghardwareacceleratedvideoencoder)、
+[压缩 session 生命周期](https://developer.apple.com/documentation/videotoolbox/vtcompressionsession-api-collection)、
+[SCK displayTime](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/displaytime)
+及设备 SDK 15.5。Apple 的 [低延迟码率模式](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_enablelowlatencyratecontrol)
+与 [WWDC21 官方讲解](https://developer.apple.com/videos/play/wwdc2021/10158/)说明其硬件编码与
+单帧输入／输出契约。[Chromium 固定版本的实现](https://chromium.googlesource.com/chromium/src/+/e102d7cb9bd8a6b610ca361cd9f07a7d434e9af6/media/gpu/mac/vt_video_encode_accelerator_mac.mm)
+也记录 RTVC 两种硬件属性缺失，并按精确 encoder ID 识别；这是交叉依据，不能替代本机属性读回。
+
 ## 本地 IPC 与有界队列
 
 桥创建两个 `AF_UNIX/SOCK_STREAM` 端点：
@@ -76,7 +194,7 @@ open -g -n -W '/path/to/lab/build/AnyRemote Mac Bridge.app' --args \
 | 路径 | 内容 |
 | --- | --- |
 | `BASE.control.sock` | 每行一个 JSON 控制请求、回复或事件；请求使用 `id` 关联回复。 |
-| `BASE.frames.sock` | `u32be metadata长度`、UTF-8 JSON metadata、`u32be JPEG长度`、JPEG bytes，连续重复。 |
+| `BASE.frames.sock` | `u32be metadata长度`、UTF-8 JSON metadata、`u32be payload长度`、payload bytes，连续重复；codec 由 metadata 指定。 |
 
 进程使用 `umask 077`，日志与 socket 权限为 `0600`；socket 父目录应由启动方设为
 `0700`。这是同一用户下的本地 IPC 权限边界，不做应用级身份认证，也不保证同用户的
@@ -92,9 +210,10 @@ open -g -n -W '/path/to/lab/build/AnyRemote Mac Bridge.app' --args \
 - 每个控制 peer 最多排队 128 条待写回复；超限会断开。socket 单次阻塞发送设置
   2 秒超时，这不是整个会话或整帧的绝对期限。
 - 帧通道只保留一个最新待发送帧；已经开始写出的帧不会被截断替换，因此可同时有
-  一帧在写、一帧等待。metadata 最多 64 KiB，JPEG 最多 16 MiB。
-- SCK 配置 queue depth 为 3，最短帧间隔为 1/15 秒。这不是 15 fps 交付保证；
-  全帧 JPEG quality 0.8 是验证链路，不能代表产品视频编码的性能。
+  一帧在写、一帧等待。metadata 最多 64 KiB，payload 最多 16 MiB。H.264 的替换会触发
+  参考依赖恢复；接收方不能把所有最新增量帧都当作独立图像。
+- SCK 配置 queue depth 为 3，最短帧间隔由 `--fps` 控制（默认 1/15 秒）。这不是
+  交付保证；JPEG 与 H.264 的实验性能需分别测量。
 
 ## 控制流程与三种代次
 
@@ -111,7 +230,7 @@ open -g -n -W '/path/to/lab/build/AnyRemote Mac Bridge.app' --args \
 | --- | --- |
 | `control_generation` | 主程序的控制许可代次。`attach`/`status` 和撤回事件报告当前值，`claim` 必须携带客户端实际观察到的当前值；旧排队 claim 不能跨本机撤回重新取得控制。 |
 | `epoch` | `claim` 返回的输入租约编号。`activate`、`key`、`text`、`pointer`、`scroll` 以及显式 `switch_out` 必须使用当前编号；claim 本身不激活应用。 |
-| `mapping_id` | 当前捕获图像与全局屏幕点的映射编号。pointer/scroll 使用裁剪后 JPEG 左上原点的像素 `x/y`，旧映射被拒绝；它不是输入控制权。 |
+| `mapping_id` | 当前捕获图像与全局屏幕点的映射编号。pointer/scroll 使用可见图像左上原点的像素 `x/y`，旧映射被拒绝；它不是输入控制权。 |
 
 目标变化、detach、捕获失败、断连和本机撤回会使许可或输入租约失效。会话切回
 （此前确实观察到 resign）、系统睡眠、目标退出、本机 **Release Remote Control**

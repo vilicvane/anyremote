@@ -1,6 +1,16 @@
-# macOS Remote 独立 QUIC/JPEG 交互实验
+# macOS Remote 独立 QUIC 视频／交互实验
 
 这是与正式 workspace、正式线协议隔离的实验入口。Mac 上 Rust host 连接已授权的原生 bridge；Windows eframe 窗口显示独立 JPEG 帧并发送控制消息。目的为验证真实 APP 交互、坐标映射、控制权交接和断连释放。**全帧 JPEG 不代表正式 codec、H.264、码率、延迟或产品性能路线已经完成。** Rust host 不申请屏幕录制或辅助功能权限，也不修改旧 probe 的二进制/TCC 身份。
+
+后续增加独立 `video`（H.264／D3D11）、`decode-check`（无窗口离线验证）和
+`measure`（仅收帧及分阶段测量）命令，详见 [视频延迟预研](../../../docs/mac-remote-video-prestudy.md)。
+
+`video` 默认 `--duration 0`，保持窗口和连接，直到用户关闭；无人值守采样可显式给出
+1–3600 秒期限。它只自动 Attach，F6 Claim、F8 Activate、F7 Release；此性能入口
+暂不包含 IME，中文继续使用原 JPEG／IMK 窗口。`start-video.ps1` 提供带独立日志的启动入口。
+CLI 保存的 `.h264` 是单个 AU，依赖帧需要同代前序 AU；不能将任意单个文件当作独立图片。
+`gui` 继续专门用于已验收的 JPEG／IMK 输入，不接受 H.264。
+新构建使用 `artifacts/mac-remote-video-target`，不得覆盖当前用户正在运行的旧客户端。
 
 ## 构建与身份
 
@@ -90,11 +100,19 @@ ALPN `anyremote-mac-lab-1`。连接后第一条双向流发送 `{"type":"hello",
 | 通道 | 格式 / 约束 |
 | --- | --- |
 | 长寿命双向控制流 | JSONL 请求 `{id,op,...}`，回执 `{id,ok,result/error}`，异步 `{event,...}`；单行 64 KiB |
-| 每帧独立单向流 | u32 BE 元数据长度、JSON 元数据、u32 BE JPEG 长度、JPEG、FIN；一条流仅一帧 |
+| 每帧独立单向流 | u32 BE 元数据长度、JSON 元数据、u32 BE payload 长度、JPEG 或单个 Annex B H.264 AU、FIN；一条流仅一帧 |
 | native control socket | 同一 JSONL；`keycodeMac`、epoch、control_generation 等字段不改写 |
 | native frames socket | 连续同格式帧记录，无 QUIC FIN；metadata 保留 source/content rect、倍率与 mapping ID |
 
-帧 metadata 必須有 `type:frame`、正数 `seq` / `mapping_id`、有效 `width` / `height`。JPEG 最多 16 MiB，单边最多 8192，像素最多 32 Mi。GUI 额外验证实际 JPEG 尺寸等于 metadata。host 最多一帧发送在途，加一个可替换的最新帧；不等待批次。3 秒发送截止包含申请 stream credit、写入和传输完成；超时丢弃这一独立 JPEG。控制与媒体任务分离，媒体仍共享同一 QUIC 拥塞控制，不能据此宣称输入完全无网络竞争。
+帧 metadata 必须有 `type:frame`、正数 `seq` / `mapping_id`、有效 `width` / `height`。
+payload 最多 16 MiB，单边最多 8192，像素最多 32 Mi。GUI 额外验证实际 JPEG 尺寸等于 metadata。
+codec 为 `jpeg` 或 `h264`；仅冻结旧 bridge 的精确 JPEG encoding tag 可省略 codec。
+H.264 要有 codec generation/sequence、frame_rate `[numerator,denominator]`、100ns PTS/duration、
+visible/coded 尺寸和实际 keyframe 标记；IDR 必须携带 SPS/PPS。客户端再交给有状态解码器验证。
+host 最多 3 帧并行发送和 20 MiB 在途预算，另有一个可替换最新槽；250 ms 实时期满淘汰旧帧。
+控制与媒体任务分离且控制 stream 优先，但共享同一 QUIC 拥塞控制，不能宣称输入完全无网络竞争。
+JPEG 独立帧可直接丢弃；H.264 丢失由 `media_loss` 事件及 decoder 序号检查触发关键帧恢复，
+不能把关键帧请求 ACK 当作已经恢复出图。具体恢复状态、测量口径和设备结果见视频报告。
 
 任一控制/原生流 EOF、QUIC 关闭或转发任务错误，host 取消全部通道、释放两根 native socket。原生 bridge 负责实际松键/松鼠标；host 的 `native_session_disconnected` 日志只证明 socket 关闭请求，应核对 native release 回执。客户端显式关闭会立即关闭 QUIC；网络黑洞由 12 秒 idle timeout 最终触发清理，3 秒 keepalive 用于失联检测与 NAT 状态，不能声称瞬时断网释放。JSON/帧开始后的单条记录期限 10 秒，控制写入 5 秒，GUI 回复期限 10 秒，均为协议/恢复期限。
 

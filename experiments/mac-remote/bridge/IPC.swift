@@ -11,6 +11,7 @@ final class BridgePeer {
     private var closed = false
     private let writer = DispatchQueue(label: "dev.anyremote.bridge.writer")
     var onClose: (() -> Void)?
+    var onFrameDropped: (() -> Void)?
 
     init(fd: Int32, frames: Bool) {
         self.fd = fd
@@ -36,16 +37,20 @@ final class BridgePeer {
     deinit { Darwin.close(fd) }
     func finishReading() { stop() }
 
-    func send(_ data: Data) {
+    @discardableResult
+    func send(_ data: Data) -> Bool {
         lock.lock()
-        if closed { lock.unlock(); return }
+        if closed { lock.unlock(); return false }
+        let dropped = frames && !pending.isEmpty
         if frames { pending.removeAll(keepingCapacity: true) }
-        if pending.count >= 128 { lock.unlock(); stop(); return }
+        if pending.count >= 128 { lock.unlock(); stop(); return false }
         pending.append(data)
         let start = !writing
         writing = true
         lock.unlock()
+        if dropped { onFrameDropped?() }
         if start { writer.async { self.drain() } }
+        return true
     }
 
     private func drain() {
@@ -83,6 +88,7 @@ final class BridgeIPC {
     private var stopping = false
     var onRequest: ((BridgePeer, [String: Any]) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onFrameDropped: (() -> Void)?
 
     func isCurrent(_ peer: BridgePeer) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -136,6 +142,7 @@ final class BridgeIPC {
                 return
             }
             let peer = BridgePeer(fd: accepted, frames: isFrames)
+            if isFrames { peer.onFrameDropped = { [weak self] in self?.onFrameDropped?() } }
             peer.onClose = { [weak self, weak peer] in
                 guard let peer else { return }
                 self?.peerClosed(peer)
@@ -200,19 +207,19 @@ final class BridgeIPC {
         current?.send(data)
     }
 
-    func frame(_ frame: BridgeFrame) {
+    func frame(_ frame: BridgeFrame) -> Bool {
         guard let metadata = try? JSONSerialization.data(withJSONObject: frame.metadata), metadata.count <= 65536,
-              frame.jpeg.count <= 16 * 1024 * 1024 else { return }
+              frame.payload.count <= 16 * 1024 * 1024 else { return false }
         lock.lock(); let current = frames; lock.unlock()
-        guard let current else { return }
+        guard let current else { return false }
         var data = Data()
         var metaSize = UInt32(metadata.count).bigEndian
-        var imageSize = UInt32(frame.jpeg.count).bigEndian
+        var imageSize = UInt32(frame.payload.count).bigEndian
         withUnsafeBytes(of: &metaSize) { data.append(contentsOf: $0) }
         data.append(metadata)
         withUnsafeBytes(of: &imageSize) { data.append(contentsOf: $0) }
-        data.append(frame.jpeg)
-        current.send(data)
+        data.append(frame.payload)
+        return current.send(data)
     }
 
     func stop() {
