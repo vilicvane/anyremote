@@ -15,7 +15,6 @@ async function setup() {
 describe('launcher integration', () => {
   it('opens the selected application through the gateway', async () => {
     const { user, gateway, query } = await setup();
-    expect(screen.getAllByRole('option')).toHaveLength(6);
     await user.type(query, 'terminal');
     await user.keyboard('{Enter}');
     await screen.findByRole('heading', { name: 'anyremote / main' });

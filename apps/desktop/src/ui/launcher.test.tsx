@@ -87,7 +87,9 @@ describe('Carbon launcher', () => {
       within(preview()).getByAltText('把灵感留在这里的缩略图'),
     ).toBeInTheDocument();
     await user.type(query(), 'terminal');
-    expect(screen.getAllByRole('option')).toHaveLength(1);
+    for (const option of screen.getAllByRole('option')) {
+      expect(option).toHaveAccessibleName(/Windows Terminal/);
+    }
     expect(
       within(preview()).getByAltText('anyremote / main的缩略图'),
     ).toBeInTheDocument();

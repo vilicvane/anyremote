@@ -164,6 +164,231 @@
         "width": 1280,
         "height": 800
       }
+    },
+    {
+      "id": "code-main-2",
+      "applicationId": "code",
+      "title": "AnyRemote · 客户端 · 2",
+      "subtitle": "src / workspace.tsx",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/code-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "browser-main-2",
+      "applicationId": "edge",
+      "title": "把灵感留在这里 · 2",
+      "subtitle": "团队工作空间 · 项目看板",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/browser-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "music-main-2",
+      "applicationId": "music",
+      "title": "专注，此刻 · 2",
+      "subtitle": "为心流留一点空间",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/music-main.svg",
+        "width": 720,
+        "height": 900
+      }
+    },
+    {
+      "id": "terminal-main-2",
+      "applicationId": "terminal",
+      "title": "anyremote / main · 2",
+      "subtitle": "PowerShell · 开发环境",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/terminal-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "files-main-2",
+      "applicationId": "files",
+      "title": "项目资源 · 2",
+      "subtitle": "正在复制 24 个项目",
+      "progress": {
+        "state": "normal",
+        "value": 64
+      },
+      "thumbnail": {
+        "url": "/demo-thumbnails/files-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "design-main-2",
+      "applicationId": "design",
+      "title": "一个更近的工作空间 · 2",
+      "subtitle": "AnyRemote · 视觉探索",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/design-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "code-main-3",
+      "applicationId": "code",
+      "title": "AnyRemote · 客户端 · 3",
+      "subtitle": "src / workspace.tsx",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/code-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "browser-main-3",
+      "applicationId": "edge",
+      "title": "把灵感留在这里 · 3",
+      "subtitle": "团队工作空间 · 项目看板",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/browser-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "music-main-3",
+      "applicationId": "music",
+      "title": "专注，此刻 · 3",
+      "subtitle": "为心流留一点空间",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/music-main.svg",
+        "width": 720,
+        "height": 900
+      }
+    },
+    {
+      "id": "terminal-main-3",
+      "applicationId": "terminal",
+      "title": "anyremote / main · 3",
+      "subtitle": "PowerShell · 开发环境",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/terminal-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "files-main-3",
+      "applicationId": "files",
+      "title": "项目资源 · 3",
+      "subtitle": "正在复制 24 个项目",
+      "progress": {
+        "state": "normal",
+        "value": 64
+      },
+      "thumbnail": {
+        "url": "/demo-thumbnails/files-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "design-main-3",
+      "applicationId": "design",
+      "title": "一个更近的工作空间 · 3",
+      "subtitle": "AnyRemote · 视觉探索",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/design-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "code-main-4",
+      "applicationId": "code",
+      "title": "AnyRemote · 客户端 · 4",
+      "subtitle": "src / workspace.tsx",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/code-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "browser-main-4",
+      "applicationId": "edge",
+      "title": "把灵感留在这里 · 4",
+      "subtitle": "团队工作空间 · 项目看板",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/browser-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "music-main-4",
+      "applicationId": "music",
+      "title": "专注，此刻 · 4",
+      "subtitle": "为心流留一点空间",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/music-main.svg",
+        "width": 720,
+        "height": 900
+      }
+    },
+    {
+      "id": "terminal-main-4",
+      "applicationId": "terminal",
+      "title": "anyremote / main · 4",
+      "subtitle": "PowerShell · 开发环境",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/terminal-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "files-main-4",
+      "applicationId": "files",
+      "title": "项目资源 · 4",
+      "subtitle": "正在复制 24 个项目",
+      "progress": {
+        "state": "normal",
+        "value": 64
+      },
+      "thumbnail": {
+        "url": "/demo-thumbnails/files-main.svg",
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "id": "design-main-4",
+      "applicationId": "design",
+      "title": "一个更近的工作空间 · 4",
+      "subtitle": "AnyRemote · 视觉探索",
+      "progress": null,
+      "thumbnail": {
+        "url": "/demo-thumbnails/design-main.svg",
+        "width": 1280,
+        "height": 800
+      }
     }
   ],
   "mediaSessions": [
