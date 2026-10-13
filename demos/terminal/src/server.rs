@@ -1,6 +1,6 @@
 use crate::transport::{self, Identity, Message};
 use anyhow::{Context, Result};
-use anyremote_terminal::linux::{
+use anyremote_tmux::linux::{
     Name, Size, Tmux,
     control::{Control, Event, PaneId},
 };

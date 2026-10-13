@@ -9,7 +9,7 @@ publish = false
 
 [features]
 default = ["source"]
-source = ["dep:anyremote-capture"]
+source = ["dep:anyremote-windows-capture"]
 
 [[bin]]
 name = "shell-preview"
@@ -18,7 +18,7 @@ required-features = ["source"]
 
 [dependencies]
 anyhow = "1"
-anyremote-capture = { path = "../../crates/anyremote-capture", optional = true }
+anyremote-windows-capture = { path = "../../crates/anyremote-windows-capture", optional = true }
 clap = { version = "4", features = ["derive"] }
 lz4_flex = "0.14"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

@@ -6,11 +6,11 @@
 
 | 包 | 能力 |
 | --- | --- |
-| [anyremote-capture](crates/anyremote-capture/) | Windows 窗口/显示器捕获与自有 GPU 帧 |
+| [anyremote-windows-capture](crates/anyremote-windows-capture/) | Windows 窗口/显示器捕获与自有 GPU 帧 |
 | [anyremote-input](crates/anyremote-input/) | 原始键盘同步与鼠标输入所有权 |
-| [anyremote-audio](crates/anyremote-audio/) | 进程音频、默认麦克风及事件取消 |
-| [anyremote-webauthn](crates/anyremote-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
-| [anyremote-terminal](crates/anyremote-terminal/) | tmux pane 原始输入输出、状态快照及 Linux PTY |
+| [anyremote-windows-audio](crates/anyremote-windows-audio/) | Windows 进程音频、默认麦克风及事件取消 |
+| [anyremote-windows-webauthn](crates/anyremote-windows-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
+| [anyremote-tmux](crates/anyremote-tmux/) | Linux 上的 tmux pane 输入输出、状态快照及 tmux PTY 附着 |
 
 模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
 

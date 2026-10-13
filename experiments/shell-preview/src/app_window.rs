@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use anyremote_capture::{Capture, ErrorKind, Frame, Options, Target};
+use anyremote_windows_capture::{Capture, ErrorKind, Frame, Options, Target};
 use windows::{
     Win32::{
         Foundation::*,

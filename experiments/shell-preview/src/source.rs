@@ -3,7 +3,7 @@ use crate::activation_guard::{PanelActivationLease, PanelLifetime};
 use crate::app_window::{AppMode, AppWindow};
 use crate::{Command, Surface, Update};
 use anyhow::{Context, Result, ensure};
-use anyremote_capture::{Capture, Target};
+use anyremote_windows_capture::{Capture, Target};
 use serde_json::json;
 use std::{
     cell::RefCell,
@@ -1125,7 +1125,7 @@ impl State {
         let weak = Arc::downgrade(&self.shared);
         self.capture = Some(Capture::start(
             target,
-            anyremote_capture::Options {
+            anyremote_windows_capture::Options {
                 allow_software: true,
                 ..Default::default()
             },

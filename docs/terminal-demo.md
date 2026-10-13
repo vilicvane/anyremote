@@ -87,7 +87,7 @@ bash scripts/Test-TerminalByobu.sh
 
 ## 实现边界
 
-- 公共库：`anyremote-terminal::linux::control`。提供 pane 枚举、类型化 ID、
+- 公共库：`anyremote_tmux::linux::control`（包名 `anyremote-tmux`）。提供 pane 枚举、类型化 ID、
   原始输入输出、屏幕状态快照、显式断开；不包含 QUIC 或 Demo 线协议。
 - 连接模型：一条 QUIC 连接、一条双向 stream 对应一个终端。上行有序传输 pane
   选择、输入、尺寸和 detach，下行传输初始快照的 VT 重绘及后续原始输出。

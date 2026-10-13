@@ -56,7 +56,7 @@ socket=$2
 session=$3
 for value in "$socket" "$session"; do
     # windows.tmux is expanded as command-line words by Byobu. Keep values
-    # within the same bounded name alphabet accepted by anyremote-terminal.
+    # within the same bounded name alphabet accepted by anyremote-tmux.
     [[ $value =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]] || die "Invalid tmux name: $value"
 done
 command -v byobu-tmux >/dev/null || die 'Install Byobu with its tmux backend first.'

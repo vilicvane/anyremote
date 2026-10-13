@@ -4,17 +4,25 @@
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |
-| `anyremote-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限和 UAC 路由 |
+| `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限和 UAC 路由 |
 | `anyremote-input` | 原始键盘消息解析、发送批次确认、失焦/重连屏障、鼠标按键所有权和失败释放保留 | 有序传输、接收端键盘状态和 OS 注入、坐标映射、权限及 IME |
-| `anyremote-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
-| `anyremote-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
-| `anyremote-terminal` | tmux Control Mode、pane 输入输出与状态快照、Linux 自有 PTY、明确 detach/reap | 认证、网络、控制端租约、终端渲染与完整状态恢复、布局与会话结束策略 |
+| `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
+| `anyremote-windows-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
+| `anyremote-tmux` | Linux 上的 tmux Control Mode、pane 输入输出与状态快照、tmux PTY 附着、明确 detach/reap | 认证、网络、控制端租约、终端渲染与完整状态恢复、布局与会话结束策略 |
+
+## 命名与平台边界
+
+Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D11、WASAPI 与系统 WebAuthn 语义不隐含跨平台承诺。`anyremote-input` 保持平台无关，只提供输入状态和所有权模型；Win32 消息解析不调用 Windows API。
+
+`anyremote-tmux` 按其实际能力命名，当前仍只在 Linux 导出 `linux` 模块。Control Mode 与 PTY 附着都围绕同一个 tmux socket/session：前者访问受管理 pane，后者转发完整 tmux 前端。`Pty` 只能由 tmux 附着获得，没有独立创建 PTY 或启动任意命令的公开入口，因此本次不拆通用 PTY 包，也不新增终端抽象层。
+
+这些包尚未发布，重命名后使用新包名和 Rust crate 路径，不保留旧名转发包。Terminal Demo 仍叫 `anyremote-terminal-demo`；它的服务名、socket 名及协议标识属于演示程序，不随基础库重命名。
 
 ## 公共 API 约定
 
 每个包有独立 metadata、MIT 文件、README、变更记录、rustdoc 和示例。公共条目缺文档会导致编译失败。当前版本为 0.1.0，尚未承诺稳定 API；后续不兼容修改提升 0.x minor，兼容修复提升 patch。发布前单独检查包名、版本和 crates.io 状态。
 
-窗口、音频和认证仅在 Windows 导出运行接口；terminal 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
+窗口、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
 
 库不启动全局 runtime、不引入轮询计时器、不擅自启动提权助手、不改变设备默认设置。阻塞 API 明确标注，回调不承担未界定的后台队列。源关闭、设备变化、取消、输入同步失败与系统错误可由调用方区分；系统错误保留原始 HRESULT 和错误链。
 
@@ -59,3 +67,10 @@ WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动
 - 本机证据保存在忽略目录 `artifacts/crates-20261009/`，包括 `capture-vm-resize-test.json` 与 `audio-vm-test.json`。库与示例不依赖这些文件。
 
 这些结果确认了抽取后已覆盖的资源和状态语义，不能替代后续产品中的编码、传输、真实认证、麦克风信号和完整 APP/桌面切换验收。
+
+## 包重命名验证（2026-10-13）
+
+- Windows workspace 的全部 target 测试、文档示例、严格 Clippy、严格 rustdoc、Rust 1.88 编译及五个公共包的打包后独立构建通过。
+- Linux workspace 测试和严格 Clippy 通过，包含隔离 tmux server 上的 pane 输入/快照与 detach/reap 集成测试；`anyremote-tmux` 打包后在 Linux 独立构建通过。
+- 独立消费者 `experiments/shell-preview` 的全部 target 编译、严格 Clippy、无默认 feature 构建和研究快照导出脚本的依赖过滤检查通过。两个 lockfile 没有升级外部依赖。
+- 修正捕获测试的 crate 文档与平台条件属性顺序，使非 Windows 构建继续满足 `missing_docs`。本次没有重跑需要实验 VM 的 Windows 捕获/音频设备测试，也没有执行真实认证或重新导出预研快照。

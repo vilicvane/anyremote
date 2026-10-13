@@ -120,7 +120,7 @@ fixture 另有一个释放阶段的异步交接：隐藏标签代理收到激活
 
 2026-10-11，在专用 Windows 11 VM 中验证：把远端原生任务栏预览面板捕获为像素，经 QUIC 传到 Host，再把点击传回远端 Shell。已拿到红、绿、蓝三个原生标签预览，并通过同一链路选择绿色标签、关闭蓝色标签。源程序日志确认执行了对应动作。
 
-实现位于独立、MIT、`publish=false` 的 [shell-preview 实验](../experiments/shell-preview/README.md)。它复用正式仓库的 `anyremote-capture`，尚未接入完整产品客户端。本轮“画面转发”使用逐帧 LZ4 无损压缩，没有接入 H.264 等视频编码器。
+实现位于独立、MIT、`publish=false` 的 [shell-preview 实验](../experiments/shell-preview/README.md)。它复用正式仓库的 `anyremote-windows-capture`，尚未接入完整产品客户端。本轮“画面转发”使用逐帧 LZ4 无损压缩，没有接入 H.264 等视频编码器。
 
 先前独立实验客户端默认最小化启动，通过本机任务栏图标的悬停打开预览。它把这个入口与一个明确绑定的远端 APP HWND/PID 接通：还原本地窗口可查看并点击实际 APP，任务栏浮层仍显示该 APP 的远端原生预览；同时加入原生 DPI 和双向焦点同步。**真实 VM 网络探针通过 DPI、焦点与恢复验证；最终三标签实验的 Host 组合验收也已通过，用户确认“正常弹出并能操作”。** 下文保留各阶段证据，不将这次验收扩大为完整客户端整合、所有 APP 或全部 Shell 用法的兼容性结论。
 

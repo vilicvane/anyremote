@@ -33,7 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo test -p anyremote-input --locked
-      - run: cargo test -p anyremote-terminal --locked -- --include-ignored
+      - run: cargo test -p anyremote-tmux --locked -- --include-ignored
       - run: cargo test -p anyremote-terminal-demo --locked
-      - run: cargo clippy -p anyremote-terminal -p anyremote-terminal-demo --all-targets --locked -- -D warnings
+      - run: cargo clippy -p anyremote-tmux -p anyremote-terminal-demo --all-targets --locked -- -D warnings
       - run: cargo check --workspace --all-targets --locked

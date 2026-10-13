@@ -1,0 +1,20 @@
+[package]
+name = "anyremote-tmux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Event-driven Linux tmux pane control and frontend PTY attachments"
+readme = "README.md"
+keywords = ["terminal", "pty", "tmux", "linux"]
+categories = ["os::unix-apis", "asynchronous"]
+include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true
+nix = { version = "0.30", features = ["term", "fs", "process"] }
+
+[lints]
+workspace = true

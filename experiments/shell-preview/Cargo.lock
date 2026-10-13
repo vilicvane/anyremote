@@ -59,19 +59,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "anyremote-capture"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "windows",
-]
-
-[[package]]
 name = "anyremote-shell-preview-lab"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "anyremote-capture",
+ "anyremote-windows-capture",
  "clap",
  "lz4_flex",
  "quinn",
@@ -80,6 +72,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows",
+]
+
+[[package]]
+name = "anyremote-windows-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "windows",
 ]
 

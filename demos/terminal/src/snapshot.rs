@@ -1,6 +1,6 @@
 //! Demo adapter from a tmux screen snapshot to a native VT terminal.
 //! Live application output bypasses this entirely.
-use anyremote_terminal::linux::control::PaneSnapshot;
+use anyremote_tmux::linux::control::PaneSnapshot;
 use std::io::Write;
 
 pub fn render(snapshot: &PaneSnapshot) -> Vec<u8> {
