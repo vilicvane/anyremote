@@ -60,5 +60,7 @@ Secure desktops and elevated-target input are not implemented by this host.
 Stdout is JSONL. Its `ready` event includes PID, bound address, session ID and
 authorized window IDs/HWNDs. Diagnostic events, including fixture input, go to
 stderr. Write `quit` on stdin or press Ctrl+C for explicit cleanup and shutdown.
+The `activation_attempt` diagnostic includes request time, calling/target thread
+IDs, the native return value and immediate foreground HWNDs for activation issues.
 Window enumeration, metadata, presentation and native-input verification are
 provided by the separate debug client and acceptance scripts.

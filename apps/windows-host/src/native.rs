@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        System::{
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+            Threading::GetCurrentThreadId,
+        },
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::PCWSTR,
@@ -53,19 +57,62 @@ pub(crate) fn title(target: &TrackedWindow) -> Result<String> {
     Ok(String::from_utf16_lossy(&text[..count.max(0) as usize]))
 }
 
-pub(crate) fn activate(target: &TrackedWindow) -> Result<()> {
+pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64) -> Result<()> {
     target.validate()?;
+    let started = Instant::now();
+    let requested_at_unix_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|time| time.as_micros());
     // SAFETY: the strong window lease is checked before operating on this explicit target.
-    unsafe {
-        if IsIconic(target.hwnd()).as_bool() {
+    let (calling_tid, target_tid, target_pid, before, after, minimized, returned) = unsafe {
+        let calling_tid = GetCurrentThreadId();
+        let mut target_pid = 0;
+        let target_tid = GetWindowThreadProcessId(target.hwnd(), Some(&mut target_pid));
+        let before = GetForegroundWindow();
+        let minimized = IsIconic(target.hwnd()).as_bool();
+        if minimized {
             let _ = ShowWindowAsync(target.hwnd(), SW_RESTORE);
         }
-        let _ = SetForegroundWindow(target.hwnd());
-    }
-    target.validate()?;
+        let returned = SetForegroundWindow(target.hwnd()).as_bool();
+        let after = GetForegroundWindow();
+        (
+            calling_tid,
+            target_tid,
+            target_pid,
+            before,
+            after,
+            minimized,
+            returned,
+        )
+    };
+    let validation = target.validate();
+    // Preserve the native return and both observations: a delayed transition must
+    // not be diagnosed as a policy denial solely from the immediate HWND sample.
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event":"activation_attempt",
+            "connection_id":connection,
+            "request_id":request_id,
+            "requested_at_unix_us":requested_at_unix_us,
+            "elapsed_us":started.elapsed().as_micros(),
+            "calling_pid":std::process::id(),
+            "calling_tid":calling_tid,
+            "target_pid":target_pid,
+            "target_tid":target_tid,
+            "target_hwnd":target.hwnd().0 as usize,
+            "window_id":target.id().value(),
+            "foreground_before":before.0 as usize,
+            "foreground_after":after.0 as usize,
+            "minimized_before":minimized,
+            "set_foreground_returned":returned,
+            "identity_valid_after":validation.is_ok(),
+        })
+    );
+    validation?;
     ensure!(
-        // SAFETY: read-only foreground query after the activation request.
-        unsafe { GetForegroundWindow() } == target.hwnd(),
+        after == target.hwnd(),
         "Windows denied foreground activation; no input was injected"
     );
     Ok(())

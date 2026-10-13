@@ -502,6 +502,8 @@ impl Runtime {
                         .as_ref()
                         .context("attachment is no longer active")?
                         .target,
+                    connection,
+                    request.id,
                 )?;
                 self.emit(
                     connection,
