@@ -411,7 +411,7 @@ export function Launcher({
                   }}
                   onClick={() => execute(entry)}
                 >
-                  <AppIcon kind={entry.application.kind} />
+                  <AppIcon application={entry.application} />
                   <span className="launcher-copy">
                     <span className="launcher-title" title={entry.window.title}>
                       {entry.window.title}
@@ -419,44 +419,48 @@ export function Launcher({
                     <span className="launcher-meta">
                       <span className="launcher-meta-text">
                         {entry.application.name}
-                        {media
+                        {media &&
+                        media.tracks[media.trackIndex]!.title !==
+                          entry.window.title
                           ? ` · ${media.tracks[media.trackIndex]!.title}`
                           : ''}
                       </span>
-                      {progress && (
-                        <span
-                          className="launcher-progress"
-                          data-state={progress.state}
-                          role="progressbar"
-                          aria-label="远端任务进度"
-                          aria-valuenow={
-                            progress.state === 'indeterminate'
-                              ? undefined
-                              : progress.value
-                          }
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                        >
-                          <span
-                            style={{
-                              width:
-                                progress.state === 'indeterminate'
-                                  ? '40%'
-                                  : `${progress.value}%`,
-                            }}
-                          />
-                        </span>
-                      )}
                     </span>
                   </span>
                   <span className="launcher-accessory">
-                    {media &&
-                      (media.playing ? (
-                        <AudioLines aria-label="正在播放" />
-                      ) : (
-                        <Pause aria-label="已暂停" />
-                      ))}
-                    {entry.mapped && <span>已映射</span>}
+                    <span className="launcher-status">
+                      {media &&
+                        (media.playing ? (
+                          <AudioLines aria-label="正在播放" />
+                        ) : (
+                          <Pause aria-label="已暂停" />
+                        ))}
+                      {entry.mapped && <span>已映射</span>}
+                    </span>
+                    {progress && (
+                      <span
+                        className="launcher-progress"
+                        data-state={progress.state}
+                        role="progressbar"
+                        aria-label="远端任务进度"
+                        aria-valuenow={
+                          progress.state === 'indeterminate'
+                            ? undefined
+                            : progress.value
+                        }
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      >
+                        <span
+                          style={{
+                            width:
+                              progress.state === 'indeterminate'
+                                ? '40%'
+                                : `${progress.value}%`,
+                          }}
+                        />
+                      </span>
+                    )}
                   </span>
                 </button>
               );
@@ -490,7 +494,7 @@ export function Launcher({
               </button>
             </div>
             <div className="launcher-panel-identity">
-              <AppIcon kind={target.application.kind} />
+              <AppIcon application={target.application} />
               <div className="launcher-copy">
                 <div className="launcher-title" title={target.window.title}>
                   {target.window.title}

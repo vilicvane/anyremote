@@ -31,6 +31,7 @@ pub struct Application {
     pub backend_id: String,
     pub name: String,
     pub kind: String,
+    pub icon_url: Option<String>,
     pub capabilities: Capabilities,
 }
 

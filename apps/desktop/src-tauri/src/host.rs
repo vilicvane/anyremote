@@ -113,7 +113,7 @@ async fn open_window(app: AppHandle, host: &Host, window_id: String) -> Result<(
     .title(format!("{} — AnyRemote", remote.title))
     .inner_size(1080.0, 760.0)
     .min_inner_size(720.0, 520.0)
-    .icon(crate::icons::application(&application.kind))
+    .icon(crate::icons::application(&application.id))
     .map_err(|error| error.to_string())?
     .visible(false)
     .build()

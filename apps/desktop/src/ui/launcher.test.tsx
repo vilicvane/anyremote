@@ -78,20 +78,20 @@ describe('Carbon launcher', () => {
     const { user, gateway, dismiss } = await setup();
     expect(query()).toHaveFocus();
     expect(
-      within(preview()).getByAltText('AnyRemote · 客户端的缩略图'),
+      within(preview()).getByAltText('Workspace notes.txt的缩略图'),
     ).toBeInTheDocument();
     expect(within(preview()).queryByRole('button')).not.toBeInTheDocument();
     await user.keyboard('{ArrowDown}');
     expect(query()).toHaveFocus();
     expect(
-      within(preview()).getByAltText('把灵感留在这里的缩略图'),
+      within(preview()).getByAltText('AnyRemote — Workspace的缩略图'),
     ).toBeInTheDocument();
     await user.type(query(), 'terminal');
     for (const option of screen.getAllByRole('option')) {
       expect(option).toHaveAccessibleName(/Windows Terminal/);
     }
     expect(
-      within(preview()).getByAltText('anyremote / main的缩略图'),
+      within(preview()).getByAltText('AnyRemote workspace的缩略图'),
     ).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
@@ -116,13 +116,13 @@ describe('Carbon launcher', () => {
 
   it('ignores composing Enter, Escape, arrows and command K', async () => {
     const { user, execute, dismiss } = await setup();
-    await user.type(query(), '音乐');
+    await user.type(query(), '媒体播放器');
     fireEvent.compositionStart(query());
     fireEvent.keyDown(query(), { key: 'Enter', isComposing: true });
     fireEvent.keyDown(query(), { key: 'Escape' });
     fireEvent.keyDown(query(), { key: 'ArrowDown' });
     fireEvent.keyDown(query(), { key: 'k', ctrlKey: true });
-    expect(query()).toHaveValue('音乐');
+    expect(query()).toHaveValue('媒体播放器');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(execute).not.toHaveBeenCalled();
     expect(dismiss).not.toHaveBeenCalled();
@@ -133,7 +133,7 @@ describe('Carbon launcher', () => {
 
   it('restores query, selection and scroll after operations before clearing and dismissing', async () => {
     const { user, dismiss } = await setup();
-    await user.type(query(), '音乐');
+    await user.type(query(), '媒体播放器');
     const scroller = screen.getByRole('listbox', {
       name: '窗口',
     }).parentElement!;
@@ -144,11 +144,11 @@ describe('Carbon launcher', () => {
     expect(within(panel).getByRole('button', { name: /^播放/ })).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(query()).toHaveValue('音乐');
+    expect(query()).toHaveValue('媒体播放器');
     expect(query()).toHaveFocus();
     expect(scroller.scrollTop).toBe(70);
     expect(
-      within(preview()).getByAltText('专注，此刻的缩略图'),
+      within(preview()).getByAltText('A quieter place的缩略图'),
     ).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(query()).toHaveValue('');
@@ -169,7 +169,7 @@ describe('Carbon launcher', () => {
     expect(dismiss).not.toHaveBeenCalled();
     expect(query()).toHaveValue('terminal');
     expect(
-      within(preview()).getByAltText('anyremote / main的缩略图'),
+      within(preview()).getByAltText('AnyRemote workspace的缩略图'),
     ).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
@@ -178,7 +178,7 @@ describe('Carbon launcher', () => {
 
   it('keeps the media target locked and supports consecutive keyboard actions', async () => {
     const { user, gateway, dismiss } = await setup();
-    await user.type(query(), '音乐');
+    await user.type(query(), '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
     await user.keyboard('{Enter}');
     expect(await screen.findByRole('button', { name: /^暂停/ })).toHaveFocus();
@@ -209,7 +209,7 @@ describe('Carbon launcher', () => {
 
   it('recovers focus and rejects stale operations after the target disconnects', async () => {
     const { user, gateway, replace, execute } = await setup();
-    await user.type(query(), '音乐');
+    await user.type(query(), '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
     const state = await gateway.snapshot();
     replace({
@@ -246,7 +246,7 @@ describe('Carbon launcher', () => {
 
   it('resets focus and returns from actions to preview on native activation', async () => {
     const { user, activate } = await setup();
-    await user.type(query(), '音乐');
+    await user.type(query(), '媒体播放器');
     await user.click(screen.getByRole('button', { name: '操作' }));
     expect(screen.getByRole('button', { name: /^播放/ })).toHaveFocus();
     activate();
@@ -254,7 +254,7 @@ describe('Carbon launcher', () => {
     expect(query()).toHaveValue('');
     expect(query()).toHaveFocus();
     expect(
-      within(preview()).getByAltText('AnyRemote · 客户端的缩略图'),
+      within(preview()).getByAltText('Workspace notes.txt的缩略图'),
     ).toBeInTheDocument();
   });
 });

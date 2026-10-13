@@ -1,15 +1,29 @@
 import * as Tooltip from '@radix-ui/react-tooltip';
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import { useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import type { RemoteApplication } from '../domain/model';
 
-export function AppIcon({ kind }: { kind: RemoteApplication['kind'] }) {
+export function AppIcon({ application }: { application: RemoteApplication }) {
+  return (
+    <ApplicationIcon
+      key={`${application.id}:${application.iconUrl ?? ''}`}
+      application={application}
+    />
+  );
+}
+
+function ApplicationIcon({ application }: { application: RemoteApplication }) {
+  const [failed, setFailed] = useState(false);
+  const source = failed ? null : application.iconUrl;
+
   return (
     <img
       className="app-icon"
-      src={`/app-icons/${kind}.svg`}
+      src={source ?? `/app-icons/${application.kind}.svg`}
       alt=""
       width={36}
       height={36}
+      draggable={false}
+      onError={source ? () => setFailed(true) : undefined}
     />
   );
 }

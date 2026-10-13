@@ -17,7 +17,7 @@ describe('launcher integration', () => {
     const { user, gateway, query } = await setup();
     await user.type(query, 'terminal');
     await user.keyboard('{Enter}');
-    await screen.findByRole('heading', { name: 'anyremote / main' });
+    await screen.findByRole('heading', { name: 'AnyRemote workspace' });
     expect((await gateway.snapshot()).mappings).toEqual([
       { windowId: 'terminal-main' },
     ]);
@@ -26,9 +26,9 @@ describe('launcher integration', () => {
 
   it('opens a window and returns after closing its local mapping', async () => {
     const { user, gateway, query } = await setup();
-    await user.type(query, 'code');
+    await user.type(query, '记事本');
     await user.keyboard('{Enter}');
-    await screen.findByRole('heading', { name: 'AnyRemote · 客户端' });
+    await screen.findByRole('heading', { name: 'Workspace notes.txt' });
     expect((await gateway.snapshot()).mappings).toEqual([
       { windowId: 'code-main' },
     ]);
@@ -51,7 +51,7 @@ describe('launcher integration', () => {
     expect(query).toHaveValue('terminal');
     expect(location.hash).toBe('');
     await user.keyboard('{Enter}');
-    await screen.findByRole('heading', { name: 'anyremote / main' });
+    await screen.findByRole('heading', { name: 'AnyRemote workspace' });
     expect(open).toHaveBeenCalledTimes(2);
   });
 
@@ -71,7 +71,7 @@ describe('launcher integration', () => {
 
   it('resets the launcher when its host requests activation', async () => {
     const { user, gateway, query } = await setup();
-    await user.type(query, '音乐');
+    await user.type(query, '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
     await act(() => gateway.showLibrary());
     await waitFor(() =>

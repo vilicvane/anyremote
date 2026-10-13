@@ -49,7 +49,7 @@ type Activate = Rc<dyn Fn(String, Arc<AtomicBool>)>;
 struct Entry {
     window_id: String,
     title: String,
-    kind: String,
+    application_id: String,
 }
 
 fn entries(directory: &Directory) -> Vec<Entry> {
@@ -65,7 +65,7 @@ fn entries(directory: &Directory) -> Vec<Entry> {
             Some(Entry {
                 window_id: window.id.clone(),
                 title: format!("{} · {}", app.name, window.title),
-                kind: app.kind.clone(),
+                application_id: app.id.clone(),
             })
         })
         .collect()
@@ -280,7 +280,7 @@ fn install_group(parent: HWND, entries: Vec<Entry>, activate: Activate) -> Resul
             let target = Rc::new(Target {
                 parent,
                 preview_requested: Cell::new(false),
-                icon: Icon::from_image(&icons::application(&entry.kind))?,
+                icon: Icon::from_image(&icons::application(&entry.application_id))?,
                 entry,
                 alive: alive.clone(),
                 activate: activate.clone(),
@@ -411,7 +411,11 @@ unsafe extern "system" fn proxy_proc(
                 };
                 let result = bounds
                     .and_then(|(width, height)| {
-                        Bitmap::from_icon(&icons::application(&target.entry.kind), width, height)
+                        Bitmap::from_icon(
+                            &icons::application(&target.entry.application_id),
+                            width,
+                            height,
+                        )
                     })
                     .and_then(|bitmap| {
                         if thumbnail {

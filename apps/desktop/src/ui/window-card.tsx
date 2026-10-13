@@ -189,7 +189,7 @@ export function WindowCard({
         }}
       >
         <span className="window-preview" aria-hidden="true">
-          <AppIcon kind={entry.application.kind} />
+          <AppIcon application={entry.application} />
         </span>
         <span className="window-caption">
           <span className="window-info">

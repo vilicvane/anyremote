@@ -18,6 +18,7 @@ const applicationSchema = z.object({
   backendId: id,
   name: z.string(),
   kind: z.enum(['editor', 'browser', 'terminal', 'music', 'files', 'design']),
+  iconUrl: z.string().min(1).nullable(),
   capabilities: z.object({
     media: z.boolean(),
     progress: z.boolean(),

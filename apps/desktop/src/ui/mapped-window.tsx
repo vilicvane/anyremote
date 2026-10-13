@@ -31,7 +31,7 @@ export function MappedWindow({
         >
           <ArrowLeft size={18} />
         </IconButton>
-        <AppIcon kind={entry.application.kind} />
+        <AppIcon application={entry.application} />
         <div className="mapped-heading">
           <h1>{entry.window.title}</h1>
           <p>{entry.application.name}</p>

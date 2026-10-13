@@ -34,7 +34,7 @@ function ThumbnailImage({ entry }: { entry: WindowEntry }) {
       )}
       {(!thumbnail || state !== 'ready') && (
         <div className="window-thumbnail-placeholder">
-          <AppIcon kind={entry.application.kind} />
+          <AppIcon application={entry.application} />
           <span>
             {!thumbnail
               ? '暂无窗口预览'

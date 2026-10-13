@@ -31,7 +31,8 @@
     {
       "id": "code",
       "backendId": "studio",
-      "name": "Visual Studio Code",
+      "name": "记事本",
+      "iconUrl": "/app-icons/code.png",
       "kind": "editor",
       "capabilities": {
         "media": false,
@@ -42,6 +43,7 @@
       "id": "edge",
       "backendId": "studio",
       "name": "Microsoft Edge",
+      "iconUrl": "/app-icons/edge.png",
       "kind": "browser",
       "capabilities": {
         "media": false,
@@ -51,7 +53,8 @@
     {
       "id": "music",
       "backendId": "studio",
-      "name": "音乐",
+      "name": "媒体播放器",
+      "iconUrl": "/app-icons/music.png",
       "kind": "music",
       "capabilities": {
         "media": true,
@@ -62,6 +65,7 @@
       "id": "files",
       "backendId": "studio",
       "name": "文件资源管理器",
+      "iconUrl": "/app-icons/files.png",
       "kind": "files",
       "capabilities": {
         "media": false,
@@ -72,6 +76,7 @@
       "id": "terminal",
       "backendId": "dev",
       "name": "Windows Terminal",
+      "iconUrl": "/app-icons/terminal.png",
       "kind": "terminal",
       "capabilities": {
         "media": false,
@@ -81,7 +86,8 @@
     {
       "id": "design",
       "backendId": "dev",
-      "name": "设计工作台",
+      "name": "画图",
+      "iconUrl": "/app-icons/design.png",
       "kind": "design",
       "capabilities": {
         "media": false,
@@ -93,301 +99,301 @@
     {
       "id": "code-main",
       "applicationId": "code",
-      "title": "AnyRemote · 客户端",
-      "subtitle": "src / workspace.tsx",
+      "title": "Workspace notes.txt",
+      "subtitle": "窗口映射与客户端设计笔记",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/code-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/code.png",
+        "width": 700,
+        "height": 890
       }
     },
     {
       "id": "browser-main",
       "applicationId": "edge",
-      "title": "把灵感留在这里",
-      "subtitle": "团队工作空间 · 项目看板",
+      "title": "AnyRemote — Workspace",
+      "subtitle": "AnyRemote · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/browser-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/edge.png",
+        "width": 1158,
+        "height": 789
       }
     },
     {
       "id": "music-main",
       "applicationId": "music",
-      "title": "专注，此刻",
-      "subtitle": "为心流留一点空间",
+      "title": "A quieter place",
+      "subtitle": "静音音频样本",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/music-main.svg",
-        "width": 720,
-        "height": 900
+        "url": "/demo-thumbnails/music.png",
+        "width": 1004,
+        "height": 989
       }
     },
     {
       "id": "terminal-main",
       "applicationId": "terminal",
-      "title": "anyremote / main",
-      "subtitle": "PowerShell · 开发环境",
+      "title": "AnyRemote workspace",
+      "subtitle": "Windows Terminal · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/terminal-wide.svg",
-        "width": 1800,
-        "height": 600
+        "url": "/demo-thumbnails/terminal.png",
+        "width": 1278,
+        "height": 639
       }
     },
     {
       "id": "files-main",
       "applicationId": "files",
-      "title": "项目资源",
-      "subtitle": "正在复制 24 个项目",
+      "title": "Project resources",
+      "subtitle": "专用示例文件夹",
       "progress": {
         "state": "normal",
         "value": 64
       },
       "thumbnail": {
-        "url": "/demo-thumbnails/files-square.svg",
-        "width": 960,
-        "height": 960
+        "url": "/demo-thumbnails/files.png",
+        "width": 858,
+        "height": 869
       }
     },
     {
       "id": "design-main",
       "applicationId": "design",
-      "title": "一个更近的工作空间",
-      "subtitle": "AnyRemote · 视觉探索",
+      "title": "Shapes",
+      "subtitle": "几何图形练习",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/design-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/design.png",
+        "width": 1386,
+        "height": 989
       }
     },
     {
       "id": "code-main-2",
       "applicationId": "code",
-      "title": "AnyRemote · 客户端 · 2",
-      "subtitle": "src / workspace.tsx",
+      "title": "Workspace notes.txt · 2",
+      "subtitle": "窗口映射与客户端设计笔记",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/code-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/code.png",
+        "width": 700,
+        "height": 890
       }
     },
     {
       "id": "browser-main-2",
       "applicationId": "edge",
-      "title": "把灵感留在这里 · 2",
-      "subtitle": "团队工作空间 · 项目看板",
+      "title": "AnyRemote — Workspace · 2",
+      "subtitle": "AnyRemote · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/browser-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/edge.png",
+        "width": 1158,
+        "height": 789
       }
     },
     {
       "id": "music-main-2",
       "applicationId": "music",
-      "title": "专注，此刻 · 2",
-      "subtitle": "为心流留一点空间",
+      "title": "A quieter place · 2",
+      "subtitle": "静音音频样本",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/music-main.svg",
-        "width": 720,
-        "height": 900
+        "url": "/demo-thumbnails/music.png",
+        "width": 1004,
+        "height": 989
       }
     },
     {
       "id": "terminal-main-2",
       "applicationId": "terminal",
-      "title": "anyremote / main · 2",
-      "subtitle": "PowerShell · 开发环境",
+      "title": "AnyRemote workspace · 2",
+      "subtitle": "Windows Terminal · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/terminal-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/terminal.png",
+        "width": 1278,
+        "height": 639
       }
     },
     {
       "id": "files-main-2",
       "applicationId": "files",
-      "title": "项目资源 · 2",
-      "subtitle": "正在复制 24 个项目",
+      "title": "Project resources · 2",
+      "subtitle": "专用示例文件夹",
       "progress": {
         "state": "normal",
         "value": 64
       },
       "thumbnail": {
-        "url": "/demo-thumbnails/files-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/files.png",
+        "width": 858,
+        "height": 869
       }
     },
     {
       "id": "design-main-2",
       "applicationId": "design",
-      "title": "一个更近的工作空间 · 2",
-      "subtitle": "AnyRemote · 视觉探索",
+      "title": "Shapes · 2",
+      "subtitle": "几何图形练习",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/design-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/design.png",
+        "width": 1386,
+        "height": 989
       }
     },
     {
       "id": "code-main-3",
       "applicationId": "code",
-      "title": "AnyRemote · 客户端 · 3",
-      "subtitle": "src / workspace.tsx",
+      "title": "Workspace notes.txt · 3",
+      "subtitle": "窗口映射与客户端设计笔记",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/code-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/code.png",
+        "width": 700,
+        "height": 890
       }
     },
     {
       "id": "browser-main-3",
       "applicationId": "edge",
-      "title": "把灵感留在这里 · 3",
-      "subtitle": "团队工作空间 · 项目看板",
+      "title": "AnyRemote — Workspace · 3",
+      "subtitle": "AnyRemote · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/browser-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/edge.png",
+        "width": 1158,
+        "height": 789
       }
     },
     {
       "id": "music-main-3",
       "applicationId": "music",
-      "title": "专注，此刻 · 3",
-      "subtitle": "为心流留一点空间",
+      "title": "A quieter place · 3",
+      "subtitle": "静音音频样本",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/music-main.svg",
-        "width": 720,
-        "height": 900
+        "url": "/demo-thumbnails/music.png",
+        "width": 1004,
+        "height": 989
       }
     },
     {
       "id": "terminal-main-3",
       "applicationId": "terminal",
-      "title": "anyremote / main · 3",
-      "subtitle": "PowerShell · 开发环境",
+      "title": "AnyRemote workspace · 3",
+      "subtitle": "Windows Terminal · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/terminal-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/terminal.png",
+        "width": 1278,
+        "height": 639
       }
     },
     {
       "id": "files-main-3",
       "applicationId": "files",
-      "title": "项目资源 · 3",
-      "subtitle": "正在复制 24 个项目",
+      "title": "Project resources · 3",
+      "subtitle": "专用示例文件夹",
       "progress": {
         "state": "normal",
         "value": 64
       },
       "thumbnail": {
-        "url": "/demo-thumbnails/files-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/files.png",
+        "width": 858,
+        "height": 869
       }
     },
     {
       "id": "design-main-3",
       "applicationId": "design",
-      "title": "一个更近的工作空间 · 3",
-      "subtitle": "AnyRemote · 视觉探索",
+      "title": "Shapes · 3",
+      "subtitle": "几何图形练习",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/design-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/design.png",
+        "width": 1386,
+        "height": 989
       }
     },
     {
       "id": "code-main-4",
       "applicationId": "code",
-      "title": "AnyRemote · 客户端 · 4",
-      "subtitle": "src / workspace.tsx",
+      "title": "Workspace notes.txt · 4",
+      "subtitle": "窗口映射与客户端设计笔记",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/code-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/code.png",
+        "width": 700,
+        "height": 890
       }
     },
     {
       "id": "browser-main-4",
       "applicationId": "edge",
-      "title": "把灵感留在这里 · 4",
-      "subtitle": "团队工作空间 · 项目看板",
+      "title": "AnyRemote — Workspace · 4",
+      "subtitle": "AnyRemote · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/browser-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/edge.png",
+        "width": 1158,
+        "height": 789
       }
     },
     {
       "id": "music-main-4",
       "applicationId": "music",
-      "title": "专注，此刻 · 4",
-      "subtitle": "为心流留一点空间",
+      "title": "A quieter place · 4",
+      "subtitle": "静音音频样本",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/music-main.svg",
-        "width": 720,
-        "height": 900
+        "url": "/demo-thumbnails/music.png",
+        "width": 1004,
+        "height": 989
       }
     },
     {
       "id": "terminal-main-4",
       "applicationId": "terminal",
-      "title": "anyremote / main · 4",
-      "subtitle": "PowerShell · 开发环境",
+      "title": "AnyRemote workspace · 4",
+      "subtitle": "Windows Terminal · 工作空间",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/terminal-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/terminal.png",
+        "width": 1278,
+        "height": 639
       }
     },
     {
       "id": "files-main-4",
       "applicationId": "files",
-      "title": "项目资源 · 4",
-      "subtitle": "正在复制 24 个项目",
+      "title": "Project resources · 4",
+      "subtitle": "专用示例文件夹",
       "progress": {
         "state": "normal",
         "value": 64
       },
       "thumbnail": {
-        "url": "/demo-thumbnails/files-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/files.png",
+        "width": 858,
+        "height": 869
       }
     },
     {
       "id": "design-main-4",
       "applicationId": "design",
-      "title": "一个更近的工作空间 · 4",
-      "subtitle": "AnyRemote · 视觉探索",
+      "title": "Shapes · 4",
+      "subtitle": "几何图形练习",
       "progress": null,
       "thumbnail": {
-        "url": "/demo-thumbnails/design-main.svg",
-        "width": 1280,
-        "height": 800
+        "url": "/demo-thumbnails/design.png",
+        "width": 1386,
+        "height": 989
       }
     }
   ],

@@ -212,7 +212,6 @@
   flex: 0 0 auto;
   width: 34px;
   height: 34px;
-  border-radius: 9px;
 }
 
 .launcher-copy {
@@ -246,11 +245,12 @@
 }
 
 .launcher-progress {
-  flex: 0 0 46px;
+  grid-row: 2;
+  width: 52px;
   height: 3px;
   overflow: hidden;
   border-radius: 2px;
-  background: var(--launcher-line);
+  background: light-dark(#c6c6c6, #525252);
 }
 
 .launcher-progress > span {
@@ -272,12 +272,22 @@
 }
 
 .launcher-accessory {
-  display: flex;
-  flex: 0 0 auto;
+  display: grid;
+  flex: 0 0 64px;
+  grid-template-rows: 20px 18px;
   align-items: center;
-  gap: 9px;
+  justify-items: end;
   color: var(--launcher-muted);
   font-size: 11px;
+}
+
+.launcher-status {
+  display: flex;
+  grid-row: 1;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 .launcher-accessory svg {
@@ -429,7 +439,6 @@
 .launcher-panel-identity .app-icon {
   width: 28px;
   height: 28px;
-  border-radius: 7px;
 }
 
 .launcher-panel-identity .launcher-title {
@@ -597,9 +606,6 @@
   }
   .launcher-brand span {
     display: none;
-  }
-  .launcher-accessory {
-    gap: 4px;
   }
 }
 

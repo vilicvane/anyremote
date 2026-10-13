@@ -136,12 +136,12 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
             Entry {
                 window_id: "editor-window".into(),
                 title: "Editor".into(),
-                kind: "editor".into(),
+                application_id: "code".into(),
             },
             Entry {
                 window_id: "music-window".into(),
                 title: "Music".into(),
-                kind: "music".into(),
+                application_id: "music".into(),
             },
         ],
         callback,
