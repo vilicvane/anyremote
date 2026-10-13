@@ -24,16 +24,30 @@ fn an_offline_backend_cannot_open_windows() {
 #[test]
 fn media_navigation_wraps_without_changing_playback_intent() {
     let mut directory = Directory::demo().unwrap();
+    directory.media_sessions = vec![MediaSession {
+        id: "test-player".into(),
+        application_id: "music".into(),
+        playing: false,
+        track_index: 0,
+        tracks: ["First", "Second", "Third"]
+            .into_iter()
+            .map(|title| Track {
+                title: title.into(),
+                artist: "Test artist".into(),
+                duration: "3:00".into(),
+            })
+            .collect(),
+    }];
     directory
-        .control_media("focus-player", MediaAction::Previous)
+        .control_media("test-player", MediaAction::Previous)
         .unwrap();
     assert_eq!(directory.media_sessions[0].track_index, 2);
     assert!(!directory.media_sessions[0].playing);
     directory
-        .control_media("focus-player", MediaAction::Toggle)
+        .control_media("test-player", MediaAction::Toggle)
         .unwrap();
     directory
-        .control_media("focus-player", MediaAction::Next)
+        .control_media("test-player", MediaAction::Next)
         .unwrap();
     assert_eq!(directory.media_sessions[0].track_index, 0);
     assert!(directory.media_sessions[0].playing);

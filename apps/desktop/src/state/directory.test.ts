@@ -17,12 +17,17 @@ describe('directory synchronization', () => {
     const store = new DirectoryStore(gateway);
     const stop = store.connect();
     await Promise.resolve();
-    await gateway.controlMedia('focus-player', 'toggle');
+    await gateway.setProgress('files-main', { state: 'normal', value: 75 });
     expect(store.getSnapshot().snapshot?.revision).toBe(1);
     await vi.waitFor(() => expect(complete).toBeTypeOf('function'));
     complete(seed);
     await Promise.resolve();
-    expect(store.getSnapshot().snapshot?.mediaSessions[0]?.playing).toBe(true);
+    expect(
+      store
+        .getSnapshot()
+        .snapshot?.windows.find((window) => window.id === 'files-main')
+        ?.progress?.value,
+    ).toBe(75);
     stop();
   });
 
@@ -65,8 +70,13 @@ describe('directory synchronization', () => {
     const stop = store.connect();
     await vi.waitFor(() => expect(store.getSnapshot().status).toBe('error'));
     await store.refresh();
-    await gateway.controlMedia('focus-player', 'toggle');
-    expect(store.getSnapshot().snapshot?.mediaSessions[0]?.playing).toBe(true);
+    await gateway.setProgress('files-main', { state: 'normal', value: 75 });
+    expect(
+      store
+        .getSnapshot()
+        .snapshot?.windows.find((window) => window.id === 'files-main')
+        ?.progress?.value,
+    ).toBe(75);
     stop();
   });
 });

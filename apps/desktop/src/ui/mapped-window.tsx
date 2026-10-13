@@ -2,7 +2,7 @@ import { ArrowLeft, X } from 'lucide-react';
 import type { ClientGateway } from '../domain/gateway';
 import type { Progress, WindowEntry } from '../domain/model';
 import { AppIcon, IconButton } from './primitives';
-import { MediaControls, type RunAction } from './window-card';
+import type { RunAction } from './window-card';
 
 export function MappedWindow({
   entry,
@@ -48,73 +48,57 @@ export function MappedWindow({
       <div className="mapped-stage">
         <p>远端画面将在连接后显示</p>
       </div>
-      {(entry.media || progress) && (
+      {progress && (
         <footer className="mapped-footer">
-          {entry.media && (
-            <>
-              <span className="track-title">
-                {entry.media.tracks[entry.media.trackIndex]?.title}
-              </span>
-              <MediaControls
-                entry={entry}
-                gateway={gateway}
-                run={run}
-                pending={pending}
-              />
-              <span className="demo-label">媒体控制演示 · 无音频</span>
-            </>
-          )}
-          {progress && (
-            <div className="progress-controls">
-              <label>
-                演示进度
-                <input
-                  aria-label="演示进度"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="1"
-                  defaultValue={progress.value}
-                  key={progress.value}
-                  disabled={pending.has(entry.window.id)}
-                  onPointerUp={(event) =>
-                    updateProgress({ value: Number(event.currentTarget.value) })
-                  }
-                  onKeyUp={(event) => {
-                    if (
-                      [
-                        'ArrowLeft',
-                        'ArrowRight',
-                        'Home',
-                        'End',
-                        'PageUp',
-                        'PageDown',
-                      ].includes(event.key)
-                    )
-                      updateProgress({
-                        value: Number(event.currentTarget.value),
-                      });
-                  }}
-                />
-                <output>{progress.value}%</output>
-              </label>
-              <select
-                aria-label="进度状态"
-                value={progress.state}
+          <div className="progress-controls">
+            <label>
+              演示进度
+              <input
+                aria-label="演示进度"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                defaultValue={progress.value}
+                key={progress.value}
                 disabled={pending.has(entry.window.id)}
-                onChange={(event) =>
-                  updateProgress({
-                    state: event.target.value as Progress['state'],
-                  })
+                onPointerUp={(event) =>
+                  updateProgress({ value: Number(event.currentTarget.value) })
                 }
-              >
-                <option value="normal">正常</option>
-                <option value="paused">暂停</option>
-                <option value="error">错误</option>
-                <option value="indeterminate">不确定</option>
-              </select>
-            </div>
-          )}
+                onKeyUp={(event) => {
+                  if (
+                    [
+                      'ArrowLeft',
+                      'ArrowRight',
+                      'Home',
+                      'End',
+                      'PageUp',
+                      'PageDown',
+                    ].includes(event.key)
+                  )
+                    updateProgress({
+                      value: Number(event.currentTarget.value),
+                    });
+                }}
+              />
+              <output>{progress.value}%</output>
+            </label>
+            <select
+              aria-label="进度状态"
+              value={progress.state}
+              disabled={pending.has(entry.window.id)}
+              onChange={(event) =>
+                updateProgress({
+                  state: event.target.value as Progress['state'],
+                })
+              }
+            >
+              <option value="normal">正常</option>
+              <option value="paused">暂停</option>
+              <option value="error">错误</option>
+              <option value="indeterminate">不确定</option>
+            </select>
+          </div>
         </footer>
       )}
     </main>

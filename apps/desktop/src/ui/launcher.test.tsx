@@ -14,8 +14,9 @@ import type { DirectorySnapshot } from '../domain/model';
 import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
 
-async function setup() {
+async function setup(mappedWindows: string[] = []) {
   const gateway = new BrowserGateway();
+  for (const windowId of mappedWindows) await gateway.openWindow(windowId);
   const initial = await gateway.snapshot();
   const dismiss = vi.fn(async () => {});
   const error = vi.fn();
@@ -108,6 +109,13 @@ describe('Carbon launcher', () => {
     ).not.toBeInTheDocument();
     await user.keyboard('{Control>}k{/Control}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.type(query(), '媒体播放器');
+    expect(
+      screen.queryByRole('button', { name: '操作' }),
+    ).not.toBeInTheDocument();
+    await user.keyboard('{Control>}k{/Control}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.clear(query());
     await user.type(query(), 'unavailable-window');
     expect(preview().querySelector('img')).toBeNull();
     await user.keyboard('{Enter}{Control>}k{/Control}');
@@ -132,7 +140,7 @@ describe('Carbon launcher', () => {
   });
 
   it('restores query, selection and scroll after operations before clearing and dismissing', async () => {
-    const { user, dismiss } = await setup();
+    const { user, dismiss } = await setup(['music-main']);
     await user.type(query(), '媒体播放器');
     const scroller = screen.getByRole('listbox', {
       name: '窗口',
@@ -141,7 +149,9 @@ describe('Carbon launcher', () => {
     await user.keyboard('{Control>}k{/Control}');
     const panel = screen.getByRole('dialog', { name: '窗口操作' });
     expect(within(panel).queryByRole('combobox')).not.toBeInTheDocument();
-    expect(within(panel).getByRole('button', { name: /^播放/ })).toHaveFocus();
+    expect(
+      within(panel).getByRole('button', { name: '关闭映射' }),
+    ).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveValue('媒体播放器');
@@ -176,20 +186,30 @@ describe('Carbon launcher', () => {
     expect(opening).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps the media target locked and supports consecutive keyboard actions', async () => {
-    const { user, gateway, dismiss } = await setup();
+  it('keeps the mapping target locked while keyboard navigation stays within actions', async () => {
+    const { user, gateway, dismiss } = await setup([
+      'music-main',
+      'music-main-2',
+    ]);
     await user.type(query(), '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
-    await user.keyboard('{Enter}');
-    expect(await screen.findByRole('button', { name: /^暂停/ })).toHaveFocus();
-    expect((await gateway.snapshot()).mediaSessions[0]?.playing).toBe(true);
-    await user.keyboard('{ArrowDown}{ArrowDown}');
-    expect(screen.getByRole('button', { name: '下一曲' })).toHaveFocus();
+    const close = screen.getByRole('button', { name: '关闭映射' });
+    await user.keyboard('{ArrowDown}{ArrowUp}{Home}{End}');
+    expect(close).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: '操作' })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: '返回预览' })).toHaveFocus();
+    await user.tab();
+    expect(close).toHaveFocus();
     await user.keyboard('{Enter}');
     await waitFor(() =>
-      expect(screen.getByRole('dialog')).toHaveTextContent('Between the lines'),
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
-    expect(screen.getByRole('button', { name: '下一曲' })).toHaveFocus();
+    expect((await gateway.snapshot()).mappings).toEqual([
+      { windowId: 'music-main-2' },
+    ]);
+    expect(query()).toHaveFocus();
     expect(dismiss).not.toHaveBeenCalled();
   });
 
@@ -208,7 +228,7 @@ describe('Carbon launcher', () => {
   });
 
   it('recovers focus and rejects stale operations after the target disconnects', async () => {
-    const { user, gateway, replace, execute } = await setup();
+    const { user, gateway, replace, execute } = await setup(['music-main']);
     await user.type(query(), '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
     const state = await gateway.snapshot();
@@ -245,10 +265,10 @@ describe('Carbon launcher', () => {
   });
 
   it('resets focus and returns from actions to preview on native activation', async () => {
-    const { user, activate } = await setup();
+    const { user, activate } = await setup(['music-main']);
     await user.type(query(), '媒体播放器');
     await user.click(screen.getByRole('button', { name: '操作' }));
-    expect(screen.getByRole('button', { name: /^播放/ })).toHaveFocus();
+    expect(screen.getByRole('button', { name: '关闭映射' })).toHaveFocus();
     activate();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveValue('');

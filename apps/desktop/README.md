@@ -23,9 +23,9 @@ pnpm tauri build
 
 ## 验收入口
 
-启动后显示 800 × 508 逻辑像素的无标题栏搜索弹层，跟随系统浅／深主题；搜索栏空白、分组标签及品牌区域可拖动。当前为滚动验收暂提供 24 个示例窗口（6 个应用各 4 个窗口），左侧显示窗口名、应用名、映射状态，以及应用支持的媒体名称或进度。弹窗高度固定，标准宽度下左侧滚动区域为 398 像素高；“可用窗口”及数量随候选列表一起滚动，搜索栏、底栏与预览区保持固定。已映射状态不使用勾。右侧固定展示高亮窗口的缩略图，不接收点击或键盘焦点，不遮挡候选列表；真实容器宽度不足 700 像素时改为底部预览条。之前的网格和单列搜索样机保留在 `docs/design/`，不随当前实现改动。
+启动后显示 800 × 508 逻辑像素的无标题栏搜索弹层，跟随系统浅／深主题；搜索栏空白、分组标签及品牌区域可拖动。当前为滚动验收暂提供 24 个示例窗口（6 个应用各 4 个窗口），左侧显示窗口名、应用名、映射状态，以及应用支持的进度。弹窗高度固定，标准宽度下左侧滚动区域为 398 像素高；“可用窗口”及数量随候选列表一起滚动，搜索栏、底栏与预览区保持固定。已映射状态不使用勾。右侧固定展示高亮窗口的缩略图，不接收点击或键盘焦点，不遮挡候选列表；真实容器宽度不足 700 像素时改为底部预览条。之前的网格和单列搜索样机保留在 `docs/design/`，不随当前实现改动。
 
-输入筛选窗口或应用，↑／↓ 选择并更新缩略图，Enter 或单击映射／聚焦。Ctrl+K（macOS 使用 ⌘K）、底部“操作”或右键将右侧预览切换为当前窗口的操作，并锁定目标；退出前搜索与候选列表暂不接受输入。操作只包含媒体控制和关闭映射，没有可用动作时隐藏入口，不再提供操作搜索。映射／聚焦成功后收起；失败时保留现场并显示错误。媒体控制连续操作时保持面板，状态来自同一宿主快照；关闭映射返回预览。操作采用真实按钮焦点，↑／↓、Home／End 在动作间移动，Tab 在操作区内循环。
+输入筛选窗口或应用，↑／↓ 选择并更新缩略图，Enter 或单击映射／聚焦。Ctrl+K（macOS 使用 ⌘K）、底部“操作”或右键将右侧预览切换为当前窗口的操作，并锁定目标；退出前搜索与候选列表暂不接受输入。操作只包含关闭映射，没有可用动作时隐藏入口，不再提供操作搜索。映射／聚焦成功后收起；失败时保留现场并显示错误。关闭映射返回预览。操作采用真实按钮焦点，↑／↓、Home／End 在动作间移动，Tab 在操作区内循环。
 
 Esc 依次关闭操作面板、清空搜索、隐藏入口；关闭操作面板保留原搜索、选择及滚动位置。输入法组合期间不执行快捷操作。新一次原生唤起清空搜索并聚焦输入框；较早异步映射操作完成时不会隐藏后来重新唤起的入口。
 
@@ -35,13 +35,13 @@ Windows 客户端运行时接管不带额外 Ctrl／Alt／Shift 的 **Win+R**，
 
 1. 输入应用名并按 Enter 创建本地窗口；再次 Win+R 唤起后选择同一窗口会聚焦已有映射。关闭映射后，“已映射”状态消失。
 2. 同时打开不同应用，检查任务栏各自分组和图标；AnyRemote 客户端入口单独成组。分组身份由稳定的后端 ID 与 APP ID 决定，同一 APP 的多个窗口共用身份，与标题、窗口 ID 和进程 ID 无关。
-3. 打开“媒体播放器”，将鼠标悬停在其任务栏图标上，在 **Windows 原生缩略图下方** 使用上一曲、播放/暂停、下一曲。映射窗口与入口操作面板的状态同步；当前没有实际音频，静态截屏不会随演示控制变化。
-4. 打开“Project resources”，在映射窗口底部调整演示进度和状态，观察 Windows 任务栏上的正常、暂停、错误、不确定进度。列表右侧固定状态区同时反映进度，位置不随标题或应用名长度移动；媒体与已映射状态位于其上方，不增加行高。
+3. 高亮“媒体播放器”，确认只有普通窗口的预览与映射操作；未映射时不显示“操作”按钮，Ctrl+K 不打开空面板。当前客户端不再提供播放／暂停／上下曲按钮，也不生成示例任务栏媒体工具栏。
+4. 打开“Project resources”，在映射窗口底部调整演示进度和状态，观察 Windows 任务栏上的正常、暂停、错误、不确定进度。列表右侧固定状态区同时反映进度，位置不随标题或应用名长度移动；已映射状态位于其上方，不增加行高。
 5. 用方向键依次高亮不同应用的窗口，检查预览更新；记事本示例为竖窗，资源管理器为方形，终端为宽窗，保持原比例，不裁切拉伸。鼠标移入预览不会改变选择。搜索无结果时清空旧预览；图片缺失或加载失败显示明确占位，不保留其他窗口的旧图。滚动验收可使用滚轮、拖动滚动条及方向键查看首尾项，搜索栏、底栏和预览区应保持固定。
 6. 关闭客户端入口，映射窗口继续存在；点击映射窗口的“返回窗口列表”重新打开入口。关闭最后一个映射后仍常驻托盘；选择“退出 AnyRemote”才结束进程。
-7. 高亮媒体播放器，Ctrl+K 打开操作后连续播放／切歌，确认鼠标经过左侧其他窗口不会切换操作目标；Escape 返回后保留原搜索、选中和滚动位置，并聚焦搜索框。
+7. 高亮任一已映射窗口，Ctrl+K 打开关闭映射操作，确认目标保持锁定；Escape 返回后保留原搜索、选中和滚动位置，并聚焦搜索框。
 
-映射窗口使用空白画面占位。入口的缩略图来自 `public/demo-thumbnails/` 的真实 Windows 应用静态 PNG；应用图标从对应可执行文件或应用包提取，列表、映射窗口与任务栏共用同一来源。素材在专用虚拟机窗口内采集，未使用用户私人内容；来源、版本及尺寸见 [素材说明](src/demo/ASSETS.md)。入口继续标注“示例”：24 个候选是 6 份静态素材的重复样本，不代表发现了 24 个真实远端窗口。映射、媒体和进度只保存在当前进程，关闭映射不代表关闭远端 APP。设置、后端管理仍不在当前入口中。
+映射窗口使用空白画面占位。入口的缩略图来自 `public/demo-thumbnails/` 的真实 Windows 应用静态 PNG；应用图标从对应可执行文件或应用包提取，列表、映射窗口与任务栏共用同一来源。素材在专用虚拟机窗口内采集，未使用用户私人内容；来源、版本及尺寸见 [素材说明](src/demo/ASSETS.md)。入口继续标注“示例”：24 个候选是 6 份静态素材的重复样本，不代表发现了 24 个真实远端窗口。映射和进度只保存在当前进程，关闭映射不代表关闭远端 APP。设置、后端管理仍不在当前入口中。
 
 当前实现已移除最近文件的数据模型、IPC 参数、菜单和示例数据，不解析 Jump List。后续可按实际技术路线映射远端原生弹出层；保存的历史设计样机不代表当前功能。
 
@@ -53,7 +53,7 @@ Windows 客户端运行时接管不带额外 Ctrl／Alt／Shift 的 **Win+R**，
 | `src/state/`                                   | 先订阅后读取、revision 排序、异步清理、错误重试                 |
 | `src/adapters/`                                | 桌面 IPC 与浏览器演示适配；UI 不接触 HWND 或传输                |
 | `src/demo/workspace.json`                      | 浏览器和 Rust 共用的演示数据                                    |
-| `src/ui/`                                      | 窗口列表、被动缩略图、映射视图和辅助媒体控制                    |
+| `src/ui/`                                      | 窗口列表、被动缩略图、映射视图和进度演示                        |
 | `src/ui/launcher.tsx` / `launcher.css`         | Carbon 搜索弹层、候选窗口及操作面板、键盘与输入法交互           |
 | `src-tauri/src/host.rs`                        | 权威状态、动作验证、窗口创建/复用/销毁、跨窗口权限              |
 | `src-tauri/src/launcher.rs`                    | 入口显示／隐藏、托盘退出、主题与原生窗口生命周期                |
@@ -78,11 +78,11 @@ Windows 使用窗口级 AppUserModelID，而非共享宿主进程的默认分组
 
 大量任务栏目标仍有待解决的问题：本机 40 项演示两次在第 26 项 `SetTabOrder` 失败，分别返回 `0x8007007A`、`0x80070057`。该轮 24 项注册成功，用户确认以接近屏幕高度的标题列表显示，观察后已恢复为 6 个示例。失败是否与屏幕可用高度有关尚未证实；原生适配没有添加数量上限，不能把 25 当作 Windows 的固定上限。
 
-媒体工具栏和进度等待 `TaskbarButtonCreated` 后再应用；再次收到该事件时重建呈现。媒体动作由 `THBN_CLICKED` 回到同一宿主动作路径；本地按钮和未来远端事件都应更新统一状态。跨线程排队的媒体更新通过 revision 丢弃旧状态。进度接口返回实际 HRESULT 错误，未就绪时保存最新值等待系统事件。没有通过改变进程 AppUserModelID 来模拟多个应用。
+底层媒体工具栏适配保留用于后续真实远端能力接入，当前示例没有媒体会话，因此不会安装播放按钮。媒体工具栏和进度等待 `TaskbarButtonCreated` 后再应用；再次收到该事件时重建呈现。媒体动作由 `THBN_CLICKED` 回到同一宿主动作路径；本地按钮和未来远端事件都应更新统一状态。跨线程排队的媒体更新通过 revision 丢弃旧状态。进度接口返回实际 HRESULT 错误，未就绪时保存最新值等待系统事件。没有通过改变进程 AppUserModelID 来模拟多个应用。
 
 缩略图媒体图标使用白色填充、黑色细描边，避免固定灰色在深色任务栏中看起来像禁用状态；悬停、按下和禁用效果交由 Shell 绘制。此方式遵循 [Windows 缩略图图像可访问性建议](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarsetimagelist#accessibility)，与客户端 WebView 主题独立。
 
-媒体名称当前来自演示数据，尚未采集真实应用元数据。Windows GSMTC 的 `TryGetMediaPropertiesAsync()` 可读取已接入系统媒体控制的应用发布的 `Title`、`Artist`、`AlbumTitle` 和 `Thumbnail`，后续可按 `MediaPropertiesChanged` 事件更新。该能力不适用于任意应用；`SourceAppUserModelId` 只标识源 APP，不提供 HWND，多窗口下媒体会话与目标窗口的准确关联仍需验证。本仓库尚未完成这条采集路径的实测验收，也不能从任务栏按钮采集结果推导已获得曲名。参考：[媒体属性](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmediaproperties?view=winrt-26100)、[会话接口](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)、[源应用身份](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession.sourceappusermodelid?view=winrt-26100)。
+当前示例已移除虚构的媒体会话、播放状态与附加曲名，尚未采集真实应用元数据。Windows GSMTC 的 `TryGetMediaPropertiesAsync()` 可读取已接入系统媒体控制的应用发布的 `Title`、`Artist`、`AlbumTitle` 和 `Thumbnail`，后续可按 `MediaPropertiesChanged` 事件更新。该能力不适用于任意应用；`SourceAppUserModelId` 只标识源 APP，不提供 HWND，多窗口下媒体会话与目标窗口的准确关联仍需验证。本仓库尚未完成这条采集路径的实测验收，也不能从任务栏按钮采集结果推导已获得曲名。参考：[媒体属性](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmediaproperties?view=winrt-26100)、[会话接口](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession?view=winrt-26100)、[源应用身份](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession.sourceappusermodelid?view=winrt-26100)。
 
 Windows 机制参考：[AppUserModelID](https://learn.microsoft.com/en-us/windows/win32/shell/appids)、[窗口属性释放](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetpropertystoreforwindow)、[任务栏扩展](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions)。
 

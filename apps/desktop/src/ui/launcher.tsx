@@ -9,13 +9,8 @@ import {
 } from 'react';
 import {
   ArrowLeft,
-  AudioLines,
   PanelsTopLeft,
-  Pause,
-  Play,
   Search,
-  SkipBack,
-  SkipForward,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -23,7 +18,6 @@ import type { ClientGateway } from '../domain/gateway';
 import {
   windowEntries,
   type DirectorySnapshot,
-  type MediaAction,
   type WindowEntry,
 } from '../domain/model';
 import { AppIcon } from './primitives';
@@ -32,14 +26,10 @@ import { WindowThumbnail } from './window-thumbnail';
 import './launcher.css';
 
 interface LauncherAction {
-  id: string;
+  id: 'close';
   label: string;
-  detail?: string;
   group: string;
   icon: LucideIcon;
-  command:
-    | { type: 'close' }
-    | { type: 'media'; sessionId: string; action: MediaAction };
 }
 
 function matches(value: string, query: string) {
@@ -57,47 +47,9 @@ function primaryLabel(entry: WindowEntry | undefined) {
 }
 
 function windowActions(entry: WindowEntry): LauncherAction[] {
-  const actions: LauncherAction[] = [];
-  const media = entry.application.capabilities.media && entry.media;
-
-  if (media) {
-    actions.push(
-      {
-        id: 'toggle',
-        label: media.playing ? '暂停' : '播放',
-        detail: media.tracks[media.trackIndex]!.title,
-        group: '播放控制',
-        icon: media.playing ? Pause : Play,
-        command: { type: 'media', sessionId: media.id, action: 'toggle' },
-      },
-      {
-        id: 'previous',
-        label: '上一曲',
-        group: '播放控制',
-        icon: SkipBack,
-        command: { type: 'media', sessionId: media.id, action: 'previous' },
-      },
-      {
-        id: 'next',
-        label: '下一曲',
-        group: '播放控制',
-        icon: SkipForward,
-        command: { type: 'media', sessionId: media.id, action: 'next' },
-      },
-    );
-  }
-
-  if (entry.mapped) {
-    actions.push({
-      id: 'close',
-      label: '关闭映射',
-      group: '映射',
-      icon: X,
-      command: { type: 'close' },
-    });
-  }
-
-  return actions;
+  return entry.mapped
+    ? [{ id: 'close', label: '关闭映射', group: '映射', icon: X }]
+    : [];
 }
 
 export function Launcher({
@@ -186,24 +138,20 @@ export function Launcher({
 
   function execute(entry: WindowEntry | undefined, action?: LauncherAction) {
     if (!entry) return;
-    const command = action?.command;
-    const key = command?.type === 'media' ? command.sessionId : entry.window.id;
-    if (pending.has(key)) return;
+    if (pending.has(entry.window.id)) return;
     const activation = activationCounter;
 
-    run(key, async () => {
-      if (!command) {
+    run(entry.window.id, async () => {
+      if (!action) {
         await gateway.openWindow(entry.window.id);
         if (activation === currentActivation.current) await onDismiss();
-      } else if (command.type === 'close') {
+      } else {
         await gateway.closeWindow(entry.window.id);
         if (activation === currentActivation.current) {
           setTargetId((current) =>
             current === entry.window.id ? null : current,
           );
         }
-      } else {
-        await gateway.controlMedia(command.sessionId, command.action);
       }
     });
   }
@@ -386,7 +334,6 @@ export function Launcher({
             aria-label="窗口"
           >
             {visible.map((entry) => {
-              const media = entry.application.capabilities.media && entry.media;
               const progress =
                 entry.application.capabilities.progress &&
                 entry.window.progress;
@@ -419,22 +366,11 @@ export function Launcher({
                     <span className="launcher-meta">
                       <span className="launcher-meta-text">
                         {entry.application.name}
-                        {media &&
-                        media.tracks[media.trackIndex]!.title !==
-                          entry.window.title
-                          ? ` · ${media.tracks[media.trackIndex]!.title}`
-                          : ''}
                       </span>
                     </span>
                   </span>
                   <span className="launcher-accessory">
                     <span className="launcher-status">
-                      {media &&
-                        (media.playing ? (
-                          <AudioLines aria-label="正在播放" />
-                        ) : (
-                          <Pause aria-label="已暂停" />
-                        ))}
                       {entry.mapped && <span>已映射</span>}
                     </span>
                     {progress && (
@@ -509,11 +445,7 @@ export function Launcher({
             >
               {actions.map((action, index) => {
                 const Icon = action.icon;
-                const busy = pending.has(
-                  action.command.type === 'media'
-                    ? action.command.sessionId
-                    : target.window.id,
-                );
+                const busy = pending.has(target.window.id);
                 return (
                   <Fragment key={action.id}>
                     {action.group !== actions[index - 1]?.group && (
@@ -529,22 +461,15 @@ export function Launcher({
                       }}
                       type="button"
                       className="launcher-row launcher-action"
-                      aria-label={`${action.label}${action.detail ? `，${action.detail}` : ''}`}
+                      aria-label={action.label}
                       aria-disabled={busy}
-                      data-action={action.command.type}
+                      data-action={action.id}
                       data-action-tabstop
                       onClick={() => execute(target, action)}
                     >
                       <Icon aria-hidden="true" />
                       <span className="launcher-copy">
                         <span className="launcher-title">{action.label}</span>
-                        {action.detail && (
-                          <span className="launcher-meta">
-                            <span className="launcher-meta-text">
-                              {action.detail}
-                            </span>
-                          </span>
-                        )}
                       </span>
                     </button>
                   </Fragment>

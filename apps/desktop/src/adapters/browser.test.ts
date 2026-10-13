@@ -57,13 +57,27 @@ describe('demo interaction contract', () => {
 
   it('shares playback state and wraps the playlist without starting paused audio', async () => {
     const gateway = new BrowserGateway();
-    await gateway.controlMedia('focus-player', 'previous');
+    const snapshot = await gateway.snapshot();
+    snapshot.mediaSessions = [
+      {
+        id: 'test-player',
+        applicationId: 'music',
+        playing: false,
+        trackIndex: 0,
+        tracks: ['First', 'Second', 'Third'].map((title) => ({
+          title,
+          artist: 'Test artist',
+          duration: '3:00',
+        })),
+      },
+    ];
+    await gateway.controlMedia('test-player', 'previous');
     expect((await gateway.snapshot()).mediaSessions[0]).toMatchObject({
       trackIndex: 2,
       playing: false,
     });
-    await gateway.controlMedia('focus-player', 'toggle');
-    await gateway.controlMedia('focus-player', 'next');
+    await gateway.controlMedia('test-player', 'toggle');
+    await gateway.controlMedia('test-player', 'next');
     expect((await gateway.snapshot()).mediaSessions[0]).toMatchObject({
       trackIndex: 0,
       playing: true,

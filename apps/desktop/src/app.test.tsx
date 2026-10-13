@@ -5,8 +5,10 @@ import { App } from './app';
 import { BrowserGateway } from './adapters/browser';
 import { DirectoryStore } from './state/directory';
 
-async function setup() {
+async function setup(mappedWindows: string[] = []) {
   const gateway = new BrowserGateway();
+  for (const windowId of mappedWindows) await gateway.openWindow(windowId);
+  await gateway.showLibrary();
   render(<App store={new DirectoryStore(gateway)} />);
   const query = await screen.findByRole('combobox', { name: '搜索窗口或应用' });
   return { gateway, query, user: userEvent.setup() };
@@ -70,9 +72,10 @@ describe('launcher integration', () => {
   });
 
   it('resets the launcher when its host requests activation', async () => {
-    const { user, gateway, query } = await setup();
+    const { user, gateway, query } = await setup(['music-main']);
     await user.type(query, '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
+    expect(screen.getByRole('button', { name: '关闭映射' })).toHaveFocus();
     await act(() => gateway.showLibrary());
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),

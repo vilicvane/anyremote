@@ -57,7 +57,7 @@
       "iconUrl": "/app-icons/music.png",
       "kind": "music",
       "capabilities": {
-        "media": true,
+        "media": false,
         "progress": false
       }
     },
@@ -397,30 +397,6 @@
       }
     }
   ],
-  "mediaSessions": [
-    {
-      "id": "focus-player",
-      "applicationId": "music",
-      "playing": false,
-      "trackIndex": 0,
-      "tracks": [
-        {
-          "title": "A quieter place",
-          "artist": "Slow mornings · Focus collection",
-          "duration": "4:32"
-        },
-        {
-          "title": "Between the lines",
-          "artist": "Soft light · Focus collection",
-          "duration": "3:48"
-        },
-        {
-          "title": "Somewhere, closer",
-          "artist": "Open windows · Focus collection",
-          "duration": "5:16"
-        }
-      ]
-    }
-  ],
+  "mediaSessions": [],
   "mappings": []
 }
