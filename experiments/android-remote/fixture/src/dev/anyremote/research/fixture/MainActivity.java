@@ -13,6 +13,10 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -69,7 +73,7 @@ public class MainActivity extends Activity {
         });
         counter.setContentDescription("increment-counter");
 
-        editor = new EditText(this);
+        editor = new FixtureEditor();
         editor.setId(1001);
         editor.setSingleLine(false);
         editor.setMinLines(2);
@@ -79,9 +83,11 @@ public class MainActivity extends Activity {
         editor.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence text, int start, int length, int after) {}
             @Override public void onTextChanged(CharSequence text, int start, int before, int length) {
-                event("text", "text", text.toString(), "start", start, "before", before, "length", length);
+                event("text", "text", text.toString(), "start", start, "before", before, "length", length,
+                        "composingStart", BaseInputConnection.getComposingSpanStart(editor.getText()),
+                        "composingEnd", BaseInputConnection.getComposingSpanEnd(editor.getText()));
             }
-            @Override public void afterTextChanged(Editable text) {}
+            @Override public void afterTextChanged(Editable text) { editorState("afterTextChanged"); }
         });
         editor.setOnFocusChangeListener((view, focused) -> event("editorFocus", "focused", focused));
         content.addView(editor);
@@ -116,6 +122,8 @@ public class MainActivity extends Activity {
             startActivityForResult(intent, 100);
         });
         button(content, "Open ordinary-permission probe", () -> startActivity(new Intent(this, ProbeActivity.class)));
+        button(content, "Open audio capture test", () -> startActivity(new Intent(this, AudioActivity.class)));
+        button(content, "Open native vs Canvas input test", () -> startActivity(new Intent(this, CanvasActivity.class)));
 
         setContentView(scroll);
         updateStatus();
@@ -123,6 +131,73 @@ public class MainActivity extends Activity {
         event("create", "restored", savedState != null, "count", count,
                 "text", editor.getText().toString(), "widthDp", configuration.screenWidthDp,
                 "heightDp", configuration.screenHeightDp, "densityDpi", configuration.densityDpi);
+        if (savedState == null) command(getIntent());
+    }
+
+    @Override public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        command(intent);
+    }
+
+    private void command(Intent intent) {
+        if ("editor-state".equals(intent.getStringExtra("command"))) editorState("command");
+    }
+
+    private void editorState(String reason) {
+        if (editor == null) return;
+        Editable text = editor.getText();
+        event("editorState", "reason", reason, "text", text.toString(),
+                "selectionStart", editor.getSelectionStart(), "selectionEnd", editor.getSelectionEnd(),
+                "composingStart", BaseInputConnection.getComposingSpanStart(text),
+                "composingEnd", BaseInputConnection.getComposingSpanEnd(text));
+    }
+
+    private final class FixtureEditor extends EditText {
+        FixtureEditor() { super(MainActivity.this); }
+
+        @Override protected void onSelectionChanged(int start, int end) {
+            super.onSelectionChanged(start, end);
+            editorState("selectionChanged");
+        }
+
+        @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+            InputConnection connection = super.onCreateInputConnection(info);
+            if (connection == null) return null;
+            event("inputConnectionCreated", "inputType", info.inputType, "imeOptions", info.imeOptions);
+            return new InputConnectionWrapper(connection, false) {
+                @Override public boolean setComposingText(CharSequence text, int cursor) {
+                    boolean result = super.setComposingText(text, cursor);
+                    event("inputConnectionOperation", "operation", "setComposingText", "text", text.toString(),
+                            "newCursorPosition", cursor, "result", result);
+                    editorState("afterSetComposingText");
+                    return result;
+                }
+
+                @Override public boolean setComposingRegion(int start, int end) {
+                    boolean result = super.setComposingRegion(start, end);
+                    event("inputConnectionOperation", "operation", "setComposingRegion", "start", start,
+                            "end", end, "result", result);
+                    editorState("afterSetComposingRegion");
+                    return result;
+                }
+
+                @Override public boolean commitText(CharSequence text, int cursor) {
+                    boolean result = super.commitText(text, cursor);
+                    event("inputConnectionOperation", "operation", "commitText", "text", text.toString(),
+                            "newCursorPosition", cursor, "result", result);
+                    editorState("afterCommitText");
+                    return result;
+                }
+
+                @Override public boolean finishComposingText() {
+                    boolean result = super.finishComposingText();
+                    event("inputConnectionOperation", "operation", "finishComposingText", "result", result);
+                    editorState("afterFinishComposingText");
+                    return result;
+                }
+            };
+        }
     }
 
     private Button button(LinearLayout parent, String title, Runnable action) {

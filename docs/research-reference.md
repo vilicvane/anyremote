@@ -16,6 +16,10 @@
 
 2026-10-13 新增 Android 被控端预研：[技术路线与权限边界](android-capability-options.md)、[Android 16 虚拟机实测](android-remote-prestudy.md)。独立入口位于 `experiments/android-remote/`；覆盖主屏和两个独立显示、输入、任务迁移、缩放、锁屏及普通 APK 权限对照，尚未构成正式 Android 后端。
 
+同日补充 [普通 APK 远程能力实测](android-remote-ordinary-prestudy.md)：实际安装 Remote APK，验证脱离 adbd 的 TCP、整屏／选定任务投屏、无障碍与跨显示输入、中文组词、音频 UID 过滤、权限及会话恢复边界。
+
+另见 [VirtualDevice 系统权限实测](android-virtual-device-prestudy.md)：在隔离虚拟机临时系统层中验证双显示、定向虚拟输入、播放捕获、麦克风注入和锁屏对照，明确普通安装与系统集成之间的权限门槛。
+
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
 | 会话接管、远程显示、DPI | `crates/rds-provider/`、`drivers/remote-idd/`、`src/remote_display.rs` | `windows-prestudy.md`、`multi-dpi-session-validation.md` |

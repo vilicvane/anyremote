@@ -2,6 +2,7 @@ package dev.anyremote.research.fixture;
 
 import android.app.Activity;
 import android.app.ActivityOptions;
+import android.app.Presentation;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.PixelFormat;
@@ -11,13 +12,16 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Process;
+import android.view.View;
+import android.view.ViewTreeObserver;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.UUID;
 
-/** No permissions, shell bridge, reflection, or root. Results come from this APK's ordinary UID. */
+/** No shell bridge, reflection, or root. API calls use the APK's actual permission grants. */
 public final class ProbeActivity extends Activity {
     // API 36 DisplayManager.java system/test API constants; numeric values do not grant permissions.
     private static final int TRUSTED = 1 << 10;
@@ -25,6 +29,7 @@ public final class ProbeActivity extends Activity {
     private final String instance = UUID.randomUUID().toString();
     private VirtualDisplay display;
     private ImageReader reader;
+    private Presentation presentation;
     private TextView output;
 
     private void report(String name, Object... fields) {
@@ -46,14 +51,18 @@ public final class ProbeActivity extends Activity {
         content.addView(output);
         button(content, "Run permission matrix", this::matrix);
         button(content, "Create public own-content display", () -> create(9));
+        button(content, "Show own Presentation on display", this::showPresentation);
         button(content, "Launch same-UID Activity", () -> launch(getPackageName(), MainActivity.class.getName()));
+        button(content, "Launch same-UID EmbeddedActivity", () -> launch(getPackageName(), EmbeddedActivity.class.getName()));
         button(content, "Launch other APP MainActivity", () -> launch(otherPackage(), MainActivity.class.getName()));
         button(content, "Launch other APP EmbeddedActivity", () -> launch(otherPackage(), EmbeddedActivity.class.getName()));
         button(content, "Launch Settings", () -> launch("com.android.settings", "com.android.settings.Settings"));
         button(content, "Release display", this::release);
         setContentView(scroll);
         report("probeCreate");
-        command(getIntent());
+        // Commands are requests, not durable state. Never replay a launch after recreation.
+        if (state == null) command(getIntent());
+        else report("probeRecreated", "displayRestored", false);
     }
 
     @Override public void onNewIntent(Intent intent) {
@@ -80,6 +89,8 @@ public final class ProbeActivity extends Activity {
         if (command.equals("matrix")) matrix();
         else if (command.equals("create")) create(intent.getIntExtra("flags", 9));
         else if (command.equals("release")) release();
+        else if (command.equals("presentation")) showPresentation();
+        else if (command.equals("dismiss-presentation")) dismissPresentation();
         else if (command.equals("launch")) launch(intent.getStringExtra("package"), intent.getStringExtra("activity"));
     }
 
@@ -130,7 +141,60 @@ public final class ProbeActivity extends Activity {
         }
     }
 
+    private void showPresentation() {
+        if (display == null) {
+            report("presentationSkipped", "reason", "no active virtual display");
+            return;
+        }
+        dismissPresentation();
+        final int targetDisplayId = display.getDisplay().getDisplayId();
+        Presentation current = new Presentation(this, display.getDisplay());
+        TextView content = new TextView(current.getContext());
+        content.setText("Ordinary UID Presentation\nuid=" + Process.myUid()
+                + "\ndisplay=" + targetDisplayId + "\n" + getPackageName());
+        content.setTextSize(25);
+        content.setTextColor(0xff000000);
+        content.setBackgroundColor(0xffffd180);
+        content.setPadding(24, 24, 24, 24);
+        current.setContentView(content);
+        current.setOnShowListener(dialog -> report("presentationShown", "targetDisplayId", targetDisplayId));
+        current.setOnDismissListener(dialog -> report("presentationDismissed", "targetDisplayId", targetDisplayId));
+        content.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) {
+                report("presentationAttached", "targetDisplayId", targetDisplayId);
+            }
+            @Override public void onViewDetachedFromWindow(View view) {
+                report("presentationDetached", "targetDisplayId", targetDisplayId);
+            }
+        });
+        content.getViewTreeObserver().addOnDrawListener(new ViewTreeObserver.OnDrawListener() {
+            private boolean drawn;
+            @Override public void onDraw() {
+                if (!drawn) {
+                    drawn = true;
+                    report("presentationFirstDraw", "targetDisplayId", targetDisplayId);
+                }
+            }
+        });
+        presentation = current;
+        try {
+            current.show();
+        } catch (RuntimeException error) {
+            report("presentationError", "targetDisplayId", targetDisplayId, "error", error.toString());
+            dismissPresentation();
+        }
+    }
+
+    private void dismissPresentation() {
+        if (presentation != null) {
+            Presentation current = presentation;
+            presentation = null;
+            current.dismiss();
+        }
+    }
+
     private void release() {
+        dismissPresentation();
         if (display != null) {
             int id = display.getDisplay().getDisplayId();
             display.release();
@@ -138,6 +202,7 @@ public final class ProbeActivity extends Activity {
             report("virtualDisplayReleased", "releasedDisplayId", id);
         }
         if (reader != null) {
+            reader.setOnImageAvailableListener(null, null);
             reader.close();
             reader = null;
         }

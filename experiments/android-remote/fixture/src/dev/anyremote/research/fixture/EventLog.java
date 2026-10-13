@@ -1,6 +1,7 @@
 package dev.anyremote.research.fixture;
 
 import android.app.Activity;
+import android.os.Binder;
 import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
@@ -21,6 +22,8 @@ final class EventLog {
             value.put("activity", activity.getClass().getSimpleName());
             value.put("instance", instance);
             value.put("pid", Process.myPid());
+            value.put("uid", Process.myUid());
+            value.put("binderCallingUid", Binder.getCallingUid());
             value.put("taskId", activity.getTaskId());
             value.put("displayId", activity.getWindowManager().getDefaultDisplay().getDisplayId());
 

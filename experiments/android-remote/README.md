@@ -3,6 +3,14 @@
 Independent Android experiments; no dependency on `research/` or the product crates.
 Results: [measured behavior](../../docs/android-remote-prestudy.md) and [capability options](../../docs/android-capability-options.md).
 
+The second measured round implements an ordinary Remote APK: see
+[ordinary APK results](../../docs/android-remote-ordinary-prestudy.md) and
+[its build / UI / protocol guide](remote-app/README.md).
+
+The separate [VirtualDevice lab](virtual-device-lab/README.md) measures system-permission
+display, input, and audio APIs. See [its measured results](../../docs/android-virtual-device-prestudy.md)
+for the temporary privileged environment, positive controls, and restored baseline.
+
 ## Local environment
 
 Run commands from the repository root in PowerShell. This lab intentionally accepts
@@ -106,3 +114,51 @@ task migration so that concurrent clients do not change the experiment's initial
   adds per-session written-keyframe readiness and refuses ADB/decode failures.
 - APP audio, full IME composition, MediaProjection, Accessibility, OEM devices,
   reboot recovery, and real-user physical input are outside this first measured round.
+
+## Ordinary APK acceptance entry
+
+Build the fixtures and `./experiments/android-remote/remote-app/Build-Remote.ps1`,
+then install the three APKs explicitly on `emulator-5580`. Start the lab host:
+
+```powershell
+node experiments/android-remote/host-lab.mjs
+```
+
+Open **AnyRemote ordinary research** in the AVD, connect to the default
+`10.0.2.2:28200`, and grant projection through the actual Android consent dialog.
+Enable its accessibility service in Settings for node / gesture tests; enable and
+select its experimental input method for composition tests. The IME has no keyboard
+or candidate UI. Restore the previous input method and accessibility settings when
+finished. Use only the synthetic Alpha / Beta fixtures.
+
+In a separate PowerShell terminal:
+
+```powershell
+function Remote($command) {
+    Invoke-RestMethod http://127.0.0.1:28201/command -Method Post `
+        -ContentType 'application/json; charset=utf-8' `
+        -Body ($command | ConvertTo-Json -Compress)
+}
+Remote @{op='status'}
+Remote @{op='launch-fixture'}
+# Wait for the Alpha window, then inspect its nodes and captured frame.
+Remote @{op='a11y-dump'}
+Remote @{op='a11y-click';description='increment-counter'}
+Remote @{op='capture'}
+Remote @{op='projection-stop'}
+Remote @{op='host-finish'}
+```
+
+The host writes every command, event, PNG and PCM under a fresh
+`artifacts/android-remote-20261013/ordinary-runs/` directory. This TCP path uses no
+ADB forwarding. The loopback HTTP endpoint is unauthenticated and only intended
+for this local lab. Commands complete before all Android callbacks or pixels have
+necessarily updated; check fixture logs, `timestampNs`, IME binding and gesture
+completion. Frames are requested PNG snapshots, not a video performance benchmark.
+The APK retries a lost host connection; use its Disconnect button or stop the APP
+when ending the experiment.
+
+For the audio fixture, independently configure both tone sources and record the
+requested UIDs / policies. Run `node experiments/android-remote/Analyze-Audio.mjs
+<capture.pcm> --reference <mixed.pcm>` to check actual samples, frequency content
+and transport completeness. `--self-test` checks the analysis with synthetic signals.
