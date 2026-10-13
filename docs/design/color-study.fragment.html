@@ -1,0 +1,134 @@
+<style>
+  #ar-color-study { padding: 8px 0; }
+  #ar-color-study .cs-heading { padding-right: 96px; margin-bottom: 20px; }
+  #ar-color-study .cs-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 16px; margin-bottom: 22px; }
+  #ar-color-study .cs-source { padding: 18px 0; border-top: 1px solid var(--border); }
+  #ar-color-study .cs-source-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin-bottom: 12px; }
+  #ar-color-study .cs-colors { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; }
+  #ar-color-study .cs-color { min-width: 0; display: grid; gap: 5px; }
+  #ar-color-study .cs-swatch { position: relative; height: 42px; overflow: hidden; outline: 1px solid var(--border); outline-offset: -1px; }
+  #ar-color-study .cs-pigment { position: absolute; inset: 0; }
+  #ar-color-study .cs-hex { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; white-space: nowrap; }
+  #ar-color-study .cs-note { margin: 10px 0 0; }
+  @media (max-width: 540px) { #ar-color-study .cs-colors { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 8px; } }
+  @media (max-width: 360px) { #ar-color-study .cs-colors { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+</style>
+
+<div id="ar-color-study">
+  <div class="cs-heading">
+    <h3>五套官方色卡</h3>
+    <span class="text-small text-muted">角色抽样 · 2026-10-13 · 非现成组件复刻</span>
+  </div>
+  <div class="cs-toolbar">
+    <label class="form-label">对照主题
+      <select class="form-select" aria-label="色卡主题">
+        <option value="light">浅色</option>
+        <option value="dark">深色</option>
+      </select>
+    </label>
+    <span class="text-small text-muted">色块可查看原始 token；透明色保留 alpha</span>
+  </div>
+  <div class="cs-palettes"></div>
+  <div class="sr-only" role="status" aria-live="polite"></div>
+</div>
+
+<script>
+(() => {
+  const root = document.getElementById('ar-color-study');
+  const themeInput = root.querySelector('select');
+  const palettesRoot = root.querySelector('.cs-palettes');
+  const roles = ['底色', '层级表面', '正文', '次文', '边界', '状态底', '强调蓝'];
+  const palettes = [
+    {
+      id: 'carbon', name: 'IBM Carbon', edition: 'v11 · White / Gray 100',
+      source: 'https://www.carbondesignsystem.com/building-blocks/foundations/color/overview',
+      values: {
+        light: ['#FFFFFF', '#F4F4F4', '#161616', '#525252', '#C6C6C6', '#E0E0E0', '#0F62FE'],
+        dark: ['#161616', '#262626', '#F4F4F4', '#C6C6C6', '#525252', '#393939', '#4589FF'],
+      },
+      tokens: ['background', 'layer-01', 'text-primary', 'text-secondary', 'border-subtle-01', 'layer-selected-01', 'interactive'],
+      note: '选中底色仍为灰阶；interactive 是通用交互色，不能直接等同于所有按钮填充。',
+    },
+    {
+      id: 'primer', name: 'GitHub Primer', edition: 'primitives 11.10.0 · light / dark',
+      source: 'https://primer.style/product/primitives/color/',
+      values: {
+        light: ['#FFFFFF', '#F6F8FA', '#1F2328', '#59636E', '#D1D9E0', '#DDF4FF', '#0969DA'],
+        dark: ['#0D1117', '#151B23', '#F0F6FC', '#9198A1', '#3D444D', '#388BFD1A', '#1F6FEB'],
+      },
+      tokens: ['bgColor-default', 'bgColor-muted（次级表面，非 overlay）', 'fgColor-default', 'fgColor-muted', 'borderColor-default', 'bgColor-accent-muted（弱强调，非通用 selected）', 'bgColor-accent-emphasis（填充色）'],
+      note: '深色文字蓝另用 #4493F8；弱强调底的 1A 是 alpha，本色卡叠在主表面上。',
+    },
+    {
+      id: 'spectrum', name: 'Adobe Spectrum 2', edition: 'tokens 15.5.0 · 6375e4b',
+      source: 'https://spectrum.adobe.com/foundations/color/grays',
+      values: {
+        light: ['#F8F8F8', '#FFFFFF', '#292929', '#505050', '#DADADA', '#E5F0FE', '#3B63FB'],
+        dark: ['#1B1B1B', '#222222', '#DBDBDB', '#AFAFAF', '#393939', '#0C2175', '#4069FD'],
+      },
+      tokens: ['background-layer-1-color', 'background-layer-2-color / elevated', 'neutral-content-color-default', 'neutral-subdued-content-color-default', 'gray-300（低对比边框参考）', 'accent-subtle-background-color-default', 'accent-background-color-default'],
+      note: '纯中性灰与偏靛的强调蓝；gray-300 是边框参考色，非所有组件通用边框。',
+    },
+    {
+      id: 'atlassian', name: 'Atlassian Design', edition: '官网当前基线 · 已核对新版色值',
+      source: 'https://atlassian.design/foundations/color/color-palette',
+      values: {
+        light: ['#F8F8F8', '#FFFFFF', '#292A2E', '#505258', '#0B120E24', '#E9F2FE', '#1868DB'],
+        dark: ['#18191A', '#2B2C2F', '#CECFD2', '#A9ABAF', '#E3E4F21F', '#1C2B42', '#669DF1'],
+      },
+      tokens: ['elevation.surface.sunken', 'elevation.surface.overlay', 'color.text', 'color.text.subtle', 'color.border（在 overlay 上显示）', 'color.background.selected（基线）', 'color.background.brand.bold'],
+      note: '边界为透明色；finesse 开关会调整 selected，所列蓝底并非所有产品的唯一状态。',
+    },
+    {
+      id: 'radix', name: 'Radix · Slate + Indigo', edition: '官方色阶组合示例 · 非产品主题',
+      source: 'https://www.radix-ui.com/colors/docs/palette-composition/composing-a-palette',
+      values: {
+        light: ['#FCFCFD', '#F9F9FB', '#1C2024', '#60646C', '#D9D9E0', '#D2DEFF', '#3E63DD'],
+        dark: ['#111113', '#18191B', '#EDEEF0', '#B0B4BA', '#363A3F', '#253974', '#3E63DD'],
+      },
+      tokens: ['slate1', 'slate2', 'slate12', 'slate11', 'slate6', 'indigo5（selected / pressed 用途）', 'indigo9（实心底色）'],
+      note: 'Slate 仅轻微偏冷；背景与文字使用灰阶，Indigo 单独承担强调。',
+    },
+  ];
+
+  function render(theme) {
+    themeInput.value = theme;
+    palettesRoot.innerHTML = palettes.map(palette => {
+      const colors = palette.values[theme];
+      return `<section class="cs-source" aria-label="${palette.name}">
+        <div class="cs-source-heading"><a href="${palette.source}" target="_blank" rel="noreferrer">${palette.name}</a><span class="text-small text-muted">${palette.edition}</span></div>
+        <div class="cs-colors">${colors.map((color, index) => {
+          const underlay = palette.id === 'atlassian' && index === 4 ? colors[1] : colors[0];
+          return `<div class="cs-color" data-tooltip="${palette.tokens[index]} · ${color}">
+            <span class="text-small text-muted">${roles[index]}</span>
+            <div class="cs-swatch" style="background:${underlay}" role="img" aria-label="${roles[index]} ${color}"><span class="cs-pigment" style="background:${color}"></span></div>
+            <span class="cs-hex text-small">${color}</span>
+          </div>`;
+        }).join('')}</div>
+        <p class="cs-note text-small text-muted">${palette.note}</p>
+      </section>`;
+    }).join('');
+  }
+
+  function readState(state) {
+    const theme = state?.privateContent?.colorStudyTheme;
+    return theme === 'dark' ? 'dark' : 'light';
+  }
+
+  themeInput.addEventListener('change', () => {
+    const theme = themeInput.value;
+    render(theme);
+    root.querySelector('[role="status"]').textContent = `已切换为${theme === 'dark' ? '深色' : '浅色'}色卡`;
+    window.openai?.setWidgetState({
+      modelContent: { study: 'official-interface-palettes', theme },
+      privateContent: { colorStudyTheme: theme },
+    }).catch(() => {});
+  });
+
+  window.addEventListener('openai:set_globals', event => {
+    const state = event.detail?.globals?.widgetState;
+    if (state && readState(state) !== themeInput.value) render(readState(state));
+  });
+  render(readState(window.openai?.widgetState));
+})();
+</script>
