@@ -104,6 +104,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-windows-control"
+version = "0.1.0"
+dependencies = [
+ "anyremote-input",
+ "windows",
+]
+
+[[package]]
 name = "anyremote-windows-webauthn"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,740 @@
+//! One serial desktop input owner, using the transport-independent receiver.
+use crate::{Error, TrackedWindow, WindowSnapshot, desktop::Desktop};
+use anyremote_input::{
+    Button, ButtonBackend, Buttons, KeyIdentity, KeyboardBackend, KeyboardEvent, KeyboardReceiver,
+    KeyboardState, ReceiveError, ReceiveFailure,
+};
+use std::{
+    collections::HashMap,
+    error, fmt,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+};
+use windows::Win32::{
+    Foundation::{HWND, POINT},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+/// Position in physical client pixels, relative to the observed client origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientPoint {
+    /// Horizontal offset; negative offsets are permitted only during owned capture.
+    pub x: i32,
+    /// Vertical offset; negative offsets are permitted only during owned capture.
+    pub y: i32,
+}
+
+/// Independent cleanup results. Keyboard cleanup always proceeds. Mouse UPs
+/// wait if cancellation of the original native capture could not be confirmed.
+#[derive(Debug)]
+pub struct CleanupError {
+    /// First unsuccessful keyboard release, if any.
+    pub keyboard: Option<ReceiveFailure<Error>>,
+    /// First unsuccessful mouse-button release, if any.
+    pub pointer: Option<Error>,
+}
+impl fmt::Display for CleanupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "input cleanup incomplete")?;
+        if let Some(error) = &self.keyboard {
+            write!(f, "; keyboard: {error}")?;
+        }
+        if let Some(error) = &self.pointer {
+            write!(f, "; pointer: {error}")?;
+        }
+        Ok(())
+    }
+}
+impl error::Error for CleanupError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        self.keyboard
+            .as_ref()
+            .map(|e| e as &dyn error::Error)
+            .or_else(|| self.pointer.as_ref().map(|e| e as &dyn error::Error))
+    }
+}
+
+/// Original reason a coordinated input operation failed.
+#[derive(Debug)]
+pub enum ControlFailure {
+    /// A keyboard batch failed validation or native insertion.
+    Keyboard(ReceiveError<Error>),
+    /// A native target, pointer or desktop check failed.
+    Native(Error),
+}
+impl fmt::Display for ControlFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keyboard(e) => e.fmt(f),
+            Self::Native(e) => e.fmt(f),
+        }
+    }
+}
+impl error::Error for ControlFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        Some(match self {
+            Self::Keyboard(e) => e,
+            Self::Native(e) => e,
+        })
+    }
+}
+
+/// A rejected operation and any failed cross-device cleanup.
+#[derive(Debug)]
+pub struct ControlError {
+    /// The operation's original failure.
+    pub cause: ControlFailure,
+    /// Releases still pending after the operation failed.
+    pub cleanup: Option<Box<CleanupError>>,
+}
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cause.fmt(f)?;
+        if let Some(error) = &self.cleanup {
+            write!(f, "; {error}")?;
+        }
+        Ok(())
+    }
+}
+impl error::Error for ControlError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    active: bool,
+    keys: Vec<KeyIdentity>,
+    buttons: Vec<Button>,
+    target: Option<TrackedWindow>,
+}
+impl Gate {
+    fn clean(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+}
+fn gates() -> &'static Mutex<HashMap<Desktop, Gate>> {
+    static GATES: OnceLock<Mutex<HashMap<Desktop, Gate>>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+// Reserve the desktop during recovery, without holding a lock while sending a
+// cancellation message to another window. Preserve pending UPs even on unwind.
+struct Recovery {
+    desktop: Desktop,
+    gate: Gate,
+}
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
+        self.gate.active = false;
+        if self.gate.clean() {
+            registry.remove(&self.desktop);
+        } else {
+            registry.insert(self.desktop.clone(), std::mem::take(&mut self.gate));
+        }
+    }
+}
+
+/// Thread-bound control of one tracked foreground window on WinSta0/Default.
+///
+/// A process may have only one live controller per desktop. Reset/acknowledgment
+/// establishes a keyboard epoch also used by pointer operations. Input errors
+/// invalidate that epoch and attempt all owned releases; stale packets leave
+/// newer ownership alone. Call [`Self::release_all`] on focus loss, disconnect,
+/// target changes and cancellation, then exchange a newer reset before reuse.
+///
+/// This has no hidden input thread or timer. The caller must watch window and
+/// connection events and perform cleanup promptly on this controller's thread.
+/// `SendInput` targets the global input stream: eligibility checks cannot make
+/// foreground changes atomic, or distinguish a concurrent physical same-key
+/// press. This is cooperative input ownership, not a security boundary.
+///
+/// Drop tries cleanup. Failed releases remain in a process-local quarantine;
+/// [`Self::recover_pending`] must succeed before another controller can start.
+/// Explicit cleanup is required to observe errors. Process termination cannot
+/// preserve quarantine or guarantee key releases.
+pub struct InputController {
+    keyboard: KeyboardReceiver<NativeKeyboard>,
+    buttons: Buttons,
+    desktop: Desktop,
+    // SendInput and the desktop eligibility checks must run on the same UI thread.
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl InputController {
+    /// Claims the current active desktop for this process's input controller.
+    /// The tracked window need not be foreground until actual input is requested.
+    pub fn new(target: TrackedWindow) -> Result<Self, Error> {
+        target.validate()?;
+        let desktop = Desktop::current()?;
+        desktop.ensure_active()?;
+        let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
+        let gate = registry.entry(desktop.clone()).or_default();
+        if gate.active {
+            return Err(Error::ControllerBusy);
+        }
+        if !gate.clean() {
+            return Err(Error::CleanupPending);
+        }
+        gate.active = true;
+        Ok(Self {
+            keyboard: KeyboardReceiver::new(NativeKeyboard {
+                target,
+                desktop: desktop.clone(),
+            }),
+            buttons: Buttons::default(),
+            desktop,
+            _thread: PhantomData,
+        })
+    }
+
+    /// Shared window identity used for both observation and native input.
+    pub fn target(&self) -> &TrackedWindow {
+        &self.keyboard.backend().target
+    }
+
+    /// Actual accepted keyboard ownership, including incomplete cleanup.
+    pub fn keyboard_state(&self) -> KeyboardState {
+        self.keyboard.state()
+    }
+
+    /// Whether this controller owns an accepted button DOWN.
+    pub fn owns_button(&self, button: Button) -> bool {
+        self.buttons.contains(button)
+    }
+
+    /// Processes an ordered batch and returns the receiver state to acknowledge.
+    /// A reset also releases all pointer buttons before becoming usable.
+    pub fn keyboard(
+        &mut self,
+        sequence: u64,
+        events: &[KeyboardEvent],
+    ) -> Result<KeyboardState, ControlError> {
+        let old_epoch = self.keyboard.state().epoch;
+        let result = self.keyboard.apply(sequence, events);
+        match result {
+            Ok(state) => {
+                if state.epoch != old_epoch
+                    && let Err(error) = self.release_pointer()
+                {
+                    return Err(self.fail(error));
+                }
+                Ok(self.keyboard.state())
+            }
+            Err(error) => {
+                let stale = matches!(error.cause, ReceiveFailure::StaleBatch);
+                let cleanup = if stale {
+                    None
+                } else {
+                    self.release_all().err().map(Box::new)
+                };
+                Err(ControlError {
+                    cause: ControlFailure::Keyboard(error),
+                    cleanup,
+                })
+            }
+        }
+    }
+
+    /// Moves the shared system pointer, validating the exact observed geometry.
+    /// Outside-client moves require an owned button and native target capture.
+    pub fn move_pointer(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+    ) -> Result<(), ControlError> {
+        self.check_epoch(epoch)?;
+        let result = self
+            .pointer_geometry(geometry)
+            .and_then(|current| inject_mouse(self.absolute_mouse(&current, point)?));
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Presses a physical button with its position in one native input record.
+    /// An owned UP checks the original desktop, even after geometry/focus changed.
+    /// Its point is ignored; preceding ordered moves determine the release position.
+    pub fn button(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        button: Button,
+        down: bool,
+    ) -> Result<(), ControlError> {
+        self.check_epoch(epoch)?;
+        let result = (|| {
+            let motion = if down && !self.buttons.contains(button) {
+                let current = self.pointer_geometry(geometry)?;
+                Some(self.absolute_mouse(&current, point)?)
+            } else {
+                None
+            };
+            self.buttons.set(
+                button,
+                down,
+                &mut NativeButtons {
+                    desktop: &self.desktop,
+                    motion,
+                },
+            )
+        })();
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Positions the pointer and sends raw signed wheel units in one record;
+    /// 120 is one Windows wheel detent.
+    pub fn wheel(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        delta: i16,
+        horizontal: bool,
+    ) -> Result<(), ControlError> {
+        self.check_epoch(epoch)?;
+        let result = (|| {
+            let current = self.pointer_geometry(geometry)?;
+            let motion = self.absolute_mouse(&current, point)?;
+            inject_mouse(MOUSEINPUT {
+                mouseData: i32::from(delta) as u32,
+                dwFlags: motion.dwFlags
+                    | if horizontal {
+                        MOUSEEVENTF_HWHEEL
+                    } else {
+                        MOUSEEVENTF_WHEEL
+                    },
+                ..motion
+            })
+        })();
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Invalidates synchronization and attempts accepted key/button UPs.
+    /// Cancels native capture before mouse UPs, requesting a 100 ms native timeout.
+    /// Same-thread/shared-input-queue callbacks may ignore that Windows timeout.
+    /// If cancellation fails, buttons remain owned instead of completing a click.
+    /// Failed releases stay owned and can be retried on the original desktop.
+    pub fn release_all(&mut self) -> Result<(), CleanupError> {
+        let keyboard = self.keyboard.release_all().err();
+        let pointer = self.release_pointer().err();
+        if keyboard.is_none() && pointer.is_none() {
+            Ok(())
+        } else {
+            Err(CleanupError { keyboard, pointer })
+        }
+    }
+
+    /// Retries releases left by a dropped controller on this active desktop.
+    /// Fails while a live controller exists. No input is replayed except owned UPs.
+    pub fn recover_pending() -> Result<(), CleanupError> {
+        let desktop = Desktop::current()
+            .and_then(|d| {
+                d.ensure_active()?;
+                Ok(d)
+            })
+            .map_err(|e| CleanupError {
+                keyboard: None,
+                pointer: Some(e),
+            })?;
+        let mut recovery = {
+            let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
+            let Some(gate) = registry.get_mut(&desktop) else {
+                return Ok(());
+            };
+            if gate.active {
+                return Err(CleanupError {
+                    keyboard: None,
+                    pointer: Some(Error::ControllerBusy),
+                });
+            }
+            let pending = std::mem::take(gate);
+            gate.active = true;
+            Recovery {
+                desktop: desktop.clone(),
+                gate: pending,
+            }
+        };
+        let gate = &mut recovery.gate;
+        let mut keyboard = None;
+        for index in (0..gate.keys.len()).rev() {
+            let key = gate.keys[index];
+            let result = desktop.ensure_active().and_then(|()| {
+                if inject_key(key, false, 1) == 1 {
+                    Ok(())
+                } else {
+                    Err(Error::InputRejected)
+                }
+            });
+            if let Err(error) = result {
+                keyboard.get_or_insert(ReceiveFailure::Backend(error));
+            } else {
+                gate.keys.remove(index);
+            }
+        }
+        let mut pointer = None;
+        let mut native = NativeButtons {
+            desktop: &desktop,
+            motion: None,
+        };
+        if !gate.buttons.is_empty() {
+            let cancel = desktop.ensure_active().and_then(|()| {
+                gate.target
+                    .as_ref()
+                    .ok_or(Error::StaleTarget)?
+                    .cancel_capture()
+            });
+            if let Err(error) = cancel {
+                pointer = Some(error);
+            } else {
+                gate.buttons.retain(|&button| {
+                    if let Err(error) = native.insert(button, false) {
+                        pointer.get_or_insert(error);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        if keyboard.is_none() && pointer.is_none() {
+            Ok(())
+        } else {
+            Err(CleanupError { keyboard, pointer })
+        }
+    }
+
+    fn fail(&mut self, error: Error) -> ControlError {
+        ControlError {
+            cause: ControlFailure::Native(error),
+            cleanup: self.release_all().err().map(Box::new),
+        }
+    }
+    fn release_pointer(&mut self) -> Result<(), Error> {
+        if self.buttons.is_empty() {
+            return Ok(());
+        }
+        self.desktop.ensure_active()?;
+        self.target().cancel_capture()?;
+        self.buttons.release_all(&mut NativeButtons {
+            desktop: &self.desktop,
+            motion: None,
+        })
+    }
+    fn check_epoch(&self, epoch: u64) -> Result<(), ControlError> {
+        let state = self.keyboard.state();
+        if state.synchronized && state.epoch == epoch {
+            Ok(())
+        } else {
+            Err(ControlError {
+                cause: ControlFailure::Native(Error::StaleInput),
+                cleanup: None,
+            })
+        }
+    }
+    fn pointer_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
+        self.keyboard
+            .backend()
+            .ensure_target(&self.keyboard.state().pressed)?;
+        for button in Button::ALL {
+            if !self.buttons.contains(button)
+                // SAFETY: Fixed physical button VK; cleanup never enters this guard.
+                && unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0
+            {
+                return Err(Error::ForeignInput(button.virtual_key()));
+            }
+        }
+        let current = self.target().snapshot()?;
+        if geometry.id != current.id
+            || geometry.input_revision != current.input_revision
+            || geometry.position_revision != current.position_revision
+            || !geometry.layout_matches(&current)
+            || geometry.client != current.client
+        {
+            return Err(Error::StaleGeometry);
+        }
+        Ok(current)
+    }
+    fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
+        let _dpi = DpiScope::new()?;
+        let info = gui_info(current.thread_id)?;
+        if !info.hwndCapture.0.is_null() && !belongs(current.hwnd, info.hwndCapture) {
+            return Err(Error::OutsideTarget);
+        }
+        if !self.buttons.is_empty() && belongs(current.hwnd, info.hwndCapture) {
+            return Ok(());
+        }
+        if !current.client.contains(point.x, point.y) {
+            return Err(Error::OutsideTarget);
+        }
+        // SAFETY: Hit test of a value coordinate, without sending window messages.
+        let hit = unsafe { WindowFromPoint(point) };
+        if belongs(current.hwnd, hit) {
+            Ok(())
+        } else {
+            Err(Error::OutsideTarget)
+        }
+    }
+    fn absolute_mouse(
+        &self,
+        current: &WindowSnapshot,
+        point: ClientPoint,
+    ) -> Result<MOUSEINPUT, Error> {
+        let x = i32::try_from(i64::from(current.client.left) + i64::from(point.x))
+            .map_err(|_| Error::OutsideTarget)?;
+        let y = i32::try_from(i64::from(current.client.top) + i64::from(point.y))
+            .map_err(|_| Error::OutsideTarget)?;
+        self.pointer_destination(current, POINT { x, y })?;
+        let _dpi = DpiScope::new()?;
+        // SAFETY: Value-only metrics queried under physical-pixel awareness.
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        Ok(MOUSEINPUT {
+            dx: normalize(x, left, width)?,
+            dy: normalize(y, top, height)?,
+            dwFlags: MOUSEEVENTF_MOVE
+                | MOUSEEVENTF_ABSOLUTE
+                | MOUSEEVENTF_VIRTUALDESK
+                | MOUSEEVENTF_MOVE_NOCOALESCE,
+            ..Default::default()
+        })
+    }
+}
+
+impl Drop for InputController {
+    fn drop(&mut self) {
+        let _ = self.release_all();
+        let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
+        let gate = Gate {
+            active: false,
+            keys: self.keyboard.state().pressed,
+            buttons: Button::ALL
+                .into_iter()
+                .filter(|&b| self.buttons.contains(b))
+                .collect(),
+            target: (!self.buttons.is_empty()).then(|| self.target().clone()),
+        };
+        if gate.clean() {
+            registry.remove(&self.desktop);
+        } else {
+            registry.insert(self.desktop.clone(), gate);
+        }
+    }
+}
+
+struct NativeKeyboard {
+    target: TrackedWindow,
+    desktop: Desktop,
+}
+impl KeyboardBackend for NativeKeyboard {
+    type Error = Error;
+    fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Error> {
+        self.desktop.ensure_active()?;
+        let target = self.target.snapshot()?;
+        if !target.foreground
+            || !target.visible
+            || !target.enabled
+            || target.minimized
+            || !belongs(target.hwnd, gui_info(target.thread_id)?.hwndFocus)
+        {
+            return Err(Error::NotForeground);
+        }
+        // SAFETY: Read-only layout query for the validated target thread.
+        let layout = unsafe { GetKeyboardLayout(target.thread_id) };
+        let codes = owned
+            .iter()
+            .map(|&key| map_key(key, layout))
+            .collect::<Result<Vec<_>, _>>()?;
+        for code in [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c] {
+            if !codes.contains(&code) && self.is_down(code)? {
+                return Err(Error::ForeignInput(code));
+            }
+        }
+        Ok(())
+    }
+    fn ensure_release(&self) -> Result<(), Error> {
+        self.desktop.ensure_active()
+    }
+    fn key_code(&self, key: KeyIdentity) -> Result<u16, Error> {
+        let target = self.target.snapshot()?;
+        // SAFETY: Read-only layout query for the validated target thread.
+        map_key(key, unsafe { GetKeyboardLayout(target.thread_id) })
+    }
+    fn is_down(&self, key_code: u16) -> Result<bool, Error> {
+        // SAFETY: Key code is validated by the receiver; no pointers are used.
+        Ok(unsafe { GetAsyncKeyState(i32::from(key_code)) } < 0)
+    }
+    fn insert(&mut self, key: KeyIdentity, down: bool, repeat_count: u16) -> Result<u16, Error> {
+        Ok(inject_key(key, down, repeat_count))
+    }
+}
+
+struct NativeButtons<'a> {
+    desktop: &'a Desktop,
+    motion: Option<MOUSEINPUT>,
+}
+impl ButtonBackend for NativeButtons<'_> {
+    type Error = Error;
+    fn insert(&mut self, button: Button, down: bool) -> Result<(), Error> {
+        self.desktop.ensure_active()?;
+        // SAFETY: Physical button VK is a fixed valid Windows key code.
+        if down && unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0 {
+            return Err(Error::ForeignInput(button.virtual_key()));
+        }
+        let (flags, data) = button.win32_flags(down);
+        let motion = self.motion.unwrap_or_default();
+        inject_mouse(MOUSEINPUT {
+            dwFlags: motion.dwFlags | MOUSE_EVENT_FLAGS(flags),
+            mouseData: data,
+            ..motion
+        })
+    }
+}
+
+fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {
+    let mut flags = if down {
+        KEYBD_EVENT_FLAGS(0)
+    } else {
+        KEYEVENTF_KEYUP
+    };
+    if key.scan_code != 0 {
+        flags |= KEYEVENTF_SCANCODE;
+    }
+    if key.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(if key.scan_code == 0 {
+                    key.virtual_key
+                } else {
+                    0
+                }),
+                wScan: key.scan_code,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = vec![input; usize::from(count)];
+    // SAFETY: Initialized contiguous INPUT values, exact ABI size, bounded u16 count.
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as u16 }
+}
+fn inject_mouse(mouse: MOUSEINPUT) -> Result<(), Error> {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: mouse },
+    };
+    // SAFETY: One initialized INPUT and its exact native structure size.
+    if unsafe { SendInput(&[input], size_of::<INPUT>() as i32) } == 1 {
+        Ok(())
+    } else {
+        Err(Error::InputRejected)
+    }
+}
+fn gui_info(thread: u32) -> Result<GUITHREADINFO, Error> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Correctly sized native output structure remains live for the call.
+    unsafe { GetGUIThreadInfo(thread, &mut info) }
+        .map_err(|e| Error::native("GetGUIThreadInfo", e))?;
+    Ok(info)
+}
+fn belongs(parent: HWND, window: HWND) -> bool {
+    // SAFETY: Native identity query only; invalid handles simply fail the check.
+    window == parent || unsafe { IsChild(parent, window).as_bool() }
+}
+fn map_key(key: KeyIdentity, layout: HKL) -> Result<u16, Error> {
+    if key.scan_code == 0 {
+        return Ok(key.virtual_key);
+    }
+    // SAFETY: This API returns a value mapping, without modifying keyboard state.
+    let code = unsafe {
+        MapVirtualKeyExW(
+            u32::from(key.scan_code) | if key.extended { 0xe000 } else { 0 },
+            MAPVK_VSC_TO_VK_EX,
+            Some(layout),
+        )
+    };
+    u16::try_from(code)
+        .ok()
+        .filter(|&c| c != 0 && c <= 0xfe)
+        .ok_or(Error::InvalidTarget("unmapped scan code"))
+}
+struct DpiScope(DPI_AWARENESS_CONTEXT);
+impl DpiScope {
+    fn new() -> Result<Self, Error> {
+        // SAFETY: Scoped change to the calling thread, restored by Drop.
+        let old =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if old.0.is_null() {
+            Err(Error::native(
+                "SetThreadDpiAwarenessContext",
+                windows::core::Error::from_thread(),
+            ))
+        } else {
+            Ok(Self(old))
+        }
+    }
+}
+impl Drop for DpiScope {
+    fn drop(&mut self) {
+        // SAFETY: Restore the valid thread-local context returned on entry.
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+fn normalize(value: i32, origin: i32, extent: i32) -> Result<i32, Error> {
+    let offset = i64::from(value) - i64::from(origin);
+    if extent <= 0 || offset < 0 || offset >= i64::from(extent) {
+        return Err(Error::OutsideTarget);
+    }
+    if extent > 65536 {
+        return Err(Error::InvalidTarget(
+            "virtual desktop exceeds absolute input precision",
+        ));
+    }
+    // Windows maps 65536 discrete input coordinates into screen pixel buckets.
+    // Interpolating between endpoints with 65535/(extent-1) can hit the previous
+    // pixel. Select the center of the integer bucket for this exact pixel.
+    let extent = i64::from(extent);
+    let start = (offset * 65536 + extent - 1) / extent;
+    let end = ((offset + 1) * 65536 + extent - 1) / extent;
+    Ok(((start + end - 1) / 2) as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn absolute_coordinates_land_in_the_requested_signed_screen_pixel() {
+        for extent in [1, 1920, 3840, 50000, 65536] {
+            for offset in 0..extent {
+                let normalized = normalize(offset - 1920, -1920, extent).unwrap();
+                assert!((0..65536).contains(&normalized));
+                assert_eq!(
+                    i64::from(normalized) * i64::from(extent) / 65536,
+                    i64::from(offset)
+                );
+            }
+        }
+        assert!(normalize(1920, -1920, 3840).is_err());
+        assert!(normalize(-1921, -1920, 3840).is_err());
+        assert!(normalize(0, 0, 0).is_err());
+        assert!(normalize(0, 0, 65537).is_err());
+    }
+}

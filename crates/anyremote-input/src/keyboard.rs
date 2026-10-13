@@ -18,7 +18,7 @@ pub struct RawKey {
     pub down: bool,
     /// Event-time previous-down flag.
     pub repeat: bool,
-    /// Repeat count, from 1 through 32. Releases require one.
+    /// Original nonzero Win32 repeat count. Releases require one.
     pub repeat_count: u16,
     /// Whether this was a WM_SYSKEY message.
     pub system: bool,

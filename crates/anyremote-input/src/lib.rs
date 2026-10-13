@@ -8,15 +8,17 @@
 //! silently turn subsequent input into a shortcut in a new view.
 //!
 //! This crate does not inject input, own a transport, synthesize text, or poll.
-//! The caller must preserve event order and implement disconnect cleanup at
-//! the receiving endpoint. See the `keyboard` example for the complete flow.
+//! The caller must preserve event order and explicitly release receiving-side
+//! ownership on disconnect. See the `keyboard` and `receiver` examples.
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
 mod keyboard;
 mod pointer;
+mod receiver;
 pub use keyboard::RawKey;
 pub use pointer::{Button, ButtonBackend, Buttons};
+pub use receiver::{KeyboardBackend, KeyboardReceiver, ReceiveError, ReceiveFailure};
 use std::{error, fmt};
 
 /// A rejected input transition or synchronization operation.

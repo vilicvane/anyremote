@@ -1,0 +1,24 @@
+//! Lifetime-aware observation and input for Windows application windows.
+#![doc = include_str!("../README.md")]
+
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod error;
+#[cfg(windows)]
+mod geometry;
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+mod watch;
+#[cfg(windows)]
+mod window;
+
+#[cfg(windows)]
+pub use error::Error;
+#[cfg(windows)]
+pub use geometry::Rect;
+#[cfg(windows)]
+pub use input::{CleanupError, ClientPoint, ControlError, ControlFailure, InputController};
+#[cfg(windows)]
+pub use window::{TrackedWindow, WindowId, WindowSnapshot, WindowTracker};

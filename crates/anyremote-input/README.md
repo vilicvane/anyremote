@@ -22,10 +22,49 @@ keyboard.acknowledge(batch.sequence(), &KeyboardState {
 
 - Call `observe` for physical transitions, including those suppressed locally. Append returned commands to your ordered queue. A fresh connection, focus loss, view switch or uncertain send needs `reset`; discard unsent old commands.
 - `prepare` freezes the expected state for one in-flight batch. Keep observing and queueing later transitions while it is in flight. Acknowledgment is compared to the sent snapshot, not to later local state.
-- The receiver must release only its own injected keys, validate epochs/order, apply transitions, and return its actual resulting `KeyboardState`. This crate does not implement OS keyboard injection or the receiving keyboard controller.
+- `KeyboardReceiver` validates epochs/order and owns only keys accepted by its `KeyboardBackend`. Send each batch's sequence and events to `apply`, then return that sequence and the actual `state()` even after a failure. This crate implements the receiving state machine; the backend supplies OS validation and injection.
 - Failed acknowledgment disables forwarding; call `reset`. Old acknowledgments cannot enable a newer epoch. Held keys remain blocked until released. `reconcile_released` can clear missed releases after refocus but never invents remote DOWNs.
 - `Buttons` records successful mouse injection. A failed release retains ownership for later cleanup. `ButtonBackend` must enforce desktop access and reject DOWNs held by another controller. Call `release_all` on disconnect; dropping a state value cannot inject releases.
 
-Run `cargo run -p anyremote-input --example keyboard` for a complete synthetic flow. `cargo test -p anyremote-input` exercises queued/in-flight state, stale replies, refocus and failed pointer cleanup. No timer, wire encoding, global state or runtime is imposed.
+## Receiving and releasing keys
+
+`KeyboardReceiver::new(backend)` starts unsynchronized. A standalone reset must
+increase the ownership epoch before any key transitions can be accepted. Normal
+batch sequences must be consecutive; a newer reset may skip sequences discarded
+by the sender. A failed reset consumes its epoch. Old sequences and older epochs
+do not release or invalidate newer ownership, and accepted input is never replayed.
+
+The backend is fixed for the receiver's lifetime. It validates the target before
+each input event using only currently accepted ownership, maps new keys through
+the target keyboard layout, and rejects
+keys already held outside this connection. The receiver preserves the first DOWN
+identity for matching UPs, even when layouts change. It retains the complete
+nonzero Win32 repeat count and records one owned key for a partially accepted DOWN.
+Backend insertion reports an exact accepted prefix; an error means zero accepted
+transitions. An IPC timeout with unknown acceptance needs a separate recovery path
+and cannot be represented as an ordinary zero-acceptance error.
+
+Any current-batch failure disables forwarding and attempts owned releases in
+reverse press order. `ReceiveError` retains the original cause and any cleanup
+failure. Only confirmed releases remove ownership. `release_all` attempts all
+remaining keys and keeps failed releases visible in `state().pressed`; success
+still requires a newer reset before typing. Do not retry the failed DOWN or the
+unaccepted suffix of repeated input.
+
+Call `release_all` on disconnect, focus loss and target/view changes. Release
+eligibility must concern the original session and desktop, so closing the target
+window does not prevent cleanup. Keep the old receiver until cleanup succeeds;
+then create a receiver for the new target or connection and perform a fresh reset.
+The host separately validates connection identity and window lifetime/geometry:
+an input epoch is not a window identity. Neither `Drop` nor this library schedules
+native cleanup automatically. Target checks cannot make OS injection atomic with
+respect to other sources of input or a concurrent desktop change.
+
+Run `cargo run -p anyremote-input --example receiver` for a sender, receiver and
+ACK exchange with a synthetic backend and no OS injection. The `keyboard` example
+also shows the sender in isolation. `cargo test -p anyremote-input` exercises
+queued/in-flight state, stale replies, sequence gaps, refocus, partial injection,
+target invalidation and failed keyboard/pointer cleanup. No timer, wire encoding,
+global state or runtime is imposed.
 
 Version 0.1 is the initial public API; future 0.x minor releases may change it. No crates.io publication has been performed.

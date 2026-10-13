@@ -1,0 +1,1005 @@
+//! One identity registry shared by observation and native control.
+
+use crate::{Error, geometry::Rect, watch::Observer};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows::{
+    Win32::{
+        Foundation::{
+            CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError,
+            WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
+        },
+        Graphics::Gdi::MapWindowPoints,
+        System::{
+            StationsAndDesktops::*,
+            Threading::{
+                GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            },
+        },
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                SetThreadDpiAwarenessContext,
+            },
+            Input::KeyboardAndMouse::IsWindowEnabled,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, PCWSTR},
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_TRACKED_WINDOWS: usize = 4096;
+
+/// An opaque window lifetime, unique across trackers in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId(u64);
+
+impl WindowId {
+    /// Numeric identity for correlation; it cannot reconstruct a control target.
+    pub fn value(self) -> u64 {
+        self.0
+    }
+}
+
+fn next_id() -> Result<u64, Error> {
+    NEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| Error::ObservationLost)
+}
+
+/// A freshly validated snapshot. Coordinates use physical screen pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSnapshot {
+    /// Lifetime identity; reusing an HWND never restores an old identity.
+    pub id: WindowId,
+    /// Native handle for interoperability, not an independent control token.
+    pub hwnd: HWND,
+    /// Source process identifier, backed by the retained process handle.
+    pub pid: u32,
+    /// Native UI thread identifier.
+    pub thread_id: u32,
+    /// Explicit native owner, if present; this does not decide APP membership.
+    pub owner: Option<HWND>,
+    /// Outer rectangle in physical screen coordinates.
+    pub window: Rect,
+    /// Client rectangle in physical screen coordinates.
+    pub client: Rect,
+    /// Native window DPI.
+    pub dpi: u32,
+    /// Native visibility, independent of occlusion by other windows.
+    pub visible: bool,
+    /// Whether Windows permits interaction with the window.
+    pub enabled: bool,
+    /// Whether the window is minimized.
+    pub minimized: bool,
+    /// Whether the window is maximized.
+    pub maximized: bool,
+    /// Whether this exact top-level window is foreground.
+    pub foreground: bool,
+    /// Tracker change sequence when this snapshot was produced.
+    pub revision: u64,
+    /// Sequence of observed screen-position changes.
+    pub position_revision: u64,
+    /// Sequence of observed size, client-inset or DPI changes.
+    /// Use `input_revision` as well: intervening native events may occur between snapshots.
+    pub layout_revision: u64,
+    /// Input invalidation sequence, including every delivered relevant native event.
+    /// Unlike a rectangle comparison, this rejects an observed A-to-B-to-A change.
+    /// Capture ownership changes only wake the tracker; input checks ownership live.
+    pub input_revision: u64,
+}
+
+impl WindowSnapshot {
+    /// Whether two observations agree on lifetime and observed image layout.
+    /// Pure translation does not change layout. This does not prove image freshness:
+    /// input must separately compare `input_revision` to reject intervening events.
+    pub fn layout_matches(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.layout_revision == other.layout_revision
+            && Shape::from(self) == Shape::from(other)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shape {
+    size: (u32, u32),
+    client_size: (u32, u32),
+    inset: (i64, i64),
+    dpi: u32,
+}
+
+impl From<&WindowSnapshot> for Shape {
+    fn from(value: &WindowSnapshot) -> Self {
+        Self {
+            size: (value.window.width(), value.window.height()),
+            client_size: (value.client.width(), value.client.height()),
+            inset: (
+                i64::from(value.client.left) - i64::from(value.window.left),
+                i64::from(value.client.top) - i64::from(value.window.top),
+            ),
+            dpi: value.dpi,
+        }
+    }
+}
+
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
+
+// SAFETY: This owns a kernel handle; querying/waiting and closing do not require
+// thread affinity, and ownership ensures CloseHandle runs exactly once.
+unsafe impl Send for OwnedHandle {}
+// SAFETY: All operations sharing this immutable handle are native read/wait calls.
+unsafe impl Sync for OwnedHandle {}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: The handle is owned by this wrapper and is no longer borrowed.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub(crate) struct Desktop(pub(crate) HDESK);
+
+// SAFETY: Desktop handles support use from other threads. Only the new observer
+// thread attaches itself; the Arc is kept until that thread has exited.
+unsafe impl Send for Desktop {}
+// SAFETY: Sharing only reads/enumerates the desktop; it never changes another thread.
+unsafe impl Sync for Desktop {}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // SAFETY: The opened desktop is owned, and the observer has exited first.
+        unsafe {
+            let _ = CloseDesktop(self.0);
+        }
+    }
+}
+
+pub(crate) struct Observation {
+    pub(crate) revision: u64,
+    pub(crate) closed: bool,
+    pub(crate) lost: bool,
+    windows: HashMap<usize, Registration>,
+}
+
+struct Registration {
+    lease: Weak<Lease>,
+    events: Arc<AtomicU64>,
+}
+
+impl Observation {
+    fn observe(&mut self, hwnd: usize, global: bool) {
+        if self.closed {
+            return;
+        }
+        let Some(next) = self.revision.checked_add(1) else {
+            self.lost = true;
+            return;
+        };
+        self.revision = next;
+        if global {
+            for registration in self.windows.values() {
+                registration.events.store(next, Ordering::Release);
+            }
+        } else if let Some(registration) = self.windows.get(&hwnd) {
+            registration.events.store(next, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) struct Shared {
+    pub(crate) state: Mutex<Observation>,
+    pub(crate) changed: Condvar,
+    pub(crate) desktop: Arc<Desktop>,
+    property: Vec<u16>,
+    registration: Mutex<()>,
+}
+
+impl Shared {
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        check_state(&state)
+    }
+
+    pub(crate) fn finish(&self, lost: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.lost |= lost;
+        state.revision = state.revision.saturating_add(1);
+        self.changed.notify_all();
+    }
+
+    /// No native calls or user callbacks occur while holding the registry lock.
+    pub(crate) fn observe(&self, hwnd: usize, global: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.observe(hwnd, global);
+        self.changed.notify_all();
+    }
+}
+
+fn check_state(state: &Observation) -> Result<(), Error> {
+    if state.lost {
+        Err(Error::ObservationLost)
+    } else if state.closed {
+        Err(Error::Closed)
+    } else {
+        Ok(())
+    }
+}
+
+/// Event-driven observation on the desktop of the thread calling `new`.
+/// Dropping the tracker stops its observer and invalidates surviving window clones.
+pub struct WindowTracker {
+    shared: Arc<Shared>,
+    observer: Option<Observer>,
+}
+
+impl WindowTracker {
+    /// Open the calling thread's desktop and start a dedicated WinEvent message thread.
+    pub fn new() -> Result<Self, Error> {
+        // SAFETY: The current thread ID is live and GetThreadDesktop returns a borrowed handle.
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+            .map_err(|e| Error::native("read calling thread desktop", e))?;
+        let name = desktop_name(current)?;
+        // SAFETY: Name is NUL terminated. The returned desktop handle is owned.
+        let desktop = unsafe {
+            OpenDesktopW(
+                PCWSTR(name.as_ptr()),
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_HOOKCONTROL.0,
+            )
+        }
+        .map_err(|e| Error::native("open observer desktop", e))?;
+        let desktop = Arc::new(Desktop(desktop));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let property: Vec<_> = format!(
+            "AnyRemote.WindowsControl.{}.{}.{}",
+            std::process::id(),
+            nonce,
+            next_id()?
+        )
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(Observation {
+                revision: 1,
+                closed: false,
+                lost: false,
+                windows: HashMap::new(),
+            }),
+            changed: Condvar::new(),
+            desktop,
+            property,
+            registration: Mutex::new(()),
+        });
+        let observer = Observer::start(shared.clone())?;
+        Ok(Self {
+            shared,
+            observer: Some(observer),
+        })
+    }
+
+    /// Bind a native window on this desktop. Repeated live bindings share one lifetime.
+    /// A private window property is required; access denial is never downgraded.
+    pub fn track(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
+        let _registration = self
+            .shared
+            .registration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.shared.check()?;
+        if hwnd.0.is_null() {
+            return Err(Error::InvalidTarget("null window"));
+        }
+        let existing = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows
+            .get(&(hwnd.0 as usize))
+            .and_then(|entry| entry.lease.upgrade());
+        if let Some(lease) = existing {
+            let existing = TrackedWindow(lease);
+            if existing.validate().is_ok() {
+                return Ok(existing);
+            }
+        }
+        if !desktop_contains(self.shared.desktop.0, hwnd)? {
+            return Err(Error::InvalidTarget(
+                "window is not a top-level window on this desktop",
+            ));
+        }
+        let mut pid = 0;
+        // SAFETY: Querying a possibly stale HWND is supported; zero is checked below.
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || thread_id == 0 {
+            return Err(Error::StaleTarget);
+        }
+        // SAFETY: Opens one process with only query and synchronization rights.
+        let process = OwnedHandle(
+            unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    false,
+                    pid,
+                )
+            }
+            .map_err(|e| Error::native("retain window process", e))?,
+        );
+        let id = WindowId(next_id()?);
+        let cookie = usize::try_from(id.0).map_err(|_| Error::ObservationLost)?;
+        let revision = self.revision();
+        let mut property = self.shared.property[..self.shared.property.len() - 1].to_vec();
+        property.extend(format!(".{}", id.0).encode_utf16().chain(Some(0)));
+        let lease = Arc::new(Lease {
+            shared: self.shared.clone(),
+            hwnd: hwnd.0 as usize,
+            pid,
+            thread_id,
+            process,
+            id,
+            cookie,
+            property,
+            retired: AtomicBool::new(false),
+            events: Arc::new(AtomicU64::new(revision)),
+            geometry: Mutex::new(None),
+        });
+        lease.validate_native(false)?;
+        // SAFETY: Property name is NUL terminated. Cookie is an opaque nonzero value, not a pointer to dereference.
+        unsafe {
+            SetPropW(
+                hwnd,
+                PCWSTR(lease.property.as_ptr()),
+                Some(HANDLE(cookie as *mut _)),
+            )
+        }
+        .map_err(|e| Error::native("mark controlled window lifetime", e))?;
+        lease.validate_native(true)?;
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            check_state(&state)?;
+            state
+                .windows
+                .retain(|_, entry| entry.lease.strong_count() > 0);
+            if state.windows.len() >= MAX_TRACKED_WINDOWS
+                && !state.windows.contains_key(&(hwnd.0 as usize))
+            {
+                return Err(Error::InvalidTarget("tracked-window capacity reached"));
+            }
+            state.windows.insert(
+                hwnd.0 as usize,
+                Registration {
+                    lease: Arc::downgrade(&lease),
+                    events: lease.events.clone(),
+                },
+            );
+        }
+        Ok(TrackedWindow(lease))
+    }
+
+    /// Current change sequence. Use `wait_for_change` to also detect observer failure.
+    pub fn revision(&self) -> u64 {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
+    /// Wait without polling until the sequence changes, the deadline expires, or observation stops.
+    /// A timeout returns the unchanged sequence. Notifications arriving before the wait are retained.
+    pub fn wait_for_change(&self, after: u64, timeout: Option<Duration>) -> Result<u64, Error> {
+        let deadline = timeout
+            .map(|duration| {
+                Instant::now()
+                    .checked_add(duration)
+                    .ok_or(Error::InvalidTarget(
+                        "timeout exceeds monotonic clock range",
+                    ))
+            })
+            .transpose()?;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            check_state(&state)?;
+            if state.revision != after {
+                return Ok(state.revision);
+            }
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(state.revision);
+                    }
+                    state = self
+                        .shared
+                        .changed
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                None => {
+                    state = self
+                        .shared
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner())
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WindowTracker {
+    fn drop(&mut self) {
+        self.shared.finish(false);
+        if let Some(observer) = self.observer.take() {
+            drop(observer);
+        }
+    }
+}
+
+/// A cloneable reference to one registered native window lifetime.
+/// Keeping this handle does not keep its `WindowTracker` alive.
+#[derive(Clone)]
+pub struct TrackedWindow(Arc<Lease>);
+
+impl TrackedWindow {
+    /// Opaque lifetime identity shared by all clones.
+    pub fn id(&self) -> WindowId {
+        self.0.id
+    }
+
+    /// Native handle for interoperability. Revalidate the tracked target before use.
+    pub fn hwnd(&self) -> HWND {
+        HWND(self.0.hwnd as *mut _)
+    }
+
+    /// Reject a stopped observer, exited process, replaced window or missing lifetime marker.
+    pub fn validate(&self) -> Result<(), Error> {
+        self.0.shared.check()?;
+        self.0.validate_native(true)?;
+        self.0.shared.check()
+    }
+
+    /// Cancel native tracking on the currently captured target/descendant.
+    /// This cleanup deliberately permits a stopped observer, but still requires
+    /// the original process and marker. A synchronous cancellation is not proof
+    /// that an earlier SendInput DOWN has already been consumed by the APP.
+    pub(crate) fn cancel_capture(&self) -> Result<(), Error> {
+        if self.0.original_ended() {
+            return Ok(());
+        }
+        self.0.validate_native(true)?;
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The retained target identity determines this live UI thread;
+        // info is a writable, correctly sized native structure.
+        unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
+            .map_err(|e| Error::native("read capture before cancellation", e))?;
+        let capture = info.hwndCapture;
+        // SAFETY: IsChild reads the current native relationship. No unknown
+        // capture owner receives a cancellation message.
+        let descendant = unsafe { IsChild(self.hwnd(), capture) }.as_bool();
+        if !capture.0.is_null() && capture != self.hwnd() && !descendant {
+            return Err(Error::InvalidTarget(
+                "native capture belongs to another window",
+            ));
+        }
+        let destination = if capture.0.is_null() {
+            self.hwnd()
+        } else {
+            capture
+        };
+        self.0.validate_native(true)?;
+        // SAFETY: The destination was just verified as the original target or
+        // its capture-owning child. WM_CANCELMODE carries no borrowed payload.
+        // A nonzero API result acknowledges processing; message result zero is valid.
+        let (sent, failure) = unsafe {
+            SetLastError(WIN32_ERROR(0));
+            let sent = SendMessageTimeoutW(
+                destination,
+                WM_CANCELMODE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                100,
+                None,
+            );
+            let failure =
+                (sent.0 == 0 && GetLastError().0 != 0).then(windows::core::Error::from_thread);
+            (sent, failure)
+        };
+        if self.0.original_ended() {
+            return Ok(());
+        }
+        if sent.0 == 0 {
+            return Err(failure.map_or(Error::CleanupPending, |error| {
+                Error::native("cancel native mouse capture", error)
+            }));
+        }
+        self.0.validate_native(true)?;
+        // SAFETY: Same live target thread and output structure as above.
+        unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
+            .map_err(|e| Error::native("confirm native capture cancellation", e))?;
+        if !info.hwndCapture.0.is_null() {
+            return Err(Error::CleanupPending);
+        }
+        Ok(())
+    }
+
+    /// Read live physical geometry and state, rejecting a concurrent native invalidation.
+    /// This performs native queries and does not activate or move the window.
+    pub fn snapshot(&self) -> Result<WindowSnapshot, Error> {
+        self.validate()?;
+        let before = self.0.events.load(Ordering::Acquire);
+        let mut snapshot = self.read_snapshot()?;
+        self.validate()?;
+        let mut previous = self.0.geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .0
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        check_state(&state)?;
+        if before != self.0.events.load(Ordering::Acquire) {
+            return Err(Error::StateChanged);
+        }
+        let mut changed = false;
+        if let Some(previous) = previous.as_ref() {
+            snapshot.position_revision = previous.position_revision;
+            snapshot.layout_revision = previous.layout_revision;
+            if (
+                snapshot.window.left,
+                snapshot.window.top,
+                snapshot.client.left,
+                snapshot.client.top,
+            ) != (
+                previous.window.left,
+                previous.window.top,
+                previous.client.left,
+                previous.client.top,
+            ) {
+                snapshot.position_revision = snapshot
+                    .position_revision
+                    .checked_add(1)
+                    .ok_or(Error::ObservationLost)?;
+                changed = true;
+            }
+            if Shape::from(&snapshot) != Shape::from(previous) {
+                snapshot.layout_revision = snapshot
+                    .layout_revision
+                    .checked_add(1)
+                    .ok_or(Error::ObservationLost)?;
+                changed = true;
+            }
+            changed |= (
+                snapshot.visible,
+                snapshot.enabled,
+                snapshot.minimized,
+                snapshot.maximized,
+                snapshot.foreground,
+                snapshot.owner,
+            ) != (
+                previous.visible,
+                previous.enabled,
+                previous.minimized,
+                previous.maximized,
+                previous.foreground,
+                previous.owner,
+            );
+        }
+        if changed {
+            state.revision = state
+                .revision
+                .checked_add(1)
+                .ok_or(Error::ObservationLost)?;
+            self.0.events.store(state.revision, Ordering::Release);
+            self.0.shared.changed.notify_all();
+        }
+        snapshot.input_revision = self.0.events.load(Ordering::Acquire);
+        snapshot.revision = state.revision;
+        *previous = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    fn read_snapshot(&self) -> Result<WindowSnapshot, Error> {
+        // SAFETY: Changes only this thread's DPI context and restores it before returning.
+        let context =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if context.0.is_null() {
+            return Err(Error::native(
+                "enter physical geometry DPI context",
+                windows::core::Error::from_thread(),
+            ));
+        }
+        let _context = DpiContext(context);
+        let hwnd = self.hwnd();
+        let mut window = RECT::default();
+        let mut client = RECT::default();
+        // SAFETY: Output pointers are valid; HWND identity is checked before and after these queries.
+        unsafe {
+            GetWindowRect(hwnd, &mut window)
+                .map_err(|e| Error::native("read window rectangle", e))?;
+            GetClientRect(hwnd, &mut client)
+                .map_err(|e| Error::native("read client rectangle", e))?;
+            let mut corners = [
+                POINT {
+                    x: client.left,
+                    y: client.top,
+                },
+                POINT {
+                    x: client.right,
+                    y: client.bottom,
+                },
+            ];
+            SetLastError(WIN32_ERROR(0));
+            // Exactly two points let USER32 preserve rectangle ordering for
+            // mirrored WS_EX_LAYOUTRTL windows as well as ordinary windows.
+            if MapWindowPoints(Some(hwnd), None, &mut corners) == 0 && GetLastError().0 != 0 {
+                return Err(Error::native(
+                    "map client rectangle",
+                    windows::core::Error::from_thread(),
+                ));
+            }
+            let owner = GetWindow(hwnd, GW_OWNER)
+                .ok()
+                .filter(|owner| !owner.0.is_null());
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi == 0 {
+                return Err(Error::StaleTarget);
+            }
+            Ok(WindowSnapshot {
+                id: self.id(),
+                hwnd,
+                pid: self.0.pid,
+                thread_id: self.0.thread_id,
+                owner,
+                window: window.into(),
+                client: Rect {
+                    left: corners[0].x,
+                    top: corners[0].y,
+                    right: corners[1].x,
+                    bottom: corners[1].y,
+                },
+                dpi,
+                visible: IsWindowVisible(hwnd).as_bool(),
+                enabled: IsWindowEnabled(hwnd).as_bool(),
+                minimized: IsIconic(hwnd).as_bool(),
+                maximized: IsZoomed(hwnd).as_bool(),
+                foreground: GetForegroundWindow() == hwnd,
+                revision: 0,
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 0,
+            })
+        }
+    }
+}
+
+struct DpiContext(DPI_AWARENESS_CONTEXT);
+impl Drop for DpiContext {
+    fn drop(&mut self) {
+        // SAFETY: Restores the context saved on this same thread.
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+struct Lease {
+    shared: Arc<Shared>,
+    hwnd: usize,
+    pid: u32,
+    thread_id: u32,
+    process: OwnedHandle,
+    id: WindowId,
+    cookie: usize,
+    property: Vec<u16>,
+    retired: AtomicBool,
+    events: Arc<AtomicU64>,
+    geometry: Mutex<Option<WindowSnapshot>>,
+}
+
+// SAFETY: The snapshot's HWNDs are only numeric identities. All native access is
+// revalidated, geometry is mutex-protected, and thread DPI changes are scoped.
+unsafe impl Send for Lease {}
+// SAFETY: Registry and snapshot mutations are synchronized; cookies are immutable.
+unsafe impl Sync for Lease {}
+
+impl Lease {
+    fn original_ended(&self) -> bool {
+        // SAFETY: Process handle is retained and querying a stale HWND is supported.
+        unsafe {
+            WaitForSingleObject(self.process.0, 0) == WAIT_OBJECT_0
+                || !IsWindow(Some(HWND(self.hwnd as *mut _))).as_bool()
+        }
+    }
+
+    fn validate_native(&self, marker: bool) -> Result<(), Error> {
+        check_identity(&self.retired, self.identity_matches(marker))
+    }
+
+    fn identity_matches(&self, marker: bool) -> bool {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let mut pid = 0;
+        // SAFETY: The retained process handle remains owned by self; HWND queries tolerate destruction.
+        unsafe {
+            if WaitForSingleObject(self.process.0, 0) != WAIT_TIMEOUT
+                || !IsWindow(Some(hwnd)).as_bool()
+                || GetWindowThreadProcessId(hwnd, Some(&mut pid)) != self.thread_id
+                || pid != self.pid
+                || (marker
+                    && GetPropW(hwnd, PCWSTR(self.property.as_ptr())).0 as usize != self.cookie)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn remove_marker(&self) {
+        if !self.identity_matches(true) {
+            return;
+        }
+        // SAFETY: The exact owned marker was just checked; another window's different marker is never intentionally removed.
+        unsafe {
+            let _ = RemovePropW(HWND(self.hwnd as *mut _), PCWSTR(self.property.as_ptr()));
+        }
+    }
+}
+
+fn check_identity(retired: &AtomicBool, matches: bool) -> Result<(), Error> {
+    if !matches {
+        retired.store(true, Ordering::Release);
+    }
+    if retired.load(Ordering::Acquire) {
+        Err(Error::StaleTarget)
+    } else {
+        Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.remove_marker();
+    }
+}
+
+fn desktop_name(desktop: HDESK) -> Result<Vec<u16>, Error> {
+    let mut needed = 0;
+    // SAFETY: This size-only query writes only to needed; insufficient-buffer failure is expected.
+    unsafe {
+        let _ = GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, None, 0, Some(&mut needed));
+    }
+    if needed == 0 {
+        return Err(Error::native(
+            "query desktop name size",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    let mut name = vec![0u16; (needed as usize).div_ceil(2)];
+    // SAFETY: The buffer owns at least needed bytes and survives the synchronous call.
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            needed,
+            None,
+        )
+    }
+    .map_err(|e| Error::native("read desktop name", e))?;
+    if name.last() != Some(&0) {
+        return Err(Error::InvalidTarget("desktop name is not terminated"));
+    }
+    Ok(name)
+}
+
+fn desktop_contains(desktop: HDESK, target: HWND) -> Result<bool, Error> {
+    struct Search {
+        target: HWND,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, parameter: LPARAM) -> BOOL {
+        // SAFETY: EnumDesktopWindows calls synchronously with the live Search pointer.
+        let search = unsafe { &mut *(parameter.0 as *mut Search) };
+        search.found |= hwnd == search.target;
+        BOOL(1)
+    }
+    let mut search = Search {
+        target,
+        found: false,
+    };
+    // SAFETY: Callback and Search stay valid throughout the synchronous enumeration.
+    unsafe {
+        EnumDesktopWindows(
+            Some(desktop),
+            Some(visit),
+            LPARAM((&mut search as *mut Search) as isize),
+        )
+    }
+    .map_err(|e| Error::native("enumerate observer desktop", e))?;
+    Ok(search.found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation() -> (Observation, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let first = Arc::new(AtomicU64::new(1));
+        let second = Arc::new(AtomicU64::new(1));
+        let windows = [(10, first.clone()), (20, second.clone())]
+            .into_iter()
+            .map(|(hwnd, events)| {
+                (
+                    hwnd,
+                    Registration {
+                        lease: Weak::new(),
+                        events,
+                    },
+                )
+            })
+            .collect();
+        (
+            Observation {
+                revision: 1,
+                closed: false,
+                lost: false,
+                windows,
+            },
+            first,
+            second,
+        )
+    }
+
+    #[test]
+    fn coalesced_geometry_events_preserve_aba_input_invalidation() {
+        let (mut state, first, second) = observation();
+        state.observe(10, false);
+        state.observe(10, false);
+        assert_eq!(state.revision, 3);
+        assert_eq!(first.load(Ordering::Acquire), 3);
+        assert_eq!(second.load(Ordering::Acquire), 1);
+        // An unrelated stale HWND does not change either tracked target's stamp.
+        state.observe(99, false);
+        assert_eq!(first.load(Ordering::Acquire), 3);
+        assert_eq!(second.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn foreground_and_desktop_changes_invalidate_all_targets() {
+        let (mut state, first, second) = observation();
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH] {
+            let (target, global) = crate::watch::event_scope(event, 10, OBJID_WINDOW.0, 0).unwrap();
+            state.observe(target, global);
+        }
+        assert_eq!(first.load(Ordering::Acquire), 3);
+        assert_eq!(second.load(Ordering::Acquire), 3);
+        state.closed = true;
+        state.observe(0, true);
+        assert_eq!(state.revision, 3);
+        assert!(matches!(check_state(&state), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn pointer_capture_wakes_without_expiring_the_gesture_geometry() {
+        let (mut state, first, second) = observation();
+        for event in [EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND] {
+            let (target, global) = crate::watch::event_scope(event, 10, OBJID_WINDOW.0, 0).unwrap();
+            state.observe(target, global);
+        }
+        assert_eq!(state.revision, 3);
+        assert_eq!(first.load(Ordering::Acquire), 1);
+        assert_eq!(second.load(Ordering::Acquire), 1);
+
+        // Actual geometry, enabled-state and visibility changes still invalidate
+        // the targeted window, including while its pointer gesture is active.
+        for event in [
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_STATECHANGE,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_SHOW,
+        ] {
+            let (target, global) = crate::watch::event_scope(event, 10, OBJID_WINDOW.0, 0).unwrap();
+            state.observe(target, global);
+            assert_eq!(first.load(Ordering::Acquire), state.revision);
+            assert_eq!(second.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn exhausted_observation_cannot_silently_reuse_a_version() {
+        let (mut state, first, _) = observation();
+        state.revision = u64::MAX;
+        state.observe(10, false);
+        assert!(matches!(check_state(&state), Err(Error::ObservationLost)));
+        assert_eq!(first.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn missing_cookie_permanently_retires_old_identity() {
+        let retired = AtomicBool::new(false);
+        assert!(check_identity(&retired, true).is_ok());
+        assert!(matches!(
+            check_identity(&retired, false),
+            Err(Error::StaleTarget)
+        ));
+        assert!(matches!(
+            check_identity(&retired, true),
+            Err(Error::StaleTarget)
+        ));
+        assert!(check_identity(&AtomicBool::new(false), true).is_ok());
+    }
+
+    fn snapshot() -> WindowSnapshot {
+        WindowSnapshot {
+            id: WindowId(1),
+            hwnd: HWND::default(),
+            pid: 1,
+            thread_id: 1,
+            owner: None,
+            window: Rect {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 140,
+            },
+            client: Rect {
+                left: 10,
+                top: 30,
+                right: 110,
+                bottom: 130,
+            },
+            dpi: 96,
+            visible: true,
+            enabled: true,
+            minimized: false,
+            maximized: false,
+            foreground: false,
+            revision: 1,
+            position_revision: 1,
+            layout_revision: 1,
+            input_revision: 1,
+        }
+    }
+
+    #[test]
+    fn layout_equivalence_does_not_stamp_old_input_as_current() {
+        let original = snapshot();
+        let mut moved = original.clone();
+        moved.window.left += 50;
+        moved.window.right += 50;
+        moved.client.left += 50;
+        moved.client.right += 50;
+        moved.position_revision = 2;
+        moved.input_revision = 3;
+        assert!(original.layout_matches(&moved));
+        assert_ne!(original.input_revision, moved.input_revision);
+        moved.client.right += 1;
+        assert!(!original.layout_matches(&moved));
+        moved = original.clone();
+        moved.id = WindowId(2);
+        assert!(!original.layout_matches(&moved));
+    }
+}

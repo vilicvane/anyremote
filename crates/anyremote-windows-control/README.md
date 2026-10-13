@@ -1,0 +1,127 @@
+# anyremote-windows-control
+
+Event-driven window observation and owned native input for current Windows.
+Observation and control share the same `TrackedWindow`; keyboard state comes
+from `anyremote-input`, without another copy of its ownership state. MIT licensed.
+
+```rust,no_run
+# #[cfg(windows)] {
+use anyremote_windows_control::WindowTracker;
+use windows::Win32::Foundation::HWND;
+# let hwnd = HWND(std::ptr::dangling_mut()); // Supply an explicitly selected HWND.
+let tracker = WindowTracker::new()?;
+let target = tracker.track(hwnd)?;
+let revision = tracker.revision();
+let geometry = target.snapshot()?;
+println!("{}: {:?}", geometry.id.value(), geometry.client);
+// Blocking event wait; use a worker, not the application's UI message thread.
+tracker.wait_for_change(revision, Some(std::time::Duration::from_secs(30)))?;
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+## Identity, events and geometry
+
+`WindowTracker::new` starts a dedicated WinEvent message thread attached to the
+calling thread's desktop. It does not activate or move windows. `track` requires
+a top-level window on that desktop and retains a process handle plus a private
+window property. Access denial fails explicitly. HWND/PID/TID reuse alone cannot
+restore an old identity; a missing/replaced cookie permanently retires that lease.
+This cookie is a cooperative lifetime check, not protection against a malicious
+process. Repeated tracking of a live window shares one lease. Final lease drop
+removes only its own matching property.
+
+Notifications coalesce into revision counters, with a maximum of 4096 live
+registrations and no unbounded event queue or polling timer. `wait_for_change`
+blocks until a newer revision, shutdown, observation failure or caller deadline;
+timeout returns the unchanged revision. Re-read snapshots after wakeup.
+`StateChanged` means an event raced the read: retry the observation, not an input
+operation that already reached Windows. Dropping the tracker joins its observer
+and invalidates snapshots/control; surviving leases retain their marker for
+explicit input cleanup until their own drop.
+
+All rectangles use physical screen pixels, including negative monitor origins
+and mirrored client windows. No process-wide DPI setting is changed. A snapshot
+distinguishes window lifetime, observed position, observed layout (size, client
+insets and DPI), and input invalidation. `input_revision` includes relevant
+**delivered** events even when the rectangle returns to its previous value.
+Capture start/end wake observers without invalidating geometry; native capture
+ownership is checked directly, so a gesture does not invalidate its own coordinates.
+OS events still awaiting delivery and native changes between queries cannot be
+made atomic. `layout_matches` compares observed layout only and does not prove
+frame freshness. Owner HWND is native metadata; APP/popup membership remains
+the application's decision. Child-control focus, caret and IME events are not a
+separate public stream in this version.
+
+## One coordinated input owner
+
+`InputController` is neither Send nor Sync and claims one controller per process
+and desktop. It runs only on the original active, unlocked WinSta0/Default
+desktop. It never activates a window, switches a desktop or elevates privileges.
+New input requires the exact tracked foreground window and a focus descendant.
+It rejects foreign held modifiers/buttons and foreign mouse capture.
+
+Feed ordered keyboard batches from `anyremote_input::Keyboard`. Return the
+request sequence plus `keyboard_state()` to the sender even after an error;
+never acknowledge attempted transitions as accepted. A successful newer reset
+also cancels/releases owned pointer buttons. Pointer operations carry that same
+keyboard epoch and a window snapshot. Stale epochs leave newer ownership alone;
+stale geometry invalidates synchronization and attempts cleanup. Transport
+ordering and connection identity belong to the caller: an epoch is not a global
+connection or window identifier.
+
+Coordinates use physical client pixels. Button DOWN and wheel operations submit
+their position in the same native record, without waiting for an earlier cursor
+move. Button UP uses the current position resulting from preceding ordered moves
+and ignores stale geometry, so it can release accepted ownership. Outside-client
+moves require an owned button and native capture belonging to the target.
+Keyboard injection preserves scan codes, E0, left/right modifiers and repeats;
+partial insertion records the accepted prefix and never replays the remainder.
+Text/IME and privileged input are separate future capabilities.
+
+On disconnect, focus/target change or cancellation, call `release_all` on the
+controller thread. It invalidates synchronization, releases keys in reverse
+order and sends `WM_CANCELMODE` before mouse UPs. Each cancellation message requests
+a 100 ms timeout; Windows may ignore it for same-thread/shared-input-queue calls.
+If cancellation fails, buttons remain owned. Keyboard
+cleanup still proceeds. Keep the controller while cleanup is pending and retry
+on the original active desktop. Normal owned button UP completes a gesture;
+cleanup attempts to cancel it. Windows cannot generally acknowledge whether an
+arbitrary application has consumed a queued DOWN: cancellation cannot retract
+already completed actions or guarantee cancellation of unconsumed input.
+
+Drop attempts cleanup; any remaining keys/buttons and their target lease move
+into a process-local quarantine. `InputController::recover_pending` retries only
+those UPs, outside the registry lock. A live controller or incomplete cleanup
+blocks a new controller. Explicit cleanup is the only way to observe errors;
+process termination cannot preserve this in-memory ownership.
+
+[`SendInput`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+is a global stream, with UIPI restrictions and no atomic HWND-targeted injection.
+Foreground races and concurrent physical presses of the same owned key cannot
+be excluded. An accepted UP confirms native insertion, not application delivery.
+WTS session state is checked as well as the input desktop: an input-desktop handle
+alone is insufficient for disconnected sessions.
+
+## Integration and acceptance
+
+Keep the tracker alive for the control session. React to its wakeups and network
+disconnects on the input controller's owner thread; there is no hidden cleanup
+timer. Capture stays in `anyremote-windows-capture`. Bind capture creation and
+frame metadata to the same `TrackedWindow::id`, and carry the geometry actually
+associated with each frame. A latest snapshot must never relabel an older queued
+image. On layout/source change, discard stale images and re-establish that
+binding; ordinary movement does not change image dimensions. The product owns
+this coordination because frame timestamps, encoders and transport are outside
+this package.
+
+`cargo run -p anyremote-windows-control --example observe -- DECIMAL_HWND 30`
+prints an explicitly selected window's changing geometry and state without input.
+`cargo test -p anyremote-windows-control` creates only its own windows on a never
+activated isolated desktop. It does not inject input into the user's desktop.
+`cargo run -p anyremote-windows-control --example input_fixture` is an operational
+acceptance entry on the interactive desktop of the dedicated `ANYREMOTE-LAB` VM
+only. It creates its own window and checks actual keyboard/mouse message receipts,
+reset cleanup and stale-epoch isolation; the example refuses other computers.
+
+Version 0.1 is an initial API. No crates.io publication has been performed.

@@ -1,11 +1,12 @@
 # 可复用 crates
 
-正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`，基础库不互相依赖。当前没有执行 crates.io 发布。
+正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制适配复用平台无关的输入状态机，其他包保持独立。当前没有执行 crates.io 发布。
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |
 | `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限和 UAC 路由 |
-| `anyremote-input` | 原始键盘消息解析、发送批次确认、失焦/重连屏障、鼠标按键所有权和失败释放保留 | 有序传输、接收端键盘状态和 OS 注入、坐标映射、权限及 IME |
+| `anyremote-input` | 原始键盘消息解析、发送/接收批次与 epoch、部分注入计数、键盘/鼠标所有权和失败释放保留 | 有序传输、连接身份、OS 注入、坐标映射、权限及 IME |
+| `anyremote-windows-control` | 强窗口生命周期、事件观测、物理几何与版本、桌面内串行键鼠控制、联合 reset 与失败清理保留 | 窗口发现/APP 家族策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
 | `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-windows-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
 | `anyremote-tmux` | Linux 上的 tmux Control Mode、pane 输入输出与状态快照、tmux PTY 附着、明确 detach/reap | 认证、网络、控制端租约、终端渲染与完整状态恢复、布局与会话结束策略 |
@@ -32,12 +33,16 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 
 ## 其他预研模块的边界
 
+窗口观测和 Windows 输入放在同一个 `anyremote-windows-control`：两者共享 `TrackedWindow`，避免各包分别保存 HWND 生命周期、DPI 和目标资格。它依赖 `anyremote-input` 的接收状态机，不复制键盘所有权。捕获继续独立，只由应用将其源和帧关联到同一窗口身份；编解码、传输仍不进入控制包。
+
+需要协调的状态有三个不同层次：窗口 `WindowId` 防止句柄复用；位置/布局/输入版本判断当前几何是否可用；连接内部的键盘 epoch 与批次号管理远端持键，鼠标也携带同一 epoch。它们不能互相替代。普通平移不改变布局版本，已投递的原生事件仍使旧输入几何失效；新 reset 会联合清理键盘和鼠标。输入控制器每个进程/桌面仅允许一个，失败 UP 保留，Drop 后未清理完的状态转入隔离记录并阻止接管。具体线程、事件交错和原生注入限制见包 README。
+
 | 模块 | 后续适合的拆分 | 本批未直接打包的原因 |
 | --- | --- | --- |
 | 编解码与渲染 | D3D11 图像/转换、Media Foundation 编解码、Opus 适配分别提供输入输出与背压接口 | 预研 GPU 层仍与 alpha sidecar、特定帧协议和 Demo 统计交叉依赖；不应通过复制整个 host 才能使用 |
 | TSF 输入法 | 通用上下文/事务模型、Windows TIP 与安装宿主分开 | COM 注册、DLL 生命周期、跨权限 broker 和客户端事务仍混在实验 crate 中 |
 | 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 驱动、签名和安装器不是普通应用层 rlib，仍有已记录的 RDP 接管限制 |
-| 窗口状态/弹层 | 发现与事件模型独立于捕获；适配和焦点控制由宿主协调 | 需要先确定正式版多顶层窗口和 APP/桌面视图生命周期 |
+| 窗口发现/弹层归属 | 基于已有观测 token 的应用层窗口家族与 APP/桌面视图控制 | owner/PID 不是通用 APP 边界；尚未把产品归属策略固定到基础包 |
 | QUIC | 复用 Quinn，应用层只抽象所需通道语义 | 预研同步适配器自带全局 runtime、固定 ALPN、证书名和每 APP 连接约定，不直接作为公共 API |
 | 文件/剪贴板与协议 | 消息模型、文件接收状态机和 Windows 剪贴板适配分开 | 预研代码含固定实验限额、同步应答和磁盘 staging 策略，需要结合正式数据通道设计 |
 
@@ -57,6 +62,8 @@ cargo package --workspace --exclude anyremote-terminal-demo --locked
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。
 
+窗口控制包的普通测试在未激活的独立 desktop 创建自己的窗口，验证身份、事件通知、平移/布局版本、RTL 几何和销毁；不发送真实输入。`cargo run -p anyremote-windows-control --example observe -- DECIMAL_HWND 30` 是指定窗口的观测入口。真实键鼠验收入口为 `input_fixture` example，严格限定实验 VM 的交互桌面，以自有窗口收到的原生消息验收联合释放和旧 epoch 隔离。
+
 WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动检查不冒充新库的完整认证验收。音频实际设备变化、麦克风信号和默认设备切换也需要结合后续应用验收，单元测试只证明取消与错误分类等限定行为。
 
 ## 本批验证记录（2026-10-09）
@@ -74,3 +81,13 @@ WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动
 - Linux workspace 测试和严格 Clippy 通过，包含隔离 tmux server 上的 pane 输入/快照与 detach/reap 集成测试；`anyremote-tmux` 打包后在 Linux 独立构建通过。
 - 独立消费者 `experiments/shell-preview` 的全部 target 编译、严格 Clippy、无默认 feature 构建和研究快照导出脚本的依赖过滤检查通过。两个 lockfile 没有升级外部依赖。
 - 修正捕获测试的 crate 文档与平台条件属性顺序，使非 Windows 构建继续满足 `missing_docs`。本次没有重跑需要实验 VM 的 Windows 捕获/音频设备测试，也没有执行真实认证或重新导出预研快照。
+
+## 窗口控制与接收端验证（2026-10-13）
+
+- 新增 `anyremote-windows-control`，并在 `anyremote-input` 添加接收端；Windows workspace 累计 50 项测试、7 个文档示例通过。窗口测试使用未激活的隔离 desktop；15 项新增接收端测试覆盖部分插入、失败释放、旧批次隔离、布局变化后的原始 UP 和新 reset。
+- Windows 严格 Clippy/rustdoc、Rust 1.88 全 target 编译、六个公共包解包后的独立构建通过；Windows 控制包从打包后的 input 依赖构建。Linux 的 input 30 项测试、严格 Clippy 和整个 workspace 全 target 编译通过。
+- `ANYREMOTE-LAB` 交互桌面使用本轮新构建的 `input_fixture`。真实 F24 DOWN/UP 为 3/3，鼠标 DOWN/UP 为 2/2；capture 取消先于清理 UP，旧 epoch 不影响新持键，同一几何可继续已经取得 capture 的手势。故意拒绝取消后，失败按钮保留、Drop 后阻止新控制器、显式恢复后重新接管均通过。
+- 精确鼠标验收发现端点线性插值造成 1 像素偏差，已改为选择目标像素对应的绝对坐标整数区间。最终两次输入的物理坐标 `(153,198)`、客户区坐标 `(60,60)` 均与请求完全一致；输入记录仍一次提交，不加入等待计时器。
+- 最终证据在忽略目录 `artifacts/windows-control-20261013/run-06/`：退出码 0、stderr 为空、键鼠所有权归零、任务移除且无测试进程残留。早期启动目录权限和隐藏测试窗口导致的失败也保留记录；没有改变正式输入的桌面/前台校验来绕过它们。`run-01/cleanup.json` 记录早期遗留测试任务的清理。
+
+这批不包含产品连接编排、UAC 注入、IME、视频编码或完整客户端。`SendInput` 的目标检查与系统投递无法原子绑定，且取消消息不是任意 APP 已消费 DOWN 的确认；公共文档明确这些边界，不把测试窗口的回执推广为所有 APP 的保证。
