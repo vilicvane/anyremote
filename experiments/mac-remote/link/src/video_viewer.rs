@@ -13,10 +13,12 @@ use std::{
 
 mod connect;
 mod decode;
+mod journal;
 mod recovery;
 mod window;
 use connect::Attempt;
-use decode::{DecodeWorker, Journal};
+use decode::DecodeWorker;
+use journal::Journal;
 use recovery::Recovery;
 use window::{Event, Presenter, Window};
 
@@ -73,8 +75,30 @@ fn run_inner(
     duration_seconds: u64,
 ) -> Result<()> {
     let journal = Journal::new(&output_dir, "video.jsonl")?;
+    let result = run_logged(
+        runtime,
+        address,
+        identity,
+        pid,
+        window_id,
+        duration_seconds,
+        &journal,
+    );
+    journal.finish_result(result)
+}
+
+fn run_logged(
+    runtime: &tokio::runtime::Runtime,
+    address: SocketAddr,
+    identity: PathBuf,
+    pid: i64,
+    window_id: u64,
+    duration_seconds: u64,
+    journal: &Journal,
+) -> Result<()> {
     let device = Device::new(DevicePolicy::Hardware)?;
     let window = Window::new(duration_seconds == 0)?;
+    journal.set_wake(window.wake());
     // The window, device and swapchain survive a failed network session.
     let mut presenter = Presenter::new(device.clone(), window.hwnd(), [1, 1])?;
     journal.record(
@@ -93,6 +117,7 @@ fn run_inner(
     let mut connect_requested = true;
     let mut attempt_id = 0u64;
     let mut received_frames = 0u64;
+    let mut journal_failure: Option<String> = None;
     let result = (|| -> Result<()> {
         loop {
             let events = window.drain()?;
@@ -103,11 +128,20 @@ fn run_inner(
                 bounded_sample_complete(session.as_ref().map(|state| state.presented_frames))?;
                 break;
             }
+            if journal_failure.is_some() {
+                // A failed evidence log cannot be repaired by a network
+                // reconnect. Keep this error visible until the user closes.
+                window.wait(
+                    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                )?;
+                continue;
+            }
             if interactive && events.iter().any(|event| matches!(event, Event::Reconnect)) {
                 connect_requested = true;
             }
 
             let update = (|| -> Result<()> {
+                journal.check()?;
                 if connect_requested {
                     connect_requested = false;
                     // Cover the old image before tearing anything down. Inputs from
@@ -185,7 +219,13 @@ fn run_inner(
                     received_frames += old.shutdown("connection failed");
                 }
                 presenter.discard_image();
-                journal.record(json!({"event":"viewer_disconnected","attempt":attempt_id,"error":message,"window_retained":interactive,"window":window.diagnostics()?}))?;
+                if let Err(log_error) = journal.record(json!({"event":"viewer_disconnected","attempt":attempt_id,"error":message,"window_retained":interactive,"window":window.diagnostics()?})) {
+                    let message = format!("{log_error:#}");
+                    window.placeholder(&format!("LOGGING FAILED — input and media stopped\n\n{message}\n\nClose and restart this test window. Reconnect is disabled."), false)?;
+                    window.status("LOGGING FAILED — close and restart test window")?;
+                    eprintln!("viewer journal failure; input and media stopped: {message}");
+                    journal_failure = Some(message);
+                }
                 if !interactive {
                     return Err(error);
                 }
@@ -213,11 +253,14 @@ fn run_inner(
     if let Some(mut old) = session.take() {
         received_frames += old.shutdown("viewer exit");
     }
-    journal.record(
+    let stopped = journal.record(
         json!({"event":"viewer_stopped","error":result.as_ref().err().map(|e|format!("{e:#}")),
         "attempts":attempt_id,"received_frames":received_frames}),
-    )?;
-    result
+    );
+    if let Some(error) = journal_failure {
+        return Err(anyhow::anyhow!("viewer journal failure: {error}"));
+    }
+    result.and(stopped)
 }
 
 /// Connection/receipt/decode alone does not complete a bounded video sample.

@@ -1,3 +1,4 @@
+use super::journal::Journal;
 use crate::{
     client::{Wake, video_queue::VideoQueue},
     transport::monotonic_ns,
@@ -10,40 +11,14 @@ use anyremote_windows_video::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    fs::File,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
-
-#[derive(Clone)]
-pub(super) struct Journal {
-    file: Arc<Mutex<File>>,
-    start: Instant,
-}
-impl Journal {
-    pub fn new(directory: &Path, name: &str) -> Result<Self> {
-        fs::create_dir_all(directory)?;
-        Ok(Self {
-            file: Arc::new(Mutex::new(File::create_new(directory.join(name))?)),
-            start: Instant::now(),
-        })
-    }
-    pub fn elapsed_us(&self) -> u64 {
-        self.start.elapsed().as_micros() as u64
-    }
-    pub fn record(&self, mut value: Value) -> Result<()> {
-        value["local_elapsed_us"] = json!(self.elapsed_us());
-        value["client_monotonic_ns"] = json!(monotonic_ns());
-        let mut file = self.file.lock().unwrap();
-        serde_json::to_writer(&mut *file, &value)?;
-        file.write_all(b"\n")?;
-        Ok(())
-    }
-}
 
 pub(super) fn packet(meta: &Value, payload: Vec<u8>) -> Result<EncodedFrame> {
     let u32_field = |name: &str| -> Result<u32> {
@@ -211,6 +186,14 @@ impl RecoveryFixture {
 
 pub(super) fn check(manifest: PathBuf, output_dir: PathBuf) -> Result<()> {
     let journal = Journal::new(&output_dir, "decode.jsonl")?;
+    let result = check_logged(manifest, &journal);
+    let mut report = journal.finish_result(result)?;
+    report["output"] = json!(output_dir);
+    println!("{report}");
+    Ok(())
+}
+
+fn check_logged(manifest: PathBuf, journal: &Journal) -> Result<Value> {
     let device = Device::new(DevicePolicy::Hardware)?;
     let mut decoder = Decoder::new(device.clone(), DecoderOptions::default())?;
     let cancellation = Cancellation::new()?;
@@ -303,13 +286,11 @@ pub(super) fn check(manifest: PathBuf, output_dir: PathBuf) -> Result<()> {
     ensure!(count > 0, "manifest contained no access units");
     let backend_name = decoder.backend_name().map(str::to_owned);
     drop(decoder);
-    let recovery_checked = recovery_fixture.check(device, directory, &journal)?;
+    let recovery_checked = recovery_fixture.check(device, directory, journal)?;
     journal.record(json!({"event":"decode_check_complete","frames":count,"sampled":sampled,"recovery_checked":recovery_checked,"backend_name":backend_name}))?;
-    println!(
-        "{}",
-        json!({"frames":count,"sampled":sampled,"recovery_checked":recovery_checked,"output":output_dir,"backend_name":backend_name})
-    );
-    Ok(())
+    Ok(
+        json!({"frames":count,"sampled":sampled,"recovery_checked":recovery_checked,"backend_name":backend_name}),
+    )
 }
 
 pub(super) struct Output {
@@ -521,6 +502,7 @@ fn loss_is_covered(event: &Value, last: Option<&Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn recovered_idr_covers_older_loss_but_unknown_coalesced_loss_still_recovers() {
         let last = json!({"generation":3,"codec_generation":2,"seq":40});

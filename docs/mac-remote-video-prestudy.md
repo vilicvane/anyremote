@@ -5,7 +5,11 @@
 不是正式产品客户端。既有 JPEG／IMK 输入验收见 [IME 预研](mac-remote-ime-prestudy.md)。
 当前可用 JPEG 程序及 VNC 连接不因本轮测试被替换或关闭。
 
-## 对照链路与实现
+本文保留 phase5 的实现与失败证据；当前 phase6 的交付许可、顺序接收和解码队列
+见[与正式 Windows 链路对齐](#与正式-windows-链路对齐的实现)。下述 phase5
+的多 stream 在途、250 ms 期限和压缩帧 latest 槽已不适用于当前 H.264 路径。
+
+## phase5 对照链路与实现
 
 旧链路是 ScreenCaptureKit BGRA → CoreImage 全帧 JPEG quality 0.8 → QUIC →
 Windows CPU JPEG 解码 → 纹理上传；SCK 最短间隔 1/15 秒、queueDepth=3。
@@ -360,13 +364,13 @@ viewer 仅在每次连接启动时测 3 次 ping，不能据此证明整个动�
 当前客户端支持 F5 恢复入口，但媒体接收顺序问题尚未修复；本轮仅完成诊断与生命周期
 改动，没有替换用户测试中的连接来掩盖故障。
 
-## 与正式 Windows 链路对齐的下一轮实现
+## 与正式 Windows 链路对齐的实现
 
 本轮对照的是正式 `apps/windows-host`、`apps/debug-client` 和
 `crates/anyremote-session`，不是历史 Windows Demo。默认对齐的是队列、依赖关系和
 生命周期语义；不把 Windows Media Foundation 的具体 encoder 属性机械复制给 VideoToolbox。
 
-| 环节 | 正式 Windows 已有规则 | Mac 本轮目标 |
+| 环节 | 正式 Windows 已有规则 | Mac 本轮实现 |
 | --- | --- | --- |
 | 编码调度 | encoding / sending 共用一个 credit；等待发送完成期间仅替换原始 capture | 原生 encoder 等待当前 AU 的交付结果；只替换未编码图像 |
 | 传输 | 一个在途 AU，FIN 后等待 QUIC receipt；发送期限 2 秒 | 按同一规则发送 H.264，结果回到当前 native socket 会话 |
@@ -465,6 +469,137 @@ status=0、flags=2（FrameDropped）、sample=nil；这符合 Apple 的正常丢
 正常 drop 不能占用媒体交付许可、制造线上 AU 序号缺口或满足待处理的 IDR 请求。
 它也不保证静止前最后一次源变化已显示：若之后没有新 capture，仍需后续源帧或
 显式恢复请求；不能通过无界重试隐藏此边界。
+
+### phase6 首轮动态链路验证
+
+`fixture-video01` 使用固定 build04、Windows 构建 `6DBA37D19159E3B87D30E34134DABDE0FDA2D0D34FFC321FEEC6BD39430CE70A`，
+捕获 1400×1016 的 AppKit Canvas（1408×1024 编码尺寸）。viewer 运行 70 秒；
+首个成功 Present 后启动 fixture 的 60 秒、30 Hz 动画。host 编码上限仍为
+60 fps / 12 Mbps，不能将 fixture 的刺激频率记为实测 60 fps 能力。
+
+本轮 1659 个 AU 全部按序发送并获得 QUIC ACK，native 的 1659 个交付许可均有
+成功回执；没有 VT drop、发送 reset 或 transport media_loss。Windows 解码 1633 帧、
+成功 Present 1597 帧，最终 `viewer_stopped.error=null`，只建立了一次连接。
+
+但出现一次客户端 FIFO 恢复：解码到 codec_sequence=1323 后，1324–1349 共
+26 个 AU 未解码，1350 为实际 IDR 并恢复成功。3 条队列通知都属于同一个
+recovery_revision=2，不能计作 3 次故障。第一条通知已被后续“等待 IDR”原因覆盖，
+累计丢弃 4 帧与 3 槽满后的失效规则一致。原始日志没有写入完成时间，暂不能
+把约 1 秒停顿归为调度、GPU 或同步日志阻塞；因此本轮不算无停顿稳定性通过。
+
+1596 个已呈现的新捕获热帧，同域分段 p50 / p95：
+
+| 分段 | p50 | p95 |
+| --- | --- | --- |
+| Mac 像素准备 | 1.894 ms | 3.700 ms |
+| VT 提交到输出回调 | 15.848 ms | 18.759 ms |
+| 捕获回调到编码开始 | 9.155 ms | 27.442 ms |
+| Mac capture PTS 到编码结束 | 28.627 ms | 47.797 ms |
+| Windows 收齐到 Present 返回 | 1.937 ms | 3.291 ms |
+
+本次尺寸小于 phase5 Safari，不能直接据此宣称改动降低了同一工作负载的延迟。
+统计不含未呈现帧；Present 返回不是物理显示时点，各分段分位数不能相加。
+
+第二轮 `fixture-video02` 保持同一 native／host，只在 Windows 同步日志处增加
+锁等待和写入耗时观测。150 秒内运行两段 60 秒动画，共收到且交付 3643 AU，
+解码 3637、Present 3636；一次 FIFO 恢复跳过 6 AU。共记录 38 次超过 10 ms 的
+日志调用，其中 4 次超过 100 ms。
+
+这轮直接观测到阻塞链：传输 seq=4326 的 decoded 日志从客户端 96.422756 秒
+到 96.623966 秒持续执行同步序列化／File 写入，耗时 **201.207 ms**；
+96.567 秒队列失效通知已产生，但该通知还要等待同一日志锁 **57.022 ms**。
+期间 decoder 尚未发布输出和读取下一 AU，最终实际 IDR 恢复。这证明同步日志
+路径足以触发本轮队列恢复，不是网络丢帧；不能把写入调用的经过时间解释为纯磁盘
+硬件耗时，也不能追溯断言首轮未记录 I/O 完成时间的 1 秒停顿只有同一原因。
+
+第三轮先将每条 JSON 与换行在内存中序列化后，再获取文件锁整条 `write_all`，
+缩短锁持有和文件调用路径。不改变媒体 FIFO、协议期限，不引入批量等待或
+异步日志队列；每条记录仍完整同步写入，错误继续传播。`journal_stall` 保留
+10 ms 观测阈值，分别记录内存序列化、锁等待、`write_all` 调用和原记录总耗时；
+总耗时不含诊断记录自身，写入调用时间不等于物理磁盘耗时。
+
+固定 Windows 构建 SHA-256：`e687c61a48f954cf5eabd77f435b56325ca57920b135e6717544193a59b6950b`。
+`windows-tests-journal-buffered01.log` 的 5 项定向检查通过，包括并发 Unicode／换行
+记录完整性、写入失败传播以及诊断不递归／不重复原内容；构建成功。
+
+但同条件 `fixture-video03` 的 150 秒、两段 60 秒动画复测仍有明显阻塞：
+3684 AU 全部按序交付，解码 3650、Present 3648；两次恢复分别跳过 5、29 AU。
+32 条超过 10 ms 的日志观测中，最长单次 `write_all` 为 **1005.704 ms**，
+相关日志等待同一锁最长 **885.312 ms**；这些慢记录的内存序列化最长仅
+114 μs。没有 transport reset、media_loss 或动画期间 VT drop。
+
+因此整条写入只能减少常见开销，不能隔离同步文件写入长尾；该构建不作为最终
+稳定性通过。对照中的已呈现热帧，Windows 收齐到 Present 返回的 p50 / p95
+从 2.855 / 3.418 ms 变为 1.065 / 1.519 ms，但此统计排除了被恢复跳过的画面，
+不能用它掩盖仍存在的约 1 秒停顿。证据和同条件范围见
+`fixture-video03/comparison02-03.json`。
+
+### 将证据日志写入移出媒体线程
+
+最终实现保留逐条内存序列化，使用一个专用写线程。待写记录有 128 条、8 MiB
+双重上限，两者均包含正在写入的一条记录；这些上限用于吸收短期文件写入停顿，
+不是视频缓存容量或批处理大小。写线程收到记录即被唤醒，不使用轮询或定时 flush。
+解码和 UI 只入队，不等待磁盘；记录按入队顺序整条写出。
+
+满队列、写入或最终 flush 失败会留下持续错误并唤醒 UI，不静默丢弃日志。
+实验暂停媒体与输入并保留明确的 `LOGGING FAILED` 窗口，要求重启这个测试窗口；
+F5 不能把损坏的证据会话伪装成正常网络重连。有限时长测试返回失败。
+正常结束先停止 decoder，再排空所有已接受记录、flush 和 join，完成前不报告
+日志收尾成功。这是实验的证据完整性策略，不是正式产品日志的已确定策略。
+
+后台 `journal_stall` 将调用方入队成本、队列等待、文件写入分别记录；
+其记录总耗时包含后台等待，不能继续解释为 decoder／UI 被同步阻塞的时间。
+普通 File 写入／flush 完成也不等于物理持久化或实际屏幕可见时点。
+
+该版本 Windows SHA-256：`660477483ecab14c381ad4c9d693d99cd760e18be808c58a0b1cfb2fb19635ed`。
+完整 Windows 测试 **64 项通过**（52 lib、6 framing、6 transport），包含慢 writer
+期间非阻塞入队、条数／字节容量包含正在写的记录、写入／flush 错误主动唤醒、
+最后持有者释放和并发完整性；格式、构建、diff 检查及独立代码审查通过。
+`windows-tests-journal-async01.log` 和 `windows-build-journal-async01.log` 保留结果。
+文件系统写入本身没有强制取消能力，结束排空仍须等待正在执行的调用返回；
+有界日志内存不能被描述为有硬性退出期限。
+
+`fixture-video04` 使用同一 native／host、1400×1016 可见尺寸、60 fps / 12 Mbps
+上限、两段 60 秒的 30 Hz 动画和 150 秒 viewer 期限。**3687 个 AU 全部顺序接收、
+解码、成功 Present，并有对应的 host ACK／native 交付回执**；交付许可峰值仍为 1。
+没有 FIFO 恢复、解码序号缺口、恢复 IDR 请求、transport media_loss／reset 或
+动画期间 VT drop。`process-exit.json` 的退出码为 0，包含日志排空与收尾成功。
+
+同一轮后台文件写入仍出现 **602.623 ms** 和 **1338.713 ms** 两次长停顿；
+各自期间 decoder 继续完成 16、37 帧，Present 成功 17、38 次，没有触发恢复。
+对应调用方入队成本为 113、68 μs。114 条 `journal_stall` 包含后续记录的排队等待，
+不能称为 114 次 UI／decoder 阻塞；也没有采集日志队列峰值，不能臆测其数值。
+这组证据确认本轮将长文件调用与媒体处理隔离，而不是把文件系统本身变快。
+
+同条件已呈现热帧的 Windows 收齐到 Present 返回，p50 / p95 / p99 为
+**1.044 / 1.285 / 1.589 ms**，前一同步整条写入版为 1.065 / 1.519 / 32.558 ms。
+这仅描述客户端一段处理时间；Mac capture 到编码结束仍为 27.124 / 45.697 ms
+（p50 / p95），不能相加分位数或宣称这是输入到物理显示的总延迟。
+完整对照见 `fixture-video04/comparison03-04.json` 和 `SUMMARY.md`。
+
+10:36 已用相同冻结客户端重新打开 Safari PID 9215/window 982，入口
+`phase6/Start H264.cmd`，本轮记录在 `phase6/manual/video-20261014-103623-978`。
+Windows PID 105944，三端 duration 均为 0；已确认原 2648×2158 Retina 内容成功
+解码／Present，初始为 VIEW ONLY，不自动 Claim／Activate。
+用户可用 F6 → F8 后测试英文输入、滚动和拖动；本窗口不包含 JPEG／IMK 的中文
+输入法路径。150 秒 Canvas 稳定性结果不能替代这个较大 Safari 窗口的输入手感验收。
+
+### 可交给 Windows 会话的性能验证
+
+正式 Windows 的帧日志已按
+首帧／关键帧／每 60 帧采样（`apps/debug-client/src/video_view.rs`），输出路径也
+不同；不能直接宣称存在同一个未缓冲 File 问题。可交由 Windows 会话重点验证
+以下两处，尚未修改正式 Windows 源码：
+
+- `apps/debug-client/src/client.rs::emit` 同步更新控制台、序列化 stdout 并 flush；
+  `viewer_ui.rs::log` 用同步 `SendMessageW` 更新编辑控件。先记录这些调用耗时与
+  卡顿的关联，证实阻塞后再考虑有界输出线程和减少重复 UI 更新。现有控制台
+  128 Ki UTF-16 容量限制只限制存储量，不保证每次调用延迟。
+- `client.rs` 在 UI 处理视频时直接进入 `video_view.rs` 的解码流程，解码等待
+  上限为 2 秒。Mac 实验已经将解码放在独立线程，保留有界压缩帧 FIFO，仅让
+  已解码 GPU 图像使用最新槽。Windows 可沿用这个边界并分别观测 Present；
+  现有 `Present(0)` 不能证明不会阻塞。逐帧递增的状态计数也使文本变化检查
+  每帧触发，应一起检查它的 UI 成本。
 
 ## 外部依据
 
