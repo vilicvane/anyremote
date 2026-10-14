@@ -346,6 +346,20 @@ H.264 的依赖关系会将一次乱序变为持续不可解码。优先方向�
 viewer 仅在每次连接启动时测 3 次 ping，不能据此证明整个动态操作段的网络延迟稳定。
 各阶段分位数不可相加，Present 返回也不是物理屏幕显示时点。
 
+可重复分析入口为同目录 `analyze-performance02.cjs`，结果为 `performance-summary02.json`。
+冷样本按每次连接／codec generation 的首次成功解码或 codec_sequence=1 区分；本次
+两次首次成功解码均落在已单列的重编码静帧中，不能据此测 native 首次编码成本。
+按成功输入注入回执分组（间隔超过 1 秒分组，并保留 250 ms 响应尾段），得到 513 个
+已呈现新采集帧：Mac capture PTS→encode end 的 p50/p95 为 **34.256/51.069 ms**，
+其中 callback→encode start 为 9.085/23.533 ms；client 收齐→Present 返回为
+1.969/2.901 ms。这一分组只说明操作时段，回执不证明 APP 消费或画面持续变化，
+所以不以其平均帧率宣称持续动态能力。
+
+后续 attempt 2 于 viewer elapsed 241.152 秒再次因 IDR 恢复超时断开，窗口仍保留。
+本次共 1068 个 Present 和两次恢复超时；不能把“用户操作正常”记为长时间稳定性通过。
+当前客户端支持 F5 恢复入口，但媒体接收顺序问题尚未修复；本轮仅完成诊断与生命周期
+改动，没有替换用户测试中的连接来掩盖故障。
+
 ## 外部依据
 
 - [Apple 低延迟码率控制](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_enablelowlatencyratecontrol)
