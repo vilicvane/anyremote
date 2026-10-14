@@ -584,6 +584,47 @@ Windows PID 105944，三端 duration 均为 0；已确认原 2648×2158 Retina �
 用户可用 F6 → F8 后测试英文输入、滚动和拖动；本窗口不包含 JPEG／IMK 的中文
 输入法路径。150 秒 Canvas 稳定性结果不能替代这个较大 Safari 窗口的输入手感验收。
 
+### Safari 交互时频繁退回 VIEW ONLY
+
+用户反馈可能更跟手，但经常刚开始操作就退回 VIEW ONLY。对
+`manual/video-20261014-103623-978` 的 6134 条完整日志快照，8 轮 claim 中有
+7 轮遇到 `Session point is covered by another app or a non-target overlay`；
+18 次拒绝各触发一次客户端 release，其中 11 次属于同轮重复释放。
+另一轮是正常 Windows 失焦释放，并补发所持 key 58 的 UP。
+
+VNC 截图确认实际 Mac 桌面中央有系统弹窗：AnyRemote Mac Video Lab 请求绕过
+系统窗口选择器、直接访问屏幕和音频。窗口信息显示它属于 UserNotificationCenter
+PID 15771/window 1666，layer=8，矩形 (734,222)–(994,586)，位于 Safari window 982
+之上；前台 APP 仍是 Safari PID 9215。几个失败前最后成功的鼠标位置与其边界吻合。
+失败请求没有记录坐标，因此不能精确还原每一条被拒绝的动作。
+
+这是单 APP 捕获与会话输入的可见性差异：视频仍展示未遮挡的 Safari 内容，输入
+却投递到真实桌面。既有 `InputSession.topVisibleWindow` 正确阻止事件进入其他
+应用／系统覆盖层；不能为消除 VIEW ONLY 而跳过此保护。屏幕录制 preflight=true
+也不足以证明没有待处理的系统确认。证据截图和窗口快照位于 `phase6/input-ownership01/`，
+输入时序见原手动运行目录的 `input-rejections-summary.json`。
+
+用户授权后，已通过浏览器 VNC 点击 Allow。后续桌面截图 `allow-css.png` 确认
+提示消失；2026-10-14 11:03:16（上海）的 CGWindowList 新采样确认 window 1666
+及 UserNotificationCenter 的在屏窗口均已消失，Safari 的 PID、窗口和矩形未变。
+原 build04/native PID 23321、host PID 22649、Windows viewer PID 105944 保留运行，
+没有为此修改输入保护、重编译或重启。窗口快照和时间说明见
+`phase6/input-ownership01/after-allow-evidence.md`。
+
+随后用户反馈“操作正常，没有再变 VIEW ONLY”。基线之后的 2427 条完整日志中，
+epoch 9 持有控制约 26.164 秒：pointer 成功 1548 次（包含 407 次 drag、8 对 down/up），
+scroll 成功 322 次；旧弹窗矩形内有 495 次坐标输入成功，零输入拒绝、零
+`native rejected input` 释放。只有一条 `local focus/capture/queue lost` 本地释放，
+native 补发 key 58 的 UP 后清理完成；当前日志未细分该本地释放原因。
+新增解码和 Present 各 270 次，没有媒体丢失、恢复请求或断连事件。
+本段没有 activate 成功回复，也没有英文字符按键序列，因此不将本轮扩展为新的
+英文输入验收。完整统计见 `phase6/input-ownership01/after-allow-input-summary.json`。
+
+本轮还暴露实验 UI 的可观测性问题：拒绝原因短暂写入标题后，会被每次 poll 的
+通用 VIEW ONLY 覆盖。后续应持续显示退出控制的原因，并按输入 epoch 关联 pending
+响应，避免同轮重复释放或旧回复影响新控制。正式 Windows 对真实输入落点拒绝
+同样会清理输入，不应将“忽略遮挡继续控制”作为对齐方向。
+
 ### 可交给 Windows 会话的性能验证
 
 正式 Windows 的帧日志已按
