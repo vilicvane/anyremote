@@ -113,7 +113,17 @@ payload 最多 16 MiB，单边最多 8192，像素最多 32 Mi。GUI 额外验�
 codec 为 `jpeg` 或 `h264`；仅冻结旧 bridge 的精确 JPEG encoding tag 可省略 codec。
 H.264 要有 codec generation/sequence、frame_rate `[numerator,denominator]`、100ns PTS/duration、
 visible/coded 尺寸和实际 keyframe 标记；IDR 必须携带 SPS/PPS。客户端再交给有状态解码器验证。
-host 最多 3 帧并行发送和 20 MiB 在途预算，另有一个可替换最新槽；250 ms 实时期满淘汰旧帧。
+JPEG host 最多 3 帧并行发送和 20 MiB 在途预算，另有一个可替换最新槽；250 ms 实时期满淘汰旧帧。
+H.264 对齐正式 Windows：编码至交付共用一个许可，host 顺序发送一个 AU，FIN 后等待
+QUIC receipt，2 秒期限覆盖打开流、写入和传输确认。内部 `video_delivery` 结果只由 host
+写回本轮 native control socket，包含 seq / codec generation / codec sequence；远端客户端
+不能伪造它。native 等待期间只替换未编码原图，不能覆盖已编码 AU。该 receipt 不表示解码
+或显示成功。需要配套的新 native 构建；旧冻结 H.264 bridge 不具备此编码调度。
+
+H.264 viewer 按流顺序接收，完整 AU 进入唯一的 3 帧 / 20 MiB FIFO，由后台 decoder
+直接消费。溢出会废弃整条预测链并等真实 IDR；只有完成解码的 GPU 图像才使用最新槽。
+接收空闲不设帧期限，AU 开始后最长 10 秒，包括 FIN；连接生命周期仍由 QUIC 管理。
+普通 CLI / measure 的最新帧槽是取样接口，不是 H.264 解码接口。
 控制与媒体任务分离且控制 stream 优先，但共享同一 QUIC 拥塞控制，不能宣称输入完全无网络竞争。
 JPEG 独立帧可直接丢弃；H.264 丢失由 `media_loss` 事件及 decoder 序号检查触发关键帧恢复，
 不能把关键帧请求 ACK 当作已经恢复出图。具体恢复状态、测量口径和设备结果见视频报告。

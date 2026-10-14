@@ -7,6 +7,12 @@ import ScreenCaptureKit
 struct BridgeFrame {
     let metadata: [String: Any]
     let payload: Data
+    // Local-only identity, never serialized into the network protocol.
+    let deliverySession: UUID?
+
+    init(metadata: [String: Any], payload: Data, deliverySession: UUID? = nil) {
+        self.metadata = metadata; self.payload = payload; self.deliverySession = deliverySession
+    }
 }
 
 // Experimental video bridge. Public methods run on the main actor; frame/log
@@ -42,7 +48,7 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     private let log: (String, [String: Any]) -> Void
     private let deliver: (BridgeFrame) -> Bool
     private let videoOptions: VideoOptions
-    private lazy var encoder = VideoEncoder(options: videoOptions, log: log) { [weak self] frame in
+    private lazy var encoder = VideoEncoder(options: videoOptions, deliveryCredit: true, log: log) { [weak self] frame in
         guard let self else { return false }
         self.lock.lock()
         let valid = self.acceptingFrames && (frame.metadata["generation"] as? UInt64) == self.revision
@@ -89,6 +95,9 @@ final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func requestKeyframe() -> [String: Any] { encoder.requestKeyframe(reason: "receiver_request") }
     func noteOutputLoss() { encoder.noteOutputLoss(reason: "ipc_latest_frame_replaced") }
+    func setDeliverySession(_ session: UUID?) { encoder.setDeliverySession(session) }
+    func receivedDelivery(_ receipt: VideoDeliveryReceipt, session: UUID) { encoder.receivedDelivery(receipt, session: session) }
+    func deliverySnapshot() -> [String: Any] { encoder.deliverySnapshot() }
 
     private static func error(_ message: String) -> NSError {
         NSError(domain: "AnyRemoteCaptureBridge", code: 1,

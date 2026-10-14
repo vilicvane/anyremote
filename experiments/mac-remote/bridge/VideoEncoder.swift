@@ -60,6 +60,7 @@ final class VideoEncoder {
     private var sourceSerial: UInt64 = 0
     private var requestedIDR: UInt64 = 1
     private var satisfiedIDR: UInt64 = 0
+    private var delivery: VideoDeliveryGate
     // The following state is owned only by queue.
     private var session: VTCompressionSession?
     private var sessionKey = ""
@@ -74,18 +75,22 @@ final class VideoEncoder {
     private var verificationUnavailableReason = ""
     private var hardwareEvidence = "unavailable"
 
-    init(options: VideoOptions, log: @escaping (String, [String: Any]) -> Void,
+    init(options: VideoOptions, deliveryCredit: Bool = false, log: @escaping (String, [String: Any]) -> Void,
          output: @escaping (BridgeFrame) -> Bool) {
         self.options = options; self.log = log; self.output = output
+        delivery = VideoDeliveryGate(enabled: deliveryCredit && options.codec == "h264")
     }
 
     deinit { if let session { VTCompressionSessionInvalidate(session) } }
 
     func submit(_ image: VideoImage) {
         lock.lock()
+        guard !delivery.enabled || delivery.session != nil else { lock.unlock(); return }
         let job = Job(value: image, sourceSerial: sourceSerial, replay: false)
         pending = job; latest = job
-        let start = !working; working = true
+        delivery.sourceArrived()
+        let start = !working && delivery.mayEncode
+        if start { working = true }
         lock.unlock()
         if start { queue.async { self.next() } }
     }
@@ -93,7 +98,52 @@ final class VideoEncoder {
     func clear() {
         lock.lock()
         sourceSerial &+= 1; pending = nil; latest = nil; requestedIDR &+= 1
+        let waiting = delivery.waiting
+        delivery.clearSource()
         lock.unlock()
+        if let waiting { log("video_credit_draining", ["seq": waiting.ticket.seq, "reason": "source_cleared"]) }
+    }
+
+    func setDeliverySession(_ session: UUID?) {
+        lock.lock()
+        guard delivery.session != session else { lock.unlock(); return }
+        sourceSerial &+= 1; pending = nil; latest = nil; requestedIDR &+= 1
+        let retired = delivery.waiting
+        delivery.setSession(session)
+        lock.unlock()
+        log("video_delivery_session", ["connected": session != nil,
+            "retired_seq": retired.map { $0.ticket.seq as Any } ?? NSNull()])
+    }
+
+    func deliverySnapshot() -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        return ["enabled": delivery.enabled, "connected": delivery.session != nil,
+            "waiting_seq": delivery.waiting.map { $0.ticket.seq as Any } ?? NSNull(),
+            "pending_raw": pending != nil, "encoding": working]
+    }
+
+    func receivedDelivery(_ receipt: VideoDeliveryReceipt, session: UUID) {
+        lock.lock()
+        guard let waiting = delivery.receive(receipt.ticket, session: session) else {
+            lock.unlock()
+            log("video_delivery_ignored", ["seq": receipt.ticket.seq, "reason": "stale_or_wrong_credit"])
+            return
+        }
+        if !receipt.delivered {
+            requestedIDR &+= 1
+            if pending == nil, let latest, delivery.takeReplayAllowance() {
+                pending = Job(value: latest.value, sourceSerial: latest.sourceSerial, replay: true)
+            }
+        }
+        let start = !working && pending != nil && delivery.mayEncode
+        if start { working = true }
+        lock.unlock()
+        log("video_delivery", ["seq": receipt.ticket.seq,
+            "codec_generation": receipt.ticket.codecGeneration, "codec_sequence": receipt.ticket.codecSequence,
+            "delivered": receipt.delivered, "reason": receipt.reason,
+            "credit_wait_ns": VideoClock.now() - waiting.startedNS,
+            "meaning": "host_transport_receipt_not_decode_or_present"])
+        if start { queue.async { self.next() } }
     }
 
     func noteOutputLoss(reason: String) {
@@ -114,7 +164,7 @@ final class VideoEncoder {
             // Keep original capture timing; only the new AU PTS advances.
             pending = Job(value: latest.value, sourceSerial: latest.sourceSerial, replay: true)
         }
-        let start = !working && pending != nil
+        let start = !working && pending != nil && delivery.mayEncode
         if start { working = true }
         let hasImage = latest != nil
         lock.unlock()
@@ -126,18 +176,26 @@ final class VideoEncoder {
 
     private func next() {
         lock.lock()
-        guard let job = pending else { working = false; lock.unlock(); return }
+        guard delivery.mayEncode, let job = pending else { working = false; lock.unlock(); return }
         pending = nil
         lock.unlock()
         autoreleasepool {
             do { try encode(job) }
             catch {
                 log("video_encoding_failed", ["error": error.localizedDescription])
-                // Do not automatically retry a failed encoder forever on static content.
+                discardSession()
+                // Retry only a newly captured or explicitly requested source.
                 lock.lock(); requestedIDR &+= 1; lock.unlock()
                 queue.async { self.next() }
             }
         }
+    }
+
+    // A processing failure leaves the codec state unproven. Delivery failure is
+    // different: it keeps this session and requests an IDR in the same generation.
+    private func discardSession() {
+        if let session { VTCompressionSessionInvalidate(session) }
+        session = nil; sessionKey = ""; activeToken = 0; lastPTS = .invalid
     }
 
     private func requireStatus(_ status: OSStatus, _ operation: String) throws {
@@ -195,7 +253,8 @@ final class VideoEncoder {
         try set(kVTCompressionPropertyKey_ProfileLevel, profile)
         try set(kVTCompressionPropertyKey_ExpectedFrameRate, options.fps as CFNumber)
         try set(kVTCompressionPropertyKey_AverageBitRate, options.bitrate as CFNumber)
-        try set(kVTCompressionPropertyKey_MaxKeyFrameInterval, (options.fps * 2) as CFNumber)
+        // Match the formal Windows encoder's frame-count GOP, independent of fps.
+        try set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 120 as CFNumber)
         try set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
         try set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
         try set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -278,14 +337,17 @@ final class VideoEncoder {
             timings["encode_end_ns"] = VideoClock.now(); metadata["timings"] = timings
             metadata["encoding"] = "experimental_full_frame_jpeg_quality_0.8"
             transportSequence &+= 1; metadata["seq"] = transportSequence
-            lock.lock(); let current = sourceSerial == job.sourceSerial; lock.unlock()
-            if current { _ = output(BridgeFrame(metadata: metadata, payload: data)) }
+            lock.lock()
+            let current = sourceSerial == job.sourceSerial, destination = delivery.session
+            lock.unlock()
+            if current { _ = output(BridgeFrame(metadata: metadata, payload: data, deliverySession: destination)) }
             queue.async { self.next() }
             return
         }
         let codedWidth = max(48, (width + 15) & ~15), codedHeight = max(48, (height + 15) & ~15)
         let key = "\(job.sourceSerial):\(metadata["generation"] ?? 0):\(width)x\(height)"
         try configure(width: codedWidth, height: codedHeight, key: key)
+        timings["pixel_prepare_start_ns"] = VideoClock.now()
         guard let session, let pool = VTCompressionSessionGetPixelBufferPool(session) else { throw bridgeError("Missing encoder pixel buffer pool") }
         var buffer: CVPixelBuffer?
         try requireStatus(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer), "Create encoder pixel buffer")
@@ -296,12 +358,13 @@ final class VideoEncoder {
         let image = value.image.transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(codedHeight - height)))
             .composited(over: CIImage(color: .black).cropped(to: bounds))
         context.render(image, to: buffer, bounds: bounds, colorSpace: colorSpace)
+        timings["pixel_prepare_end_ns"] = VideoClock.now()
         lock.lock(); let request = requestedIDR; let forceIDR = request > satisfiedIDR; lock.unlock()
-        codecSequence &+= 1; tokenSerial &+= 1; activeToken = tokenSerial
-        let token = activeToken, generation = codecGeneration, sequence = codecSequence
+        tokenSerial &+= 1; activeToken = tokenSerial
+        let token = activeToken, generation = codecGeneration
         lastPTS = pts
         metadata["coded_width"] = codedWidth; metadata["coded_height"] = codedHeight
-        metadata["codec_generation"] = generation; metadata["codec_sequence"] = sequence
+        metadata["codec_generation"] = generation; metadata["encoder_submission_id"] = token
         metadata["encoding"] = "videotoolbox_h264_annexb"
         metadata["hardware_verified"] = hardwareVerified
         metadata["hardware_required"] = true
@@ -309,8 +372,10 @@ final class VideoEncoder {
         metadata["verification_unavailable_reason"] = verificationUnavailableReason
         metadata["hardware_evidence"] = hardwareEvidence
         metadata["keyframe_requested"] = forceIDR
+        metadata["keyframe_request"] = request
         let properties = forceIDR ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         var flags = VTEncodeInfoFlags()
+        timings["vt_submit_ns"] = VideoClock.now()
         let submittedMetadata = metadata, submittedTimings = timings
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts,
             duration: CMTime(value: 1, timescale: Int32(options.fps)), frameProperties: properties, infoFlagsOut: &flags) {
@@ -342,11 +407,23 @@ final class VideoEncoder {
         defer { next() }
         do {
             try requireStatus(status, "VT output callback")
-            guard !flags.contains(.frameDropped), let sample, CMSampleBufferDataIsReady(sample) else {
-                throw bridgeError("VideoToolbox dropped an encoded frame")
+            // A successful callback may deliberately drop the source frame and
+            // return no sample. This is not a lost compressed reference or an
+            // encoder failure: keep the session and pending IDR demand intact.
+            if flags.contains(.frameDropped) {
+                log("video_frame_dropped", ["encoder_submission_id": original["encoder_submission_id"] ?? 0,
+                    "codec_generation": original["codec_generation"] ?? 0, "status": status,
+                    "flags": flags.rawValue, "sample_present": sample != nil,
+                    "keyframe_requested": original["keyframe_requested"] ?? false,
+                    "keyframe_request": original["keyframe_request"] ?? 0,
+                    "pts_100ns": original["pts_100ns"] ?? 0])
+                return
+            }
+            guard let sample, CMSampleBufferDataIsReady(sample) else {
+                throw bridgeError("Successful VT callback lacks a ready sample without frameDropped")
             }
             let (data, idr) = try Self.annexB(sample)
-            if original["codec_sequence"] as? UInt64 == 1, let session {
+            if codecSequence == 0, let session {
                 var hardware: Unmanaged<CFTypeRef>?
                 let status = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
                                                   allocator: nil, valueOut: &hardware)
@@ -356,19 +433,45 @@ final class VideoEncoder {
                 log("video_encoder_selection_diagnostic", fields)
             }
             var metadata = original, timings = originalTimings
+            // Only actual Annex B AUs participate in the dependency sequence.
+            // Submitted raw images, including legal drops, use their own ID.
+            codecSequence &+= 1; metadata["codec_sequence"] = codecSequence
             timings["encode_end_ns"] = end; metadata["timings"] = timings
             metadata["is_keyframe"] = idr
             transportSequence &+= 1; metadata["seq"] = transportSequence
             lock.lock()
             let current = sourceSerial == job.sourceSerial
             if current && idr { satisfiedIDR = max(satisfiedIDR, request) }
+            let ticket = VideoDeliveryGate.Ticket(seq: transportSequence,
+                codecGeneration: codecGeneration, codecSequence: codecSequence)
+            let credit = current && delivery.reserve(ticket, now: VideoClock.now())
+            let destination = delivery.session
+            metadata["delivery_credit"] = delivery.enabled
             lock.unlock()
-            if !current || !output(BridgeFrame(metadata: metadata, payload: data)) {
-                // Output losses break dependency continuity; recover via a real IDR.
-                if current { noteOutputLoss(reason: "encoded_output_discarded") }
+            guard current else { return }
+            if credit { log("video_credit_wait", ["seq": ticket.seq,
+                "codec_generation": ticket.codecGeneration, "codec_sequence": ticket.codecSequence]) }
+            if !output(BridgeFrame(metadata: metadata, payload: data, deliverySession: destination)) {
+                lock.lock()
+                // Source clear can race between reserve and the output callback.
+                // This AU never reached the host: drain only its exact credit,
+                // even when the source changed, or the next attachment deadlocks.
+                _ = delivery.withdraw(ticket)
+                if sourceSerial == job.sourceSerial {
+                    pending = nil
+                    requestedIDR &+= 1
+                }
+                lock.unlock()
+                log("video_dependency_lost", ["seq": ticket.seq, "reason": "encoded_output_rejected",
+                    "automatic_replay": false])
             }
         } catch {
-            log("video_output_failed", ["error": error.localizedDescription, "codec_sequence": original["codec_sequence"] ?? 0])
+            log("video_output_failed", ["error": error.localizedDescription,
+                "encoder_submission_id": original["encoder_submission_id"] ?? 0,
+                "codec_generation": original["codec_generation"] ?? 0, "status": status,
+                "flags": flags.rawValue, "sample_present": sample != nil,
+                "sample_ready": sample.map { CMSampleBufferDataIsReady($0) } ?? false])
+            discardSession()
             lock.lock(); requestedIDR &+= 1; lock.unlock()
         }
     }

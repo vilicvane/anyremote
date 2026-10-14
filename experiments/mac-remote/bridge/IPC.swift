@@ -3,6 +3,7 @@ import Darwin
 
 // Only same-user local IPC. Authentication and network ownership live in the Rust host.
 final class BridgePeer {
+    let identity = UUID()
     let fd: Int32
     let frames: Bool
     private let lock = NSLock()
@@ -38,11 +39,14 @@ final class BridgePeer {
     func finishReading() { stop() }
 
     @discardableResult
-    func send(_ data: Data) -> Bool {
+    func send(_ data: Data, replacePending: Bool = false) -> Bool {
         lock.lock()
         if closed { lock.unlock(); return false }
-        let dropped = frames && !pending.isEmpty
-        if frames { pending.removeAll(keepingCapacity: true) }
+        let dropped = frames && replacePending && !pending.isEmpty
+        if frames && replacePending { pending.removeAll(keepingCapacity: true) }
+        // H.264 uses one encode/delivery credit. An old attachment can still
+        // occupy the writer, but at most one next AU may wait behind it.
+        if frames && !replacePending && !pending.isEmpty { lock.unlock(); stop(); return false }
         if pending.count >= 128 { lock.unlock(); stop(); return false }
         pending.append(data)
         let start = !writing
@@ -210,7 +214,11 @@ final class BridgeIPC {
     func frame(_ frame: BridgeFrame) -> Bool {
         guard let metadata = try? JSONSerialization.data(withJSONObject: frame.metadata), metadata.count <= 65536,
               frame.payload.count <= 16 * 1024 * 1024 else { return false }
-        lock.lock(); let current = frames; lock.unlock()
+        lock.lock()
+        // Check and capture the pair atomically. A callback paused across a
+        // disconnect must never publish its old AU into the next connection.
+        let current = frame.deliverySession != nil && frame.deliverySession == control?.identity ? frames : nil
+        lock.unlock()
         guard let current else { return false }
         var data = Data()
         var metaSize = UInt32(metadata.count).bigEndian
@@ -219,7 +227,7 @@ final class BridgeIPC {
         data.append(metadata)
         withUnsafeBytes(of: &imageSize) { data.append(contentsOf: $0) }
         data.append(frame.payload)
-        return current.send(data)
+        return current.send(data, replacePending: frame.metadata["codec"] as? String != "h264")
     }
 
     func stop() {

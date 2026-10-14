@@ -1,4 +1,7 @@
-use crate::{client::Wake, framing::Frame, transport::monotonic_ns};
+use crate::{
+    client::{Wake, video_queue::VideoQueue},
+    transport::monotonic_ns,
+};
 use anyhow::{Context, Result, ensure};
 use anyremote_windows_graphics::{Device, DevicePolicy, Image};
 use anyremote_windows_video::{
@@ -10,7 +13,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -319,90 +322,78 @@ pub(super) struct Output {
     /// The worker only publishes frames after an IDR established its current
     /// invalidation revision. This remains true if a later P replaces its slot.
     pub idr_chain_established: bool,
+    revision: u64,
 }
 #[derive(Default)]
 struct Slots {
-    input: Option<Arc<Frame>>,
     output: Option<Output>,
-    generation: Option<u64>,
-    stop: bool,
-    keyframe: bool,
-    revision: u64,
-    reset_requested: bool,
     error: Option<String>,
-    last_decoded: Option<Value>,
-}
-impl Slots {
-    fn invalidate(&mut self) {
-        self.revision += 1;
-        self.reset_requested = true;
-        self.keyframe = true;
-        self.output = None;
-    }
-    fn accept(&mut self, revision: u64, is_keyframe: bool) -> bool {
-        if self.revision != revision {
-            return false;
-        }
-        if is_keyframe {
-            self.keyframe = false;
-        }
-        !self.keyframe
-    }
 }
 pub(super) struct DecodeWorker {
-    shared: Arc<(Mutex<Slots>, Condvar)>,
+    shared: Arc<Mutex<Slots>>,
+    input: Arc<VideoQueue>,
     cancellation: Cancellation,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl DecodeWorker {
-    pub fn new(device: Arc<Device>, journal: Journal, wake: Wake) -> Result<Self> {
-        let shared = Arc::new((Mutex::new(Slots::default()), Condvar::new()));
+    pub fn new(
+        device: Arc<Device>,
+        journal: Journal,
+        wake: Wake,
+        input: Arc<VideoQueue>,
+        pid: i64,
+        window_id: u64,
+    ) -> Result<Self> {
+        let shared = Arc::new(Mutex::new(Slots::default()));
         let inner = shared.clone();
+        let queue = input.clone();
         let cancellation = Cancellation::new()?;
         let cancel = cancellation.clone();
         let thread = thread::Builder::new()
             .name("mac-h264-decode".into())
             .spawn(move || {
-                let result = worker_loop(device, &journal, &wake, &inner, &cancel);
+                let result = worker_loop(
+                    device, &journal, &wake, &inner, &queue, &cancel, pid, window_id,
+                );
                 if let Err(error) = result {
-                    inner.0.lock().unwrap().error = Some(format!("{error:#}"));
+                    inner.lock().unwrap().error = Some(format!("{error:#}"));
                     wake();
                 }
             })?;
         Ok(Self {
             shared,
+            input,
             cancellation,
             thread: Some(thread),
         })
     }
-    pub fn offer(&self, frame: Arc<Frame>) {
-        self.shared.0.lock().unwrap().input = Some(frame);
-        self.shared.1.notify_one();
-    }
     pub fn allow_generation(&self, generation: u64) {
-        self.shared.0.lock().unwrap().generation = Some(generation);
-        self.shared.1.notify_one();
+        self.input.allow_generation(generation);
     }
     pub fn take_output(&self) -> Option<Output> {
-        self.shared.0.lock().unwrap().output.take()
+        let output = self.shared.lock().unwrap().output.take()?;
+        self.input.is_current(output.revision).then_some(output)
     }
     pub fn needs_keyframe(&self) -> bool {
-        self.shared.0.lock().unwrap().keyframe
+        self.input.needs_keyframe()
     }
-    pub fn invalidate(&self) {
-        self.shared.0.lock().unwrap().invalidate();
-        self.shared.1.notify_one();
+    pub fn media_loss(&self, event: &Value) -> bool {
+        // Evaluate coverage and invalidate under the queue's same lock as IDR
+        // completion. A late old loss cannot clear a just-recovered chain.
+        // Output is filtered by revision on take, not cleared after unlocking:
+        // a new IDR may already have published by then.
+        self.input
+            .media_loss(event, |last| loss_is_covered(event, last))
     }
-    pub fn loss_is_covered(&self, event: &Value) -> bool {
-        loss_is_covered(event, self.shared.0.lock().unwrap().last_decoded.as_ref())
+    pub fn take_notice(&self) -> Option<Value> {
+        self.input.take_notice()
     }
     pub fn take_error(&self) -> Option<String> {
-        self.shared.0.lock().unwrap().error.take()
+        self.shared.lock().unwrap().error.take()
     }
     pub fn stop(&mut self) {
         let _ = self.cancellation.cancel();
-        self.shared.0.lock().unwrap().stop = true;
-        self.shared.1.notify_one();
+        self.input.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -418,36 +409,24 @@ fn worker_loop(
     device: Arc<Device>,
     journal: &Journal,
     wake: &Wake,
-    shared: &(Mutex<Slots>, Condvar),
+    shared: &Mutex<Slots>,
+    input: &VideoQueue,
     cancel: &Cancellation,
+    pid: i64,
+    window_id: u64,
 ) -> Result<()> {
     // Decoder initializes and tears down Media Foundation/COM here, never
     // on the Win32 event thread. Driver calls are not hard-cancellable.
     let mut decoder = Decoder::new(device, DecoderOptions::default())?;
-    loop {
-        let (frame, revision, reset) = {
-            let (lock, ready) = shared;
-            let mut state = lock.lock().unwrap();
-            while !state.stop && (state.input.is_none() || state.generation.is_none()) {
-                state = ready.wait(state).unwrap();
-            }
-            if state.stop {
-                break;
-            }
-            let frame = state.input.take().unwrap();
-            if frame.meta["generation"]
-                .as_u64()
-                .is_none_or(|generation| generation < state.generation.unwrap())
-            {
-                continue;
-            }
-            (
-                frame,
-                state.revision,
-                std::mem::take(&mut state.reset_requested),
-            )
-        };
-        if reset {
+    while let Some(queued) = input.next() {
+        let frame = queued.frame;
+        let revision = queued.revision;
+        ensure!(
+            frame.meta["pid"].as_i64() == Some(pid)
+                && frame.meta["window_id"].as_u64() == Some(window_id),
+            "unexpected capture target"
+        );
+        if queued.reset_decoder {
             decoder.reset();
         }
         let packet = packet(&frame.meta, frame.payload.clone())?;
@@ -457,7 +436,7 @@ fn worker_loop(
         let result = decoder.decode(
             &packet,
             Wait {
-                deadline: Instant::now() + Duration::from_secs(3),
+                deadline: Instant::now() + Duration::from_secs(2),
                 cancellation: cancel,
             },
         );
@@ -468,10 +447,8 @@ fn worker_loop(
                 journal.record(json!({"event":"decoded","meta":frame.meta,"decode_start_ns":decode_start_ns,"decode_end_ns":decode_end_ns,
                     "codec_generation":packet.description().generation,"codec_sequence":packet.sequence(),"is_keyframe":packet.is_keyframe(),
                     "decode_started_us":decode_started_us,"decode_us":decode_us,"backend_name":decoder.backend_name(),"surface":describe(decoded.image())}))?;
-                let mut state = shared.0.lock().unwrap();
-                if state.accept(revision, packet.is_keyframe()) {
-                    state.last_decoded = Some(frame.meta.clone());
-                    state.output = Some(Output {
+                input.decoded(revision, packet.is_keyframe(), &frame.meta, || {
+                    shared.lock().unwrap().output = Some(Output {
                         image: decoded.into_image(),
                         meta: frame.meta.clone(),
                         decode_started_us,
@@ -479,26 +456,21 @@ fn worker_loop(
                         decode_start_ns,
                         decode_end_ns,
                         idr_chain_established: true,
+                        revision,
                     });
-                }
-                drop(state);
+                });
                 wake();
             }
             Err(error) if error.kind() == ErrorKind::MissingKeyframe => {
-                journal.record(json!({"event":"idr_required","codec_generation":packet.description().generation,"codec_sequence":packet.sequence(),"error":error.to_string()}))?;
+                journal.record(json!({"event":"idr_required","codec_generation":packet.description().generation,"codec_sequence":packet.sequence(),"is_keyframe":packet.is_keyframe(),"error":error.to_string()}))?;
                 // The public Decoder already reset its reference chain. Retain this
                 // requirement across control ACKs until this revision decodes an IDR.
-                let mut state = shared.0.lock().unwrap();
-                if state.revision == revision {
-                    state.keyframe = true;
-                    state.output = None;
-                }
-                drop(state);
+                input.invalidate_revision(revision, "decoder requires IDR");
                 wake();
             }
             Err(error) if error.kind() == ErrorKind::StaleFrame => {
                 journal
-                    .record(json!({"event":"stale_frame","codec_sequence":packet.sequence()}))?;
+                    .record(json!({"event":"stale_frame","codec_sequence":packet.sequence(),"is_keyframe":packet.is_keyframe()}))?;
             }
             Err(error) if error.kind() == ErrorKind::Cancelled => break,
             Err(error) => return Err(error.into()),
@@ -549,20 +521,6 @@ fn loss_is_covered(event: &Value, last: Option<&Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn loss_during_decode_rejects_late_idr_and_p_cannot_clear_recovery() {
-        let mut slots = Slots::default();
-        let old = slots.revision;
-        slots.invalidate();
-        assert!(!slots.accept(old, true));
-        assert!(slots.keyframe);
-        assert!(!slots.accept(slots.revision, false));
-        assert!(slots.keyframe);
-        assert!(slots.accept(slots.revision, true));
-        assert!(!slots.keyframe);
-        // Replacing the decoded IDR slot with its next P retains established-chain proof.
-        assert!(slots.accept(slots.revision, false));
-    }
     #[test]
     fn recovered_idr_covers_older_loss_but_unknown_coalesced_loss_still_recovers() {
         let last = json!({"generation":3,"codec_generation":2,"seq":40});

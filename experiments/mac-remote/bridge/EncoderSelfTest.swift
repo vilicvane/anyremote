@@ -22,7 +22,8 @@ func runEncoderSelfTest(directory: String, options: VideoOptions, frames: Int, w
     let manifest = try FileHandle(forWritingTo: manifestURL), events = try FileHandle(forWritingTo: logURL)
     defer { try? manifest.close(); try? events.close() }
     let state = NSLock()
-    var failure: Error?, received = 0, idrSequences: [UInt64] = [], lastTransportSequence: UInt64 = 0
+    var failure: Error?, received = 0, dropped = 0, idrSequences: [UInt64] = [], lastTransportSequence: UInt64 = 0
+    var idrRequests: [UInt64] = [], recoveryRequest: UInt64 = 0
     var hardwareVerified = true
     var hardwareEvidence: [String: Any] = [:]
     let done = DispatchSemaphore(value: 0)
@@ -37,6 +38,7 @@ func runEncoderSelfTest(directory: String, options: VideoOptions, frames: Int, w
         state.lock(); defer { state.unlock() }
         var fields = fields; fields["event"] = event; fields["time_ns"] = VideoClock.now()
         do { try writeLine(fields, to: events) } catch { failure = error }
+        if event == "video_frame_dropped" { dropped += 1; done.signal() }
         if event == "video_encoding_failed" || event == "video_output_failed" {
             failure = bridgeError("Self-test encoder failure: \(fields)"); done.signal()
         }
@@ -47,6 +49,9 @@ func runEncoderSelfTest(directory: String, options: VideoOptions, frames: Int, w
                 throw bridgeError("Transport seq did not increase, including static recovery")
             }
             lastTransportSequence = sequence
+            guard frame.metadata["codec_sequence"] as? UInt64 == UInt64(received + 1) else {
+                throw bridgeError("Output codec_sequence is not contiguous across legal source drops")
+            }
             hardwareVerified = hardwareVerified && frame.metadata["hardware_verified"] as? Bool == true
             for key in ["encoder_id", "hardware_evidence", "verification_unavailable_reason"] { hardwareEvidence[key] = frame.metadata[key] }
             received += 1
@@ -56,7 +61,10 @@ func runEncoderSelfTest(directory: String, options: VideoOptions, frames: Int, w
             metadata["sample_points"] = samplePoints; metadata["expected_bgra"] = expectedBGRA
             metadata["sample_tolerance"] = 40
             try writeLine(metadata, to: manifest)
-            if metadata["is_keyframe"] as? Bool == true { idrSequences.append(metadata["codec_sequence"] as! UInt64) }
+            if metadata["is_keyframe"] as? Bool == true {
+                idrSequences.append(metadata["codec_sequence"] as! UInt64)
+                idrRequests.append(metadata["keyframe_request"] as! UInt64)
+            }
             return true
         } catch { failure = error; return false }
     })
@@ -76,7 +84,7 @@ func runEncoderSelfTest(directory: String, options: VideoOptions, frames: Int, w
         if index == frames / 2 {
             // Exercise a recovery request with no fresh source frame. It must
             // produce an actual NAL type 5 from the one retained latest image.
-            _ = encoder.requestKeyframe(reason: "synthetic_static_recovery")
+            recoveryRequest = encoder.requestKeyframe(reason: "synthetic_static_recovery")["request"] as! UInt64
         } else {
             let now = VideoClock.now()
             let metadata: [String: Any] = ["type": "frame", "capture_seq": index + 1, "generation": UInt64(1),
@@ -92,14 +100,14 @@ func runEncoderSelfTest(directory: String, options: VideoOptions, frames: Int, w
     }
     encoder.clear()
     state.lock()
-    let count = received, keyframes = idrSequences
+    let count = received, dropCount = dropped, keyframes = idrSequences, observedRequests = idrRequests
     state.unlock()
-    guard count == frames, keyframes.contains(1), keyframes.contains(UInt64(frames / 2 + 1)) else {
-        throw bridgeError("Self-test missing first/recovery IDR: frames=\(count), IDRs=\(keyframes)")
+    guard count + dropCount == frames, keyframes.contains(1), observedRequests.contains(recoveryRequest) else {
+        throw bridgeError("Self-test output/drop accounting or first/recovery IDR failed: outputs=\(count), drops=\(dropCount), submissions=\(frames), IDRs=\(keyframes)")
     }
     try manifest.synchronize(); try events.synchronize()
     var report: [String: Any] = ["event": "synthetic_encoder_pass",
-        "frames": count, "idr_sequences": keyframes,
+        "frames": count, "submissions": frames, "outputs": count, "drops": dropCount, "idr_sequences": keyframes,
         "manifest": manifestURL.path, "hardware_required": true, "hardware_verified": hardwareVerified,
         "windows_decode_verified": false, "width": width, "height": height,
         "coded_width": max(48, (width + 15) & ~15), "coded_height": max(48, (height + 15) & ~15)]

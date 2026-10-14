@@ -14,12 +14,18 @@ func option(_ name: String) -> String? {
 
 let videoOptions: VideoOptions
 do {
-    guard let fps = Int(option("--fps") ?? "15"), let bitrate = Int(option("--bitrate") ?? "8000000") else {
+    let codec = option("--codec") ?? "jpeg"
+    guard let fps = Int(option("--fps") ?? (codec == "h264" ? "30" : "15")), let bitrate = Int(option("--bitrate") ?? "8000000") else {
         throw bridgeError("Invalid fps/bitrate")
     }
-    videoOptions = try VideoOptions(codec: option("--codec") ?? "jpeg", fps: fps, bitrate: bitrate,
+    videoOptions = try VideoOptions(codec: codec, fps: fps, bitrate: bitrate,
                                    h264Mode: option("--h264-mode") ?? "high-low-latency")
 } catch { fputs("\(error.localizedDescription)\n", stderr); exit(64) }
+
+if CommandLine.arguments.contains("--delivery-self-test") {
+    do { try runVideoDeliverySelfTest(options: videoOptions); exit(0) }
+    catch { fputs("Delivery self-test failed: \(error.localizedDescription)\n", stderr); exit(1) }
+}
 
 if let directory = option("--encoder-self-test") {
     do {
@@ -33,8 +39,8 @@ if let directory = option("--encoder-self-test") {
 
 guard let socketBase = option("--socket-base"), socketBase.hasPrefix("/"),
       let logPath = option("--log"), logPath.hasPrefix("/"),
-      let duration = Double(option("--duration") ?? "3600"), duration > 0, duration <= 7200 else {
-    fputs("NativeBridge --socket-base ABSOLUTE_BASE --log NEW_JSONL [--duration 1..7200] [--codec jpeg|h264 --fps 1..60 --bitrate BITS_PER_SECOND]\n", stderr)
+      let duration = Double(option("--duration") ?? "3600"), duration >= 0, duration <= 7200 else {
+    fputs("NativeBridge --socket-base ABSOLUTE_BASE --log NEW_JSONL [--duration 0..7200; 0=no expiry] [--codec jpeg|h264 --fps 1..60 --bitrate BITS_PER_SECOND]\n", stderr)
     exit(64)
 }
 umask(0o077)
@@ -114,9 +120,20 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
             self?.ipc.reply(["event": "mapping_changed"])
         })
         ipc.onFrameDropped = { [weak self] in self?.capture.noteOutputLoss() }
-        ipc.onRequest = { [weak self] peer, request in self?.enqueue(peer, request) }
+        ipc.onRequest = { [weak self] peer, request in
+            guard let self, self.ipc.isCurrent(peer) else { return }
+            // Host-only transport receipts bypass the asynchronous APP command
+            // queue. They have no request id and never produce an APP reply.
+            if request["type"] as? String == "video_delivery" {
+                do { self.capture.receivedDelivery(try VideoDeliveryReceipt(request), session: peer.identity) }
+                catch { log("video_delivery_invalid", ["error": error.localizedDescription]); peer.stop() }
+                return
+            }
+            self.enqueue(peer, request)
+        }
         ipc.onDisconnect = { [weak self] in
             guard let self else { return }
+            self.capture.setDeliverySession(nil)
             self.invalidateControl(reason: "transport_disconnected")
             _ = self.input.release(reason: "transport_disconnected")
             self.controllerReady = false
@@ -129,7 +146,9 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
         }
         do { try ipc.start(base: socketBase) } catch { log("startup_error", ["error": error.localizedDescription]); exit(1) }
         buildWindow()
-        expiry = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in self?.finish(force: true) }
+        if duration > 0 {
+            expiry = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in self?.finish(force: true) }
+        }
         for code in [SIGTERM, SIGINT] {
             signal(code, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: code, queue: .main)
@@ -218,6 +237,7 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
             guard ipc.isCurrent(peer) else { continue }
             let id = request["id"] ?? NSNull()
             do {
+                if request["op"] as? String == "attach" { capture.setDeliverySession(peer.identity) }
                 let result = try await handle(request)
                 if ipc.isCurrent(peer) { ipc.reply(["id": id, "ok": true, "result": result], to: peer) }
                 else { _ = input.release(reason: "request_finished_after_disconnect"); await capture.detach() }
@@ -238,7 +258,7 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate {
         }
         switch op {
         case "request_keyframe": return capture.requestKeyframe()
-        case "status": return ["permissions": permissions(), "input": input.snapshot(), "capture": capture.snapshot(), "control_generation": controlGeneration]
+        case "status": return ["permissions": permissions(), "input": input.snapshot(), "capture": capture.snapshot(), "video_delivery": capture.deliverySnapshot(), "control_generation": controlGeneration]
         case "list": return ["windows": await capture.inventory()]
         case "attach":
             guard let rawPID = request["pid"] as? NSNumber, rawPID.int64Value > 0, rawPID.int64Value <= Int32.max else { throw bridgeError("Invalid PID") }

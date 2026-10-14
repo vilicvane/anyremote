@@ -132,7 +132,7 @@ fn run_inner(
                         runtime.handle(),
                         async move {
                             let identity = Identity::load(&identity)?;
-                            Client::connect(address, &identity, connect_wake).await
+                            Client::connect_video(address, &identity, connect_wake).await
                         },
                         wake,
                     ));
@@ -245,8 +245,6 @@ struct Session {
     held_buttons: BTreeSet<u8>,
     mapping: Option<Value>,
     attach_generation: Option<u64>,
-    pid: i64,
-    window_id: u64,
     worker: DecodeWorker,
     recovery: Recovery,
     presented_frames: u64,
@@ -261,7 +259,17 @@ impl Session {
         pid: i64,
         window_id: u64,
     ) -> Result<Self> {
-        let worker = DecodeWorker::new(device, journal.clone(), window.wake())?;
+        let worker = DecodeWorker::new(
+            device,
+            journal.clone(),
+            window.wake(),
+            client
+                .video_queue
+                .clone()
+                .context("video delivery queue missing")?,
+            pid,
+            window_id,
+        )?;
         let mut state = Self {
             client,
             journal,
@@ -272,8 +280,6 @@ impl Session {
             held_buttons: BTreeSet::new(),
             mapping: None,
             attach_generation: None,
-            pid,
-            window_id,
             worker,
             recovery: Recovery::awaiting_first_frame(Instant::now()),
             presented_frames: 0,
@@ -470,8 +476,7 @@ impl Session {
                     event["reason"].as_str().unwrap_or("unknown reason")
                 );
             }
-            if event["event"] == "media_loss" && !self.worker.loss_is_covered(&event) {
-                self.worker.invalidate();
+            if event["event"] == "media_loss" && self.worker.media_loss(&event) {
                 self.recovery.lost(Instant::now());
             }
             if let Some(generation) = event["control_generation"]
@@ -533,25 +538,13 @@ impl Session {
         if !self.client.events.is_empty() {
             (window.wake())();
         }
-        if self.client.frames.has_changed().unwrap_or(false) {
-            let frame = self.client.frames.borrow_and_update().clone();
-            if let Some(frame) = frame {
-                ensure!(
-                    frame.meta["codec"] == "h264",
-                    "video viewer requires H.264 metadata"
-                );
-                ensure!(
-                    frame.meta["pid"].as_i64() == Some(self.pid)
-                        && frame.meta["window_id"].as_u64() == Some(self.window_id),
-                    "unexpected capture target"
-                );
-                // Control and media streams have independent ordering; defer the first
-                // frame until Attach's generation is known rather than guessing.
-                self.worker.offer(frame);
-            }
-        }
+        // QUIC feeds the bounded decode queue directly. The UI only authorizes
+        // Attach's generation and consumes fully decoded latest output.
         if let Some(generation) = self.attach_generation {
             self.worker.allow_generation(generation);
+        }
+        if let Some(notice) = self.worker.take_notice() {
+            self.journal.record(notice)?;
         }
         if let Some(error) = self.worker.take_error() {
             bail!("decode worker: {error}");
@@ -565,7 +558,7 @@ impl Session {
                 self.presented_frames += 1;
             }
             window.show_video()?;
-            self.journal.record(json!({"event":"present_return","codec_generation":decoded.meta["codec_generation"],
+            self.journal.record(json!({"event":"present_return","codec_generation":decoded.meta["codec_generation"],"is_keyframe":decoded.meta["is_keyframe"],
                 "codec_sequence":decoded.meta["codec_sequence"],"mapping_id":decoded.meta["mapping_id"],
                 "meta":decoded.meta,"decode_start_ns":decoded.decode_start_ns,"decode_end_ns":decoded.decode_end_ns,
                 "present_start_ns":times.present_start_ns,"present_end_ns":times.present_end_ns,

@@ -21,6 +21,23 @@ use tokio::{
     time::Instant,
 };
 
+// Match the formal Windows sender: one encoded H264 AU may remain outstanding
+// until transport receipt, with a two-second deadline including stream credit.
+const H264_SEND_DEADLINE: Duration = Duration::from_secs(2);
+
+fn log_media(event: &str, frame: &framing::Frame, host_ns: u64, reason: Option<&str>) {
+    println!(
+        "{}",
+        json!({
+            "event":event, "seq":frame.meta["seq"], "codec":frame.codec(),
+            "generation":frame.meta["generation"], "codec_generation":frame.meta["codec_generation"],
+            "codec_sequence":frame.meta["codec_sequence"], "is_keyframe":frame.meta["is_keyframe"],
+            "bytes":frame.payload.len(), "host_ns":host_ns, "clock_domain":transport::clock_domain(),
+            "reason":reason, "ack_meaning":"transport receipt, not decode or presentation",
+        })
+    );
+}
+
 fn socket(base: &Path, suffix: &str) -> PathBuf {
     let mut name = base.as_os_str().to_os_string();
     name.push(suffix);
@@ -120,7 +137,7 @@ async fn forward(
     ime: Option<UnixStream>,
 ) -> Result<()> {
     let (native_read, native_write) = control.into_split();
-    let mut frames = BufReader::new(frames);
+    let frames = BufReader::new(frames);
     let latest = Arc::new(MediaLatest::default());
     let media_losses = transport::MediaLosses::default();
     let (incoming, inbox) = mpsc::channel(32);
@@ -134,7 +151,7 @@ async fn forward(
     ));
     let ime_write = if let Some(ime) = ime {
         let (read, write) = ime.into_split();
-        tasks.spawn(read_lane(BufReader::new(read), incoming, Lane::Ime));
+        tasks.spawn(read_lane(BufReader::new(read), incoming.clone(), Lane::Ime));
         Some(write)
     } else {
         None
@@ -143,8 +160,6 @@ async fn forward(
     let loss_outbox = outgoing.clone();
     tasks.spawn(async move { loss_reports.forward(loss_outbox, None).await });
     tasks.spawn(control_loop(inbox, outgoing, native_write, ime_write));
-    let latest_frames = latest.clone();
-    let latest_losses = media_losses.clone();
     tasks.spawn(async move {
         send.set_priority(transport::CONTROL_PRIORITY)?;
         while let Some(mut response) = outbox.recv().await {
@@ -155,16 +170,13 @@ async fn forward(
         }
         anyhow::bail!("control coordinator ended")
     });
-    tasks.spawn(async move {
-        loop {
-            let (mut frame, timing) = framing::read_frame_timed(&mut frames).await?;
-            frame.meta["transport"] = json!({"host_first_byte_ns":timing.first_byte_ns,"host_receive_ns":timing.complete_ns,"host_clock_domain":transport::clock_domain()});
-            println!("{}", json!({"event":"host_media_received","seq":frame.meta["seq"],"codec":frame.codec(),"bytes":frame.payload.len(),"host_ns":timing.complete_ns,"clock_domain":transport::clock_domain()}));
-            if let Some(replaced) = latest_frames.replace(Arc::new(frame)) {
-                latest_losses.report("host_latest", "superseded before media sender", Some(&replaced.meta));
-            }
-        }
-    });
+    tasks.spawn(read_native_media(
+        frames,
+        connection.clone(),
+        latest.clone(),
+        media_losses.clone(),
+        incoming,
+    ));
     tasks.spawn(send_media(connection.clone(), latest, media_losses));
     let result = tokio::select! {
         ended = tasks.join_next() => match ended {
@@ -177,6 +189,87 @@ async fn forward(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     result
+}
+
+/// H264 never enters a latest slot: retain one complete AU until send + ACK,
+/// then report its exact identity to this native control pair. The native
+/// encoder owns the preceding raw-image latest slot and waits for this credit.
+/// JPEG remains independently decodable and uses the existing latest path.
+async fn read_native_media<R: AsyncRead + Unpin>(
+    mut frames: R,
+    connection: quinn::Connection,
+    jpeg_latest: Arc<MediaLatest>,
+    losses: transport::MediaLosses,
+    control: mpsc::Sender<(Lane, Value)>,
+) -> Result<()> {
+    loop {
+        // Idle is unbounded; framing bounds a started record to 16 MiB / 10 s.
+        // The owning forward task cancels this read when any paired lane ends.
+        let (mut frame, timing) = framing::read_frame_timed(&mut frames).await?;
+        frame.meta["transport"] = json!({"host_first_byte_ns":timing.first_byte_ns,"host_receive_ns":timing.complete_ns,"host_clock_domain":transport::clock_domain()});
+        log_media("host_media_received", &frame, timing.complete_ns, None);
+        if frame.codec() == "h264" {
+            let receipt = send_h264(&connection, &frame, &losses).await;
+            control.send((Lane::Delivery, receipt)).await?;
+        } else if let Some(replaced) = jpeg_latest.replace(Arc::new(frame)) {
+            losses.report(
+                "host_latest",
+                "superseded before media sender",
+                Some(&replaced.meta),
+            );
+        }
+    }
+}
+
+async fn send_h264(
+    connection: &quinn::Connection,
+    frame: &framing::Frame,
+    losses: &transport::MediaLosses,
+) -> Value {
+    let mut stream = None;
+    let result = tokio::time::timeout(H264_SEND_DEADLINE, async {
+        stream = Some(connection.open_uni().await?);
+        let output = stream.as_mut().unwrap();
+        output.set_priority(transport::MEDIA_PRIORITY)?;
+        let sent = transport::monotonic_ns();
+        let mut metadata = frame.meta.clone();
+        metadata["transport"]["host_send_ns"] = json!(sent);
+        log_media("host_media_send", frame, sent, None);
+        framing::write_frame_with_metadata(output, frame, &metadata).await?;
+        output.finish()?;
+        ensure!(
+            output.stopped().await?.is_none(),
+            "media stream rejected by receiver"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("H264 transport delivery deadline")
+    .and_then(|result| result);
+    if let Err(error) = &result {
+        if let Some(stream) = &mut stream {
+            let _ = stream.reset(1u32.into());
+        }
+        losses.report("host_send", &error.to_string(), Some(&frame.meta));
+    }
+    let reason = result.as_ref().err().map(|error| error.to_string());
+    log_media(
+        if result.is_ok() {
+            "host_media_ack"
+        } else {
+            "host_media_reset"
+        },
+        frame,
+        transport::monotonic_ns(),
+        reason.as_deref(),
+    );
+    json!({
+        "type":"video_delivery", "seq":frame.meta["seq"],
+        "codec_generation":frame.meta["codec_generation"],
+        "codec_sequence":frame.meta["codec_sequence"],
+        "delivered":result.is_ok(),
+        "reason":reason.unwrap_or_else(|| "transport receipt; not decode or presentation".into()),
+    })
 }
 
 /// A producer/consumer handoff with exactly one pending frame. Taking the slot
@@ -314,7 +407,6 @@ async fn send_one_media(
     mut cancelled: oneshot::Receiver<()>,
     losses: transport::MediaLosses,
 ) -> u64 {
-    let sequence = frame.meta["seq"].as_u64().unwrap();
     let received = frame.meta["transport"]["host_receive_ns"].as_u64().unwrap();
     let age = Duration::from_nanos(transport::monotonic_ns().saturating_sub(received));
     let remaining = transport::MEDIA_DEADLINE.saturating_sub(age);
@@ -327,7 +419,7 @@ async fn send_one_media(
             let sent = transport::monotonic_ns();
             let mut metadata = frame.meta.clone();
             metadata["transport"]["host_send_ns"] = json!(sent);
-            println!("{}", json!({"event":"host_media_send","seq":sequence,"codec":frame.codec(),"bytes":frame.payload.len(),"host_ns":sent,"clock_domain":transport::clock_domain()}));
+            log_media("host_media_send", &frame, sent, None);
             framing::write_frame_with_metadata(output, &frame, &metadata).await?;
             output.finish()?;
             ensure!(output.stopped().await?.is_none(), "media stream rejected by receiver");
@@ -342,9 +434,15 @@ async fn send_one_media(
         }
         losses.report("host_send", &error.to_string(), Some(&frame.meta));
     }
-    println!(
-        "{}",
-        json!({"event":if result.is_ok() {"host_media_ack"} else {"host_media_reset"},"seq":sequence,"codec":frame.codec(),"bytes":frame.payload.len(),"host_ns":transport::monotonic_ns(),"clock_domain":transport::clock_domain(),"reason":result.err().map(|error|error.to_string()),"ack_meaning":"transport receipt, not decode or presentation"})
+    log_media(
+        if result.is_ok() {
+            "host_media_ack"
+        } else {
+            "host_media_reset"
+        },
+        &frame,
+        transport::monotonic_ns(),
+        result.err().map(|error| error.to_string()).as_deref(),
     );
     id
 }
@@ -354,6 +452,8 @@ enum Lane {
     Remote,
     Native,
     Ime,
+    /// Locally constructed receipts, never selected by a remote JSON field.
+    Delivery,
 }
 
 async fn read_lane<R: AsyncRead + Unpin>(
@@ -531,7 +631,9 @@ async fn control_loop(
             Lane::Remote => {
                 framing::validate_request(&value)?;
                 let operation = value["op"].as_str().unwrap().to_owned();
-                if operation == "ping" {
+                if operation == "video_delivery" || value["type"] == "video_delivery" {
+                    outgoing.try_send(json!({"id":value["id"],"ok":false,"error":"video_delivery is reserved for host transport receipts"}))?;
+                } else if operation == "ping" {
                     let received = value["_host_receive_ns"]
                         .as_u64()
                         .context("ping has no host receive measurement")?;
@@ -588,6 +690,11 @@ async fn control_loop(
                 }
                 outgoing.try_send(value)?;
             }
+            Lane::Delivery => {
+                // Bookkeeping for this socket pair does not wait on IME input
+                // cancellation and cannot authorize input or change ownership.
+                write_record(&mut native, &value).await?;
+            }
             Lane::Ime => {
                 if value["event"] == "ime_cancelled_all"
                     && cancellation.as_ref().is_some_and(|pending| {
@@ -608,6 +715,10 @@ async fn control_loop(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "host/h264_tests.rs"]
+mod h264_tests;
 
 #[cfg(test)]
 mod tests {
@@ -854,7 +965,7 @@ mod tests {
             )
             .unwrap();
             let address = endpoint.local_addr().unwrap();
-            let (host_control, _native_control) = UnixStream::pair().unwrap();
+            let (host_control, mut native_control) = UnixStream::pair().unwrap();
             let (host_frames, mut native_frames) = UnixStream::pair().unwrap();
             let session = tokio::spawn(async move {
                 let connection = endpoint.accept().await.unwrap().await.unwrap();
@@ -898,6 +1009,13 @@ mod tests {
             assert_eq!(loss["codec"], "h264");
             assert_eq!(loss["generation"], 7);
             assert!(loss["reason"].as_str().unwrap().contains("deadline"));
+            let receipt = framing::read_json(&mut native_control).await.unwrap();
+            assert_eq!(receipt["type"], "video_delivery");
+            assert_eq!(receipt["seq"], 1);
+            assert_eq!(receipt["codec_generation"], 3);
+            assert_eq!(receipt["codec_sequence"], 1);
+            assert_eq!(receipt["delivered"], false);
+            assert!(receipt["reason"].as_str().unwrap().contains("deadline"));
             connection.close(0u32.into(), b"test complete");
             session.await.unwrap();
         })

@@ -71,7 +71,7 @@ open -g -n -W '/path/to/lab/build/AnyRemote Mac Bridge.app' --args \
 ```
 
 `--socket-base` 与 `--log` 必须是绝对路径。`--duration` 默认 3600 秒，接受
-`(0, 7200]`；到期进入强制退出路径。此期限由主事件循环的计时器触发，不能保证在
+`[0, 7200]`；`0` 不设置到期计时器，正值到期进入强制退出路径。此期限由主事件循环的计时器触发，不能保证在
 系统睡眠或主线程阻塞时按墙钟准点完成。`open -W` 会等待应用结束，可从另一个终端
 启动 Rust host。它的退出码不能代替桥日志中的结果。
 
@@ -80,8 +80,9 @@ open -g -n -W '/path/to/lab/build/AnyRemote Mac Bridge.app' --args \
 被研究用户的图形登录会话中；普通 SSH 进程与该会话不能直接视为等价。
 
 视频选项为 `--codec jpeg|h264 --fps 1..60 --bitrate 100000..200000000`；码率单位为
-bits/s。默认 `jpeg`、15 fps、8,000,000 bits/s；JPEG 仍使用 quality 0.8，码率选项只
+bits/s。默认 `jpeg`、15 fps；选择 H.264 后默认 30 fps，两者默认码率参数均为 8,000,000 bits/s。JPEG 仍使用 quality 0.8，码率选项只
 用于 H.264。SCK 的最短帧间隔不是实际帧率保证，静止内容可以没有新回调。
+H.264 的最大关键帧间隔为 120 个编码帧，默认 30 fps／8 Mbps／GOP 120 与正式 Windows host 一致。
 
 ## H.264 编码与离线互通实验
 
@@ -103,17 +104,37 @@ H.264 使用 VideoToolbox 的 `RequireHardwareAcceleratedVideoEncoder=true`，�
 编码结果按实际 NAL type 5 判断 IDR；每个 IDR 前附 format description 中的 SPS/PPS，
 每个 payload 是一个完整 Annex B access unit。没有手改 SPS 或把 force-keyframe 请求当作已恢复。
 
-SCK queue depth 为 3；编码侧最多一帧在途、一帧尚未编码的最新画面，另保留最近源图像
-供静态画面恢复（通常与待编码画面共享）。在编码前覆盖待处理图像不会丢参考帧。
+SCK queue depth 为 3；线上 H.264 使用一份编码及交付信用：上一 AU 收到 host 的交付结果前，
+不提交下一次编码。期间只替换一张尚未编码的最新画面，另保留最近源图像供静态画面恢复
+（通常与待编码画面共享）。在编码前覆盖待处理图像不会丢参考帧。离线 encoder self-test
+默认直接输出，不等待 host；JPEG 仍使用 latest 策略。
 测试 M1 编码器拒绝可选 `MaxFrameDelayCount` 的 0 和 1（OSStatus -12900）；实现以
 每次仅提交一帧并立即 `VTCompressionSessionCompleteFrames(当前PTS)` 排空来约束在途量，
 这个调用在私有编码队列执行，不使用睡眠或等待下一幅源画面凑批。
 
 `request_keyframe` 控制操作记录恢复请求；若没有新 SCK 画面，它对唯一保留的最近图像
 重新编码，使用新的单调 `pts_100ns` 和传输 `seq`。返回 `recovery_confirmed=false`，
-接收方仍须等到真实 IDR。编码后丢帧、IPC 最新帧替换会使下次实际编码强制 IDR；
-不会为了向阻塞 socket 重试而循环编码。接收方检测 `codec_sequence` 缺口后请求恢复，
+接收方仍须等到真实 IDR。host 交付失败保持编码代次，并使下次实际编码强制 IDR；没有新捕获时，
+每张最新源图像最多自动重播一次。此重播再次失败后，等待新捕获或显式恢复请求，不自行循环。
+本地输出被拒绝不会自动重播；真正的 VT／像素准备／Annex B 处理错误使编码器状态失效，
+下次提交重建 session 和 codec generation。接收方检测 `codec_sequence` 缺口后请求恢复，
 并在收到 IDR 前拒绝依赖缺失参考帧的增量帧。
+
+VT 的 `status=noErr + frameDropped` 是合法的源帧丢弃，允许 sample 为空：记录
+`video_frame_dropped`，保留编码 session，不预留交付信用、不满足待定 IDR 请求，也不增加
+输出 AU 序号。非零 status，或没有 drop 标志却缺少 ready sample，仍作为处理错误。
+当前实现不自动反复提交被丢弃的源；若最后一张静帧被丢弃且之后没有新捕获，保留 latest
+只能供显式 `request_keyframe` 恢复，不能保证这张最终状态已经显示。
+[Apple 输出回调契约](https://developer.apple.com/documentation/videotoolbox/vtcompressionoutputhandler?language=objc)
+与 [WWDC21 低延迟码控说明](https://developer.apple.com/videos/play/wwdc2021/10158/)分别确认合法 drop 和码控可丢帧；
+不能由此推定 RTVC 私有算法的具体阈值。
+
+2026-10-14 的隔离诊断中，2648×2158／60 fps／12 Mbps 静态四色图在旧 build10 和
+build03 都于第 2 次提交收到合法 drop，排除了交付信用改动造成的回归。仅修正 drop
+处理、保留参数与 session 后，120 次提交产生 119 个连续 AU 和 1 次 drop；Windows
+119 帧解码、颜色及丢参考帧恢复检查均通过，证据位于
+`artifacts/mac-remote-20261014/phase6/vt-drop-diagnostic/continue-60-12m/` 与
+`phase6/decode-drop-continuation01/`。这是静态合成验收，不是动态桌面帧率或末帧必达保证。
 
 可见图像在编码缓冲的左上，右／下区域补黑；`coded_width/height` 各为
 `max(48, align16(visible))`，与 Windows 公共 video 库的 `StreamDescription.coded_size`
@@ -123,14 +144,17 @@ SCK queue depth 为 3；编码侧最多一帧在途、一帧尚未编码的最�
 | --- | --- |
 | `codec` | `jpeg` 或 `h264`。本地 IPC 的 payload 格式据此选择。 |
 | `seq` / `capture_seq` | `seq` 在每个实际输出图像／AU 处递增，包括静帧恢复；`capture_seq` 保留来源 SCK 回调编号，恢复时可以重复。 |
-| `codec_generation` / `codec_sequence` | H.264 session 重建时新建正递增代次；编码提交序号从 1 开始，丢弃后保留缺口。几何／源代次变化会重建 session。 |
+| `codec_generation` / `codec_sequence` | H.264 session 重建时新建正递增代次；每个实际 Annex B AU 分配从 1 开始的连续序号。合法源帧 drop 不占号，输出后传输丢失仍留下可检测的缺口。几何／源代次变化会重建 session。 |
+| `encoder_submission_id` | 独立的 VT 原始帧提交编号；用于把 drop 日志与实际产出区分，不作为客户端参考依赖序号。 |
 | `is_keyframe` | 实际 AU 含 NAL type 5；不取 force 请求值或仅依赖 sample attachment。 |
 | `frame_rate` | `[fps,1]` 的配置值，不是测得的实际交付率。 |
 | `pts_100ns` / `duration_100ns` | AU 的单调展示时间与配置帧间隔，100 ns 单位。 |
 | `reencoded_latest_image` | 静态恢复重新编码了旧源图像，不能据此统计成一次新捕获。 |
 | `hardware_required` / `hardware_verified` / `hardware_evidence` | 要求硬件、布尔属性是否读回 true、实际采用的硬件证据三者分别记录；RTVC 的属性不可用不伪装成读回成功。 |
 
-`timings` 包含 `capture_pts_ns`、`capture_callback_ns`、`encode_start_ns`、`encode_end_ns`。
+`timings` 包含 `capture_pts_ns`、`capture_callback_ns`、`encode_start_ns`、`pixel_prepare_start_ns`、
+`pixel_prepare_end_ns`、`vt_submit_ns`、`encode_end_ns`。像素准备时点覆盖 buffer 分配及 CI 渲染，
+位于 session 配置完成后、VT 提交前；不把它直接解释为 GPU 硬件执行时间。
 `timings_clock=mac_mach_absolute_time_ns`；`capture_pts_ns` 由 SDK 明确属于 mach absolute
 time 的 SCK `displayTime` 转换，其他时点使用同域 host clock，睡眠不计入此时钟。
 `encode_start_ns` 在图像转换／session 初始化前，`encode_end_ns` 在编码完成回调进入时。
@@ -139,6 +163,10 @@ time 的 SCK `displayTime` 转换，其他时点使用同域 host clock，睡眠
 
 合成自测直接调用 bundle 内可执行文件；不创建 NSApplication、socket 或录屏对象：
 
+`--codec h264 --delivery-self-test` 另外验证信用状态和真实合成编码：错／重复／旧 peer 回执、
+等待 ACK 时原始画面合并、失败后静帧真实 IDR、自动重播上限、显式恢复、连续 clear 保留旧传输占位、重连退休信用。
+此测试不依赖网络和 TCC；它不能替代 host 超时及客户端 FIFO 的独立验收。
+
 ```bash
 '/path/to/new-video-build/AnyRemote Mac Video Lab.app/Contents/MacOS/MacBridge' \
   --encoder-self-test /absolute/new-output-directory \
@@ -146,11 +174,13 @@ time 的 SCK `displayTime` 转换，其他时点使用同域 host clock，睡眠
   --test-frames 60 --test-width 641 --test-height 359
 ```
 
-输出目录须不存在、父目录已存在。帧数为 2..600，尺寸为 48..4096。生成
+输出目录须不存在、父目录已存在。`--test-frames` 表示 2..600 次提交，尺寸为 48..4096。生成
 `manifest.jsonl`、每帧独立的 `frame-NNNN.h264` 和 `encoder.jsonl`。manifest 为线上帧
 metadata 加相对 `file` 路径；含四个内部颜色样点、BGRA 期望和有损容差 40，供 Windows
 离线硬件解码回读验证方向、颜色及可见裁剪。中间一帧只发 keyframe 请求而不提交新图像，
-断言实际 IDR、总帧数及传输序号严格递增。编码成功不代替 Windows 解码成功。
+断言首个实际 IDR 和恢复请求对应的实际 IDR、`submissions = outputs + drops`、输出
+`codec_sequence` 连续及传输序号严格递增。合法 drop 计入结果，不忙循环补足输出数。
+编码成功不代替 Windows 解码成功。
 
 2026-10-14 的普通 Baseline `phase5/synthetic03/`、Constrained Baseline `synthetic04/`
 与普通 High `synthetic-high01/` 均出现 Windows 首帧 `MF_E_TRANSFORM_NEED_MORE_INPUT`。
@@ -202,6 +232,24 @@ API 依据：[硬件编码属性](https://developer.apple.com/documentation/vide
 一个 peer；任一端点断连会关闭另一端、撤回输入、清除排队请求并停止当前捕获，然后才
 允许重新连接。重新连接后必须重新 attach 和 claim。
 
+H.264 host 内部回执写入当前 control socket，格式固定为：
+
+```json
+{"type":"video_delivery","seq":1,"codec_generation":1,"codec_sequence":1,"delivered":true,"reason":"transport receipt"}
+```
+
+它没有 `id`，native 不返回普通控制回复。三个序号必须是正整数，`delivered` 必须是布尔值，
+`reason` 最多 4096 UTF-8 bytes。host 在该 AU 的 QUIC `stopped()` 成功或 2 秒交付期限失败后
+发送一次结果，并禁止远端客户端伪造此内部消息。native 还核对当前 control peer 的 UUID 与
+等待中的完整三元组；错序号、旧连接、重复回执只记日志，不增加信用。同一 peer 内的 clear／
+重新 attach／尺寸变化只清除旧源，仍等待已经发出 AU 的回执归还传输占位；旧结果不能恢复旧画面，
+下一张使用最新源和新 codec generation。只有 peer 变更／断连会直接退休旧占位。
+尚未交给 IPC 的 AU 若在 clear 后被本地输出检查拒绝，按精确 AU 撤销占位，不等待不存在的回执。
+帧还带一个不在线上传输的目标 peer UUID；IPC 在同一锁内核对当前 control 身份并取得对应 frames
+peer，防止跨断连暂停的旧回调把画面发布到新连接。
+回执表示传输接收结果，不能当作解码或用户已看见。没有 host 回执会保持一份等待信用，
+不会定时编码；host 负责有界发送期限，连接关闭则立即退休信用。
+
 当前资源限制：
 
 - 控制接收累计缓冲最多 64 KiB；非法 JSON 或超限会断开。回复编码小于 64 KiB，
@@ -209,10 +257,10 @@ API 依据：[硬件编码属性](https://developer.apple.com/documentation/vide
 - 主线程最多保留 64 条待处理请求；达到上限时关闭 peer。
 - 每个控制 peer 最多排队 128 条待写回复；超限会断开。socket 单次阻塞发送设置
   2 秒超时，这不是整个会话或整帧的绝对期限。
-- 帧通道只保留一个最新待发送帧；已经开始写出的帧不会被截断替换，因此可同时有
-  一帧在写、一帧等待。metadata 最多 64 KiB，payload 最多 16 MiB。H.264 的替换会触发
-  参考依赖恢复；接收方不能把所有最新增量帧都当作独立图像。
-- SCK 配置 queue depth 为 3，最短帧间隔由 `--fps` 控制（默认 1/15 秒）。这不是
+- JPEG 帧通道保留一个最新待发送帧；已经开始写出的帧不会被截断替换。H.264 不替换已编码
+  AU，正常情况下只有一个 AU 等交付；源切换时允许一张新 AU 在旧写入后等待。若再有待写
+  H.264 超过此限，关闭 peer，不静默破坏参考链。metadata 最多 64 KiB，payload 最多 16 MiB。
+- SCK 配置 queue depth 为 3，最短帧间隔由 `--fps` 控制（JPEG 默认 1/15 秒、H.264 默认 1/30 秒）。这不是
   交付保证；JPEG 与 H.264 的实验性能需分别测量。
 
 ## 控制流程与三种代次

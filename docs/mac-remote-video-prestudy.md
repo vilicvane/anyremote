@@ -360,9 +360,116 @@ viewer 仅在每次连接启动时测 3 次 ping，不能据此证明整个动�
 当前客户端支持 F5 恢复入口，但媒体接收顺序问题尚未修复；本轮仅完成诊断与生命周期
 改动，没有替换用户测试中的连接来掩盖故障。
 
+## 与正式 Windows 链路对齐的下一轮实现
+
+本轮对照的是正式 `apps/windows-host`、`apps/debug-client` 和
+`crates/anyremote-session`，不是历史 Windows Demo。默认对齐的是队列、依赖关系和
+生命周期语义；不把 Windows Media Foundation 的具体 encoder 属性机械复制给 VideoToolbox。
+
+| 环节 | 正式 Windows 已有规则 | Mac 本轮目标 |
+| --- | --- | --- |
+| 编码调度 | encoding / sending 共用一个 credit；等待发送完成期间仅替换原始 capture | 原生 encoder 等待当前 AU 的交付结果；只替换未编码图像 |
+| 传输 | 一个在途 AU，FIN 后等待 QUIC receipt；发送期限 2 秒 | 按同一规则发送 H.264，结果回到当前 native socket 会话 |
+| 接收、解码 | 有界 FIFO；满后丢弃整条依赖链并等 IDR | 单一 3 AU / 20 MiB FIFO 直接供解码线程消费 |
+| 恢复 | 请求 ACK 不等于恢复；实际 IDR 解码成功才建立参考链 | 保留真实 NAL 校验、代次隔离与恢复确认 |
+| 丢帧位置 | 编码前可合并原图；已编码 P 帧不能任意覆盖 | 解码后的 GPU 图像可以只呈现最新一张 |
+
+Windows 实现依据：`apps/windows-host/src/media_stream.rs` 的 `Delivery` 状态、
+`apps/windows-host/src/network.rs` 的 `MediaSent`、
+`crates/anyremote-session/src/transport.rs` 的单 credit，以及
+`apps/debug-client/src/frame_queue.rs` 的容量 3 FIFO。
+
+保留的差异有具体原因：Mac 的 RTVC High low-latency profile 已验证单帧立即输出，
+因此不改成 Windows encoder 使用的 Baseline；JPEG 的每帧独立性允许继续使用原先
+并行传输／最新帧规则；Mac 的独立实验使用后台解码线程和解码后最新图像槽，避免
+同步解码占用窗口消息线程；8 秒恢复期限和有限重试用于使实验明确失败，不是为了
+等待更多帧。正式 Windows 当前没有相同的总恢复期限。
+
+可能回用于 Windows 的方向是后台解码与解码后合并呈现，以及关键帧恢复的总期限／
+失败状态。前者是否改善正式客户端需要测量 UI 排队和 Present 阻塞，不能用 Mac
+的结果代替 Windows 验收。编码前单 credit、压缩后有序 FIFO 已经是 Windows 的
+现状，不能把本次 Mac 修复作为 Windows 的新优化建议。本会话不修改正式 Windows
+实现，也不代替用户向其他会话派发任务。
+
+本节是实现对齐依据；新构建和设备验收结果记录在后续段落，不能沿用 `live02`
+旧构建的性能数字作为改动后的结果。
+
+### phase6 固定构建与离线验收
+
+`phase6/build04` 的原生程序已加入单 AU 编码／交付许可。它将许可绑定到本机
+control peer UUID 和 AU 三元组；同连接的捕获尺寸变化保留旧 AU 在途占位，直到
+对应回执到达。旧会话的输出不能发布到新 peer；本地输出被拒绝时只撤销该 AU
+的预约。发送失败可对静止源补发一次真实 IDR，后续失败等待新捕获或显式恢复请求，
+不无限重播。编码处理错误则废弃 VT session，由新 generation 重建。
+
+原生默认 H.264 参数已对齐为 30 fps、8 Mbps、GOP 120；RTVC High low-latency
+配置保留。`--duration 0` 不创建到期计时器。新增 `pixel_prepare_start_ns`、
+`pixel_prepare_end_ns` 和 `vt_submit_ns`，用于将像素准备与 VT 输出等待分开。
+这些是同一 Mach 时钟域的 CPU 调用边界，不等于 GPU 硬件执行计时。
+
+客户端只有一个压缩帧 FIFO，直接由后台 decoder 消费；没有 UI 中转的 latest
+压缩帧槽。溢出、向前序号缺口使参考链失效，旧帧／重复帧不破坏新链。
+丢帧通知与“较新的 IDR 已经覆盖损失”的检查在同一锁内完成，避免迟到通知
+清除刚恢复的输出。首帧宽限仍保留，明确丢失仍立即进入恢复。
+本地接收失败在接受下一条 AU 前同步失效旧链；UI 随后收到
+`source=client_receive_applied` 的通知只更新恢复状态，不再次清除已经排队、正在
+解码或已发布的新 IDR。远端控制消息不能使用这个保留标记绕过失效处理。
+
+本轮证据位于 `artifacts/mac-remote-20261014/phase6/`：
+
+- Windows 完整测试 **58 项通过**（46 lib、6 framing、6 transport），构建、格式与
+  diff 检查通过：`windows-tests-final02.log`、`windows-build-final02.log`。
+- Mac Rust 完整测试 **38 项通过**（26 lib、6 framing、6 transport）：
+  `mac-tests-final02.log`。包含真实 QUIC 的大 AU 阻塞、等待 ACK、控制独立响应、
+  慢 IDR 不被后续 P 帧越过、已知／未知头截断后的新 IDR 恢复和通知来源伪造。
+- 固定 build04 的 `delivery-self-test04.log`：**13 项检查、7 个交付 VT 帧通过**，
+  包括延迟／重复／错误 peer 回执、连续 clear 时等待旧回执、输出回调内 clear
+  再拒绝输出、静态恢复和有界重播。
+- `synthetic-small04`：120 帧、641×359 可见尺寸、656×368 编码尺寸，首帧及显式恢复
+  IDR 位于序号 1、61。`decode-small04/decode.jsonl` 验证 Windows 全部解码、
+  色块采样和缺 P 帧后恢复通过。
+- `synthetic-retina04`：2648×2158 可见尺寸、2656×2160 编码尺寸，120 次提交产生
+  119 个连续 AU、1 次正常 drop；IDR 位于输出序号 1、60。`decode-retina04/decode.jsonl`
+  验证全部解码、色块采样和恢复通过；这些测试均不测端到端输入时延。
+
+Mac 构建仍有既有 `CaptureEngine` Sendable 提示（Swift 5 编译模式），以及 Rust
+非 Windows 构建未使用 viewer queue 方法的提示；均未阻止构建或测试，不能把这些
+提示描述为 Swift 严格并发检查已通过。
+
+固定 native SHA-256：`5924ef2d407dd1ffba9976197e6ef2ec53602a2ad9200463cb82c38131482631`。
+本轮 host 使用新端口 59445，原有 JPEG 59443 与旧 Windows 测试窗口保留。
+live01 显式使用 60 fps / 12 Mbps 以与 phase5/live02 的采集条件相同；这是对比实验
+参数覆盖，不是默认设置变更。09:54 重启固定 build04 后，`status-restarted04`
+记录新进程 screenCapture、accessibility、postEvent 全部为 true；
+`live01/native04-restarted.jsonl` 保留本轮原生日志。权限生效不等于桌面或输入验收。
+
+### RTVC 正常丢帧与编码故障的区分
+
+补做 2648×2158、60 fps / 12 Mbps 的静态四色图自测时，build03 在第二次提交
+报告 `VideoToolbox dropped an encoded frame`。未修改的 phase5/build10 也同样失败。
+隔离诊断进一步记录到 EncodeFrame 返回 status=0、flags=1，随后输出回调
+status=0、flags=2（FrameDropped）、sample=nil；这符合 Apple 的正常丢帧契约，
+不是 OSStatus 编码失败。原实现将它与无标志的缺失／未就绪 sample 合并处理，
+因此错误地进入恢复；build03 的故障重建逻辑还会不必要地重建 VT session。
+
+单变量对照中，60 fps / 12 Mbps 与 30 fps / 6 Mbps 均在第二次提交丢帧，
+60 fps / 24 Mbps 与 30 fps / 12 Mbps 各 6 次提交均产出。此结果显示触发条件
+随码率／帧率配置变化，不能据此推定硬件 60 fps 极限或 Apple 内部码控阈值；
+首个 AU 只有约 1.1 KiB，也不能解释为首帧耗尽了所有字节预算。
+
+`vt-drop-diagnostic/continue-60-12m` 保留同一个 VT session，按实际输出分配 AU
+序号：120 次提交、1 次正常 drop、119 个连续 AU，包含后续 P 帧；IDR 输出序号
+为 1、60。`decode-drop-continuation01/decode.jsonl` 在 Windows 验证全部 119 帧
+解码、色块采样与缺帧恢复通过。这是静态合成源的证据，不代表动态桌面丢帧规律。
+
+正常 drop 不能占用媒体交付许可、制造线上 AU 序号缺口或满足待处理的 IDR 请求。
+它也不保证静止前最后一次源变化已显示：若之后没有新 capture，仍需后续源帧或
+显式恢复请求；不能通过无界重试隐藏此边界。
+
 ## 外部依据
 
 - [Apple 低延迟码率控制](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_enablelowlatencyratecontrol)
+- [Apple VT 压缩回调的状态、丢帧标志与空 sample 语义](https://developer.apple.com/documentation/videotoolbox/vtcompressionoutputhandler?language=objc)
 - [Microsoft H.264 decoder 的属性、码流和 DXVA 限制](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-decoder)
 - [Microsoft LowLatencyMode 属性与 H.264 decoder 的 VT_UI4 类型](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avlowlatencymode)
 
