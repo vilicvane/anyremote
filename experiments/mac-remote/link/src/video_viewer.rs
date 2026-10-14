@@ -7,12 +7,15 @@ use std::{
     collections::{BTreeSet, HashMap},
     net::SocketAddr,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+mod connect;
 mod decode;
 mod recovery;
 mod window;
+use connect::Attempt;
 use decode::{DecodeWorker, Journal};
 use recovery::Recovery;
 use window::{Event, Presenter, Window};
@@ -25,8 +28,9 @@ pub fn decode_check(manifest: PathBuf, output_dir: PathBuf) -> Result<()> {
 
 /// Attach capture only. F6 explicitly claims foreground-session input; F8 activates
 /// the target only after that claim. F7/focus loss/close release input.
-/// A zero duration keeps the viewer open until the user closes it; request and
-/// recovery deadlines still apply. Positive durations bound unattended samples.
+/// A zero duration retains connection errors in the window; F5 manually reconnects.
+/// Request/recovery deadlines close that session, never silently reclaim input.
+/// Positive durations bound unattended samples and fail on session errors.
 pub fn run(
     address: SocketAddr,
     identity: PathBuf,
@@ -70,76 +74,132 @@ fn run_inner(
 ) -> Result<()> {
     let journal = Journal::new(&output_dir, "video.jsonl")?;
     let device = Device::new(DevicePolicy::Hardware)?;
-    let window = Window::new()?;
-    let wake = window.wake();
-    let client = runtime.block_on(Client::connect(
-        address,
-        &Identity::load(&identity)?,
-        wake.clone(),
-    ))?;
-    let worker = DecodeWorker::new(device.clone(), journal.clone(), wake)?;
-    let mut state = Session {
-        client,
-        journal,
-        owner: Ownership::default(),
-        pending: HashMap::new(),
-        next_id: 1,
-        held_keys: BTreeSet::new(),
-        held_buttons: BTreeSet::new(),
-        mapping: None,
-        attach_generation: None,
-        pid,
-        window_id,
-        worker,
-        presenter: Presenter::new(device, window.hwnd(), [1, 1])?,
-        recovery: Recovery::awaiting_first_frame(Instant::now()),
-    };
-    state.journal.record(
+    let window = Window::new(duration_seconds == 0)?;
+    // The window, device and swapchain survive a failed network session.
+    let mut presenter = Presenter::new(device.clone(), window.hwnd(), [1, 1])?;
+    journal.record(
         json!({"event":"viewer_started","pid":pid,"window_id":window_id,
         "duration_seconds":duration_seconds,"duration_mode":if duration_seconds==0 {"until_user_close"} else {"bounded_run"},
         "input_route":"session","ctrl_maps_to":"command",
+        "manual_reconnect":duration_seconds==0,"window":window.diagnostics()?,
         "ime":false,"presentation":"D3D11 GPU copy to DXGI flip swapchain; no readback",
         "timing_scope":"local CPU decode/copy-submit/Present-return; not visible-screen latency"}),
     )?;
-    state.send(
-        json!({"op":"attach","pid":pid,"window_id":window_id,"mode":"window","codec":"h264"}),
-    )?;
-    state.send(json!({"op":"status"}))?;
-    // Three immediate RTT/clock-bound samples; no periodic telemetry timer.
-    for _ in 0..3 {
-        state.send(json!({"op":"ping"}))?;
-    }
+    let interactive = duration_seconds == 0;
     let deadline =
         (duration_seconds > 0).then(|| Instant::now() + Duration::from_secs(duration_seconds));
+    let mut connecting: Option<Attempt<Client>> = None;
+    let mut session: Option<Session> = None;
+    let mut connect_requested = true;
+    let mut attempt_id = 0u64;
+    let mut received_frames = 0u64;
     let result = (|| -> Result<()> {
         loop {
+            let events = window.drain()?;
+            if events.iter().any(|event| matches!(event, Event::Close)) {
+                return Ok(());
+            }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                bounded_sample_complete(session.as_ref().map(|state| state.presented_frames))?;
                 break;
             }
-            for event in window.drain()? {
-                if matches!(event, Event::Close) {
-                    return Ok(());
+            if interactive && events.iter().any(|event| matches!(event, Event::Reconnect)) {
+                connect_requested = true;
+            }
+
+            let update = (|| -> Result<()> {
+                if connect_requested {
+                    connect_requested = false;
+                    // Cover the old image before tearing anything down. Inputs from
+                    // this message batch belong to the old attempt and are discarded.
+                    window.placeholder(
+                        "Connecting to Mac…\nF5 restarts this attempt. Close cancels it.",
+                        interactive,
+                    )?;
+                    window.status("CONNECTING — input released")?;
+                    window.release_capture();
+                    drop(connecting.take());
+                    if let Some(mut old) = session.take() {
+                        received_frames += old.shutdown("manual reconnect");
+                    }
+                    presenter.discard_image();
+                    attempt_id += 1;
+                    journal.record(json!({"event":"connection_started","attempt":attempt_id,"address":address.to_string()}))?;
+                    let identity = identity.clone();
+                    let wake = window.wake();
+                    let connect_wake = wake.clone();
+                    connecting = Some(Attempt::spawn(
+                        runtime.handle(),
+                        async move {
+                            let identity = Identity::load(&identity)?;
+                            Client::connect(address, &identity, connect_wake).await
+                        },
+                        wake,
+                    ));
+                } else if let Some(state) = &mut session {
+                    for event in events {
+                        state.input(event, &window, &mut presenter)?;
+                    }
                 }
-                state.input(event, &window)?;
+
+                if let Some(result) = connecting.as_mut().and_then(Attempt::try_complete) {
+                    // Taking the only receiver prevents a cancelled/older attempt
+                    // from installing its result into this window later.
+                    drop(connecting.take());
+                    let client = result?;
+                    let state = Session::new(
+                        client,
+                        device.clone(),
+                        journal.clone(),
+                        &window,
+                        pid,
+                        window_id,
+                    )?;
+                    session = Some(state);
+                    journal.record(json!({"event":"connection_ready","attempt":attempt_id,"input_owned":false}))?;
+                    window.placeholder("Connected — waiting for the first video frame.\nInput is released. F6 Claim / F8 Activate after the video appears.\nF5 reconnects.", interactive)?;
+                }
+                if let Some(state) = &mut session {
+                    state.poll(&window, &mut presenter)?;
+                    ensure!(!state.client.is_closed(), "QUIC link closed");
+                    ensure!(
+                        state
+                            .pending_deadline()
+                            .is_none_or(|deadline| Instant::now() < deadline),
+                        "control reply deadline expired"
+                    );
+                }
+                Ok(())
+            })();
+
+            if let Err(error) = update {
+                connect_requested = false;
+                let message = format!("{error:#}");
+                // Revoke locally before any further input can be handled. The
+                // closed native socket pair is authoritative for remote cleanup.
+                window.placeholder(&format!("DISCONNECTED — input released\n\n{message}\n\nF5 or Reconnect tries again. No control is claimed automatically."), interactive)?;
+                window.status("DISCONNECTED — F5 Reconnect — input released")?;
+                window.release_capture();
+                drop(connecting.take());
+                if let Some(mut old) = session.take() {
+                    received_frames += old.shutdown("connection failed");
+                }
+                presenter.discard_image();
+                journal.record(json!({"event":"viewer_disconnected","attempt":attempt_id,"error":message,"window_retained":interactive,"window":window.diagnostics()?}))?;
+                if !interactive {
+                    return Err(error);
+                }
             }
-            state.poll(&window)?;
-            if state.client.is_closed() {
-                bail!("QUIC link closed");
-            }
-            let pending_deadline = state
-                .pending
-                .values()
-                .map(|(_, sent)| *sent + Duration::from_secs(10))
-                .min();
-            let recovery_deadline = state.recovery.next_deadline(state.keyframe_pending());
+
             let now = Instant::now();
             if deadline.is_some_and(|deadline| now >= deadline) {
+                bounded_sample_complete(session.as_ref().map(|state| state.presented_frames))?;
                 break;
             }
-            ensure!(
-                pending_deadline.is_none_or(|deadline| now < deadline),
-                "control reply deadline expired"
-            );
+            let pending_deadline = session.as_ref().and_then(Session::pending_deadline);
+            let recovery_deadline = session
+                .as_ref()
+                .and_then(|state| state.recovery.next_deadline(state.keyframe_pending()));
             let next = [deadline, pending_deadline, recovery_deadline]
                 .into_iter()
                 .flatten()
@@ -148,14 +208,31 @@ fn run_inner(
         }
         Ok(())
     })();
-    let _ = state.release("viewer exit");
-    state.client.close();
-    state.worker.stop();
-    state.journal.record(
+    drop(connecting.take());
+    window.release_capture();
+    if let Some(mut old) = session.take() {
+        received_frames += old.shutdown("viewer exit");
+    }
+    journal.record(
         json!({"event":"viewer_stopped","error":result.as_ref().err().map(|e|format!("{e:#}")),
-        "received_frames":state.client.received_frame_count()}),
+        "attempts":attempt_id,"received_frames":received_frames}),
     )?;
     result
+}
+
+/// Connection/receipt/decode alone does not complete a bounded video sample.
+/// Only an actual S_OK Present counts; this still makes no physical-visible-time claim.
+fn bounded_sample_complete(presented_frames: Option<u64>) -> Result<()> {
+    ensure!(
+        presented_frames.is_some_and(|frames| frames > 0),
+        "bounded video sample deadline reached before any frame was presented ({})",
+        if presented_frames.is_some() {
+            "connected but no successful Present"
+        } else {
+            "connection still pending"
+        }
+    );
+    Ok(())
 }
 
 struct Session {
@@ -171,11 +248,62 @@ struct Session {
     pid: i64,
     window_id: u64,
     worker: DecodeWorker,
-    presenter: Presenter,
     recovery: Recovery,
+    presented_frames: u64,
 }
 
 impl Session {
+    fn new(
+        client: Client,
+        device: Arc<Device>,
+        journal: Journal,
+        window: &Window,
+        pid: i64,
+        window_id: u64,
+    ) -> Result<Self> {
+        let worker = DecodeWorker::new(device, journal.clone(), window.wake())?;
+        let mut state = Self {
+            client,
+            journal,
+            owner: Ownership::default(),
+            pending: HashMap::new(),
+            next_id: 1,
+            held_keys: BTreeSet::new(),
+            held_buttons: BTreeSet::new(),
+            mapping: None,
+            attach_generation: None,
+            pid,
+            window_id,
+            worker,
+            recovery: Recovery::awaiting_first_frame(Instant::now()),
+            presented_frames: 0,
+        };
+        state.send(
+            json!({"op":"attach","pid":pid,"window_id":window_id,"mode":"window","codec":"h264"}),
+        )?;
+        state.send(json!({"op":"status"}))?;
+        // Three immediate RTT/clock-bound samples per connection; no polling timer.
+        for _ in 0..3 {
+            state.send(json!({"op":"ping"}))?;
+        }
+        Ok(state)
+    }
+    fn shutdown(&mut self, reason: &str) -> u64 {
+        let _ = self.release(reason);
+        self.owner = Ownership::default();
+        self.pending.clear();
+        self.mapping = None;
+        self.attach_generation = None;
+        self.client.close();
+        self.worker.stop();
+        self.client.received_frame_count()
+    }
+    fn pending_deadline(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|(_, sent)| *sent + Duration::from_secs(10))
+            .min()
+    }
     fn keyframe_pending(&self) -> bool {
         self.pending
             .values()
@@ -223,10 +351,13 @@ impl Session {
             json!({"op":"key","keycodeMac":code,"down":down,"repeat":down&&repeat,"epoch":epoch}),
         )
     }
-    fn input(&mut self, event: Event, window: &Window) -> Result<()> {
+    fn input(&mut self, event: Event, window: &Window, presenter: &mut Presenter) -> Result<()> {
         match event {
             Event::Redraw => {
-                if let Some(times) = self.presenter.redraw()? {
+                if let Some(times) = presenter.redraw()? {
+                    if times.hresult == 0 {
+                        self.presented_frames += 1;
+                    }
                     self.journal.record(json!({"event":"redraw_return","present_start_ns":times.present_start_ns,
                         "present_end_ns":times.present_end_ns,"present_hr":times.hresult,"visible_time_known":false}))?;
                 }
@@ -326,13 +457,19 @@ impl Session {
         }
         Ok(())
     }
-    fn poll(&mut self, window: &Window) -> Result<()> {
+    fn poll(&mut self, window: &Window, presenter: &mut Presenter) -> Result<()> {
         for _ in 0..128 {
             let Ok(event) = self.client.events.try_recv() else {
                 break;
             };
             self.journal
                 .record(json!({"event":"control","message":event}))?;
+            if event["event"] == "link_closed" {
+                bail!(
+                    "QUIC link closed: {}",
+                    event["reason"].as_str().unwrap_or("unknown reason")
+                );
+            }
             if event["event"] == "media_loss" && !self.worker.loss_is_covered(&event) {
                 self.worker.invalidate();
                 self.recovery.lost(Instant::now());
@@ -423,7 +560,11 @@ impl Session {
             if decoded.idr_chain_established {
                 self.recovery.decoded_idr();
             }
-            let times = self.presenter.present(&decoded.image)?;
+            let times = presenter.present(&decoded.image)?;
+            if times.hresult == 0 {
+                self.presented_frames += 1;
+            }
+            window.show_video()?;
             self.journal.record(json!({"event":"present_return","codec_generation":decoded.meta["codec_generation"],
                 "codec_sequence":decoded.meta["codec_sequence"],"mapping_id":decoded.meta["mapping_id"],
                 "meta":decoded.meta,"decode_start_ns":decoded.decode_start_ns,"decode_end_ns":decoded.decode_end_ns,
@@ -452,5 +593,29 @@ impl Session {
             "VIEW ONLY"
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_sample_complete;
+
+    #[test]
+    fn bounded_sample_pending_connect_cannot_report_success() {
+        let error = bounded_sample_complete(None).unwrap_err().to_string();
+        assert!(error.contains("before any frame was presented"));
+        assert!(error.contains("connection still pending"));
+    }
+
+    #[test]
+    fn bounded_sample_connected_without_present_cannot_report_success() {
+        let error = bounded_sample_complete(Some(0)).unwrap_err().to_string();
+        assert!(error.contains("before any frame was presented"));
+        assert!(error.contains("connected but no successful Present"));
+    }
+
+    #[test]
+    fn bounded_sample_with_successful_present_can_finish() {
+        bounded_sample_complete(Some(1)).unwrap();
     }
 }

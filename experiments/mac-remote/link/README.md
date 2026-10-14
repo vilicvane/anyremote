@@ -5,9 +5,13 @@
 后续增加独立 `video`（H.264／D3D11）、`decode-check`（无窗口离线验证）和
 `measure`（仅收帧及分阶段测量）命令，详见 [视频延迟预研](../../../docs/mac-remote-video-prestudy.md)。
 
-`video` 默认 `--duration 0`，保持窗口和连接，直到用户关闭；无人值守采样可显式给出
-1–3600 秒期限。它只自动 Attach，F6 Claim、F8 Activate、F7 Release；此性能入口
+`video` 默认 `--duration 0`，由用户关闭；首次连接失败、断线或视频恢复失败时保留
+窗口，以错误提示遮住旧画面。F5／Reconnect 手动开始新连接，撤销旧控制状态，不重放输入；
+连接过程不阻塞窗口消息循环。无人值守采样可显式给出 1–3600 秒期限，此模式遇到错误
+仍退出。窗口启动时仅交互模式尝试一次置前，系统拒绝时请求任务栏提示，不反复抢焦点。
+它只自动 Attach，F6 Claim、F8 Activate、F7 Release；此性能入口
 暂不包含 IME，中文继续使用原 JPEG／IMK 窗口。`start-video.ps1` 提供带独立日志的启动入口。
+客户端期限独立于 host/native；冻结 Mac build10 仍有两小时上限，F5 无法延长该期限。
 CLI 保存的 `.h264` 是单个 AU，依赖帧需要同代前序 AU；不能将任意单个文件当作独立图片。
 `gui` 继续专门用于已验收的 JPEG／IMK 输入，不接受 H.264。
 新构建使用 `artifacts/mac-remote-video-target`，不得覆盖当前用户正在运行的旧客户端。
