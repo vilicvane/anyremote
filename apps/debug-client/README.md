@@ -113,6 +113,16 @@ recover. A different server `session_id` emits `session_changed` and requires a
 new `list`/`attach`. The client never attaches an old numeric ID to a new host
 incarnation automatically.
 
+If the first reset after `focus` is rejected with `InputRejected` or
+`StaleGeometry` and cleanup is confirmed complete, the still-current focus intent
+may retry once, including in `--stdio` mode without viewer focus. It first waits
+for a newer actually presented mapping with the matching enabled foreground
+surface, then sends a new-epoch reset and waits for its ACK and subsequent
+mapping. Queued physical input is discarded, never replayed. Recovery keeps the
+original five-second deadline; rejection of the retry, local focus loss, window
+switching or disconnect ends it. State tests cover this rejection interleaving;
+the final VM regression passed without triggering the recovery branch.
+
 Raw scripted input uses the same `anyremote-input::Keyboard` sender as the
 native viewer. For example, F24 with scan code `0x76`:
 
@@ -133,7 +143,33 @@ including its captured non-client region. The client sends the frame's
 Scripted coordinates must fall inside the source client region. Native viewer
 movement over the captured title bar or border is ignored before transmission,
 so simply crossing those visible pixels does not invalidate the input epoch.
-IME/text composition is not part of this debug protocol yet.
+Remote text operations are available through explicit JSON commands; local IME
+and candidate windows are not connected yet. After `focus` / `inputreset` confirms
+synchronized input, use the following commands with a listed family window ID:
+
+```json
+{"id":30,"cmd":"text-open","window_id":42}
+{"id":31,"cmd":"text-snapshot","generation":1}
+{"id":32,"cmd":"text-apply","generation":1,"operation":{"kind":"begin","context":1,"composition":1}}
+{"id":33,"cmd":"text-apply","generation":1,"operation":{"kind":"update","composition":1,"serial":1,"preedit":{"text":[20320,22909],"cursor":2,"attributes":[0,0]}}}
+{"id":34,"cmd":"text-apply","generation":1,"operation":{"kind":"commit","composition":1,"serial":2,"text":[20320,22909]}}
+{"id":35,"cmd":"text-close","generation":1}
+```
+
+Use the actual generation and native context epoch returned by the host; the
+numbers above only illustrate the shape. Text positions count UTF-16 units, and
+each update/commit/cancel serial must be consecutive. `cancel` replaces commit
+with the same next serial and composition ID. A one-shot fallback insertion uses
+`{"kind":"insert","context":1,"transaction":2,"text":[20320,22909]}`; its transaction
+shares the composition ID domain. Never retry text after an unknown outcome.
+
+Text requests receive a separate `TextResult`. Default logs remove preedit,
+committed and surrounding text while retaining lengths and state. `TextContext`
+provides native caret/geometry metadata; it does not claim a displayed video
+mapping. Closing is allowed after local input invalidation for the exact service
+generation. Window switching retains its latest target while normal text cleanup
+is in progress, waits for both generation cleanup and the released control lease,
+and stops on a cleanup failure or ten-second deadline.
 
 Native focus loss invalidates sender intent and releases remote ownership.
 Refocus blocks keys already held locally until their release and requires a

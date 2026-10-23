@@ -11,6 +11,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyremote-input = { path = "../../crates/anyremote-input" }
+anyremote-text = { path = "../../crates/anyremote-text" }
 
 anyremote-session = { path = "../../crates/anyremote-session" }
 

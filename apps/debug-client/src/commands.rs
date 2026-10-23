@@ -24,6 +24,27 @@ pub enum Command {
     Keyframe,
     State,
     Inputreset,
+    /// Open a text service for one authorized family surface; requires an input lease.
+    #[serde(rename = "text-open")]
+    TextOpen {
+        window_id: u64,
+    },
+    /// Read the current editor context for an already opened generation.
+    #[serde(rename = "text-snapshot")]
+    TextSnapshot {
+        generation: u64,
+    },
+    /// Apply an explicitly sequenced native composition or Unicode insertion.
+    #[serde(rename = "text-apply")]
+    TextApply {
+        generation: u64,
+        operation: anyremote_text::Operation,
+    },
+    /// Cancel/close this generation; never automatically retry committed text.
+    #[serde(rename = "text-close")]
+    TextClose {
+        generation: u64,
+    },
     Disconnect,
     Reconnect,
     Quit,

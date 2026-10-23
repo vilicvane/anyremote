@@ -25,6 +25,10 @@ mod network;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
+mod text;
+#[cfg(windows)]
+mod text_fixture;
+#[cfg(windows)]
 mod window_stream;
 
 #[cfg(windows)]
@@ -32,6 +36,13 @@ fn main() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("--text-fixture") {
+        ensure!(
+            std::env::args().len() == 2,
+            "--text-fixture takes no arguments"
+        );
+        return text_fixture::run();
+    }
     // Private stdin/stdout worker: it never loads a QUIC identity or owns input.
     if std::env::args().nth(1).as_deref() == Some("--media-worker") {
         args.next();
@@ -53,6 +64,7 @@ fn main() -> anyhow::Result<()> {
         app_windows: Vec::new(),
         fixture: false,
         software: false,
+        text_service: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -78,6 +90,12 @@ fn main() -> anyhow::Result<()> {
             }
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
+            "--text-service" => {
+                settings.text_service = Some(PathBuf::from(
+                    args.next()
+                        .context("--text-service needs a registered TIP DLL path")?,
+                ));
+            }
             "--init-identities" => {
                 let path = PathBuf::from(
                     args.next()
@@ -91,7 +109,7 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--fixture] [--software]; or --init-identities NEW_DIRECTORY"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }

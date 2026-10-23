@@ -24,7 +24,7 @@ pub enum Incoming {
     CommandError(String),
     Connected { id: u64, peer: String },
     Disconnected { id: u64, reason: String },
-    Server(ServerEvent),
+    Server(Box<ServerEvent>),
     MediaError(String),
     EndOfInput,
 }
@@ -168,7 +168,9 @@ async fn connected(
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.control.recv).await?;
             event.validate()?;
-            control_events.send(Incoming::Server(event)).await?;
+            control_events
+                .send(Incoming::Server(Box::new(event)))
+                .await?;
         }
     });
     let input_events = events.clone();
@@ -176,7 +178,7 @@ async fn connected(
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.input.recv).await?;
             event.validate()?;
-            input_events.send(Incoming::Server(event)).await?;
+            input_events.send(Incoming::Server(Box::new(event))).await?;
         }
     });
     let media_events = events.clone();

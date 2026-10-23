@@ -1,0 +1,39 @@
+[package]
+name = "anyremote-windows-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Asynchronous remote TSF composition and context sessions for Windows"
+readme = "README.md"
+keywords = ["windows", "tsf", "text", "remoting"]
+categories = ["os::windows-apis"]
+include = ["src/**", "examples/**", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+
+[dependencies]
+anyremote-text = { path = "../anyremote-text", version = "0.1.0" }
+
+[target.'cfg(windows)'.dependencies]
+anyremote-windows-control = { path = "../anyremote-windows-control", version = "0.1.0" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows-core.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_Com",
+    "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry",
+    "Win32_System_Threading", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_DataExchange",
+    "Win32_System_SystemInformation", "Win32_System_StationsAndDesktops",
+    "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }

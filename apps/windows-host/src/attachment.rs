@@ -44,9 +44,9 @@ impl ActiveAttachment {
         self.stream.pointer(mapping, point)
     }
 
-    pub fn release(&mut self, state: &mut SessionState) -> CleanupResult {
+    pub fn release(&mut self, state: &mut SessionState, text: CleanupResult) -> CleanupResult {
         self.stream.trace("input_release_begin");
-        let cleanup = release_lease(state, self.identity.id, || {
+        let cleanup = release_lease(state, self.identity.id, text, || {
             self.input.release_all().map_err(anyhow::Error::from)
         });
         self.stream.trace("input_release_end");
@@ -55,10 +55,14 @@ impl ActiveAttachment {
 
     /// Logical retirement precedes native cleanup. A pending cleanup continues
     /// to hold the lease after this controller transfers ownership to quarantine.
-    pub fn retire(mut self, state: &mut SessionState) -> Result<CleanupResult> {
+    pub fn retire(
+        mut self,
+        state: &mut SessionState,
+        text: CleanupResult,
+    ) -> Result<CleanupResult> {
         self.stream.trace("retire_begin");
         state.detach(self.identity.connection_id, self.identity.id)?;
-        let cleanup = self.release(state);
+        let cleanup = self.release(state, text);
         self.stream.trace("attachment_drop_begin");
         drop(self);
         Ok(cleanup)
@@ -68,6 +72,7 @@ impl ActiveAttachment {
 fn release_lease(
     state: &mut SessionState,
     attachment: u64,
+    text: CleanupResult,
     release: impl FnOnce() -> Result<()>,
 ) -> CleanupResult {
     let held = matches!(state.snapshot().lease,
@@ -77,13 +82,13 @@ fn release_lease(
             state.begin_release(attachment)?;
         }
         release()?;
-        if held {
+        if held && matches!(text, CleanupResult::Complete) {
             state.confirm_released(attachment)?;
         }
         Ok(())
     })();
     match result {
-        Ok(()) => CleanupResult::Complete,
+        Ok(()) => text,
         Err(error) => CleanupResult::Pending {
             error: Failure {
                 code: ErrorCode::CleanupPending,
@@ -104,13 +109,15 @@ mod tests {
         let a = state.attach(connection, 1, 10).unwrap();
         state.claim_control(connection, a.id).unwrap();
         state.detach(connection, a.id).unwrap();
-        let failed = release_lease(&mut state, a.id, || anyhow::bail!("native UP failed"));
+        let failed = release_lease(&mut state, a.id, CleanupResult::Complete, || {
+            anyhow::bail!("native UP failed")
+        });
         assert!(matches!(failed, CleanupResult::Pending { .. }));
         assert!(state.snapshot().attachments.is_empty());
         let b = state.attach(connection, 1, 20).unwrap();
         assert!(state.claim_control(connection, b.id).is_err());
         assert!(matches!(
-            release_lease(&mut state, a.id, || Ok(())),
+            release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),
             CleanupResult::Complete
         ));
         state.claim_control(connection, b.id).unwrap();
@@ -121,7 +128,7 @@ mod tests {
         let mut state = SessionState::new(1).unwrap();
         let mut called = false;
         assert!(matches!(
-            release_lease(&mut state, 1, || {
+            release_lease(&mut state, 1, CleanupResult::Complete, || {
                 called = true;
                 Ok(())
             }),
@@ -129,5 +136,41 @@ mod tests {
         ));
         assert!(called);
         assert_eq!(state.snapshot().lease, LeaseState::Available);
+    }
+
+    #[test]
+    fn text_cleanup_does_not_delay_native_up_but_blocks_the_next_controller() {
+        let mut state = SessionState::new(1).unwrap();
+        let connection = state.connect("fixture".into()).unwrap();
+        let a = state.attach(connection, 1, 10).unwrap();
+        state.claim_control(connection, a.id).unwrap();
+        let mut released = false;
+        let cleanup = release_lease(
+            &mut state,
+            a.id,
+            CleanupResult::Pending {
+                error: Failure {
+                    code: ErrorCode::CleanupPending,
+                    message: "composition cancellation in flight".into(),
+                },
+            },
+            || {
+                released = true;
+                Ok(())
+            },
+        );
+        assert!(released);
+        assert!(matches!(cleanup, CleanupResult::Pending { .. }));
+        assert_eq!(
+            state.snapshot().lease,
+            LeaseState::Releasing { attachment: a.id }
+        );
+        let b = state.attach(connection, 1, 20).unwrap();
+        assert!(state.claim_control(connection, b.id).is_err());
+        assert!(matches!(
+            release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),
+            CleanupResult::Complete
+        ));
+        state.claim_control(connection, b.id).unwrap();
     }
 }

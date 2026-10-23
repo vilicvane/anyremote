@@ -14,7 +14,7 @@ fn error() -> Failure {
         message: "fixture rejection".into(),
     }
 }
-fn active() -> ClientCore {
+pub(super) fn active() -> ClientCore {
     let mut core = ClientCore::new(None);
     core.connection = Connection::Connected;
     core.attachment = Some(Attachment {
@@ -36,7 +36,7 @@ fn state(epoch: u64, synchronized: bool) -> InputSnapshot {
         buttons: vec![],
     }
 }
-fn reset(core: &mut ClientCore) -> (RequestId, u64, u64) {
+pub(super) fn reset(core: &mut ClientCore) -> (RequestId, u64, u64) {
     core.reset_input(1, Instant::now()).unwrap();
     let input = core
         .take_effects()

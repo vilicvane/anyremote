@@ -1,0 +1,1076 @@
+//! Nonblocking owner of one target-thread text lease.
+use crate::{
+    bridge::{Bridge, unique},
+    ipc::wide,
+};
+use anyremote_text::{Context, Failure, FailureKind, Operation, Reply};
+use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{StationsAndDesktops::*, Threading::*},
+    },
+    core::PCWSTR,
+};
+
+/// Options for a matching, explicitly installed TIP.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Absolute path of the deployment package's text service DLL.
+    pub tip_dll: PathBuf,
+    /// Total deadline for one dispatch plus its edit grant; at most 30 seconds.
+    pub deadline: Duration,
+}
+/// Error before asynchronous native execution begins.
+#[derive(Debug)]
+pub enum Error {
+    /// The session has been revoked or stopped.
+    Closed,
+    /// Bounded pending work or results have not been consumed.
+    QueueFull,
+    /// Invalid text transaction.
+    InvalidRequest(anyremote_text::Error),
+    /// Target or installation failed local validation.
+    InvalidTarget(String),
+    /// Windows failure with its original HRESULT.
+    Native {
+        /// Operation that failed.
+        operation: &'static str,
+        /// Original Windows error.
+        source: windows::core::Error,
+    },
+    /// Worker startup or filesystem failure.
+    Io {
+        /// Operation that failed.
+        operation: &'static str,
+        /// Original system error.
+        source: std::io::Error,
+    },
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("text session closed"),
+            Self::QueueFull => f.write_str("text session queue full"),
+            Self::InvalidRequest(error) => error.fmt(f),
+            Self::InvalidTarget(detail) => detail.fmt(f),
+            Self::Native { operation, source } => write!(f, "{operation}: {source}"),
+            Self::Io { operation, source } => write!(f, "{operation}: {source}"),
+        }
+    }
+}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidRequest(error) => Some(error),
+            Self::Native { source, .. } => Some(source),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+/// Whether the TIP confirmed relinquishing native text ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cleanup {
+    /// Composition ended and profile restored, or the original process exited.
+    Complete,
+    /// No safe acknowledgement; a new owner must not assume cleanup.
+    Pending,
+}
+/// An asynchronous session event. Terminal requests are never coalesced.
+#[derive(Debug)]
+pub enum Event {
+    /// The TIP accepted this lease.
+    Ready {
+        /// Initial context.
+        context: Context,
+        /// Matching before/after source geometry, if available.
+        geometry: Option<WindowSnapshot>,
+    },
+    /// Latest context observation; consecutive unconsumed observations coalesce.
+    Context {
+        /// Current native text state.
+        context: Context,
+        /// Matching before/after source geometry.
+        geometry: Option<WindowSnapshot>,
+    },
+    /// The single terminal result for an accepted request ID.
+    Completed {
+        /// Caller request ID.
+        request: u64,
+        /// Native outcome and state after the operation.
+        reply: Reply,
+        /// Matching before/after source geometry.
+        geometry: Option<WindowSnapshot>,
+    },
+    /// The worker has finished cleanup; the handle remains readable.
+    Closed {
+        /// Confirmed or unresolved cleanup.
+        cleanup: Cleanup,
+    },
+    /// Opening or background observation failed; the session is being revoked.
+    Failed {
+        /// Typed cause.
+        failure: Failure,
+        /// Additional diagnostics, without document text.
+        detail: String,
+    },
+}
+// SAFETY: WindowSnapshot contains immutable measurements and borrowed HWND
+// values, not COM objects. Consumers must validate their retained target lease.
+unsafe impl Send for Event {}
+
+struct Signal(HANDLE);
+// SAFETY: Win32 event handles support cross-thread wait/set and outlive users.
+unsafe impl Send for Signal {}
+// SAFETY: kernel event operations are thread safe and closing is exclusive Drop.
+unsafe impl Sync for Signal {}
+impl Signal {
+    fn new(name: Option<&str>, manual: bool) -> Result<Self, Error> {
+        let name = name.map(wide);
+        // SAFETY: optional name storage is live, security attributes default.
+        let handle = unsafe {
+            CreateEventW(
+                None,
+                manual,
+                false,
+                name.as_ref()
+                    .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr())),
+            )
+        }
+        .map_err(|source| Error::Native {
+            operation: "create text event",
+            source,
+        })?;
+        // SAFETY: read immediately after CreateEventW.
+        if name.is_some() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: discard only the duplicate handle acquired above.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(Error::InvalidTarget("text lease event collision".into()));
+        }
+        Ok(Self(handle))
+    }
+    fn set(&self) {
+        // SAFETY: this event is retained by self.
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+impl Drop for Signal {
+    fn drop(&mut self) {
+        // SAFETY: exactly one owned handle.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+#[derive(Default)]
+struct Queue {
+    commands: VecDeque<(u64, Operation)>,
+    events: VecDeque<Event>,
+    context: Option<Event>,
+    refresh: bool,
+    highest: u64,
+    outstanding: usize,
+}
+struct Shared {
+    queue: Mutex<Queue>,
+    changed: Signal,
+    request: Signal,
+    revoke: Signal,
+    notice: Signal,
+    revoked: AtomicBool,
+    closed: AtomicBool,
+}
+impl Shared {
+    fn emit(&self, event: Event) {
+        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(event, Event::Context { .. }) {
+            queue.context = Some(event);
+        } else {
+            queue.context = None;
+            queue.events.push_back(event);
+        }
+        drop(queue);
+        self.changed.set();
+    }
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.revoke.set();
+        self.request.set();
+    }
+}
+/// One explicitly authorized target's UI-thread subtree.
+///
+/// All native waits occur on one bounded worker. Drop revokes immediately and
+/// never joins it. Retain the session and drain `Closed` to observe cleanup.
+/// A failed/unknown operation must not be retried on a new session.
+pub struct Session {
+    shared: Arc<Shared>,
+}
+struct Desktop(HDESK);
+// SAFETY: the owned desktop is used only by the fresh worker, then closed there.
+unsafe impl Send for Desktop {}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("text desktop handle cleanup failed: {error}");
+        }
+    }
+}
+impl Desktop {
+    fn close(&mut self) -> windows::core::Result<()> {
+        if !self.0.is_invalid() {
+            // SAFETY: this is the owned OpenDesktopW handle, never the borrowed
+            // initial desktop. A worker must restore its initial desktop first.
+            unsafe {
+                CloseDesktop(self.0)?;
+            }
+            self.0 = HDESK::default();
+        }
+        Ok(())
+    }
+    fn current() -> Result<Self, Error> {
+        let native = |source| Error::Native {
+            operation: "capture calling desktop",
+            source,
+        };
+        // SAFETY: querying our thread's borrowed desktop; the fixed-size output
+        // is bounded by Win32 desktop name limits and checked for termination.
+        unsafe {
+            let borrowed = GetThreadDesktop(GetCurrentThreadId()).map_err(native)?;
+            let mut name = [0u16; 256];
+            GetUserObjectInformationW(
+                HANDLE(borrowed.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                size_of_val(&name) as u32,
+                None,
+            )
+            .map_err(native)?;
+            if !name.contains(&0) {
+                return Err(Error::InvalidTarget("desktop name exceeds bound".into()));
+            }
+            OpenDesktopW(
+                PCWSTR(name.as_ptr()),
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_HOOKCONTROL.0,
+            )
+            .map(Self)
+            .map_err(native)
+        }
+    }
+}
+impl Session {
+    /// Start asynchronous attach. Returning success does not mean the TIP is ready.
+    pub fn open(target: TrackedWindow, options: Options) -> Result<Self, Error> {
+        target
+            .validate()
+            .map_err(|error| Error::InvalidTarget(error.to_string()))?;
+        let desktop = Desktop::current()?;
+        if options.deadline.is_zero() || options.deadline > Duration::from_secs(30) {
+            return Err(Error::InvalidTarget("deadline must be in (0,30s]".into()));
+        }
+        let lease = unique().map_err(|error| Error::InvalidTarget(error.to_string()))?;
+        let notice = format!(
+            "Local\\AnyRemote.Text.{}.{:016x}{:016x}.notice",
+            std::process::id(),
+            lease[0],
+            lease[1]
+        );
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            changed: Signal::new(None, false)?,
+            request: Signal::new(None, false)?,
+            revoke: Signal::new(Some(&notice.replace(".notice", ".gone")), true)?,
+            notice: Signal::new(Some(&notice), false)?,
+            revoked: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let worker = shared.clone();
+        std::thread::Builder::new()
+            .name("anyremote-text".into())
+            .spawn(move || run_worker(worker, desktop, target, options, lease, notice))
+            .map_err(|source| Error::Io {
+                operation: "start text worker",
+                source,
+            })?;
+        Ok(Self { shared })
+    }
+    /// Queue one operation. IDs must strictly increase; accepted work has one result.
+    pub fn submit(&self, request: u64, operation: Operation) -> Result<(), Error> {
+        operation.validate().map_err(Error::InvalidRequest)?;
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.shared.revoked.load(Ordering::Acquire) || self.shared.closed.load(Ordering::Acquire)
+        {
+            return Err(Error::Closed);
+        }
+        if request == 0 || request <= queue.highest {
+            return Err(Error::InvalidTarget(
+                "text request IDs must increase".into(),
+            ));
+        }
+        if queue.outstanding == 16 {
+            return Err(Error::QueueFull);
+        }
+        queue.highest = request;
+        queue.outstanding += 1;
+        queue.commands.push_back((request, operation));
+        drop(queue);
+        self.shared.request.set();
+        Ok(())
+    }
+    /// Coalesce an asynchronous context refresh with any existing request.
+    pub fn refresh(&self) -> Result<(), Error> {
+        if self.shared.revoked.load(Ordering::Acquire) || self.shared.closed.load(Ordering::Acquire)
+        {
+            return Err(Error::Closed);
+        }
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .refresh = true;
+        self.shared.request.set();
+        Ok(())
+    }
+    /// Revoke editing immediately, including edit sessions still awaiting a grant.
+    pub fn revoke(&self) {
+        self.shared.revoke();
+    }
+    /// Begin asynchronous cleanup. Drain `Closed` to establish its outcome.
+    pub fn close(&self) {
+        self.revoke();
+    }
+    /// Borrowed auto-reset event, valid until this Session is dropped.
+    pub fn event(&self) -> HANDLE {
+        self.shared.changed.0
+    }
+    /// Consume a result without waiting; pending events re-signal the handle.
+    pub fn try_recv(&self) -> Result<Option<Event>, Error> {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let event = queue.events.pop_front().or_else(|| queue.context.take());
+        if matches!(event, Some(Event::Completed { .. })) {
+            queue.outstanding -= 1;
+        }
+        if !queue.events.is_empty() || queue.context.is_some() {
+            self.shared.changed.set();
+        }
+        Ok(event)
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+fn native_failure(shared: &Shared, operation: &str, error: windows::core::Error) {
+    let detail = format!("{operation}: {error}");
+    shared.emit(Event::Failed {
+        failure: Failure::new(
+            FailureKind::Native {
+                hresult: Some(error.code().0),
+            },
+            detail.clone(),
+        ),
+        detail,
+    });
+}
+fn run_worker(
+    shared: Arc<Shared>,
+    mut desktop: Desktop,
+    target: TrackedWindow,
+    options: Options,
+    lease: [u64; 2],
+    notice: String,
+) {
+    // SAFETY: this is a fresh worker with no windows/hooks. The initial handle
+    // is borrowed and remains valid for the thread's lifetime; never close it.
+    let initial = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let cleanup = match initial {
+        Ok(initial) => {
+            // SAFETY: the fresh worker owns no USER objects and desktop is live.
+            match unsafe { SetThreadDesktop(desktop.0) } {
+                Ok(()) => {
+                    let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(shared.clone(), target, options, lease, notice)
+                    }))
+                    .unwrap_or_else(|_| {
+                        shared.revoke();
+                        let detail = "text worker panicked; native outcome is unknown".to_owned();
+                        shared.emit(Event::Failed {
+                            failure: Failure::new(FailureKind::OutcomeUnknown, detail.clone()),
+                            detail,
+                        });
+                        Cleanup::Pending
+                    });
+                    // All Bridge hooks/modules have dropped before returning
+                    // from run (also during unwind), so switching back is legal.
+                    // SAFETY: initial is this worker's original borrowed desktop.
+                    if let Err(error) = unsafe { SetThreadDesktop(initial) } {
+                        native_failure(&shared, "restore text worker desktop", error);
+                    }
+                    cleanup
+                }
+                Err(error) => {
+                    native_failure(&shared, "bind text worker desktop", error);
+                    Cleanup::Complete
+                }
+            }
+        }
+        Err(error) => {
+            native_failure(&shared, "read initial text worker desktop", error);
+            Cleanup::Complete
+        }
+    };
+    if let Err(error) = desktop.close() {
+        native_failure(&shared, "close text worker desktop", error);
+    }
+    finish(&shared, cleanup);
+}
+
+fn geometry(
+    target: &TrackedWindow,
+    before: Option<WindowSnapshot>,
+    context: &mut Context,
+) -> Option<WindowSnapshot> {
+    let after = target.snapshot().ok();
+    let stable = before
+        .zip(after)
+        .filter(|(a, b)| {
+            a.id == b.id
+                && a.position_revision == b.position_revision
+                && a.layout_revision == b.layout_revision
+                && a.input_revision == b.input_revision
+                && a.window == b.window
+                && a.client == b.client
+                && a.dpi == b.dpi
+        })
+        .map(|(_, after)| after);
+    if stable.is_none() {
+        context.caret = None;
+        context.clipped = true;
+    }
+    stable
+}
+fn run(
+    shared: Arc<Shared>,
+    target: TrackedWindow,
+    options: Options,
+    lease: [u64; 2],
+    notice: String,
+) -> Cleanup {
+    let before = target.snapshot().ok();
+    let dispatched = AtomicBool::new(false);
+    let attached = Bridge::attach(
+        target.clone(),
+        &options.tip_dll,
+        lease,
+        &notice,
+        shared.revoke.0,
+        options.deadline,
+        &dispatched,
+    );
+    let (bridge, mut reply) = match attached {
+        Ok(value) => value,
+        Err(error) => {
+            let detail = format!("text attach: {error:#}");
+            let uncertain = dispatched.load(Ordering::Acquire);
+            let kind = if uncertain {
+                FailureKind::OutcomeUnknown
+            } else {
+                FailureKind::Native {
+                    hresult: error
+                        .downcast_ref::<windows::core::Error>()
+                        .map(|error| error.code().0),
+                }
+            };
+            shared.emit(Event::Failed {
+                failure: Failure::new(kind, detail.clone()),
+                detail,
+            });
+            return if uncertain {
+                Cleanup::Pending
+            } else {
+                Cleanup::Complete
+            };
+        }
+    };
+    if !reply.accepted {
+        shared.emit(Event::Failed {
+            failure: reply
+                .failure
+                .clone()
+                .unwrap_or_else(|| Failure::new(FailureKind::Unavailable, "attach rejected")),
+            detail: reply.detail,
+        });
+        let cleanup = if reply.failure.as_ref().is_some_and(|failure| {
+            matches!(
+                failure.kind,
+                FailureKind::CleanupPending | FailureKind::OutcomeUnknown
+            )
+        }) {
+            Cleanup::Pending
+        } else {
+            Cleanup::Complete
+        };
+        shared.revoke();
+        drop(bridge);
+        return cleanup;
+    }
+    let observed = geometry(&target, before, &mut reply.context);
+    shared.emit(Event::Ready {
+        context: reply.context,
+        geometry: observed,
+    });
+    loop {
+        if shared.revoked.load(Ordering::Acquire) {
+            break;
+        }
+        let (command, refresh) = {
+            let mut queue = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                queue.commands.pop_front(),
+                std::mem::take(&mut queue.refresh),
+            )
+        };
+        if let Some((request, operation)) = command {
+            let before = target.snapshot().ok();
+            match bridge.invoke(operation) {
+                Ok(mut reply) => {
+                    let observed = geometry(&target, before, &mut reply.context);
+                    let unknown = reply.failure.as_ref().is_some_and(|failure| {
+                        matches!(
+                            failure.kind,
+                            FailureKind::OutcomeUnknown | FailureKind::CleanupPending
+                        )
+                    });
+                    shared.emit(Event::Completed {
+                        request,
+                        reply,
+                        geometry: observed,
+                    });
+                    if unknown {
+                        shared.revoke();
+                        break;
+                    }
+                }
+                Err(error) => {
+                    fail_request(&shared, request, &error);
+                    break;
+                }
+            }
+            if refresh {
+                shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .refresh = true;
+            }
+            continue;
+        }
+        if refresh {
+            let before = target.snapshot().ok();
+            match bridge.invoke(Operation::Snapshot) {
+                Ok(mut reply) => {
+                    let observed = geometry(&target, before, &mut reply.context);
+                    if !emit_observation(&shared, reply, observed) {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    fail_observation(&shared, &error);
+                    break;
+                }
+            }
+        }
+        // SAFETY: shared retains each event until the worker has stopped.
+        let wait = unsafe {
+            WaitForMultipleObjects(
+                &[shared.revoke.0, shared.request.0, shared.notice.0],
+                false,
+                INFINITE,
+            )
+        };
+        if wait == WAIT_OBJECT_0 {
+            break;
+        }
+        if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 2) {
+            shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .refresh = true;
+        } else if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            shared.revoke();
+            break;
+        }
+    }
+    shared.revoke();
+    let pending = {
+        let mut queue = shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        queue.commands.drain(..).collect::<Vec<_>>()
+    };
+    for (request, _) in pending {
+        shared.emit(Event::Completed {
+            request,
+            reply: Reply::rejected(
+                Failure::new(FailureKind::Cancelled, "lease revoked before execution"),
+                Context::default(),
+            ),
+            geometry: None,
+        });
+    }
+    let cleanup = detach(&shared, &bridge);
+    drop(bridge);
+    cleanup
+}
+fn emit_observation(shared: &Shared, reply: Reply, geometry: Option<WindowSnapshot>) -> bool {
+    if !reply.accepted {
+        let failure = reply.failure.unwrap_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidRequest,
+                "background observation returned an invalid rejection",
+            )
+        });
+        shared.revoke();
+        shared.emit(Event::Failed {
+            failure,
+            detail: reply.detail,
+        });
+        return false;
+    }
+    shared.emit(Event::Context {
+        context: reply.context,
+        geometry,
+    });
+    true
+}
+fn fail_request(shared: &Shared, request: u64, error: &anyhow::Error) {
+    // Dispatch may already have reached a write edit. Cancelling its wait does
+    // not prove that the document was untouched, so this must never be replayed.
+    shared.emit(Event::Completed {
+        request,
+        reply: Reply::rejected(
+            Failure::new(
+                FailureKind::OutcomeUnknown,
+                format!("text request: {error:#}"),
+            ),
+            Context::default(),
+        ),
+        geometry: None,
+    });
+    shared.revoke();
+}
+fn fail_observation(shared: &Shared, error: &anyhow::Error) {
+    use crate::ipc::WaitError;
+    let wait = error.downcast_ref::<WaitError>();
+    if matches!(wait, Some(WaitError::Cancelled)) && shared.revoked.load(Ordering::Acquire) {
+        // A revoked read has no new result to publish. The caller still exits
+        // through detach and cannot report Closed until native cleanup finishes.
+        return;
+    }
+    let kind = match wait {
+        Some(WaitError::Cancelled) => FailureKind::Cancelled,
+        Some(WaitError::Native(error)) => FailureKind::Native {
+            hresult: Some(error.code().0),
+        },
+        Some(WaitError::Deadline) | None => error.downcast_ref::<windows::core::Error>().map_or(
+            FailureKind::OutcomeUnknown,
+            |error| FailureKind::Native {
+                hresult: Some(error.code().0),
+            },
+        ),
+    };
+    let detail = format!("text observation: {error:#}");
+    shared.emit(Event::Failed {
+        failure: Failure::new(kind, detail.clone()),
+        detail,
+    });
+    shared.revoke();
+}
+fn detach(shared: &Shared, bridge: &Bridge) -> Cleanup {
+    cleanup_result(shared, bridge.detach(), bridge.process_ended())
+}
+fn cleanup_result(shared: &Shared, result: anyhow::Result<Reply>, process_ended: bool) -> Cleanup {
+    if result
+        .as_ref()
+        .is_ok_and(|reply| reply.accepted && reply.context.composition.is_none())
+        || process_ended
+    {
+        return Cleanup::Complete;
+    }
+    let failure = match result {
+        Ok(reply) => reply.failure.unwrap_or_else(|| {
+            Failure::new(
+                FailureKind::CleanupPending,
+                format!(
+                    "detach did not release native composition: {}",
+                    reply.detail
+                ),
+            )
+        }),
+        Err(error) => {
+            let native = match error.downcast_ref::<crate::ipc::WaitError>() {
+                Some(crate::ipc::WaitError::Native(error)) => Some(error),
+                _ => error.downcast_ref::<windows::core::Error>(),
+            };
+            Failure::new(
+                native.map_or(FailureKind::OutcomeUnknown, |error| FailureKind::Native {
+                    hresult: Some(error.code().0),
+                }),
+                format!("text detach: {error:#}"),
+            )
+        }
+    };
+    shared.emit(Event::Failed {
+        detail: failure.message.clone(),
+        failure,
+    });
+    Cleanup::Pending
+}
+fn finish(shared: &Shared, cleanup: Cleanup) {
+    shared.revoke();
+    let pending = {
+        let mut queue = shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        queue.commands.drain(..).collect::<Vec<_>>()
+    };
+    for (request, _) in pending {
+        shared.emit(Event::Completed {
+            request,
+            reply: Reply::rejected(
+                Failure::new(FailureKind::Cancelled, "lease ended before execution"),
+                Context::default(),
+            ),
+            geometry: None,
+        });
+    }
+    shared.closed.store(true, Ordering::Release);
+    shared.emit(Event::Closed { cleanup });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn revoked_background_snapshot_still_requires_cleanup_without_false_failure() {
+        let session = session();
+        let name = format!(
+            "Local\\AnyRemote.Text.Test.{:?}",
+            crate::bridge::unique().unwrap()
+        );
+        let mapping = crate::ipc::Mapping::create(
+            &name,
+            std::process::id(),
+            // SAFETY: reads only this test thread's identity.
+            unsafe { GetCurrentThreadId() },
+            &crate::ipc::Command::Invoke {
+                lease: [1, 2],
+                operation: Operation::Snapshot,
+            },
+        )
+        .unwrap();
+        session.revoke();
+        let error = mapping
+            .wait_or_stop(Some(session.shared.revoke.0), Duration::ZERO)
+            .unwrap_err();
+        fail_observation(&session.shared, &error);
+        assert!(session.try_recv().unwrap().is_none());
+        assert!(!session.shared.closed.load(Ordering::Acquire));
+        let cleanup = cleanup_result(
+            &session.shared,
+            Ok(Reply::accepted(Context::default())),
+            false,
+        );
+        finish(&session.shared, cleanup);
+        assert!(matches!(
+            session.try_recv().unwrap(),
+            Some(Event::Closed {
+                cleanup: Cleanup::Complete
+            })
+        ));
+        assert!(session.try_recv().unwrap().is_none());
+    }
+    #[test]
+    fn observation_timeout_or_native_failure_is_never_hidden_by_revocation() {
+        for revoked in [false, true] {
+            for (error, expected) in [
+                (crate::ipc::WaitError::Deadline, FailureKind::OutcomeUnknown),
+                (
+                    crate::ipc::WaitError::Native(windows::core::Error::from_hresult(
+                        ERROR_INVALID_HANDLE.to_hresult(),
+                    )),
+                    FailureKind::Native {
+                        hresult: Some(ERROR_INVALID_HANDLE.to_hresult().0),
+                    },
+                ),
+            ] {
+                let session = session();
+                if revoked {
+                    session.revoke();
+                }
+                fail_observation(&session.shared, &error.into());
+                assert!(matches!(
+                    session.try_recv().unwrap(),
+                    Some(Event::Failed { failure, .. }) if failure.kind == expected
+                ));
+                assert!(session.shared.revoked.load(Ordering::Acquire));
+            }
+        }
+    }
+    #[test]
+    fn cancellation_of_a_dispatched_write_does_not_claim_document_unchanged() {
+        let session = session();
+        session
+            .submit(
+                1,
+                Operation::Commit {
+                    composition: 1,
+                    serial: 1,
+                    text: vec![b'a' as u16],
+                },
+            )
+            .unwrap();
+        session
+            .shared
+            .queue
+            .lock()
+            .unwrap()
+            .commands
+            .pop_front()
+            .unwrap();
+        session.revoke();
+        fail_request(&session.shared, 1, &crate::ipc::WaitError::Cancelled.into());
+        assert!(matches!(
+            session.try_recv().unwrap(),
+            Some(Event::Completed { request: 1, reply, .. })
+                if reply.failure.as_ref().unwrap().kind == FailureKind::OutcomeUnknown
+        ));
+    }
+    #[test]
+    fn cleanup_failure_preserves_native_and_domain_diagnostics_before_closed() {
+        let session = session();
+        let denied =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0005_u32 as i32));
+        assert_eq!(
+            cleanup_result(&session.shared, Err(denied.into()), false),
+            Cleanup::Pending
+        );
+        finish(&session.shared, Cleanup::Pending);
+        let Some(Event::Failed { failure, detail }) = session.try_recv().unwrap() else {
+            panic!("missing native detail")
+        };
+        assert_eq!(
+            failure.kind,
+            FailureKind::Native {
+                hresult: Some(0x8007_0005_u32 as i32)
+            }
+        );
+        assert!(detail.starts_with("text detach:"));
+        assert!(matches!(
+            session.try_recv().unwrap(),
+            Some(Event::Closed {
+                cleanup: Cleanup::Pending
+            })
+        ));
+
+        let session = self::session();
+        let failure = Failure::new(FailureKind::FocusLost, "native owner was retired");
+        assert_eq!(
+            cleanup_result(
+                &session.shared,
+                Ok(Reply::rejected(failure.clone(), Context::default())),
+                false
+            ),
+            Cleanup::Pending
+        );
+        let Some(Event::Failed {
+            failure: actual, ..
+        }) = session.try_recv().unwrap()
+        else {
+            panic!("missing typed rejection")
+        };
+        assert_eq!(actual, failure);
+        assert_eq!(
+            cleanup_result(&session.shared, Err(anyhow::anyhow!("target exited")), true),
+            Cleanup::Complete
+        );
+        assert!(session.try_recv().unwrap().is_none());
+    }
+    #[test]
+    fn worker_restores_borrowed_desktop_before_closing_owned_handle() {
+        let mut desktop = Desktop::current().unwrap();
+        std::thread::spawn(move || {
+            // SAFETY: the fresh test worker has no windows, hooks or native
+            // input. It only changes its own desktop association temporarily.
+            unsafe {
+                let initial = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+                SetThreadDesktop(desktop.0).unwrap();
+                assert_eq!(GetThreadDesktop(GetCurrentThreadId()).unwrap(), desktop.0);
+                SetThreadDesktop(initial).unwrap();
+                desktop.close().unwrap();
+                assert!(desktop.0.is_invalid());
+                assert_eq!(GetThreadDesktop(GetCurrentThreadId()).unwrap(), initial);
+                // The borrowed handle was not closed as part of owned cleanup.
+                let mut flags = USEROBJECTFLAGS::default();
+                GetUserObjectInformationW(
+                    HANDLE(initial.0),
+                    UOI_FLAGS,
+                    Some((&mut flags as *mut USEROBJECTFLAGS).cast()),
+                    size_of::<USEROBJECTFLAGS>() as u32,
+                    None,
+                )
+                .unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+    fn session() -> Session {
+        Session {
+            shared: Arc::new(Shared {
+                queue: Mutex::default(),
+                changed: Signal::new(None, false).unwrap(),
+                request: Signal::new(None, false).unwrap(),
+                revoke: Signal::new(None, true).unwrap(),
+                notice: Signal::new(None, false).unwrap(),
+                revoked: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+    #[test]
+    fn opening_failure_completes_every_accepted_request_and_releases_capacity() {
+        let session = session();
+        for request in 1..=16 {
+            session.submit(request, Operation::Snapshot).unwrap();
+        }
+        assert!(matches!(
+            session.submit(17, Operation::Snapshot),
+            Err(Error::QueueFull)
+        ));
+        finish(&session.shared, Cleanup::Complete);
+        for expected in 1..=16 {
+            match session.try_recv().unwrap().unwrap() {
+                Event::Completed { request, reply, .. } => {
+                    assert_eq!(request, expected);
+                    assert_eq!(reply.failure.unwrap().kind, FailureKind::Cancelled);
+                }
+                event => panic!("unexpected {event:?}"),
+            }
+        }
+        assert!(matches!(
+            session.try_recv().unwrap(),
+            Some(Event::Closed {
+                cleanup: Cleanup::Complete
+            })
+        ));
+        assert!(session.try_recv().unwrap().is_none());
+        assert_eq!(session.shared.queue.lock().unwrap().outstanding, 0);
+        assert!(matches!(
+            session.submit(18, Operation::Snapshot),
+            Err(Error::Closed)
+        ));
+    }
+    #[test]
+    fn terminal_result_removes_older_coalesced_context() {
+        let session = session();
+        session.submit(1, Operation::Snapshot).unwrap();
+        session.shared.emit(Event::Context {
+            context: Context {
+                revision: 1,
+                ..Default::default()
+            },
+            geometry: None,
+        });
+        session.shared.emit(Event::Completed {
+            request: 1,
+            reply: Reply::accepted(Context {
+                revision: 2,
+                ..Default::default()
+            }),
+            geometry: None,
+        });
+        assert!(matches!(
+            session.try_recv().unwrap(),
+            Some(Event::Completed { .. })
+        ));
+        assert!(session.try_recv().unwrap().is_none());
+        session.shared.emit(Event::Context {
+            context: Context {
+                revision: 3,
+                ..Default::default()
+            },
+            geometry: None,
+        });
+        assert!(matches!(
+            session.try_recv().unwrap(),
+            Some(Event::Context {
+                context: Context { revision: 3, .. },
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn rejected_background_observation_preserves_failure_and_revokes() {
+        for kind in [
+            FailureKind::FocusLost,
+            FailureKind::StaleContext,
+            FailureKind::Unavailable,
+            FailureKind::CleanupPending,
+            FailureKind::OutcomeUnknown,
+        ] {
+            let session = session();
+            session.shared.emit(Event::Context {
+                context: Context::default(),
+                geometry: None,
+            });
+            assert!(!emit_observation(
+                &session.shared,
+                Reply::rejected(Failure::new(kind, "denied"), Context::default()),
+                None
+            ));
+            assert!(session.shared.revoked.load(Ordering::Acquire));
+            match session.try_recv().unwrap().unwrap() {
+                Event::Failed { failure, .. } => assert_eq!(failure.kind, kind),
+                event => panic!("unexpected {event:?}"),
+            }
+            assert!(session.try_recv().unwrap().is_none());
+            assert!(matches!(
+                session.submit(1, Operation::Snapshot),
+                Err(Error::Closed)
+            ));
+        }
+    }
+}

@@ -19,7 +19,7 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --locked
+      - run: cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --locked
   msrv:
     runs-on: windows-latest
     steps:
@@ -32,9 +32,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo test -p anyremote-input --locked
+      - run: cargo test -p anyremote-input -p anyremote-text --locked
       - run: cargo test -p anyremote-tmux --locked -- --include-ignored
       - run: cargo test -p anyremote-terminal-demo --locked
       - run: cargo test -p anyremote-session -p anyremote-debug-client --locked
-      - run: cargo clippy -p anyremote-input -p anyremote-tmux -p anyremote-terminal-demo -p anyremote-session -p anyremote-debug-client --all-targets --locked -- -D warnings
+      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-tmux -p anyremote-terminal-demo -p anyremote-session -p anyremote-debug-client --all-targets --locked -- -D warnings
       - run: cargo check --workspace --all-targets --locked

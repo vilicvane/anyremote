@@ -49,6 +49,10 @@ impl InputRequest {
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.attachment != 0, "attachment must be nonzero");
         match &self.command {
+            InputCommand::Text { epoch, command } => {
+                anyhow::ensure!(*epoch != 0, "text requires a nonzero input epoch");
+                command.validate()?;
+            }
             InputCommand::Keyboard { sequence, events } => {
                 anyhow::ensure!(
                     *sequence != 0 && !events.is_empty() && events.len() <= 256,
@@ -156,6 +160,68 @@ impl ServerEvent {
     /// that a wire result does not contradict its own observed state.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
+            Self::TextResult {
+                attachment,
+                generation,
+                outcome,
+                cleanup,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *attachment != 0 && *generation != Some(0),
+                    "invalid text result identity"
+                );
+                match outcome {
+                    Ok(reply) => {
+                        anyhow::ensure!(
+                            generation.is_some(),
+                            "native text reply requires a generation"
+                        );
+                        reply.validate()?;
+                        anyhow::ensure!(
+                            !matches!(cleanup, Some(CleanupResult::Complete))
+                                || reply.context.composition.is_none(),
+                            "completed text cleanup retains composition ownership"
+                        );
+                    }
+                    Err(failure) => failure.validate()?,
+                }
+                anyhow::ensure!(
+                    cleanup.is_none() || generation.is_some(),
+                    "text cleanup requires a generation"
+                );
+            }
+            Self::TextContext {
+                attachment,
+                generation,
+                window_id,
+                context,
+                geometry,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *attachment != 0 && *generation != 0 && *window_id != 0,
+                    "invalid text context identity"
+                );
+                context.validate()?;
+                anyhow::ensure!(
+                    geometry.dpi != 0
+                        && [geometry.window, geometry.client]
+                            .iter()
+                            .all(|r| r[0] <= r[2] && r[1] <= r[3]),
+                    "invalid native text geometry"
+                );
+            }
+            Self::TextState {
+                attachment,
+                generation,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *attachment != 0 && *generation != 0,
+                    "invalid text cleanup identity"
+                );
+            }
             Self::Windows { windows, .. } => {
                 for window in windows {
                     window.validate()?;

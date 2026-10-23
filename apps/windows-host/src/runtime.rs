@@ -4,6 +4,7 @@ use crate::{
     fixture::Fixture,
     media_process::{MediaProcess, Output},
     native,
+    text::TextHost,
     window_stream::WindowStream,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,8 @@ use windows::Win32::{
 };
 
 const WAKE: u32 = WM_APP + 41;
+
+mod text_integration;
 
 pub(crate) enum Outbound {
     Control(ServerEvent),
@@ -83,6 +86,7 @@ pub(crate) struct Settings {
     pub(crate) app_windows: Vec<usize>,
     pub(crate) fixture: bool,
     pub(crate) software: bool,
+    pub(crate) text_service: Option<std::path::PathBuf>,
 }
 
 struct Client {
@@ -117,6 +121,7 @@ struct Runtime {
     activation: Option<Activation>,
     observation_recovery: Option<ObservationRecovery>,
     catalog_fault: Option<Failure>,
+    text: TextHost,
 }
 
 impl Drop for Runtime {
@@ -128,7 +133,8 @@ impl Drop for Runtime {
             let _ = client.cancellation.cancel();
         }
         if let Some(active) = self.active.take() {
-            match active.retire(&mut self.state) {
+            let text = self.text.revoke(active.identity.id);
+            match active.retire(&mut self.state, text) {
                 Ok(CleanupResult::Complete) => {}
                 Ok(CleanupResult::Pending { error }) => {
                     eprintln!(
@@ -213,6 +219,7 @@ pub(crate) fn run(
             activation: None,
             observation_recovery: None,
             catalog_fault: None,
+            text: TextHost::new(settings.text_service),
         };
         let (sender, receiver) = mpsc::channel(64);
         Ok((
@@ -269,6 +276,7 @@ pub(crate) fn run(
             break;
         }
         runtime.observe();
+        runtime.poll_text();
         runtime.complete_activation();
         runtime.video();
         for connection in std::mem::take(&mut runtime.failed_clients) {
@@ -277,10 +285,13 @@ pub(crate) fn run(
         if !receiver.is_empty() {
             continue;
         }
-        // SAFETY: the borrowed event is valid while tracker lives; message input wakes network/capture commands.
+        let mut events = vec![runtime.tracker.change_event()];
+        events.extend(runtime.text.event());
+        // SAFETY: tracker and text session retain these borrowed event handles;
+        // this actor cannot drop either while waiting. Messages wake input work.
         let result = unsafe {
             MsgWaitForMultipleObjectsEx(
-                Some(&[runtime.tracker.change_event()]),
+                Some(&events),
                 runtime.wait_timeout(),
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
@@ -297,7 +308,9 @@ pub(crate) fn run(
     for connection in connections {
         runtime.disconnect(connection);
     }
-    InputController::recover_pending().context("final native input cleanup")?;
+    let input_cleanup = InputController::recover_pending().context("final native input cleanup");
+    runtime.finish_text();
+    input_cleanup?;
     Ok(())
 }
 
@@ -498,6 +511,10 @@ impl Runtime {
                 );
                 if let LeaseState::Releasing { attachment } = self.state.snapshot().lease {
                     InputController::recover_pending()?;
+                    ensure!(
+                        matches!(self.text.cleanup(attachment), CleanupResult::Complete),
+                        "remote text cleanup remains pending"
+                    );
                     self.state.confirm_released(attachment)?;
                     self.lease_changed();
                 }
@@ -650,7 +667,8 @@ impl Runtime {
         };
         let attachment = active.identity.id;
         let connection = active.identity.connection_id;
-        let cleanup = active.release(&mut self.state);
+        let text = self.text.revoke(attachment);
+        let cleanup = active.release(&mut self.state, text);
         let state = active.input_snapshot();
         let resume_after_mapping =
             matches!(cleanup, CleanupResult::Complete).then(|| active.stream.last_mapping_id());
@@ -676,11 +694,12 @@ impl Runtime {
             ),
             "attachment is no longer active"
         );
+        let text = self.text.revoke(attachment);
         let result = self
             .active
             .take()
             .expect("attachment checked")
-            .retire(&mut self.state);
+            .retire(&mut self.state, text);
         if self.diagnostics {
             native::trace("attachment_drop_end", Some(attachment));
         }
@@ -737,6 +756,10 @@ impl Runtime {
     }
 
     fn input(&mut self, connection: u64, request: &InputRequest) {
+        if let InputCommand::Text { epoch, command } = &request.command {
+            self.text_input(connection, request, *epoch, command);
+            return;
+        }
         let mut cleanup = None;
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
@@ -756,11 +779,12 @@ impl Runtime {
                 "attachment is not active"
             );
             if matches!(request.command, InputCommand::Release) {
+                let text = self.text.revoke(request.attachment);
                 let outcome = self
                     .active
                     .as_mut()
                     .expect("attachment checked")
-                    .release(&mut self.state);
+                    .release(&mut self.state, text);
                 let complete = matches!(outcome, CleanupResult::Complete);
                 cleanup = Some(outcome);
                 ensure!(complete, "native input cleanup remains pending");
@@ -769,6 +793,13 @@ impl Runtime {
             let resetting = matches!(&request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
                 || matches!(request.command, InputCommand::BeginClick { .. });
             if resetting {
+                // A new keyboard epoch invalidates the old text lease. Release
+                // native keys now, then retry reset after the asynchronous text
+                // cleanup event; never grant control to a stale composition.
+                if self.text.generation(request.attachment).is_some() {
+                    self.release_view();
+                    anyhow::bail!("remote text cleanup remains pending before keyboard reset");
+                }
                 self.state.claim_control(connection, request.attachment)?;
             } else {
                 self.state.require_control(connection, request.attachment)?;
@@ -832,7 +863,7 @@ impl Runtime {
                         .wheel(*epoch, &snapshot, point, *delta, *horizontal)?;
                     Ok(None)
                 }
-                InputCommand::Release => unreachable!(),
+                InputCommand::Release | InputCommand::Text { .. } => unreachable!(),
             }
         })();
         let active = self.active.as_mut().filter(|a| {
@@ -840,7 +871,8 @@ impl Runtime {
         });
         let state = active.map(|active| {
             if result.is_err() && cleanup.is_none() && !active.input.keyboard_state().synchronized {
-                cleanup = Some(active.release(&mut self.state));
+                let text = self.text.revoke(request.attachment);
+                cleanup = Some(active.release(&mut self.state, text));
             }
             active.input_snapshot()
         });
@@ -916,6 +948,7 @@ impl Runtime {
                 }
             }
             self.refresh_family()?;
+            self.observe_text();
             self.observed = revision;
             if self.observation_recovery.is_some()
                 && let Some(active) = &mut self.active

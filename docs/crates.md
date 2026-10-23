@@ -1,6 +1,6 @@
 # 可复用 crates
 
-正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；捕获和视频共同依赖图形设备与图像模型；其他包保持独立。当前没有执行 crates.io 发布。
+正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；Windows 文本复用文本事务模型和控制库的强窗口身份；捕获和视频共同依赖图形设备与图像模型。当前没有执行 crates.io 发布。
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |
@@ -8,6 +8,8 @@
 | `anyremote-windows-video` | H.264 编解码、GPU/显式软件路径、帧时间与序列、流换代、关键帧恢复、取消/期限、独立 alpha | 网络序列化/可靠性、码率自适应、帧调度、窗口身份绑定、显示与音画同步 |
 | `anyremote-windows-capture` | HWND / HMONITOR 的事件驱动 WGC、自有 GPU 帧、显式 CPU 读回、帧率配置及源关闭状态 | 窗口家族、DPI、会话、编码、显示、权限、UAC 路由及系统调用的进程隔离 |
 | `anyremote-input` | 原始键盘消息解析、发送/接收批次与 epoch、部分注入计数、键盘/鼠标所有权和失败释放保留 | 有序传输、连接身份、OS 注入、坐标映射、权限及 IME |
+| `anyremote-text` | UTF-16 上下文、组词与一次性提交模型、严格事务序号、类型化失败及正文脱敏诊断 | 网络授权、原生编辑、客户端输入法与候选界面 |
+| `anyremote-windows-text` | 强窗口身份下的异步 TSF 会话、上下文通知、组词与提交、显式撤销和清理结果 | TIP 安装、APP 授权、控制租约、协议与客户端输入法接入 |
 | `anyremote-windows-control` | 强窗口生命周期、事件观测与桌面发现事实、物理几何与版本、显式窗口 scope 内的串行键鼠控制、联合 reset 与失败清理保留 | APP 家族归属/授权策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
 | `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-windows-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
@@ -31,7 +33,7 @@ host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，�
 
 每个包有独立 metadata、MIT 文件、README、变更记录、rustdoc 和示例。公共条目缺文档会导致编译失败。当前版本为 0.1.0，尚未承诺稳定 API；后续不兼容修改提升 0.x minor，兼容修复提升 patch。发布前单独检查包名、版本和 crates.io 状态。
 
-窗口、图形、视频、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
+窗口、图形、视频、原生文本、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 和 text 模型无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
 
 库不启动全局 runtime、不引入轮询计时器、不擅自启动提权助手、不改变设备默认设置。阻塞 API 明确标注，回调不承担未界定的后台队列。源关闭、设备变化、取消、输入同步失败与系统错误可由调用方区分；系统错误保留原始 HRESULT 和错误链。
 
@@ -60,13 +62,16 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 | 模块 | 后续适合的拆分 | 本批未直接打包的原因 |
 | --- | --- | --- |
 | 音频编码与呈现 | Opus 适配、音频播放，按时钟/缓冲状态划分 | D3D11 图像/转换和 H.264 已抽取；视频窗口、交换链与 APP/桌面合成仍在应用层 |
-| TSF 输入法 | 通用上下文/事务模型、Windows TIP 与安装宿主分开 | COM 注册、DLL 生命周期、跨权限 broker 和客户端事务仍混在实验 crate 中 |
+| TSF 输入法后续 | 管理员 APP 的固定目标 broker 与客户端适配分别接入 | 普通权限远端已拆为 text 模型、Windows 适配和独立 TIP 部署；本机输入法及跨权限入口留待对应阶段 |
 | 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 驱动、签名和安装器不是普通应用层 rlib，仍有已记录的 RDP 接管限制 |
 | 更广泛的 APP/桌面归属 | 基于公开 discovery token 扩展应用层策略 | 当前 host 已实现显式 root/进程授权的同进程窗口家族；跨进程 APP、完整桌面及启动器策略不固定到基础包 |
 | QUIC | 复用 Quinn，应用层只抽象所需通道语义 | 预研同步适配器自带全局 runtime、固定 ALPN、证书名和每 APP 连接约定，不直接作为公共 API |
 | 文件/剪贴板与协议 | 消息模型、文件接收状态机和 Windows 剪贴板适配分开 | 预研代码含固定实验限额、同步应答和磁盘 staging 策略，需要结合正式数据通道设计 |
 
 这些是后续抽取边界，不是已实现的占位 crate。预研仍可运行和查阅，未把它的旧协议作为正式版兼容负担。基础库应被独立示例或应用实际调用后，再按依赖顺序继续拆分。
+
+远端文本的接口、控制租约与异步清理边界见 [Windows 远端文本](remote-text.md)。
+该文档也记录 2026-10-23 的原生文本、安装清理与控制回归验收，以及尚未覆盖的范围。
 
 host 当前以一个 attachment 合成 root 与关联弹层，再交给现有视频库编码；每帧携带按 z-order 排列的 surface 身份与几何，合成没有 CPU 读回。应用限额为目录 256 个窗口、family 64 个输入目标、16 个可见 surface、64 条只含元数据的历史映射；画布每轴最多 16384 像素、BGRA 最多 256 MiB。它们属于 host/内部协议，不是公共图形库的能力限额。
 
@@ -79,7 +84,7 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
-cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --locked
+cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --locked
 ```
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。

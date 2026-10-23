@@ -1,0 +1,2496 @@
+//! Apartment-thread TSF service. Network waits never run on an APP's UI thread.
+use crate::{
+    CLSID, PROFILE,
+    bridge::message,
+    fault::{classify, classify_any, error as domain, model as model_error},
+    ipc::{Command, Mapping, wide},
+};
+use anyremote_text::*;
+use std::{
+    cell::{Cell, RefCell},
+    mem::ManuallyDrop,
+    rc::{Rc, Weak},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
+        UI::{
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            TextServices::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, implement},
+};
+type WinResult<T> = windows::core::Result<T>;
+static OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static LOCKS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct Count;
+impl Count {
+    pub(crate) fn new() -> Self {
+        OBJECTS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for Count {
+    fn drop(&mut self) {
+        OBJECTS.fetch_sub(1, Ordering::Release);
+    }
+}
+thread_local! {static ACTIVE:RefCell<Option<Weak<State>>>=const{RefCell::new(None)};static OWNER:RefCell<Option<Owner>>=const{RefCell::new(None)};}
+thread_local! { static RETIRED: RefCell<Option<(u32,[u64;2])>> = const { RefCell::new(None) }; }
+thread_local! { static EPOCH: Cell<u64> = const { Cell::new(0) }; }
+thread_local! { static ATTACHING: Rc<Cell<bool>> = Rc::default(); }
+// A profile API can pump the apartment. Keep the transition owned independently
+// of OWNER so no RefCell borrow crosses COM, including COM Release.
+struct Transition(Rc<Cell<bool>>);
+impl Transition {
+    fn enter(flag: Rc<Cell<bool>>) -> WinResult<Self> {
+        if flag.replace(true) {
+            return Err(domain(
+                FailureKind::CleanupPending,
+                "text profile transition in progress",
+            ));
+        }
+        Ok(Self(flag))
+    }
+}
+impl Drop for Transition {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+fn next_epoch() -> u64 {
+    EPOCH.with(|epoch| {
+        let next = epoch
+            .get()
+            .checked_add(1)
+            .expect("TSF context epoch exhausted");
+        epoch.set(next);
+        next
+    })
+}
+const SUBCLASS: usize = 0x4152494d;
+const CLEANUP_WAKE: u32 = WM_APP + 83;
+struct Owner {
+    pid: u32,
+    root: HWND,
+    lease: [u64; 2],
+    marker: Vec<u16>,
+    marker_value: u64,
+    state: Option<Rc<State>>,
+    transition: Rc<Cell<bool>>,
+    profile_touched: bool,
+    cleanup: Option<Rc<DetachWork>>,
+    previous: TF_INPUTPROCESSORPROFILE,
+    notice: HANDLE,
+    process: HANDLE,
+    gone: HANDLE,
+    stop: HANDLE,
+    worker: Option<std::thread::JoinHandle<()>>,
+    dispatcher: CleanupWindow,
+    _count: Count,
+}
+// This lease-owned window survives destruction of the application root. It
+// dispatches cleanup after TSF returns the edit lock, without a timer or thread
+// message that the application's own message pump could silently discard.
+struct CleanupWindow {
+    hwnd: HWND,
+    class: Vec<u16>,
+    instance: HINSTANCE,
+}
+impl CleanupWindow {
+    fn new(lease: [u64; 2]) -> WinResult<Self> {
+        // SAFETY: all USER objects are created and destroyed on this target UI
+        // thread; the unique class and its procedure outlive the window.
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = wide(&format!(
+                "AnyRemote.Text.Cleanup.{:016x}{:016x}",
+                lease[0], lease[1]
+            ));
+            let definition = WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: PCWSTR(class.as_ptr()),
+                lpfnWndProc: Some(cleanup_procedure),
+                ..Default::default()
+            };
+            if RegisterClassW(&definition) == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            let mut owned = Self {
+                hwnd: HWND::default(),
+                class,
+                instance,
+            };
+            owned.hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                PCWSTR(owned.class.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(instance),
+                None,
+            )?;
+            Ok(owned)
+        }
+    }
+}
+impl Drop for CleanupWindow {
+    fn drop(&mut self) {
+        // SAFETY: uniquely owned UI-thread objects; no borrowed class name or
+        // callback survives this destruction and class unregister.
+        unsafe {
+            if !self.hwnd.0.is_null() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            let _ = UnregisterClassW(PCWSTR(self.class.as_ptr()), Some(self.instance));
+        }
+    }
+}
+unsafe extern "system" fn cleanup_procedure(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    // Restoring can retire OWNER, including its module count, while this
+    // procedure is still on the stack. Keep the DLL live through our return.
+    let _count = Count::new();
+    if msg == owner_message() || msg == CLEANUP_WAKE {
+        let owned = OWNER.with(|owner| {
+            owner
+                .borrow()
+                .as_ref()
+                .is_some_and(|owner| owner.dispatcher.hwnd == hwnd)
+        });
+        if owned {
+            if msg == CLEANUP_WAKE {
+                drive_detach();
+            } else {
+                let _ = detach_owner(None);
+            }
+        }
+        return LRESULT(0);
+    }
+    // SAFETY: preserve standard handling of this live message-only window.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum DetachStage {
+    #[default]
+    Queued,
+    Editing,
+    RestoreQueued,
+    Restoring,
+    Done,
+}
+#[derive(Default)]
+struct DetachWork {
+    waiters: RefCell<Vec<Mapping>>,
+    stage: Cell<DetachStage>,
+}
+impl DetachWork {
+    fn add(&self, mapping: Option<Mapping>) -> WinResult<()> {
+        if let Some(mapping) = mapping {
+            let mut waiters = self.waiters.borrow_mut();
+            if waiters.len() >= 16 {
+                return Err(domain(FailureKind::Busy, "too many native cleanup waiters"));
+            }
+            waiters.push(mapping);
+        }
+        Ok(())
+    }
+    fn complete(&self, reply: &Reply) {
+        if self.stage.replace(DetachStage::Done) == DetachStage::Done {
+            return;
+        }
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        for mapping in waiters {
+            let _ = mapping.write(reply);
+        }
+    }
+}
+fn owner_message() -> u32 {
+    // SAFETY: The static UTF-16 namespace is NUL terminated and lives for the call.
+    unsafe { RegisterWindowMessageW(windows::core::w!("AnyRemote.Text.OwnerGone.v1")) }
+}
+unsafe extern "system" fn owner_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: Windows invokes this subclass with its live HWND and original message arguments.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = detach_owner(None);
+        } else if msg == owner_message() {
+            let dead = OWNER.with(|o| {
+                o.borrow().as_ref().is_some_and(|o| {
+                    o.root == hwnd
+                        && (WaitForSingleObject(o.process, 0) == WAIT_OBJECT_0
+                            || WaitForSingleObject(o.gone, 0) == WAIT_OBJECT_0)
+                })
+            });
+            if dead {
+                let _ = detach_owner(None);
+            }
+            drive_detach();
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: The owner retains its subclass target and uniquely owns the stop event.
+        unsafe {
+            let _ = RemoveWindowSubclass(self.root, Some(owner_subclass), SUBCLASS);
+            let _ = SetEvent(self.stop);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        // SAFETY: The watcher has exited, so these uniquely owned event/process handles have no remaining users.
+        unsafe {
+            let _ = CloseHandle(self.notice);
+            let _ = CloseHandle(self.process);
+            let _ = CloseHandle(self.gone);
+            let _ = CloseHandle(self.stop);
+        }
+    }
+}
+struct ActiveComposition {
+    context: ITfContext,
+    dirty: Cell<bool>,
+    object: ITfComposition,
+    original: Vec<u16>,
+    expected: RefCell<Vec<u16>>,
+    style: TF_SELECTIONSTYLE,
+}
+struct State {
+    manager: ITfThreadMgr,
+    client: u32,
+    context: RefCell<Option<Rc<ITfContext>>>,
+    epoch: Cell<u64>,
+    revision: Cell<u64>,
+    transaction: Rc<RefCell<Transactions>>,
+    native_focus: Cell<HWND>,
+    unicode_up: Cell<Option<u16>>,
+    mutated: Cell<bool>,
+    poisoned: Cell<bool>,
+    composition: RefCell<Option<Rc<ActiveComposition>>>,
+    manager_cookie: Cell<u32>,
+    context_cookies: RefCell<Vec<u32>>,
+    alive: Cell<bool>,
+    editing: Cell<bool>,
+    edit_depth: Cell<usize>,
+}
+struct EditCall<'a>(&'a State);
+impl Drop for EditCall<'_> {
+    fn drop(&mut self) {
+        self.0.edit_depth.set(self.0.edit_depth.get() - 1);
+        if self.0.edit_depth.get() == 0 {
+            let pending = OWNER.with(|owner| {
+                owner.borrow().as_ref().is_some_and(|owner| {
+                    owner.cleanup.as_ref().is_some_and(|work| {
+                        matches!(
+                            work.stage.get(),
+                            DetachStage::Queued | DetachStage::RestoreQueued
+                        )
+                    })
+                })
+            });
+            if pending {
+                wake_cleanup();
+            }
+        }
+    }
+}
+fn notify() {
+    OWNER.with(|o| {
+        if let Some(o) = o.borrow().as_ref() {
+            // SAFETY: OWNER retains the notification event on this UI thread.
+            unsafe {
+                let _ = SetEvent(o.notice);
+            }
+        }
+    });
+}
+fn failure(s: impl Into<String>) -> windows::core::Error {
+    windows::core::Error::new(E_FAIL, s.into())
+}
+fn active() -> WinResult<Rc<State>> {
+    ACTIVE
+        .with(|s| s.borrow().as_ref().and_then(Weak::upgrade))
+        .filter(|state| state.alive.get())
+        .ok_or_else(|| domain(FailureKind::Unavailable, "input proxy is not active"))
+}
+fn owner_valid(lease: [u64; 2], editing: bool) -> bool {
+    owner_matches(lease, editing, false)
+}
+fn owner_matches(lease: [u64; 2], editing: bool, transitioning: bool) -> bool {
+    OWNER.with(|owner| {
+        owner.borrow().as_ref().is_some_and(|owner| {
+            if owner.lease != lease || (!transitioning && owner.transition.get()) {
+                return false;
+            }
+            // Cleanup may run after revocation but must still belong to this lease.
+            if !editing {
+                return true;
+            }
+            if owner
+                .state
+                .as_ref()
+                .is_some_and(|state| state.poisoned.get())
+            {
+                return false;
+            }
+            // SAFETY: all handles are retained by the owner on this UI thread;
+            // GetPropW reads the identity marker and does not call application code.
+            unsafe {
+                WaitForSingleObject(owner.process, 0) == WAIT_TIMEOUT
+                    && WaitForSingleObject(owner.gone, 0) == WAIT_TIMEOUT
+                    && GetPropW(owner.root, PCWSTR(owner.marker.as_ptr())).0 as u64
+                        == owner.marker_value
+                    && (GetFocus() == owner.root || IsChild(owner.root, GetFocus()).as_bool())
+                    && GetAncestor(GetForegroundWindow(), GA_ROOT) == owner.root
+            }
+        })
+    })
+}
+fn focused(manager: &ITfThreadMgr) -> WinResult<Option<ITfContext>> {
+    // SAFETY: Thread-manager vtable outputs point to initialized, correctly typed local Option storage.
+    unsafe {
+        let mut doc: Option<ITfDocumentMgr> = None;
+        (manager.vtable().GetFocus)(
+            manager.as_raw(),
+            (&mut doc as *mut Option<ITfDocumentMgr>).cast(),
+        )
+        .ok()?;
+        let Some(doc) = doc else { return Ok(None) };
+        let mut ctx: Option<ITfContext> = None;
+        (doc.vtable().GetTop)(doc.as_raw(), (&mut ctx as *mut Option<ITfContext>).cast()).ok()?;
+        Ok(ctx)
+    }
+}
+impl State {
+    fn bind(self: &Rc<Self>) -> WinResult<Option<ITfContext>> {
+        let next = focused(&self.manager)?;
+        // SAFETY: focus is queried on the service's UI thread.
+        let native_focus = unsafe { GetFocus() };
+        let equal = self.native_focus.replace(native_focus) == native_focus
+            && self
+                .context
+                .borrow()
+                .as_ref()
+                .map(|context| context.as_raw())
+                == next.as_ref().map(Interface::as_raw);
+        if !equal {
+            self.unbind();
+            self.epoch.set(next_epoch());
+            self.revision.set(0);
+            let next_owned = next.clone().map(Rc::new);
+            let old = self.context.replace(next_owned);
+            drop(old);
+            if let Some(ctx) = &next {
+                // SAFETY: The context and sink are apartment-local COM objects; sink cookies are retained for unadvise.
+                unsafe {
+                    let source: ITfSource = ctx.cast()?;
+                    let sink: IUnknown = ContextSink {
+                        state: Rc::downgrade(self),
+                        _count: Count::new(),
+                    }
+                    .into();
+                    for iid in [ITfTextEditSink::IID, ITfTextLayoutSink::IID] {
+                        if let Ok(cookie) = source.AdviseSink(&iid, &sink) {
+                            self.context_cookies.borrow_mut().push(cookie);
+                        }
+                    }
+                }
+            }
+            notify();
+            if self.composition.borrow().is_some() {
+                let _ = cleanup(self.clone(), false, None);
+            }
+        }
+        Ok(next)
+    }
+    fn unbind(&self) {
+        let old = self.context.borrow_mut().take();
+        let cookies = std::mem::take(&mut *self.context_cookies.borrow_mut());
+        if let Some(ctx) = old {
+            // SAFETY: These are the exact cookies returned by this context source; interfaces stay on their UI thread.
+            unsafe {
+                if let Ok(source) = ctx.cast::<ITfSource>() {
+                    for cookie in cookies {
+                        let _ = source.UnadviseSink(cookie);
+                    }
+                }
+            }
+        }
+    }
+    fn deactivate(&self) {
+        self.alive.set(false);
+        self.unbind();
+        // SAFETY: The source and cookie belong to this service activation on its owning apartment.
+        unsafe {
+            if let Ok(source) = self.manager.cast::<ITfSource>() {
+                let _ = source.UnadviseSink(self.manager_cookie.get());
+            }
+        }
+        // Keep the native range and transaction floor until a granted cleanup
+        // or the specific composition termination callback confirms release.
+        // OWNER retains this State even after the TIP object is deactivated.
+        notify();
+    }
+    fn base(&self) -> Context {
+        Context {
+            epoch: self.epoch.get(),
+            revision: self.revision.get(),
+            composition: self.transaction.borrow().active().map(|v| v.0),
+            terminal: self.transaction.borrow().terminal().cloned(),
+            ..Default::default()
+        }
+    }
+}
+#[implement(ITfTextInputProcessorEx, ITfDisplayAttributeProvider)]
+struct Tip {
+    state: RefCell<Option<Rc<State>>>,
+    _count: Count,
+}
+impl ITfTextInputProcessor_Impl for Tip_Impl {
+    fn Activate(&self, manager: Ref<ITfThreadMgr>, client: u32) -> WinResult<()> {
+        if OWNER.with(|owner| {
+            owner
+                .borrow()
+                .as_ref()
+                .and_then(|owner| owner.state.as_ref())
+                .is_some_and(|state| {
+                    state.composition.borrow().is_some()
+                        || state.unicode_up.get().is_some()
+                        || state.poisoned.get()
+                })
+        }) {
+            return Err(domain(
+                FailureKind::CleanupPending,
+                "previous native text ownership is unresolved",
+            ));
+        }
+        let manager = manager.as_ref().ok_or(E_POINTER)?.clone();
+        let state = Rc::new(State {
+            manager,
+            client,
+            context: RefCell::new(None),
+            epoch: Cell::new(next_epoch()),
+            revision: Cell::new(0),
+            transaction: OWNER
+                .with(|owner| {
+                    owner.borrow().as_ref().and_then(|owner| {
+                        owner.state.as_ref().map(|state| state.transaction.clone())
+                    })
+                })
+                .unwrap_or_default(),
+            native_focus: Cell::new(HWND::default()),
+            unicode_up: Cell::new(None),
+            mutated: Cell::new(false),
+            poisoned: Cell::new(false),
+            composition: RefCell::new(None),
+            manager_cookie: Cell::new(0),
+            context_cookies: RefCell::new(Vec::new()),
+            alive: Cell::new(true),
+            editing: Cell::new(false),
+            edit_depth: Cell::new(0),
+        });
+        // SAFETY: The apartment-local thread manager owns this event sink until its cookie is unadvised.
+        unsafe {
+            let sink: IUnknown = ManagerSink {
+                state: Rc::downgrade(&state),
+                _count: Count::new(),
+            }
+            .into();
+            let source: ITfSource = state.manager.cast()?;
+            state
+                .manager_cookie
+                .set(source.AdviseSink(&ITfThreadMgrEventSink::IID, &sink)?);
+        }
+        ACTIVE.with(|a| *a.borrow_mut() = Some(Rc::downgrade(&state)));
+        let old = self.state.replace(Some(state.clone()));
+        drop(old);
+        let old = OWNER.with(|owner| {
+            owner
+                .borrow_mut()
+                .as_mut()
+                .and_then(|owner| owner.state.replace(state.clone()))
+        });
+        drop(old);
+        state.bind()?;
+        Ok(())
+    }
+    fn Deactivate(&self) -> WinResult<()> {
+        let state = self.state.borrow_mut().take();
+        if let Some(state) = state {
+            ACTIVE.with(|active| {
+                let mut active = active.borrow_mut();
+                if active
+                    .as_ref()
+                    .is_some_and(|active| active.ptr_eq(&Rc::downgrade(&state)))
+                {
+                    active.take();
+                }
+            });
+            state.deactivate();
+        }
+        Ok(())
+    }
+}
+impl ITfTextInputProcessorEx_Impl for Tip_Impl {
+    fn ActivateEx(&self, m: Ref<ITfThreadMgr>, id: u32, _flags: u32) -> WinResult<()> {
+        self.Activate(m, id)
+    }
+}
+#[implement(ITfThreadMgrEventSink)]
+struct ManagerSink {
+    state: Weak<State>,
+    _count: Count,
+}
+impl ManagerSink {
+    fn changed(&self) {
+        if let Some(s) = self.state.upgrade() {
+            let _ = s.bind();
+        }
+    }
+}
+impl ITfThreadMgrEventSink_Impl for ManagerSink_Impl {
+    fn OnInitDocumentMgr(&self, _d: Ref<ITfDocumentMgr>) -> WinResult<()> {
+        Ok(())
+    }
+    fn OnUninitDocumentMgr(&self, _d: Ref<ITfDocumentMgr>) -> WinResult<()> {
+        self.changed();
+        Ok(())
+    }
+    fn OnSetFocus(&self, _a: Ref<ITfDocumentMgr>, _b: Ref<ITfDocumentMgr>) -> WinResult<()> {
+        self.changed();
+        Ok(())
+    }
+    fn OnPushContext(&self, _c: Ref<ITfContext>) -> WinResult<()> {
+        self.changed();
+        Ok(())
+    }
+    fn OnPopContext(&self, _c: Ref<ITfContext>) -> WinResult<()> {
+        self.changed();
+        Ok(())
+    }
+}
+#[implement(ITfTextEditSink, ITfTextLayoutSink)]
+struct ContextSink {
+    state: Weak<State>,
+    _count: Count,
+}
+impl ITfTextEditSink_Impl for ContextSink_Impl {
+    fn OnEndEdit(
+        &self,
+        _ctx: Ref<ITfContext>,
+        _cookie: u32,
+        record: Ref<ITfEditRecord>,
+    ) -> WinResult<()> {
+        if let Some(s) = self.state.upgrade() {
+            // SAFETY: TSF supplies a live edit record in the current UI apartment; output arrays have valid capacity.
+            unsafe {
+                let Some(record) = record.as_ref() else {
+                    return Ok(());
+                };
+                let selection = record.GetSelectionStatus()?.as_bool();
+                let ranges = record.GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, &[])?;
+                let mut changed = [None];
+                let mut fetched = 0;
+                let _ = ranges.Next(&mut changed, &mut fetched);
+                let own = s.editing.replace(false);
+                if fetched > 0
+                    && !own
+                    && let Some(c) = s.composition.borrow().as_ref()
+                {
+                    c.dirty.set(true);
+                }
+                if selection || fetched > 0 {
+                    s.revision.set(s.revision.get().wrapping_add(1));
+                    notify();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl ITfTextLayoutSink_Impl for ContextSink_Impl {
+    fn OnLayoutChange(
+        &self,
+        _c: Ref<ITfContext>,
+        _code: TfLayoutCode,
+        _v: Ref<ITfContextView>,
+    ) -> WinResult<()> {
+        notify();
+        Ok(())
+    }
+}
+#[implement(ITfCompositionSink)]
+struct CompositionSink {
+    state: Weak<State>,
+    _count: Count,
+}
+impl ITfCompositionSink_Impl for CompositionSink_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _cookie: u32,
+        composition: Ref<ITfComposition>,
+    ) -> WinResult<()> {
+        if let Some(s) = self.state.upgrade() {
+            let owned = s.composition.borrow().clone();
+            let matches = owned
+                .as_ref()
+                .zip(composition.as_ref())
+                .is_some_and(|(owned, ended)| {
+                    match (owned.object.cast::<IUnknown>(), ended.cast::<IUnknown>()) {
+                        (Ok(owned), Ok(ended)) => owned == ended,
+                        _ => false,
+                    }
+                });
+            if !matches {
+                return Ok(());
+            }
+            if let Some(owned) = owned {
+                retire_composition(&s, &owned, "app_ended")?;
+            }
+            notify();
+        }
+        Ok(())
+    }
+}
+fn retire_composition(
+    state: &State,
+    expected: &Rc<ActiveComposition>,
+    reason: &str,
+) -> WinResult<()> {
+    let retired = {
+        let mut current = state.composition.borrow_mut();
+        match current.as_ref() {
+            Some(current) if !Rc::ptr_eq(current, expected) => {
+                return Err(domain(
+                    FailureKind::StaleComposition,
+                    "composition changed during native callback",
+                ));
+            }
+            Some(_) => current.take(),
+            None => None,
+        }
+    };
+    if retired.is_some() {
+        state
+            .transaction
+            .borrow_mut()
+            .end(reason)
+            .map_err(model_error)?;
+    }
+    // Release may run application code; the ownership and transaction update
+    // must both be committed before releasing the final native reference.
+    drop(retired);
+    Ok(())
+}
+unsafe fn selection(ctx: &ITfContext, cookie: u32) -> WinResult<(ITfRange, TF_SELECTIONSTYLE)> {
+    // SAFETY: The caller holds a granted TSF cookie; the selection output has one initialized slot.
+    unsafe {
+        let mut sel = [TF_SELECTION::default()];
+        let mut fetched = 0;
+        let r = ctx.GetSelection(cookie, TF_DEFAULT_SELECTION, &mut sel, &mut fetched);
+        let range = ManuallyDrop::take(&mut sel[0].range);
+        r?;
+        Ok((
+            range
+                .filter(|_| fetched == 1)
+                .ok_or_else(|| failure("no editable selection"))?,
+            sel[0].style,
+        ))
+    }
+}
+unsafe fn read_text(range: &ITfRange, cookie: u32) -> WinResult<Vec<u16>> {
+    // SAFETY: The caller holds the range edit cookie; text is copied into a bounded owned UTF-16 buffer.
+    unsafe {
+        let mut text = vec![0; MAX_TEXT + 1];
+        let mut len = 0;
+        range.GetText(cookie, 0, &mut text, &mut len)?;
+        if len as usize > MAX_TEXT {
+            return Err(failure("selection exceeds IME transaction limit"));
+        }
+        text.truncate(len as usize);
+        validate_text(&text).map_err(model_error)?;
+        Ok(text)
+    }
+}
+unsafe fn set_selection(
+    ctx: &ITfContext,
+    range: &ITfRange,
+    cookie: u32,
+    style: TF_SELECTIONSTYLE,
+) -> WinResult<()> {
+    // SAFETY: The caller holds the write cookie; the range clone and selection style remain live through SetSelection.
+    unsafe {
+        let mut selected = [TF_SELECTION {
+            range: ManuallyDrop::new(Some(range.clone())),
+            style,
+        }];
+        let result = ctx.SetSelection(cookie, &selected);
+        drop(ManuallyDrop::take(&mut selected[0].range));
+        result
+    }
+}
+unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Context> {
+    // SAFETY: The granted cookie authorizes these apartment-local context/range reads; native outputs are owned locals.
+    unsafe {
+        let mut c = state.base();
+        let status = ctx.GetStatus()?;
+        c.read_only = status.dwDynamicFlags & TS_SD_READONLY != 0;
+        c.transitory = status.dwStaticFlags & TF_SS_TRANSITORY != 0;
+        let (range, style) = selection(ctx, cookie)?;
+        let view = ctx.GetActiveView()?;
+        let hwnd = view.GetWnd()?;
+        c.hwnd = hwnd.0 as u64;
+        let focus = GetFocus();
+        let control = native_control(focus);
+        c.sensitive = control.sensitive;
+        c.read_only |= control.read_only;
+        // Input scope is optional. Never serialize surrounding text for a protected control.
+        if let Ok(prop) = ctx.GetAppProperty(&GUID_PROP_INPUTSCOPE)
+            && let Ok(mut value) = prop.GetValue(cookie, &range)
+        {
+            use windows::Win32::System::Variant::*;
+            if value.Anonymous.Anonymous.vt == VT_UNKNOWN
+                && let Some(unknown) = value.Anonymous.Anonymous.Anonymous.punkVal.as_ref()
+                && let Ok(scope) = unknown.cast::<ITfInputScope>()
+            {
+                let mut scopes = std::ptr::null_mut();
+                let mut count = 0;
+                if scope.GetInputScopes(&mut scopes, &mut count).is_ok() && !scopes.is_null() {
+                    if count <= 128 {
+                        c.input_scopes = std::slice::from_raw_parts(scopes, count as usize)
+                            .iter()
+                            .map(|s| s.0)
+                            .collect();
+                        c.sensitive |= c
+                            .input_scopes
+                            .iter()
+                            .any(|s| matches!(*s, 31 | 61 | 63..=66));
+                    }
+                    CoTaskMemFree(Some(scopes.cast()));
+                }
+            }
+            let _ = VariantClear(&mut value);
+        }
+        let allowed = OWNER.with(|o| {
+            o.borrow().as_ref().is_some_and(|o| {
+                let root = GetAncestor(hwnd, GA_ROOT);
+                root == o.root
+            })
+        });
+        let lease = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| owner.lease));
+        let allowed = allowed && lease.is_some_and(|lease| owner_valid(lease, true));
+        c.can_insert = allowed && !c.read_only && !c.sensitive;
+        c.supported = allowed && !c.read_only && !c.sensitive && !control.legacy;
+        c.detail = if c.sensitive {
+            "protected input"
+        } else if c.read_only {
+            "read-only context"
+        } else if !allowed {
+            "focus is outside the remote application"
+        } else if control.legacy {
+            "legacy control: committed Unicode insertion only"
+        } else {
+            "TSF native composition"
+        }
+        .into();
+        if !c.sensitive {
+            if let Ok(acp) = range.cast::<ITfRangeACP>() {
+                let mut start = 0;
+                let mut len = 0;
+                if acp.GetExtent(&mut start, &mut len).is_ok() {
+                    c.selection = Some([start, len]);
+                }
+            }
+            let caret = range.Clone()?;
+            caret.Collapse(
+                cookie,
+                if style.ase == TF_AE_START {
+                    TF_ANCHOR_START
+                } else {
+                    TF_ANCHOR_END
+                },
+            )?;
+            let mut rect = RECT::default();
+            let mut clipped = windows::core::BOOL(0);
+            if view
+                .GetTextExt(cookie, &caret, &mut rect, &mut clipped)
+                .is_ok()
+            {
+                c.caret = Some([rect.left, rect.top, rect.right, rect.bottom]);
+                c.clipped = clipped.as_bool();
+            }
+        }
+        let has_composition = state.composition.borrow().is_some();
+        if c.supported && !has_composition && !range.IsEmpty(cookie)?.as_bool() {
+            // TSF can replace text but cannot round-trip arbitrary APP formatting.
+            // Preserve a selected rich range until the client commits via the APP's
+            // normal text-input path. Native composition remains safe at a caret.
+            c.supported = false;
+            c.detail = "selected text: committed insertion preserves document formatting".into();
+        }
+        if c.supported {
+            // These reads stay within this granted edit session. The client answers
+            // synchronous IME queries from the delivered cache, never from the network.
+            c.surrounding = surrounding(state, &range, cookie).ok();
+        }
+        Ok(c)
+    }
+}
+unsafe fn extent(range: &ITfRange) -> WinResult<[i32; 2]> {
+    // SAFETY: The range remains live while the ACP interface writes bounded extent outputs.
+    unsafe {
+        let acp: ITfRangeACP = range.cast()?;
+        let mut start = 0;
+        let mut length = 0;
+        acp.GetExtent(&mut start, &mut length)?;
+        Ok([start, length])
+    }
+}
+unsafe fn surrounding(state: &State, selection: &ITfRange, cookie: u32) -> WinResult<Surrounding> {
+    // SAFETY: The caller owns the read/edit cookie; cloned ranges and bounded text buffers remain in this apartment.
+    unsafe {
+        let [selected, length] = extent(selection)?;
+        if length < 0 || length as usize > MAX_TEXT / 2 {
+            return Err(failure("selection too large for context cache"));
+        }
+        let range = selection.Clone()?;
+        let mut shifted = 0;
+        range.ShiftStart(cookie, -1024, &mut shifted, std::ptr::null())?;
+        range.ShiftEnd(cookie, 1024, &mut shifted, std::ptr::null())?;
+        let [mut start, _] = extent(&range)?;
+        let mut text = vec![0u16; MAX_TEXT];
+        let mut count = 0;
+        range.GetText(cookie, 0, &mut text, &mut count)?;
+        text.truncate(count as usize);
+        if text.first().is_some_and(|v| (0xdc00..=0xdfff).contains(v)) {
+            text.remove(0);
+            start += 1;
+        }
+        if text.last().is_some_and(|v| (0xd800..=0xdbff).contains(v)) {
+            text.pop();
+        }
+        let active = state.composition.borrow().clone();
+        let composition = active
+            .and_then(|active| active.object.GetRange().ok())
+            .and_then(|r| extent(&r).ok())
+            .map(|[s, n]| [(s - start) as u32, n as u32]);
+        let result = Surrounding {
+            text,
+            selection: [(selected - start) as u32, length as u32],
+            composition,
+        };
+        result.validate().map_err(model_error)?;
+        Ok(result)
+    }
+}
+unsafe fn apply(state: &Rc<State>, ctx: &ITfContext, cookie: u32, op: &Operation) -> WinResult<()> {
+    // SAFETY: The granted write cookie, apartment-local state and validated operation bound every range mutation.
+    unsafe {
+        op.validate().map_err(model_error)?;
+        let context = describe(state, ctx, cookie)?;
+        if matches!(op, Operation::Snapshot) {
+            return Ok(());
+        }
+        if context.sensitive {
+            return Err(domain(FailureKind::Sensitive, context.detail));
+        }
+        if context.read_only {
+            return Err(domain(FailureKind::ReadOnly, context.detail));
+        }
+        if !context.can_insert && matches!(op, Operation::Insert { .. }) {
+            return Err(domain(
+                FailureKind::FocusLost,
+                "insertion context is not authorized",
+            ));
+        }
+        if !context.supported && !matches!(op, Operation::Insert { .. } | Operation::Abort { .. }) {
+            return Err(domain(FailureKind::Unavailable, context.detail));
+        }
+        match op {
+            Operation::Insert {
+                context: epoch,
+                transaction,
+                text,
+            } => {
+                if *epoch != state.epoch.get() {
+                    return Err(domain(
+                        FailureKind::StaleContext,
+                        "text context changed before insert",
+                    ));
+                }
+                state
+                    .transaction
+                    .borrow()
+                    .check_new(*transaction)
+                    .map_err(model_error)?;
+                let insert: ITfInsertAtSelection = ctx.cast()?;
+                state.mutated.set(true);
+                // Request the returned range (NOQUERY requires a null output,
+                // unlike the generated Rust method's non-null return contract).
+                let range = insert.InsertTextAtSelection(
+                    cookie,
+                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                    &text_store_newlines(text),
+                )?;
+                range.Collapse(cookie, TF_ANCHOR_END)?;
+                set_selection(
+                    ctx,
+                    &range,
+                    cookie,
+                    TF_SELECTIONSTYLE {
+                        ase: TF_AE_END,
+                        fInterimChar: false.into(),
+                    },
+                )?;
+                state
+                    .transaction
+                    .borrow_mut()
+                    .inserted(*transaction)
+                    .map_err(model_error)?;
+            }
+            Operation::Snapshot => {}
+            Operation::Abort { composition } => {
+                if state
+                    .transaction
+                    .borrow()
+                    .active()
+                    .is_some_and(|a| a.0 == *composition)
+                {
+                    cancel(state, ctx, cookie)?;
+                }
+            }
+            Operation::Begin {
+                context: epoch,
+                composition,
+            } => {
+                if *epoch != state.epoch.get() {
+                    return Err(domain(
+                        FailureKind::StaleContext,
+                        "text context changed before composition began",
+                    ));
+                }
+                state
+                    .transaction
+                    .borrow()
+                    .check_new(*composition)
+                    .map_err(model_error)?;
+                let (range, style) = selection(ctx, cookie)?;
+                let original = read_text(&range, cookie)?;
+                let compositions: ITfContextComposition = ctx.cast()?;
+                let sink: ITfCompositionSink = CompositionSink {
+                    state: Rc::downgrade(state),
+                    _count: Count::new(),
+                }
+                .into();
+                state.mutated.set(true);
+                let object = compositions.StartComposition(cookie, &range, &sink)?;
+                state
+                    .transaction
+                    .borrow_mut()
+                    .begin(*composition)
+                    .map_err(model_error)?;
+                let active = Rc::new(ActiveComposition {
+                    context: ctx.clone(),
+                    dirty: Cell::new(false),
+                    object,
+                    expected: RefCell::new(original.clone()),
+                    original,
+                    style,
+                });
+                let old = state.composition.replace(Some(active));
+                drop(old);
+            }
+            Operation::Update {
+                composition,
+                serial,
+                preedit,
+            } => {
+                state
+                    .transaction
+                    .borrow()
+                    .check(*composition, *serial)
+                    .map_err(model_error)?;
+                let active =
+                    state.composition.borrow().clone().ok_or_else(|| {
+                        domain(FailureKind::StaleComposition, "composition ended")
+                    })?;
+                let range = active.object.GetRange()?;
+                let preedit = preedit
+                    .for_document(text_store_newlines(&preedit.text))
+                    .map_err(model_error)?;
+                state.mutated.set(true);
+                range.SetText(cookie, 0, &preedit.text)?;
+                let actual = read_text(&range, cookie)?;
+                *active.expected.borrow_mut() = actual.clone();
+                let preedit = preedit.for_document(actual).map_err(model_error)?;
+                crate::attributes::apply(ctx, &range, cookie, &preedit.attributes)?;
+                let caret = range.Clone()?;
+                caret.Collapse(cookie, TF_ANCHOR_START)?;
+                let mut shifted = 0;
+                caret.ShiftEnd(
+                    cookie,
+                    preedit.cursor as i32,
+                    &mut shifted,
+                    std::ptr::null(),
+                )?;
+                if shifted != preedit.cursor as i32 {
+                    return Err(domain(
+                        FailureKind::OutcomeUnknown,
+                        "APP truncated composition",
+                    ));
+                }
+                caret.Collapse(cookie, TF_ANCHOR_END)?;
+                set_selection(
+                    ctx,
+                    &caret,
+                    cookie,
+                    TF_SELECTIONSTYLE {
+                        ase: TF_AE_END,
+                        fInterimChar: false.into(),
+                    },
+                )?;
+                state
+                    .transaction
+                    .borrow_mut()
+                    .applied(*composition, *serial)
+                    .map_err(model_error)?;
+            }
+            Operation::Commit {
+                composition,
+                serial,
+                text,
+            } => {
+                state
+                    .transaction
+                    .borrow()
+                    .check(*composition, *serial)
+                    .map_err(model_error)?;
+                let active =
+                    state.composition.borrow().clone().ok_or_else(|| {
+                        domain(FailureKind::StaleComposition, "composition ended")
+                    })?;
+                let range = active.object.GetRange()?;
+                state.mutated.set(true);
+                ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?
+                    .Clear(cookie, &range)?;
+                range.SetText(cookie, 0, &text_store_newlines(text))?;
+                let actual = read_text(&range, cookie)?;
+                *active.expected.borrow_mut() = actual;
+                let caret = range.Clone()?;
+                caret.Collapse(cookie, TF_ANCHOR_END)?;
+                set_selection(
+                    ctx,
+                    &caret,
+                    cookie,
+                    TF_SELECTIONSTYLE {
+                        ase: TF_AE_END,
+                        fInterimChar: false.into(),
+                    },
+                )?;
+                active.object.EndComposition(cookie)?;
+                retire_composition(state, &active, "committed")?;
+            }
+            Operation::Cancel {
+                composition,
+                serial,
+            } => {
+                state
+                    .transaction
+                    .borrow()
+                    .check(*composition, *serial)
+                    .map_err(model_error)?;
+                cancel(state, ctx, cookie)?;
+            }
+        }
+        Ok(())
+    }
+}
+unsafe fn cancel(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<()> {
+    // SAFETY: The original composition range is retained and this callback holds its write edit cookie.
+    unsafe {
+        let saved = state.composition.borrow().clone();
+        if let Some(active) = saved {
+            let expected = active.expected.borrow().clone();
+            let range = active.object.GetRange()?;
+            let dirty = active.dirty.get()
+                || !read_text(&range, cookie).is_ok_and(|current| current == expected);
+            state.mutated.set(true);
+            ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?
+                .Clear(cookie, &range)?;
+            if !dirty {
+                range.SetText(cookie, 0, &active.original)?;
+                set_selection(ctx, &range, cookie, active.style)?;
+            }
+            active.object.EndComposition(cookie)?;
+            retire_composition(
+                state,
+                &active,
+                if dirty {
+                    "external_edit_preserved"
+                } else {
+                    "cancelled"
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+fn profile_status(operation: &'static str, status: HRESULT) -> WinResult<()> {
+    if status == S_OK {
+        Ok(())
+    } else {
+        // These two profile APIs document meaningful S_FALSE results. The
+        // generated Result<()> wrappers erase them, so retain the raw code.
+        Err(windows::core::Error::new(
+            status,
+            format!("{operation} did not confirm success ({status:?})"),
+        ))
+    }
+}
+fn active_profile(profiles: &ITfInputProcessorProfileMgr) -> WinResult<TF_INPUTPROCESSORPROFILE> {
+    let mut profile = TF_INPUTPROCESSORPROFILE::default();
+    // SAFETY: this apartment owns the COM interface and the initialized output
+    // remains valid for the raw call; no RefCell borrow crosses COM.
+    let status = unsafe {
+        (profiles.vtable().GetActiveProfile)(
+            profiles.as_raw(),
+            &GUID_TFCAT_TIP_KEYBOARD,
+            &mut profile,
+        )
+    };
+    profile_status("GetActiveProfile", status)?;
+    if !matches!(
+        profile.dwProfileType,
+        TF_PROFILETYPE_INPUTPROCESSOR | TF_PROFILETYPE_KEYBOARDLAYOUT
+    ) {
+        return Err(domain(
+            FailureKind::Unavailable,
+            "active keyboard profile has no restorable type",
+        ));
+    }
+    Ok(profile)
+}
+fn activate_profile(
+    profiles: &ITfInputProcessorProfileMgr,
+    profile: &TF_INPUTPROCESSORPROFILE,
+) -> WinResult<()> {
+    // SAFETY: the saved profile's fields and COM interface remain valid for
+    // this UI-apartment call; flags 0 never enable or alter default profiles.
+    let status = unsafe {
+        (profiles.vtable().ActivateProfile)(
+            profiles.as_raw(),
+            profile.dwProfileType,
+            profile.langid,
+            &profile.clsid,
+            &profile.guidProfile,
+            profile.hkl,
+            0,
+        )
+    };
+    profile_status("ActivateProfile", status)
+}
+fn profile_key(profile: &TF_INPUTPROCESSORPROFILE) -> (u32, u16, GUID, GUID, usize) {
+    (
+        profile.dwProfileType,
+        profile.langid,
+        profile.clsid,
+        profile.guidProfile,
+        profile.hkl.0 as usize,
+    )
+}
+fn confirm_profile(
+    expected: &TF_INPUTPROCESSORPROFILE,
+    actual: &TF_INPUTPROCESSORPROFILE,
+) -> WinResult<()> {
+    if profile_key(expected) == profile_key(actual) {
+        Ok(())
+    } else {
+        Err(domain(
+            FailureKind::CleanupPending,
+            format!(
+                "keyboard profile restoration mismatch: expected {:?}, observed {:?}",
+                profile_key(expected),
+                profile_key(actual)
+            ),
+        ))
+    }
+}
+fn restore() -> WinResult<()> {
+    let owner = OWNER.with(|owner| {
+        owner.borrow().as_ref().map(|owner| {
+            (
+                owner.lease,
+                owner.previous,
+                owner.transition.clone(),
+                owner.profile_touched,
+            )
+        })
+    });
+    let Some((lease, previous, transition, profile_touched)) = owner else {
+        return Ok(());
+    };
+    let _transition = Transition::enter(transition)?;
+    release_unicode()?;
+    if OWNER.with(|owner| {
+        owner
+            .borrow()
+            .as_ref()
+            .and_then(|owner| owner.state.as_ref())
+            .is_some_and(|state| state.composition.borrow().is_some())
+    }) {
+        return Err(domain(
+            FailureKind::CleanupPending,
+            "native composition is still owned",
+        ));
+    }
+    if profile_touched {
+        let p = previous;
+        // SAFETY: Profile interfaces and saved profile values belong to this UI apartment; no process/session-wide flags are used.
+        unsafe {
+            let profiles: ITfInputProcessorProfileMgr =
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
+            let languages: ITfInputProcessorProfiles = profiles.cast()?;
+            languages.ChangeCurrentLanguage(p.langid)?;
+            activate_profile(&profiles, &p)?;
+            confirm_profile(&p, &active_profile(&profiles)?)?;
+        }
+    }
+    let owner = OWNER
+        .with(|owner| {
+            let mut owner = owner.borrow_mut();
+            if owner.as_ref().is_some_and(|owner| owner.lease == lease) {
+                owner.take()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            domain(
+                FailureKind::CleanupPending,
+                "text owner changed during profile restoration",
+            )
+        })?;
+    RETIRED.with(|retired| *retired.borrow_mut() = Some((owner.pid, owner.lease)));
+    let completed = owner.cleanup.clone();
+    drop(owner);
+    if let Some(completed) = completed {
+        completed.complete(&Reply::accepted(Context::default()));
+    }
+    Ok(())
+}
+#[implement(ITfEditSession)]
+struct Edit {
+    state: Rc<State>,
+    context: ITfContext,
+    epoch: u64,
+    op: Option<Operation>,
+    mapping: Option<Mapping>,
+    cleanup: Option<Rc<DetachWork>>,
+    lease: [u64; 2],
+    cleanup_composition: Option<u64>,
+    _count: Count,
+}
+impl ITfEditSession_Impl for Edit_Impl {
+    fn DoEditSession(&self, cookie: u32) -> WinResult<()> {
+        self.state.edit_depth.set(self.state.edit_depth.get() + 1);
+        let _edit_call = EditCall(&self.state);
+        // SAFETY: TSF grants the cookie for this retained context; the lease is rechecked before any edit.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            if !owner_valid(self.lease, self.op.is_some()) {
+                return Err(domain(
+                    FailureKind::FocusLost,
+                    "text lease revoked or focus moved",
+                ));
+            }
+            if self.op.is_none()
+                && self.state.transaction.borrow().active().is_some()
+                && self
+                    .state
+                    .transaction
+                    .borrow()
+                    .active()
+                    .map(|value| value.0)
+                    != self.cleanup_composition
+            {
+                return Err(domain(
+                    FailureKind::StaleComposition,
+                    "cleanup composition already changed",
+                ));
+            }
+            if self.mapping.as_ref().is_some_and(Mapping::cancelled) {
+                return Err(domain(
+                    FailureKind::Cancelled,
+                    "request cancelled before edit grant",
+                ));
+            }
+            if self.op.is_some()
+                && (!self.state.alive.get() || self.epoch != self.state.epoch.get())
+            {
+                return Err(domain(
+                    FailureKind::StaleContext,
+                    "focus context expired before edit grant",
+                ));
+            }
+            self.state.mutated.set(false);
+            self.state
+                .editing
+                .set(!matches!(self.op, Some(Operation::Snapshot)));
+            let result = if let Some(op) = &self.op {
+                apply(&self.state, &self.context, cookie, op)
+            } else {
+                cancel(&self.state, &self.context, cookie)
+            };
+            let snapshot =
+                describe(&self.state, &self.context, cookie).unwrap_or_else(|_| self.state.base());
+            Ok(Reply {
+                accepted: result.is_ok(),
+                failure: result.as_ref().err().map(|error| {
+                    if self.state.mutated.get() {
+                        Failure::new(FailureKind::OutcomeUnknown, error.to_string())
+                    } else {
+                        classify(error)
+                    }
+                }),
+                detail: result
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "applied".into()),
+                context: snapshot,
+            })
+        }))
+        .unwrap_or_else(|_| Err(domain(FailureKind::OutcomeUnknown, "text edit panicked")));
+        let reply = result.unwrap_or_else(|e| Reply {
+            accepted: false,
+            failure: Some(classify(&e)),
+            detail: e.to_string(),
+            context: self.state.base(),
+        });
+        if reply
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.kind == FailureKind::OutcomeUnknown)
+        {
+            self.state.poisoned.set(true);
+        }
+        if let Some(mapping) = &self.mapping {
+            let _ = mapping.write(&reply);
+        }
+        if let Some(cleanup) = &self.cleanup {
+            if reply.accepted {
+                // Restore only after this edit callback releases its document
+                // lock. Every concurrent Detach stays attached to this work.
+                cleanup.stage.set(DetachStage::RestoreQueued);
+            } else {
+                complete_detach(cleanup, &reply);
+            }
+        }
+        if !matches!(self.op, Some(Operation::Snapshot)) {
+            notify();
+        }
+        Ok(())
+    }
+}
+fn cleanup(state: Rc<State>, detach: bool, mapping: Option<Mapping>) -> anyhow::Result<()> {
+    if detach {
+        return detach_owner(mapping);
+    }
+    schedule_cleanup(state, false, mapping, None)
+}
+fn complete_detach(work: &Rc<DetachWork>, reply: &Reply) {
+    // Errors retain OWNER and permit a later explicit cleanup attempt. A
+    // successful restore has already retired OWNER and completed all waiters.
+    let old = OWNER.with(|owner| {
+        let mut owner = owner.borrow_mut();
+        owner.as_mut().and_then(|owner| {
+            if owner
+                .cleanup
+                .as_ref()
+                .is_some_and(|pending| Rc::ptr_eq(pending, work))
+            {
+                owner.cleanup.take()
+            } else {
+                None
+            }
+        })
+    });
+    drop(old);
+    work.complete(reply);
+}
+fn detach_owner(mapping: Option<Mapping>) -> anyhow::Result<()> {
+    let (work, start) = OWNER.with(|owner| {
+        let mut owner = owner.borrow_mut();
+        let owner = owner
+            .as_mut()
+            .ok_or_else(|| domain(FailureKind::Cancelled, "text owner ended"))?;
+        let start = owner.cleanup.is_none();
+        let work = owner
+            .cleanup
+            .get_or_insert_with(|| Rc::new(DetachWork::default()))
+            .clone();
+        Ok::<_, windows::core::Error>((work, start))
+    })?;
+    work.add(mapping)?;
+    if start {
+        wake_cleanup();
+    }
+    Ok(())
+}
+fn wake_cleanup() {
+    let root = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| owner.dispatcher.hwnd));
+    if let Some(root) = root {
+        // SAFETY: a metadata-only message to this lease's UI-thread window.
+        let _ = unsafe { PostMessageW(Some(root), CLEANUP_WAKE, WPARAM(0), LPARAM(0)) };
+    }
+}
+fn drive_detach() {
+    let pending = OWNER.with(|owner| {
+        owner.borrow().as_ref().and_then(|owner| {
+            owner
+                .cleanup
+                .as_ref()
+                .map(|work| (work.clone(), owner.state.clone()))
+        })
+    });
+    let Some((work, state)) = pending else { return };
+    if state
+        .as_ref()
+        .is_some_and(|state| state.edit_depth.get() != 0)
+    {
+        return; // EditCall wakes us once the outer callback has returned.
+    }
+    let result = match work.stage.get() {
+        DetachStage::Queued => {
+            if let Some(state) = state.filter(|state| state.composition.borrow().is_some()) {
+                work.stage.set(DetachStage::Editing);
+                schedule_cleanup(state, true, None, Some(work.clone()))
+            } else {
+                work.stage.set(DetachStage::Restoring);
+                restore().map_err(Into::into)
+            }
+        }
+        DetachStage::RestoreQueued => {
+            work.stage.set(DetachStage::Restoring);
+            restore().map_err(Into::into)
+        }
+        DetachStage::Editing | DetachStage::Restoring | DetachStage::Done => return,
+    };
+    if let Err(error) = result {
+        complete_detach(
+            &work,
+            &Reply::rejected(classify_any(&error), Context::default()),
+        );
+    }
+}
+fn schedule_cleanup(
+    state: Rc<State>,
+    detach: bool,
+    mapping: Option<Mapping>,
+    cleanup: Option<Rc<DetachWork>>,
+) -> anyhow::Result<()> {
+    let lease = OWNER
+        .with(|owner| owner.borrow().as_ref().map(|owner| owner.lease))
+        .ok_or_else(|| failure("text lease ended"))?;
+    let cleanup_composition = state.transaction.borrow().active().map(|value| value.0);
+    let composition = state.composition.borrow().clone();
+    let context = composition.as_ref().map(|c| c.context.clone());
+    if let Some(context) = context {
+        let session: ITfEditSession = Edit {
+            epoch: state.epoch.get(),
+            state: state.clone(),
+            context: context.clone(),
+            op: None,
+            mapping,
+            cleanup,
+            lease,
+            cleanup_composition,
+            _count: Count::new(),
+        }
+        .into();
+        // SAFETY: The retained context/client belong to this apartment; TSF retains the COM edit session for async execution.
+        unsafe {
+            context
+                .RequestEditSession(state.client, &session, TF_ES_ASYNC | TF_ES_READWRITE)?
+                .ok()?;
+        }
+    } else {
+        if detach {
+            restore()?;
+        }
+        if let Some(mapping) = mapping {
+            mapping.write(&Reply {
+                accepted: true,
+                failure: None,
+                detail: "detached".into(),
+                context: state.base(),
+            })?;
+        }
+    }
+    Ok(())
+}
+fn request(mapping: Mapping, op: Option<Operation>) -> anyhow::Result<()> {
+    if mapping.cancelled() {
+        return Err(domain(FailureKind::Cancelled, "text request already cancelled").into());
+    }
+    // The same lease's explicit Detach joins owner-gone cleanup even when the
+    // profile API is pumping messages during restoration. It must not receive
+    // a transient CleanupPending as its final answer while restore succeeds.
+    if op.is_none() {
+        return detach_owner(Some(mapping));
+    }
+    anyhow::ensure!(
+        !OWNER.with(|owner| owner
+            .borrow()
+            .as_ref()
+            .is_some_and(|owner| owner.transition.get())),
+        domain(
+            FailureKind::CleanupPending,
+            "text profile transition in progress"
+        )
+    );
+    if active().is_err() && matches!(op, Some(Operation::Snapshot)) {
+        // Windows may deactivate a thread's TIP when focus or the session's
+        // input profile changes. Reacquire only while this connection owns
+        // a live lease, without replaying any old editing operation.
+        activate_owned_proxy()?;
+    }
+    let state = active()?;
+    if let Some(Operation::Abort { composition }) = op.as_ref() {
+        if state
+            .transaction
+            .borrow()
+            .active()
+            .is_some_and(|a| a.0 == *composition)
+        {
+            return cleanup(state, false, Some(mapping));
+        }
+        mapping.write(&Reply {
+            accepted: true,
+            failure: None,
+            detail: "composition already ended".into(),
+            context: state.base(),
+        })?;
+        return Ok(());
+    }
+    let Some(context) = state.bind()? else {
+        let context = legacy_context(&state);
+        if let Some(Operation::Insert {
+            context: epoch,
+            transaction,
+            text,
+        }) = op.as_ref()
+        {
+            let result = insert_unicode(&state, *epoch, *transaction, text, &context);
+            mapping.write(&match result {
+                Ok(()) => Reply::accepted(legacy_context(&state)),
+                Err(error) => Reply::rejected(classify(&error), context),
+            })?;
+            return Ok(());
+        }
+        mapping.write(&Reply {
+            accepted: matches!(op, Some(Operation::Snapshot)),
+            failure: (!matches!(op, Some(Operation::Snapshot)))
+                .then(|| Failure::new(FailureKind::Unavailable, "text context unavailable")),
+            detail: "no TSF edit context".into(),
+            context,
+        })?;
+        return Ok(());
+    };
+    if let Some(context) = blocked_context(&state, &context)? {
+        if let Some(Operation::Insert {
+            context: epoch,
+            transaction,
+            text,
+        }) = op.as_ref()
+        {
+            let result = insert_unicode(&state, *epoch, *transaction, text, &context);
+            mapping.write(&match result {
+                Ok(()) => Reply::accepted(legacy_context(&state)),
+                Err(error) => Reply::rejected(classify(&error), context),
+            })?;
+            return Ok(());
+        }
+        mapping.write(&Reply {
+            accepted: matches!(op, Some(Operation::Snapshot)),
+            failure: (!matches!(op, Some(Operation::Snapshot)))
+                .then(|| Failure::new(FailureKind::Unavailable, "text context unavailable")),
+            detail: context.detail.clone(),
+            context,
+        })?;
+        return Ok(());
+    }
+    let epoch = state.epoch.get();
+    let read = matches!(op, Some(Operation::Snapshot));
+    let session: ITfEditSession = Edit {
+        state: state.clone(),
+        context: context.clone(),
+        epoch,
+        op,
+        mapping: Some(mapping),
+        cleanup: None,
+        lease: OWNER
+            .with(|owner| owner.borrow().as_ref().map(|owner| owner.lease))
+            .ok_or_else(|| failure("text lease ended"))?,
+        cleanup_composition: None,
+        _count: Count::new(),
+    }
+    .into();
+    // SAFETY: The retained context/client belong to this apartment and TSF owns the asynchronous edit-session callback.
+    unsafe {
+        context
+            .RequestEditSession(
+                state.client,
+                &session,
+                TF_ES_ASYNC | if read { TF_ES_READ } else { TF_ES_READWRITE },
+            )?
+            .ok()?;
+    }
+    Ok(())
+}
+fn blocked_context(state: &State, context: &ITfContext) -> WinResult<Option<Context>> {
+    // SAFETY: Context interfaces and native focus queries are used only on their target UI thread.
+    unsafe {
+        let mut result = legacy_context(state);
+        let control = native_control(GetFocus());
+        result.read_only = control.read_only;
+        result.sensitive = control.sensitive;
+        if result.read_only || result.sensitive || control.legacy {
+            result.detail = if result.sensitive {
+                "protected input"
+            } else if result.read_only {
+                "read-only control"
+            } else {
+                "legacy control: committed Unicode insertion only"
+            }
+            .into();
+            result.hwnd = GetFocus().0 as u64;
+            return Ok(Some(result));
+        }
+        let status = context.GetStatus()?;
+        result.read_only = status.dwDynamicFlags & TS_SD_READONLY != 0;
+        result.transitory = status.dwStaticFlags & TF_SS_TRANSITORY != 0;
+        let mut disabled = false;
+        if let Ok(compartments) = context.cast::<ITfCompartmentMgr>() {
+            for id in [
+                GUID_COMPARTMENT_KEYBOARD_DISABLED,
+                GUID_COMPARTMENT_EMPTYCONTEXT,
+            ] {
+                if let Ok(c) = compartments.GetCompartment(&id)
+                    && let Ok(mut value) = c.GetValue()
+                {
+                    use windows::Win32::System::Variant::*;
+                    if value.Anonymous.Anonymous.vt == VT_I4 {
+                        disabled |= value.Anonymous.Anonymous.Anonymous.lVal != 0;
+                    }
+                    let _ = VariantClear(&mut value);
+                }
+            }
+        }
+        if result.read_only || disabled {
+            result.can_insert = false;
+            result.detail = if result.read_only {
+                "read-only context"
+            } else {
+                "TSF input disabled or empty"
+            }
+            .into();
+            result.hwnd = context
+                .GetActiveView()
+                .and_then(|v| v.GetWnd())
+                .map(|h| h.0 as u64)
+                .unwrap_or(0);
+            return Ok(Some(result));
+        }
+        Ok(None)
+    }
+}
+fn legacy_context(state: &State) -> Context {
+    let mut result = state.base();
+    // SAFETY: called only on the target UI thread, querying its current focus.
+    let (focus, control) = unsafe {
+        let focus = GetFocus();
+        (focus, native_control(focus))
+    };
+    result.hwnd = focus.0 as u64;
+    result.read_only = control.read_only;
+    result.sensitive = control.sensitive;
+    let lease = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| owner.lease));
+    result.can_insert = control.legacy
+        && !control.read_only
+        && !control.sensitive
+        && lease.is_some_and(|lease| owner_valid(lease, true));
+    result.detail = if control.sensitive {
+        "protected input"
+    } else if control.read_only {
+        "read-only control"
+    } else if result.can_insert {
+        "Unicode input available; native composition unavailable"
+    } else {
+        "no editable native text context"
+    }
+    .into();
+    result
+}
+fn unicode_input(unit: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE
+                    | if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+fn pending_unicode(text: &[u16], accepted: usize) -> Option<u16> {
+    if accepted % 2 == 1 {
+        text.get(accepted / 2).copied()
+    } else {
+        None
+    }
+}
+fn unicode_text(text: &[u16]) -> Vec<u16> {
+    // Win32 WM_CHAR editors consume CR for Enter; collapse CRLF once before
+    // converting the text-store logical LF representation to that input form.
+    text_store_newlines(text)
+        .into_iter()
+        .map(|unit| if unit == 10 { 13 } else { unit })
+        .collect()
+}
+fn insert_unicode(
+    state: &State,
+    epoch: u64,
+    transaction: u64,
+    text: &[u16],
+    context: &Context,
+) -> WinResult<()> {
+    if epoch != state.epoch.get() {
+        return Err(domain(
+            FailureKind::StaleContext,
+            "text context changed before insertion",
+        ));
+    }
+    if context.sensitive {
+        return Err(domain(FailureKind::Sensitive, "protected input"));
+    }
+    if context.read_only {
+        return Err(domain(FailureKind::ReadOnly, "read-only input"));
+    }
+    if !context.can_insert {
+        return Err(domain(
+            FailureKind::Unavailable,
+            "Unicode insertion is unavailable",
+        ));
+    }
+    state
+        .transaction
+        .borrow()
+        .check_new(transaction)
+        .map_err(model_error)?;
+    let lease = OWNER
+        .with(|owner| owner.borrow().as_ref().map(|owner| owner.lease))
+        .ok_or_else(|| domain(FailureKind::Cancelled, "text lease ended"))?;
+    if !owner_valid(lease, true) {
+        return Err(domain(FailureKind::FocusLost, "text input focus changed"));
+    }
+    let text = unicode_text(text);
+    let inputs: Vec<_> = text
+        .iter()
+        .flat_map(|unit| [unicode_input(*unit, false), unicode_input(*unit, true)])
+        .collect();
+    // SAFETY: INPUT union selects KEYBDINPUT and the bounded vector is retained
+    // through SendInput. Native focus and exact lease were checked above.
+    let count = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
+    state.unicode_up.set(pending_unicode(&text, count));
+    if count != inputs.len() {
+        state.poisoned.set(true);
+        // Only the missing UP may be retried. Never replay already accepted text.
+        let _ = release_unicode();
+        return Err(domain(
+            FailureKind::OutcomeUnknown,
+            format!(
+                "Unicode input accepted {count}/{} native records; text must not be replayed",
+                inputs.len()
+            ),
+        ));
+    }
+    state
+        .transaction
+        .borrow_mut()
+        .inserted(transaction)
+        .map_err(model_error)?;
+    notify();
+    Ok(())
+}
+fn release_unicode() -> WinResult<()> {
+    let state = OWNER.with(|owner| {
+        owner
+            .borrow()
+            .as_ref()
+            .and_then(|owner| owner.state.clone())
+    });
+    if let Some(state) = state
+        && let Some(unit) = state.unicode_up.get()
+    {
+        // SAFETY: an UP only is emitted for the one Unicode DOWN proven accepted
+        // by this lease. Failed release retains ownership for the next cleanup.
+        if unsafe { SendInput(&[unicode_input(unit, true)], size_of::<INPUT>() as i32) } != 1 {
+            return Err(domain(
+                FailureKind::CleanupPending,
+                "Unicode key release was not accepted",
+            ));
+        }
+        state.unicode_up.set(None);
+    }
+    Ok(())
+}
+#[derive(Default)]
+struct NativeControl {
+    read_only: bool,
+    sensitive: bool,
+    legacy: bool,
+}
+// Win32 EDIT's IMM-to-TSF bridge does not expose the original selection text.
+// RichEdit exposes a complete store only when the application enables SES_USECTF.
+// Never change an application's editing mode to manufacture that capability.
+unsafe fn native_control(hwnd: HWND) -> NativeControl {
+    // SAFETY: Class/style queries use the current focused HWND; the RichEdit query is sent on the same UI thread.
+    unsafe {
+        let mut name = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut name);
+        let name = String::from_utf16_lossy(&name[..n.max(0) as usize]).to_ascii_lowercase();
+        let rich = name.starts_with("richedit");
+        if name != "edit" && !rich {
+            return NativeControl::default();
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        NativeControl {
+            sensitive: style & ES_PASSWORD as u32 != 0,
+            read_only: style & ES_READONLY as u32 != 0,
+            legacy: !rich || SendMessageW(hwnd, 1229, None, None).0 & 0x10000 == 0,
+        }
+    }
+}
+fn attach(
+    hwnd: HWND,
+    owner: u32,
+    notice: &str,
+    lease_id: [u64; 2],
+    marker: &str,
+    marker_value: u64,
+) -> anyhow::Result<Context> {
+    let _attaching = Transition::enter(ATTACHING.with(Clone::clone))?;
+    // SAFETY: This hook runs on the explicitly selected target UI thread; handles are transferred only to the matching lease.
+    unsafe {
+        anyhow::ensure!(
+            OWNER.with(|o| o.borrow().is_none()),
+            domain(FailureKind::Busy, "another text controller is attached")
+        );
+        anyhow::ensure!(
+            notice.starts_with(&format!("Local\\AnyRemote.Text.{owner}."))
+                && notice.ends_with(".notice"),
+            "unexpected IME event namespace"
+        );
+        anyhow::ensure!(
+            lease_id != [0, 0]
+                && marker.starts_with("AnyRemote.Text.Target.")
+                && marker.len() <= 128
+                && marker_value != 0
+                && GetPropW(hwnd, PCWSTR(wide(marker).as_ptr())).0 as u64 == marker_value,
+            "text target identity expired"
+        );
+        let event = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide(notice).as_ptr()))?;
+        let mut event_transferred = false;
+        let result = (|| -> anyhow::Result<Context> {
+            let profiles: ITfInputProcessorProfileMgr =
+                CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
+            let previous = active_profile(&profiles)?;
+            // Windows can keep this profile selected after a session transition
+            // or select it before a controller attaches. Profile selection is
+            // not an ownership lease. Reuse an idle service and restore that
+            // same selection on detach, while refusing any unowned composition.
+            if previous.clsid == CLSID {
+                anyhow::ensure!(
+                    active().map_or(true, |state| state.composition.borrow().is_none()),
+                    "selected proxy still has an unowned composition"
+                );
+            }
+            let dispatcher = CleanupWindow::new(lease_id)?;
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, owner)?;
+            let gone = match OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                PCWSTR(wide(&notice.replace(".notice", ".gone")).as_ptr()),
+            ) {
+                Ok(h) => h,
+                Err(error) => {
+                    let _ = CloseHandle(process);
+                    return Err(error.into());
+                }
+            };
+            if WaitForSingleObject(gone, 0) != WAIT_TIMEOUT {
+                let _ = CloseHandle(process);
+                let _ = CloseHandle(gone);
+                anyhow::bail!("text lease already revoked");
+            }
+            let stop = match CreateEventW(None, true, false, None) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = CloseHandle(process);
+                    let _ = CloseHandle(gone);
+                    return Err(e.into());
+                }
+            };
+            let root = GetAncestor(hwnd, GA_ROOT);
+            event_transferred = true;
+            let mut lease = Owner {
+                pid: owner,
+                root,
+                lease: lease_id,
+                marker: wide(marker),
+                marker_value,
+                previous,
+                state: None,
+                transition: Rc::default(),
+                profile_touched: false,
+                cleanup: None,
+                notice: event,
+                process,
+                gone,
+                stop,
+                worker: None,
+                dispatcher,
+                _count: Count::new(),
+            };
+            anyhow::ensure!(
+                SetWindowSubclass(root, Some(owner_subclass), SUBCLASS, 0).as_bool(),
+                "attach IME owner cleanup"
+            );
+            let handles = [stop.0 as usize, process.0 as usize, gone.0 as usize];
+            let target = lease.dispatcher.hwnd.0 as usize;
+            lease.worker = Some(
+                std::thread::Builder::new()
+                    .name("ime-owner-exit".into())
+                    .spawn(move || {
+                        let handles = handles.map(|v| HANDLE(v as *mut _));
+                        let result = WaitForMultipleObjects(&handles, false, INFINITE);
+                        if result == WAIT_EVENT(WAIT_OBJECT_0.0 + 1)
+                            || result == WAIT_EVENT(WAIT_OBJECT_0.0 + 2)
+                        {
+                            let _ = PostMessageW(
+                                Some(HWND(target as *mut _)),
+                                owner_message(),
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    })?,
+            );
+            let old = OWNER.with(|o| o.replace(Some(lease)));
+            debug_assert!(old.is_none(), "attach transition must prevent replacement");
+            drop(old);
+            activate_owned_proxy()?;
+            let s = active()?;
+            // A selected TIP can outlive its connection. The next connection
+            // has its own transaction IDs; retire the old context and counters
+            // even when Windows reuses this service object without Activate.
+            s.epoch.set(next_epoch());
+            s.revision.set(0);
+            *s.transaction.borrow_mut() = Transactions::default();
+            s.poisoned.set(false);
+            let old = OWNER.with(|owner| {
+                owner
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|owner| owner.state.replace(s.clone()))
+            });
+            drop(old);
+            RETIRED.with(|retired| retired.borrow_mut().take());
+            Ok(s.base())
+        })();
+        if result.is_err() {
+            if OWNER.with(|o| o.borrow().is_some()) {
+                if let Err(cleanup) = restore() {
+                    return Err(domain(
+                        FailureKind::CleanupPending,
+                        format!("attach rollback incomplete: {cleanup}"),
+                    )
+                    .into());
+                }
+            } else if !event_transferred {
+                let _ = CloseHandle(event);
+            }
+        }
+        result
+    }
+}
+fn activate_owned_proxy() -> WinResult<()> {
+    // SAFETY: Profile activation is confined to this owning UI thread and a still-live owner lease.
+    unsafe {
+        let (lease, transition) = OWNER
+            .with(|owner| {
+                owner
+                    .borrow()
+                    .as_ref()
+                    .map(|owner| (owner.lease, owner.transition.clone()))
+            })
+            .ok_or_else(|| domain(FailureKind::Cancelled, "text connection lease ended"))?;
+        if !owner_valid(lease, true) {
+            return Err(domain(
+                FailureKind::FocusLost,
+                "text target is no longer authorized and focused",
+            ));
+        }
+        let _transition = Transition::enter(transition)?;
+        let profiles: ITfInputProcessorProfileMgr =
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
+        let enabled: ITfInputProcessorProfiles = profiles.cast()?;
+        let language = enabled.GetCurrentLanguage()?;
+        if !enabled
+            .IsEnabledLanguageProfile(&CLSID, language, &PROFILE)?
+            .as_bool()
+        {
+            return Err(domain(
+                FailureKind::Unavailable,
+                "text profile must be explicitly enabled for this user",
+            ));
+        }
+        // Profile queries can pump messages. Check the target again immediately
+        // before the only runtime mutation (thread-local activation).
+        if !owner_matches(lease, true, true) {
+            return Err(domain(
+                FailureKind::FocusLost,
+                "text target changed before profile activation",
+            ));
+        }
+        OWNER.with(|owner| {
+            if let Some(owner) = owner
+                .borrow_mut()
+                .as_mut()
+                .filter(|owner| owner.lease == lease)
+            {
+                owner.profile_touched = true;
+            }
+        });
+        activate_profile(
+            &profiles,
+            &TF_INPUTPROCESSORPROFILE {
+                dwProfileType: TF_PROFILETYPE_INPUTPROCESSOR,
+                langid: language,
+                clsid: CLSID,
+                guidProfile: PROFILE,
+                ..Default::default()
+            },
+        )?;
+        if !owner_matches(lease, true, true) {
+            return Err(domain(
+                FailureKind::FocusLost,
+                "text target changed during profile activation",
+            ));
+        }
+        Ok(())
+    }
+}
+/// # Safety
+/// Called by Windows on the explicitly selected application thread.
+pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: Windows supplies CWPSTRUCT for this hook invocation. The hook body
+    // is contained so a Rust panic cannot unwind through the foreign boundary.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        if code >= 0 && lp.0 != 0 {
+            let c = &*(lp.0 as *const CWPSTRUCT);
+            let mut name = [0u16; 256];
+            let name_len = if c.message == message() {
+                GlobalGetAtomNameW(c.lParam.0 as u16, &mut name)
+            } else {
+                0
+            };
+            let name = String::from_utf16_lossy(&name[..name_len as usize]);
+            if c.message == message()
+                && name.starts_with(&format!("Local\\AnyRemote.Text.{}.", c.wParam.0 as u32))
+                && let Ok(mapping) = Mapping::open(&name)
+            {
+                let command = mapping.command(c.wParam.0 as u32);
+                match command {
+                    Ok(Command::Attach {
+                        notice,
+                        lease,
+                        marker,
+                        value,
+                    }) => {
+                        let r = if mapping.cancelled() {
+                            Err(anyhow::anyhow!("attach request expired"))
+                        } else {
+                            attach(c.hwnd, c.wParam.0 as u32, &notice, lease, &marker, value)
+                        };
+                        let _ = mapping.write(&match r {
+                            Ok(context) => Reply {
+                                accepted: true,
+                                failure: None,
+                                detail: "attached".into(),
+                                context,
+                            },
+                            Err(e) => Reply {
+                                accepted: false,
+                                failure: Some(classify_any(&e)),
+                                detail: e.to_string(),
+                                context: Context::default(),
+                            },
+                        });
+                    }
+                    Ok(cmd) => {
+                        let lease = match &cmd {
+                            Command::Invoke { lease, .. } | Command::Detach { lease } => *lease,
+                            _ => unreachable!(),
+                        };
+                        let owned = OWNER.with(|o| {
+                            o.borrow()
+                                .as_ref()
+                                .is_some_and(|o| o.pid == c.wParam.0 as u32 && o.lease == lease)
+                        });
+                        if !owned
+                            && matches!(cmd, Command::Detach { .. })
+                            && RETIRED.with(|retired| {
+                                *retired.borrow() == Some((c.wParam.0 as u32, lease))
+                            })
+                        {
+                            let _ = mapping.write(&Reply::accepted(Context::default()));
+                        } else if !owned {
+                            let _ = mapping.write(&Reply {
+                                accepted: false,
+                                failure: Some(Failure::new(
+                                    FailureKind::Cancelled,
+                                    "text owner mismatch",
+                                )),
+                                detail: "IME owner mismatch".into(),
+                                context: Context::default(),
+                            });
+                        } else {
+                            let op = match cmd {
+                                Command::Invoke { operation, .. } => Some(operation),
+                                Command::Detach { .. } => None,
+                                _ => unreachable!(),
+                            };
+                            // Keep a second view for immediate dispatch failures. Successful async
+                            // sessions retain their own mapping until Windows grants the edit lock.
+                            let backup = Mapping::open(&name);
+                            if let Err(e) = request(mapping, op)
+                                && let Ok(backup) = backup
+                            {
+                                let _ = backup.write(&Reply {
+                                    accepted: false,
+                                    failure: Some(classify_any(&e)),
+                                    detail: e.to_string(),
+                                    context: Context::default(),
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = mapping.write(&Reply {
+                            accepted: false,
+                            failure: Some(classify_any(&e)),
+                            detail: e.to_string(),
+                            context: Context::default(),
+                        });
+                    }
+                }
+            }
+        }
+    }));
+    // SAFETY: continue the same Windows hook invocation with unchanged arguments.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+#[implement(IClassFactory)]
+struct Factory {
+    _count: Count,
+}
+impl IClassFactory_Impl for Factory_Impl {
+    fn CreateInstance(
+        &self,
+        outer: Ref<IUnknown>,
+        iid: *const GUID,
+        out: *mut *mut std::ffi::c_void,
+    ) -> WinResult<()> {
+        // SAFETY: COM supplies output/IID pointers; nulls are rejected and the QueryInterface result owns its reference.
+        unsafe {
+            if out.is_null() {
+                return Err(E_POINTER.into());
+            }
+            *out = std::ptr::null_mut();
+            if iid.is_null() {
+                return Err(E_POINTER.into());
+            }
+            if outer.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            let tip: IUnknown = Tip {
+                state: RefCell::new(None),
+                _count: Count::new(),
+            }
+            .into();
+            tip.query(iid, out).ok()
+        }
+    }
+    fn LockServer(&self, lock: windows::core::BOOL) -> WinResult<()> {
+        if lock.as_bool() {
+            LOCKS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let _ = LOCKS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+        Ok(())
+    }
+}
+/// # Safety
+/// Standard COM export; non-null caller pointers must be valid.
+pub unsafe extern "system" fn class_object(
+    clsid: *const GUID,
+    iid: *const GUID,
+    out: *mut *mut std::ffi::c_void,
+) -> HRESULT {
+    // SAFETY: The COM entry contract supplies readable GUIDs and a writable output pointer; nulls are checked first.
+    unsafe {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        *out = std::ptr::null_mut();
+        if clsid.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        if *clsid != CLSID {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+        let factory: IUnknown = Factory {
+            _count: Count::new(),
+        }
+        .into();
+        factory.query(iid, out)
+    }
+}
+
+/// Whether no factory, hook lease or TSF callback retains this implementation.
+pub extern "system" fn can_unload() -> HRESULT {
+    if OBJECTS.load(Ordering::Acquire) == 0 && LOCKS.load(Ordering::Acquire) == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for Tip_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> WinResult<IEnumTfDisplayAttributeInfo> {
+        Ok(crate::attributes::enumerate())
+    }
+    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> WinResult<ITfDisplayAttributeInfo> {
+        if guid.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let index = crate::attributes::GUIDS
+            .iter()
+            // SAFETY: COM supplies a readable GUID pointer, checked for null above.
+            .position(|g| *g == unsafe { *guid })
+            .ok_or(E_INVALIDARG)?;
+        Ok(crate::attributes::info(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn profile_confirmation_requires_s_ok_and_preserves_native_status() {
+        for operation in ["GetActiveProfile", "ActivateProfile"] {
+            profile_status(operation, S_OK).unwrap();
+            for status in [S_FALSE, E_ACCESSDENIED, E_FAIL] {
+                let error = profile_status(operation, status).unwrap_err();
+                assert_eq!(error.code(), status);
+                assert_eq!(
+                    classify(&error).kind,
+                    FailureKind::Native {
+                        hresult: Some(status.0)
+                    }
+                );
+            }
+        }
+    }
+    #[test]
+    fn profile_restoration_compares_the_exact_layout_or_idle_tip_identity() {
+        let layout = TF_INPUTPROCESSORPROFILE {
+            dwProfileType: TF_PROFILETYPE_KEYBOARDLAYOUT,
+            langid: 0x0409,
+            hkl: HKL(0x0409_usize as *mut _),
+            ..Default::default()
+        };
+        let tip = TF_INPUTPROCESSORPROFILE {
+            dwProfileType: TF_PROFILETYPE_INPUTPROCESSOR,
+            langid: 0x0409,
+            clsid: CLSID,
+            guidProfile: PROFILE,
+            ..Default::default()
+        };
+        for expected in [layout, tip] {
+            confirm_profile(&expected, &expected).unwrap();
+            let mut changed = [expected; 5];
+            changed[0].dwProfileType ^= 3;
+            changed[1].langid = 0x0804;
+            changed[2].clsid = GUID::from_u128(1);
+            changed[3].guidProfile = GUID::from_u128(2);
+            changed[4].hkl = HKL(0x0804_usize as *mut _);
+            for actual in changed {
+                assert_eq!(
+                    classify(&confirm_profile(&expected, &actual).unwrap_err()).kind,
+                    FailureKind::CleanupPending
+                );
+            }
+        }
+    }
+    fn detach_mapping() -> (Mapping, Mapping) {
+        let lease = crate::bridge::unique().unwrap();
+        let name = format!(
+            "Local\\AnyRemote.Text.Test.{:016x}{:016x}",
+            lease[0], lease[1]
+        );
+        // SAFETY: this query reads only the current test thread identity.
+        let tid = unsafe { GetCurrentThreadId() };
+        let caller =
+            Mapping::create(&name, std::process::id(), tid, &Command::Detach { lease }).unwrap();
+        let native = Mapping::open(&name).unwrap();
+        (caller, native)
+    }
+    #[test]
+    fn concurrent_detach_waiters_share_confirmation_after_edit_and_restore() {
+        let work = DetachWork::default();
+        // Owner-gone starts cleanup without a request mapping. Explicit detach
+        // then arrives during edit grant; another can arrive in COM restoration.
+        work.add(None).unwrap();
+        work.stage.set(DetachStage::Editing);
+        let (first, first_native) = detach_mapping();
+        work.add(Some(first_native)).unwrap();
+        work.stage.set(DetachStage::RestoreQueued);
+        let (second, second_native) = detach_mapping();
+        work.stage.set(DetachStage::Restoring);
+        work.add(Some(second_native)).unwrap();
+        assert_eq!(work.waiters.borrow().len(), 2);
+        // One expired request must not cancel the other's native cleanup.
+        first.cancel();
+        work.complete(&Reply::accepted(Context::default()));
+        assert!(first.wait().unwrap().accepted);
+        assert!(second.wait().unwrap().accepted);
+        assert!(work.waiters.borrow().is_empty());
+        work.complete(&Reply::rejected(
+            Failure::new(FailureKind::FocusLost, "late duplicate"),
+            Context::default(),
+        ));
+        assert!(
+            second.wait().unwrap().accepted,
+            "a late callback cannot replace proof with failure"
+        );
+    }
+    #[test]
+    fn cleanup_dispatcher_survives_without_an_application_root_and_unregisters() {
+        std::thread::spawn(|| {
+            let dispatcher = CleanupWindow::new(crate::bridge::unique().unwrap()).unwrap();
+            let hwnd = dispatcher.hwnd;
+            let class = dispatcher.class.clone();
+            let instance = dispatcher.instance;
+            // SAFETY: the fresh test thread owns this invisible message-only
+            // window; it creates no visible UI and injects no input.
+            unsafe {
+                assert!(IsWindow(Some(hwnd)).as_bool());
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                PostMessageW(Some(hwnd), CLEANUP_WAKE, WPARAM(0), LPARAM(0)).unwrap();
+                let mut message = MSG::default();
+                assert!(
+                    PeekMessageW(
+                        &mut message,
+                        Some(hwnd),
+                        CLEANUP_WAKE,
+                        CLEANUP_WAKE,
+                        PM_REMOVE
+                    )
+                    .as_bool()
+                );
+                DispatchMessageW(&message);
+                drop(dispatcher);
+                assert!(!IsWindow(Some(hwnd)).as_bool());
+                assert!(
+                    GetClassInfoW(
+                        Some(instance),
+                        PCWSTR(class.as_ptr()),
+                        &mut WNDCLASSW::default()
+                    )
+                    .is_err()
+                );
+            }
+        })
+        .join()
+        .unwrap();
+    }
+    #[test]
+    fn reentrant_profile_transition_preserves_outer_guard_and_releases_on_error() {
+        let flag = Rc::new(Cell::new(false));
+        let result = (|| -> WinResult<()> {
+            let _outer = Transition::enter(flag.clone())?;
+            assert_eq!(
+                classify(&Transition::enter(flag.clone()).err().unwrap()).kind,
+                FailureKind::CleanupPending
+            );
+            assert!(
+                flag.get(),
+                "rejected nested transition cannot release the outer guard"
+            );
+            Err(E_FAIL.into())
+        })();
+        assert!(result.is_err());
+        assert!(!flag.get());
+        drop(Transition::enter(flag.clone()).unwrap());
+        assert!(!flag.get());
+    }
+    #[test]
+    fn partial_unicode_batch_retains_only_the_missing_key_up() {
+        let text = [b'a' as u16, 0xd83d, 0xde00];
+        for accepted in 0..=text.len() * 2 {
+            assert_eq!(
+                pending_unicode(&text, accepted),
+                match accepted {
+                    1 => Some(b'a' as u16),
+                    3 => Some(0xd83d),
+                    5 => Some(0xde00),
+                    _ => None,
+                }
+            );
+        }
+    }
+}

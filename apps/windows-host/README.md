@@ -76,8 +76,8 @@ work, encoding and shutdown each have a five-second supervision deadline.
 The encoder also retains its three-second cooperative codec deadline.
 
 Detaching releases owned input and retires its mapping immediately; the child
-acknowledges media cleanup separately. `CleanupResult` describes native input
-ownership, not CaptureService health. A stalled/failed media worker produces a
+acknowledges media cleanup separately. `CleanupResult` describes joint keyboard,
+pointer and remote text ownership, not CaptureService health. A stalled/failed media worker produces a
 `Fault`, terminates only that owned child and prevents further attachments in
 this host incarnation. No automatic worker restart occurs. Status, window
 catalog, connection control and host exit remain available. Process shutdown
@@ -142,6 +142,23 @@ reports logical retirement and native cleanup separately. Failed cleanup keeps
 the lease in `Releasing` and blocks replacement;
 a later attach retries the native pending cleanup before claiming a target.
 Secure desktops and elevated-target input are not implemented by this host.
+
+`--text-service ABSOLUTE_DLL_PATH` enables remote text through an explicitly
+installed, matching `anyremote_windows_text_tip.dll`. Machine registration and
+target-user enablement are separate deployment steps; starting the host does
+neither. `TextCommand` discovers native capabilities and drives composition or
+one committed Unicode insertion over the input stream. Results use `TextResult`,
+independent of keyboard ACKs. Text generations bind the authorized attachment,
+target and keyboard epoch; caret events also carry verified physical geometry.
+
+Revocation releases keyboard/pointer input immediately. The control lease stays
+`Releasing` until both input and text cleanup are confirmed. A missing HWND is
+not cleanup proof, and unknown text results are never replayed. Static contexts
+use events; each native text operation has one three-second dispatch/edit
+deadline, and host shutdown permits eight seconds for the in-flight operation
+and cleanup. Native calls remain on the text worker. No client-local IME or
+candidate UI is implemented. See [remote text](../../docs/remote-text.md) for
+protocol commands and the dedicated `--text-fixture` acceptance entry.
 
 Stdout is JSONL. Its `ready` event includes PID, bound address, session ID and
 authorized window IDs/HWNDs. Diagnostic events, including fixture input, go to

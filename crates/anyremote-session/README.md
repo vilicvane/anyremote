@@ -129,6 +129,27 @@ corrupt alpha.
 
 ## Checks
 
+Text operations use the existing input stream and the current synchronized input
+epoch/control lease. `TextCommand::Open` names a server-authorized family window;
+the host returns a fresh generation for Snapshot, Apply and Close. Native context
+epochs and composition/transaction IDs remain distinct from that generation and
+the keyboard epoch. Remote Apply does not accept the host-only Abort operation.
+Each request completes through `TextResult`, never a keyboard sequence ACK. Native
+work runs asynchronously, so text edit locks cannot block key/button UP or Detach.
+
+`TextContext` contains native physical caret coordinates and `TextGeometry` without
+a capture origin. Only a later match with an actual surface mapping can place a
+client candidate window. A result's context is post-operation state; it must not
+be used as a presentation binding. `diagnostic()` removes document contents from
+normal command/event logs; wire values retain validated UTF-16 for native editing.
+
+Detach retires the view before asynchronous text cancellation finishes.
+`TextCleanupInProgress` permits waiting for matching `TextState::Complete` and an
+available control lease; `CleanupPending` denotes failure and must not trigger an
+automatic replacement. These notifications can arrive before the Detach reply
+because control and input use separate QUIC streams. Failed or unknown text
+outcomes retain cleanup ownership and never authorize replaying committed text.
+
 ```console
 cargo test -p anyremote-session
 cargo clippy -p anyremote-session --all-targets -- -D warnings

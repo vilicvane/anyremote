@@ -1,4 +1,5 @@
 //! One in-flight attachment transition and one latest requested destination.
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
@@ -18,10 +19,24 @@ pub(crate) enum Plan {
     Complete(Selection),
 }
 
+enum Flight {
+    Request {
+        wire: u64,
+        step: Step,
+    },
+    Cleanup {
+        attachment: u64,
+        generation: Option<u64>,
+        text_complete: bool,
+        lease_available: bool,
+        deadline: Instant,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct AttachmentSwitch {
     desired: Option<Selection>,
-    flight: Option<(u64, Step)>,
+    flight: Option<Flight>,
 }
 
 impl AttachmentSwitch {
@@ -55,11 +70,12 @@ impl AttachmentSwitch {
 
     pub fn sent(&mut self, wire: u64, step: Step) {
         assert!(self.flight.is_none());
-        self.flight = Some((wire, step));
+        self.flight = Some(Flight::Request { wire, step });
     }
 
     pub fn confirmed(&mut self, wire: u64, step: Step) -> bool {
-        if self.flight != Some((wire, step)) {
+        if !matches!(self.flight, Some(Flight::Request { wire: current, step: current_step }) if current == wire && current_step == step)
+        {
             return false;
         }
         self.flight = None;
@@ -67,11 +83,102 @@ impl AttachmentSwitch {
     }
 
     pub fn failed(&mut self, wire: u64) -> bool {
-        if !self.flight.is_some_and(|(id, _)| id == wire) {
+        if !matches!(self.flight, Some(Flight::Request { wire: id, .. }) if id == wire) {
             return false;
         }
         self.flight = None;
         true
+    }
+
+    /// Native text cancellation can outlive the Detach reply. Retain the latest
+    /// selection until both this generation and the exclusive lease are clean.
+    pub fn wait_cleanup(&mut self, attachment: u64, now: Instant) {
+        assert!(self.flight.is_none());
+        self.flight = Some(Flight::Cleanup {
+            attachment,
+            generation: None,
+            text_complete: false,
+            lease_available: false,
+            deadline: now + Duration::from_secs(10),
+        });
+    }
+
+    /// Detach itself has a terminal protocol reply even if cleanup continues.
+    /// A replacement selection remains pending until takeover is permitted.
+    pub fn complete_detach_intent(&mut self) -> Option<Selection> {
+        if self
+            .desired
+            .is_some_and(|selection| selection.window.is_none())
+        {
+            self.desired.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn cleanup_attachment(&self) -> Option<u64> {
+        match self.flight {
+            Some(Flight::Cleanup { attachment, .. }) => Some(attachment),
+            _ => None,
+        }
+    }
+
+    /// A newer generation supersedes an older observation; an older completion
+    /// never closes a newer native service on the same attachment.
+    pub fn text_cleanup(&mut self, attachment: u64, generation: u64, complete: bool) {
+        if let Some(Flight::Cleanup {
+            attachment: expected,
+            generation: current,
+            text_complete,
+            ..
+        }) = &mut self.flight
+            && *expected == attachment
+            && current.is_none_or(|old| generation >= old)
+        {
+            *current = Some(generation);
+            *text_complete = complete;
+        }
+    }
+
+    pub fn lease_available(&mut self, available: bool) {
+        if let Some(Flight::Cleanup {
+            lease_available, ..
+        }) = &mut self.flight
+        {
+            *lease_available = available;
+        }
+    }
+
+    pub fn finish_cleanup(&mut self) -> bool {
+        if matches!(
+            self.flight,
+            Some(Flight::Cleanup {
+                text_complete: true,
+                lease_available: true,
+                ..
+            })
+        ) {
+            self.flight = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn fail_cleanup(&mut self, attachment: u64) -> bool {
+        if self.cleanup_attachment() == Some(attachment) {
+            self.flight = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cleanup_deadline(&self) -> Option<Instant> {
+        match self.flight {
+            Some(Flight::Cleanup { deadline, .. }) => Some(deadline),
+            _ => None,
+        }
     }
 
     /// Stop user intent while retaining a wire operation until its terminal reply.

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 anyremote-input = { path = "../anyremote-input" }
+anyremote-text = { path = "../anyremote-text" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

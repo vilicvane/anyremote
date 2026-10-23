@@ -299,6 +299,31 @@ impl Client {
                 }
             }
             Command::Inputreset => self.core.reset_input(id, now)?,
+            Command::TextOpen { window_id } => {
+                self.core
+                    .text(id, anyremote_session::TextCommand::Open { window_id }, now)?
+            }
+            Command::TextSnapshot { generation } => self.core.text(
+                id,
+                anyremote_session::TextCommand::Snapshot { generation },
+                now,
+            )?,
+            Command::TextApply {
+                generation,
+                operation,
+            } => self.core.text(
+                id,
+                anyremote_session::TextCommand::Apply {
+                    generation,
+                    operation,
+                },
+                now,
+            )?,
+            Command::TextClose { generation } => self.core.text(
+                id,
+                anyremote_session::TextCommand::Close { generation },
+                now,
+            )?,
             Command::Disconnect => self.core.disconnect(id)?,
             Command::Reconnect => self.core.connect(id)?,
             Command::Quit => {
@@ -368,7 +393,7 @@ impl Client {
                 self.core.on_disconnected(&reason)?;
                 emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
             }
-            Incoming::Server(event) => self.core.server(event, Instant::now())?,
+            Incoming::Server(event) => self.core.server(*event, Instant::now())?,
             Incoming::MediaError(error) => Self::error(0, "media", error)?,
             Incoming::EndOfInput => self.running = false,
         }

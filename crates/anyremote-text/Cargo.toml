@@ -1,0 +1,20 @@
+[package]
+name = "anyremote-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Bounded text composition transactions and UTF-16 context validation"
+readme = "README.md"
+keywords = ["remoting", "input", "text", "ime"]
+categories = ["data-structures"]
+include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

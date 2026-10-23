@@ -65,6 +65,7 @@ dependencies = [
  "anyhow",
  "anyremote-input",
  "anyremote-session",
+ "anyremote-text",
  "anyremote-windows-capture",
  "anyremote-windows-graphics",
  "anyremote-windows-video",
@@ -84,6 +85,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "anyremote-input",
+ "anyremote-text",
  "lz4_flex",
  "quinn",
  "rcgen",
@@ -107,6 +109,14 @@ dependencies = [
  "tokio",
  "vt100",
  "windows",
+]
+
+[[package]]
+name = "anyremote-text"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -172,13 +182,40 @@ dependencies = [
  "anyhow",
  "anyremote-input",
  "anyremote-session",
+ "anyremote-text",
  "anyremote-windows-capture",
  "anyremote-windows-control",
  "anyremote-windows-graphics",
+ "anyremote-windows-text",
  "anyremote-windows-video",
  "serde",
  "serde_json",
  "tokio",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "anyremote-windows-text"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-text",
+ "anyremote-windows-control",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "anyremote-windows-text-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-windows-text",
+ "serde",
+ "serde_json",
  "windows",
 ]
 

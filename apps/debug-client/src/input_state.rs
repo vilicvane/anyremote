@@ -31,6 +31,8 @@ enum Handshake {
     Activating { request: u64, barrier: Barrier },
     ClickMapping(Barrier),
     Reset { barrier: Option<Barrier> },
+    FocusReset(Barrier),
+    FocusRetry(Barrier),
     ClickAck(Barrier),
     Mapping { barrier: Barrier, click: bool },
     Ready,
@@ -41,11 +43,39 @@ impl Handshake {
         match self {
             Self::Activating { barrier, .. }
             | Self::ClickMapping(barrier)
+            | Self::FocusReset(barrier)
+            | Self::FocusRetry(barrier)
             | Self::ClickAck(barrier)
             | Self::Mapping { barrier, .. } => Some(barrier),
             Self::Reset { barrier } => barrier,
             Self::Dormant | Self::Ready => None,
         }
+    }
+}
+
+/// One retry of an explicit activation handshake, independent of local viewer
+/// focus. Only the original reset can create this token; the retry cannot.
+#[derive(Clone, Copy)]
+pub(crate) struct FocusRecovery(Barrier);
+
+impl FocusRecovery {
+    pub fn deadline(self) -> Instant {
+        self.0.deadline
+    }
+
+    pub fn matches(self, header: &VideoHeader, windows: &[WindowInfo]) -> bool {
+        let revision = windows
+            .iter()
+            .find(|window| window.window_id == self.0.window)
+            .map_or(0, |window| window.geometry.input_revision);
+        header.attachment == self.0.attachment
+            && header.mapping_id > self.0.mapping
+            && header.surfaces.iter().any(|surface| {
+                surface.window_id == self.0.window
+                    && surface.enabled
+                    && surface.foreground
+                    && surface.geometry.input_revision >= revision.max(self.0.input_revision)
+            })
     }
 }
 
@@ -126,6 +156,17 @@ impl InputState {
     pub fn activating(&self, wire: u64) -> bool {
         matches!(self.phase, Handshake::Activating { request, .. } if request == wire)
     }
+    pub fn focus_retry(&self) -> bool {
+        matches!(self.phase, Handshake::FocusRetry(_))
+    }
+    pub fn focus_recovery(&self, now: Instant) -> Option<FocusRecovery> {
+        match self.phase {
+            Handshake::FocusReset(barrier) if now < barrier.deadline => {
+                Some(FocusRecovery(barrier))
+            }
+            _ => None,
+        }
+    }
     pub fn contains_id(&self, id: u64) -> bool {
         self.keys.iter().any(|(_, queued)| *queued == id)
     }
@@ -183,6 +224,20 @@ impl InputState {
         self.keys.push_back((reset, 0));
     }
 
+    pub fn queue_focus_retry(
+        &mut self,
+        reset: KeyboardEvent,
+        recovery: FocusRecovery,
+        header: &VideoHeader,
+    ) {
+        let mut barrier = recovery.0;
+        barrier.mapping = header.mapping_id;
+        // Preserve the original focus deadline. Success still needs its own
+        // reset ACK and a subsequently presented mapping, as the first attempt did.
+        self.phase = Handshake::FocusRetry(barrier);
+        self.keys.push_back((reset, 0));
+    }
+
     pub fn activate(&mut self, request: u64, attachment: u64, mapping: u64, now: Instant) {
         self.phase = Handshake::Activating {
             request,
@@ -220,9 +275,7 @@ impl InputState {
             ActivationOutcome::Foreground => {
                 let reset = self.reset_sender()?;
                 self.keys.push_back((reset, 0));
-                self.phase = Handshake::Reset {
-                    barrier: Some(barrier),
-                };
+                self.phase = Handshake::FocusReset(barrier);
             }
             ActivationOutcome::NotForeground => self.phase = Handshake::ClickMapping(barrier),
         }
@@ -324,6 +377,12 @@ impl InputState {
             self.keyboard.acknowledge(sequence, state)?;
             if self.keyboard.is_synchronized() {
                 self.phase = match self.phase {
+                    Handshake::FocusReset(barrier) | Handshake::FocusRetry(barrier) => {
+                        Handshake::Mapping {
+                            barrier,
+                            click: false,
+                        }
+                    }
                     Handshake::Reset {
                         barrier: Some(barrier),
                     } => Handshake::Mapping {

@@ -1,0 +1,140 @@
+# Windows 远端文本能力
+
+本轮实现远端编辑上下文、原生组词和一次性 Unicode 提交。客户端输入法、候选栏
+和本机定位适配不在本轮范围内；调试客户端只提供协议调用与无正文的诊断信息。
+
+## 包与状态归属
+
+- `anyremote-text`：平台无关的 UTF-16 文本模型、上下文、组词事务和类型化失败。
+- `anyremote-windows-text`：持有 `TrackedWindow` 强身份的非阻塞会话。独立工作
+  线程执行 TIP 接入、异步 edit session 请求和清理，通过有界事件交还结果。
+- `apps/windows-text-service`：匹配的 TIP DLL 和显式安装工具。新 CLSID、profile
+  与 IPC 命名空间独立于预研版本，安装不改变系统默认输入法。
+- `anyremote-session` 和 Windows host：认证、APP/family 授权、键盘控制租约、
+  文本 generation 与实际窗口几何绑定。客户端不能提交任意 HWND 或 DLL 路径。
+
+公共包不依赖 `research/`、QUIC 或调试客户端。Windows 库依赖控制库已有的窗口
+生命周期，不另建一套可被 HWND 重用绕过的目标身份。TIP 部署是单独动作；调用
+库不会安装组件、提权或修改默认输入配置。
+
+## 文本与键鼠如何协调
+
+每次 Text Open 分配新的 host generation，绑定 attachment、已确认的键盘 epoch
+和获焦窗口的 UI 线程子树。TIP 自身维护编辑上下文 epoch、composition ID 和
+连续操作序号；这些身份各自解决不同层次的失效，不能相互替代。
+
+客户端先建立输入控制权，再打开文本会话。host 一次仅接受一个在途文本请求，
+背景上下文通知合并为最新状态。取消、失焦、成员移出 family、切窗和断连立即
+撤销后续写入，键鼠 UP 不等待 TSF。控制租约保持 Releasing，直到键鼠和文本
+分别确认清理完成。正常在途清理用 `TextCleanupInProgress`，失败或未知结果用
+`CleanupPending`，不通过诊断字符串决定是否继续切换。
+
+单纯平移会更新插入点的几何绑定；尺寸或布局版本变化则撤销文本会话，并在
+联合清理完成后要求新的输入屏障、键盘 epoch 和文本 generation。编辑器也可能
+主动结束组词并保留其正文，此时报告 `app_ended` 终态；适配层不能再把这些正文
+当成仍由自己持有的预编辑而删除。主动 Cancel 和断连清理只处理仍属当前 lease
+的原生组词，不能覆盖应用后来做的修改。
+
+成功执行、明确拒绝和结果未知分别报告。未知的提交结果绝不重放；清理失败也
+不能通过丢弃 worker 或新建 session 掩盖。逻辑 Detach 可以先返回，客户端须
+处理后续文本清理事件和 Lease 变化；控制与输入通道间不假定到达顺序。
+
+`Session::revoke`、`close` 和 Drop 都不等待编辑锁。需要确认清理的调用方保留
+session 并读取 Closed 事件；Drop 本身不是原生清理完成证明。host 退出前释放
+输入，再有界等待文本收尾，无法确认时明确记录。
+
+显式 Detach 与所有者退出通知共享同一清理事务。先在原生写锁内取消仍持有的
+组词，再退出 edit callback 后恢复目标线程原来的输入 profile。恢复必须得到
+`S_OK`，且复读的 profile 类型、语言、CLSID、GUID 和 HKL 与原值一致，才确认
+Complete。取消中的后台只读查询按取消处理，不伪报超时；已发送写操作的未知
+结果仍保留为 OutcomeUnknown。失败会保留原始 HRESULT 和有界诊断信息。
+
+每个原生调用的派发与编辑锁等待共用三秒期限；host 退出前最多等待八秒收尾。
+客户端正常断开触发即时撤销；强杀客户端依赖已有 QUIC 的三十秒空闲检测期限，
+检测到连接失效后再执行清理。这些期限用于失败检测和收尾，不用于正常输入批处理。
+
+## 接口与诊断
+
+协议沿现有输入通道传递 `InputCommand::Text`，使用独立 `TextResult` 回执，不能
+冒充键盘批次 ACK。调试客户端提供以下 JSONL 命令；实际 attachment 和键盘
+epoch 来自已有连接状态，generation/context 从前一次响应取得：
+
+```json
+{"id":101,"cmd":"text-open","window_id":1}
+{"id":102,"cmd":"text-snapshot","generation":1}
+{"id":103,"cmd":"text-apply","generation":1,"operation":{"kind":"begin","context":1,"composition":1}}
+{"id":104,"cmd":"text-apply","generation":1,"operation":{"kind":"update","composition":1,"serial":1,"preedit":{"text":[20013,25991],"cursor":2,"attributes":[0,0]}}}
+{"id":105,"cmd":"text-apply","generation":1,"operation":{"kind":"commit","composition":1,"serial":2,"text":[20013,25991]}}
+{"id":106,"cmd":"text-close","generation":1}
+```
+
+普通 EDIT 或不适合原生组词的选区使用一次性 `insert`，包含当前 context、新的
+transaction ID 和 UTF-16 text。它与 composition 共用单调 ID 域，不能重用编号
+重复提交。只读或敏感输入的能力与拒绝结果由原生上下文明确报告。
+
+`TextContext` 发布有界周边文本、选区、输入提示和插入点；敏感字段不发布正文、
+选区或插入点。窗口级几何仍属于已授权画面的信息。默认日志只保留文本长度
+等元数据，不记录周边正文或提交文本。
+插入点使用远端物理屏幕坐标。异步操作前后几何不一致时不发布旧插入点；host
+再校验位置、布局与输入版本。`TextGeometry` 不伪造捕获原点，未来客户端将它
+与匹配的 surface mapping 关联。普通 `TextResult` 不提供未绑定几何的 caret。
+
+## 部署与验收
+
+构建 `anyremote-windows-text-service` 得到 DLL 与安装工具；TIP 的机器级注册
+需要管理员权限，目标用户的启用和目标 UI 线程的临时激活是独立阶段。正式
+安装器的命令与卸载边界见部署包 README。host 通过显式
+`--text-service ABSOLUTE_TIP_DLL_PATH` 启用能力，未配置时返回 Unavailable。
+
+安装工具当前限定 `ANYREMOTE-LAB`。先以管理员执行 `install --dll ... --record ...`，
+再以目标交互用户执行 `enable --record ...`；运行时只检查启用状态，不替用户启用
+profile。结束后先停本轮测试进程，目标用户执行 `disable`，管理员执行 `uninstall`。
+完整命令见 [部署包 README](../apps/windows-text-service/README.md)。
+
+`anyremote-windows-host --text-fixture` 仅在 ANYREMOTE-LAB 创建自己的 RichEdit、
+EDIT 和焦点控件。验收依据控件原生正文、选区、TSF composition 观察和键鼠
+回执，不能只凭协议 Accepted 判定编辑已完成。
+
+```powershell
+./scripts/Test-RemoteText.ps1 -BinaryDirectory C:/AnyRemoteLab/text/binaries -TipDll C:/AnyRemoteLab/text/binaries/anyremote_windows_text_tip.dll -EvidenceDirectory C:/AnyRemoteLab/text/evidence-new
+```
+
+Windows TSF 的异步锁与原生组词机制依据微软文档：
+[RequestEditSession](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession)、
+[Compositions](https://learn.microsoft.com/en-us/windows/win32/tsf/compositions)。
+本轮普通权限、同架构 APP 的结果不推广为管理员 APP、安全桌面、全部第三方
+编辑器、客户端真实候选栏或物理跨屏的验收。
+
+## 本轮验证记录（2026-10-23）
+
+最终 VM 使用同一轮 `binaries-09`，原生编辑结果由独立 fixture 读取，不依赖协议
+回执推断。完整索引在忽略目录
+`artifacts/remote-text-20261023/acceptance-final.json`，各轮保留 `result.json`：
+
+| 验收 | 最终证据目录 | 结果 |
+| --- | --- | --- |
+| 远端文本 | `run-08` | 13 项通过，覆盖中文/emoji/组合字符、取消、重复及跳号拒绝、选区提交、普通 EDIT、只读/密码字段、应用主动结束组词、平移/缩放、断开/重连及强杀客户端 |
+| 布局变化清理 | `resize-probe-04` | 真实 F23 UP、原文恢复、原生 composition 归零，原输入 profile 五元组精确恢复 |
+| 普通控制 | `regression-normal-03` | 15 项通过 |
+| 窗口家族与 viewer focus | `regression-family-02` | 12 项通过 |
+| 媒体进程隔离 | `regression-media-02` | 7 项通过；媒体阻塞时按键/鼠标 UP 约 33 ms、Detach 约 60 ms，约 5 秒后确认回收测试媒体子进程 |
+
+最终文本轮次的 11 次在途清理全部到达 Complete，没有 OutcomeUnknown；这只是
+该轮观测结果，协议仍保留未知写入和失败清理的明确状态。显式 Focus reset 的一次
+恢复由客户端状态测试覆盖；最后一次 VM 普通回归没有再次触发该竞态。viewer
+交互回归通过自有窗口 WndProc 触发，不冒充本机物理鼠标验收。
+
+安装、启用、禁用、卸载及重装流程已验证。最后禁用并卸载本轮 TIP，八处注册树
+与基线一致，原预研 TIP 未改动，用户已有的禁用偏好保留；本轮测试任务和进程
+均为零。证据为 `registry-final-09-comparison.json` 和 `owned-cleanup-final-09.json`。
+本机 `REPRODUCE.md` 保存匹配二进制和新 ownership record 的重跑步骤。
+
+Windows workspace 测试、文档示例、严格 Clippy/rustdoc 和 Rust 1.88 检查通过；
+Linux 可移植模块测试、严格 Clippy 和 workspace 编译通过。最后修改的原生库、
+安装器和客户端分别补跑了对应检查。公共包通过打包后的独立构建。
+
+本轮 VM 为 96 DPI，未验收不同缩放显示器之间的切换，也没有人为延迟原生
+edit grant 的确定性 fixture。已验证持键与预编辑的独立清理，不据此宣称所有
+第三方文本控件的编辑锁时序均已覆盖。过程中一次 VM GPU/VMBus 蓝屏发生于新
+TIP 与 fixture 安装之前；独立诊断保存在 `environment/blue-screen/diagnosis.md`，
+未将其算作文本修复成果，也未修改驱动或系统服务。

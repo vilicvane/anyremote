@@ -44,6 +44,19 @@ pub struct Geometry {
     pub capture_origin: [i32; 2],
 }
 
+/// Native text observation geometry. It does not claim a capture origin or
+/// describe a presented image; future candidate placement must join matching
+/// window revisions with an actual surface mapping.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextGeometry {
+    pub position_revision: u64,
+    pub layout_revision: u64,
+    pub input_revision: u64,
+    pub window: [i32; 4],
+    pub client: [i32; 4],
+    pub dpi: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub window_id: u64,
@@ -112,6 +125,9 @@ pub struct InputRequest {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputCommand {
+    /// Text edits share input authorization and ordering, but their native
+    /// completion is asynchronous and never acknowledges a keyboard sequence.
+    Text { epoch: u64, command: TextCommand },
     Keyboard {
         sequence: u64,
         events: Vec<KeyboardEvent>,
@@ -149,6 +165,82 @@ pub enum InputCommand {
     },
     /// Release native input and invalidate its epoch, retaining the view.
     Release,
+}
+
+/// Explicit remote text-service operations. Generations are assigned by the
+/// host and never reconstructed from a window handle or native context epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextCommand {
+    Open {
+        window_id: u64,
+    },
+    Snapshot {
+        generation: u64,
+    },
+    Apply {
+        generation: u64,
+        operation: anyremote_text::Operation,
+    },
+    /// Exact-generation cleanup may use an old keyboard epoch after input
+    /// invalidation. It never authorizes further text or key operations.
+    Close {
+        generation: u64,
+    },
+}
+
+impl TextCommand {
+    /// Validate public remote operations; Abort remains a host-owned primitive.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Open { window_id } => {
+                anyhow::ensure!(*window_id != 0, "text window ID must be nonzero")
+            }
+            Self::Snapshot { generation } | Self::Close { generation } => {
+                anyhow::ensure!(*generation != 0, "text generation must be nonzero")
+            }
+            Self::Apply {
+                generation,
+                operation,
+            } => {
+                anyhow::ensure!(*generation != 0, "text generation must be nonzero");
+                anyhow::ensure!(
+                    !matches!(
+                        operation,
+                        anyremote_text::Operation::Abort { .. }
+                            | anyremote_text::Operation::Snapshot
+                    ),
+                    "use scoped text snapshot/close operations"
+                );
+                operation.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Log metadata without composition or committed text.
+    pub fn diagnostic(&self) -> serde_json::Value {
+        match self {
+            Self::Apply {
+                generation,
+                operation,
+            } => {
+                serde_json::json!({"Apply":{"generation":generation,"operation":operation.diagnostic()}})
+            }
+            _ => serde_json::json!(self),
+        }
+    }
+}
+
+impl InputCommand {
+    /// Metadata-only diagnostic projection, including text operations.
+    pub fn diagnostic(&self) -> serde_json::Value {
+        match self {
+            Self::Text { epoch, command } => {
+                serde_json::json!({"Text":{"epoch":epoch,"command":command.diagnostic()}})
+            }
+            _ => serde_json::json!(self),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +302,9 @@ pub enum ErrorCode {
     StaleAttachment,
     Busy,
     CleanupPending,
+    /// Native text cleanup is queued and still within its completion deadline.
+    /// Unlike CleanupPending this is progress, not a failed cleanup attempt.
+    TextCleanupInProgress,
     NotForeground,
     StaleGeometry,
     InputRejected,
@@ -262,6 +357,32 @@ pub enum RetirementReason {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerEvent {
+    /// Single terminal result for a text request, independent of keyboard ACKs.
+    /// An outer Err has no trustworthy native post-state; an Ok rejection keeps
+    /// the native context so cleanup ownership is not forgotten.
+    TextResult {
+        request_id: RequestId,
+        attachment: u64,
+        generation: Option<u64>,
+        outcome: Result<anyremote_text::Reply, anyremote_text::Failure>,
+        cleanup: Option<CleanupResult>,
+    },
+    /// Native context observation bound to a host-authorized window. Geometry
+    /// belongs to this observation, not necessarily a presented video frame.
+    TextContext {
+        attachment: u64,
+        generation: u64,
+        window_id: u64,
+        geometry: TextGeometry,
+        context: anyremote_text::Context,
+    },
+    /// Asynchronous text cleanup. Complete retires this generation. Pending
+    /// retains native ownership and cannot authorize a new control lease.
+    TextState {
+        attachment: u64,
+        generation: u64,
+        cleanup: CleanupResult,
+    },
     Welcome {
         version: u32,
         session_id: u64,
@@ -377,9 +498,12 @@ impl ServerEvent {
             | Self::KeyframeRequested { request_id, .. }
             | Self::Status { request_id, .. }
             | Self::InputResult { request_id, .. }
+            | Self::TextResult { request_id, .. }
             | Self::Error { request_id, .. } => Some(*request_id),
             Self::Welcome { .. }
             | Self::InputState { .. }
+            | Self::TextContext { .. }
+            | Self::TextState { .. }
             | Self::AttachmentRetired { .. }
             | Self::WindowOpened { .. }
             | Self::WindowChanged { .. }
@@ -389,5 +513,21 @@ impl ServerEvent {
             | Self::Lease { .. }
             | Self::Fault { .. } => None,
         }
+    }
+
+    /// Safe default protocol logging: omit native document excerpts and text
+    /// payloads while preserving identity, outcome and position metadata.
+    pub fn diagnostic(&self) -> serde_json::Value {
+        let mut value = serde_json::json!(self);
+        match self {
+            Self::TextResult {
+                outcome: Ok(reply), ..
+            } => value["TextResult"]["outcome"]["Ok"] = reply.diagnostic(),
+            Self::TextContext { context, .. } => {
+                value["TextContext"]["context"] = context.diagnostic()
+            }
+            _ => {}
+        }
+        value
     }
 }

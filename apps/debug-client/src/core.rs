@@ -4,12 +4,12 @@
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use crate::{
     attachment_switch::{AttachmentSwitch, Plan, Selection, Step},
-    input_state::InputState,
+    input_state::{FocusRecovery, InputState},
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
     Attachment, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome, InputRequest,
-    RequestId, ServerEvent, WindowInfo,
+    LeaseState, RequestId, ServerEvent, TextCommand, WindowInfo,
 };
 use serde_json::{Value, json};
 use std::{
@@ -40,6 +40,7 @@ struct Pending {
     ids: Vec<u64>,
     epoch: Option<u64>,
     release: bool,
+    reset: bool,
     started: Instant,
 }
 
@@ -50,6 +51,19 @@ struct ResumeAfterCleanup {
     epoch: u64,
     mapping: u64,
     deadline: Instant,
+    intent: ResumeIntent,
+}
+
+#[derive(Clone, Copy)]
+enum ResumeIntent {
+    Viewer,
+    Focus(FocusRecovery),
+}
+
+struct TextObservation {
+    attachment: u64,
+    generation: u64,
+    cleanup: Option<CleanupResult>,
 }
 
 pub(crate) struct ClientCore {
@@ -59,6 +73,11 @@ pub(crate) struct ClientCore {
     pub switching: AttachmentSwitch,
     remembered: Option<u64>,
     resume_after_cleanup: Option<ResumeAfterCleanup>,
+    /// Highest control or presented mapping observed for the current attachment;
+    /// this is only a recovery floor, never an input authorization snapshot.
+    observed_mapping: u64,
+    text_observation: Option<TextObservation>,
+    lease: LeaseState,
     wire: u64,
     pending: HashMap<u64, Pending>,
     pub input: InputState,
@@ -75,6 +94,9 @@ impl ClientCore {
             switching: AttachmentSwitch::default(),
             remembered,
             resume_after_cleanup: None,
+            observed_mapping: 0,
+            text_observation: None,
+            lease: LeaseState::Available,
             wire: 0,
             pending: HashMap::new(),
             input: InputState::default(),
@@ -133,6 +155,7 @@ impl ClientCore {
                 ids,
                 epoch,
                 release: false,
+                reset: false,
                 started: now,
             },
         );
@@ -148,12 +171,15 @@ impl ClientCore {
     pub fn send_input(&mut self, ids: Vec<u64>, command: InputCommand, now: Instant) -> Result<()> {
         let attachment = self.attached()?;
         let wire = self.next_id(ids, Some(self.input.epoch()), now)?;
-        self.pending
+        let pending = self
+            .pending
             .get_mut(&wire.get())
-            .expect("request registered")
-            .release = matches!(command, InputCommand::Release);
+            .expect("request registered");
+        pending.release = matches!(command, InputCommand::Release);
+        pending.reset = matches!(&command, InputCommand::Keyboard { events, .. }
+            if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]));
         self.log(
-            json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command}),
+            json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command.diagnostic()}),
         );
         self.effects.push(Effect::Input(InputRequest {
             id: wire,
@@ -161,6 +187,24 @@ impl ClientCore {
             command,
         }));
         Ok(())
+    }
+    /// Explicit debug text requests have their own terminal replies. They do
+    /// not create keyboard transitions, infer composition IDs, or replay text.
+    pub fn text(&mut self, id: u64, command: TextCommand, now: Instant) -> Result<()> {
+        command.validate()?;
+        ensure!(self.input.epoch() != 0, "text requires an input epoch");
+        ensure!(
+            matches!(command, TextCommand::Close { .. }) || self.input.synchronized(),
+            "text requires synchronized input"
+        );
+        self.send_input(
+            vec![id],
+            InputCommand::Text {
+                epoch: self.input.epoch(),
+                command,
+            },
+            now,
+        )
     }
     pub fn invalidate(&mut self) -> Result<anyremote_input::KeyboardEvent> {
         self.resume_after_cleanup = None;
@@ -184,21 +228,33 @@ impl ClientCore {
         self.flush_keys(now)
     }
 
-    /// A completed family-membership cleanup may resume exactly once while the
-    /// viewer stays focused. Rejection/focus loss retires this intent normally.
+    /// Resume after proven cleanup and a fresh presented mapping. Membership
+    /// changes require local focus; a rejected activation reset carries its own
+    /// one-shot explicit focus intent, including for the stdio debug interface.
     pub fn resume_input(
         &mut self,
         header: Option<&anyremote_session::media::VideoHeader>,
         now: Instant,
     ) -> Result<()> {
+        if let Some(header) = header
+            && self
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.id == header.attachment)
+        {
+            self.observed_mapping = self.observed_mapping.max(header.mapping_id);
+        }
         let Some(resume) = self.resume_after_cleanup else {
             return Ok(());
         };
         if now >= resume.deadline
-            || !self.input.focused()
+            || matches!(resume.intent, ResumeIntent::Viewer) && !self.input.focused()
             || !self.connected()
             || self.switching.busy()
         {
+            if now >= resume.deadline && matches!(resume.intent, ResumeIntent::Focus(_)) {
+                self.error(0, "focus_recovery_timeout", "focus reset recovery did not receive a fresh foreground mapping before its deadline");
+            }
             self.resume_after_cleanup = None;
             return Ok(());
         }
@@ -214,12 +270,16 @@ impl ClientCore {
                 .surfaces
                 .iter()
                 .any(|surface| surface.enabled && surface.foreground)
+            || matches!(resume.intent, ResumeIntent::Focus(focus) if !focus.matches(header, &self.windows))
         {
             return Ok(());
         }
         let attachment = attachment.id;
         let reset = self.invalidate()?;
-        self.input.queue_resume(reset, header, now);
+        match resume.intent {
+            ResumeIntent::Viewer => self.input.queue_resume(reset, header, now),
+            ResumeIntent::Focus(focus) => self.input.queue_focus_retry(reset, focus, header),
+        }
         self.flush_keys(now)?;
         self.control(0, Command::RequestKeyframe { attachment }, now)?;
         self.log(
@@ -251,6 +311,7 @@ impl ClientCore {
         );
         let target = crate::input_gate::hit_surface(point, header.size, &header.surfaces)
             .context("click has no captured native target")?;
+        self.resume_after_cleanup = None;
         let (sequence, cancelled) =
             self.input
                 .begin_click(header, target.window_id, button, now)?;
@@ -313,6 +374,7 @@ impl ClientCore {
     fn clear_attachment(&mut self, queue: bool) -> Result<()> {
         self.invalidate()?;
         self.attachment = None;
+        self.observed_mapping = 0;
         self.effects.push(Effect::ClearVideo { queue });
         Ok(())
     }
@@ -374,6 +436,8 @@ impl ClientCore {
     }
     pub fn on_disconnected(&mut self, reason: &str) -> Result<()> {
         self.connection = Connection::Disconnected;
+        self.text_observation = None;
+        self.lease = LeaseState::Available;
         if self.switching.busy() {
             self.remembered = None;
         }
@@ -395,13 +459,35 @@ impl ClientCore {
             .values()
             .map(|p| p.started + Duration::from_secs(10))
             .chain(self.resume_after_cleanup.map(|resume| resume.deadline))
+            .chain(self.switching.cleanup_deadline())
             .min()
     }
     pub fn timeout(&mut self, now: Instant) -> Result<()> {
         if self
+            .switching
+            .cleanup_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            let attachment = self
+                .switching
+                .cleanup_attachment()
+                .expect("cleanup deadline");
+            self.switching.fail_cleanup(attachment);
+            self.cancel_selection(
+                "cleanup_timeout",
+                "text cleanup was not confirmed; select again only after recovery",
+            );
+        }
+        if self
             .resume_after_cleanup
             .is_some_and(|resume| now >= resume.deadline)
         {
+            if matches!(
+                self.resume_after_cleanup.map(|r| r.intent),
+                Some(ResumeIntent::Focus(_))
+            ) {
+                self.error(0, "focus_recovery_timeout", "focus reset recovery did not receive a fresh foreground mapping before its deadline");
+            }
             self.resume_after_cleanup = None;
         }
         if self.deadline().is_some_and(|deadline| now >= deadline) {
@@ -437,6 +523,63 @@ impl ClientCore {
             self.windows.push(window.clone());
         }
         self.effects.push(Effect::WindowsChanged);
+    }
+
+    fn observe_text(&mut self, attachment: u64, generation: u64, cleanup: Option<&CleanupResult>) {
+        let relevant = self.attachment.as_ref().is_some_and(|a| a.id == attachment)
+            || self.switching.cleanup_attachment() == Some(attachment);
+        if !relevant
+            || self
+                .text_observation
+                .as_ref()
+                .is_some_and(|old| old.attachment == attachment && old.generation > generation)
+        {
+            return;
+        }
+        match &mut self.text_observation {
+            Some(old) if old.attachment == attachment && old.generation == generation => {
+                if let Some(cleanup) = cleanup {
+                    old.cleanup = Some(cleanup.clone());
+                }
+            }
+            slot => {
+                *slot = Some(TextObservation {
+                    attachment,
+                    generation,
+                    cleanup: cleanup.cloned(),
+                })
+            }
+        }
+    }
+
+    fn resume_switch_after_text(&mut self, now: Instant) -> Result<()> {
+        let Some(attachment) = self.switching.cleanup_attachment() else {
+            return Ok(());
+        };
+        if let Some(text) = &self.text_observation
+            && text.attachment == attachment
+        {
+            if matches!(&text.cleanup, Some(CleanupResult::Pending { error }) if error.code != anyremote_session::ErrorCode::TextCleanupInProgress)
+            {
+                self.switching.fail_cleanup(attachment);
+                self.cancel_selection(
+                    "cleanup_pending",
+                    "native text cleanup failed; automatic window switch cancelled",
+                );
+                return Ok(());
+            }
+            self.switching.text_cleanup(
+                attachment,
+                text.generation,
+                matches!(text.cleanup, Some(CleanupResult::Complete)),
+            );
+        }
+        self.switching
+            .lease_available(self.lease == LeaseState::Available);
+        if self.switching.finish_cleanup() {
+            self.drive_switch(None, now)?;
+        }
+        Ok(())
     }
     pub fn server(&mut self, event: ServerEvent, now: Instant) -> Result<()> {
         event.validate()?;
@@ -484,8 +627,10 @@ impl ClientCore {
                     self.disconnect(0)?;
                 } else {
                     self.invalidate()?;
+                    self.text_observation = None;
                     self.effects.push(Effect::ClearVideo { queue: false });
                     self.attachment = Some(attachment.clone());
+                    self.observed_mapping = 0;
                     self.update_window(window);
                     self.effects
                         .push(Effect::SelectWindow(attachment.window_id));
@@ -495,6 +640,13 @@ impl ClientCore {
             ServerEvent::Windows { windows, .. } => {
                 self.windows.clone_from(windows);
                 self.effects.push(Effect::WindowsChanged);
+            }
+            ServerEvent::Mapping {
+                attachment,
+                mapping_id,
+                ..
+            } if current(*attachment) => {
+                self.observed_mapping = self.observed_mapping.max(*mapping_id);
             }
             ServerEvent::WindowOpened { window } | ServerEvent::WindowChanged { window } => {
                 self.update_window(window)
@@ -513,6 +665,14 @@ impl ClientCore {
                 }
                 if confirmed && matches!(cleanup, CleanupResult::Complete) {
                     self.drive_switch(Some(&event), now)?;
+                } else if confirmed
+                    && matches!(cleanup, CleanupResult::Pending { error } if error.code == anyremote_session::ErrorCode::TextCleanupInProgress)
+                {
+                    self.switching.wait_cleanup(*attachment, now);
+                    if let Some(selection) = self.switching.complete_detach_intent() {
+                        self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event.diagnostic()}));
+                    }
+                    self.resume_switch_after_text(now)?;
                 } else if confirmed || was_current {
                     self.remembered = None;
                     self.cancel_selection(
@@ -520,6 +680,35 @@ impl ClientCore {
                         "retired attachment cleanup was not confirmed; select again to retry",
                     );
                 }
+            }
+            ServerEvent::TextContext {
+                attachment,
+                generation,
+                ..
+            } => {
+                self.observe_text(*attachment, *generation, None);
+                self.resume_switch_after_text(now)?;
+            }
+            ServerEvent::TextResult {
+                attachment,
+                generation: Some(generation),
+                cleanup,
+                ..
+            } => {
+                self.observe_text(*attachment, *generation, cleanup.as_ref());
+                self.resume_switch_after_text(now)?;
+            }
+            ServerEvent::TextState {
+                attachment,
+                generation,
+                cleanup,
+            } => {
+                self.observe_text(*attachment, *generation, Some(cleanup));
+                self.resume_switch_after_text(now)?;
+            }
+            ServerEvent::Lease { lease } => {
+                self.lease = lease.clone();
+                self.resume_switch_after_text(now)?;
             }
             ServerEvent::AttachmentRetired { attachment, .. } if current(*attachment) => {
                 self.remembered = None;
@@ -570,9 +759,39 @@ impl ClientCore {
                         false
                     };
                     if invalid || matches!(outcome, InputOutcome::Rejected { .. }) {
+                        let recovery = if pending.as_ref().is_some_and(|p| p.reset)
+                            && matches!(cleanup, Some(CleanupResult::Complete))
+                            && state.as_ref().is_some_and(|s| !s.keyboard.synchronized)
+                            && matches!(outcome, InputOutcome::Rejected { error }
+                                if matches!(error.code, anyremote_session::ErrorCode::InputRejected | anyremote_session::ErrorCode::StaleGeometry))
+                        {
+                            self.input.focus_recovery(now)
+                        } else {
+                            None
+                        };
+                        let failed_retry = self.input.focus_retry();
                         self.invalidate()?;
-                        if cleanup.is_none() && !pending.as_ref().is_some_and(|p| p.release) {
+                        if let Some(focus) = recovery {
+                            self.resume_after_cleanup = Some(ResumeAfterCleanup {
+                                epoch: state.as_ref().map_or(0, |s| s.keyboard.epoch),
+                                mapping: self.observed_mapping,
+                                deadline: focus.deadline(),
+                                intent: ResumeIntent::Focus(focus),
+                            });
+                            let attachment = self.attached()?;
+                            self.control(0, Command::RequestKeyframe { attachment }, now)?;
+                            self.log(json!({"event":"focus_recovery","attachment":attachment,
+                                "after_mapping":self.observed_mapping,"epoch":self.input.epoch()}));
+                        } else if cleanup.is_none() && !pending.as_ref().is_some_and(|p| p.release)
+                        {
                             self.send_input(vec![0], InputCommand::Release, now)?;
+                        }
+                        if failed_retry {
+                            self.error(
+                                0,
+                                "focus_recovery_failed",
+                                "focus reset retry rejected; explicit focus is required",
+                            );
                         }
                     } else {
                         self.flush_keys(now)?;
@@ -596,7 +815,11 @@ impl ClientCore {
                             .as_mut()
                             .expect("pending cleanup checked");
                         resume.mapping = resume.mapping.max(*mapping);
-                    } else {
+                    } else if !matches!(cleanup, Some(CleanupResult::Complete))
+                        || !self
+                            .resume_after_cleanup
+                            .is_some_and(|r| matches!(r.intent, ResumeIntent::Focus(_)))
+                    {
                         self.resume_after_cleanup = None;
                     }
                 } else if self.input.snapshot(None, &state.keyboard.clone().into())? {
@@ -608,6 +831,7 @@ impl ClientCore {
                             epoch: state.keyboard.epoch,
                             mapping: *mapping,
                             deadline: now + Duration::from_secs(5),
+                            intent: ResumeIntent::Viewer,
                         });
                     }
                     if cleanup.is_none() {
@@ -694,20 +918,25 @@ impl ClientCore {
             }
             _ => {}
         }
+        let diagnostic = event.diagnostic();
         if let Some(pending) = pending {
             for id in pending.ids {
                 if id == 0 {
-                    self.log(json!({"event":"server","message":event}));
+                    self.log(json!({"event":"server","message":diagnostic}));
                 } else {
-                    self.log(json!({"event":"reply","id":id,"wire_id":wire,"message":event}));
+                    self.log(json!({"event":"reply","id":id,"wire_id":wire,"message":diagnostic}));
                 }
             }
         } else {
-            self.log(json!({"event":"server","message":event}));
+            self.log(json!({"event":"server","message":diagnostic}));
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
+mod focus_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_tests;
