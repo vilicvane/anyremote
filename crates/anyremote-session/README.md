@@ -69,7 +69,8 @@ must not be treated as permission to acquire a replacement input lease.
 `Geometry` carries physical screen rectangles and capture origin. Pointer points
 are physical image pixels. Only the host resolves a saved mapping into its native
 window snapshot; received geometry never creates a native window token. Resize
-requests specify physical client area. This phase has no text/IME channel.
+requests specify physical client area. Remote text operations share the input
+channel as described below; client-local IME integration remains separate.
 
 `VideoHeader.surfaces` and `Mapping.surfaces` describe one composed family in
 top-to-bottom order, bounded to 16 surfaces. Each surface retains its native
@@ -127,7 +128,7 @@ alpha is an optional raw plane in memory; media framing chooses raw or LZ4 on
 the wire, verifies its exact dimensions, and never substitutes opaque pixels for
 corrupt alpha.
 
-## Checks
+## Remote text
 
 Text operations use the existing input stream and the current synchronized input
 epoch/control lease. `TextCommand::Open` names a server-authorized family window;
@@ -149,6 +150,8 @@ available control lease; `CleanupPending` denotes failure and must not trigger a
 automatic replacement. These notifications can arrive before the Detach reply
 because control and input use separate QUIC streams. Failed or unknown text
 outcomes retain cleanup ownership and never authorize replaying committed text.
+
+## Checks
 
 ```console
 cargo test -p anyremote-session
