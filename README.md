@@ -1,47 +1,38 @@
-# AnyRemote
+# AnyRemote macOS Remote research
 
-以单个 APP 为单位的远程交互项目。正式版从 Windows 开始，使用 Rust 开发。
+This independent checkout tracks [`research/macos-app-remoting`](https://github.com/vilicvane/anyremote/tree/research/macos-app-remoting). It preserves the macOS experiments, reports, and dependency snapshot from commit [`4f720fb`](https://github.com/vilicvane/anyremote/commit/4f720fb2dc8d51ef0de9e0cdd8617f9e7b424ed3). The directory split on 2026-10-23 does not constitute new device validation.
 
-`main` 是正式开发分支，已建立首批可复用 Rust crates，尚无完整产品客户端。包采用 MIT 许可证，尚未发布到 crates.io。
+The research covers controlling apps on a Mac from clients on different platforms. It is not a formal macOS product backend.
 
-| 包 | 能力 |
-| --- | --- |
-| [anyremote-windows-graphics](crates/anyremote-windows-graphics/) | 共享 D3D11 设备、自有图像、GPU 颜色转换与透明度处理 |
-| [anyremote-windows-video](crates/anyremote-windows-video/) | Media Foundation H.264 编解码、流换代、关键帧与有界背压 |
-| [anyremote-windows-capture](crates/anyremote-windows-capture/) | Windows 窗口/显示器捕获与自有 GPU 帧 |
-| [anyremote-input](crates/anyremote-input/) | 原始键盘发送/接收同步与键鼠输入所有权 |
-| [anyremote-windows-control](crates/anyremote-windows-control/) | 窗口生命周期、事件与几何观测、共享状态的原生键鼠控制 |
-| [anyremote-windows-audio](crates/anyremote-windows-audio/) | Windows 进程音频、默认麦克风及事件取消 |
-| [anyremote-windows-webauthn](crates/anyremote-windows-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
-| [anyremote-tmux](crates/anyremote-tmux/) | Linux 上的 tmux pane 输入输出、状态快照及 tmux PTY 附着 |
+## Start here
 
-模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
+- [Native probes, fixtures, bridge, IME and client entry points](experiments/mac-remote/README.md)
+- [Capability and permission boundaries](docs/mac-remote-capabilities.md)
+- [Capture and input results](docs/mac-remote-prestudy.md)
+- [Lock, sleep and session return](docs/mac-remote-session-prestudy.md)
+- [Virtual display lifecycle](docs/mac-remote-virtual-display-prestudy.md)
+- [QUIC interaction and control ownership](docs/mac-remote-interaction-prestudy.md)
+- [Native IME experiments](docs/mac-remote-ime-prestudy.md)
+- [H.264 latency, recovery and consent-overlay findings](docs/mac-remote-video-prestudy.md)
 
-GPU 视频往返及实验 VM 中的输入→捕获→编解码→实际显示像素验收见 [Video Demo](demos/video/README.md)。
-
-Windows host 与独立协议调试客户端的启动、JSONL 调用、可交互画面及完整链路验收见 [远程调试入口](docs/remote-debug.md)。它们使用内部 `anyremote-session` 包协调 QUIC、附着、输入租约和视频状态。
-
-Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，
-运行 `./scripts/Start-TerminalDemo.ps1` 打开；使用 QUIC 和 Windows Terminal，独立于图形桌面 Demo。
-
-## 工作目录
-
-```text
-anyremote/
-  .git/         正式版仓库，分支 main
-  AGENTS.md     开发约定和预研入口
-  docs/         正式版文档
-  crates/       独立可打包的 Rust 库
-  research/     独立预研仓库，分支 research/windows-app-remoting
-  artifacts/    本机实验数据，不进入 Git
-```
-
-两个仓库都使用 `https://github.com/vilicvane/anyremote.git` 作为远端，具有独立的 Git 历史。`research/` 被正式版忽略，不是子模块，也不是产品构建依赖。
-
-新机器需要查阅预研源码时，在正式版根目录执行：
+The Windows research viewer uses the graphics and video crates inside this checkout. The remaining repository files are the fork-time dependency/reference snapshot. Formal development continues on `main`; do not redirect the viewer's path dependencies to another checkout.
 
 ```sh
-git clone --single-branch --branch research/windows-app-remoting https://github.com/vilicvane/anyremote.git research
+cargo test --locked --manifest-path experiments/mac-remote/link/Cargo.toml
 ```
 
-模块位置、验证结论及本机实验数据的位置见 [预研参考](docs/research-reference.md)。
+Native macOS builds require the Mac SDK and device permissions described by each tool's README. Code and unit-test checks do not replace device acceptance.
+
+## Local layout and evidence
+
+On the existing workstation this clone is `anyremote/research-macos/`, alongside the separate Windows research clone `anyremote/research/`. Each has its own `.git` directory; neither is a submodule or linked worktree.
+
+Historical report references to `artifacts/...` still resolve from the outer `anyremote/` directory. Experiment logs, identities, credentials and old binaries are not copied into this clone or committed. Other relative source/build paths in the macOS reports refer to this checkout's root. Inspect old absolute launch paths before rerunning anything, and supply fresh explicit output/identity paths.
+
+To obtain this research on another machine:
+
+```sh
+git clone --single-branch --branch research/macos-app-remoting https://github.com/vilicvane/anyremote.git research-macos
+```
+
+Repository boundaries and working rules are in [AGENTS.md](AGENTS.md).
