@@ -12,6 +12,7 @@ use tokio::{
 };
 
 pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
+    bridge.send(Message::Listening).await?;
     println!(
         "{}",
         serde_json::json!({"event":"ready","pid":std::process::id(),"listen":server.local_addr()?.to_string(),"session_id":bridge.session_id,"windows":bridge.targets})
@@ -41,6 +42,7 @@ pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
     let mut accepting = Box::pin(server.accept());
     loop {
         tokio::select! {
+            _=bridge.stopped()=>break,
             _=tokio::signal::ctrl_c()=>break,
             _=&mut quit=>break,
             accepted=&mut accepting=>{

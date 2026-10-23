@@ -89,6 +89,66 @@ pub struct Attachment {
     pub window_id: u64,
 }
 
+/// A host-configured launch entry. Executable paths and command lines stay local.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherInfo {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppState {
+    Starting,
+    Running,
+    CloseRequested,
+}
+
+/// A process-lifetime APP, independent of connections, views and window count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppInfo {
+    pub app_id: u64,
+    pub launcher_id: Option<String>,
+    pub label: String,
+    /// Diagnostic only; the host retains the native process identity.
+    pub process_id: Option<u32>,
+    pub state: AppState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowsSessionState {
+    RemoteAllowed,
+    /// Remote input is denied; native release / return has not completed yet.
+    Returning,
+    LocalOnly,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowsSessionReason {
+    ExplicitReturn,
+    LocalTakeover,
+    Locked,
+    Disconnected,
+    SecureDesktop,
+    Logoff,
+    Unavailable,
+}
+
+/// Windows logon identity and local authority, not the network host incarnation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsSessionInfo {
+    pub windows_session_id: u32,
+    /// Stable SHA-256 hex digest of native SessionIdentity. Never sends user SID,
+    /// logon authentication ID or original lock-state details to the peer.
+    pub session_identity: String,
+    /// Nonzero grant allocated by the local host/broker, never by a network peer.
+    pub generation: u64,
+    pub revision: u64,
+    pub state: WindowsSessionState,
+    pub reason: Option<WindowsSessionReason>,
+    pub cleanup: CleanupResult,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
     pub id: RequestId,
@@ -96,6 +156,20 @@ pub struct ControlRequest {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
+    ListLaunchers,
+    ListApps,
+    LaunchApp {
+        launcher_id: String,
+    },
+    /// Requests normal application close. It never authorizes process termination.
+    CloseApp {
+        app_id: u64,
+    },
+    WindowsSessionStatus,
+    /// Return authority locally. There is deliberately no network Resume command.
+    ReturnLocal {
+        expected_revision: u64,
+    },
     ListWindows,
     Attach {
         window_id: u64,
@@ -311,6 +385,10 @@ pub enum ErrorCode {
     SourceClosed,
     Codec,
     Platform,
+    SessionUnavailable,
+    StaleSession,
+    UnknownLauncher,
+    UnknownApp,
 }
 
 /// A typed cause. Diagnostic text is for display, never protocol decisions.
@@ -357,6 +435,43 @@ pub enum RetirementReason {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerEvent {
+    Launchers {
+        request_id: RequestId,
+        launchers: Vec<LauncherInfo>,
+    },
+    Apps {
+        request_id: RequestId,
+        apps: Vec<AppInfo>,
+    },
+    /// Stable APP identity is available before any window must exist.
+    AppLaunched {
+        request_id: RequestId,
+        app: AppInfo,
+    },
+    /// Acknowledges only a normal close request; observe AppExited for termination.
+    AppCloseRequested {
+        request_id: RequestId,
+        app: AppInfo,
+    },
+    AppChanged {
+        app: AppInfo,
+    },
+    AppExited {
+        app_id: u64,
+        exit_code: Option<u32>,
+    },
+    WindowsSessionStatus {
+        request_id: RequestId,
+        status: WindowsSessionInfo,
+    },
+    /// Acknowledges acceptance. Returning is not proof of completed native return.
+    LocalReturnRequested {
+        request_id: RequestId,
+        status: WindowsSessionInfo,
+    },
+    WindowsSessionChanged {
+        status: WindowsSessionInfo,
+    },
     /// Single terminal result for a text request, independent of keyboard ACKs.
     /// An outer Err has no trustworthy native post-state; an Ok rejection keeps
     /// the native context so cleanup ownership is not forgotten.
@@ -490,7 +605,13 @@ impl ServerEvent {
     /// Correlation is structural. Pushes cannot masquerade as request replies.
     pub fn request_id(&self) -> Option<RequestId> {
         match self {
-            Self::Windows { request_id, .. }
+            Self::Launchers { request_id, .. }
+            | Self::Apps { request_id, .. }
+            | Self::AppLaunched { request_id, .. }
+            | Self::AppCloseRequested { request_id, .. }
+            | Self::WindowsSessionStatus { request_id, .. }
+            | Self::LocalReturnRequested { request_id, .. }
+            | Self::Windows { request_id, .. }
             | Self::Attached { request_id, .. }
             | Self::Detached { request_id, .. }
             | Self::Activation { request_id, .. }
@@ -501,6 +622,9 @@ impl ServerEvent {
             | Self::TextResult { request_id, .. }
             | Self::Error { request_id, .. } => Some(*request_id),
             Self::Welcome { .. }
+            | Self::AppChanged { .. }
+            | Self::AppExited { .. }
+            | Self::WindowsSessionChanged { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }

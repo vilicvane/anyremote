@@ -21,6 +21,12 @@ impl Runtime {
                     crate::text::failure(FailureKind::StaleContext, error.to_string())
                 })?;
             if !matches!(command, TextCommand::Close { .. }) {
+                if !self.authority.allowed() {
+                    return Err(crate::text::failure(
+                        FailureKind::StaleContext,
+                        "Windows session authority was revoked",
+                    ));
+                }
                 self.require_observed()
                     .map_err(crate::text::platform_failure)?;
             }
@@ -86,6 +92,11 @@ impl Runtime {
                     .command(request.attachment, epoch, request.id, command),
             }
         })();
+        if result.is_ok() && matches!(command, TextCommand::Apply { .. }) {
+            // Apply is asynchronous: this records an admitted user operation,
+            // not confirmation that the target APP has completed its edit.
+            self.record_user_activity();
+        }
         if let Err(failure) = result {
             self.input_event(
                 connection,

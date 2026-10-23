@@ -1,12 +1,85 @@
 use super::{
-    ActivationOutcome, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome,
-    InputRequest, InputSnapshot, KeyboardEvent, ServerEvent, WindowInfo, WindowRole,
+    ActivationOutcome, AppInfo, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome,
+    InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo, ServerEvent, WindowInfo, WindowRole,
+    WindowsSessionInfo, WindowsSessionState,
 };
+
+fn launcher_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+        "invalid configured launcher identity"
+    );
+    Ok(())
+}
+
+impl LauncherInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        launcher_id(&self.id)?;
+        anyhow::ensure!(
+            !self.label.is_empty() && self.label.len() <= 1024 && !self.label.contains('\0'),
+            "invalid launcher label"
+        );
+        Ok(())
+    }
+}
+
+impl AppInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.app_id != 0 && self.process_id != Some(0),
+            "invalid APP identity"
+        );
+        if let Some(id) = &self.launcher_id {
+            launcher_id(id)?;
+        }
+        anyhow::ensure!(
+            !self.label.is_empty() && self.label.len() <= 1024 && !self.label.contains('\0'),
+            "invalid APP label"
+        );
+        Ok(())
+    }
+}
+
+impl WindowsSessionInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.session_identity.len() == 64
+                && self.session_identity.bytes().all(|c| c.is_ascii_hexdigit())
+                && self.generation != 0
+                && self.revision != 0,
+            "invalid Windows session identity or authority revision"
+        );
+        anyhow::ensure!(
+            self.state != WindowsSessionState::RemoteAllowed
+                || matches!(self.cleanup, CleanupResult::Complete),
+            "remote authority cannot resume with pending native cleanup"
+        );
+        if let CleanupResult::Pending { error } = &self.cleanup {
+            anyhow::ensure!(
+                error.message.len() <= 4096 && !error.message.contains('\0'),
+                "invalid Windows session cleanup diagnostic"
+            );
+        }
+        Ok(())
+    }
+}
 
 impl ControlRequest {
     /// Validate scalar wire limits before issuing native operations.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.command {
+            Command::LaunchApp {
+                launcher_id: ref id,
+            } => launcher_id(id)?,
+            Command::CloseApp { app_id } => anyhow::ensure!(app_id != 0, "APP ID must be nonzero"),
+            Command::ReturnLocal { expected_revision } => anyhow::ensure!(
+                expected_revision != 0,
+                "expected session revision must be nonzero"
+            ),
             Command::Attach { window_id } => {
                 anyhow::ensure!(window_id != 0, "window ID must be nonzero")
             }
@@ -160,6 +233,44 @@ impl ServerEvent {
     /// that a wire result does not contradict its own observed state.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
+            Self::Launchers { launchers, .. } => {
+                anyhow::ensure!(launchers.len() <= 64, "launcher count exceeds limit");
+                for (index, launcher) in launchers.iter().enumerate() {
+                    launcher.validate()?;
+                    anyhow::ensure!(
+                        !launchers[..index]
+                            .iter()
+                            .any(|other| other.id == launcher.id),
+                        "duplicate launcher identity"
+                    );
+                }
+            }
+            Self::Apps { apps, .. } => {
+                anyhow::ensure!(apps.len() <= 64, "APP count exceeds limit");
+                for (index, app) in apps.iter().enumerate() {
+                    app.validate()?;
+                    anyhow::ensure!(
+                        !apps[..index].iter().any(|other| other.app_id == app.app_id),
+                        "duplicate APP identity"
+                    );
+                }
+            }
+            Self::AppLaunched { app, .. }
+            | Self::AppCloseRequested { app, .. }
+            | Self::AppChanged { app } => app.validate()?,
+            Self::AppExited { app_id, .. } => {
+                anyhow::ensure!(*app_id != 0, "APP ID must be nonzero")
+            }
+            Self::WindowsSessionStatus { status, .. } | Self::WindowsSessionChanged { status } => {
+                status.validate()?
+            }
+            Self::LocalReturnRequested { status, .. } => {
+                status.validate()?;
+                anyhow::ensure!(
+                    status.state != WindowsSessionState::RemoteAllowed,
+                    "accepted local return must already deny remote authority"
+                );
+            }
             Self::TextResult {
                 attachment,
                 generation,

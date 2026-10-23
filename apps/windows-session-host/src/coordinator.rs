@@ -1,0 +1,1018 @@
+use crate::{
+    control_model::{AgentConfig, AgentSignal},
+    journal::{Journal, LaunchRecovery, Phase, require_startable},
+    native::{self, Handle},
+    provider_model::{Config, Signal},
+    provider_receipt,
+    startup_policy::{self, StartupPolicy},
+};
+use anyhow::{Context, Result, bail, ensure};
+use anyremote_windows_session::{
+    LaunchOptions, LockState, Process, ProcessLifetime, Session, SessionChange, SessionObserver,
+    TokenPolicy,
+};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{GetCurrentProcess, GetCurrentProcessId, WaitForSingleObject},
+};
+
+const STARTUP: Duration = Duration::from_secs(120);
+const JOURNAL: &str = "journal.json";
+
+struct Args(BTreeMap<String, OsString>);
+impl Args {
+    fn parse() -> Result<(String, Self)> {
+        let mut all = std::env::args_os().skip(1);
+        let command = all
+            .next()
+            .context("commands: list, start, return, stop, recover, protect-credential")?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid command"))?;
+        let mut values = BTreeMap::new();
+        while let Some(flag) = all.next() {
+            let flag = flag
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid flag"))?;
+            ensure!(flag.starts_with("--"), "unexpected argument");
+            let value = if flag == "--software" {
+                "true".into()
+            } else {
+                all.next().context("flag requires a value")?
+            };
+            ensure!(values.insert(flag, value).is_none(), "duplicate argument");
+        }
+        Ok((command, Self(values)))
+    }
+    fn value(&mut self, name: &str) -> Result<OsString> {
+        self.0
+            .remove(name)
+            .with_context(|| format!("{name} is required"))
+    }
+    fn string(&mut self, name: &str) -> Result<String> {
+        self.value(name)?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("{name} must be Unicode"))
+    }
+    fn path(&mut self, name: &str) -> Result<PathBuf> {
+        let path = PathBuf::from(self.value(name)?);
+        native::no_reparse(&path)?;
+        Ok(path)
+    }
+    fn finish(self) -> Result<()> {
+        ensure!(self.0.is_empty(), "unknown arguments: {:?}", self.0.keys());
+        Ok(())
+    }
+}
+fn emit(event: &str, value: serde_json::Value) -> Result<()> {
+    let mut output = std::io::stdout().lock();
+    serde_json::to_writer(&mut output, &json!({"event":event,"data":value}))?;
+    writeln!(output)?;
+    output.flush()?;
+    Ok(())
+}
+pub fn run() -> Result<()> {
+    let (command, mut args) = Args::parse()?;
+    if command == "protect-credential" {
+        let output = args.path("--output")?;
+        args.finish()?;
+        native::credential::protect(&output)?;
+        return emit("credential_protected", json!({"path":output}));
+    }
+    native::require_system()?;
+    native::enable_session_privileges()?;
+    match command.as_str() {
+        "list" => {
+            args.finish()?;
+            let mut sessions = Vec::new();
+            for snapshot in anyremote_windows_session::enumerate()? {
+                let session = Session::open(snapshot.session_id)?;
+                sessions.push(json!({"identity":session.identity(),"snapshot":snapshot}));
+            }
+            emit("sessions", json!(sessions))
+        }
+        "start" => start(args),
+        "return" | "stop" => {
+            let directory = args.path("--run-directory")?;
+            args.finish()?;
+            let journal = load(&directory)?;
+            let mut orphaned_host = None;
+            if command == "stop" {
+                journal.require_complete()?;
+                if !native::process_alive(journal.controller_pid, journal.controller_created_100ns)?
+                {
+                    let identity = journal.host.as_ref().context("no host was launched")?;
+                    let host = Process::open_checked(identity)?;
+                    ensure!(host.try_wait()?.is_none(), "host already exited");
+                    orphaned_host = Some(host);
+                }
+            } else {
+                ensure!(
+                    native::process_alive(
+                        journal.controller_pid,
+                        journal.controller_created_100ns,
+                    )?,
+                    "controller exited; use recover"
+                );
+            }
+            let config = agent(&journal);
+            let signal = if command == "return" {
+                AgentSignal::ReturnRequested
+            } else {
+                AgentSignal::Stop
+            };
+            native::signal(native::open_event(&config.event_name(signal), true)?.0)?;
+            let mut host_exit_confirmed = false;
+            if let Some(host) = orphaned_host {
+                ensure!(
+                    host.wait(native::CONFIRM)?.is_some(),
+                    "recovered host did not confirm exit; APP processes were not terminated"
+                );
+                host_exit_confirmed = true;
+            }
+            emit(
+                "requested",
+                json!({"operation":command,"run_id":journal.run_id,"host_exit_confirmed":host_exit_confirmed}),
+            )
+        }
+        "recover" => {
+            let directory = args.path("--run-directory")?;
+            args.finish()?;
+            recover(&directory)
+        }
+        _ => bail!("unknown command"),
+    }
+}
+fn load(directory: &Path) -> Result<Journal> {
+    native::protected(directory)?;
+    let path = directory.join(JOURNAL);
+    native::protected(&path)?;
+    let journal: Journal = serde_json::from_slice(&native::read(&path, 65536)?)?;
+    journal.validate()?;
+    ensure!(
+        journal.directory == directory,
+        "journal belongs to another run directory"
+    );
+    Ok(journal)
+}
+fn save(journal: &Journal) -> Result<()> {
+    native::journal(&journal.directory.join(JOURNAL), journal)
+}
+fn phase(journal: &mut Journal, value: Phase) -> Result<()> {
+    journal.phase = value;
+    save(journal)?;
+    emit("phase", json!({"run_id":journal.run_id,"phase":value}))
+}
+fn agent(journal: &Journal) -> AgentConfig {
+    AgentConfig {
+        run_id: journal.run_id.clone(),
+        generation: journal.generation,
+        session: journal.session.clone(),
+        controller_pid: journal.controller_pid,
+        controller_created_100ns: journal.controller_created_100ns,
+    }
+}
+
+fn receipt_binding(journal: &Journal) -> provider_receipt::Binding {
+    provider_receipt::Binding {
+        run_id: journal.run_id.clone(),
+        generation: journal.generation,
+        target_session_id: journal.session.session_id,
+        target_logon_time_100ns: journal.session.logon_time_100ns,
+        target_authentication_id: journal.session.authentication_id,
+        user_sid: journal.session.user_sid.clone(),
+        controller_pid: journal.controller_pid,
+        controller_created_100ns: journal.controller_created_100ns,
+    }
+}
+
+fn provider_closed(journal: &Journal) -> Result<bool> {
+    let path = journal.directory.join(provider_receipt::FILE_NAME);
+    let service = native::account_sid("NT SERVICE\\TermService")?;
+    native::protected_writer(&path, Some(&service))?;
+    Ok(provider_receipt::read(&path, &receipt_binding(journal))?.is_some())
+}
+
+struct Events {
+    provider: [Handle; 7],
+    agent: [Handle; 5],
+}
+const PROVIDER: [Signal; 7] = [
+    Signal::Connect,
+    Signal::Revoke,
+    Signal::Ready,
+    Signal::DisplayReady,
+    Signal::Done,
+    Signal::Failed,
+    Signal::InputActivity,
+];
+const AGENT: [AgentSignal; 5] = [
+    AgentSignal::Revoke,
+    AgentSignal::ReturnRequested,
+    AgentSignal::Ready,
+    AgentSignal::Cleaned,
+    AgentSignal::Stop,
+];
+impl Events {
+    fn new(provider: &Config, agent: &AgentConfig, service: &str) -> Result<Self> {
+        let provider = PROVIDER.map(|s| {
+            if s == Signal::InputActivity {
+                return native::event(
+                    &agent.input_activity_event_name(),
+                    &[(service, 0x100000), (&agent.session.user_sid, 2)],
+                    false,
+                );
+            }
+            native::event(
+                &provider.event_name(s),
+                &[(
+                    service,
+                    match s {
+                        Signal::Connect | Signal::Revoke => 0x100000,
+                        _ => 2,
+                    },
+                )],
+                true,
+            )
+        });
+        let agent = AGENT.map(|s| {
+            native::event(
+                &agent.event_name(s),
+                &[(
+                    &agent.session.user_sid,
+                    match s {
+                        AgentSignal::Revoke | AgentSignal::Stop => 0x100000,
+                        _ => 0x100002,
+                    },
+                )],
+                true,
+            )
+        });
+        Ok(Self {
+            provider: array(provider)?,
+            agent: array(agent)?,
+        })
+    }
+    fn p(&self, signal: Signal) -> HANDLE {
+        self.provider[PROVIDER.iter().position(|s| *s == signal).unwrap()].0
+    }
+    fn a(&self, signal: AgentSignal) -> HANDLE {
+        let index = match signal {
+            AgentSignal::Revoke => 0,
+            AgentSignal::ReturnRequested => 1,
+            AgentSignal::Ready => 2,
+            AgentSignal::Cleaned => 3,
+            AgentSignal::Stop => 4,
+        };
+        self.agent[index].0
+    }
+}
+fn array<const N: usize>(values: [Result<Handle>; N]) -> Result<[Handle; N]> {
+    Ok(values
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .unwrap_or_else(|_| unreachable!()))
+}
+
+fn start(mut args: Args) -> Result<()> {
+    let session_id: u32 = args.string("--session-id")?.parse()?;
+    let directory = args.path("--run-directory")?;
+    let provider = args.path("--provider")?;
+    let host = args.path("--host")?;
+    let identity = args.path("--identity")?;
+    let launchers = args.path("--launchers")?;
+    let credential = args.path("--credential-file")?;
+    let user_name = args.string("--user")?;
+    let domain = args.string("--domain")?;
+    let listen = args.string("--listen")?;
+    let _: std::net::SocketAddr = listen.parse()?;
+    let software = args.0.remove("--software").is_some();
+    let text_service = args.0.remove("--text-service").map(PathBuf::from);
+    args.finish()?;
+    if let Some(path) = &text_service {
+        native::protected(path)?;
+        ensure!(path.is_file(), "text service must be an existing DLL file");
+    }
+    let session = Session::open(session_id)?;
+    let original = session.read()?;
+    require_startable(&original)?;
+    let sid = &session.identity().user_sid;
+    ensure!(
+        native::account_sid(&format!("{domain}\\{user_name}"))? == *sid,
+        "configured credentials name a different session user"
+    );
+    native::protected(&credential)?;
+    let service = native::account_sid("NT SERVICE\\TermService")?;
+    native::grant_controller_queries(&service, sid)?;
+    native::create_directory(&directory, &native::file_acl(&[&service, sid], true))?;
+    // SAFETY: The current pseudo handle is borrowed only for its creation time.
+    let (pid, created) = unsafe {
+        (
+            GetCurrentProcessId(),
+            native::process_created(GetCurrentProcess())?,
+        )
+    };
+    let mut journal = Journal {
+        run_id: native::uuid()?,
+        generation: native::now_100ns(),
+        session: session.identity().clone(),
+        original,
+        controller_pid: pid,
+        controller_created_100ns: created,
+        directory: directory.clone(),
+        host: None,
+        phase: Phase::Prepared,
+        provider_requested: false,
+        agent_launch_requested: false,
+        launch_recovery: LaunchRecovery::Clear,
+        agent_cleaned: false,
+        provider_done: false,
+        local_takeover: false,
+        handoff_ambiguous: false,
+        console_restored: false,
+        failure: None,
+    };
+    save(&journal)?;
+    let config = Config {
+        run_id: journal.run_id.clone(),
+        generation: journal.generation,
+        target_session_id: session_id,
+        target_logon_time_100ns: journal.session.logon_time_100ns,
+        target_authentication_id: journal.session.authentication_id,
+        user_sid: sid.clone(),
+        user_name,
+        domain,
+        credential_file: directory.join("credential.bin"),
+        controller_pid: pid,
+        controller_created_100ns: created,
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    let agent = agent(&journal);
+    for (source, name, readers, max) in [
+        (
+            provider,
+            "anyremote_windows_session_provider.dll",
+            vec![service.as_str()],
+            256 * 1024 * 1024,
+        ),
+        (
+            host,
+            "anyremote-windows-host.exe",
+            vec![sid.as_str()],
+            256 * 1024 * 1024,
+        ),
+        (
+            std::env::current_exe()?,
+            "anyremote-windows-session-host.exe",
+            vec![sid.as_str()],
+            256 * 1024 * 1024,
+        ),
+        (identity, "server.json", vec![sid.as_str()], 65536),
+        (launchers, "launchers.json", vec![sid.as_str()], 65536),
+        (credential, "credential.bin", vec![service.as_str()], 65536),
+    ] {
+        native::new_file(
+            &directory.join(name),
+            &native::read(&source, max)?,
+            &native::file_acl(&readers, false),
+        )?;
+    }
+    native::new_file(
+        &directory.join("connection.json"),
+        &serde_json::to_vec_pretty(&config)?,
+        &native::file_acl(&[&service], false),
+    )?;
+    native::new_file(
+        &directory.join("agent.json"),
+        &serde_json::to_vec_pretty(&agent)?,
+        &native::file_acl(&[sid], false),
+    )?;
+    native::new_file(
+        &directory.join(provider_receipt::FILE_NAME),
+        &[],
+        &format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{service})"),
+    )?;
+    native::create_directory(
+        &directory.join("host-logs"),
+        &format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{sid})"),
+    )?;
+    let events = Events::new(&config, &agent, &service)?;
+    let mut observer = session.observe()?;
+    let mut startup = StartupPolicy::new(journal.session.clone(), journal.original.clone());
+    let result = (|| -> Result<()> {
+        emit(
+            "prepared",
+            json!({"run_id":journal.run_id,"directory":directory,"provider_dll":directory.join("anyremote_windows_session_provider.dll"),"provider_record":directory.join("provider-install.json"),"controller_pid":pid,"session_id":session_id,"generation":journal.generation,"startup_deadline_seconds":STARTUP.as_secs()}),
+        )?;
+        journal.provider_requested = true;
+        phase(&mut journal, Phase::Connecting)?;
+        native::signal(events.p(Signal::Connect))?;
+        let authorized = wait_start(&mut journal, &events, &observer, &mut startup)?;
+        let mut launch = LaunchOptions::new(directory.join("anyremote-windows-host.exe"));
+        launch.create_no_window = true;
+        launch.token_policy = TokenPolicy::RequireNonElevated;
+        launch.args = vec![
+            "--identity".into(),
+            directory.join("server.json").into(),
+            "--launchers".into(),
+            directory.join("launchers.json").into(),
+            "--session-control".into(),
+            directory.join("agent.json").into(),
+            "--listen".into(),
+            listen.into(),
+            "--log-directory".into(),
+            directory.join("host-logs").into(),
+        ];
+        if software {
+            launch.args.push("--software".into());
+        }
+        if let Some(path) = text_service {
+            // TIP registration names this exact installed path; never copy or install it here.
+            launch.args.extend(["--text-service".into(), path.into()]);
+        }
+        ensure!(
+            poll_startup(&mut journal, &events, &observer, &mut startup)?,
+            "session observations changed continuously before host launch"
+        );
+        ensure!(
+            startup.can_launch(),
+            "remote state changed before host launch"
+        );
+        journal.agent_launch_requested = true;
+        journal.launch_recovery = LaunchRecovery::Unknown;
+        phase(&mut journal, Phase::LaunchingAgent)?;
+        let host = match authorized.launch(&launch) {
+            Ok(host) => host,
+            Err(error) => {
+                if let anyremote_windows_session::Error::LaunchCleanup { process, .. } = &error {
+                    record_failed_launch(&mut journal, process)
+                        .with_context(|| format!("{error}"))?;
+                } else {
+                    journal.agent_launch_requested = false;
+                    journal.launch_recovery = LaunchRecovery::Clear;
+                    save(&journal)?;
+                }
+                return Err(error.into());
+            }
+        };
+        journal.host = Some(host.identity().clone());
+        journal.launch_recovery = LaunchRecovery::Clear;
+        save(&journal)?;
+        wait_agent_ready(&mut journal, &events, &observer, &host)?;
+        phase(&mut journal, Phase::Active)?;
+        emit(
+            "ready",
+            json!({"run_id":journal.run_id,"host":journal.host,"listen_ready":true}),
+        )?;
+        loop {
+            match native::wait(
+                &[
+                    events.a(AgentSignal::ReturnRequested),
+                    events.p(Signal::Done),
+                    events.p(Signal::Failed),
+                    host.handle(),
+                    observer.event(),
+                ],
+                None,
+            )? {
+                0 => break,
+                1 => {
+                    ensure!(
+                        provider_closed(&journal)?,
+                        "provider Done has no matching durable Close receipt"
+                    );
+                    journal.provider_done = true;
+                    save(&journal)?;
+                    break;
+                }
+                2 => bail!("provider reported failure; native closure not yet proven"),
+                3 => bail!("host exited without a cleanup confirmation"),
+                4 => {
+                    if changed(&mut journal, &observer)? {
+                        break;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        restore(
+            &session,
+            &observer,
+            &mut journal,
+            Some(&events),
+            Some(&host),
+        )?;
+        emit(
+            "returned",
+            json!({"run_id":journal.run_id,"local_takeover":journal.local_takeover,"host_alive":host.try_wait()?.is_none(),"stop_required":true}),
+        )?;
+        // Keep read-only host queries alive after return until an explicit local stop.
+        native::wait(&[events.a(AgentSignal::Stop), host.handle()], None)?;
+        native::signal(events.a(AgentSignal::Stop))?;
+        ensure!(
+            host.wait(native::CONFIRM)?.is_some(),
+            "host did not stop; APP processes were not terminated"
+        );
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        // Independent revoke requests close authority even if a later proof cannot be obtained.
+        let _ = native::signal(events.a(AgentSignal::Revoke));
+        if journal.require_automatic_return().is_ok() {
+            let _ = native::signal(events.p(Signal::Revoke));
+        }
+        journal.fail(format!("{error:#}"));
+        save(&journal)?;
+        emit(
+            "pending",
+            json!({"run_id":journal.run_id,"reason":journal.failure}),
+        )?;
+    }
+    let _ = observer.shutdown(Duration::from_secs(2));
+    result
+}
+
+fn wait_start(
+    journal: &mut Journal,
+    events: &Events,
+    observer: &SessionObserver,
+    policy: &mut StartupPolicy,
+) -> Result<Session> {
+    let deadline = Instant::now() + STARTUP;
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "provider setup confirmation deadline expired"
+        );
+        if !poll_startup(journal, events, observer, policy)? {
+            continue;
+        }
+        if policy.ready() && policy.display_ready() && journal.phase == Phase::Connecting {
+            phase(journal, Phase::ProviderReady)?;
+        }
+        if policy.can_launch() {
+            // Reopen the full SID/LUID/logon identity after the connection transfer.
+            // WTS calls may dispatch notifications: consume them again before admission.
+            let revision = observer.revision();
+            let session = Session::open_checked(&journal.session)?;
+            policy.verify_identity(session.identity());
+            let snapshot = session.read()?;
+            policy.observe(&SessionChange {
+                revision,
+                snapshot: snapshot.clone(),
+                causes: Default::default(),
+            });
+            persist_startup_facts(journal, policy)?;
+            emit(
+                "startup_identity_checked",
+                json!({"run_id":journal.run_id,"phase":journal.phase,"revision":revision,"snapshot":snapshot,"policy":policy}),
+            )?;
+            if !poll_startup(journal, events, observer, policy)? {
+                continue;
+            }
+            if policy.can_launch()
+                && observer.revision() == revision
+                && startup_policy::remote_unlocked(&snapshot)
+            {
+                return Ok(session);
+            }
+            // A concurrent observation changed the basis of the full check.
+            // Revalidate immediately only if it supplied another admissible state.
+            if policy.can_launch() {
+                continue;
+            }
+        }
+        let mut handles = vec![
+            events.p(Signal::Done),
+            events.p(Signal::Failed),
+            events.a(AgentSignal::ReturnRequested),
+            observer.event(),
+        ];
+        if !policy.ready() {
+            handles.push(events.p(Signal::Ready));
+        }
+        if !policy.display_ready() {
+            handles.push(events.p(Signal::DisplayReady));
+        }
+        // Read all signals and observations on waking; an already-set Ready must
+        // never bypass a simultaneous cancellation or consume a refresh hint.
+        native::wait(&handles, Some(deadline)).with_context(|| {
+            format!(
+                "waiting for provider setup during {:?}: {policy:?}",
+                journal.phase
+            )
+        })?;
+    }
+}
+
+fn signaled(handle: HANDLE) -> Result<bool> {
+    // SAFETY: Caller retains this event or process handle through the nonblocking query.
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(windows::core::Error::from_thread().into()),
+    }
+}
+
+fn wait_agent_ready(
+    journal: &mut Journal,
+    events: &Events,
+    observer: &SessionObserver,
+    host: &Process,
+) -> Result<()> {
+    let deadline = Instant::now() + STARTUP;
+    let mut ready = false;
+    loop {
+        ensure!(Instant::now() < deadline, "host readiness deadline expired");
+        let revision = observer.revision();
+        // A host has been created, so setup lock transitions no longer apply.
+        // Consume native causes before treating simultaneous network Ready as success.
+        ensure!(
+            !changed(journal, observer)?,
+            "session authority changed while waiting for host Ready"
+        );
+        for (handle, reason) in [
+            (events.p(Signal::Done), "provider closed"),
+            (events.p(Signal::Failed), "provider failed"),
+            (
+                events.a(AgentSignal::ReturnRequested),
+                "local return requested",
+            ),
+            (host.handle(), "host exited"),
+        ] {
+            ensure!(!signaled(handle)?, "{reason} before host Ready");
+        }
+        ready |= signaled(events.a(AgentSignal::Ready))?;
+        if ready {
+            match observer.current() {
+                Ok(snapshot) => {
+                    if observer.revision() != revision {
+                        continue;
+                    }
+                    ensure!(
+                        startup_policy::remote_unlocked(&snapshot),
+                        "host Ready has no active unlocked remote session"
+                    );
+                    return Ok(());
+                }
+                Err(anyremote_windows_session::Error::StateChanged) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut handles = vec![
+            events.p(Signal::Done),
+            events.p(Signal::Failed),
+            events.a(AgentSignal::ReturnRequested),
+            host.handle(),
+            observer.event(),
+        ];
+        if !ready {
+            handles.push(events.a(AgentSignal::Ready));
+        }
+        native::wait(&handles, Some(deadline))?;
+    }
+}
+
+fn poll_startup(
+    journal: &mut Journal,
+    events: &Events,
+    observer: &SessionObserver,
+    policy: &mut StartupPolicy,
+) -> Result<bool> {
+    for (handle, signal) in [
+        (events.p(Signal::Done), startup_policy::Signal::Done),
+        (events.p(Signal::Failed), startup_policy::Signal::Failed),
+        (
+            events.a(AgentSignal::ReturnRequested),
+            startup_policy::Signal::ReturnRequested,
+        ),
+        (events.p(Signal::Ready), startup_policy::Signal::Ready),
+        (
+            events.p(Signal::DisplayReady),
+            startup_policy::Signal::DisplayReady,
+        ),
+    ] {
+        if signaled(handle)? {
+            policy.signal(signal);
+        }
+    }
+    let mut drained = false;
+    for _ in 0..256 {
+        match observer.try_recv() {
+            Ok(Some(change)) => {
+                policy.observe(&change);
+                persist_startup_facts(journal, policy)?;
+                emit(
+                    "session_observed",
+                    json!({"run_id":journal.run_id,"phase":journal.phase,"revision":change.revision,"causes":change.causes,"snapshot":change.snapshot,"policy":policy}),
+                )?;
+            }
+            Ok(None) => {
+                drained = true;
+                break;
+            }
+            Err(anyremote_windows_session::Error::StateChanged) => {
+                policy.invalidate();
+                drained = true;
+                emit(
+                    "session_refreshing",
+                    json!({"run_id":journal.run_id,"phase":journal.phase}),
+                )?;
+                break;
+            }
+            Err(error) => {
+                policy.observation_failed();
+                persist_startup_facts(journal, policy)?;
+                emit(
+                    "session_observation_failed",
+                    json!({"run_id":journal.run_id,"phase":journal.phase,"error":error.to_string()}),
+                )?;
+                return Err(error.into());
+            }
+        }
+    }
+    if !drained {
+        // Bound one drain so repeated observations cannot starve the setup deadline.
+        // Its event remains signaled; the next pass consumes the remaining state.
+        policy.invalidate();
+    }
+    if let Some(reason) = policy.rejection() {
+        persist_startup_facts(journal, policy)?;
+        emit(
+            "startup_rejected",
+            json!({"run_id":journal.run_id,"phase":journal.phase,"reason":reason,"policy":policy}),
+        )?;
+        bail!("provider startup rejected: {reason:?}");
+    }
+    Ok(drained)
+}
+
+fn persist_startup_facts(journal: &mut Journal, policy: &StartupPolicy) -> Result<()> {
+    if (policy.local_takeover() && !journal.local_takeover)
+        || (policy.ambiguous_handoff() && !journal.handoff_ambiguous)
+    {
+        journal.local_takeover |= policy.local_takeover();
+        journal.handoff_ambiguous |= policy.ambiguous_handoff();
+        save(journal)?;
+    }
+    Ok(())
+}
+fn changed(journal: &mut Journal, observer: &SessionObserver) -> Result<bool> {
+    let mut revoked = false;
+    let deadline = Instant::now() + native::CONFIRM;
+    loop {
+        match observer.try_recv() {
+            Ok(Some(change)) => {
+                journal.local_takeover |= change.causes.local_takeover;
+                revoked |=
+                    change.causes.local_takeover || change.causes.logoff || change.causes.lock;
+                if revoked {
+                    save(journal)?;
+                }
+                emit(
+                    "session_observed",
+                    json!({"run_id":journal.run_id,"phase":journal.phase,"revision":change.revision,"causes":change.causes,"snapshot":change.snapshot,"revoke":revoked,"local_takeover":journal.local_takeover}),
+                )?;
+            }
+            Ok(None) => break,
+            Err(anyremote_windows_session::Error::StateChanged) => {
+                native::wait(&[observer.event()], Some(deadline))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if revoked {
+        save(journal)?;
+    }
+    Ok(revoked)
+}
+
+fn record_failed_launch(journal: &mut Journal, process: &ProcessLifetime) -> Result<()> {
+    // Failure to read creation time does not discard the exact native handle.
+    // A later in-process exit confirmation remains usable even without a record.
+    journal.launch_recovery = process
+        .identity()
+        .map(LaunchRecovery::Suspended)
+        .unwrap_or(LaunchRecovery::Unknown);
+    let recorded = save(journal);
+    let terminated = process.terminate(1, Duration::from_secs(2));
+    if terminated.is_ok() {
+        journal.launch_recovery = LaunchRecovery::Clear;
+        journal.agent_launch_requested = false;
+        save(journal)?;
+    }
+    recorded?;
+    terminated.context("failed suspended launch still has an unconfirmed process lifetime")?;
+    Ok(())
+}
+
+fn recover_failed_launch(journal: &mut Journal) -> Result<()> {
+    match &journal.launch_recovery {
+        LaunchRecovery::Clear => return Ok(()),
+        LaunchRecovery::Unknown => {
+            bail!("launch outcome has no retained pre-resume identity; local recovery is required")
+        }
+        LaunchRecovery::Suspended(identity) => {
+            if let Some(process) = ProcessLifetime::open_checked(identity)? {
+                process.terminate(1, Duration::from_secs(2))?;
+            }
+        }
+    }
+    // Only the persisted pre-resume case reaches here. A normally running host
+    // still requires its explicit Cleaned proof, regardless of process exit.
+    journal.launch_recovery = LaunchRecovery::Clear;
+    journal.agent_launch_requested = false;
+    save(journal)
+}
+fn confirm(
+    observer: &SessionObserver,
+    condition: impl Fn(&anyremote_windows_session::SessionSnapshot) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + native::CONFIRM;
+    loop {
+        match observer.current() {
+            Ok(snapshot) if condition(&snapshot) => return Ok(()),
+            Ok(_) | Err(anyremote_windows_session::Error::StateChanged) => (),
+            Err(error) => return Err(error.into()),
+        }
+        native::wait(&[observer.event()], Some(deadline))?;
+        loop {
+            match observer.try_recv() {
+                Ok(Some(_)) => (),
+                Ok(None) | Err(anyremote_windows_session::Error::StateChanged) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn restore(
+    session: &Session,
+    observer: &SessionObserver,
+    journal: &mut Journal,
+    events: Option<&Events>,
+    host: Option<&Process>,
+) -> Result<()> {
+    journal.require_launch_settled()?;
+    // Reopen only existing objects during recovery; missing objects never prove completion.
+    let mut retained = Vec::new();
+    let config = agent(journal);
+    let mut get_agent = |signal| -> Result<HANDLE> {
+        if let Some(events) = events {
+            return Ok(events.a(signal));
+        }
+        retained.push(native::open_event(&config.event_name(signal), true)?);
+        Ok(retained.last().unwrap().0)
+    };
+    if journal.agent_launch_requested && !journal.agent_cleaned {
+        phase(journal, Phase::CleaningAgent)?;
+        let revoke = get_agent(AgentSignal::Revoke)?;
+        let cleaned = get_agent(AgentSignal::Cleaned)?;
+        native::signal(revoke)?;
+        let mut wait = vec![cleaned];
+        if let Some(host) = host {
+            wait.push(host.handle());
+        }
+        ensure!(
+            native::wait(&wait, Some(Instant::now() + native::CONFIRM))? == 0,
+            "host exited before confirming input/text cleanup"
+        );
+        journal.agent_cleaned = true;
+        save(journal)?;
+    }
+    changed(journal, observer)?;
+    // There is no cancellable LockWorkStation transaction. New starts reject
+    // locked sessions; legacy/anomalous records must await actual local takeover
+    // and native provider closure, without initiating a connection or late lock.
+    let manual_only = journal.original.lock != LockState::Unlocked;
+    if manual_only {
+        ensure!(
+            journal.local_takeover && session.read()?.is_console(),
+            "original lock cannot be restored automatically; return locally before recovery"
+        );
+    }
+    if journal.provider_requested && !journal.provider_done && provider_closed(journal)? {
+        journal.provider_done = true;
+        save(journal)?;
+    }
+    if journal.provider_requested && !journal.provider_done {
+        journal.require_automatic_return()?;
+        phase(journal, Phase::ClosingProvider)?;
+        let names: Config = serde_json::from_slice(&native::read(
+            &journal.directory.join("connection.json"),
+            16384,
+        )?)?;
+        names.validate().map_err(anyhow::Error::msg)?;
+        ensure!(
+            names.run_id == journal.run_id
+                && names.generation == journal.generation
+                && names.target_session_id == journal.session.session_id
+                && names.target_logon_time_100ns == journal.session.logon_time_100ns
+                && names.target_authentication_id == journal.session.authentication_id
+                && names.user_sid == journal.session.user_sid,
+            "provider configuration belongs to another run or logon"
+        );
+        let wait = (|| -> Result<()> {
+            let pair;
+            let (revoke, done) = if let Some(events) = events {
+                (events.p(Signal::Revoke), events.p(Signal::Done))
+            } else {
+                pair = [
+                    native::open_event(&names.event_name(Signal::Revoke), true)?,
+                    native::open_event(&names.event_name(Signal::Done), false)?,
+                ];
+                (pair[0].0, pair[1].0)
+            };
+            native::signal(revoke)?;
+            native::wait(&[done], Some(Instant::now() + Duration::from_secs(35)))?;
+            Ok(())
+        })();
+        // The provider may exit after flushing and before signaling. Its durable
+        // Close proof remains authoritative even after all event handles vanish.
+        if !provider_closed(journal)? {
+            wait?;
+            bail!("provider Done has no matching durable Close receipt");
+        }
+        journal.provider_done = true;
+        save(journal)?;
+    }
+    ensure!(
+        !journal.handoff_ambiguous,
+        "ambiguous startup handoff: input/provider cleanup may be confirmed, but automatic console or lock restoration is not authorized"
+    );
+    // Console notifications after our own provider close/console request cannot
+    // prove a human takeover. Preserve only the takeover observed before those
+    // mutations; our own connection cannot stand in for a local takeover.
+    if journal.local_takeover {
+        ensure!(
+            session.read()?.is_console(),
+            "local takeover is no longer the console; refusing to override it"
+        );
+        journal.console_restored = true;
+    } else {
+        journal.require_automatic_return()?;
+        phase(journal, Phase::RestoringConsole)?;
+        session.connect_console()?;
+        confirm(observer, |s| s.is_console())?;
+        journal.console_restored = true;
+        save(journal)?;
+    }
+    journal.require_complete()?;
+    journal.failure = None;
+    phase(journal, Phase::Complete)
+}
+
+fn recover(directory: &Path) -> Result<()> {
+    let mut journal = load(directory)?;
+    if journal.phase == Phase::Complete {
+        return emit("complete", json!({"run_id":journal.run_id}));
+    }
+    ensure!(
+        !native::process_alive(journal.controller_pid, journal.controller_created_100ns)?,
+        "original controller is still alive; request return instead"
+    );
+    if let Err(error) = recover_failed_launch(&mut journal) {
+        journal.fail(format!("{error:#}"));
+        save(&journal)?;
+        return Err(error);
+    }
+    let session = Session::open_checked(&journal.session)?;
+    let mut observer = session.observe()?;
+    let host = journal
+        .recovery_host()
+        .map(Process::open_checked)
+        .transpose();
+    let result = match host {
+        Ok(host) => restore(&session, &observer, &mut journal, None, host.as_ref()),
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = &result {
+        journal.fail(format!("{error:#}"));
+        save(&journal)?;
+    }
+    let _ = observer.shutdown(Duration::from_secs(2));
+    result?;
+    // Stopping an already-cleaned host is separate from proving restoration. A
+    // process-query failure here must not undo the completed restoration facts.
+    let host_alive = journal
+        .host
+        .as_ref()
+        .map(|host| native::process_alive(host.pid, host.creation_time_100ns))
+        .transpose();
+    let (host_stop_required, host_status_error) = match host_alive {
+        Ok(alive) => (Some(alive.unwrap_or(false)), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+    emit(
+        "recovered",
+        json!({"run_id":journal.run_id,"host_stop_required":host_stop_required,"host_status_error":host_status_error}),
+    )
+}

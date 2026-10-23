@@ -13,6 +13,21 @@ pub struct Request {
 #[serde(tag = "cmd", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Command {
     List,
+    Launchers,
+    Apps,
+    Launch {
+        launcher_id: String,
+    },
+    #[serde(rename = "close-app")]
+    CloseApp {
+        app_id: u64,
+    },
+    #[serde(rename = "windows-session")]
+    WindowsSession,
+    #[serde(rename = "return-local")]
+    ReturnLocal {
+        expected_revision: u64,
+    },
     Attach {
         window_id: u64,
     },

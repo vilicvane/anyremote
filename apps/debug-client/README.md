@@ -12,7 +12,7 @@ payload, certificate private key or per-frame pixel dump is logged.
 cargo build -p anyremote-debug-client
 target/debug/anyremote-debug-client identities --directory artifacts/new-debug-identity
 target/debug/anyremote-debug-client --connect 127.0.0.1:44330 --identity artifacts/new-debug-identity/client.json
-# Optional: attach a known host window after the Welcome message.
+# Optional: attach a known host window after Welcome and Windows authorization.
 target/debug/anyremote-debug-client --connect 127.0.0.1:44330 --identity artifacts/new-debug-identity/client.json --attach 42
 # Automation mode: additionally read JSON lines from stdin; EOF exits.
 target/debug/anyremote-debug-client --connect 127.0.0.1:44330 --identity artifacts/new-debug-identity/client.json --stdio
@@ -84,7 +84,11 @@ five-second deadline. Pending cleanup, failed reset, local focus loss and
 attachment changes never trigger a reset loop. Scripted sessions without native
 viewer focus must explicitly use `focus` or `inputreset` after cleanup.
 
-Wait for `connected` and the server `Welcome` event before sending requests.
+Wait for `connected`, the server `Welcome` event and a Windows session status
+with `state="RemoteAllowed"` before requesting APP, view or input changes.
+The client automatically queries the Windows session, APPs and configured
+launchers after Welcome. Read-only catalogs and status remain available when
+remote authority is unavailable.
 Each command has a caller-assigned nonzero `id`; IDs must be unique while a
 request remains outstanding. Server replies are correlated with that ID and
 also include their internal `wire_id`.
@@ -104,6 +108,34 @@ also include their internal `wire_id`.
 | `{"id":10,"cmd":"disconnect"}` | Close QUIC; host performs owned input cleanup. |
 | `{"id":11,"cmd":"reconnect"}` | Reconnect after `disconnected`; reattach the previous ID only in the same host session. |
 | `{"id":12,"cmd":"quit"}` | Close connection/window and terminate. In `--stdio` mode, EOF also terminates. |
+| `{"id":40,"cmd":"launchers"}` | List configured launcher IDs and labels. |
+| `{"id":41,"cmd":"apps"}` | List APP lifetimes, including APPs without a window yet. |
+| `{"id":42,"cmd":"launch","launcher_id":"editor"}` | Launch a host-authorized entry; no executable path or command line is accepted. |
+| `{"id":43,"cmd":"close-app","app_id":7}` | Request graceful close; wait for `AppExited` to confirm process exit. |
+| `{"id":44,"cmd":"windows-session"}` | Query the bound Windows logon identity, authority generation and revision. |
+| `{"id":45,"cmd":"return-local","expected_revision":3}` | Request local return using the observed revision; immediately stop local remote-input intent. |
+
+`AppLaunched` returns a stable APP ID before its windows necessarily exist.
+`WindowOpened` supplies selectable windows asynchronously. Disconnecting or
+detaching preserves the APP. A managed APP can remain alive without windows;
+`AppExited` confirms that its Job has no remaining processes. `AppClosed` applies
+only to the historical `--window` / `--app-window` debug groups when their last
+included window closes. `AppCloseRequested` confirms a normal
+close request, not termination: an application may keep a save dialog open.
+The local `state` output includes `apps`, `launchers`, `windows_session` and
+`remote_allowed` alongside attachment and input state.
+
+The host's network `session_id`, Windows logon identity digest, local authority
+generation, APP ID and input epoch have separate lifetimes. A reconnect confirms
+Windows authority again before reattaching. `return-local` acknowledges only
+request acceptance through `LocalReturnRequested`; `Returning` means native
+return or cleanup is still pending. `WindowsSessionChanged` reports the final
+state. Local takeover, locking or session disconnection cancels queued input,
+focus recovery and automatic reattachment, clears the picture, and denies late
+activation/reset replies. The connection can remain open for status queries.
+There is no network resume command. Only a local host/broker grant can supply a
+new generation, after which a new explicit focus or click is still required;
+old keyboard, pointer and text operations are never replayed.
 
 After a `focus` result with `Activation.outcome="Foreground"`, wait for the
 automatic reset's accepted `InputResult` with

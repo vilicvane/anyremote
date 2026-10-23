@@ -17,6 +17,9 @@ fn error() -> Failure {
 pub(super) fn active() -> ClientCore {
     let mut core = ClientCore::new(None);
     core.connection = Connection::Connected;
+    core.authority
+        .observe(&super::session_tests::allowed(1, 1))
+        .unwrap();
     core.attachment = Some(Attachment {
         id: 10,
         connection_id: 1,
@@ -239,6 +242,9 @@ fn late_detached_for_old_attachment_does_not_cancel_new_selection() {
 fn first_idr_before_attached_survives_clear_effect_before_presentation() {
     let mut core = ClientCore::new(None);
     core.connection = Connection::Connected;
+    core.authority
+        .observe(&super::session_tests::allowed(1, 1))
+        .unwrap();
     core.select(1, Some(20), Instant::now()).unwrap();
     let wire = core.wire;
     // Apply effects from the selection before the network has sent first media.

@@ -11,6 +11,7 @@
 | `anyremote-text` | UTF-16 上下文、组词与一次性提交模型、严格事务序号、类型化失败及正文脱敏诊断 | 网络授权、原生编辑、客户端输入法与候选界面 |
 | `anyremote-windows-text` | 强窗口身份下的异步 TSF 会话、上下文通知、组词与提交、显式撤销和清理结果 | TIP 安装、APP 授权、控制租约、协议与客户端输入法接入 |
 | `anyremote-windows-control` | 强窗口生命周期、事件观测与桌面发现事实、物理几何与版本、显式窗口 scope 内的串行键鼠控制、联合 reset 与失败清理保留 | APP 家族归属/授权策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
+| `anyremote-windows-session` | 登录强身份、事件驱动的 WTS 事实、显式连接/断开/锁定请求、保留进程强身份的目标用户启动 | 远端授权、RDS provider/IDD、APP 归属、凭据、恢复日志与本机锁态策略 |
 | `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-windows-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
 | `anyremote-tmux` | Linux 上的 tmux Control Mode、pane 输入输出与状态快照、tmux PTY 附着、明确 detach/reap | 认证、网络、控制端租约、终端渲染与完整状态恢复、布局与会话结束策略 |
@@ -25,6 +26,8 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 `anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。
 
+`anyremote-windows-session` 只返回经验证的 Windows 登录身份与事实，不把 WTS 连接成功当作远端授权。`apps/windows-session-host` 协调特权连接和恢复日志，`apps/windows-session-provider` 与 `drivers/windows-remote-display` 承担平台接入，交互用户 `windows-host` 用 Windows Job 管理配置启动的 APP。它们属于应用层，不因每项内部状态而新增公共 crate。详细边界与入口见 [Windows 会话与 APP](windows-session.md)。
+
 host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，主进程保留窗口强身份、APP 目录、输入与映射验证。这个边界处理已复现的 CaptureService 同步关闭死锁，保持同设备 GPU 图像协同；它属于应用层故障策略，不把进程管理或私有 IPC 加入公共捕获库。故障后不自动重建以免继续遗留服务端资源，具体期限、状态与验收见 [关闭死锁诊断](capture-service-deadlock.md)。
 
 应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理原生输入清理，`WindowStream` 管理多表面捕获绑定、私有 GPU 合成与视频发送，独立有界线程持有编码器。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
@@ -33,7 +36,7 @@ host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，�
 
 每个包有独立 metadata、MIT 文件、README、变更记录、rustdoc 和示例。公共条目缺文档会导致编译失败。当前版本为 0.1.0，尚未承诺稳定 API；后续不兼容修改提升 0.x minor，兼容修复提升 patch。发布前单独检查包名、版本和 crates.io 状态。
 
-窗口、图形、视频、原生文本、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 和 text 模型无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
+窗口、Windows 会话、图形、视频、原生文本、音频和认证仅在 Windows 导出运行接口；tmux 在 Linux 导出运行接口，使用调用方的 Tokio runtime 和系统 tmux；input 和 text 模型无平台依赖。Windows 目标为当前完整功能系统，未加入旧系统回退层。MSRV 声明为 Rust 1.88；workspace 锁定依赖供开发/CI 复现，公共库依赖仍使用兼容版本范围。
 
 库不启动全局 runtime、不引入轮询计时器、不擅自启动提权助手、不改变设备默认设置。阻塞 API 明确标注，回调不承担未界定的后台队列。源关闭、设备变化、取消、输入同步失败与系统错误可由调用方区分；系统错误保留原始 HRESULT 和错误链。
 
@@ -55,7 +58,7 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 
 窗口观测和 Windows 输入放在同一个 `anyremote-windows-control`：两者共享 `TrackedWindow`，避免各包分别保存 HWND 生命周期、DPI 和目标资格。它依赖 `anyremote-input` 的接收状态机，不复制键盘所有权。捕获继续独立，只由应用将其源和帧关联到同一窗口身份；编解码、传输仍不进入控制包。
 
-公开的 `WindowTracker::discover` 返回有界桌面观察、原生 owner/root/z-order/style 事实及无法读取的条目，不决定 APP 归属。`InputController::set_targets` 接收同一 tracker 的显式强窗口身份；增加成员保留 epoch，删除成员先联合释放并使其失同步，失败时保留原 scope 和未释放的输入。一个 family 共用原有接收器与按钮所有权，不按表面另建控制器。host 的 `--window` 只授权指定 root 及同进程 owner/menu 后代；`--app-window` 额外保留进程生命周期授权其独立顶层窗口。这是内部应用策略，不把 PID 等同通用 APP，也不扩展为跨进程家族。
+公开的 `WindowTracker::discover` 返回有界桌面观察、原生 owner/root/z-order/style 事实及无法读取的条目，不决定 APP 归属。`InputController::set_targets` 接收同一 tracker 的显式强窗口身份；增加成员保留 epoch，删除成员先联合释放并使其失同步，失败时保留原 scope 和未释放的输入。一个 family 共用原有接收器与按钮所有权，不按表面另建控制器。host 的 `--window` 只授权指定 root 及同进程 owner/menu 后代；`--app-window` 额外保留进程生命周期授权其独立顶层窗口。配置启动的 APP 则持有自己的 Windows Job，允许经过 Job 归属验证的跨进程窗口家族。这些都是内部应用策略，不把 PID 等同通用 APP；跨进程目录归属也不自动扩大底层 `BeginClick` 的同进程 owner 范围。
 
 需要协调的状态有三个不同层次：窗口 `WindowId` 防止句柄复用；位置/布局/输入版本判断当前几何是否可用；连接内部的键盘 epoch 与批次号管理远端持键，鼠标也携带同一 epoch。它们不能互相替代。普通平移不改变布局版本，已投递的原生事件仍使旧输入几何失效；新 reset 会联合清理键盘和鼠标。输入控制器每个进程/桌面仅允许一个，失败 UP 保留，Drop 后未清理完的状态转入隔离记录并阻止接管。具体线程、事件交错和原生注入限制见包 README。
 
@@ -63,8 +66,8 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 | --- | --- | --- |
 | 音频编码与呈现 | Opus 适配、音频播放，按时钟/缓冲状态划分 | D3D11 图像/转换和 H.264 已抽取；视频窗口、交换链与 APP/桌面合成仍在应用层 |
 | TSF 输入法后续 | 管理员 APP 的固定目标 broker 与客户端适配分别接入 | 普通权限远端已拆为 text 模型、Windows 适配和独立 TIP 部署；本机输入法及跨权限入口留待对应阶段 |
-| 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 驱动、签名和安装器不是普通应用层 rlib，仍有已记录的 RDP 接管限制 |
-| 更广泛的 APP/桌面归属 | 基于公开 discovery token 扩展应用层策略 | 当前 host 已实现显式 root/进程授权的同进程窗口家族；跨进程 APP、完整桌面及启动器策略不固定到基础包 |
+| 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 会话库与应用层协调器已接入；驱动、签名和安装器不作为普通 rlib，仍有已记录的 RDP 接管限制 |
+| 更广泛的 APP/桌面归属 | 基于公开 discovery token 扩展应用层策略 | host 已支持显式 root/进程授权及配置启动的 Job APP；完整桌面与外部 broker 归属仍待实现，启动器策略不固定到基础包 |
 | QUIC | 复用 Quinn，应用层只抽象所需通道语义 | 预研同步适配器自带全局 runtime、固定 ALPN、证书名和每 APP 连接约定，不直接作为公共 API |
 | 文件/剪贴板与协议 | 消息模型、文件接收状态机和 Windows 剪贴板适配分开 | 预研代码含固定实验限额、同步应答和磁盘 staging 策略，需要结合正式数据通道设计 |
 
@@ -84,7 +87,7 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
-cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --locked
+cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --exclude anyremote-windows-session-host --exclude anyremote-windows-session-provider --locked
 ```
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。

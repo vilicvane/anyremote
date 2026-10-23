@@ -12,6 +12,9 @@ publish = false
 [lints]
 workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+base64.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 tokio.workspace = true
@@ -23,6 +26,8 @@ anyremote-input = { path = "../../crates/anyremote-input" }
 anyremote-text = { path = "../../crates/anyremote-text" }
 anyremote-windows-text = { path = "../../crates/anyremote-windows-text" }
 anyremote-windows-control = { path = "../../crates/anyremote-windows-control" }
+anyremote-windows-session = { path = "../../crates/anyremote-windows-session" }
+sha2 = "0.10"
 anyremote-windows-capture = { path = "../../crates/anyremote-windows-capture" }
 anyremote-windows-graphics = { path = "../../crates/anyremote-windows-graphics" }
 anyremote-windows-video = { path = "../../crates/anyremote-windows-video" }
@@ -35,7 +40,9 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_Security",
     "Win32_System_Threading",

@@ -17,10 +17,35 @@ There are two explicit authorization scopes, with at most 64 starting windows:
   its independent top-level windows as they appear. This debug-host grant does
   not define a general Windows APP as a PID or authorize other processes.
 
+`--launchers ABSOLUTE_JSON_PATH` adds configured launchers. Each definition has
+`id`, `label`, an existing absolute `executable`, `arguments`, and optional
+`directory`. The peer selects only the ID. A suspended root is assigned to an
+owned Windows Job before execution; the host retains job members' process
+handles and admits their independent/owned windows. APPs remain alive with no
+windows or after root exit while a child remains. The job never kills APPs when
+the host closes. Network disconnect preserves the APP ID, process and job;
+host restart does not yet recover these jobs. `AppExited` confirms an empty job.
+`CloseApp` uses ordinary window close and does not terminate processes.
+Console-subsystem APPs receive their own Windows console and input/output
+buffers; GUI APPs do not acquire an extra console. This separates APP standard
+I/O from host logging, including when the host exits first. It is normal Windows
+console behavior, not a terminal protocol or a redirected terminal stream.
+
+`--session-control ABSOLUTE_JSON_PATH` binds this user-side host to a locally
+authorized coordinator run. `--log-directory NEW_DIRECTORY` redirects output
+for launch without inherited standard handles. Windows session changes are
+observed off the actor and revoke this generation before further input, text,
+activation or APP mutation. Revocation retires the attachment and confirms both
+keyboard and text cleanup; stale acknowledgments and reconnect cannot regrant.
+The network remains available for status after return. See
+[Windows sessions and APPs](../../docs/windows-session.md) for installation,
+coordinator lifetime, recovery and protocol acceptance.
+
 The host's private `family::Catalog` assigns APP identities and re-evaluates
 native relationships. Clients use host window IDs, never arbitrary remote HWNDs.
 `WindowOpened`, `WindowChanged` and `WindowClosed` update the catalog; the last
-admitted window closing ends that APP identity with `AppClosed`. Under a process
+admitted window closing ends an explicit debug-window grant with `AppClosed`.
+Managed launcher APPs instead remain until `AppExited`. Under a process
 grant, closing the initial window leaves surviving independent windows available.
 Detaching or disconnecting leaves external applications running. One attachment
 is active at a time: it displays a selected root plus its associated surfaces.
@@ -37,8 +62,8 @@ are separate from starting this process.
 
 The default graphics and encoder policy requires hardware. `--software`
 explicitly selects WARP plus the software H.264 encoder. There is no silent
-backend fallback. `--fixture` is restricted to the dedicated `ANYREMOTE-LAB`
-machine and creates two source windows with an explicit process grant. F24 toggles their
+backend fallback. `--fixture` is restricted to the dedicated `ANYREMOTE-LAB` and
+`ANYREMOTE-A9457` VMs and creates two source windows with an explicit process grant. F24 toggles their
 black/white content. Visible panels show input counts, pointer coordinates and
 the last key/button action; a small receipt also changes with every input. The
 black/white sampling region remains clear for acceptance checks. Fixture mode

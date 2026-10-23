@@ -42,6 +42,7 @@ thread_local! {
     static STATES: RefCell<HashMap<usize, State>> = RefCell::default();
     static NEXT_WINDOW: Cell<u32> = const { Cell::new(0) };
     static STOPPING: Cell<bool> = const { Cell::new(false) };
+    static STANDALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn procedure(
@@ -336,6 +337,13 @@ unsafe extern "system" fn procedure(
     }
     if message == WM_NCDESTROY {
         let state = STATES.with_borrow_mut(|states| states.remove(&(hwnd.0 as usize)));
+        if state.is_some() && STANDALONE.get() && STATES.with_borrow(|states| states.is_empty()) {
+            // SAFETY: the standalone APP exits only after its own last source
+            // window has closed. The embedded fixture retains its old lifetime.
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
         if let Some(state) = state {
             eprintln!(
                 "{}",
@@ -544,7 +552,8 @@ fn action(hwnd: HWND, command: usize) -> Result<()> {
     Ok(())
 }
 
-fn window_thread(ready: mpsc::SyncSender<Result<(Vec<usize>, usize)>>) {
+fn window_thread(ready: mpsc::SyncSender<Result<(Vec<usize>, usize)>>, standalone: bool) {
+    STANDALONE.set(standalone);
     // Native menus own a nested pump; keeping fixture UI separate from the host
     // actor lets remote commands continue while those menus are open.
     let mut controller_window = None;
@@ -630,14 +639,29 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub(crate) fn new() -> Result<Self> {
+        Self::start(false)
+    }
+    pub(crate) fn run_standalone() -> Result<()> {
+        let mut fixture = Self::start(true)?;
+        fixture
+            .thread
+            .take()
+            .expect("fixture thread initialized")
+            .join()
+            .map_err(|_| anyhow::anyhow!("fixture UI thread panicked"))
+    }
+    fn start(standalone: bool) -> Result<Self> {
         ensure!(
-            std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
-            "--fixture is restricted to the dedicated ANYREMOTE-LAB VM"
+            matches!(
+                std::env::var("COMPUTERNAME").as_deref(),
+                Ok("ANYREMOTE-LAB" | "ANYREMOTE-A9457")
+            ),
+            "--fixture is restricted to the dedicated AnyRemote lab VMs"
         );
         let (ready, receiver) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("anyremote-fixture".into())
-            .spawn(move || window_thread(ready))?;
+            .spawn(move || window_thread(ready, standalone))?;
         let initialized = receiver
             .recv()
             .context("fixture UI thread stopped before initialization")

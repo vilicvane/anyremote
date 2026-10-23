@@ -197,7 +197,7 @@ impl Client {
     }
     fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<()> {
         let forwarding = forwarding
-            && self.core.connected()
+            && self.core.remote_allowed()
             && self.core.attachment.is_some()
             && !self.core.switching.busy();
         match self.core.input.observe(id, raw, forwarding) {
@@ -255,6 +255,25 @@ impl Client {
         );
         let now = Instant::now();
         match command {
+            Command::Launchers => {
+                self.core.control(id, Control::ListLaunchers, now)?;
+            }
+            Command::Apps => {
+                self.core.control(id, Control::ListApps, now)?;
+            }
+            Command::Launch { launcher_id } => {
+                self.core
+                    .control(id, Control::LaunchApp { launcher_id }, now)?;
+            }
+            Command::CloseApp { app_id } => {
+                self.core.control(id, Control::CloseApp { app_id }, now)?;
+            }
+            Command::WindowsSession => {
+                self.core.control(id, Control::WindowsSessionStatus, now)?;
+            }
+            Command::ReturnLocal { expected_revision } => {
+                self.core.return_local(id, expected_revision, now)?
+            }
             Command::List => {
                 self.core.control(id, Control::ListWindows, now)?;
             }
@@ -291,6 +310,7 @@ impl Client {
                     json!({"event":"state","id":id,"connected":self.core.connected(),"attachment":self.core.attachment,
                     "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.window),
                     "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"frame":self.video.header(),"windows":self.core.windows,
+                    "apps":self.core.apps,"launchers":self.core.launchers,"windows_session":self.core.windows_session(),"remote_allowed":self.core.remote_allowed(),
                     "queued":queue.len(),"dropped":queue.dropped(),"pending":self.core.pending_count(),"focused":self.core.input.focused()}),
                 )?;
                 drop(queue);
@@ -454,7 +474,10 @@ impl Client {
                         .filter(|key| unsafe { GetAsyncKeyState(i32::from(*key)) } < 0)
                         .collect::<Vec<_>>();
                     self.core.input.block_held(held);
-                    if self.core.attachment.is_some() && !self.core.switching.busy() {
+                    if self.core.remote_allowed()
+                        && self.core.attachment.is_some()
+                        && !self.core.switching.busy()
+                    {
                         self.activate(0)?;
                     }
                 } else {
@@ -484,7 +507,7 @@ impl Client {
         self.apply_effects()
     }
     fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
-        if !self.core.input.focused() || self.core.switching.busy() {
+        if !self.core.remote_allowed() || !self.core.input.focused() || self.core.switching.busy() {
             return Ok(());
         }
         let Some(header) = self.video.header().cloned() else {
@@ -543,6 +566,9 @@ impl Client {
         self.pointer(0, pointer)
     }
     fn flush_pointer(&mut self) -> Result<()> {
+        if !self.core.remote_allowed() {
+            return self.apply_effects();
+        }
         self.core
             .resume_input(self.video.header(), Instant::now())?;
         let effects = self.core.input.poll(
@@ -570,6 +596,8 @@ impl Client {
     fn refresh_status(&mut self) {
         let input = if !self.core.connected() {
             "Disconnected - Connect to retry"
+        } else if !self.core.remote_allowed() {
+            "Remote control unavailable - local Windows session authorization required"
         } else if self.core.switching.busy() {
             "Switching window - waiting for attachment cleanup / acknowledgment"
         } else if self.core.attachment.is_none() {
@@ -724,7 +752,7 @@ pub fn run() -> Result<()> {
                     Err(_) => break,
                 }
             }
-            let attachment = (!client.core.switching.busy())
+            let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
                 .then(|| client.core.attachment.as_ref().map(|a| a.id))
                 .flatten();
             let update = client.video.tick(attachment, &client.viewer)?;

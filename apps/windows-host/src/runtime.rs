@@ -1,4 +1,5 @@
 use crate::{
+    applications::Applications,
     attachment::ActiveAttachment,
     family::Catalog,
     fixture::Fixture,
@@ -6,6 +7,7 @@ use crate::{
     native,
     text::TextHost,
     window_stream::WindowStream,
+    windows_session::Authority,
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
@@ -30,6 +32,8 @@ use windows::Win32::{
 
 const WAKE: u32 = WM_APP + 41;
 
+mod app_integration;
+mod session_integration;
 mod text_integration;
 
 pub(crate) enum Outbound {
@@ -37,6 +41,7 @@ pub(crate) enum Outbound {
     Input(ServerEvent),
 }
 pub(crate) enum Message {
+    Listening,
     Connect {
         peer: String,
         events: mpsc::Sender<Outbound>,
@@ -71,6 +76,9 @@ pub(crate) struct Bridge {
     pub(crate) targets: Vec<serde_json::Value>,
 }
 impl Bridge {
+    pub(crate) async fn stopped(&self) {
+        self.sender.closed().await;
+    }
     pub(crate) async fn send(&self, message: Message) -> Result<()> {
         self.sender
             .send(message)
@@ -87,6 +95,8 @@ pub(crate) struct Settings {
     pub(crate) fixture: bool,
     pub(crate) software: bool,
     pub(crate) text_service: Option<std::path::PathBuf>,
+    pub(crate) launchers: Option<std::path::PathBuf>,
+    pub(crate) session_control: Option<std::path::PathBuf>,
 }
 
 struct Client {
@@ -122,6 +132,9 @@ struct Runtime {
     observation_recovery: Option<ObservationRecovery>,
     catalog_fault: Option<Failure>,
     text: TextHost,
+    applications: Applications,
+    application_fault: Option<Failure>,
+    authority: Authority,
 }
 
 impl Drop for Runtime {
@@ -172,8 +185,10 @@ pub(crate) fn run(
             GetCurrentThreadId()
         };
         let fixture = settings.fixture.then(Fixture::new).transpose()?;
+        let authority = Authority::new(settings.session_control.as_deref())?;
         let tracker = WindowTracker::new()?;
         let mut catalog = Catalog::default();
+        let applications = Applications::new(settings.launchers.as_deref(), thread_id, WAKE)?;
         let mut handles: Vec<_> = settings
             .app_windows
             .into_iter()
@@ -184,8 +199,8 @@ pub(crate) fn run(
             handles.extend(fixture.windows().iter().map(|h| (h.0 as usize, true)));
         }
         ensure!(
-            !handles.is_empty(),
-            "provide --window HWND, --app-window HWND or --fixture"
+            !handles.is_empty() || applications.configured(),
+            "provide --window HWND, --app-window HWND, --fixture or --launchers"
         );
         for (hwnd, process_windows) in handles {
             let target = tracker.track(HWND(hwnd as *mut _))?;
@@ -220,6 +235,9 @@ pub(crate) fn run(
             observation_recovery: None,
             catalog_fault: None,
             text: TextHost::new(settings.text_service),
+            applications,
+            application_fault: None,
+            authority,
         };
         let (sender, receiver) = mpsc::channel(64);
         Ok((
@@ -246,61 +264,76 @@ pub(crate) fn run(
     if ready.send(Ok(bridge)).is_err() {
         return Ok(());
     }
-    loop {
-        let mut stop = false;
-        for _ in 0..64 {
-            let Ok(message) = receiver.try_recv() else {
-                break;
-            };
-            if matches!(message, Message::Stop) {
-                stop = true;
+    let loop_result = (|| -> Result<()> {
+        loop {
+            runtime.observe_authority()?;
+            if runtime.authority.stopping() {
                 break;
             }
-            runtime.message(message);
-        }
-        if stop {
-            break;
-        }
-        // SAFETY: dispatch only this thread's messages, including native WGC item lifecycle.
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT {
+            let mut stop = false;
+            for _ in 0..64 {
+                let Ok(message) = receiver.try_recv() else {
+                    break;
+                };
+                if matches!(message, Message::Stop) {
                     stop = true;
                     break;
                 }
-                DispatchMessageW(&msg);
+                runtime.observe_authority()?;
+                if matches!(message, Message::Listening) {
+                    runtime.authority.mark_ready()?;
+                }
+                runtime.message(message);
+            }
+            if stop {
+                break;
+            }
+            // SAFETY: dispatch only this thread's messages, including native WGC item lifecycle.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        stop = true;
+                        break;
+                    }
+                    DispatchMessageW(&msg);
+                }
+            }
+            if stop {
+                break;
+            }
+            runtime.observe_authority()?;
+            runtime.observe_apps(false);
+            runtime.observe();
+            runtime.poll_text();
+            runtime.confirm_session_cleanup()?;
+            runtime.complete_activation();
+            runtime.video();
+            for connection in std::mem::take(&mut runtime.failed_clients) {
+                runtime.disconnect(connection);
+            }
+            if !receiver.is_empty() {
+                continue;
+            }
+            let mut events = vec![runtime.tracker.change_event()];
+            events.extend(runtime.text.event());
+            events.extend(runtime.authority.handles());
+            // SAFETY: tracker and text session retain these borrowed event handles;
+            // this actor cannot drop either while waiting. Messages wake input work.
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&events),
+                    runtime.wait_timeout(),
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if result == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread().into());
             }
         }
-        if stop {
-            break;
-        }
-        runtime.observe();
-        runtime.poll_text();
-        runtime.complete_activation();
-        runtime.video();
-        for connection in std::mem::take(&mut runtime.failed_clients) {
-            runtime.disconnect(connection);
-        }
-        if !receiver.is_empty() {
-            continue;
-        }
-        let mut events = vec![runtime.tracker.change_event()];
-        events.extend(runtime.text.event());
-        // SAFETY: tracker and text session retain these borrowed event handles;
-        // this actor cannot drop either while waiting. Messages wake input work.
-        let result = unsafe {
-            MsgWaitForMultipleObjectsEx(
-                Some(&events),
-                runtime.wait_timeout(),
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            )
-        };
-        if result == WAIT_FAILED {
-            return Err(windows::core::Error::from_thread().into());
-        }
-    }
+        Ok(())
+    })();
     if runtime.diagnostics {
         native::trace("native_loop_stopped", None);
     }
@@ -310,8 +343,10 @@ pub(crate) fn run(
     }
     let input_cleanup = InputController::recover_pending().context("final native input cleanup");
     runtime.finish_text();
-    input_cleanup?;
-    Ok(())
+    let session_cleanup = runtime.confirm_session_cleanup();
+    // Every actor exit, including observer/event failures, reaches the same
+    // native teardown. Preserve the triggering error without skipping cleanup.
+    loop_result.and(input_cleanup).and(session_cleanup)
 }
 
 impl Runtime {
@@ -447,7 +482,7 @@ impl Runtime {
                     active.stream.sent(delivered);
                 }
             }
-            Message::Stop => {}
+            Message::Stop | Message::Listening => {}
         }
     }
 
@@ -464,6 +499,16 @@ impl Runtime {
 
     fn control(&mut self, connection: u64, request: &ControlRequest) -> Result<()> {
         request.validate()?;
+        ensure!(
+            self.clients.contains_key(&connection),
+            "connection is retired"
+        );
+        if self.session_control(connection, request)? {
+            return Ok(());
+        }
+        if self.app_control(connection, request)? {
+            return Ok(());
+        }
         if !matches!(
             request.command,
             Command::Status | Command::ListWindows | Command::Detach { .. }
@@ -474,7 +519,7 @@ impl Runtime {
             self.clients.contains_key(&connection),
             "connection is retired"
         );
-        match request.command {
+        match request.command.clone() {
             Command::ListWindows => {
                 let windows = self
                     .catalog
@@ -500,6 +545,13 @@ impl Runtime {
                     status: self.state.snapshot(),
                 },
             ),
+            Command::ListLaunchers
+            | Command::ListApps
+            | Command::LaunchApp { .. }
+            | Command::CloseApp { .. } => unreachable!("APP commands dispatched above"),
+            Command::WindowsSessionStatus | Command::ReturnLocal { .. } => {
+                unreachable!("session commands dispatched above")
+            }
             Command::Attach { window_id } => {
                 ensure!(
                     self.worker_error.is_none(),
@@ -761,6 +813,7 @@ impl Runtime {
             return;
         }
         let mut cleanup = None;
+        let mut button_changed = false;
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
             let release_only = matches!(
@@ -768,6 +821,10 @@ impl Runtime {
                 InputCommand::Release | InputCommand::Button { down: false, .. }
             ) || matches!(&request.command, InputCommand::Keyboard { events, .. } if events.iter().all(|e| matches!(e, anyremote_session::KeyboardEvent::KeyEvent { down: false, .. })));
             if !release_only {
+                ensure!(
+                    self.authority.allowed(),
+                    "Windows session authority was revoked"
+                );
                 self.require_observed()?;
             }
             self.state.attachment(connection, request.attachment)?;
@@ -845,6 +902,7 @@ impl Runtime {
                     down,
                 } => {
                     let (snapshot, point) = active.pointer(*mapping_id, *point, !down)?;
+                    button_changed = active.input.owns_button((*button).into()) != *down;
                     active
                         .input
                         .button(*epoch, &snapshot, point, (*button).into(), *down)?;
@@ -866,6 +924,17 @@ impl Runtime {
                 InputCommand::Release | InputCommand::Text { .. } => unreachable!(),
             }
         })();
+        let user_activity = match &request.command {
+            InputCommand::Keyboard { events, .. } => events
+                .iter()
+                .any(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })),
+            InputCommand::BeginClick { .. }
+            | InputCommand::PointerMove { .. }
+            | InputCommand::Wheel { .. } => true,
+            InputCommand::Button { .. } => button_changed,
+            InputCommand::Release | InputCommand::Text { .. } => false,
+        };
+        let record_activity = result.is_ok() && user_activity;
         let active = self.active.as_mut().filter(|a| {
             a.identity.id == request.attachment && a.identity.connection_id == connection
         });
@@ -896,6 +965,11 @@ impl Runtime {
                 cleanup,
             },
         );
+        // Preserve the applied operation's valid terminal reply and snapshot
+        // before a broken activity channel can retire this attachment.
+        if record_activity {
+            self.record_user_activity();
+        }
         self.lease_changed();
     }
 

@@ -14,6 +14,7 @@ pub(crate) const MAX_SURFACES: usize = 16;
 struct Application {
     seeds: HashSet<u64>,
     process: Option<native::ProcessLease>,
+    managed: Option<Vec<native::ProcessLease>>,
 }
 
 struct Facts {
@@ -27,6 +28,7 @@ struct Grant {
     app_id: u64,
     seeds: HashSet<u64>,
     process: Option<u32>,
+    managed: Vec<u32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Relation {
@@ -44,9 +46,10 @@ fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
             .iter()
             .find(|grant| grant.seeds.contains(&fact.id))
             .or_else(|| {
-                grants
-                    .iter()
-                    .find(|grant| fact.independent && grant.process == Some(fact.pid))
+                grants.iter().find(|grant| {
+                    fact.independent
+                        && (grant.process == Some(fact.pid) || grant.managed.contains(&fact.pid))
+                })
             });
         if let Some(grant) = grant {
             // A specifically selected seed is the explicit root of that grant;
@@ -71,10 +74,13 @@ fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
             let Some(owner) = admitted.get(&parent) else {
                 continue;
             };
-            if !facts
+            let same_process = facts
                 .iter()
-                .any(|candidate| candidate.id == parent && candidate.pid == fact.pid)
-            {
+                .any(|candidate| candidate.id == parent && candidate.pid == fact.pid);
+            let same_job = grants
+                .iter()
+                .any(|grant| grant.app_id == owner.app_id && grant.managed.contains(&fact.pid));
+            if !same_process && !same_job {
                 continue;
             }
             admitted.insert(
@@ -142,6 +148,51 @@ pub(crate) struct Changes {
 }
 
 impl Catalog {
+    pub fn reserve_managed(&mut self) -> Result<u64> {
+        self.next_app = self
+            .next_app
+            .checked_add(1)
+            .context("APP identity exhausted")?;
+        self.applications.insert(
+            self.next_app,
+            Application {
+                seeds: HashSet::new(),
+                process: None,
+                managed: Some(Vec::new()),
+            },
+        );
+        Ok(self.next_app)
+    }
+    pub fn update_managed(
+        &mut self,
+        id: u64,
+        processes: Vec<native::ProcessLease>,
+    ) -> Result<bool> {
+        let app = self
+            .applications
+            .get_mut(&id)
+            .context("managed APP identity is retired")?;
+        ensure!(app.managed.is_some(), "APP is not a managed launch");
+        let changed = !app
+            .managed
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|p| p.alive())
+            .map(|p| p.pid())
+            .eq(processes.iter().map(|p| p.pid()));
+        app.managed = Some(processes);
+        Ok(changed)
+    }
+    pub fn retire_managed(&mut self, id: u64) {
+        if self
+            .applications
+            .get(&id)
+            .is_some_and(|a| a.managed.is_some())
+        {
+            self.applications.remove(&id);
+        }
+    }
     pub fn authorize(&mut self, target: TrackedWindow, process_windows: bool) -> Result<()> {
         let snapshot = target.snapshot()?;
         if self.members.contains_key(&target.id().value()) {
@@ -169,6 +220,7 @@ impl Catalog {
                 Application {
                     seeds: HashSet::new(),
                     process,
+                    managed: None,
                 },
             );
             self.next_app
@@ -266,6 +318,13 @@ impl Catalog {
                     .as_ref()
                     .filter(|process| process.alive())
                     .map(|process| process.pid()),
+                managed: app
+                    .managed
+                    .iter()
+                    .flatten()
+                    .filter(|p| p.alive())
+                    .map(|p| p.pid())
+                    .collect(),
             })
             .collect();
         grants.sort_by_key(|grant| grant.app_id);
@@ -295,7 +354,10 @@ impl Catalog {
             .applications
             .keys()
             .copied()
-            .filter(|id| !members.values().any(|member| member.app_id == *id))
+            .filter(|id| {
+                self.applications[id].managed.is_none()
+                    && !members.values().any(|member| member.app_id == *id)
+            })
             .collect();
         applications_closed.sort_unstable();
         for id in &applications_closed {
@@ -407,6 +469,7 @@ mod tests {
             app_id,
             seeds: HashSet::from([seed]),
             process: process.then_some(10),
+            managed: Vec::new(),
         }
     }
 
@@ -458,6 +521,24 @@ mod tests {
         let admitted = admit(&facts, &[grant(1, 1, false)]);
         assert_eq!(admitted.len(), 1);
         assert!(admitted.contains_key(&1));
+    }
+
+    #[test]
+    fn managed_job_admits_child_process_windows_but_never_foreign_owners() {
+        let mut child = fact(2, Some(1));
+        child.pid = 20;
+        let mut foreign = fact(3, Some(1));
+        foreign.pid = 30;
+        let mut other_root = fact(4, None);
+        other_root.pid = 20;
+        let facts = [fact(1, None), child, foreign, other_root];
+        let mut managed = grant(7, 99, false);
+        managed.managed = vec![10, 20];
+        let admitted = admit(&facts, &[managed]);
+        assert_eq!(admitted[&1].app_id, 7);
+        assert_eq!(admitted[&2].parent, Some(1));
+        assert_eq!(admitted[&4].role, WindowRole::Independent);
+        assert!(!admitted.contains_key(&3));
     }
 
     #[test]

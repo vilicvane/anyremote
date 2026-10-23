@@ -21,6 +21,25 @@ admitted windows and does not close the transport or other APPs. An attachment
 names its APP and independent root; closing a root does not imply closing its
 other independent windows.
 
+`LauncherInfo` exposes only a configured ID and label. `LaunchApp` accepts that
+ID, never a peer-selected executable or command line. `AppLaunched` supplies the
+stable APP ID while window discovery proceeds asynchronously. `AppInfo` remains
+present through zero-window intervals; `AppExited` is the process-lifetime end.
+`CloseApp` / `AppCloseRequested` request graceful close without authorizing force
+termination. APP and launcher snapshots each contain at most 64 entries.
+
+`WindowsSessionInfo` describes the single logon session bound to the host,
+independently of its network incarnation. Its opaque identity is a SHA-256 digest
+of the native session identity; user SID and logon details stay local. A nonzero
+generation belongs to the local authorizer, and revision orders observations.
+`RemoteAllowed` requires complete cleanup. `ReturnLocal` compares the observed
+revision, closes remote authority, and replies `LocalReturnRequested` when the
+request is accepted. This is not proof of native console/lock restoration:
+`Returning` continues until the host confirms the final state through
+`WindowsSessionChanged`. APPs survive while attachments and input are retired.
+No network Resume operation exists. Local takeover is sticky for that grant;
+only the local host or protected broker may authorize a new generation.
+
 Views and input ownership are separate. `claim_control` allows one attachment at
 a time. Switching, detaching, or disconnecting moves the lease to `Releasing`.
 Only the native host calls `confirm_released`, after input cleanup succeeds.

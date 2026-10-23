@@ -486,15 +486,13 @@ impl InputController {
     /// Retries releases left by a dropped controller on this active desktop.
     /// Fails while a live controller exists. No input is replayed except owned UPs.
     pub fn recover_pending() -> Result<(), CleanupError> {
-        let desktop = Desktop::current()
-            .and_then(|d| {
-                d.ensure_active()?;
-                Ok(d)
-            })
-            .map_err(|e| CleanupError {
-                keyboard: None,
-                pointer: Some(e),
-            })?;
+        // An empty quarantine is already clean, even if Windows has since
+        // switched to its lock/UAC desktop. Each actual UP below still checks
+        // the original active desktop immediately before native injection.
+        let desktop = Desktop::current().map_err(|e| CleanupError {
+            keyboard: None,
+            pointer: Some(e),
+        })?;
         let mut recovery = {
             let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
             let Some(gate) = registry.get_mut(&desktop) else {

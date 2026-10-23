@@ -13,6 +13,7 @@
 | [anyremote-text](crates/anyremote-text/) | UTF-16 文本事务、上下文与严格组词序号 |
 | [anyremote-windows-text](crates/anyremote-windows-text/) | 异步远端 TSF 组词、文本提交、上下文与清理 |
 | [anyremote-windows-control](crates/anyremote-windows-control/) | 窗口生命周期、事件与几何观测、共享状态的原生键鼠控制 |
+| [anyremote-windows-session](crates/anyremote-windows-session/) | Windows 登录强身份、WTS 事件观测、显式会话请求与目标用户进程启动 |
 | [anyremote-windows-audio](crates/anyremote-windows-audio/) | Windows 进程音频、默认麦克风及事件取消 |
 | [anyremote-windows-webauthn](crates/anyremote-windows-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
 | [anyremote-tmux](crates/anyremote-tmux/) | Linux 上的 tmux pane 输入输出、状态快照及 tmux PTY 附着 |
@@ -22,6 +23,8 @@
 GPU 视频往返及实验 VM 中的输入→捕获→编解码→实际显示像素验收见 [Video Demo](demos/video/README.md)。
 
 Windows host 与独立协议调试客户端的启动、JSONL 调用、可交互画面及完整链路验收见 [远程调试入口](docs/remote-debug.md)。它们使用内部 `anyremote-session` 包协调 QUIC、附着、输入租约和视频状态。
+
+Windows 会话授权、远端显示、APP 宿主及本机归还入口见 [Windows 会话与 APP](docs/windows-session.md)。会话基础 API、特权协调器、RDS provider 和交互用户 host 分别拥有自己的状态；网络断线保留 APP，重新取得控制需要仍然有效的本机授权。
 
 Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，
 运行 `./scripts/Start-TerminalDemo.ps1` 打开；使用 QUIC 和 Windows Terminal，独立于图形桌面 Demo。

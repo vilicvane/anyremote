@@ -36,6 +36,32 @@ impl ProcessLease {
     pub fn pid(&self) -> u32 {
         self.pid
     }
+    pub fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        self.handle
+    }
+    pub fn duplicate(&self) -> Result<Self> {
+        use windows::Win32::{
+            Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
+            System::Threading::GetCurrentProcess,
+        };
+        let mut handle = HANDLE::default();
+        // SAFETY: duplicate a retained process object, never reopen a numeric PID.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.handle,
+                GetCurrentProcess(),
+                &mut handle,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )?;
+        }
+        Ok(Self {
+            handle,
+            pid: self.pid,
+        })
+    }
     pub fn alive(&self) -> bool {
         // SAFETY: querying the retained process lifetime never blocks.
         unsafe {

@@ -8,14 +8,16 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
-    Attachment, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome, InputRequest,
-    LeaseState, RequestId, ServerEvent, TextCommand, WindowInfo,
+    AppInfo, Attachment, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome,
+    InputRequest, LauncherInfo, LeaseState, RequestId, ServerEvent, TextCommand, WindowInfo,
+    WindowsSessionInfo,
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+mod authority;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Connection {
@@ -82,6 +84,9 @@ pub(crate) struct ClientCore {
     pending: HashMap<u64, Pending>,
     pub input: InputState,
     pub windows: Vec<WindowInfo>,
+    pub apps: Vec<AppInfo>,
+    pub launchers: Vec<LauncherInfo>,
+    authority: authority::Authority,
     effects: Vec<Effect>,
 }
 
@@ -101,11 +106,46 @@ impl ClientCore {
             pending: HashMap::new(),
             input: InputState::default(),
             windows: Vec::new(),
+            apps: Vec::new(),
+            launchers: Vec::new(),
+            authority: authority::Authority::default(),
             effects: Vec::new(),
         }
     }
     pub fn connected(&self) -> bool {
         self.connection == Connection::Connected
+    }
+    pub fn remote_allowed(&self) -> bool {
+        self.connected() && self.authority.allowed()
+    }
+    pub fn windows_session(&self) -> Option<&WindowsSessionInfo> {
+        self.authority.status.as_ref()
+    }
+    fn require_remote(&self) -> Result<()> {
+        ensure!(
+            self.remote_allowed(),
+            "Windows session does not permit remote control; local authorization is required"
+        );
+        Ok(())
+    }
+    fn revoke_intent(&mut self) -> Result<()> {
+        self.invalidate()?;
+        self.remembered = None;
+        self.cancel_selection("session_unavailable", "Windows session authority changed");
+        self.effects.push(Effect::ClearVideo { queue: true });
+        Ok(())
+    }
+    pub fn return_local(&mut self, id: u64, expected_revision: u64, now: Instant) -> Result<()> {
+        self.require_remote()?;
+        ensure!(
+            self.windows_session()
+                .is_some_and(|s| s.revision == expected_revision),
+            "Windows session revision changed; query it before returning local"
+        );
+        self.revoke_intent()?;
+        let wire = self.control(id, Command::ReturnLocal { expected_revision }, now)?;
+        self.authority.requested_return(wire);
+        Ok(())
     }
     pub fn pending_count(&self) -> usize {
         self.pending.len()
@@ -162,6 +202,21 @@ impl ClientCore {
         Ok(RequestId::new(self.wire).expect("incremented from zero"))
     }
     pub fn control(&mut self, id: u64, command: Command, now: Instant) -> Result<u64> {
+        ControlRequest {
+            id: RequestId::new(1).expect("nonzero"),
+            command: command.clone(),
+        }
+        .validate()?;
+        if matches!(
+            command,
+            Command::Attach { .. }
+                | Command::Activate { .. }
+                | Command::Resize { .. }
+                | Command::LaunchApp { .. }
+                | Command::CloseApp { .. }
+        ) {
+            self.require_remote()?;
+        }
         let wire = self.next_id(vec![id], None, now)?;
         self.log(json!({"event":"send_control","id":id,"wire_id":wire,"command":command}));
         self.effects
@@ -169,6 +224,16 @@ impl ClientCore {
         Ok(wire.get())
     }
     pub fn send_input(&mut self, ids: Vec<u64>, command: InputCommand, now: Instant) -> Result<()> {
+        if !matches!(
+            command,
+            InputCommand::Release
+                | InputCommand::Text {
+                    command: TextCommand::Close { .. },
+                    ..
+                }
+        ) {
+            self.require_remote()?;
+        }
         let attachment = self.attached()?;
         let wire = self.next_id(ids, Some(self.input.epoch()), now)?;
         let pending = self
@@ -222,6 +287,7 @@ impl ClientCore {
         Ok(())
     }
     pub fn reset_input(&mut self, id: u64, now: Instant) -> Result<()> {
+        self.require_remote()?;
         self.attached()?;
         let reset = self.invalidate()?;
         self.input.queue_reset(reset, id);
@@ -249,7 +315,7 @@ impl ClientCore {
         };
         if now >= resume.deadline
             || matches!(resume.intent, ResumeIntent::Viewer) && !self.input.focused()
-            || !self.connected()
+            || !self.remote_allowed()
             || self.switching.busy()
         {
             if now >= resume.deadline && matches!(resume.intent, ResumeIntent::Focus(_)) {
@@ -288,7 +354,8 @@ impl ClientCore {
         Ok(())
     }
     pub fn flush_keys(&mut self, now: Instant) -> Result<()> {
-        if self.attachment.is_some()
+        if self.remote_allowed()
+            && self.attachment.is_some()
             && !self.switching.busy()
             && let Some((ids, command)) = self.input.prepare()?
         {
@@ -304,6 +371,7 @@ impl ClientCore {
         button: anyremote_input::Button,
         now: Instant,
     ) -> Result<()> {
+        self.require_remote()?;
         let attachment = self.attached()?;
         ensure!(
             header.attachment == attachment,
@@ -338,6 +406,7 @@ impl ClientCore {
     }
 
     pub fn activate(&mut self, id: u64, mapping: u64, now: Instant) -> Result<()> {
+        self.require_remote()?;
         let attachment = self.attached()?;
         self.invalidate()?;
         let wire = self.control(id, Command::Activate { attachment }, now)?;
@@ -346,6 +415,9 @@ impl ClientCore {
     }
     pub fn select(&mut self, id: u64, window: Option<u64>, now: Instant) -> Result<()> {
         ensure!(self.connected(), "not connected");
+        if window.is_some() {
+            self.require_remote()?;
+        }
         ensure!(window != Some(0), "window id must be nonzero");
         let window = match window {
             Some(id) if self.windows.iter().any(|w| w.window_id == id) => Some(
@@ -425,6 +497,7 @@ impl ClientCore {
     pub fn disconnect(&mut self, id: u64) -> Result<()> {
         self.cancel_selection("disconnected", "window selection cancelled by disconnect");
         self.invalidate()?;
+        self.authority.disconnected();
         self.connection = Connection::Disconnecting;
         self.effects.push(Effect::Disconnect(id));
         Ok(())
@@ -436,6 +509,7 @@ impl ClientCore {
     }
     pub fn on_disconnected(&mut self, reason: &str) -> Result<()> {
         self.connection = Connection::Disconnected;
+        self.authority.disconnected();
         self.text_observation = None;
         self.lease = LeaseState::Available;
         if self.switching.busy() {
@@ -524,6 +598,15 @@ impl ClientCore {
         }
         self.effects.push(Effect::WindowsChanged);
     }
+    fn update_app(&mut self, app: &AppInfo) -> Result<()> {
+        if let Some(old) = self.apps.iter_mut().find(|old| old.app_id == app.app_id) {
+            *old = app.clone();
+        } else {
+            ensure!(self.apps.len() < 64, "APP catalog exceeds limit");
+            self.apps.push(app.clone());
+        }
+        Ok(())
+    }
 
     fn observe_text(&mut self, attachment: u64, generation: u64, cleanup: Option<&CleanupResult>) {
         let relevant = self.attachment.as_ref().is_some_and(|a| a.id == attachment)
@@ -592,7 +675,7 @@ impl ClientCore {
         let relevant_input = match &event {
             ServerEvent::InputResult { attachment, .. }
             | ServerEvent::InputState { attachment, .. } => {
-                current(*attachment) && !self.switching.busy()
+                current(*attachment) && !self.switching.busy() && self.remote_allowed()
             }
             _ => false,
         };
@@ -600,16 +683,37 @@ impl ClientCore {
             ServerEvent::Welcome { session_id, .. } => {
                 if self.session.is_some_and(|old| old != *session_id) {
                     self.remembered = None;
+                    self.authority = authority::Authority::default();
+                    self.apps.clear();
+                    self.launchers.clear();
                     self.log(json!({"event":"session_changed","previous":self.session,"current":session_id,"reattach_required":true}));
                 }
                 self.session = Some(*session_id);
+                self.control(0, Command::WindowsSessionStatus, now)?;
                 self.control(0, Command::ListWindows, now)?;
+                self.control(0, Command::ListApps, now)?;
+                self.control(0, Command::ListLaunchers, now)?;
+            }
+            ServerEvent::WindowsSessionStatus { status, .. }
+            | ServerEvent::LocalReturnRequested { status, .. }
+            | ServerEvent::WindowsSessionChanged { status } => {
+                if self.authority.observe(status)? {
+                    self.revoke_intent()?;
+                }
                 if self.attachment.is_none()
+                    && !self.switching.busy()
+                    && self.remote_allowed()
                     && let Some(window) = self.remembered
                 {
                     self.select(0, Some(window), now)?;
                 }
             }
+            ServerEvent::Launchers { launchers, .. } => self.launchers.clone_from(launchers),
+            ServerEvent::Apps { apps, .. } => self.apps.clone_from(apps),
+            ServerEvent::AppLaunched { app, .. }
+            | ServerEvent::AppCloseRequested { app, .. }
+            | ServerEvent::AppChanged { app } => self.update_app(app)?,
+            ServerEvent::AppExited { app_id, .. } => self.apps.retain(|app| app.app_id != *app_id),
             ServerEvent::Attached {
                 request_id,
                 attachment,
@@ -635,6 +739,9 @@ impl ClientCore {
                     self.effects
                         .push(Effect::SelectWindow(attachment.window_id));
                     self.drive_switch(Some(&event), now)?;
+                    if !self.remote_allowed() {
+                        self.effects.push(Effect::ClearVideo { queue: true });
+                    }
                 }
             }
             ServerEvent::Windows { windows, .. } => {
@@ -723,7 +830,7 @@ impl ClientCore {
                 attachment,
                 outcome,
                 window,
-            } if current(*attachment) && !self.switching.busy() => {
+            } if current(*attachment) && !self.switching.busy() && self.remote_allowed() => {
                 if self.input.activation(
                     request_id.get(),
                     *outcome,
@@ -918,6 +1025,7 @@ impl ClientCore {
             }
             _ => {}
         }
+        self.authority.completed(wire);
         let diagnostic = event.diagnostic();
         if let Some(pending) = pending {
             for id in pending.ids {
@@ -936,6 +1044,8 @@ impl ClientCore {
 
 #[cfg(test)]
 mod focus_tests;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

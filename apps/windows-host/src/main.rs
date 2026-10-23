@@ -1,6 +1,8 @@
 //! Explicit-target Windows host for AnyRemote sessions.
 
 #[cfg(windows)]
+mod applications;
+#[cfg(windows)]
 mod attachment;
 #[cfg(windows)]
 mod compositor;
@@ -10,6 +12,8 @@ mod encoder_worker;
 mod family;
 #[cfg(windows)]
 mod fixture;
+#[cfg(windows)]
+mod logging;
 #[cfg(windows)]
 mod media_ipc;
 #[cfg(windows)]
@@ -30,12 +34,29 @@ mod text;
 mod text_fixture;
 #[cfg(windows)]
 mod window_stream;
+#[cfg(windows)]
+mod windows_session;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("--app-fixture") {
+        ensure!(
+            std::env::args().len() == 2,
+            "--app-fixture takes no arguments"
+        );
+        let name = format!(
+            "anyremote-app-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let _logs = logging::Logs::open(&std::env::temp_dir().join(name))?;
+        return fixture::Fixture::run_standalone();
+    }
     if std::env::args().nth(1).as_deref() == Some("--text-fixture") {
         ensure!(
             std::env::args().len() == 2,
@@ -59,12 +80,15 @@ fn main() -> anyhow::Result<()> {
     }
     let mut listen: SocketAddr = "127.0.0.1:4433".parse()?;
     let mut identity: Option<PathBuf> = None;
+    let mut log_directory: Option<PathBuf> = None;
     let mut settings = runtime::Settings {
         windows: Vec::new(),
         app_windows: Vec::new(),
         fixture: false,
         software: false,
         text_service: None,
+        launchers: None,
+        session_control: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -96,6 +120,24 @@ fn main() -> anyhow::Result<()> {
                         .context("--text-service needs a registered TIP DLL path")?,
                 ));
             }
+            "--launchers" => {
+                settings.launchers =
+                    Some(args.next().context("--launchers needs a JSON file")?.into())
+            }
+            "--session-control" => {
+                settings.session_control = Some(
+                    args.next()
+                        .context("--session-control needs a JSON file")?
+                        .into(),
+                )
+            }
+            "--log-directory" => {
+                log_directory = Some(
+                    args.next()
+                        .context("--log-directory needs a directory")?
+                        .into(),
+                )
+            }
             "--init-identities" => {
                 let path = PathBuf::from(
                     args.next()
@@ -109,10 +151,14 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }
+    let _logs = log_directory
+        .as_deref()
+        .map(logging::Logs::open)
+        .transpose()?;
     ensure!(
         settings.windows.len() + settings.app_windows.len() <= 64,
         "at most 64 explicitly authorized windows are supported"

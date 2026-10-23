@@ -4,6 +4,34 @@ use anyremote_debug_client::{
 };
 
 #[test]
+fn app_and_local_return_commands_have_no_arbitrary_command_or_resume_entry() {
+    assert!(
+        matches!(commands::parse(r#"{"id":1,"cmd":"launch","launcher_id":"editor"}"#).unwrap().command, Command::Launch { launcher_id } if launcher_id == "editor")
+    );
+    assert!(matches!(
+        commands::parse(r#"{"id":2,"cmd":"close-app","app_id":8}"#)
+            .unwrap()
+            .command,
+        Command::CloseApp { app_id: 8 }
+    ));
+    assert!(matches!(
+        commands::parse(r#"{"id":3,"cmd":"return-local","expected_revision":7}"#)
+            .unwrap()
+            .command,
+        Command::ReturnLocal {
+            expected_revision: 7
+        }
+    ));
+    assert!(
+        commands::parse(
+            r#"{"id":4,"cmd":"launch","launcher_id":"editor","command":"arbitrary.exe"}"#
+        )
+        .is_err()
+    );
+    assert!(commands::parse(r#"{"id":5,"cmd":"resume-session"}"#).is_err());
+}
+
+#[test]
 fn native_metadata_is_lossless_and_bad_commands_are_rejected() {
     let request = commands::parse(
         r#"{"id":7,"cmd":"key","message":260,"virtual_key":18,"lparam":3778543617}"#,
