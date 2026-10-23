@@ -33,15 +33,17 @@ anyremote/
   docs/         正式版文档
   crates/       独立可打包的 Rust 库
   research/     独立预研仓库，分支 research/windows-app-remoting
+  research-macos/ 独立 macOS 预研仓库，分支 research/macos-app-remoting
   artifacts/    本机实验数据，不进入 Git
 ```
 
-两个仓库都使用 `https://github.com/vilicvane/anyremote.git` 作为远端，具有独立的 Git 历史。`research/` 被正式版忽略，不是子模块，也不是产品构建依赖。
+三个仓库都使用 `https://github.com/vilicvane/anyremote.git` 作为远端。Windows 旧预研与正式版历史相互独立；macOS 预研从正式版 `4f720fb` 分叉，保留实验历史和依赖快照。两个预研目录均被正式版忽略，不是子模块或 linked worktree，也不是产品构建依赖。
 
 新机器需要查阅预研源码时，在正式版根目录执行：
 
 ```sh
 git clone --single-branch --branch research/windows-app-remoting https://github.com/vilicvane/anyremote.git research
+git clone --single-branch --branch research/macos-app-remoting https://github.com/vilicvane/anyremote.git research-macos
 ```
 
 模块位置、验证结论及本机实验数据的位置见 [预研参考](docs/research-reference.md)。

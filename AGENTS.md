@@ -4,16 +4,18 @@
 
 - 当前目录是正式版的独立 Git 仓库，主分支为 `main`。
 - `research/` 是另一个独立 Git 仓库，分支为 `research/windows-app-remoting`，保留全部预研历史。它被当前仓库忽略，不是 Git 子模块或 linked worktree。
-- 默认在当前根目录开发、提交；查看预研使用 `research/`。修改预研时显式使用其工作目录和 `git -C research ...`，避免向错误仓库提交。
-- 两个仓库的 origin 都是 `https://github.com/vilicvane/anyremote.git`，历史相互独立。正式版按模块借鉴预研，不合并整条预研历史，也不通过跨仓库路径依赖构建。
+- `research-macos/` 是 macOS 预研的独立克隆，分支为 `research/macos-app-remoting`，同样被当前仓库忽略，不是子模块或 linked worktree。源码在其中的 `experiments/mac-remote/`，报告在 `docs/mac-remote-*.md`。
+- 默认在当前根目录开发、提交；Windows 旧预研使用 `research/`，macOS 预研使用 `research-macos/`。修改预研时显式使用对应工作目录和 `git -C research ...` 或 `git -C research-macos ...`，避免向错误仓库提交。
+- 三个仓库的 origin 都是 `https://github.com/vilicvane/anyremote.git`。Windows 旧预研与正式版历史相互独立；macOS 分支从正式版 `4f720fb` 分叉，保留原预研历史及同分支依赖快照。正式版按模块借鉴预研，不合并整条预研分支，也不通过跨仓库路径依赖构建。
 - 当前 `main` 已建立可复用 crates workspace，范围和检查入口见 `docs/crates.md`。尚无完整产品客户端；不要把预研 Demo 描述为正式版已经实现的功能。
 
 ## 预研参考
 
 - 先读 `docs/research-reference.md`，再按能力查阅 `research/docs/validation-status.md` 及相应源码、证据。
 - 已验证代码基线为 `d6b2a40f8837f23efe0ba3009349e36bd5ba00d7`。后续目录说明提交不代表重新完成了功能验收。
+- macOS 预研基线为 `4f720fb2dc8d51ef0de9e0cdd8617f9e7b424ed3`，范围和限制见 `research-macos/docs/mac-remote-*.md`。独立克隆内保留图形／视频 crates，构建不依赖正式仓库当前的未提交修改。
 - `artifacts/` 保留在当前根目录，内有虚拟磁盘、实验配置、日志和凭据，不进入任何产品提交。预研文档中的历史 `artifacts/...` 链接在本机对应这里；不要批量改写历史证据。
-- 预研旧构建产物位于 `research/target/`。重新运行 Demo 前检查启动记录中的旧绝对路径，重新构建并生成本轮配置。不要直接重放旧提权脚本或复用过期的会话记录。
+- Windows 旧预研构建产物位于 `research/target/`。重新运行 Demo 前检查启动记录中的旧绝对路径，重新构建并生成本轮配置。不要直接重放旧提权脚本或复用过期的会话记录。
 
 ## 已确定的开发约束
 

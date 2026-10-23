@@ -2,7 +2,9 @@
 
 ## 源码与历史
 
-预研位于同一远端的 [research/windows-app-remoting 分支](https://github.com/vilicvane/anyremote/tree/research/windows-app-remoting)，本机完整仓库位于 `research/`。正式版 `main` 重新初始化历史，两者独立提交和推送。
+Windows 旧预研位于同一远端的 [research/windows-app-remoting 分支](https://github.com/vilicvane/anyremote/tree/research/windows-app-remoting)，本机完整仓库位于 `research/`。正式版 `main` 重新初始化历史，两者独立提交和推送。
+
+macOS 预研位于 [research/macos-app-remoting 分支](https://github.com/vilicvane/anyremote/tree/research/macos-app-remoting)，本机独立克隆位于 `research-macos/`。它从已验证的 [`4f720fb`](https://github.com/vilicvane/anyremote/commit/4f720fb2dc8d51ef0de9e0cdd8617f9e7b424ed3) 分叉，保留源码、报告和所需图形／视频 crates；主仓库不再维护一份重复的 macOS 实验源码。2026-10-23 的目录拆分没有重新运行设备验收。
 
 进入正式开发前的代码基线是 [`d6b2a40`](https://github.com/vilicvane/anyremote/commit/d6b2a40f8837f23efe0ba3009349e36bd5ba00d7)。完整范围和证据边界以 [验证状态](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/validation-status.md) 为入口；实验成功不能直接推广成所有 APP 均兼容。
 
@@ -20,7 +22,22 @@
 
 另见 [VirtualDevice 系统权限实测](android-virtual-device-prestudy.md)：在隔离虚拟机临时系统层中验证双显示、定向虚拟输入、播放捕获、麦克风注入和锁屏对照，明确普通安装与系统集成之间的权限门槛。
 
-2026-10-14 的 [macOS 视频延迟预研](mac-remote-video-prestudy.md) 增加 VideoToolbox 低延迟 H.264、Windows GPU surface 解码与呈现入口、有界 QUIC 媒体发送和丢帧恢复。离线码流／颜色／恢复、跨机合成回放以及真实 Safari 采集、解码／呈现与静帧恢复已有设备证据；交互体验仍待用户验收。
+2026-10-14 的 [macOS 视频延迟预研](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-video-prestudy.md) 增加 VideoToolbox 低延迟 H.264、Windows GPU surface 解码与呈现入口、有界 QUIC 媒体发送和丢帧恢复。离线编解码、跨机回放和真实 Safari 交互已有设备证据；用户确认处理系统授权弹窗后不再频繁退回 VIEW ONLY，延迟优化的适用范围仍以报告为准。
+
+macOS 的入口和本机路径均相对 `research-macos/`：
+
+| 内容 | 路径 |
+| --- | --- |
+| 原生探针、桥接、IME 和 QUIC 测试客户端 | [experiments/mac-remote/](https://github.com/vilicvane/anyremote/tree/research/macos-app-remoting/experiments/mac-remote) |
+| 能力与权限边界 | [docs/mac-remote-capabilities.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-capabilities.md) |
+| 捕获与输入 | [docs/mac-remote-prestudy.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-prestudy.md) |
+| 锁屏、休眠及会话切回 | [docs/mac-remote-session-prestudy.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-session-prestudy.md) |
+| 虚拟显示器 | [docs/mac-remote-virtual-display-prestudy.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-virtual-display-prestudy.md) |
+| QUIC 交互与控制权 | [docs/mac-remote-interaction-prestudy.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-interaction-prestudy.md) |
+| 原生输入法 | [docs/mac-remote-ime-prestudy.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-ime-prestudy.md) |
+| 视频延迟与恢复 | [docs/mac-remote-video-prestudy.md](https://github.com/vilicvane/anyremote/blob/research/macos-app-remoting/docs/mac-remote-video-prestudy.md) |
+
+以下 Windows 路径相对 `research/`：
 
 | 能力 | 本机源码位置（相对 `research/`） | 预研文档（相对 `research/docs/`） |
 | --- | --- | --- |
@@ -48,9 +65,11 @@
 
 2026-10-09 整理工作目录时，原 Git 目录、源码及 `target/` 移入 `research/`，原有索引和提交保持一致。正式版在当前路径重新初始化。
 
+2026-10-23 将 macOS 预研分支独立克隆到 `research-macos/`。历史报告内的源码／构建命令相对该克隆根目录执行；历史 `artifacts/...` 证据仍位于正式仓库根目录的 `artifacts/`，没有复制、改写或提交设备日志、身份文件和旧构建产物。重新运行时应在新克隆中构建，并显式指定本轮输出和身份路径。
+
 `artifacts/` 和 `appsandbox.log` 留在当前根目录并被忽略。实验 VM 的虚拟磁盘、服务和历史记录使用原绝对路径，本次没有迁移虚拟机存储或修改其注册。
 
-预研文档中原来的 `artifacts/...` 链接，在这个本机布局下需从正式版根目录解析。历史报告和旧启动记录保留原文；旧构建产物已移入 `research/target/`，需要运行某轮实验时重新核对并生成启动记录。Git 分支不包含这些本机数据、证书或凭据。
+预研文档中原来的 `artifacts/...` 链接，在这个本机布局下需从正式版根目录解析。历史报告和旧启动记录保留原文；Windows 旧预研构建产物已移入 `research/target/`，需要运行某轮实验时重新核对并生成启动记录。Git 分支不包含这些本机数据、证书或凭据。
 
 App Sandbox 管理仍可显式选择原配置，例如在正式版根目录执行：
 
