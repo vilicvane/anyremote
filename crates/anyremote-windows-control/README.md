@@ -134,10 +134,13 @@ a menu without invalidating its matching UP. APP-scoped eligibility is unchanged
 
 Desktop first-click input never raises a window or changes topmost flags. It sends
 one actual DOWN after the usual fresh-reset and foreign-input checks; Windows mouse
-activation decides the outcome. Pointer DOWN retains strong native window identities
-for cancellation. Cleanup also tracks a new capture owner on the authorized desktop
-if a menu takes capture before another pointer event. Unknown or inaccessible
-capture identities keep cleanup pending. Display loss and stale mappings do not
+activation decides the outcome. Before DOWN, the controller retains the exact native
+process, UI thread and desktop. Capture on that thread can then use a private
+cookie-bound identity, including an OLE message-only window omitted by discovery.
+This grants capture routing only: it does not make that window discoverable or
+authorize standalone pointer/keyboard input. The combined gesture identity budget
+is 64. Unknown or inaccessible capture identities keep cleanup pending.
+Display loss and stale mappings do not
 prevent owned UP/cleanup, and viewer focus loss, disconnect or view replacement must
 still call `release_all`. Desktop input does not elevate, bypass UIPI, switch to the
 secure desktop or provide IME text input.
@@ -214,20 +217,45 @@ code and has no bounded synchronous timeout; an unresponsive APP can delay it.
 
 On disconnect, focus/target change or cancellation, call `release_all` on the
 controller thread. It invalidates synchronization, releases keys in reverse
-order and sends `WM_CANCELMODE` before mouse UPs. Each cancellation message requests
-a 100 ms timeout; Windows may ignore it for same-thread/shared-input-queue calls.
-If cancellation fails, buttons remain owned. Keyboard
-cleanup still proceeds. Keep the controller while cleanup is pending and retry
+order and sends `WM_CANCELMODE` before mouse UPs. APP window scopes request a
+100 ms timeout; Windows may ignore it for same-thread/shared-input-queue calls.
+Desktop gestures instead use asynchronous native completion callbacks. An elapsed
+timeout or successful queue admission never permits fallback Escape. Capture that
+remains after the actual `WM_CANCELMODE` completion can receive one
+posted Escape DOWN and at most one UP. Each message revalidates the private capture;
+capture ending between them can suppress UP. This is a message to that capture
+identity, not global keyboard injection. Each accepted message is remembered
+across retries and controller Drop; capture handoff never replays the request to
+a new recipient. Some native sources may ignore cancellation. Only observing the
+retained original threads and foreground queue without capture permits cleanup UP.
+The original source HWND or observer ending does not end a surviving UI thread's
+capture obligation. APP-scoped input retains its explicit window membership rules.
+If cancellation fails, buttons remain owned. Keyboard cleanup still proceeds.
+Keep the controller while cleanup is pending and retry
 on the original active desktop. Normal owned button UP completes a gesture;
 cleanup attempts to cancel it. Windows cannot generally acknowledge whether an
 arbitrary application has consumed a queued DOWN: cancellation cannot retract
 already completed actions or guarantee cancellation of unconsumed input.
 
-Drop attempts cleanup; any remaining keys/buttons, their DOWN targets and scope leases move
+Drop attempts cleanup; any remaining keys/buttons, their DOWN targets, capture
+identities, cancellation progress and scope leases move
 into a process-local quarantine. `InputController::recover_pending` retries only
-those UPs, outside the registry lock. A live controller or incomplete cleanup
+that cleanup, outside the registry lock. A live controller or incomplete cleanup
 blocks a new controller. Explicit cleanup is the only way to observe errors;
 process termination cannot preserve this in-memory ownership.
+For desktop cleanup, every thread that sends a cancellation must remain alive and
+pump Windows messages until `release_all` or `recover_pending` returns `Ok`,
+even after controller Drop. Process exit ends that obligation without guaranteeing cleanup.
+`recover_pending` can itself send new requests, so its thread must pump as well;
+it does not dispatch another thread's callbacks. Retain `WindowTracker` for its
+cleanup-completion wake event. After dropping it, retry cleanup after each message
+pump instead; its borrowed event handle is no longer available. A cleared
+capture alone does not admit another gesture while cancellation is still queued
+to a live recipient. Final callback state drop removes its weak registry entry;
+late callbacks use nonreused numeric cookies, never freed memory pointers.
+Posted Escape has no native consumption acknowledgment. Capture can end while
+an admitted Escape remains queued; cleanup does not retract queued messages or
+claim that an arbitrary application's internal key state has been reset.
 
 [`SendInput`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
 is a global stream, with UIPI restrictions and no atomic HWND-targeted injection.

@@ -37,11 +37,13 @@ use windows::Win32::{
 const WAKE: u32 = WM_APP + 41;
 
 mod app_integration;
+mod cleanup;
 mod desktop_integration;
 #[cfg(test)]
 mod recovery_tests;
 mod session_integration;
 mod text_integration;
+use cleanup::CleanupRecovery;
 
 pub(crate) enum Outbound {
     Control(ServerEvent),
@@ -164,6 +166,7 @@ struct Runtime {
     announced_displays: Vec<DisplayInfo>,
     display_fault: Option<Failure>,
     display_recovery: Option<ObservationRecovery>,
+    cleanup_recovery: Option<CleanupRecovery>,
 }
 
 impl Drop for Runtime {
@@ -272,6 +275,7 @@ pub(crate) fn run(
             announced_displays: Vec::new(),
             display_fault: None,
             display_recovery: None,
+            cleanup_recovery: None,
         };
         let (sender, receiver) = mpsc::channel(64);
         Ok((
@@ -325,7 +329,12 @@ pub(crate) fn run(
             // SAFETY: dispatch only this thread's messages, including native WGC item lifecycle.
             unsafe {
                 let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // Keep native cleanup and supervision deadlines reachable even
+                // when callbacks continuously enqueue more local messages.
+                for _ in 0..64 {
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        break;
+                    }
                     if msg.message == WM_QUIT {
                         stop = true;
                         break;
@@ -341,6 +350,7 @@ pub(crate) fn run(
             runtime.observe_displays(false);
             runtime.observe();
             runtime.poll_text();
+            runtime.poll_cleanup(false);
             runtime.confirm_session_cleanup()?;
             runtime.complete_activation();
             runtime.video();
@@ -376,12 +386,15 @@ pub(crate) fn run(
     for connection in connections {
         runtime.disconnect(connection);
     }
+    let cleanup = runtime.finish_cleanup();
     let input_cleanup = InputController::recover_pending().context("final native input cleanup");
-    runtime.finish_text();
     let session_cleanup = runtime.confirm_session_cleanup();
     // Every actor exit, including observer/event failures, reaches the same
     // native teardown. Preserve the triggering error without skipping cleanup.
-    loop_result.and(input_cleanup).and(session_cleanup)
+    loop_result
+        .and(cleanup)
+        .and(input_cleanup)
+        .and(session_cleanup)
 }
 
 impl Runtime {
@@ -392,6 +405,7 @@ impl Runtime {
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.display_recovery.as_ref().map(|r| r.next))
+            .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
             .chain(self.worker.borrow().deadline())
             .min()
             .map_or(INFINITE, |deadline| {
@@ -432,6 +446,9 @@ impl Runtime {
         }
     }
     fn lease_changed(&mut self) {
+        if !matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+            self.cleanup_recovery = None;
+        }
         self.broadcast(ServerEvent::Lease {
             lease: self.state.snapshot().lease,
         });
@@ -542,14 +559,12 @@ impl Runtime {
             self.active.is_none(),
             "detach the current attachment before selecting another view"
         );
-        if let LeaseState::Releasing { attachment } = self.state.snapshot().lease {
-            InputController::recover_pending()?;
+        if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+            let cleanup = self.poll_cleanup(true);
             ensure!(
-                matches!(self.text.cleanup(attachment), CleanupResult::Complete),
-                "remote text cleanup remains pending"
+                matches!(cleanup, CleanupResult::Complete),
+                "retired input/text cleanup remains pending: {cleanup:?}"
             );
-            self.state.confirm_released(attachment)?;
-            self.lease_changed();
         }
         Ok(())
     }
@@ -772,13 +787,47 @@ impl Runtime {
     /// All non-retiring cleanup (focus loss, resize and explicit release) uses
     /// the same lease transition and publishes its actual post-cleanup state.
     fn release_view(&mut self) -> CleanupResult {
+        if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+            // Rejected queued input and repeated focus observations do not
+            // revoke text or start another native release outside its scheduler.
+            return self.poll_cleanup(false);
+        }
+        let previous_lease = self.state.snapshot().lease;
+        let started = Instant::now();
+        let observed = self.tracker.revision();
         let Some(active) = &mut self.active else {
             return CleanupResult::Complete;
         };
+        let previous_input = active.input_snapshot();
+        let text = self.text.revoke(active.identity.id);
+        let text_complete = matches!(text, CleanupResult::Complete);
+        let cleanup = active.release(&mut self.state, text);
+        if matches!(cleanup, CleanupResult::Pending { .. })
+            && self.state.snapshot().lease
+                == (LeaseState::Releasing {
+                    attachment: active.identity.id,
+                })
+        {
+            let mut recovery =
+                CleanupRecovery::new(active.identity.id, started, observed, text_complete);
+            recovery.pending(Instant::now(), cleanup.clone());
+            self.cleanup_recovery = Some(recovery);
+        }
+        if previous_lease != self.state.snapshot().lease
+            || previous_input != active.input_snapshot()
+        {
+            self.publish_input_cleanup(cleanup.clone());
+        }
+        cleanup
+    }
+
+    /// Publish the initial release or its eventual completion, never each retry.
+    fn publish_input_cleanup(&mut self, cleanup: CleanupResult) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
         let attachment = active.identity.id;
         let connection = active.identity.connection_id;
-        let text = self.text.revoke(attachment);
-        let cleanup = active.release(&mut self.state, text);
         let state = active.input_snapshot();
         let resume_after_mapping =
             matches!(cleanup, CleanupResult::Complete).then(|| active.view.last_mapping_id());
@@ -788,12 +837,11 @@ impl Runtime {
             ServerEvent::InputState {
                 attachment,
                 state,
-                cleanup: Some(cleanup.clone()),
+                cleanup: Some(cleanup),
                 resume_after_mapping,
             },
         );
         self.lease_changed();
-        cleanup
     }
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
@@ -872,6 +920,7 @@ impl Runtime {
         }
         let mut cleanup = None;
         let mut button_changed = false;
+        let previous_lease = self.state.snapshot().lease;
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
             let release_only = matches!(
@@ -906,12 +955,12 @@ impl Runtime {
                 "attachment is not active"
             );
             if matches!(request.command, InputCommand::Release) {
-                let text = self.text.revoke(request.attachment);
-                let outcome = self
-                    .active
-                    .as_mut()
-                    .expect("attachment checked")
-                    .release(&mut self.state, text);
+                let outcome = if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
+                {
+                    self.poll_cleanup(true)
+                } else {
+                    self.release_view()
+                };
                 let complete = matches!(outcome, CleanupResult::Complete);
                 cleanup = Some(outcome);
                 ensure!(complete, "native input cleanup remains pending");
@@ -991,16 +1040,24 @@ impl Runtime {
             InputCommand::Release | InputCommand::Text { .. } => false,
         };
         let record_activity = result.is_ok() && user_activity;
-        let active = self.active.as_mut().filter(|a| {
-            a.identity.id == request.attachment && a.identity.connection_id == connection
-        });
-        let state = active.map(|active| {
-            if result.is_err() && cleanup.is_none() && !active.view.keyboard_state().synchronized {
-                let text = self.text.revoke(request.attachment);
-                cleanup = Some(active.release(&mut self.state, text));
-            }
-            active.input_snapshot()
-        });
+        if result.is_err()
+            && cleanup.is_none()
+            && self.active.as_ref().is_some_and(|active| {
+                active.identity.id == request.attachment
+                    && active.identity.connection_id == connection
+                    && !active.view.keyboard_state().synchronized
+            })
+        {
+            cleanup = Some(self.release_view());
+        }
+        let state = self
+            .active
+            .as_ref()
+            .filter(|active| {
+                active.identity.id == request.attachment
+                    && active.identity.connection_id == connection
+            })
+            .map(ActiveAttachment::input_snapshot);
         let (sequence, outcome) = match result {
             Ok(sequence) => (sequence, InputOutcome::Accepted),
             Err(error) => (
@@ -1010,6 +1067,7 @@ impl Runtime {
                 },
             ),
         };
+        let cleanup_reported = cleanup.is_some();
         self.input_event(
             connection,
             ServerEvent::InputResult {
@@ -1026,7 +1084,11 @@ impl Runtime {
         if record_activity {
             self.record_user_activity();
         }
-        self.lease_changed();
+        // Release publishes its transition itself; rejected queued operations
+        // still get their own InputResult without duplicating lease broadcasts.
+        if !cleanup_reported && previous_lease != self.state.snapshot().lease {
+            self.lease_changed();
+        }
     }
 
     fn observe(&mut self) {

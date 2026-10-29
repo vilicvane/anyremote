@@ -179,6 +179,13 @@ struct Registration {
 }
 
 impl Observation {
+    fn wake_cleanup(&mut self) {
+        match self.revision.checked_add(1) {
+            Some(next) => self.revision = next,
+            None => self.lost = true,
+        }
+    }
+
     fn observe(&mut self, hwnd: usize, global: bool) {
         if self.closed {
             return;
@@ -513,6 +520,33 @@ impl Drop for WindowTracker {
 pub struct TrackedWindow(Arc<Lease>);
 
 impl TrackedWindow {
+    /// A completed cleanup message is a scheduling hint, not a geometry change.
+    /// Retained input may need this wake after the ordinary observer has stopped.
+    pub(crate) fn wake_cleanup(&self) {
+        let shared = &self.0.shared;
+        let mut state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.wake_cleanup();
+        shared.notify();
+    }
+
+    // Capture-only input provenance is prepared while the ordinary window is
+    // valid, then retains this process/desktop even if that HWND is destroyed.
+    pub(crate) fn pointer_origin_identity(&self) -> Result<(u32, u32, Arc<Desktop>), Error> {
+        self.validate()?;
+        Ok((self.0.pid, self.0.thread_id, self.0.shared.desktop.clone()))
+    }
+
+    pub(crate) fn capture_marker(&self) -> Result<(Vec<u16>, usize), Error> {
+        let id = next_id()?;
+        let cookie = usize::try_from(id).map_err(|_| Error::ObservationLost)?;
+        let mut property = self.0.property[..self.0.property.len() - 1].to_vec();
+        property.extend(format!(".capture.{id}").encode_utf16().chain(Some(0)));
+        Ok((property, cookie))
+    }
+
     pub(crate) fn same_tracker(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.shared, &other.0.shared)
     }
@@ -1022,6 +1056,23 @@ mod tests {
             assert_eq!(first.load(Ordering::Acquire), state.revision);
             assert_eq!(second.load(Ordering::Acquire), 1);
         }
+    }
+
+    #[test]
+    fn cleanup_completion_wakes_after_observer_stop_without_invalidating_input() {
+        let (mut state, first, second) = observation();
+        state.wake_cleanup();
+        assert_eq!(state.revision, 2);
+        state.closed = true;
+        state.wake_cleanup();
+        assert_eq!(state.revision, 3);
+        assert_eq!(first.load(Ordering::Acquire), 1);
+        assert_eq!(second.load(Ordering::Acquire), 1);
+        assert!(matches!(check_state(&state), Err(Error::Closed)));
+        state.revision = u64::MAX;
+        state.wake_cleanup();
+        assert_eq!(state.revision, u64::MAX);
+        assert!(matches!(check_state(&state), Err(Error::ObservationLost)));
     }
 
     #[test]

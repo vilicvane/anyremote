@@ -157,21 +157,19 @@ fn cleanup_tracks_capture_handoff_without_a_later_pointer_event() {
         let origin = create();
         let menu = create();
         let original = tracker.track(origin.0).unwrap();
-        let mut scope = vec![original];
+        let retained = PointerOrigin::new(original).unwrap();
+        let mut gesture = DesktopGesture::default();
         // SAFETY: Capture affects only this background test thread's own window;
         // it neither changes the input desktop nor inserts any mouse event.
         unsafe {
             SetCapture(menu.0);
         }
-        assert_eq!(scope[0].capture_for_cleanup().unwrap(), Some(menu.0));
-        extend_desktop_capture(&tracker.input_registry(), &mut scope).unwrap();
-        assert_eq!(scope.len(), 2);
-        assert_eq!(scope[1].hwnd(), menu.0);
-        extend_desktop_capture(&tracker.input_registry(), &mut scope).unwrap();
-        assert_eq!(scope.len(), 2);
-        scope[1].cancel_capture().unwrap();
-        assert!(scope[0].capture_for_cleanup().unwrap().is_none());
-        drop(scope);
+        assert_eq!(retained.capture().unwrap(), Some(menu.0));
+        gesture.cancel(std::slice::from_ref(&retained)).unwrap();
+        assert!(retained.capture().unwrap().is_none());
+        gesture.cancel(std::slice::from_ref(&retained)).unwrap();
+        drop(gesture);
+        drop(retained);
         drop(menu);
         drop(origin);
         // SAFETY: Every window of this test-owned class is now destroyed.

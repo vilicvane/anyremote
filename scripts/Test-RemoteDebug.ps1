@@ -281,10 +281,10 @@ function Assert-RemoteAllowed {
         throw ('Host has no current local grant for remote control: ' + ($status | ConvertTo-Json -Depth 12 -Compress))
     }
 }
-function Focus-Target {
+function Focus-Target([switch]$AllowViewerClick) {
     $mark = $script:observed.Count
     $activation = Reply @{ cmd = 'focus' } 'Activation'
-    if (($WindowFamily -or $MediaIsolation) -and $activation.outcome -eq 'NotForeground') {
+    if (($WindowFamily -or $MediaIsolation -or $AllowViewerClick) -and $activation.outcome -eq 'NotForeground') {
         # This VM-owned test deliberately posts native viewer messages. Windows
         # may deny programmatic activation; the resulting BeginClick must still
         # carry one actual test DOWN/UP through the remote guarded input path.
@@ -911,7 +911,7 @@ try {
     $resized = Assert-Color $true
     if (($resized.header.mapping.Window.geometry.client[2] - $resized.header.mapping.Window.geometry.client[0]) -ne 641 -or ($resized.header.mapping.Window.geometry.client[3] - $resized.header.mapping.Window.geometry.client[1]) -ne 361) { throw 'Remote client dimensions mismatch' }
     $checks.Add('odd remote client resize, new video generation, displayed pixel preservation')
-    Focus-Target
+    Focus-Target -AllowViewerClick
     $null = Assert-Color $true
 
     $nativeMark = $script:observed.Count
@@ -955,15 +955,15 @@ try {
     $null = Wait-Lab 'client' { param($e) $e.event -eq 'connected' } $mark
     Assert-RemoteAllowed
     $null = Reply @{ cmd = 'attach'; window_id = $target.window_id } 'Attached'
-    Focus-Target
+    Focus-Target -AllowViewerClick
     $null = Reply @{ cmd = 'detach' } 'Detached'
     $other = $windows | Where-Object window_id -ne $target.window_id
     $null = Reply @{ cmd = 'attach'; window_id = $other.window_id } 'Attached'
-    Focus-Target
+    Focus-Target -AllowViewerClick
     $null = Assert-Color $false
     $null = Reply @{ cmd = 'detach' } 'Detached'
     $switchStart = Reply @{ cmd = 'attach'; window_id = $target.window_id } 'Attached'
-    Focus-Target
+    Focus-Target -AllowViewerClick
     $checks.Add('detach/attach switches owned window targets within one connection without closing either source')
     Assert-UiWindowSwitch $target $other $switchStart.attachment
     $mark = $script:observed.Count

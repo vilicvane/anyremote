@@ -53,7 +53,7 @@ enum Flight {
         attachment: u64,
         generation: Option<u64>,
         text_complete: bool,
-        lease_available: bool,
+        lease_released: bool,
         deadline: Instant,
     },
 }
@@ -115,15 +115,16 @@ impl AttachmentSwitch {
         true
     }
 
-    /// Native text cancellation can outlive the Detach reply. Retain the latest
-    /// selection until both this generation and the exclusive lease are clean.
-    pub fn wait_cleanup(&mut self, attachment: u64, now: Instant) {
+    /// Native pointer/text cancellation can outlive Detach. A text-progress
+    /// reply requires a generation completion even if it has not arrived yet;
+    /// native-only cleanup has no such service until a generation is observed.
+    pub fn wait_cleanup(&mut self, attachment: u64, now: Instant, text_pending: bool) {
         assert!(self.flight.is_none());
         self.flight = Some(Flight::Cleanup {
             attachment,
             generation: None,
-            text_complete: false,
-            lease_available: false,
+            text_complete: !text_pending,
+            lease_released: false,
             deadline: now + Duration::from_secs(10),
         });
     }
@@ -165,12 +166,9 @@ impl AttachmentSwitch {
         }
     }
 
-    pub fn lease_available(&mut self, available: bool) {
-        if let Some(Flight::Cleanup {
-            lease_available, ..
-        }) = &mut self.flight
-        {
-            *lease_available = available;
+    pub fn lease_released(&mut self, released: bool) {
+        if let Some(Flight::Cleanup { lease_released, .. }) = &mut self.flight {
+            *lease_released = released;
         }
     }
 
@@ -179,7 +177,7 @@ impl AttachmentSwitch {
             self.flight,
             Some(Flight::Cleanup {
                 text_complete: true,
-                lease_available: true,
+                lease_released: true,
                 ..
             })
         ) {
@@ -310,6 +308,24 @@ mod tests {
         assert_eq!(
             state.plan(None),
             Some(Plan::Send(Step::Attach(SelectionTarget::Window(10))))
+        );
+    }
+
+    #[test]
+    fn absent_text_does_not_override_a_later_observed_generation() {
+        let mut state = AttachmentSwitch::default();
+        state.select(choose(1, 20));
+        state.wait_cleanup(100, Instant::now(), false);
+        state.text_cleanup(100, 9, false);
+        state.lease_released(true);
+        state.text_cleanup(100, 8, true);
+        assert!(!state.finish_cleanup());
+        assert_eq!(state.plan(None), None);
+        state.text_cleanup(100, 9, true);
+        assert!(state.finish_cleanup());
+        assert_eq!(
+            state.plan(None),
+            Some(Plan::Send(Step::Attach(SelectionTarget::Window(20))))
         );
     }
 }

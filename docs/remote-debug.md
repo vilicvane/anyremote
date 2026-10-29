@@ -4,7 +4,7 @@
 
 `crates/anyremote-session` 是内部包（`publish = false`），管理协议、连接身份、附着与控制租约，以及相互认证的 QUIC。Windows host 在原生线程上管理窗口、显示器身份和输入；受监督的媒体子进程持有捕获、GPU 合成和有界编码线程。三个包均不依赖预研目录或 `apps/desktop`。
 
-2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换检查点：`ANYREMOTE-LAB` 的 `run-10` 通过八项桌面及原生输入检查，`regression-06` 以同一 host/client 二进制通过全部 36 项原有回归。四轮实际 Claude Opus 5.5 Extra 英文审查后的最新静态复审无新阻断缺陷。当前证据使用来宾 console 内的独立 host/client、QUIC 回环和显式软件路径，不代表协调器接管、跨机器或硬件全链路已验收。原生探针另已确认 OLE 拖放捕获与安全取消缺口，作为下一独立阶段先于 UAC 处理；此检查点不代表完整 Windows 后端已完成。
+2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换及普通桌面 OLE 捕获／安全取消检查点。最终同一 host/client 快照在 `ANYREMOTE-LAB` 通过 `run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查，以及 `regression-11` 全部 36 项原有回归，共 84 项。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查的收尾未发现剩余阻断缺陷，两项文档／测试建议已采纳。证据限定来宾 console 内的独立进程、真实 QUIC 回环和软件媒体路径；UAC／安全桌面、APP scope OLE 等仍待分别完成，不代表完整 Windows 后端已完成。
 
 ## 启动
 
@@ -100,7 +100,11 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 - 合成使用共享 D3D11 设备、透明画布和预乘 alpha，不做 CPU 合成读回。目录最多 256 个窗口，每 family 最多 64 个输入目标、16 个可见 surface；最近 64 条映射只保存元数据。画布每轴最多 16384 像素、BGRA 最多 256 MiB。
 - 窗口、网络命令与捕获正常通过事件唤醒原生线程。遇到不完整窗口观察时，每 10 ms 重试、总计最多一秒；期间释放输入并拒绝新的注入，仍允许释放操作。持续失败会报告 fault 并退休附件。超时用于握手、网络存活、受阻传输和恢复，不用于批处理输入。突然终止客户端时，host 最迟在 QUIC 的 30 秒存活期限后进入断连清理；正常 disconnect 主动关闭连接。
 
-桌面拓扑变化的端到端验收仍待执行。原生 OLE 探针已确认 `DoDragDrop` 可捕获 message-only `CLIPBRDWNDCLASS`，当前顶层桌面成员检查拒绝该 HWND；成功发送 `WM_CANCELMODE` 后约 218 ms，捕获和拖放仍在继续。通用安全取消尚未实现，输入可能保持隔离直到原始原生手势被取消；仅允许该捕获 HWND 不能解决取消问题。`--desktop` 的完整普通桌面授权不等于已支持每个 APP 的所有输入手势。OLE 捕获/取消是本切换检查点之后、UAC 之前的下一独立缺口。远端 TSF 已有独立 APP 视图入口，桌面视图的文本请求明确返回不可用；客户端原生候选界面接入、UAC/安全桌面、高完整性输入、音频、并行视图、显示配置与带宽自适应仍未完成。Job 管理的跨进程 APP 归属和会话部署入口见 [Windows 会话与 APP](windows-session.md)。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
+桌面输入已接入 OLE message-only 捕获：在 DOWN 前保留实际命中窗口的进程、线程、原桌面与私有标记，捕获仅沿已接受手势的精确线程派生，不扩张公开窗口枚举或 APP 成员权限。原 source HWND 消失后，仍须处理其活线程的捕获义务。未持有按钮时，原生菜单／下拉框的普通窗口捕获有独立路由，不能误当作无捕获的命中点。
+
+清理通过 `SendMessageCallbackW` 发送 `WM_CANCELMODE`，只有确认该原生处理完成后，才可能向仍有效的原 capture 投递一次语义 Escape；超时不授权 fallback。每条 Escape 消息分别复查接收者，成功取消后不为凑齐 UP 而投递到失效窗口，也不注入全局物理 Escape。实际捕获结束、已发出的 mode 义务完成后才释放自有鼠标按钮；拒绝取消的源保持隔离。原发送线程和后续发出取消的恢复线程须继续泵消息，以 `release_all`／`recover_pending` 返回 `Ok` 作为可观察的完成标准。保留 tracker 可使用清理事件；tracker 已销毁时须泵后重新观察。进程退出不保证原生输入已清理，投递成功也不代表应用已消费 Escape。
+
+普通 APP 视图仍遵守原显式窗口 scope，尚不接纳该内部 OLE 窗口；捕获转交其他接收者后也不会自动重放取消。`--desktop` 的完整普通桌面授权不等于所有第三方 APP 都会接受取消。桌面拓扑变化的端到端验收仍待执行。远端 TSF 已有独立 APP 视图入口，桌面视图的文本请求明确返回不可用；客户端原生候选界面接入、UAC/安全桌面、高完整性输入、音频、并行视图、显示配置与带宽自适应仍未完成。Job 管理的跨进程 APP 归属和会话部署入口见 [Windows 会话与 APP](windows-session.md)。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
 
 ## 验收入口
 
@@ -129,6 +133,40 @@ fixture 初始两个窗口共享显式进程授权，各自保留 F24 黑白像�
 
 桌面往返入口是 `Test-RemoteApps.ps1 -AppFixture -Desktop`，须连接已用 `--desktop` 启动且配置了本轮 fixture launcher 的 host。它检查同连接 APP → 桌面 → 原 APP、同登录/APP PID、独立 attachment、显示映射、F24 解码与实际呈现像素、标题栏按钮所有权及切换清理。仅在 `ANYREMOTE-LAB` 的回环端点增加 `-LocalFixtureEvidence`，才读取本轮 APP 原生日志并自动核验 Shift UP、F8 菜单、F7 下拉框、F6 无焦点 reset、F5 隐藏捕获窗口和 F4 隐藏 owner 菜单。F4 分开发送 Esc/Enter DOWN 与 UP，先证明菜单已在 DOWN 后结束且隐藏 owner 仍为前台，再检查 UP 的原生回执和同步 ACK。其他环境仍需独立取得原生回执。切换后远端清理发送 UP，本地仍需收到实际 UP 才解除发送端的持键屏障；脚本显式模拟该本地释放。桌面像素探针先将真实指针停到采样区外，保持原有像素断言。具体参数见 [Windows 会话验收](windows-session.md#验收)。
 
+OLE 验收入口只允许在专用 `ANYREMOTE-LAB` 的交互登录中运行，创建独立 fixture、host 和 client 进程：
+
+```powershell
+./scripts/Test-RemoteOle.ps1 -BinaryDirectory ./target/debug -EvidenceDirectory C:/AnyRemoteLab/ole-new-run
+./scripts/Test-RemoteOle.ps1 -BinaryDirectory ./target/debug -EvidenceDirectory C:/AnyRemoteLab/ole-child-new-run -ChildThreadSource
+```
+
+证据目录必须不存在。fixture 仅使用注册的内存文本 Drop target，不读写系统剪贴板或用户文件；正常 UP 必须实际产生一次 Drop，后续取消则必须为零 Drop／GetData。它记录 `QueryContinueDrag` 在物理左键仍 DOWN 时选择 CANCEL、目标离开、外层 `DoDragDrop` 返回及实际鼠标 UP 的顺序。捕获结束后，清理 UP 可能先改变异步按键状态，再由外层函数完成返回，所以外层返回时的按键状态只保留为时序证据。脚本同时检查切换、断连、失焦、源 HWND 销毁后的组合按键、F24 恢复以及忽略 Escape 时的持续隔离。最后一个负例用 fixture 私有取消命令收尾，该命令不计产品取消成功。`-ChildThreadSource` 将可见根窗口和实际命中子窗口放在不同 UI 线程，核对各自 HWND／PID／线程及原生捕获归属。
+
+两种源模式各有 20 项检查。普通 message-only capture 在 `WM_CANCELMODE` 中延迟约 300 ms 后释放，必须在原生 mode 完成后才收到清理 UP，且经过 F24／状态屏障仍为零 Escape。真实 OLE 的延迟例另验证 mode 完成、Escape、CANCEL 和鼠标 UP 的顺序。成功取消正例要求语义 Escape DOWN 恰一次、UP 零或一次，并同时满足物理左键仍 DOWN 时明确选择 CANCEL、零 Drop／GetData、恰一次鼠标 UP、F24 恢复后物理 Escape 已释放。它不要求向已经结束的捕获补发 UP；忽略 Escape 而保持活捕获的负例仍严格要求一次 DOWN／UP，且自动重试及重复请求不重放取消。
+
+Host 在同一清理入口合并原生输入和文本服务结果，以事件唤醒为主，附加 10 ms／固定 1 s 的有限补偿重试。预算不因请求或事件延长；到期仍保留隔离，后续实际变化可完成清理。客户端保留等待中的视图选择，待旧租约及已知文本代际清理完成后继续；不同流上晚到的文本事件不会把已经移交的旧租约误判为未释放。
+
+## 桌面 OLE 验证记录（2026-10-29）
+
+最终快照的 host SHA256 为 `7582E51965E9C078F0A1683947D0B03BA64062AC534EEB2A4B89C35AE3262A49`，client 为 `10369E2F0872461EA1A7384A253FFAFFE02EFE42D9546376BDB9D251B30122D7`。以下四组使用同一二进制；完整归档哈希和清理结果保存在 `artifacts/windows-desktop-20261029/final-7582e519-acceptance.json`，持久记录见 [项目记录 58](../.agents/project-memory/58.md)。
+
+| 证据目录 | 通过项数 | 范围 |
+| --- | ---: | --- |
+| `run-11` | 8 | APP／桌面往返、F8 菜单、F7 下拉框、F6 无焦点、F5 隐藏捕获、F4 隐藏菜单 UP |
+| `ole-product-13` | 20 | 普通源、延迟取消、清理与输入恢复 |
+| `ole-product-14` | 20 | 实际源子窗口与可见根分属不同 UI 线程，源销毁后的活捕获与恢复 |
+| `regression-11` | 36 | 基线 15、窗口家族／焦点 13、媒体隔离 8 |
+
+桌面组原生 Shift DOWN／UP 各两次、F24 各十次；两个 OLE 组各有左键 10／10、右键 1／1、Escape 8／8、F24 9／9，只有正常释放控制例发生一次 Drop。全部取消正例后续 F24 屏障均证明捕获清空、无物理持键、无额外 Drop／GetData。所有精确任务结果已保存并移除，最终 `08:04:42.424Z` 核对本轮进程及所选登录内 AnyRemote host/client 均为零。每个失败尝试也保留原始档案：
+
+- `ole-product-08` 用旧同步超时二进制，在 mode 延迟期间未获得原生完成回执，却已送达 Escape；该对照推动异步完成确认，未将应急收尾当作成功。
+- `ole-product-10` 已安全取消且无物理 Escape 持键，但未观察到语义 UP；原始失败保留，正例判据按上述捕获生命周期修正，负例仍保持完整消息对及无重放要求。
+- `regression-09` 在基线九项通过后被 Windows 拒绝程序激活。测试仅在首次未聚焦 viewer 检查之后的 resize／新客户端切换点启用既有的自有 viewer 点击路径，仍核对真实远端 DOWN／UP、呈现几何、前台和同步所有权。初始未聚焦与持键重连检查未改变；`regression-11` 使用限定后的脚本通过。中间 `regression-10` 的全局 fallback 版本及旧汇总另存，未覆盖原证据。
+
+本阶段实际执行四轮 `claude-opus-5-5 --effort xhigh` 英文静态审查，记录在 `claude-review/ole-initial`、`ole-followup`、`ole-callback-final`、`ole-route-closure`。第四轮未找到所供路由及唤醒修复的具体缺陷；其两项非阻断建议已采纳：明确以清理返回 `Ok` 判断泵消息义务完成，并独立断言 source-precaution 回调确实唤醒 tracker 事件。审查未执行原生测试；完整依赖另经独立源码复核。
+
+本地 control 48 项单测加一项集成测试、host 75 项、Windows client 72 项和 Linux client 71 项及严格 Clippy 已通过；host 的两个私有 subprocess 入口为 ignored，不算通过项。Rust 1.88、最终 doctest、严格 rustdoc 和 input/control 联合打包验证通过，打包源文件 40 项与清单匹配。最终 control 包 SHA256 为 `383233D777DD5322E753CCB08382FF71161FD6E42548955DDF81D81355436F23`，命令与归档证据在 `checks/ole-delivery-validation.json`；未发布包。冻结运行二进制后只修改文档和测试，未更改运行逻辑。
+
 ## 桌面往返验证记录（2026-10-29）
 
 - `artifacts/windows-desktop-20261029/run-04/evidence/` 的 worker 与 APP 结果均为通过，七项检查覆盖 launcher/APP 归属、实际 APP 像素、APP→桌面→原 APP、断线重连保持 APP、重连后的实际像素和正常 `CloseApp` / `AppExited`。切换保持同一 QUIC 连接、Windows 登录、APP PID 和窗口强身份，attachment 各自换代。
@@ -141,7 +179,7 @@ fixture 初始两个窗口共享显式进程授权，各自保留 F24 黑白像�
 - `regression-04` 在基线 15 项和窗口家族前六项通过后失败：模态点击发生于 reset ACK 之后、fresh presented mapping 之前，被输入屏障拒绝。`Family-Frame` 已改为实际呈现采样，菜单/模态输入额外等待 synchronized 且非 arming；产品二进制未变。失败归档 SHA256 为 `E15152BF670513A91177C121427FEA4D676EDD95BFD9A05D5D85C69DD1F41A36`，无清理错误且精确任务已移除。
 - `regression-05` 在窗口家族前 11 项通过后，兄弟窗口关闭引发输入状态恢复，脚本未等恢复完成便发送下一次 F11，整轮失败。`Wait-FamilyInput` 现用于每次 `Tap-FamilyKey` 的新 DOWN 前，等待实际呈现和 synchronized 且非 arming；不强制 focus/reset、不重放被拒绝输入，也不改变产品或二进制。失败归档 SHA256 为 `A334AB49A7108DBF5E5748A699D7FCDE239DF488E663A320E54B33702EC91937`，20 个文件已校验，精确任务已移除。
 - 最终 `regression-06` 通过基线 15 项、窗口家族/焦点 13 项、媒体隔离 8 项，共 36 项；各阶段退出码 0，无强制终止或清理错误。worker 于 `05:58:23.323Z` 至 `05:59:10.623Z` 运行，host/client 二进制哈希与 `run-10` 一致。归档 SHA256 为 `08D51D7C2AE3B5473D7F9D3E52D87E7609055FA2C596580B3F29AD01B03E90CA`，27 个导出文件已核对；精确任务结果 0 且已移除，`06:01:33Z` 检查来宾所有登录中的 AnyRemote 进程为零。此结果完成本次切换检查点的原生与回归验证，历史失败证据保留。
-- `ole-probe-01/findings.txt` 记录独立原生探针：message-only 捕获不属于当前接纳的桌面顶层窗口，`WM_CANCELMODE` 未在观测期限内结束拖放。probe 专有的源取消标志加 owned UP 得到 `DRAGDROP_S_CANCEL`、effect 0、未调用 `GetData`；该私有取消能力不可用于任意第三方 APP，因此不证明通用安全取消。探针不是产品控制器的端到端调用；当前 OLE 限制与下一阶段范围见上文。
+- `ole-probe-01/findings.txt` 记录当时的独立原生探针：message-only 捕获不属于桌面顶层枚举，`WM_CANCELMODE` 未在观测期限内结束拖放。probe 专有的源取消标志加 owned UP 得到 `DRAGDROP_S_CANCEL`、effect 0、未调用 `GetData`；该私有取消能力不可用于任意第三方 APP，因此不证明通用安全取消。该历史探针不是产品控制器的端到端调用；后续正式 OLE 实现、验收与保留边界见上节。
 - 本次为已登录来宾 console 内的独立 host/client、真实 QUIC 回环及显式软件路径。未覆盖协调器 `-Desktop` 接管/归还、跨机器 WAN、硬件编解码、显示拓扑变化的完整链路或 UAC，不把此记录作为整个 Windows 后端已完成的结论。
 
 ## 验证记录（2026-10-13）

@@ -660,7 +660,7 @@ impl ClientCore {
             self.switching.fail_cleanup(attachment);
             self.cancel_selection(
                 "cleanup_timeout",
-                "text cleanup was not confirmed; select again only after recovery",
+                "attachment cleanup was not confirmed; select again only after recovery",
             );
         }
         if self
@@ -746,7 +746,7 @@ impl ClientCore {
         }
     }
 
-    fn resume_switch_after_text(&mut self, now: Instant) -> Result<()> {
+    fn resume_switch_after_cleanup(&mut self, now: Instant) -> Result<()> {
         let Some(attachment) = self.switching.cleanup_attachment() else {
             return Ok(());
         };
@@ -768,8 +768,14 @@ impl ClientCore {
                 matches!(text.cleanup, Some(CleanupResult::Complete)),
             );
         }
-        self.switching
-            .lease_available(self.lease == LeaseState::Available);
+        // Another attachment can acquire control before this stream delivers
+        // the retired text completion. Its lease also proves our old lease
+        // ended; Held for the same attachment can still precede Releasing.
+        self.switching.lease_released(match self.lease {
+            LeaseState::Available => true,
+            LeaseState::Held { attachment: owner }
+            | LeaseState::Releasing { attachment: owner } => owner != attachment,
+        });
         if self.switching.finish_cleanup() {
             self.drive_switch(None, now)?;
         }
@@ -924,13 +930,16 @@ impl ClientCore {
                 if confirmed && matches!(cleanup, CleanupResult::Complete) {
                     self.drive_switch(Some(&event), now)?;
                 } else if confirmed
-                    && matches!(cleanup, CleanupResult::Pending { error } if error.code == anyremote_session::ErrorCode::TextCleanupInProgress)
+                    && matches!(cleanup, CleanupResult::Pending { error } if matches!(error.code,
+                        anyremote_session::ErrorCode::TextCleanupInProgress | anyremote_session::ErrorCode::CleanupPending))
                 {
-                    self.switching.wait_cleanup(*attachment, now);
+                    let text_pending = matches!(cleanup, CleanupResult::Pending { error }
+                        if error.code == anyremote_session::ErrorCode::TextCleanupInProgress);
+                    self.switching.wait_cleanup(*attachment, now, text_pending);
                     if let Some(selection) = self.switching.complete_detach_intent() {
                         self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event.diagnostic()}));
                     }
-                    self.resume_switch_after_text(now)?;
+                    self.resume_switch_after_cleanup(now)?;
                 } else if confirmed || was_current {
                     self.remembered = None;
                     self.cancel_selection(
@@ -945,7 +954,7 @@ impl ClientCore {
                 ..
             } => {
                 self.observe_text(*attachment, *generation, None);
-                self.resume_switch_after_text(now)?;
+                self.resume_switch_after_cleanup(now)?;
             }
             ServerEvent::TextResult {
                 attachment,
@@ -954,7 +963,7 @@ impl ClientCore {
                 ..
             } => {
                 self.observe_text(*attachment, *generation, cleanup.as_ref());
-                self.resume_switch_after_text(now)?;
+                self.resume_switch_after_cleanup(now)?;
             }
             ServerEvent::TextState {
                 attachment,
@@ -962,11 +971,11 @@ impl ClientCore {
                 cleanup,
             } => {
                 self.observe_text(*attachment, *generation, Some(cleanup));
-                self.resume_switch_after_text(now)?;
+                self.resume_switch_after_cleanup(now)?;
             }
             ServerEvent::Lease { lease } => {
                 self.lease = lease.clone();
-                self.resume_switch_after_text(now)?;
+                self.resume_switch_after_cleanup(now)?;
             }
             ServerEvent::AttachmentRetired { attachment, .. } if current(*attachment) => {
                 self.remembered = None;

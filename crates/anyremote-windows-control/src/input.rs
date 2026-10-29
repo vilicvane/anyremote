@@ -19,8 +19,13 @@ use windows::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+mod cancel_mode;
+mod capture;
 mod desktop_input;
+mod gesture;
+use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
+use gesture::DesktopGesture;
 
 /// Position in physical client pixels, relative to the observed client origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +128,9 @@ struct Gate {
     active: bool,
     keys: Vec<KeyIdentity>,
     buttons: Vec<Button>,
-    pointer_targets: Vec<TrackedWindow>,
+    pointer_targets: Vec<PointerTarget>,
     scope: Vec<TrackedWindow>,
-    desktop_windows: Option<Arc<crate::window::Shared>>,
+    gesture: DesktopGesture,
 }
 impl Gate {
     fn clean(&self) -> bool {
@@ -155,6 +160,12 @@ impl Drop for Recovery {
     }
 }
 
+#[derive(Clone)]
+enum PointerTarget {
+    Window(TrackedWindow),
+    Desktop(PointerOrigin),
+}
+
 /// Thread-bound control of explicitly authorized windows on WinSta0/Default.
 ///
 /// A process may have only one live controller per desktop. Reset/acknowledgment
@@ -177,7 +188,8 @@ pub struct InputController {
     keyboard: KeyboardReceiver<NativeKeyboard>,
     buttons: Buttons,
     // Provenance only. Buttons remains the sole accepted-DOWN state.
-    pointer_targets: Vec<(Button, TrackedWindow)>,
+    pointer_targets: Vec<(Button, PointerTarget)>,
+    gesture: RefCell<DesktopGesture>,
     scope: Rc<RefCell<Vec<TrackedWindow>>>,
     desktop: Desktop,
     // SendInput and the desktop eligibility checks must run on the same UI thread.
@@ -228,6 +240,7 @@ impl InputController {
             }),
             buttons: Buttons::default(),
             pointer_targets: Vec::new(),
+            gesture: RefCell::default(),
             scope,
             desktop,
             _thread: PhantomData,
@@ -385,7 +398,8 @@ impl InputController {
                     motion: Some(motion),
                 },
             )?;
-            self.pointer_targets.push((button, target));
+            self.pointer_targets
+                .push((button, PointerTarget::Window(target)));
             Ok(())
         })();
         result.map_err(|error| self.fail(error))?;
@@ -454,9 +468,10 @@ impl InputController {
         self.check_epoch(epoch)?;
         let result = (|| {
             let newly_owned = down && !self.buttons.contains(button);
-            let motion = if newly_owned {
+            let prepared = if newly_owned {
                 let current = self.pointer_geometry(geometry)?;
-                Some(self.absolute_mouse(&current, point)?)
+                let target = self.keyboard.backend().find(geometry.id)?;
+                Some((self.absolute_mouse(&current, point)?, target))
             } else {
                 None
             };
@@ -465,12 +480,12 @@ impl InputController {
                 down,
                 &mut NativeButtons {
                     desktop: &self.desktop,
-                    motion,
+                    motion: prepared.as_ref().map(|(motion, _)| *motion),
                 },
             )?;
-            if newly_owned {
+            if let Some((_, target)) = prepared {
                 self.pointer_targets
-                    .push((button, self.keyboard.backend().find(geometry.id)?));
+                    .push((button, PointerTarget::Window(target)));
             } else if !self.buttons.contains(button) {
                 self.pointer_targets.retain(|(owned, _)| *owned != button);
             }
@@ -508,8 +523,13 @@ impl InputController {
     }
 
     /// Invalidates synchronization and attempts accepted key/button UPs.
-    /// Cancels native capture before mouse UPs, requesting a 100 ms native timeout.
-    /// Same-thread/shared-input-queue callbacks may ignore that Windows timeout.
+    /// Cancels native capture before mouse UPs. Window scopes request a 100 ms
+    /// native timeout, which Windows may ignore for shared input queues.
+    /// Desktop gestures await an asynchronous WM_CANCELMODE completion before
+    /// posting Escape if needed. Each thread that sends or recovers cancellation
+    /// must keep pumping its messages while its callbacks remain pending,
+    /// including after controller Drop. Admission or
+    /// elapsed time never counts as confirmation that cancellation was processed.
     /// If cancellation fails, buttons remain owned instead of completing a click.
     /// Failed releases stay owned and can be retried on the original desktop.
     pub fn release_all(&mut self) -> Result<(), CleanupError> {
@@ -523,7 +543,11 @@ impl InputController {
     }
 
     /// Retries releases left by a dropped controller on this active desktop.
-    /// Fails while a live controller exists. No input is replayed except owned UPs.
+    /// Fails while a live controller exists. Retained cancellation requests resume
+    /// without replaying accepted Escape messages, followed only by owned UPs.
+    /// Desktop callbacks require every sending thread to remain alive and pump
+    /// messages. Recovery can send a new request on its own thread; it must pump
+    /// that thread too and cannot dispatch a previous thread's callbacks.
     pub fn recover_pending() -> Result<(), CleanupError> {
         // An empty quarantine is already clean, even if Windows has since
         // switched to its lock/UAC desktop. Each actual UP below still checks
@@ -573,15 +597,9 @@ impl InputController {
             motion: None,
         };
         if !gate.buttons.is_empty() {
-            let cancel = desktop
-                .ensure_active()
-                .and_then(|()| {
-                    if let Some(windows) = &gate.desktop_windows {
-                        extend_desktop_capture(windows, &mut gate.scope)?;
-                    }
-                    Ok(())
-                })
-                .and_then(|()| cancel_pointer(&gate.pointer_targets, &gate.scope));
+            let cancel = desktop.ensure_active().and_then(|()| {
+                cancel_pointer(&gate.pointer_targets, &gate.scope, &mut gate.gesture)
+            });
             if let Err(error) = cancel {
                 pointer = Some(error);
             } else {
@@ -613,15 +631,16 @@ impl InputController {
             return Ok(());
         }
         self.desktop.ensure_active()?;
-        if let NativeTarget::Desktop { windows, .. } = &self.keyboard.backend().target {
-            extend_desktop_capture(windows, &mut self.scope.borrow_mut())?;
-        }
         let origins: Vec<_> = self
             .pointer_targets
             .iter()
             .map(|(_, target)| target.clone())
             .collect();
-        cancel_pointer(&origins, &self.scope.borrow())?;
+        cancel_pointer(
+            &origins,
+            &self.scope.borrow(),
+            &mut self.gesture.borrow_mut(),
+        )?;
         let result = self.buttons.release_all(&mut NativeButtons {
             desktop: &self.desktop,
             motion: None,
@@ -757,10 +776,7 @@ impl Drop for InputController {
                 .map(|(_, target)| target.clone())
                 .collect(),
             scope: self.scope.borrow().clone(),
-            desktop_windows: match &self.keyboard.backend().target {
-                NativeTarget::Desktop { windows, .. } => Some(windows.clone()),
-                NativeTarget::Window(_) => None,
-            },
+            gesture: std::mem::take(self.gesture.get_mut()),
         };
         if gate.clean() {
             registry.remove(&self.desktop);
@@ -770,41 +786,28 @@ impl Drop for InputController {
     }
 }
 
-fn extend_desktop_capture(
-    windows: &Arc<crate::window::Shared>,
-    scope: &mut Vec<TrackedWindow>,
+fn cancel_pointer(
+    origins: &[PointerTarget],
+    scope: &[TrackedWindow],
+    gesture: &mut DesktopGesture,
 ) -> Result<(), Error> {
-    // A menu can take native capture immediately after DOWN, without another
-    // pointer event. Desktop permission authorizes that new window, but retain
-    // its strong identity before the shared cleanup path sends cancellation.
-    // Display validity is deliberately irrelevant to releasing accepted input.
-    let mut captures = Vec::with_capacity(scope.len());
-    for target in scope.iter() {
-        if let Some(capture) = target.capture_for_cleanup()? {
-            captures.push(capture);
-        }
-    }
-    for capture in captures {
-        if capture.0.is_null() || scope.iter().any(|target| belongs(target.hwnd(), capture)) {
-            continue;
-        }
-        if scope.len() == 64 {
-            return Err(Error::InvalidTarget(
-                "desktop gesture exceeded 64 capture identities",
-            ));
-        }
-        windows.check()?;
-        // SAFETY: Read-only root query; track_shared checks the original desktop
-        // and retains a process/cookie identity before any cancellation message.
-        let root = unsafe { GetAncestor(capture, GA_ROOT) };
-        scope.push(WindowTracker::track_shared(windows, root)?);
-    }
-    Ok(())
-}
-
-fn cancel_pointer(origins: &[TrackedWindow], scope: &[TrackedWindow]) -> Result<(), Error> {
     if origins.is_empty() {
         return Err(Error::StaleTarget);
+    }
+    if matches!(origins[0], PointerTarget::Desktop(_)) {
+        let origins = origins
+            .iter()
+            .map(|origin| match origin {
+                PointerTarget::Desktop(origin) => origin.clone(),
+                PointerTarget::Window(_) => unreachable!("one controller has one input grant"),
+            })
+            .collect::<Vec<_>>();
+        gesture.cancel(&origins)?;
+        return if gui_info(0)?.hwndCapture.0.is_null() {
+            Ok(())
+        } else {
+            Err(Error::CleanupPending)
+        };
     }
     // A real menu may have taken capture from the window that accepted DOWN.
     // Cancel only a strongly retained, explicitly authorized capture owner. This
@@ -829,6 +832,9 @@ fn cancel_pointer(origins: &[TrackedWindow], scope: &[TrackedWindow]) -> Result<
     // Without current capture, the DOWN may still be in the native queue. Keep
     // the existing bounded WM_CANCELMODE precaution for each actual DOWN target.
     for target in origins {
+        let PointerTarget::Window(target) = target else {
+            unreachable!("one controller has one input grant")
+        };
         if !cancelled.contains(&target.id()) {
             target.cancel_capture()?;
             cancelled.push(target.id());

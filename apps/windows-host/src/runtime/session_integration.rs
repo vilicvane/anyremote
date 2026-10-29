@@ -126,24 +126,7 @@ impl Runtime {
         if self.authority.allowed() {
             return Ok(());
         }
-        let cleanup = match InputController::recover_pending() {
-            Err(error) => CleanupResult::Pending {
-                error: Self::failure(ErrorCode::CleanupPending, error),
-            },
-            Ok(()) => {
-                let text = self
-                    .text
-                    .owner()
-                    .map_or(CleanupResult::Complete, |owner| self.text.cleanup(owner.id));
-                if matches!(text, CleanupResult::Complete)
-                    && let LeaseState::Releasing { attachment } = self.state.snapshot().lease
-                {
-                    self.state.confirm_released(attachment)?;
-                    self.lease_changed();
-                }
-                text
-            }
-        };
+        let cleanup = self.poll_cleanup(false);
         if self.authority.cleanup(cleanup)? {
             self.broadcast(ServerEvent::WindowsSessionChanged {
                 status: self.authority.info(),

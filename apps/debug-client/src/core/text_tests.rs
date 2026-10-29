@@ -30,6 +30,18 @@ fn detached(request: RequestId) -> ServerEvent {
         cleanup: progress(),
     }
 }
+fn native_detached(request: RequestId) -> ServerEvent {
+    ServerEvent::Detached {
+        request_id: request,
+        attachment: 10,
+        cleanup: CleanupResult::Pending {
+            error: anyremote_session::Failure {
+                code: ErrorCode::CleanupPending,
+                message: "native pointer cancellation awaits capture end".into(),
+            },
+        },
+    }
+}
 fn cleaned(attachment: u64, generation: u64) -> ServerEvent {
     ServerEvent::TextState {
         attachment,
@@ -87,6 +99,199 @@ fn async_cleanup_cross_stream_order_keeps_latest_selection_and_never_attaches_tw
         }
         core.server(cleaned(10, 8), now).unwrap();
         assert!(attachments(&mut core).is_empty());
+    }
+}
+
+#[test]
+fn native_cleanup_without_text_waits_for_lease_even_when_it_precedes_detach() {
+    for lease_first in [false, true] {
+        let now = Instant::now();
+        let mut core = active();
+        core.server(
+            ServerEvent::Lease {
+                lease: LeaseState::Held { attachment: 10 },
+            },
+            now,
+        )
+        .unwrap();
+        let request = start_switch(&mut core, now);
+        core.select(100, Some(40), now).unwrap();
+        let lease = ServerEvent::Lease {
+            lease: LeaseState::Available,
+        };
+        let detached = native_detached(request);
+        let events = if lease_first {
+            [lease.clone(), detached]
+        } else {
+            [detached, lease.clone()]
+        };
+        core.server(events[0].clone(), now).unwrap();
+        assert!(attachments(&mut core).is_empty());
+        assert_eq!(
+            core.switching.desired().unwrap().target,
+            Some(SelectionTarget::Window(40))
+        );
+        assert!(core.text_observation.is_none());
+        core.server(events[1].clone(), now).unwrap();
+        assert_eq!(attachments(&mut core), [40]);
+        core.server(lease, now).unwrap();
+        assert!(attachments(&mut core).is_empty());
+    }
+}
+
+#[test]
+fn native_cleanup_preserves_known_text_generation_across_all_completion_orders() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let now = Instant::now();
+        let mut core = active();
+        core.server(
+            ServerEvent::Lease {
+                lease: LeaseState::Held { attachment: 10 },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::TextState {
+                attachment: 10,
+                generation: 9,
+                cleanup: progress(),
+            },
+            now,
+        )
+        .unwrap();
+        let request = start_switch(&mut core, now);
+        core.server(cleaned(10, 8), now).unwrap();
+        core.server(cleaned(999, 90), now).unwrap();
+        let events = [
+            native_detached(request),
+            cleaned(10, 9),
+            ServerEvent::Lease {
+                lease: LeaseState::Available,
+            },
+        ];
+        for (index, event) in order.into_iter().enumerate() {
+            core.server(events[event].clone(), now).unwrap();
+            assert_eq!(
+                attachments(&mut core),
+                if index == 2 { vec![30] } else { vec![] }
+            );
+        }
+    }
+}
+
+#[test]
+fn another_lease_does_not_hide_completed_native_cleanup_from_late_text_state() {
+    for successor in [
+        LeaseState::Held { attachment: 20 },
+        LeaseState::Releasing { attachment: 20 },
+    ] {
+        let now = Instant::now();
+        let mut core = active();
+        core.server(
+            ServerEvent::Lease {
+                lease: LeaseState::Held { attachment: 10 },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::TextState {
+                attachment: 10,
+                generation: 9,
+                cleanup: progress(),
+            },
+            now,
+        )
+        .unwrap();
+        let request = start_switch(&mut core, now);
+        core.server(native_detached(request), now).unwrap();
+        core.server(
+            ServerEvent::Lease {
+                lease: LeaseState::Available,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::Lease { lease: successor }, now)
+            .unwrap();
+        assert!(attachments(&mut core).is_empty());
+        core.server(cleaned(10, 8), now).unwrap();
+        assert!(attachments(&mut core).is_empty());
+        core.server(cleaned(10, 9), now).unwrap();
+        assert_eq!(attachments(&mut core), [30]);
+        core.server(cleaned(10, 9), now).unwrap();
+        assert!(attachments(&mut core).is_empty());
+    }
+}
+
+#[test]
+fn same_attachment_held_observation_does_not_complete_a_delayed_detach() {
+    let now = Instant::now();
+    let mut core = active();
+    core.server(
+        ServerEvent::Lease {
+            lease: LeaseState::Held { attachment: 10 },
+        },
+        now,
+    )
+    .unwrap();
+    let request = start_switch(&mut core, now);
+    core.server(native_detached(request), now).unwrap();
+    assert!(attachments(&mut core).is_empty());
+    core.server(
+        ServerEvent::Lease {
+            lease: LeaseState::Releasing { attachment: 10 },
+        },
+        now,
+    )
+    .unwrap();
+    assert!(attachments(&mut core).is_empty());
+    core.server(
+        ServerEvent::Lease {
+            lease: LeaseState::Available,
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(attachments(&mut core), [30]);
+}
+
+#[test]
+fn native_cleanup_timeout_or_disconnect_does_not_replay_selection() {
+    for disconnect in [false, true] {
+        let now = Instant::now();
+        let mut core = active();
+        core.server(
+            ServerEvent::Lease {
+                lease: LeaseState::Releasing { attachment: 10 },
+            },
+            now,
+        )
+        .unwrap();
+        let request = start_switch(&mut core, now);
+        core.server(native_detached(request), now).unwrap();
+        if disconnect {
+            core.on_disconnected("fixture closed").unwrap();
+        } else {
+            core.timeout(now + Duration::from_secs(11)).unwrap();
+        }
+        core.server(
+            ServerEvent::Lease {
+                lease: LeaseState::Available,
+            },
+            now,
+        )
+        .unwrap();
+        assert!(attachments(&mut core).is_empty());
+        assert!(core.switching.desired().is_none());
     }
 }
 

@@ -14,9 +14,34 @@ use crate::DisplaySnapshot;
 /// includes nonclient areas and the shell, but is confined to the selected
 /// monitor's physical bounds. Viewer focus loss, disconnect and view replacement
 /// require explicit cleanup and a fresh reset/acknowledgment.
+///
+/// An accepted DOWN retains its original UI thread for capture-only routing,
+/// including OLE message-only capture. Cancellation requests do not authorize
+/// mouse UP until capture ends; an uncooperative source remains quarantined.
+/// This does not broaden window discovery or APP-scoped input permissions.
+/// Keep every cancellation-sending thread alive and pumping messages until
+/// `release_all` or `recover_pending` returns `Ok`, including recovery threads
+/// and after controller Drop. Process exit cannot guarantee cleanup.
+/// Retain the window tracker for event-driven cleanup wakes. If it was dropped,
+/// retry cleanup after pumping messages; its event handle is no longer borrowable.
 pub struct DesktopInputController {
     owner: InputController,
     display: TrackedDisplay,
+}
+
+enum PointerRoute {
+    Window {
+        target: TrackedWindow,
+        hit: HWND,
+        captured: bool,
+    },
+    Capture(PointerOrigin, capture::CaptureLease),
+}
+
+enum DownRoute {
+    Hit,
+    WindowCapture,
+    OwnedCapture(capture::CaptureLease),
 }
 
 impl DesktopInputController {
@@ -137,21 +162,83 @@ impl DesktopInputController {
             let prepared = if newly_owned {
                 let current = self.geometry(geometry, point)?;
                 let target = self.pointer_target(point)?;
-                self.remember(&target)?;
-                Some((motion(&current, point)?, target))
+                let (origin, route) = match target {
+                    PointerRoute::Window {
+                        target,
+                        hit,
+                        captured,
+                    } => {
+                        self.remember(&target)?;
+                        // Retain the exact UI thread before inserting DOWN.
+                        let origin = self.owner.gesture.borrow_mut().origin(
+                            target,
+                            hit,
+                            self.owner.scope.borrow().len(),
+                        )?;
+                        (
+                            origin,
+                            if captured {
+                                DownRoute::WindowCapture
+                            } else {
+                                DownRoute::Hit
+                            },
+                        )
+                    }
+                    PointerRoute::Capture(origin, capture) => {
+                        (origin, DownRoute::OwnedCapture(capture))
+                    }
+                };
+                Some((motion(&current, point)?, origin, route))
             } else {
                 None
             };
+            if let Some((_, origin, route)) = &prepared {
+                match route {
+                    DownRoute::OwnedCapture(capture) if !capture.validate_current()? => {
+                        return Err(Error::StateChanged);
+                    }
+                    DownRoute::OwnedCapture(capture) => {
+                        let foreground_capture = gui_info(0)?.hwndCapture;
+                        if !foreground_capture.0.is_null() && foreground_capture != capture.hwnd() {
+                            return Err(Error::StateChanged);
+                        }
+                    }
+                    DownRoute::WindowCapture => {
+                        // A menu/dropdown can retain ordinary tracked-window
+                        // capture with every button up. Preserve that route,
+                        // without granting a new message-only window authority.
+                        let hit = origin.validate_hit()?;
+                        if gui_info(0)?.hwndCapture != hit || origin.capture()? != Some(hit) {
+                            return Err(Error::StateChanged);
+                        }
+                    }
+                    DownRoute::Hit => {
+                        let hit = origin.validate_hit()?;
+                        let _dpi = DpiScope::new()?;
+                        // Recheck routing after retaining process/thread/cookie.
+                        // SendInput still cannot make the remaining OS race atomic.
+                        if !gui_info(0)?.hwndCapture.0.is_null()
+                            || origin.capture()?.is_some()
+                            // SAFETY: Read-only physical hit test under scoped DPI.
+                            || unsafe { WindowFromPoint(POINT { x: point.x, y: point.y }) } != hit
+                        {
+                            return Err(Error::StateChanged);
+                        }
+                    }
+                }
+            }
             self.owner.buttons.set(
                 button,
                 down,
                 &mut NativeButtons {
                     desktop: &self.owner.desktop,
-                    motion: prepared.as_ref().map(|(motion, _)| *motion),
+                    motion: prepared.as_ref().map(|(motion, _, _)| *motion),
                 },
             )?;
-            if let Some((_, target)) = prepared {
-                self.owner.pointer_targets.push((button, target));
+            if let Some((_, target, _)) = prepared {
+                self.owner
+                    .pointer_targets
+                    .push((button, PointerTarget::Desktop(target)));
             } else if !self.owner.buttons.contains(button) {
                 self.owner
                     .pointer_targets
@@ -216,7 +303,7 @@ impl DesktopInputController {
         Ok(current)
     }
 
-    fn pointer_target(&self, point: ScreenPoint) -> Result<TrackedWindow, Error> {
+    fn pointer_target(&self, point: ScreenPoint) -> Result<PointerRoute, Error> {
         let _dpi = DpiScope::new()?;
         for button in Button::ALL {
             if !self.owner.buttons.contains(button)
@@ -227,13 +314,34 @@ impl DesktopInputController {
             }
         }
         let mut capture = gui_info(0)?.hwndCapture;
+        let mut captured_origin = None;
         for (_, origin) in &self.owner.pointer_targets {
-            if let Some(observed) = origin.capture_for_cleanup()? {
+            let PointerTarget::Desktop(origin) = origin else {
+                unreachable!("desktop wrapper retains desktop pointer origins")
+            };
+            if let Some(observed) = origin.capture()? {
                 if !capture.0.is_null() && capture != observed {
                     return Err(Error::OutsideTarget);
                 }
                 capture = observed;
+                captured_origin = Some(origin);
             }
+        }
+        if let Some(origin) = captured_origin {
+            let lease = self.owner.gesture.borrow_mut().capture(
+                origin,
+                capture,
+                self.owner.scope.borrow().len(),
+            )?;
+            self.owner.desktop.ensure_active()?;
+            self.owner
+                .keyboard
+                .backend()
+                .check_foreign_modifiers(lease.thread_id(), &self.keyboard_state().pressed)?;
+            if !lease.validate_current()? {
+                return Err(Error::StateChanged);
+            }
+            return Ok(PointerRoute::Capture(origin.clone(), lease));
         }
         // Menus and dropdowns can retain capture after every button is up.
         // The desktop grant permits them; physical button conflicts were
@@ -274,17 +382,17 @@ impl DesktopInputController {
                 .backend()
                 .eligible_target(&snapshot, &self.keyboard_state().pressed)?;
         }
-        Ok(target)
+        Ok(PointerRoute::Window {
+            target,
+            hit,
+            captured: !capture.0.is_null(),
+        })
     }
 
     fn remember(&self, target: &TrackedWindow) -> Result<(), Error> {
         let mut scope = self.owner.scope.borrow_mut();
         if !scope.iter().any(|old| old.id() == target.id()) {
-            if scope.len() == 64 {
-                return Err(Error::InvalidTarget(
-                    "desktop gesture exceeded 64 capture identities",
-                ));
-            }
+            self.owner.gesture.borrow().reserve_identity(scope.len())?;
             scope.push(target.clone());
         }
         Ok(())
@@ -293,6 +401,7 @@ impl DesktopInputController {
     fn prune_scope(&self) {
         if self.owner.buttons.is_empty() {
             self.owner.scope.borrow_mut().clear();
+            *self.owner.gesture.borrow_mut() = DesktopGesture::default();
         }
     }
 

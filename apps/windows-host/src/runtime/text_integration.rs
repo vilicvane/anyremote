@@ -174,82 +174,13 @@ impl Runtime {
         {
             self.release_view();
         }
-        let Some(owner) = poll.released else {
-            return;
-        };
-        if self.state.snapshot().lease
-            != (LeaseState::Releasing {
-                attachment: owner.id,
-            })
+        if let Some(owner) = poll.released
+            && self.state.snapshot().lease
+                == (LeaseState::Releasing {
+                    attachment: owner.id,
+                })
         {
-            return;
-        }
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.identity.id == owner.id)
-        {
-            // This repeats only native cleanup that previously failed; with no
-            // remaining owned keys it performs no synthetic UP. The new mapping
-            // floor is issued only after both resource owners confirm release.
-            self.release_view();
-        } else {
-            match InputController::recover_pending() {
-                Ok(()) => {
-                    if let Err(error) = self.state.confirm_released(owner.id) {
-                        eprintln!("text cleanup lease confirmation: {error:#}");
-                    }
-                    self.lease_changed();
-                }
-                Err(error) => {
-                    eprintln!("keyboard cleanup remains pending after text cleanup: {error:#}")
-                }
-            }
-        }
-    }
-
-    /// Network and native input have already been retired. Drain text cleanup
-    /// with one bounded event wait; a hung APP cannot make host exit unbounded.
-    pub(super) fn finish_text(&mut self) {
-        let Some(owner) = self.text.owner().cloned() else {
-            return;
-        };
-        self.text.revoke(owner.id);
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while self.text.owner().is_some() && Instant::now() < deadline {
-            self.poll_text();
-            let Some(event) = self.text.event() else {
-                break;
-            };
-            let timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(u32::MAX as u128) as u32;
-            // SAFETY: the session retains its event throughout the wait. We
-            // remain on the host apartment and dispatch only its own messages.
-            unsafe {
-                if MsgWaitForMultipleObjectsEx(
-                    Some(&[event]),
-                    timeout,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                ) == WAIT_FAILED
-                {
-                    break;
-                }
-                for _ in 0..64 {
-                    let mut message = MSG::default();
-                    if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                        break;
-                    }
-                    DispatchMessageW(&message);
-                }
-            }
-        }
-        if self.text.owner().is_some() {
-            eprintln!(
-                "remote text cleanup remains unconfirmed at host shutdown; owner revocation remains signalled"
-            );
+            self.poll_cleanup(true);
         }
     }
 }
