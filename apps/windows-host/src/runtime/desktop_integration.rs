@@ -2,7 +2,7 @@
 use super::*;
 use anyremote_windows_control::DisplaySnapshot;
 
-fn info(snapshot: &DisplaySnapshot) -> DisplayInfo {
+pub(super) fn info(snapshot: &DisplaySnapshot) -> DisplayInfo {
     DisplayInfo {
         display_id: snapshot.id.value(),
         name: snapshot.device_name.clone(),
@@ -53,6 +53,10 @@ impl Runtime {
                     .context("unknown or retired display ID")?
                     .clone();
                 let snapshot = target.snapshot()?;
+                if self.input_broker.is_some() {
+                    self.begin_broker_bind(connection, request.id, target, snapshot)?;
+                    return Ok(true);
+                }
                 let display = info(&snapshot);
                 let input = DesktopInputController::new(target.clone(), &self.tracker)?;
                 let identity = self
@@ -72,12 +76,12 @@ impl Runtime {
                 };
                 self.active = Some(ActiveAttachment {
                     identity: identity.clone(),
-                    view: ViewResources::Desktop(DesktopView {
+                    view: ViewResources::Desktop(Box::new(DesktopView {
                         target,
-                        input,
+                        input: DesktopInputOwner::Local(Box::new(input)),
                         previous: snapshot,
                         stream,
-                    }),
+                    })),
                 });
                 self.control_event(
                     connection,

@@ -28,15 +28,17 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 `anyremote-windows-session` 只返回经验证的 Windows 登录身份与事实，不把 WTS 连接成功当作远端授权。`apps/windows-session-host` 协调特权连接和恢复日志，`apps/windows-session-provider` 与 `drivers/windows-remote-display` 承担平台接入，交互用户 `windows-host` 用 Windows Job 管理配置启动的 APP。它们属于应用层，不因每项内部状态而新增公共 crate。详细边界与入口见 [Windows 会话与 APP](windows-session.md)。
 
+`apps/windows-input-broker` 是不发布的私有 High 桌面输入助手。它仅通过显式本机安装和 `--desktop --input-broker` 接入 standalone Medium host；High 助手拥有完整桌面输入控制器，APP 输入、网络与媒体仍由 Medium host 管理。当前实现和本地检查已接入，真实 High 输入及本阶段静态审查仍待验收；范围、安装和退出证明见 [高完整性输入助手](windows-input-broker.md)。
+
 host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，主进程保留窗口强身份、APP 目录、输入与映射验证。这个边界处理已复现的 CaptureService 同步关闭死锁，保持同设备 GPU 图像协同；它属于应用层故障策略，不把进程管理或私有 IPC 加入公共捕获库。故障后不自动重建以免继续遗留服务端资源，具体期限、状态与验收见 [关闭死锁诊断](capture-service-deadlock.md)。
 
-应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理原生输入清理，`ViewResources::{Window,Desktop}` 各自持有匹配的输入与媒体资源，类型上不能组合错配。每个变体将 stream 放在最后，保证输入清理/隔离先于媒体退休；原 `ViewStream` 模块已移除。父进程的 `WindowStream` / `DesktopStream` 仅保留强身份和输入映射。媒体子进程的 `MediaStream` / `MonitorMedia` 拥有各自捕获与 GPU 图像，共用 `MediaDelivery` 的单帧发送背压和有界编码线程。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
+应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理视图输入清理，`ViewResources::{Window,Desktop}` 各自持有匹配的输入与媒体资源，类型上不能组合错配。broker 桌面视图只保留远端控制引用，长期 supervisor 在视图退休后继续等待原生清理，并阻止另一控制器提前接管。每个变体将 stream 放在最后，保证输入清理/隔离先于媒体退休；原 `ViewStream` 模块已移除。父进程的 `WindowStream` / `DesktopStream` 仅保留强身份和输入映射。媒体子进程的 `MediaStream` / `MonitorMedia` 拥有各自捕获与 GPU 图像，共用 `MediaDelivery` 的单帧发送背压和有界编码线程。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
 
 公共 `DisplayTracker` 仍通过事件掌握显示生命周期；`observe_displays()` 只返回无生命周期 ID 的 `DisplayObservation`，不能创建输入目标。媒体子进程使用后者，不在 WGC 线程增加显示通知 HWND。子进程显示读取失败，以及捕获启动或帧读取失败后确认的拓扑改变，均退休 scene 并保留原始诊断；未变拓扑上的捕获失败及编码器/包错误仍属媒体故障。编码完成的观察错误保留类型并归还 credit。`KeyboardBackend::ensure_owned_up` 默认仍检查目标，只有 Windows 桌面控制覆写为原活动桌面的释放检查；APP 语义不变。
 
 类型化 `ViewTarget` / `ViewMapping` 区分窗口和显示器；切换先清理旧 attachment，再保留同连接、Windows 登录和 APP 实例建立新视图。host/协调器以 `--desktop`（启动脚本 `-Desktop`）单独授权完整普通权限桌面交互，包括运行对话框、任务栏与 launcher 列表外的 APP；launcher 限制仍只约束协议启动命令，普通 UIPI 边界不变。
 
-2026-10-29 已完成此切换检查点：`ANYREMOTE-LAB` console 软件回环的 `run-10` 通过八项桌面/原生输入检查，`regression-06` 以同一二进制通过全部 36 项回归；四轮实际 Claude Opus 5.5 Extra 英文审查后的最新静态复审无新阻断缺陷。原生探针另确认了 OLE message-only 捕获与安全取消缺口，当前输入可能保持隔离直到原始手势取消；它是下一独立阶段，先于 UAC。完整桌面授权不等于所有 APP 输入均已支持。协调器 `-Desktop` 接管、硬件、WAN 和拓扑变化全链路仍未验收；桌面 TSF、UAC/安全桌面、高完整性输入、并行视图和显示配置仍待实现。证据与失败记录见 [桌面往返验证记录](remote-debug.md#桌面往返验证记录2026-10-29)。
+2026-10-29 已完成普通桌面切换与 OLE message-only 捕获／安全取消检查点：`ANYREMOTE-LAB` console 软件回环的同一冻结二进制通过八项桌面检查、两组各 20 项 OLE 检查及 36 项回归，共 84 项；实际 Claude Opus 5.5 Extra 英文静态审查已完成，见 [项目记录 58](../.agents/project-memory/58.md) 和 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续独立协调器快照另通过启动失败后的正式 Recover，以及 provider／IDD 桌面接管、持 Shift 归还等九项检查，并在正式 Stop 后独立确认原 APP 保留；范围见 [项目记录 59](../.agents/project-memory/59.md) 和 [会话验收](windows-session.md#验收)。两阶段的二进制与证据不混算。完整桌面授权不等于所有 APP 输入均已支持；WAN、硬件、拓扑变化全链路仍未验收。High 输入助手已进入实现后的验收阶段；桌面 TSF、UAC／安全桌面、High APP 独立视图输入、并行视图和显示配置仍待完成。
 
 ## 公共 API 约定
 
@@ -95,7 +97,7 @@ cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --workspace --no-deps
-cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --exclude anyremote-windows-session-host --exclude anyremote-windows-session-provider --locked
+cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --exclude anyremote-windows-session-host --exclude anyremote-windows-session-provider --exclude anyremote-windows-input-broker --locked
 ```
 
 普通检查不录制麦克风、不抓取用户窗口、不显示认证选择器。捕获真实像素测试只在 `ANYREMOTE-LAB` 活动桌面运行，创建并关闭自己的窗口；验证池关闭后帧仍可读，以及缩放后的完整尺寸与颜色。隐藏但未激活的 Windows desktop 曾返回零尺寸，不能作为该测试的替代环境。

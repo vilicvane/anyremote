@@ -1,9 +1,10 @@
 use crate::{
     applications::Applications,
-    attachment::{ActiveAttachment, DesktopView, ViewResources, WindowView},
+    attachment::{ActiveAttachment, DesktopInputOwner, DesktopView, ViewResources, WindowView},
     desktop_stream::DesktopStream,
     family::Catalog,
     fixture::Fixture,
+    input_broker::InputBroker,
     media_process::{MediaProcess, Output},
     native,
     text::TextHost,
@@ -39,6 +40,7 @@ const WAKE: u32 = WM_APP + 41;
 mod app_integration;
 mod cleanup;
 mod desktop_integration;
+mod high_input;
 #[cfg(test)]
 mod recovery_tests;
 mod session_integration;
@@ -107,6 +109,7 @@ pub(crate) struct Settings {
     pub(crate) text_service: Option<std::path::PathBuf>,
     pub(crate) launchers: Option<std::path::PathBuf>,
     pub(crate) session_control: Option<std::path::PathBuf>,
+    pub(crate) input_broker: Option<InputBroker>,
 }
 
 struct Client {
@@ -167,6 +170,11 @@ struct Runtime {
     display_fault: Option<Failure>,
     display_recovery: Option<ObservationRecovery>,
     cleanup_recovery: Option<CleanupRecovery>,
+    input_broker: Option<Rc<RefCell<InputBroker>>>,
+    broker_work: Option<high_input::Work>,
+    broker_queue: high_input::PendingRequests,
+    broker_attempt: u64,
+    broker_attach_wait: Option<high_input::AttachWait>,
 }
 
 impl Drop for Runtime {
@@ -176,6 +184,9 @@ impl Drop for Runtime {
         }
         for client in self.clients.values() {
             let _ = client.cancellation.cancel();
+        }
+        if let Some(broker) = &self.input_broker {
+            broker.borrow_mut().shutdown();
         }
         if let Some(active) = self.active.take() {
             let text = self.text.revoke(active.identity.id);
@@ -218,6 +229,16 @@ pub(crate) fn run(
         };
         let fixture = settings.fixture.then(Fixture::new).transpose()?;
         let authority = Authority::new(settings.session_control.as_deref())?;
+        ensure!(
+            settings
+                .input_broker
+                .as_ref()
+                .is_none_or(|broker| settings.session_control.is_none()
+                    && settings.desktop
+                    && authority.allowed()
+                    && broker.generation() == authority.info().generation),
+            "input helper does not match current standalone authority"
+        );
         let tracker = WindowTracker::new()?;
         let mut catalog = Catalog::default();
         let applications = Applications::new(settings.launchers.as_deref(), thread_id, WAKE)?;
@@ -276,6 +297,13 @@ pub(crate) fn run(
             display_fault: None,
             display_recovery: None,
             cleanup_recovery: None,
+            input_broker: settings
+                .input_broker
+                .map(|broker| Rc::new(RefCell::new(broker))),
+            broker_work: None,
+            broker_queue: high_input::PendingRequests::default(),
+            broker_attempt: 1,
+            broker_attach_wait: None,
         };
         let (sender, receiver) = mpsc::channel(64);
         Ok((
@@ -305,6 +333,7 @@ pub(crate) fn run(
     let loop_result = (|| -> Result<()> {
         loop {
             runtime.observe_authority()?;
+            runtime.poll_broker();
             if runtime.authority.stopping() {
                 break;
             }
@@ -363,6 +392,12 @@ pub(crate) fn run(
             let mut events = vec![runtime.tracker.change_event()];
             events.extend(runtime.text.event());
             events.extend(runtime.authority.handles());
+            events.extend(
+                runtime
+                    .input_broker
+                    .as_ref()
+                    .map(|broker| broker.borrow().event()),
+            );
             // SAFETY: tracker and text session retain these borrowed event handles;
             // this actor cannot drop either while waiting. Messages wake input work.
             let result = unsafe {
@@ -386,6 +421,9 @@ pub(crate) fn run(
     for connection in connections {
         runtime.disconnect(connection);
     }
+    if let Some(broker) = &runtime.input_broker {
+        broker.borrow_mut().shutdown();
+    }
     let cleanup = runtime.finish_cleanup();
     let input_cleanup = InputController::recover_pending().context("final native input cleanup");
     let session_cleanup = runtime.confirm_session_cleanup();
@@ -407,6 +445,12 @@ impl Runtime {
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
             .chain(self.worker.borrow().deadline())
+            .chain(
+                self.input_broker
+                    .as_ref()
+                    .and_then(|broker| broker.borrow().deadline()),
+            )
+            .chain(self.broker_attach_wait.as_ref().map(|wait| wait.deadline))
             .min()
             .map_or(INFINITE, |deadline| {
                 deadline
@@ -566,6 +610,14 @@ impl Runtime {
                 "retired input/text cleanup remains pending: {cleanup:?}"
             );
         }
+        ensure!(
+            self.broker_work.is_none()
+                && self
+                    .input_broker
+                    .as_ref()
+                    .is_none_or(|broker| broker.borrow().switch_ready()),
+            "previous input helper binding has not retired"
+        );
         Ok(())
     }
 
@@ -576,6 +628,9 @@ impl Runtime {
             "connection is retired"
         );
         if self.session_control(connection, request)? {
+            return Ok(());
+        }
+        if self.defer_broker_attach(connection, request)? {
             return Ok(());
         }
         if self.app_control(connection, request)? {
@@ -672,13 +727,13 @@ impl Runtime {
                 };
                 self.active = Some(ActiveAttachment {
                     identity: identity.clone(),
-                    view: ViewResources::Window(WindowView {
+                    view: ViewResources::Window(Box::new(WindowView {
                         target,
                         input,
                         previous: snapshot,
                         family_foreground: members.iter().any(|m| m.snapshot.foreground),
                         stream,
-                    }),
+                    })),
                 });
                 self.control_event(
                     connection,
@@ -795,6 +850,7 @@ impl Runtime {
         let previous_lease = self.state.snapshot().lease;
         let started = Instant::now();
         let observed = self.tracker.revision();
+        let broker_notice = self.broker_notice();
         let Some(active) = &mut self.active else {
             return CleanupResult::Complete;
         };
@@ -808,8 +864,13 @@ impl Runtime {
                     attachment: active.identity.id,
                 })
         {
-            let mut recovery =
-                CleanupRecovery::new(active.identity.id, started, observed, text_complete);
+            let mut recovery = CleanupRecovery::new(
+                active.identity.id,
+                started,
+                observed,
+                text_complete,
+                broker_notice,
+            );
             recovery.pending(Instant::now(), cleanup.clone());
             self.cleanup_recovery = Some(recovery);
         }
@@ -821,6 +882,27 @@ impl Runtime {
         cleanup
     }
 
+    /// An explicit Release may reobserve an expired cleanup attempt, without
+    /// renewing its fallback budget or resending the original input.
+    fn request_input_release(&mut self) -> CleanupResult {
+        if let Some(input) = self
+            .active
+            .as_ref()
+            .and_then(ActiveAttachment::broker_input)
+            && let Some(broker) = &self.input_broker
+            && let Err(error) = broker.borrow_mut().reobserve_cleanup(input.id())
+        {
+            return crate::input_broker::pending(&format!(
+                "input helper cleanup observation failed: {error:#}"
+            ));
+        }
+        if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+            self.poll_cleanup(true)
+        } else {
+            self.release_view()
+        }
+    }
+
     /// Publish the initial release or its eventual completion, never each retry.
     fn publish_input_cleanup(&mut self, cleanup: CleanupResult) {
         let Some(active) = &mut self.active else {
@@ -828,7 +910,10 @@ impl Runtime {
         };
         let attachment = active.identity.id;
         let connection = active.identity.connection_id;
-        let state = active.input_snapshot();
+        let Some(state) = active.input_snapshot() else {
+            self.lease_changed();
+            return;
+        };
         let resume_after_mapping =
             matches!(cleanup, CleanupResult::Complete).then(|| active.view.last_mapping_id());
         active.view.request_keyframe();
@@ -852,6 +937,7 @@ impl Runtime {
             ),
             "attachment is no longer active"
         );
+        self.reject_broker_queue(attachment);
         let text = self.text.revoke(attachment);
         let result = self
             .active
@@ -890,6 +976,7 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        self.cancel_broker_bind(connection);
         if let Some(client) = self.clients.remove(&connection) {
             let _ = client.cancellation.cancel();
         }
@@ -916,6 +1003,14 @@ impl Runtime {
     fn input(&mut self, connection: u64, request: &InputRequest) {
         if let InputCommand::Text { epoch, command } = &request.command {
             self.text_input(connection, request, *epoch, command);
+            return;
+        }
+        if self.active.as_ref().is_some_and(|active| {
+            active.identity.id == request.attachment
+                && active.identity.connection_id == connection
+                && active.broker_input().is_some()
+        }) {
+            self.broker_input_request(connection, request.clone());
             return;
         }
         let mut cleanup = None;
@@ -955,12 +1050,7 @@ impl Runtime {
                 "attachment is not active"
             );
             if matches!(request.command, InputCommand::Release) {
-                let outcome = if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
-                {
-                    self.poll_cleanup(true)
-                } else {
-                    self.release_view()
-                };
+                let outcome = self.request_input_release();
                 let complete = matches!(outcome, CleanupResult::Complete);
                 cleanup = Some(outcome);
                 ensure!(complete, "native input cleanup remains pending");
@@ -1057,7 +1147,7 @@ impl Runtime {
                 active.identity.id == request.attachment
                     && active.identity.connection_id == connection
             })
-            .map(ActiveAttachment::input_snapshot);
+            .and_then(ActiveAttachment::input_snapshot);
         let (sequence, outcome) = match result {
             Ok(sequence) => (sequence, InputOutcome::Accepted),
             Err(error) => (

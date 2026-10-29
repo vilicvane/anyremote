@@ -9,6 +9,21 @@ use std::{
 };
 
 #[test]
+fn service_failure_survives_a_second_failure_during_native_teardown() {
+    let primary = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+    let error = super::complete_runtime(
+        Err(primary.into()),
+        Err(anyhow::anyhow!("input cleanup unavailable")),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    assert!(format!("{error:#}").contains("input cleanup unavailable"));
+}
+
+#[test]
 fn reported_failure_waits_for_thread_teardown_without_replacing_its_cause() {
     struct Teardown(Arc<AtomicBool>);
     impl Drop for Teardown {

@@ -143,3 +143,7 @@
 --- 6d7f6e8 ---
 
 59. [agent] 已完成新增桌面路径经正式协调器接管／归还的端到端验收：修复启动错误日志、一次性无输入清理证明及连接通知准入；run-03 正式 Recover 通过，run-04 九项桌面／持键归还检查、Return／Stop 和原 APP 保留通过。三轮实际 Claude Opus 5.5 Extra 英文审查及独立复核完成，无剩余高／中严重度发现；最终只追加诊断字段，未改验收动作。后台操作仅在既有 ANYREMOTE-LAB，失败证据、复盘与边界见 [59.md](./59.md)。
+
+--- 679eb4f ---
+
+60. [agent] 已完成本机授权 High 普通桌面输入的核心检查点：真实 UAC bootstrap／无 Job owner、Hello 前取消、High／Medium 输入与画面、跨窗口持键、异步分离及持键断连后原生释放／租约归还通过；独立 13 项 peer／framing 原生检查通过。174 项产品测试、严格 Clippy、Rust 1.88 和 fmt 通过，实际 Claude Opus 5.5 Extra 最终英文复审无剩余高／中严重度发现，复盘无需追加结构重构。保持 Medium 网络／媒体和唯一输入账本，无公共 API／线上协议变更；仍为 standalone，显式 Release、真实失焦、High OLE 和其余取消／权限负例待独立原生验收，协调器与安全桌面未接入。失败证据与 AppSandbox 原 daemon 退出原因未知的边界见 [60.md](./60.md)。

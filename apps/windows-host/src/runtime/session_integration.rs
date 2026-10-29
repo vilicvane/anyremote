@@ -110,6 +110,12 @@ impl Runtime {
         // Retire before dispatching another network request. A queued reset or
         // activation can never restore this generation's local authority.
         self.activation = None;
+        if let Some(high_input::Work::Bind { cancelled, .. }) = &mut self.broker_work {
+            *cancelled = true;
+        }
+        if let Some(broker) = &self.input_broker {
+            broker.borrow_mut().shutdown();
+        }
         self.retire_unsolicited(RetirementReason::Failure(Self::failure(
             ErrorCode::SessionUnavailable,
             "Windows session authority was revoked",

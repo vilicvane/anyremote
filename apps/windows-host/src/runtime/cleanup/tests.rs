@@ -9,34 +9,34 @@ fn pending() -> CleanupResult {
 #[test]
 fn unrelated_wakes_do_not_retry_pending_cleanup() {
     let start = Instant::now();
-    let mut recovery = CleanupRecovery::new(4, start, 7, true);
-    assert!(recovery.due(start, 7, true, false));
+    let mut recovery = CleanupRecovery::new(4, start, 7, true, 0);
+    assert!(recovery.due(start, 7, true, 0, false));
     recovery.pending(start, pending());
-    assert!(!recovery.due(start + Duration::from_millis(1), 7, true, false));
-    assert!(recovery.due(start + Duration::from_millis(10), 7, true, false));
+    assert!(!recovery.due(start + Duration::from_millis(1), 7, true, 0, false));
+    assert!(recovery.due(start + Duration::from_millis(10), 7, true, 0, false));
 }
 
 #[test]
 fn capture_events_and_explicit_retries_cannot_renew_the_cleanup_budget() {
     let start = Instant::now();
-    let mut recovery = CleanupRecovery::new(4, start, 7, true);
+    let mut recovery = CleanupRecovery::new(4, start, 7, true, 0);
     recovery.pending(start, pending());
     let late = start + Duration::from_millis(995);
-    assert!(recovery.due(late, 8, true, false));
+    assert!(recovery.due(late, 8, true, 0, false));
     recovery.pending(late, pending());
     assert_eq!(recovery.next(), Some(start + RETRY_BUDGET));
 
     let end = start + RETRY_BUDGET;
-    assert!(recovery.due(end, 8, true, false));
+    assert!(recovery.due(end, 8, true, 0, false));
     recovery.pending(end, pending());
     assert_eq!(recovery.next(), None);
-    assert!(!recovery.due(end + Duration::from_secs(10), 8, true, false));
+    assert!(!recovery.due(end + Duration::from_secs(10), 8, true, 0, false));
 
     // A later event or a new attach can observe release, without starting polling again.
-    assert!(recovery.due(end + Duration::from_secs(10), 9, true, false));
+    assert!(recovery.due(end + Duration::from_secs(10), 9, true, 0, false));
     recovery.pending(end + Duration::from_secs(10), pending());
     assert_eq!(recovery.next(), None);
-    assert!(recovery.due(end + Duration::from_secs(11), 9, true, true));
+    assert!(recovery.due(end + Duration::from_secs(11), 9, true, 0, true));
     recovery.pending(end + Duration::from_secs(11), pending());
     assert_eq!(recovery.next(), None);
 }
@@ -44,11 +44,11 @@ fn capture_events_and_explicit_retries_cannot_renew_the_cleanup_budget() {
 #[test]
 fn late_text_completion_wakes_cleanup_without_a_window_event() {
     let start = Instant::now();
-    let mut recovery = CleanupRecovery::new(4, start, 7, false);
+    let mut recovery = CleanupRecovery::new(4, start, 7, false, 0);
     recovery.pending(start + RETRY_BUDGET, pending());
     assert_eq!(recovery.next(), None);
-    assert!(!recovery.due(start + Duration::from_secs(2), 7, false, false));
-    assert!(recovery.due(start + Duration::from_secs(3), 7, true, false));
+    assert!(!recovery.due(start + Duration::from_secs(2), 7, false, 0, false));
+    assert!(recovery.due(start + Duration::from_secs(3), 7, true, 0, false));
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn rejected_reclaims_and_disconnect_preserve_cleanup_owner_and_expired_budget() 
     state.claim_control(connection, attachment).unwrap();
     state.begin_release(attachment).unwrap();
     let start = Instant::now();
-    let mut recovery = CleanupRecovery::new(attachment, start, 7, true);
+    let mut recovery = CleanupRecovery::new(attachment, start, 7, true, 0);
     recovery.pending(start + RETRY_BUDGET, pending());
 
     for seconds in 2..5 {
@@ -79,8 +79,8 @@ fn rejected_reclaims_and_disconnect_preserve_cleanup_owner_and_expired_budget() 
         );
         assert_eq!(state.snapshot().lease, LeaseState::Releasing { attachment });
         let now = start + Duration::from_secs(seconds);
-        assert!(!recovery.due(now, 7, true, false));
-        assert!(recovery.due(now, 7, true, true));
+        assert!(!recovery.due(now, 7, true, 0, false));
+        assert!(recovery.due(now, 7, true, 0, true));
         recovery.pending(now, pending());
         assert_eq!(recovery.next(), None);
     }
@@ -162,4 +162,1094 @@ fn stale_cleanup_cannot_confirm_another_lease_or_complete_twice() {
         recover_lease(&mut state, attachment, CleanupResult::Complete, || Ok(())),
         CleanupResult::Pending { .. }
     ));
+}
+
+fn broker_runtime(
+    live: bool,
+    release: bool,
+) -> (
+    Runtime,
+    crate::input_broker::tests::TestPeer,
+    mpsc::Receiver<Outbound>,
+    u64,
+) {
+    // Read-only observers and an inert pipe worker: no windows are shown,
+    // no media is captured and no elevated/native input process is launched.
+    let (broker, peer) = crate::input_broker::tests::supervisor();
+    let broker = Rc::new(RefCell::new(broker));
+    let (events, received) = mpsc::channel(16);
+    let (media, _media_receiver) = mpsc::channel(1);
+    let mut state = SessionState::new(1).unwrap();
+    let connection = state.connect("broker cleanup test".into()).unwrap();
+    let mut runtime = Runtime {
+        tracker: WindowTracker::new().unwrap(),
+        catalog: Catalog::default(),
+        observed: 0,
+        announced: HashMap::new(),
+        clients: HashMap::from([(
+            connection,
+            Client {
+                events,
+                media,
+                cancellation: Cancellation::new().unwrap(),
+            },
+        )]),
+        state,
+        active: None,
+        worker: Rc::new(RefCell::new(MediaProcess::idle_test_worker())),
+        worker_error: None,
+        diagnostics: false,
+        thread_id: 0,
+        failed_clients: Vec::new(),
+        activation: None,
+        observation_recovery: None,
+        catalog_fault: None,
+        text: TextHost::new(None),
+        applications: Applications::new(None, 0, WAKE).unwrap(),
+        application_fault: None,
+        authority: Authority::new(None).unwrap(),
+        displays: None,
+        display_targets: Vec::new(),
+        announced_displays: Vec::new(),
+        display_fault: None,
+        display_recovery: None,
+        cleanup_recovery: None,
+        input_broker: Some(broker.clone()),
+        broker_work: None,
+        broker_queue: high_input::PendingRequests::default(),
+        broker_attempt: 1,
+        broker_attach_wait: None,
+    };
+    let display = if live {
+        let mut displays = DisplayTracker::new().unwrap();
+        let target = displays
+            .refresh()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("test display");
+        runtime.displays = Some(displays);
+        Some(target)
+    } else {
+        None
+    };
+    let identity = runtime
+        .state
+        .attach(
+            connection,
+            ViewTarget::Desktop {
+                display_id: display.as_ref().map_or(1, |display| display.id().value()),
+            },
+        )
+        .unwrap();
+    runtime
+        .state
+        .claim_control(connection, identity.id)
+        .unwrap();
+    if let Some(target) = display {
+        let input = InputBroker::controller(&broker, 41).unwrap();
+        let previous = target.snapshot().unwrap();
+        let stream =
+            DesktopStream::new(identity.clone(), &target, runtime.worker.clone(), false).unwrap();
+        runtime.active = Some(ActiveAttachment {
+            identity: identity.clone(),
+            view: ViewResources::Desktop(Box::new(DesktopView {
+                target,
+                input: DesktopInputOwner::Broker(input),
+                previous,
+                stream,
+            })),
+        });
+        if release {
+            assert!(matches!(
+                runtime.release_view(),
+                CleanupResult::Pending { .. }
+            ));
+        }
+    } else {
+        broker.borrow_mut().release(41, true).unwrap();
+        runtime.state.detach(connection, identity.id).unwrap();
+    }
+    if !release {
+        return (runtime, peer, received, identity.id);
+    }
+    let now = Instant::now();
+    let mut recovery = CleanupRecovery::new(
+        identity.id,
+        now - RETRY_BUDGET * 2,
+        runtime.tracker.revision(),
+        true,
+        runtime.broker_notice(),
+    );
+    recovery.pending(now, pending());
+    assert_eq!(recovery.next(), None);
+    runtime.cleanup_recovery = Some(recovery);
+    (runtime, peer, received, identity.id)
+}
+
+#[test]
+fn runtime_late_broker_release_and_changed_publish_completed_live_lease() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    for asynchronous in [false, true] {
+        let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, true);
+        while received.try_recv().is_ok() {}
+        assert!(matches!(
+            peer.commands.try_recv().unwrap(),
+            wire::HostFrame::Operation {
+                op_id: 2,
+                command: wire::Mutation::Release { .. }
+            }
+        ));
+        assert!(
+            runtime.broker_work.is_none(),
+            "release_view owns this operation without a network request"
+        );
+        runtime.poll_broker();
+        assert!(matches!(
+            runtime.poll_cleanup(false),
+            CleanupResult::Pending { .. }
+        ));
+        let started = runtime.cleanup_recovery.as_ref().unwrap().started;
+        let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+        runtime.message(Message::Input {
+            connection,
+            request: InputRequest {
+                id: RequestId::new(500).unwrap(),
+                attachment,
+                command: InputCommand::Release,
+            },
+        });
+        let recovery = runtime.cleanup_recovery.as_ref().unwrap();
+        assert_eq!(recovery.started, started);
+        assert_eq!(recovery.next(), None);
+        assert!(
+            matches!(&recovery.result, CleanupResult::Pending { error }
+            if error.message.contains("operation outcome is still pending")),
+            "explicit Release must reobserve instead of returning the old cached failure"
+        );
+        assert!(
+            peer.commands.try_recv().is_err(),
+            "the pending Release is not replayed"
+        );
+        assert!(
+            matches!(received.try_recv().unwrap(), Outbound::Input(ServerEvent::InputResult {
+            request_id, outcome: InputOutcome::Rejected { .. }, ..
+        }) if request_id == RequestId::new(500).unwrap())
+        );
+        let revision = runtime.tracker.revision();
+        let mut binding = runtime
+            .input_broker
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .status()
+            .unwrap()
+            .clone();
+        binding.phase = if asynchronous {
+            wire::BindingPhase::Releasing
+        } else {
+            wire::BindingPhase::Bound
+        };
+        binding.cleanup = Some(if asynchronous {
+            wire::Cleanup::Pending {
+                error: wire::Failure::new(wire::FailureKind::CleanupPending, "capture still held"),
+            }
+        } else {
+            wire::Cleanup::Complete {}
+        });
+        peer.send(wire::HelperFrame {
+            notice_seq: 3,
+            notice: wire::Notice::Completed {
+                op_id: 2,
+                outcome: wire::Outcome::Accepted {
+                    value: wire::Value::ReleaseStarted {},
+                },
+                status: wire::Status {
+                    run: wire::RunPhase::Allowed,
+                    binding: Some(binding.clone()),
+                },
+            },
+        });
+        runtime.poll_broker();
+        if asynchronous {
+            assert!(matches!(
+                runtime.poll_cleanup(false),
+                CleanupResult::Pending { .. }
+            ));
+            assert_eq!(
+                runtime.cleanup_recovery.as_ref().unwrap().next(),
+                None,
+                "a broker event does not renew the elapsed fallback budget"
+            );
+            binding.phase = wire::BindingPhase::Bound;
+            binding.cleanup = Some(wire::Cleanup::Complete {});
+            peer.send(wire::HelperFrame {
+                notice_seq: 4,
+                notice: wire::Notice::Changed {
+                    reason: wire::ChangeReason::CleanupProgress,
+                    status: wire::Status {
+                        run: wire::RunPhase::Allowed,
+                        binding: Some(binding),
+                    },
+                },
+            });
+            runtime.poll_broker();
+        }
+        assert_eq!(
+            runtime.tracker.revision(),
+            revision,
+            "no local tracker event can mask the broker wake"
+        );
+        if !asynchronous {
+            runtime.message(Message::Input {
+                connection,
+                request: InputRequest {
+                    id: RequestId::new(501).unwrap(),
+                    attachment,
+                    command: InputCommand::Release,
+                },
+            });
+        }
+        assert!(matches!(
+            runtime.poll_cleanup(false),
+            CleanupResult::Complete
+        ));
+        assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+        let mut complete_states = 0;
+        let mut available_leases = 0;
+        let mut completed_replies = 0;
+        while let Ok(event) = received.try_recv() {
+            match event {
+                Outbound::Input(ServerEvent::InputState {
+                    attachment: id,
+                    cleanup: Some(CleanupResult::Complete),
+                    resume_after_mapping: Some(0),
+                    ..
+                }) if id == attachment => complete_states += 1,
+                Outbound::Control(ServerEvent::Lease {
+                    lease: LeaseState::Available,
+                }) => available_leases += 1,
+                Outbound::Input(ServerEvent::InputResult {
+                    request_id,
+                    outcome: InputOutcome::Accepted,
+                    cleanup: Some(CleanupResult::Complete),
+                    ..
+                }) if request_id == RequestId::new(501).unwrap() => completed_replies += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(complete_states, 1);
+        assert_eq!(available_leases, 1);
+        assert_eq!(completed_replies, usize::from(!asynchronous));
+        assert!(matches!(
+            runtime.poll_cleanup(false),
+            CleanupResult::Complete
+        ));
+        assert!(received.try_recv().is_err(), "completion is published once");
+        // Retire the synthetic binding explicitly so teardown does not leave
+        // a fake pending controller or emit a misleading cleanup diagnostic.
+        drop(runtime.active.take());
+        let mut binding = runtime
+            .input_broker
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .status()
+            .unwrap()
+            .clone();
+        binding.phase = wire::BindingPhase::Retired;
+        peer.send(wire::HelperFrame {
+            notice_seq: runtime.broker_notice() + 1,
+            notice: wire::Notice::Changed {
+                reason: wire::ChangeReason::CleanupProgress,
+                status: wire::Status {
+                    run: wire::RunPhase::Allowed,
+                    binding: Some(binding),
+                },
+            },
+        });
+        runtime.poll_broker();
+        assert!(
+            runtime
+                .input_broker
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .switch_ready()
+        );
+    }
+}
+
+#[test]
+fn runtime_adopts_helper_cleanup_and_publishes_completion_without_another_release() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, false);
+    let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+    runtime.message(Message::Input {
+        connection,
+        request: InputRequest {
+            id: RequestId::new(600).unwrap(),
+            attachment,
+            command: InputCommand::Button {
+                epoch: 7,
+                mapping_id: 1,
+                point: [0, 0],
+                button: anyremote_session::Button::Left,
+                down: false,
+            },
+        },
+    });
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        wire::HostFrame::Operation {
+            op_id: 2,
+            command: wire::Mutation::Input { .. }
+        }
+    ));
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Releasing;
+    binding.cleanup = Some(wire::Cleanup::Pending {
+        error: wire::Failure::new(
+            wire::FailureKind::CleanupPending,
+            "native cancellation pending",
+        ),
+    });
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Completed {
+            op_id: 2,
+            outcome: wire::Outcome::Rejected {
+                error: wire::Failure::new(wire::FailureKind::Native, "native operation failed"),
+            },
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding.clone()),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert_eq!(
+        runtime.state.snapshot().lease,
+        LeaseState::Releasing { attachment }
+    );
+    assert!(runtime.cleanup_recovery.is_some());
+    assert!(
+        peer.commands.try_recv().is_err(),
+        "adopting native cleanup sends no Release"
+    );
+    while received.try_recv().is_ok() {}
+    binding.phase = wire::BindingPhase::Bound;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 4,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert!(matches!(
+        runtime.poll_cleanup(false),
+        CleanupResult::Complete
+    ));
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+    assert!(
+        matches!(received.try_recv().unwrap(), Outbound::Input(ServerEvent::InputState {
+        attachment: id, cleanup: Some(CleanupResult::Complete), ..
+    }) if id == attachment)
+    );
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Lease {
+            lease: LeaseState::Available
+        })
+    ));
+    assert!(
+        peer.commands.try_recv().is_err(),
+        "completion does not start another native release"
+    );
+    assert!(received.try_recv().is_err());
+    retire_synthetic_binding(&mut runtime, &peer);
+}
+
+#[test]
+fn explicit_broker_release_reobserves_once_without_a_notice_driven_retry_loop() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, true);
+    peer.commands.try_recv().unwrap();
+    while received.try_recv().is_ok() {}
+    let started = runtime.cleanup_recovery.as_ref().unwrap().started;
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Releasing;
+    binding.cleanup = Some(wire::Cleanup::Pending {
+        error: wire::Failure::new(
+            wire::FailureKind::CleanupPending,
+            "native cancellation pending",
+        ),
+    });
+    let completed = |op_id, notice_seq, binding| wire::HelperFrame {
+        notice_seq,
+        notice: wire::Notice::Completed {
+            op_id,
+            outcome: wire::Outcome::Accepted {
+                value: wire::Value::ReleaseStarted {},
+            },
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    };
+    peer.send(completed(2, 3, binding.clone()));
+    runtime.poll_broker();
+    runtime.poll_cleanup(false);
+    assert!(peer.commands.try_recv().is_err());
+    let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+    runtime.message(Message::Input {
+        connection,
+        request: InputRequest {
+            id: RequestId::new(601).unwrap(),
+            attachment,
+            command: InputCommand::Release,
+        },
+    });
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        wire::HostFrame::Operation {
+            op_id: 3,
+            command: wire::Mutation::Release {
+                binding_id: 41,
+                mode: wire::ReleaseMode::KeepBinding
+            }
+        }
+    ));
+    assert!(
+        runtime.broker_work.is_some(),
+        "the explicit request retains its reply route"
+    );
+    peer.send(completed(3, 4, binding.clone()));
+    runtime.poll_broker();
+    for _ in 0..3 {
+        assert!(matches!(
+            runtime.poll_cleanup(false),
+            CleanupResult::Pending { .. }
+        ));
+    }
+    let recovery = runtime.cleanup_recovery.as_ref().unwrap();
+    assert_eq!(recovery.started, started);
+    assert_eq!(recovery.next(), None);
+    assert!(
+        peer.commands.try_recv().is_err(),
+        "the Completed notice cannot schedule another Release"
+    );
+    assert!(
+        matches!(received.try_recv().unwrap(), Outbound::Input(ServerEvent::InputResult {
+        request_id, outcome: InputOutcome::Rejected { error }, cleanup: Some(CleanupResult::Pending { .. }), ..
+    }) if request_id == RequestId::new(601).unwrap() && error.code == ErrorCode::CleanupPending)
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "one explicit request has one terminal result"
+    );
+    retire_synthetic_binding(&mut runtime, &peer);
+}
+
+fn retire_synthetic_binding(runtime: &mut Runtime, peer: &crate::input_broker::tests::TestPeer) {
+    use crate::broker_protocol as wire;
+    drop(runtime.active.take());
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Retired;
+    binding.input.synchronized = false;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: runtime.broker_notice() + 1,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert!(
+        runtime
+            .input_broker
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .switch_ready()
+    );
+}
+
+#[test]
+fn runtime_late_broker_retirement_releases_detached_lease_without_local_event() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let (mut runtime, peer, mut received, attachment) = broker_runtime(false, true);
+    assert_eq!(
+        runtime.state.snapshot().lease,
+        LeaseState::Releasing { attachment }
+    );
+    let revision = runtime.tracker.revision();
+    assert!(matches!(
+        runtime.poll_cleanup(false),
+        CleanupResult::Pending { .. }
+    ));
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Retired;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+    assert_eq!(runtime.tracker.revision(), revision);
+    assert!(matches!(
+        runtime.poll_cleanup(false),
+        CleanupResult::Complete
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Lease {
+            lease: LeaseState::Available
+        })
+    ));
+    assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn runtime_displaced_input_routes_do_not_republish_release_or_available_leases() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    for unknown in [false, true] {
+        let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, false);
+        let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+        let button_up = || InputCommand::Button {
+            epoch: 7,
+            mapping_id: 1,
+            point: [0, 0],
+            button: anyremote_session::Button::Left,
+            down: false,
+        };
+        let command = if unknown {
+            // Also cover an in-flight request whose new claim was not yet
+            // published when focus release displaced it.
+            runtime.state.begin_release(attachment).unwrap();
+            runtime.state.confirm_released(attachment).unwrap();
+            InputCommand::Keyboard {
+                sequence: 12,
+                events: vec![anyremote_session::KeyboardEvent::KeyboardReset { epoch: 7 }],
+            }
+        } else {
+            button_up()
+        };
+        for (id, command) in [
+            (700, command),
+            (701, button_up()),
+            (702, InputCommand::Release),
+        ] {
+            runtime.message(Message::Input {
+                connection,
+                request: InputRequest {
+                    id: RequestId::new(id).unwrap(),
+                    attachment,
+                    command,
+                },
+            });
+        }
+        assert!(runtime.active.is_none());
+        assert_eq!(
+            runtime.state.snapshot().lease,
+            LeaseState::Releasing { attachment }
+        );
+        assert!(matches!(
+            peer.commands.try_recv().unwrap(),
+            wire::HostFrame::Operation { op_id: 2, .. }
+        ));
+        while peer.commands.try_recv().is_ok() {}
+
+        let mut rejected_queue = false;
+        let mut retired = false;
+        while let Ok(event) = received.try_recv() {
+            match event {
+                Outbound::Input(ServerEvent::InputResult {
+                    request_id,
+                    outcome: InputOutcome::Rejected { .. },
+                    ..
+                }) if request_id == RequestId::new(701).unwrap() => rejected_queue = true,
+                Outbound::Control(ServerEvent::AttachmentRetired { .. }) => retired = true,
+                Outbound::Control(ServerEvent::Lease { .. }) if rejected_queue && !retired => {
+                    panic!("the rejected queued route republished the release path's lease")
+                }
+                _ => {}
+            }
+        }
+        assert!(rejected_queue && retired);
+        let mut binding = runtime
+            .input_broker
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .status()
+            .unwrap()
+            .clone();
+        binding.phase = wire::BindingPhase::Retired;
+        binding.cleanup = Some(wire::Cleanup::Complete {});
+        let status = wire::Status {
+            run: if unknown {
+                wire::RunPhase::Stopping
+            } else {
+                wire::RunPhase::Allowed
+            },
+            binding: Some(binding),
+        };
+        peer.send(wire::HelperFrame {
+            notice_seq: 3,
+            notice: if unknown {
+                wire::Notice::Stopped { status }
+            } else {
+                wire::Notice::Completed {
+                    op_id: 2,
+                    outcome: wire::Outcome::Rejected {
+                        error: wire::Failure::new(
+                            wire::FailureKind::Native,
+                            "input revoked before completion",
+                        ),
+                    },
+                    status,
+                }
+            },
+        });
+        runtime.poll_broker();
+        assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+        let mut available = 0;
+        let mut original_reply = 0;
+        while let Ok(event) = received.try_recv() {
+            match event {
+                Outbound::Control(ServerEvent::Lease {
+                    lease: LeaseState::Available,
+                }) => available += 1,
+                Outbound::Input(ServerEvent::InputResult {
+                    request_id,
+                    outcome: InputOutcome::Rejected { .. },
+                    ..
+                }) if request_id == RequestId::new(700).unwrap() => original_reply += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(available, 1, "only cleanup completion publishes Available");
+        assert_eq!(
+            original_reply, 1,
+            "the displaced route still receives one terminal result"
+        );
+    }
+}
+
+#[test]
+fn runtime_async_release_completion_is_published_before_reply_and_queued_reset() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, false);
+    let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+    for (id, command) in [
+        (710, InputCommand::Release),
+        (
+            711,
+            InputCommand::Keyboard {
+                sequence: 12,
+                events: vec![anyremote_session::KeyboardEvent::KeyboardReset { epoch: 7 }],
+            },
+        ),
+    ] {
+        runtime.message(Message::Input {
+            connection,
+            request: InputRequest {
+                id: RequestId::new(id).unwrap(),
+                attachment,
+                command,
+            },
+        });
+    }
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        wire::HostFrame::Operation {
+            op_id: 2,
+            command: wire::Mutation::Release { .. }
+        }
+    ));
+    assert!(peer.commands.try_recv().is_err());
+    while received.try_recv().is_ok() {}
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Releasing;
+    binding.cleanup = Some(wire::Cleanup::Pending {
+        error: wire::Failure::new(wire::FailureKind::CleanupPending, "native release pending"),
+    });
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Completed {
+            op_id: 2,
+            outcome: wire::Outcome::Accepted {
+                value: wire::Value::ReleaseStarted {},
+            },
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding.clone()),
+            },
+        },
+    });
+    binding.phase = wire::BindingPhase::Bound;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 4,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding.clone()),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Input(ServerEvent::InputState {
+            cleanup: Some(CleanupResult::Complete),
+            ..
+        })
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Lease {
+            lease: LeaseState::Available
+        })
+    ));
+    assert!(
+        matches!(received.try_recv().unwrap(), Outbound::Input(ServerEvent::InputResult {
+        request_id, outcome: InputOutcome::Accepted, cleanup: Some(CleanupResult::Complete), ..
+    }) if request_id == RequestId::new(710).unwrap())
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "queued reset is pending, never spuriously rejected"
+    );
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        wire::HostFrame::Operation {
+            op_id: 3,
+            command: wire::Mutation::Input {
+                input: wire::InputOp::Keyboard { sequence: 12, .. },
+                ..
+            }
+        }
+    ));
+    assert!(
+        peer.commands.try_recv().is_err(),
+        "cleanup observation did not resend Release"
+    );
+    assert_eq!(
+        runtime.state.snapshot().lease,
+        LeaseState::Held { attachment }
+    );
+    binding.input.epoch = 7;
+    binding.input.synchronized = true;
+    binding.cleanup = None;
+    peer.send(wire::HelperFrame {
+        notice_seq: 5,
+        notice: wire::Notice::Completed {
+            op_id: 3,
+            outcome: wire::Outcome::Accepted {
+                value: wire::Value::Applied {
+                    keyboard_sequence: Some(12),
+                },
+            },
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert!(
+        matches!(received.try_recv().unwrap(), Outbound::Input(ServerEvent::InputResult {
+        request_id, outcome: InputOutcome::Accepted, ..
+    }) if request_id == RequestId::new(711).unwrap())
+    );
+    assert!(
+        matches!(received.try_recv().unwrap(), Outbound::Control(ServerEvent::Lease {
+        lease: LeaseState::Held { attachment: id }
+    }) if id == attachment)
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "the queued reset publishes its own claim once"
+    );
+    retire_synthetic_binding(&mut runtime, &peer);
+}
+
+#[test]
+fn runtime_release_reply_uses_latest_cleanup_from_the_same_broker_drain() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, false);
+    let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+    runtime.message(Message::Input {
+        connection,
+        request: InputRequest {
+            id: RequestId::new(720).unwrap(),
+            attachment,
+            command: InputCommand::Release,
+        },
+    });
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        wire::HostFrame::Operation {
+            op_id: 2,
+            command: wire::Mutation::Release { .. }
+        }
+    ));
+    while received.try_recv().is_ok() {}
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Releasing;
+    binding.cleanup = Some(wire::Cleanup::Pending {
+        error: wire::Failure::new(wire::FailureKind::CleanupPending, "native release pending"),
+    });
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Completed {
+            op_id: 2,
+            outcome: wire::Outcome::Accepted {
+                value: wire::Value::ReleaseStarted {},
+            },
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding.clone()),
+            },
+        },
+    });
+    binding.phase = wire::BindingPhase::Bound;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 4,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    });
+
+    runtime.poll_broker();
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+    assert!(runtime.cleanup_recovery.is_none());
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Input(ServerEvent::InputState {
+            cleanup: Some(CleanupResult::Complete),
+            ..
+        })
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Lease {
+            lease: LeaseState::Available
+        })
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Input(ServerEvent::InputResult {
+            request_id, outcome: InputOutcome::Accepted,
+            cleanup: Some(CleanupResult::Complete), state: Some(state), ..
+        }) if request_id == RequestId::new(720).unwrap() && !state.keyboard.synchronized
+    ));
+    assert!(
+        received.try_recv().is_err(),
+        "one completion and one terminal reply"
+    );
+    assert!(
+        peer.commands.try_recv().is_err(),
+        "the old Pending cannot start another Release"
+    );
+    runtime.poll_broker();
+    assert!(
+        runtime.cleanup_recovery.is_none(),
+        "no stale completion restarts the cleanup budget"
+    );
+    assert!(received.try_recv().is_err());
+    assert!(peer.commands.try_recv().is_err());
+    retire_synthetic_binding(&mut runtime, &peer);
+}
+
+#[test]
+fn runtime_release_reply_retains_combined_text_cleanup_after_helper_completion() {
+    use crate::broker_protocol as wire;
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, mut peer, mut received, attachment) = broker_runtime(true, false);
+    let connection = runtime.active.as_ref().unwrap().identity.connection_id;
+    runtime.message(Message::Input {
+        connection,
+        request: InputRequest {
+            id: RequestId::new(730).unwrap(),
+            attachment,
+            command: InputCommand::Release,
+        },
+    });
+    assert!(matches!(
+        peer.commands.try_recv().unwrap(),
+        wire::HostFrame::Operation {
+            op_id: 2,
+            command: wire::Mutation::Release { .. }
+        }
+    ));
+    while received.try_recv().is_ok() {}
+    // The native text adapter remains pending while the real Runtime and broker
+    // mailbox process the completed helper operation. No TSF/native input runs.
+    let text_pending = crate::text::pending_cleanup();
+    runtime
+        .text
+        .set_cleanup_observation_for_test(attachment, text_pending.clone());
+    let recovery = runtime.cleanup_recovery.as_mut().unwrap();
+    recovery.started = Instant::now() - RETRY_BUDGET * 2;
+    recovery.pending(Instant::now(), pending());
+    let started = recovery.started;
+    assert_eq!(recovery.next(), None);
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Bound;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Completed {
+            op_id: 2,
+            outcome: wire::Outcome::Accepted {
+                value: wire::Value::ReleaseStarted {},
+            },
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert_eq!(
+        runtime.state.snapshot().lease,
+        LeaseState::Releasing { attachment }
+    );
+    let recovery = runtime.cleanup_recovery.as_ref().unwrap();
+    assert_eq!(recovery.started, started);
+    assert_eq!(recovery.next(), None);
+    assert_eq!(recovery.result, text_pending);
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Input(ServerEvent::InputResult {
+            request_id, outcome: InputOutcome::Rejected { error },
+            cleanup: Some(cleanup), state: Some(state), ..
+        }) if request_id == RequestId::new(730).unwrap() && error.code == ErrorCode::CleanupPending
+            && cleanup == text_pending && !state.keyboard.synchronized
+    ));
+    assert!(
+        received.try_recv().is_err(),
+        "helper completion alone cannot publish Available or Complete"
+    );
+    assert!(
+        peer.commands.try_recv().is_err(),
+        "text pending cannot replay native Release"
+    );
+    assert_eq!(runtime.poll_cleanup(false), text_pending);
+    assert!(received.try_recv().is_err());
+
+    runtime
+        .text
+        .set_cleanup_observation_for_test(attachment, CleanupResult::Complete);
+    assert_eq!(runtime.poll_cleanup(false), CleanupResult::Complete);
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+    assert!(runtime.cleanup_recovery.is_none());
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Input(ServerEvent::InputState {
+            cleanup: Some(CleanupResult::Complete),
+            ..
+        })
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Lease {
+            lease: LeaseState::Available
+        })
+    ));
+    assert!(
+        received.try_recv().is_err(),
+        "late text completion cannot reply to request 730 twice"
+    );
+    assert!(peer.commands.try_recv().is_err());
+    retire_synthetic_binding(&mut runtime, &peer);
 }

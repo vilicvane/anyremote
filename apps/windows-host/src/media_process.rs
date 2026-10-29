@@ -238,6 +238,13 @@ pub(crate) struct MediaProcess {
 }
 
 impl MediaProcess {
+    #[cfg(test)]
+    pub(crate) fn idle_test_worker() -> Self {
+        let mut worker = tests::worker("normal");
+        tests::ready(&mut worker);
+        worker
+    }
+
     pub(crate) fn new(
         software: bool,
         diagnostics: bool,
@@ -1079,7 +1086,7 @@ mod tests {
 
     // These workers exercise real anonymous pipes and Job termination, but have
     // no WGC, windows, input, credentials, or public executable test switches.
-    fn worker(mode: &str) -> MediaProcess {
+    pub(super) fn worker(mode: &str) -> MediaProcess {
         let script = r#"
 $ErrorActionPreference = 'Stop'
 $source = [Console]::OpenStandardInput()
@@ -1129,7 +1136,7 @@ while ($null -ne ($request = Read-Command)) {
         MediaProcess::spawn(command, 0, 0, OPERATION_TIMEOUT).unwrap()
     }
 
-    fn ready(process: &mut MediaProcess) {
+    pub(super) fn ready(process: &mut MediaProcess) {
         loop {
             process.poll().unwrap();
             if process.ready {

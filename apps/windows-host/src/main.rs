@@ -5,6 +5,25 @@ mod applications;
 #[cfg(windows)]
 mod attachment;
 #[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../windows-input-broker/src/bootstrap.rs"]
+mod broker_bootstrap;
+#[cfg(windows)]
+mod broker_launch;
+#[cfg(windows)]
+// Shared private source also exposes the helper endpoint's operations.
+#[allow(dead_code)]
+#[path = "../../windows-input-broker/src/peer.rs"]
+mod broker_peer;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../windows-input-broker/src/protocol.rs"]
+mod broker_protocol;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../windows-input-broker/src/transport.rs"]
+mod broker_transport;
+#[cfg(windows)]
 mod compositor;
 #[cfg(windows)]
 mod desktop_stream;
@@ -14,6 +33,8 @@ mod encoder_worker;
 mod family;
 #[cfg(windows)]
 mod fixture;
+#[cfg(windows)]
+mod input_broker;
 #[cfg(windows)]
 mod logging;
 #[cfg(windows)]
@@ -102,6 +123,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     let mut listen: SocketAddr = "127.0.0.1:4433".parse()?;
     let mut identity: Option<PathBuf> = None;
     let mut log_directory: Option<PathBuf> = None;
+    let mut input_broker: Option<PathBuf> = None;
     let mut settings = runtime::Settings {
         windows: Vec::new(),
         app_windows: Vec::new(),
@@ -111,6 +133,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         text_service: None,
         launchers: None,
         session_control: None,
+        input_broker: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -137,6 +160,17 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
             "--desktop" => settings.desktop = true,
+            "--input-broker" => {
+                ensure!(
+                    input_broker.is_none(),
+                    "--input-broker may be specified once"
+                );
+                input_broker = Some(
+                    args.next()
+                        .context("--input-broker needs an installed executable path")?
+                        .into(),
+                );
+            }
             "--text-service" => {
                 settings.text_service = Some(PathBuf::from(
                     args.next()
@@ -174,7 +208,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop [--input-broker INSTALLED_EXE]] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }
@@ -186,6 +220,14 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         windows_session::StartupCleanup::new(settings.session_control.as_deref())
             .context("establish no-input startup cleanup authority")?;
     ensure!(
+        input_broker.is_none() || settings.desktop,
+        "--input-broker requires explicit --desktop authorization"
+    );
+    ensure!(
+        input_broker.is_none() || settings.session_control.is_none(),
+        "High input is not yet integrated with coordinated session cleanup"
+    );
+    ensure!(
         settings.windows.len() + settings.app_windows.len() <= 64,
         "at most 64 explicitly authorized windows are supported"
     );
@@ -194,6 +236,15 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     )?;
     // Complete fallible local setup before a native actor needs shutdown.
     let tokio = tokio::runtime::Runtime::new()?;
+    if let Some(path) = input_broker {
+        settings.input_broker = Some(tokio.block_on(async {
+            input_broker::InputBroker::start(
+                broker_launch::launch(path).await?,
+                windows_session::LOCAL_GENERATION,
+            )
+            .await
+        })?);
+    }
     let (ready, result) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("anyremote-windows".into())
@@ -217,9 +268,20 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     });
     let cleanup = thread
         .join()
-        .map_err(|_| anyhow::anyhow!("Windows host thread panicked"))?;
-    cleanup?;
-    result
+        .map_err(|_| anyhow::anyhow!("Windows host thread panicked"))
+        .and_then(|result| result);
+    complete_runtime(result, cleanup)
+}
+
+#[cfg(windows)]
+fn complete_runtime(result: anyhow::Result<()>, cleanup: anyhow::Result<()>) -> anyhow::Result<()> {
+    match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => {
+            Err(primary.context(format!("native teardown also failed: {cleanup:#}")))
+        }
+        (Err(primary), Ok(())) => Err(primary),
+        (Ok(()), cleanup) => cleanup,
+    }
 }
 
 #[cfg(windows)]

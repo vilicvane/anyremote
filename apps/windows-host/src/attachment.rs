@@ -1,5 +1,7 @@
 //! A view's native resources and the single path for releasing their input.
-use crate::{desktop_stream::DesktopStream, window_stream::WindowStream};
+use crate::{
+    desktop_stream::DesktopStream, input_broker::BrokerInput, window_stream::WindowStream,
+};
 use anyhow::{Context, Result, bail};
 use anyremote_session::{
     Attachment, Button, CleanupResult, ErrorCode, Failure, InputSnapshot, LeaseState, ServerEvent,
@@ -20,16 +22,52 @@ pub(crate) struct WindowView {
 
 pub(crate) struct DesktopView {
     pub target: TrackedDisplay,
-    pub input: DesktopInputController,
+    pub input: DesktopInputOwner,
     pub previous: DisplaySnapshot,
     pub stream: DesktopStream,
+}
+
+/// Native input ownership stays entirely in one process for a desktop binding.
+pub(crate) enum DesktopInputOwner {
+    Local(Box<DesktopInputController>),
+    Broker(BrokerInput),
+}
+
+impl DesktopInputOwner {
+    fn local_mut(&mut self) -> Result<&mut DesktopInputController> {
+        match self {
+            Self::Local(input) => Ok(input),
+            Self::Broker(_) => bail!("broker input requires asynchronous dispatch"),
+        }
+    }
+
+    fn keyboard_state(&self) -> anyremote_input::KeyboardState {
+        match self {
+            Self::Local(input) => input.keyboard_state(),
+            Self::Broker(input) => input.last_snapshot().keyboard.into(),
+        }
+    }
+
+    fn owns_button(&self, button: anyremote_input::Button) -> bool {
+        match self {
+            Self::Local(input) => input.owns_button(button),
+            Self::Broker(input) => input.last_snapshot().buttons.contains(&button.into()),
+        }
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        match self {
+            Self::Local(input) => input.release_all().map_err(Into::into),
+            Self::Broker(input) => input.release_all(),
+        }
+    }
 }
 
 /// Window and desktop input can only pair with their corresponding stream type.
 /// Input precedes the stream in each variant so final cleanup runs first.
 pub(crate) enum ViewResources {
-    Window(WindowView),
-    Desktop(DesktopView),
+    Window(Box<WindowView>),
+    Desktop(Box<DesktopView>),
 }
 
 impl ViewResources {
@@ -71,7 +109,7 @@ impl ViewResources {
                 view.input.keyboard(sequence, events)?;
             }
             Self::Desktop(view) => {
-                view.input.keyboard(sequence, events)?;
+                view.input.local_mut()?.keyboard(sequence, events)?;
             }
         }
         Ok(())
@@ -80,7 +118,7 @@ impl ViewResources {
     fn release_all(&mut self) -> Result<()> {
         match self {
             Self::Window(view) => view.input.release_all().map_err(Into::into),
-            Self::Desktop(view) => view.input.release_all().map_err(Into::into),
+            Self::Desktop(view) => view.input.release_all(),
         }
     }
 
@@ -138,8 +176,21 @@ pub(crate) struct ActiveAttachment {
 }
 
 impl ActiveAttachment {
-    pub fn input_snapshot(&self) -> InputSnapshot {
-        InputSnapshot {
+    pub fn broker_input(&self) -> Option<&BrokerInput> {
+        match &self.view {
+            ViewResources::Desktop(view) => match &view.input {
+                DesktopInputOwner::Broker(input) => Some(input),
+                DesktopInputOwner::Local(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn input_snapshot(&self) -> Option<InputSnapshot> {
+        if let Some(input) = self.broker_input() {
+            return input.snapshot();
+        }
+        Some(InputSnapshot {
             keyboard: self.view.keyboard_state().into(),
             buttons: [
                 Button::Left,
@@ -151,7 +202,7 @@ impl ActiveAttachment {
             .into_iter()
             .filter(|button| self.view.owns_button((*button).into()))
             .collect(),
-        }
+        })
     }
 
     pub fn begin_click(
@@ -170,7 +221,7 @@ impl ActiveAttachment {
             }
             ViewResources::Desktop(view) => {
                 let (snapshot, point) = view.stream.pointer(mapping, point)?;
-                view.input.begin_click(
+                view.input.local_mut()?.begin_click(
                     sequence,
                     epoch,
                     &snapshot,
@@ -193,7 +244,7 @@ impl ActiveAttachment {
             }
             ViewResources::Desktop(view) => {
                 let (snapshot, point) = view.stream.pointer(mapping, point)?;
-                view.input.move_pointer(
+                view.input.local_mut()?.move_pointer(
                     epoch,
                     &snapshot,
                     ScreenPoint {
@@ -229,7 +280,7 @@ impl ActiveAttachment {
                 } else {
                     (view.previous.clone(), [0, 0])
                 };
-                view.input.button(
+                view.input.local_mut()?.button(
                     epoch,
                     &snapshot,
                     ScreenPoint {
@@ -260,7 +311,7 @@ impl ActiveAttachment {
             }
             ViewResources::Desktop(view) => {
                 let (snapshot, point) = view.stream.pointer(mapping, point)?;
-                view.input.wheel(
+                view.input.local_mut()?.wheel(
                     epoch,
                     &snapshot,
                     ScreenPoint {

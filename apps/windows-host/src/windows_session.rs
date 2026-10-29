@@ -17,6 +17,8 @@ use windows::{
     core::PCWSTR,
 };
 
+pub(crate) const LOCAL_GENERATION: u64 = 1;
+
 #[path = "../../windows-session-host/src/control_model.rs"]
 mod control_model;
 use control_model::{AgentConfig, AgentSignal};
@@ -209,7 +211,7 @@ impl Authority {
         let status = WindowsSessionInfo {
             windows_session_id: session.identity().session_id,
             session_identity: format!("{digest:x}"),
-            generation: config.as_ref().map_or(1, |c| c.generation),
+            generation: config.as_ref().map_or(LOCAL_GENERATION, |c| c.generation),
             revision: 1,
             state: if allowed {
                 State::RemoteAllowed

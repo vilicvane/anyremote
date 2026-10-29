@@ -199,6 +199,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-windows-input-broker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-input",
+ "anyremote-windows-control",
+ "anyremote-windows-session",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "anyremote-windows-session"
 version = "0.1.0"
 dependencies = [

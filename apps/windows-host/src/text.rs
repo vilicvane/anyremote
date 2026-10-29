@@ -282,6 +282,8 @@ pub(crate) struct TextHost {
     installation: Option<PathBuf>,
     next_generation: u64,
     lease: Option<Lease>,
+    #[cfg(test)]
+    cleanup_observation: Option<(u64, CleanupResult)>,
 }
 
 pub(crate) fn failure(kind: FailureKind, detail: impl Into<String>) -> Failure {
@@ -380,6 +382,8 @@ impl TextHost {
             installation,
             next_generation: 1,
             lease: None,
+            #[cfg(test)]
+            cleanup_observation: None,
         }
     }
 
@@ -538,6 +542,12 @@ impl TextHost {
     }
 
     pub fn cleanup(&self, attachment: u64) -> CleanupResult {
+        #[cfg(test)]
+        if let Some((owner, result)) = &self.cleanup_observation
+            && *owner == attachment
+        {
+            return result.clone();
+        }
         match self
             .lease
             .as_ref()
@@ -546,6 +556,17 @@ impl TextHost {
             Some(lease) => lease.lifecycle.cleanup(),
             None => CleanupResult::Complete,
         }
+    }
+
+    /// Substitute only the external native adapter's cleanup observation. Runtime
+    /// tests still exercise its actual lease/publication paths without starting TSF.
+    #[cfg(test)]
+    pub(crate) fn set_cleanup_observation_for_test(
+        &mut self,
+        attachment: u64,
+        result: CleanupResult,
+    ) {
+        self.cleanup_observation = Some((attachment, result));
     }
 
     pub fn refresh(&self) {

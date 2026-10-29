@@ -29,6 +29,8 @@
 
 两端均默认选择硬件路径，初始化失败会报告错误。需要软件路径时，两端明确传入 `-Software`；改动源码后使用 `-Rebuild`。跨机器时 host 的 `-Endpoint` 设为监听地址，client 的 `-Endpoint` 设为实际远端地址。
 
+可选的 standalone [高完整性桌面输入助手](windows-input-broker.md) 使用受保护安装和 host exe 的 `--desktop --input-broker` 入口，当前启动脚本没有 broker 参数。该路径已实现并通过本地检查，真实 High 输入及本阶段审查仍待验收；不适用于 `--session-control` 或 UAC／安全桌面。
+
 客户端默认是独立 GUI，不读取 stdin，不会因为缺少终端输入而退出。单击列表中的源窗口即可显示或切换，或向启动脚本传入 `-Attach WINDOW_ID`（exe 参数为 `--attach`），在收到 Welcome 后自动附着。自动化调用显式添加 `-Stdio`（exe 参数为 `--stdio`）：此时除了 GUI 内命令，还逐行读取 stdin；stdin EOF 会关闭客户端。
 
 host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Window`（exe `--window`）接纳指定 root 及其同进程 owner/menu 后代；`-AppWindow`（exe `--app-window`）额外保留原进程句柄，接纳该进程生命周期中的独立顶层窗口。后者是明确选择的调试策略，不把任意 PID 等同 APP，也不授权其他进程。host `ready` 给出初始 `window_id`，之后通过 `WindowOpened`、`WindowChanged`、`WindowClosed` 更新带 `app_id`、`role` 和 `parent_window_id` 的目录；最后一个已接纳窗口关闭时发送 `AppClosed`。
@@ -104,7 +106,7 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 
 清理通过 `SendMessageCallbackW` 发送 `WM_CANCELMODE`，只有确认该原生处理完成后，才可能向仍有效的原 capture 投递一次语义 Escape；超时不授权 fallback。每条 Escape 消息分别复查接收者，成功取消后不为凑齐 UP 而投递到失效窗口，也不注入全局物理 Escape。实际捕获结束、已发出的 mode 义务完成后才释放自有鼠标按钮；拒绝取消的源保持隔离。原发送线程和后续发出取消的恢复线程须继续泵消息，以 `release_all`／`recover_pending` 返回 `Ok` 作为可观察的完成标准。保留 tracker 可使用清理事件；tracker 已销毁时须泵后重新观察。进程退出不保证原生输入已清理，投递成功也不代表应用已消费 Escape。
 
-普通 APP 视图仍遵守原显式窗口 scope，尚不接纳该内部 OLE 窗口；捕获转交其他接收者后也不会自动重放取消。`--desktop` 的完整普通桌面授权不等于所有第三方 APP 都会接受取消。桌面拓扑变化的端到端验收仍待执行。远端 TSF 已有独立 APP 视图入口，桌面视图的文本请求明确返回不可用；客户端原生候选界面接入、UAC/安全桌面、高完整性输入、音频、并行视图、显示配置与带宽自适应仍未完成。Job 管理的跨进程 APP 归属和会话部署入口见 [Windows 会话与 APP](windows-session.md)。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
+普通 APP 视图仍遵守原显式窗口 scope，尚不接纳该内部 OLE 窗口；捕获转交其他接收者后也不会自动重放取消。`--desktop` 的完整普通桌面授权不等于所有第三方 APP 都会接受取消。桌面拓扑变化的端到端验收仍待执行。远端 TSF 已有独立 APP 视图入口，桌面视图的文本请求明确返回不可用；客户端原生候选界面接入、UAC/安全桌面、音频、并行视图、显示配置与带宽自适应仍未完成。普通桌面的 High 输入已接入独立助手，当前验收状态见 [高完整性输入助手](windows-input-broker.md)；High APP 独立视图及 High 文本仍不在该阶段范围。Job 管理的跨进程 APP 归属和会话部署入口见 [Windows 会话与 APP](windows-session.md)。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
 
 ## 验收入口
 
