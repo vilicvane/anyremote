@@ -41,13 +41,12 @@ impl SessionState {
         self.connections.insert(id, authenticated_peer);
         Ok(id)
     }
-    pub fn attach(&mut self, connection: u64, app_id: u64, window_id: u64) -> Result<Attachment> {
+    pub fn attach(&mut self, connection: u64, target: ViewTarget) -> Result<Attachment> {
         ensure!(
             self.connections.contains_key(&connection),
             "connection is retired"
         );
-        ensure!(window_id != 0, "window lifetime identity must be nonzero");
-        ensure!(app_id != 0, "APP lifetime identity must be nonzero");
+        target.validate()?;
         ensure!(
             self.attachments.len() < 64,
             "session attachment limit reached"
@@ -55,8 +54,7 @@ impl SessionState {
         let value = Attachment {
             id: next(&mut self.next_attachment)?,
             connection_id: connection,
-            app_id,
-            window_id,
+            target,
         };
         self.attachments.insert(value.id, value.clone());
         Ok(value)

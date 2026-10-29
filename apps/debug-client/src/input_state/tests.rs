@@ -12,15 +12,17 @@ fn modal_activation_waits_for_that_surface_revision_not_the_root_revision() {
         .unwrap();
     acknowledge_reset(&mut input);
     let mut frame = header(2, 100);
-    frame.surfaces[0].foreground = false;
-    let mut popup = frame.surfaces[0].clone();
+    crate::test_support::surfaces(&mut frame)[0].foreground = false;
+    let mut popup = crate::test_support::surfaces(&mut frame)[0].clone();
     popup.window_id = 21;
     popup.geometry.input_revision = 6;
     popup.foreground = true;
-    frame.surfaces.insert(0, popup);
+    crate::test_support::surfaces(&mut frame).insert(0, popup);
     input.poll(Some(&frame), true, &[], Instant::now()).unwrap();
     assert!(input.arming());
-    frame.surfaces[0].geometry.input_revision = 7;
+    crate::test_support::surfaces(&mut frame)[0]
+        .geometry
+        .input_revision = 7;
     input.poll(Some(&frame), true, &[], Instant::now()).unwrap();
     assert!(!input.arming());
 }
@@ -35,13 +37,17 @@ fn popup_open_close_disable_or_canvas_move_cancels_old_gesture() {
         let mut frame = header(2, 2);
         match mutation {
             0 => {
-                let mut popup = frame.surfaces[0].clone();
+                let mut popup = crate::test_support::surfaces(&mut frame)[0].clone();
                 popup.window_id = 21;
-                frame.surfaces.insert(0, popup);
+                crate::test_support::surfaces(&mut frame).insert(0, popup);
             }
-            1 => frame.surfaces.clear(),
-            2 => frame.surfaces[0].enabled = false,
-            _ => frame.surfaces[0].geometry.capture_origin[0] += 1,
+            1 => crate::test_support::surfaces(&mut frame).clear(),
+            2 => crate::test_support::surfaces(&mut frame)[0].enabled = false,
+            _ => {
+                crate::test_support::surfaces(&mut frame)[0]
+                    .geometry
+                    .capture_origin[0] += 1
+            }
         }
         assert!(matches!(
             &input
@@ -327,7 +333,7 @@ fn layout_change_cancels_initial_activation_click() {
         .activation(1, ActivationOutcome::NotForeground, 20, 2)
         .unwrap();
     let mut frame = header(2, 2);
-    frame.geometry.layout_revision = 2;
+    crate::test_support::geometry(&mut frame).layout_revision = 2;
     assert!(matches!(
         &input
             .poll(

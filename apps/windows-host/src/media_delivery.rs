@@ -1,0 +1,345 @@
+//! Shared bounded encoding and publication credit for window and monitor views.
+use crate::encoder_worker::{Completion, EncoderWorker, Job};
+use anyhow::{Context, Result};
+use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
+use anyremote_windows_graphics::Image;
+use anyremote_windows_video::{AlphaPlane, Cancellation};
+
+#[derive(Default)]
+struct Delivery {
+    dirty: bool,
+    force_keyframe: bool,
+    encoding: bool,
+    sending: bool,
+}
+
+impl Delivery {
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
+        self.dirty = true;
+    }
+
+    fn ready(&self) -> bool {
+        self.dirty && !self.encoding && !self.sending
+    }
+
+    fn submitted(&mut self) {
+        self.dirty = false;
+        self.force_keyframe = false;
+        self.encoding = true;
+    }
+
+    fn encoded(&mut self, usable: bool) {
+        self.encoding = false;
+        self.sending = usable;
+        if !usable {
+            self.request_keyframe();
+        }
+    }
+
+    fn complete_revision(&mut self, submitted: u64, current: u64) -> bool {
+        if submitted != current {
+            self.encoded(false);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn sent(&mut self, delivered: bool) {
+        if !self.sending {
+            return;
+        }
+        self.sending = false;
+        if !delivered {
+            self.request_keyframe();
+        }
+    }
+}
+
+pub(crate) struct Picture<S> {
+    pub revision: u64,
+    pub snapshot: S,
+    pub mapping: ViewMapping,
+    pub captured: i64,
+}
+
+pub(crate) struct MediaDelivery<S> {
+    attachment: u64,
+    cancellation: Cancellation,
+    pending: Option<Picture<S>>,
+    next_mapping: u64,
+    state: Delivery,
+}
+
+impl<S> MediaDelivery<S> {
+    pub fn new(attachment: u64) -> Result<Self> {
+        Ok(Self {
+            attachment,
+            cancellation: Cancellation::new()?,
+            pending: None,
+            next_mapping: 1,
+            state: Delivery {
+                force_keyframe: true,
+                ..Default::default()
+            },
+        })
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.cancellation.cancel();
+    }
+
+    pub fn dirty(&mut self, changed: bool) {
+        self.state.dirty |= changed;
+    }
+
+    pub fn request_keyframe(&mut self) {
+        self.state.request_keyframe();
+    }
+    pub fn ready(&self) -> bool {
+        self.state.ready()
+    }
+    pub fn sent(&mut self, delivered: bool) {
+        self.state.sent(delivered);
+    }
+
+    pub fn submit(
+        &mut self,
+        worker: &EncoderWorker,
+        image: Image,
+        picture: Picture<S>,
+    ) -> Result<()> {
+        if worker.submit(Job {
+            attachment: self.attachment,
+            image,
+            captured: picture.captured,
+            keyframe: self.state.force_keyframe,
+            cancellation: self.cancellation.clone(),
+        })? {
+            self.pending = Some(picture);
+            self.state.submitted();
+        }
+        Ok(())
+    }
+
+    pub fn discard_completion(&mut self, completion: Completion) {
+        if completion.attachment == self.attachment && self.pending.take().is_some() {
+            self.state.encoded(false);
+        }
+    }
+
+    pub fn complete(
+        &mut self,
+        completion: Completion,
+        revision: u64,
+        current: impl FnOnce(&S) -> Result<bool>,
+    ) -> Result<Option<(u64, VideoFrame)>> {
+        if completion.attachment != self.attachment {
+            return Ok(None);
+        }
+        let picture = self
+            .pending
+            .take()
+            .context("encoder result without a picture")?;
+        // A retired scene's pixels and errors cannot affect its replacement.
+        if !self.state.complete_revision(picture.revision, revision) {
+            return Ok(None);
+        }
+        // Codec errors terminate the worker; this delivery cannot be reused.
+        let packet = completion.packet?;
+        match current(&picture.snapshot) {
+            Ok(true) => {}
+            result => {
+                self.state.encoded(false);
+                // Preserve typed topology/source errors for scene invalidation.
+                // Returning credit also permits a surviving window scene to be
+                // reconfigured after its parent supplies a newer revision.
+                return result.map(|_| None);
+            }
+        }
+        let mapping_id = self.next_mapping;
+        self.next_mapping = self
+            .next_mapping
+            .checked_add(1)
+            .context("mapping identity exhausted")?;
+        let frame = VideoFrame {
+            header: VideoHeader {
+                attachment: self.attachment,
+                mapping_id,
+                mapping: picture.mapping,
+                stream_id: packet.description().stream_id,
+                generation: packet.description().generation,
+                sequence: packet.sequence(),
+                size: packet.description().size,
+                frame_rate: packet.frame_rate(),
+                timestamp_100ns: packet.timing().timestamp_100ns,
+                duration_100ns: packet.timing().duration_100ns,
+                capture_timestamp_100ns: picture.captured,
+                keyframe: packet.is_keyframe(),
+            },
+            h264: packet.data().to_vec(),
+            alpha: match packet.alpha() {
+                AlphaPlane::Opaque => None,
+                AlphaPlane::Full(bytes) => Some(bytes.clone()),
+            },
+        };
+        frame.validate()?;
+        self.state.encoded(true);
+        Ok(Some((picture.revision, frame)))
+    }
+}
+
+impl<S> Drop for MediaDelivery<S> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidated_encoding_and_failed_send_require_idr() {
+        let mut delivery = Delivery {
+            dirty: true,
+            ..Default::default()
+        };
+        delivery.submitted();
+        delivery.encoded(false);
+        assert!(delivery.ready() && delivery.force_keyframe);
+        delivery.submitted();
+        delivery.encoded(true);
+        assert!(!delivery.ready());
+        delivery.sent(false);
+        assert!(delivery.ready() && delivery.force_keyframe);
+    }
+
+    #[test]
+    fn obsolete_scene_completion_returns_credit_and_requires_idr() {
+        let mut delivery = Delivery {
+            dirty: true,
+            ..Default::default()
+        };
+        delivery.submitted();
+        assert!(!delivery.complete_revision(3, 4));
+        assert!(delivery.ready() && delivery.force_keyframe);
+        delivery.submitted();
+        assert!(delivery.complete_revision(4, 4));
+        delivery.encoded(true);
+        delivery.request_keyframe();
+        assert!(!delivery.ready());
+        delivery.sent(true);
+        assert!(delivery.ready() && delivery.force_keyframe);
+    }
+
+    #[test]
+    fn credit_before_publication_cannot_start_a_second_encode() {
+        let mut delivery = Delivery {
+            dirty: true,
+            ..Default::default()
+        };
+        delivery.submitted();
+        delivery.request_keyframe();
+        delivery.sent(false);
+        assert!(delivery.encoding && !delivery.ready());
+        delivery.encoded(true);
+        assert!(!delivery.ready());
+        delivery.sent(true);
+        assert!(delivery.ready() && delivery.force_keyframe);
+    }
+
+    #[test]
+    fn retired_picture_error_cannot_poison_replacement_or_consume_another_attachment() {
+        let mut delivery = MediaDelivery::new(7).unwrap();
+        delivery.pending = Some(Picture {
+            revision: 3,
+            snapshot: (),
+            mapping: ViewMapping::Desktop {
+                display_id: 9,
+                revision: 2,
+                bounds: [0, 0, 8, 6],
+                dpi: 96,
+            },
+            captured: 1,
+        });
+        delivery.state.submitted();
+        let unrelated = Completion {
+            attachment: 8,
+            packet: Err(anyhow::anyhow!("another view")),
+        };
+        assert!(
+            delivery
+                .complete(unrelated, 4, |_| panic!("wrong attachment"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(delivery.pending.is_some() && delivery.state.encoding);
+        let stale = Completion {
+            attachment: 7,
+            packet: Err(anyhow::anyhow!("retired codec result")),
+        };
+        assert!(
+            delivery
+                .complete(stale, 4, |_| panic!("retired picture"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(delivery.pending.is_none());
+        assert!(delivery.ready() && delivery.state.force_keyframe);
+    }
+
+    #[test]
+    fn completion_preserves_observation_error_type_and_returns_encoding_credit() {
+        use anyremote_windows_control::Error;
+        use anyremote_windows_video::{EncodedFrame, FrameTiming, StreamDescription};
+
+        let mut delivery = MediaDelivery::new(7).unwrap();
+        delivery.pending = Some(Picture {
+            revision: 3,
+            snapshot: (),
+            mapping: ViewMapping::Desktop {
+                display_id: 9,
+                revision: 2,
+                bounds: [0, 0, 8, 6],
+                dpi: 96,
+            },
+            captured: 1,
+        });
+        delivery.state.submitted();
+        let packet = EncodedFrame::from_parts(
+            StreamDescription {
+                stream_id: 7,
+                generation: 1,
+                size: [8, 6],
+            },
+            1,
+            FrameTiming {
+                timestamp_100ns: 1,
+                duration_100ns: 1,
+            },
+            [30, 1],
+            vec![0, 0, 0, 1, 0x41, 1],
+            AlphaPlane::Opaque,
+        )
+        .unwrap();
+        let error = delivery
+            .complete(
+                Completion {
+                    attachment: 7,
+                    packet: Ok(packet),
+                },
+                3,
+                |_| Err(anyhow::anyhow!("native display read failed")).context(Error::StateChanged),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::StateChanged)
+        ));
+        assert!(format!("{error:#}").contains("native display read failed"));
+        assert!(delivery.pending.is_none() && !delivery.state.encoding);
+        assert!(delivery.ready() && delivery.state.force_keyframe);
+    }
+}

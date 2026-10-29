@@ -35,7 +35,7 @@ by the sender. A failed reset consumes its epoch. Old sequences and older epochs
 do not release or invalidate newer ownership, and accepted input is never replayed.
 
 The backend is fixed for the receiver's lifetime. It validates the target before
-each input event using only currently accepted ownership, maps new keys through
+each DOWN/repeat using only currently accepted ownership, maps new keys through
 the target keyboard layout, and rejects
 keys already held outside this connection. The receiver preserves the first DOWN
 identity for matching UPs, even when layouts change. It retains the complete
@@ -43,6 +43,12 @@ nonzero Win32 repeat count and records one owned key for a partially accepted DO
 Backend insertion reports an exact accepted prefix; an error means zero accepted
 transitions. An IPC timeout with unknown acceptance needs a separate recovery path
 and cannot be represented as an ordinary zero-acceptance error.
+
+Ordinary owned UPs use `ensure_owned_up`, which defaults to the same target
+validation. A whole-desktop backend can instead validate the original input
+context with `ensure_release`, so a menu-ending DOWN does not invalidate its
+matching UP. This never grants a new DOWN or an unowned release; native release
+failure still retains ownership and disables synchronization.
 
 Any current-batch failure disables forwarding and attempts owned releases in
 reverse press order. `ReceiveError` retains the original cause and any cleanup

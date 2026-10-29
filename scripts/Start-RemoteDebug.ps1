@@ -8,6 +8,7 @@ param(
     [UInt64[]]$AppWindow = @(),
     [string]$Launchers,
     [switch]$Fixture,
+    [switch]$Desktop,
     [switch]$Software,
     [switch]$NoActivate,
     [switch]$Stdio,
@@ -38,14 +39,15 @@ switch ($Mode) {
         & $binary identities --directory $IdentityDirectory
     }
     'Host' {
-        if (-not $Fixture -and -not $Launchers -and $Window.Count -eq 0 -and $AppWindow.Count -eq 0) {
-            throw 'Select -Window HWND, -AppWindow HWND, -Launchers JSON, or -Fixture in a dedicated AnyRemote lab VM.'
+        if (-not $Fixture -and -not $Desktop -and -not $Launchers -and $Window.Count -eq 0 -and $AppWindow.Count -eq 0) {
+            throw 'Select -Window HWND, -AppWindow HWND, -Launchers JSON, -Desktop, or -Fixture in a dedicated AnyRemote lab VM.'
         }
         $arguments = @('--listen', $Endpoint, '--identity', (Join-Path $IdentityDirectory 'server.json'))
         foreach ($handle in $Window) { $arguments += @('--window', [string]$handle) }
         foreach ($handle in $AppWindow) { $arguments += @('--app-window', [string]$handle) }
         if ($Launchers) { $arguments += @('--launchers', [IO.Path]::GetFullPath($Launchers)) }
         if ($Fixture) { $arguments += '--fixture' }
+        if ($Desktop) { $arguments += '--desktop' }
         if ($Software) { $arguments += '--software' }
         & $binary @arguments
     }

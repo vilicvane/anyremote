@@ -1,16 +1,41 @@
 //! One in-flight attachment transition and one latest requested destination.
+use anyremote_session::ViewTarget;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum SelectionTarget {
+    Window(u64),
+    Desktop(u64),
+}
+
+impl SelectionTarget {
+    pub fn window(self) -> Option<u64> {
+        match self {
+            Self::Window(id) => Some(id),
+            Self::Desktop(_) => None,
+        }
+    }
+}
+
+impl From<ViewTarget> for SelectionTarget {
+    fn from(target: ViewTarget) -> Self {
+        match target {
+            ViewTarget::Window { window_id, .. } => Self::Window(window_id),
+            ViewTarget::Desktop { display_id } => Self::Desktop(display_id),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     pub id: u64,
-    pub window: Option<u64>,
+    pub target: Option<SelectionTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Detach(u64),
-    Attach(u64),
+    Attach(SelectionTarget),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,19 +77,19 @@ impl AttachmentSwitch {
         self.desired.is_some() || self.flight.is_some()
     }
 
-    /// `current` is the client's single authoritative (attachment, window).
-    pub fn plan(&mut self, current: Option<(u64, u64)>) -> Option<Plan> {
+    /// `current` is the client's single authoritative (attachment, view).
+    pub fn plan(&mut self, current: Option<(u64, SelectionTarget)>) -> Option<Plan> {
         if self.flight.is_some() {
             return None;
         }
         let desired = self.desired?;
-        if current.map(|(_, window)| window) == desired.window {
+        if current.map(|(_, target)| target) == desired.target {
             self.desired = None;
             return Some(Plan::Complete(desired));
         }
         Some(Plan::Send(match current {
             Some((attachment, _)) => Step::Detach(attachment),
-            None => Step::Attach(desired.window.expect("different from unattached")),
+            None => Step::Attach(desired.target.expect("different from unattached")),
         }))
     }
 
@@ -108,7 +133,7 @@ impl AttachmentSwitch {
     pub fn complete_detach_intent(&mut self) -> Option<Selection> {
         if self
             .desired
-            .is_some_and(|selection| selection.window.is_none())
+            .is_some_and(|selection| selection.target.is_none())
         {
             self.desired.take()
         } else {
@@ -199,7 +224,7 @@ mod tests {
     fn choose(id: u64, window: u64) -> Selection {
         Selection {
             id,
-            window: Some(window),
+            target: Some(SelectionTarget::Window(window)),
         }
     }
 
@@ -208,7 +233,7 @@ mod tests {
         let mut state = AttachmentSwitch::default();
         state.select(choose(1, 20));
         assert_eq!(
-            state.plan(Some((100, 10))),
+            state.plan(Some((100, SelectionTarget::Window(10)))),
             Some(Plan::Send(Step::Detach(100)))
         );
         state.sent(9, Step::Detach(100));
@@ -219,28 +244,34 @@ mod tests {
         assert!(!state.confirmed(9, Step::Detach(101)));
         assert_eq!(state.plan(None), None);
         assert!(state.confirmed(9, Step::Detach(100)));
-        assert_eq!(state.plan(None), Some(Plan::Send(Step::Attach(40))));
+        assert_eq!(
+            state.plan(None),
+            Some(Plan::Send(Step::Attach(SelectionTarget::Window(40))))
+        );
     }
 
     #[test]
     fn selection_during_attach_waits_then_detaches_the_intermediate_target() {
         let mut state = AttachmentSwitch::default();
         state.select(choose(1, 10));
-        state.sent(1, Step::Attach(10));
+        state.sent(1, Step::Attach(SelectionTarget::Window(10)));
         state.select(choose(2, 20));
         assert_eq!(state.plan(None), None);
-        assert!(state.confirmed(1, Step::Attach(10)));
+        assert!(state.confirmed(1, Step::Attach(SelectionTarget::Window(10))));
         assert_eq!(
-            state.plan(Some((100, 10))),
+            state.plan(Some((100, SelectionTarget::Window(10)))),
             Some(Plan::Send(Step::Detach(100)))
         );
         state.sent(2, Step::Detach(100));
         assert!(state.confirmed(2, Step::Detach(100)));
-        assert_eq!(state.plan(None), Some(Plan::Send(Step::Attach(20))));
-        state.sent(3, Step::Attach(20));
-        assert!(state.confirmed(3, Step::Attach(20)));
         assert_eq!(
-            state.plan(Some((200, 20))),
+            state.plan(None),
+            Some(Plan::Send(Step::Attach(SelectionTarget::Window(20))))
+        );
+        state.sent(3, Step::Attach(SelectionTarget::Window(20)));
+        assert!(state.confirmed(3, Step::Attach(SelectionTarget::Window(20))));
+        assert_eq!(
+            state.plan(Some((200, SelectionTarget::Window(20)))),
             Some(Plan::Complete(choose(2, 20)))
         );
         assert!(!state.busy());
@@ -257,9 +288,9 @@ mod tests {
         assert!(state.failed(8));
         assert_eq!(state.plan(None), None);
         state.select(choose(2, 30));
-        state.sent(9, Step::Attach(30));
+        state.sent(9, Step::Attach(SelectionTarget::Window(30)));
         assert_eq!(state.disconnected(), Some(choose(2, 30)));
-        assert!(!state.confirmed(9, Step::Attach(30)));
+        assert!(!state.confirmed(9, Step::Attach(SelectionTarget::Window(30))));
         assert!(!state.busy());
     }
 
@@ -268,14 +299,17 @@ mod tests {
         let mut state = AttachmentSwitch::default();
         state.select(choose(1, 10));
         assert_eq!(
-            state.plan(Some((100, 10))),
+            state.plan(Some((100, SelectionTarget::Window(10)))),
             Some(Plan::Complete(choose(1, 10)))
         );
         state.select(choose(2, 20));
         state.sent(9, Step::Detach(100));
         state.select(choose(3, 10));
-        assert_eq!(state.plan(Some((100, 10))), None);
+        assert_eq!(state.plan(Some((100, SelectionTarget::Window(10)))), None);
         assert!(state.confirmed(9, Step::Detach(100)));
-        assert_eq!(state.plan(None), Some(Plan::Send(Step::Attach(10))));
+        assert_eq!(
+            state.plan(None),
+            Some(Plan::Send(Step::Attach(SelectionTarget::Window(10))))
+        );
     }
 }

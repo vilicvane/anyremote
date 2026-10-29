@@ -23,6 +23,7 @@ param(
     [string]$TextService,
     [string]$Listen = '0.0.0.0:47990',
     [switch]$Software,
+    [switch]$Desktop,
     [switch]$AllowTermServiceRestart
 )
 $ErrorActionPreference = 'Stop'
@@ -67,6 +68,7 @@ try {
         '--identity', (Get-SessionInstallerPath $IdentityFile), '--launchers', (Get-SessionInstallerPath $Launchers),
         '--credential-file', (Get-SessionInstallerPath $CredentialFile), '--user', $UserName, '--domain', $Domain, '--listen', $Listen)
     if ($Software) { $arguments += '--software' }
+    if ($Desktop) { $arguments += '--desktop' }
     if ($TextService) { $arguments += @('--text-service', $TextService) }
     $task = Start-SessionRunnerTask $control $state.coordinator $arguments
     $state.task = $task

@@ -1,6 +1,8 @@
 # Windows 会话与 APP 宿主
 
-本阶段把显式选择的 Windows 登录、远端显示、配置启动的 APP 与 QUIC 调试协议接在一起。目标用户必须已登录，开始时处于明确的 Active / Unlocked 状态；锁定、锁态未知或非活动会话在创建 run journal、注册 provider 和发起连接前拒绝，需先在本机解锁。网络客户端不能选择任意用户、提交密码、传入可执行路径或恢复已撤销的授权。完整桌面 / APP 视图切换、UAC 视图和产品客户端仍在后续范围。
+本阶段把显式选择的 Windows 登录、远端显示、配置启动的 APP 与 QUIC 调试协议接在一起。目标用户必须已登录，开始时处于明确的 Active / Unlocked 状态；锁定、锁态未知或非活动会话在创建 run journal、注册 provider 和发起连接前拒绝，需先在本机解锁。网络客户端不能选择任意用户、提交密码、传入可执行路径或恢复已撤销的授权。
+
+2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换检查点：`ANYREMOTE-LAB` 来宾 console 的 `run-10` 通过八项桌面及原生输入检查，`regression-06` 以同一 host/client 二进制通过全部 36 项原有回归。四轮实际 Claude Opus 5.5 Extra 英文审查后的最新静态复审无新阻断缺陷。本轮没有通过协调器执行新增 `-Desktop` 接管/归还，不能把末节历史会话验收当作该路径的新验收。原生探针已确认的 OLE 捕获/安全取消缺口是下一独立阶段，先于 UAC。桌面 TSF、UAC/安全桌面、高完整性输入、并行视图及产品客户端仍未完成。
 
 ## 状态归属
 
@@ -51,7 +53,7 @@ APP 没有窗口时仍可运行，根进程退出也不等于 APP 退出。`AppE
 ./scripts/Start-RemoteDebug.ps1 -Mode Client -IdentityDirectory C:\AnyRemote\identity -Software
 ```
 
-这只启动当前登录中的协议宿主，不建立远端显示。完整会话入口见下节。
+这只启动当前登录中的协议宿主，不建立远端显示。若本机明确授权整个桌面，可在 Host 命令增加 `-Desktop`；省略时只能选择已授权 APP/窗口。完整会话入口见下节。
 
 ## 安装和完整会话入口
 
@@ -105,6 +107,8 @@ $run = 'C:\ProgramData\AnyRemote\Runs\NEW_RUN'
 包装器按完整 JSON 行读取输出，先扫描再等待受保护的 run 级 auto-reset 事件。runner 完成 stdout/stderr 写入及原子发布退出记录后置位，不依赖长期打开日志文件的目录变更通知，也不定时轮询。事件只负责唤醒，日志及恢复回执才是结果依据；写入故障会发布明确错误，不冒充协调器已经退出。同一 run 的包装器命令必须顺序执行，内核互斥拒绝并发消费者；PowerShell 包装器在同一线程创建和释放该等待对象。事件与互斥对象仅 SYSTEM/Administrators 可访问，原 runner 保留事件句柄供后续 Return/Stop 使用。
 
 已安装并为目标用户启用远端 TSF 时，可给启动脚本增加 `-TextService 'C:\ProtectedTip\anyremote_windows_text_tip.dll'`，对应协调器 `--text-service`。路径必须是已有、受保护的已注册 DLL 原路径；入口不安装、不复制该 DLL。省略时不启用远端 TSF，具体安装前置见 [远端文本](remote-text.md)。
+
+要开放同登录的桌面视图，在 `Start-WindowsSession.ps1` 明确增加 `-Desktop`，或给协调器 `start` 增加 `--desktop`；协调器只将这项本机授权传给普通用户 host。该授权允许完整普通权限桌面交互，包括运行对话框、任务栏和 launcher 列表之外的 APP；launcher 配置约束协议启动命令，不限制桌面系统 UI 的启动操作，普通 UIPI 边界仍然适用。IDD `DisplayReady` 和 APP launcher 配置本身不授予桌面访问。客户端通过 `list-displays` 选择当前 `display_id`，再用 `desktop` 命令或列表切换；它会先确认旧 attachment 的输入/文本清理，再在同一 QUIC 连接上建立新视图。显示拓扑变化会退休原显示身份和映射，需重新选择；当前不提供合并多显示器、改变分辨率或并行 APP/桌面视图。TSF 只服务 APP 视图，桌面文本请求明确返回不可用。
 
 客户端使用配对的 `client.json`；可以先通过 `Start-RemoteDebug.ps1 -Mode Identity` 生成一对独立调试身份，再把 `server.json` 放入远端受保护输入目录。Windows 登录凭据与 QUIC 身份是两种不同输入。启动 GUI 调试客户端：
 
@@ -192,11 +196,20 @@ ACL 脚本只解析替代的安全描述符，不修改本机 ACL/注册表；Ru
 ./scripts/Test-RemoteApps.ps1 -BinaryDirectory .\target\debug `
   -Endpoint 'REMOTE_IP:47990' -IdentityFile C:\AnyRemote\ClientIdentity\client.json `
   -EvidenceDirectory .\artifacts\remote-apps-NEW_RUN -LauncherId fixture -AppFixture -ReturnLocal
+
+# 桌面往返验收入口：host 必须已用 --desktop / -Desktop 授权。
+./scripts/Test-RemoteApps.ps1 -BinaryDirectory .\target\debug `
+  -Endpoint 'REMOTE_IP:47990' -IdentityFile C:\AnyRemote\ClientIdentity\client.json `
+  -EvidenceDirectory .\artifacts\remote-desktop-NEW_RUN -LauncherId fixture -AppFixture -Desktop
 ```
 
 该脚本还会实际附着、解码，并重新捕获 viewer 像素，在断线前后分别验证呈现、不同 attachment 和增长的源采集时间。只有显式 `-AppFixture` 才要求两个测试窗口、固定色板，并发送 F24 验证白色变化后恢复黑色；普通 launcher 不执行这些输入或内容断言。`-ReturnLocal` 会在 APP 正常退出后请求归还，并检查后续启动被拒绝。完成归还仍需检查协调器的 `returned` 与日志，而不能只凭协议请求被接受。
 
-在 `ANYREMOTE-LAB` 或隔离对照 VM `ANYREMOTE-A9457` 中，可将 launcher 指向本轮 `anyremote-windows-host.exe`，参数为 `["--app-fixture"]`。它作为独立 APP 创建两个原生测试窗口，可用 F8 菜单、F9 模态框、F10 新窗口、F11 关闭当前窗口、F24 黑白切换；关闭最后一个窗口后进程退出。每次启动的日志在目标用户 `%TEMP%\anyremote-app-fixture-*`。该入口不需要 stdin，也不向普通用户桌面开放测试注入。
+`-Desktop` 要求同时使用 `-AppFixture`，新增同连接 APP → 主显示器桌面 → 原 APP 检查：Windows 登录/授权 generation 与 APP PID 不变，attachment 换代，桌面物理尺寸与显示 ID/revision 对应，F24 改变解码和 viewer 实际像素，标题栏按下/释放有独立按钮所有权，持键切换后完成清理。仅在 `ANYREMOTE-LAB` 回环端点增加 `-LocalFixtureEvidence`，才自动读取本轮 APP 原生日志并检查 Shift UP、菜单/下拉框、无焦点 reset、隐藏捕获及隐藏 owner 菜单；其他环境须另核对原生回执。隐藏菜单的 Esc/Enter 分开发送 DOWN/UP，核验菜单结束后 UP 仍同步。协议清理状态不能代替原生输入回执；显示拓扑变化后的旧 ID 拒绝仍需端到端验收。
+
+2026-10-29 的 `run-10` 通过八项 APP/桌面检查，包括隐藏菜单 Esc/Enter 分离 DOWN/UP 的原生回执与同步 ACK；`regression-06` 通过基线 15 项、窗口家族/焦点 13 项、媒体隔离 8 项。两轮使用同一 host/client 二进制，各阶段退出码 0，无强制终止或清理错误。脚本在新的窗口家族按键 DOWN 前等待实际呈现与同步且非 arming 的输入状态，不强制 focus/reset，也不重放被拒绝输入。运行范围是普通权限 console host/client、QUIC 回环与显式软件路径，不证明 provider/IDD 桌面交接、`ReturnLocal`、硬件或跨机器全链路。历史失败、修正与最终证据集中在 [桌面往返验证记录](remote-debug.md#桌面往返验证记录2026-10-29)。
+
+在 `ANYREMOTE-LAB` 或隔离对照 VM `ANYREMOTE-A9457` 中，可将 launcher 指向本轮 `anyremote-windows-host.exe`，参数为 `["--app-fixture"]`。它作为独立 APP 创建两个原生测试窗口，可用 F4 隐藏 owner 菜单、F5 隐藏捕获窗口、F6 清除焦点、F7 下拉框、F8 菜单、F9 模态框、F10 新窗口、F11 关闭当前窗口、F24 黑白切换；关闭最后一个窗口后进程退出。每次启动的日志在目标用户 `%TEMP%\anyremote-app-fixture-*`。该入口不需要 stdin，也不向普通用户桌面开放测试注入。F4/F5 不能替代 OLE 验收：独立原生探针确认了当前不接纳的 message-only OLE 捕获，且 `WM_CANCELMODE` 未结束拖放。通用安全取消尚未实现，输入可能保持隔离直到原始手势取消；这是授权范围内的能力缺口，完整普通桌面授权不等于任意 APP 输入均已支持。
 
 原有画面/输入、窗口家族、媒体故障和文本回归入口仍见 [远程调试](remote-debug.md) 与 [远端文本](remote-text.md)。`DisplayReady` 仅表示驱动加载回调；显示几何与实际捕获像素必须另行验收。CaptureService 关闭死锁继续通过媒体子进程隔离，不宣称系统问题已修复。
 

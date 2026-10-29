@@ -1,0 +1,254 @@
+//! Child-owned WGC monitor capture; topology authority remains in the parent.
+use crate::{
+    compositor::Compositor,
+    encoder_worker::{Completion, EncoderWorker},
+    media_delivery::{MediaDelivery, Picture},
+    media_ipc::MonitorSpec,
+    native,
+};
+use anyhow::{Context, Result};
+use anyremote_session::{Attachment, media::VideoFrame};
+use anyremote_windows_capture::{Capture, Options, Target};
+use anyremote_windows_control::{DisplayObservation, observe_displays};
+use anyremote_windows_graphics::{Device, Image};
+use std::sync::Arc;
+
+struct Bound {
+    snapshot: DisplayObservation,
+    image: Image,
+    captured: i64,
+}
+
+pub(crate) struct MonitorMedia {
+    revision: u64,
+    spec: MonitorSpec,
+    target: DisplayObservation,
+    capture: Capture,
+    bound: Option<Bound>,
+    delivery: MediaDelivery<DisplayObservation>,
+    compositor: Compositor,
+}
+
+impl MonitorMedia {
+    pub fn new(
+        identity: &Attachment,
+        revision: u64,
+        spec: &MonitorSpec,
+        target: DisplayObservation,
+        device: Arc<Device>,
+        wake: (u32, u32),
+    ) -> Result<Self> {
+        if !spec.matches_native(&target) || target != observe_target(&target)? {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        spec.mapping()?;
+        let capture = Capture::start_with_device(
+            device.clone(),
+            Target::Monitor(target.monitor),
+            Options {
+                cursor: true,
+                max_fps: 30,
+                ..Default::default()
+            },
+            move || native::wake_thread(wake.0, wake.1),
+        )
+        .map_err(|error| {
+            capture_failure(
+                error.into(),
+                observe_target(&target).map(|current| current == target),
+            )
+        })?;
+        Ok(Self {
+            revision,
+            spec: spec.clone(),
+            target,
+            capture,
+            bound: None,
+            delivery: MediaDelivery::new(identity.id)?,
+            compositor: Compositor::new(device)?,
+        })
+    }
+
+    pub fn observe(&mut self, revision: u64, spec: &MonitorSpec) -> Result<()> {
+        if self.spec != *spec || self.target != observe_target(&self.target)? {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        if self.revision != revision {
+            self.revision = revision;
+            self.delivery.request_keyframe();
+        }
+        Ok(())
+    }
+
+    pub fn request_keyframe(&mut self) {
+        self.delivery.request_keyframe();
+    }
+    pub fn sent(&mut self, delivered: bool) {
+        self.delivery.sent(delivered);
+    }
+    pub fn discard_completion(&mut self, completion: Completion) {
+        self.delivery.discard_completion(completion);
+    }
+
+    pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
+        let before = observe_target(&self.target)?;
+        let frame = self.capture.try_frame().map_err(|error| {
+            capture_failure(
+                error.into(),
+                observe_target(&self.target).map(|current| current == before),
+            )
+        })?;
+        if let Some(frame) = frame {
+            let after = observe_target(&self.target)?;
+            // A WGC frame can lag a topology resize; never label it with the
+            // new physical desktop coordinates even if capture stays alive.
+            if before == after
+                && self.spec.matches_native(&after)
+                && self.spec.mapping()?.validate(frame.size()).is_ok()
+            {
+                self.bound = Some(Bound {
+                    snapshot: after,
+                    image: frame.image().clone(),
+                    captured: frame.timestamp_100ns(),
+                });
+                self.delivery.dirty(true);
+            }
+        }
+        if !self.delivery.ready() {
+            return Ok(());
+        }
+        let Some(bound) = &self.bound else {
+            return Ok(());
+        };
+        if bound.snapshot != observe_target(&self.target)? {
+            return Ok(());
+        }
+        // compose's single-layer fast path retains the GPU image and enforces
+        // the same dimensions/device limits as window-family composition.
+        let (image, _) = self.compositor.compose(&[(
+            bound.image.clone(),
+            [bound.snapshot.bounds.left, bound.snapshot.bounds.top],
+        )])?;
+        self.delivery.submit(
+            worker,
+            image,
+            Picture {
+                revision: self.revision,
+                snapshot: bound.snapshot.clone(),
+                mapping: self.spec.mapping()?,
+                captured: bound.captured,
+            },
+        )
+    }
+
+    pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
+        let target = &self.target;
+        self.delivery
+            .complete(completion, self.revision, |snapshot| {
+                Ok(*snapshot == observe_target(target)?)
+            })
+    }
+}
+
+fn observe_target(target: &DisplayObservation) -> Result<DisplayObservation> {
+    // Native facts can detect geometry/handle changes, not an equal-geometry
+    // ABA. Only the parent's event-driven TrackedDisplay grants a lifetime;
+    // DesktopStream checks it again before publishing every returned frame.
+    // No display notice HWND is added to this WGC thread, avoiding another
+    // synchronous broadcast recipient when capture close stalls. This does not
+    // assert that Windows' internal WGC implementation creates no helper HWNDs.
+    observe_capture_displays()?
+        .into_iter()
+        .find(|observed| {
+            observed.monitor == target.monitor && observed.device_name == target.device_name
+        })
+        .ok_or_else(|| anyremote_windows_control::Error::StateChanged.into())
+}
+
+pub(crate) fn observe_capture_displays() -> Result<Vec<DisplayObservation>> {
+    display_observation_result(observe_displays())
+}
+
+fn display_observation_result(
+    result: std::result::Result<Vec<DisplayObservation>, anyremote_windows_control::Error>,
+) -> Result<Vec<DisplayObservation>> {
+    // Native handles can disappear between enumeration and reading their facts.
+    // The parent owns topology authority: retire this scene instead of poisoning
+    // the shared media worker. Keep the original native/geometry diagnostic in
+    // the error chain; codec and packet errors do not pass this boundary.
+    result
+        .context(anyremote_windows_control::Error::StateChanged)
+        .context("observe capture display topology")
+}
+
+fn capture_failure(error: anyhow::Error, current: Result<bool>) -> anyhow::Error {
+    // A monitor can disappear after preflight but before WGC creates/reads it.
+    // Only an observed topology failure/change makes this a source invalidation;
+    // a capture/device failure against unchanged native facts stays terminal.
+    match current {
+        Ok(true) => error,
+        Ok(false) => error.context(anyremote_windows_control::Error::StateChanged),
+        Err(observation) => error
+            .context(format!("capture display recheck: {observation:#}"))
+            .context(anyremote_windows_control::Error::StateChanged),
+    }
+}
+
+impl Drop for MonitorMedia {
+    fn drop(&mut self) {
+        self.delivery.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_windows_control::Error;
+
+    #[test]
+    fn display_query_failures_invalidate_scene_and_preserve_their_diagnostics() {
+        for original in [
+            Error::Native {
+                operation: "read display geometry",
+                source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x80004005_u32 as i32,
+                )),
+            },
+            Error::InvalidTarget("empty monitor bounds"),
+        ] {
+            let diagnostic = original.to_string();
+            let error = display_observation_result(Err(original)).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::StateChanged)
+            ));
+            assert!(format!("{error:#}").contains(&diagnostic));
+        }
+        assert!(
+            display_observation_result(Ok(Vec::new()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn capture_failure_is_recoverable_only_when_topology_cannot_be_reconfirmed() {
+        for current in [
+            Ok(true),
+            Ok(false),
+            Err(anyhow::anyhow!("monitor disappeared during recheck")),
+        ] {
+            let unchanged = matches!(current, Ok(true));
+            let error = capture_failure(
+                std::io::Error::other("original capture failure").into(),
+                current,
+            );
+            assert!(error.downcast_ref::<std::io::Error>().is_some());
+            assert_eq!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::StateChanged)),
+                !unchanged
+            );
+            assert!(format!("{error:#}").contains("original capture failure"));
+        }
+    }
+}

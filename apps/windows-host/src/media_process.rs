@@ -1052,11 +1052,15 @@ mod tests {
             identity: Attachment {
                 id: 1,
                 connection_id: 1,
-                app_id: 1,
-                window_id: 1,
+                target: anyremote_session::ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 1,
+                },
             },
             revision,
-            surfaces: Vec::new(),
+            source: crate::media_ipc::SceneSource::WindowFamily {
+                surfaces: Vec::new(),
+            },
         }
     }
 

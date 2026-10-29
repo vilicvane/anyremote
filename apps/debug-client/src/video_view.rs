@@ -113,7 +113,11 @@ impl VideoView {
         }
         Ok(())
     }
-    pub fn tick(&mut self, attachment: Option<u64>, viewer: &Viewer) -> Result<VideoUpdate> {
+    pub fn tick(
+        &mut self,
+        attachment: Option<&anyremote_session::Attachment>,
+        viewer: &Viewer,
+    ) -> Result<VideoUpdate> {
         if let Some(attachment) = attachment {
             self.frame(attachment, viewer)?;
         }
@@ -146,7 +150,7 @@ impl VideoView {
         Ok(())
     }
 
-    fn frame(&mut self, attachment: u64, viewer: &Viewer) -> Result<()> {
+    fn frame(&mut self, attachment: &anyremote_session::Attachment, viewer: &Viewer) -> Result<()> {
         // Keep the displayed image stable until its compositor sample is captured.
         // Also retain initial media until the independently delivered attach reply.
         if self.sample.is_some() {
@@ -166,7 +170,9 @@ impl VideoView {
             return Ok(());
         };
         let frame = queued.frame;
-        if frame.header.attachment != attachment {
+        if frame.header.attachment != attachment.id
+            || !frame.header.mapping.matches_target(attachment.target)
+        {
             return Ok(());
         }
         let header = frame.header;
@@ -231,7 +237,7 @@ impl VideoView {
                 (queue.len(), queue.dropped())
             };
             self.record(
-                json!({"event":"frame","attachment":header.attachment,"window_id":header.window_id,"surfaces":header.surfaces,"generation":header.generation,"sequence":header.sequence,"mapping_id":header.mapping_id,"size":header.size,"timing":{"timestamp_100ns":header.timestamp_100ns,"capture_timestamp_100ns":header.capture_timestamp_100ns,"duration_100ns":header.duration_100ns},"presented":true,"decode_us":decode_us,"present_us":present_start.elapsed().as_micros(),"h264_bytes":h264_bytes,"alpha_bytes":alpha_bytes,"queued":queued,"dropped":dropped}),
+                json!({"event":"frame","attachment":header.attachment,"mapping":header.mapping,"generation":header.generation,"sequence":header.sequence,"mapping_id":header.mapping_id,"size":header.size,"timing":{"timestamp_100ns":header.timestamp_100ns,"capture_timestamp_100ns":header.capture_timestamp_100ns,"duration_100ns":header.duration_100ns},"presented":true,"decode_us":decode_us,"present_us":present_start.elapsed().as_micros(),"h264_bytes":h264_bytes,"alpha_bytes":alpha_bytes,"queued":queued,"dropped":dropped}),
             )?;
         }
         Ok(())

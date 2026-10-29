@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Distinguish owned UP validation from new DOWN eligibility, so desktop backends
+  can finish a menu-ending key without requiring the former foreground target.
 - Add the transport-independent `KeyboardReceiver` with a fixed injection backend,
   ordered-batch validation, reset barriers and actual ownership acknowledgments.
 - Preserve original key identities and full repeat counts; report partial

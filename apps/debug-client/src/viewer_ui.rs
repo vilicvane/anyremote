@@ -1,4 +1,5 @@
 use super::{Event, enqueue};
+use crate::attachment_switch::SelectionTarget;
 use anyhow::Result;
 use std::cell::RefCell;
 use windows::{
@@ -22,7 +23,7 @@ const SEND: usize = 1102;
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
     List,
-    SelectWindow(u64),
+    SelectView(SelectionTarget),
     Attach,
     Detach,
     Focus,
@@ -36,7 +37,7 @@ pub enum Action {
 const BUTTONS: [(&str, Action); 9] = [
     ("Connect", Action::Connect),
     ("Disconnect", Action::Disconnect),
-    ("List windows", Action::List),
+    ("List views", Action::List),
     ("Attach / switch", Action::Attach),
     ("Detach", Action::Detach),
     ("Focus / input", Action::Focus),
@@ -63,7 +64,7 @@ struct Handles {
 
 struct Ui {
     handles: Handles,
-    windows: Vec<u64>,
+    windows: Vec<SelectionTarget>,
     font: HFONT,
     log_units: usize,
     scroll_offset: i32,
@@ -169,7 +170,7 @@ pub fn create(parent: HWND, surface: HWND) -> Result<()> {
     let list_label = child(
         panel,
         w!("STATIC"),
-        "Remote windows — select to switch",
+        "Remote APPs and desktops — select to switch",
         WINDOW_STYLE::default(),
         0,
     )?;
@@ -533,8 +534,8 @@ pub fn command(wparam: WPARAM) {
     let id = wparam.0 & 0xffff;
     let notification = (wparam.0 >> 16) as u16;
     if id == LIST && matches!(notification as u32, LBN_SELCHANGE | LBN_DBLCLK) {
-        if let Some(window_id) = selected_window() {
-            enqueue(Event::Action(Action::SelectWindow(window_id)));
+        if let Some(window_id) = selected_view() {
+            enqueue(Event::Action(Action::SelectView(window_id)));
         }
         return;
     }
@@ -560,7 +561,7 @@ pub fn command(wparam: WPARAM) {
     }
 }
 
-pub fn selected_window() -> Option<u64> {
+pub fn selected_view() -> Option<SelectionTarget> {
     let handles = handles()?;
     // SAFETY: LB_GETCURSEL has no pointer parameters and addresses the owned listbox.
     let selected = unsafe { SendMessageW(handles.list, LB_GETCURSEL, None, None) }.0;
@@ -570,7 +571,7 @@ pub fn selected_window() -> Option<u64> {
     UI.with_borrow(|ui| ui.as_ref()?.windows.get(selected as usize).copied())
 }
 
-pub fn select_window(window_id: u64) {
+pub fn select_view(target: SelectionTarget) {
     let Some(handles) = handles() else {
         return;
     };
@@ -578,7 +579,7 @@ pub fn select_window(window_id: u64) {
         ui.as_ref()?
             .windows
             .iter()
-            .position(|candidate| *candidate == window_id)
+            .position(|candidate| *candidate == target)
     });
     if let Some(index) = index {
         // SAFETY: the selected index belongs to the owned listbox. LB_SETCURSEL
@@ -589,11 +590,11 @@ pub fn select_window(window_id: u64) {
     }
 }
 
-pub fn set_windows(windows: Vec<(u64, String)>) {
+pub fn set_views(windows: Vec<(SelectionTarget, String)>) {
     let Some(handles) = handles() else {
         return;
     };
-    let selected = selected_window();
+    let selected = selected_view();
     let selection = selected
         .and_then(|id| windows.iter().position(|(candidate, _)| *candidate == id))
         .unwrap_or(0);
@@ -602,7 +603,10 @@ pub fn set_windows(windows: Vec<(u64, String)>) {
         SendMessageW(handles.list, WM_SETREDRAW, Some(WPARAM(0)), None);
         SendMessageW(handles.list, LB_RESETCONTENT, None, None);
         for (id, title) in &windows {
-            let title = wide(&format!("{id}  {title}"));
+            let value = match id {
+                SelectionTarget::Window(id) | SelectionTarget::Desktop(id) => id,
+            };
+            let title = wide(&format!("{value}  {title}"));
             SendMessageW(
                 handles.list,
                 LB_ADDSTRING,

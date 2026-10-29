@@ -7,13 +7,25 @@ use anyremote_session::{
 fn disconnected_view_cannot_reenter_and_cleanup_blocks_takeover() -> anyhow::Result<()> {
     let mut session = SessionState::new(9)?;
     let old = session.connect("authenticated certificate A".into())?;
-    let view = session.attach(old, 1, 88)?;
+    let view = session.attach(
+        old,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 88,
+        },
+    )?;
     session.claim_control(old, view.id)?;
     assert_eq!(session.disconnect(old), Some(view.id));
     assert!(session.attachment(old, view.id).is_err());
     let fresh = session.connect("authenticated certificate A".into())?;
-    let next = session.attach(fresh, 1, 88)?;
-    assert_eq!(view.window_id, next.window_id);
+    let next = session.attach(
+        fresh,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 88,
+        },
+    )?;
+    assert_eq!(view.target, next.target);
     assert_ne!(old, fresh);
     assert_ne!(view.id, next.id);
     assert!(session.claim_control(fresh, next.id).is_err());
@@ -31,8 +43,20 @@ fn detached_cleanup_survives_disconnect_and_cannot_release_new_owner() -> anyhow
     let mut session = SessionState::new(1)?;
     let first = session.connect("A".into())?;
     let second = session.connect("B".into())?;
-    let view = session.attach(first, 1, 1)?;
-    let other = session.attach(second, 1, 2)?;
+    let view = session.attach(
+        first,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 1,
+        },
+    )?;
+    let other = session.attach(
+        second,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 2,
+        },
+    )?;
     session.claim_control(first, view.id)?;
     assert!(session.attachment(second, view.id).is_err());
     assert!(session.detach(first, view.id)?);
@@ -55,8 +79,20 @@ fn detached_cleanup_survives_disconnect_and_cannot_release_new_owner() -> anyhow
 fn switching_views_requires_release_confirmation() -> anyhow::Result<()> {
     let mut session = SessionState::new(1)?;
     let connection = session.connect("A".into())?;
-    let a = session.attach(connection, 1, 1)?;
-    let b = session.attach(connection, 1, 2)?;
+    let a = session.attach(
+        connection,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 1,
+        },
+    )?;
+    let b = session.attach(
+        connection,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 2,
+        },
+    )?;
     session.claim_control(connection, a.id)?;
     assert!(session.claim_control(connection, b.id).is_err());
     session.begin_release(a.id)?;

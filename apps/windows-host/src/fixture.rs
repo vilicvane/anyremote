@@ -7,10 +7,15 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
+        System::Threading::GetCurrentThreadId,
         UI::{
-            Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture, SetFocus},
+            Controls::{COMBOBOXINFO, GetComboBoxInfo},
+            Input::KeyboardAndMouse::{
+                EnableWindow, GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus,
+            },
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -23,6 +28,15 @@ const MENU: usize = 1;
 const MODAL: usize = 2;
 const NEW_WINDOW: usize = 3;
 const TOGGLE: usize = 4;
+const CLEAR_FOCUS: usize = 5;
+const COMBO: usize = 6;
+const MENU_READY: usize = 7;
+const COMBO_READY: usize = 8;
+const COMBO_CLOSE: usize = 9;
+const HIDDEN_CAPTURE: usize = 10;
+const HIDDEN_MENU: usize = 11;
+const HIDDEN_MENU_CLOSE: usize = 12;
+const COMBO_ID: usize = 100;
 const MAX_WINDOWS: usize = 8;
 
 #[derive(Clone, Default)]
@@ -37,6 +51,12 @@ struct State {
     white: bool,
     owner: Option<usize>,
     closing: bool,
+    menu: Option<usize>,
+    combo: Option<usize>,
+    hidden_for: Option<usize>,
+    capture_probe: Option<usize>,
+    hidden_menu_for: Option<usize>,
+    hidden_menu_result: Option<i32>,
 }
 thread_local! {
     static STATES: RefCell<HashMap<usize, State>> = RefCell::default();
@@ -74,6 +94,41 @@ unsafe extern "system" fn procedure(
                 "{}",
                 serde_json::json!({"event":"fixture_family","action":"error","hwnd":hwnd.0 as usize,"message":format!("{error:#}")})
             );
+        }
+        return LRESULT(0);
+    }
+    if message == WM_INITMENUPOPUP {
+        // SAFETY: the posted receipt executes in the menu's nested pump, after
+        // native layout/capture is established, on this same fixture thread.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(MENU_READY), LPARAM(0));
+        }
+    }
+    if message == WM_COMMAND && wparam.0 & 0xffff == COMBO_ID {
+        let notification = (wparam.0 >> 16) as u32;
+        if notification == CBN_SELENDOK {
+            let combo = STATES
+                .with_borrow(|states| states.get(&(hwnd.0 as usize)).and_then(|state| state.combo));
+            if let Some(combo) = combo {
+                // SAFETY: the child remains alive through this synchronous notification.
+                let selected =
+                    unsafe { SendMessageW(HWND(combo as _), CB_GETCURSEL, None, None).0 };
+                if let Err(error) = desktop_receipt(
+                    hwnd,
+                    "combo_selected",
+                    serde_json::json!({"selected":selected}),
+                ) {
+                    eprintln!("fixture combo receipt: {error:#}");
+                }
+                if selected == 1 {
+                    let _ = action(hwnd, TOGGLE);
+                }
+                // SAFETY: Post only to the fixture-owned window. Defer destruction
+                // until the standard control has returned from its notification.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(COMBO_CLOSE), LPARAM(0));
+                }
+            }
         }
         return LRESULT(0);
     }
@@ -158,15 +213,53 @@ unsafe extern "system" fn procedure(
                 eprintln!("{}", serde_json::json!({"event":"fixture_input","hwnd":hwnd.0 as usize,"message":message,"wparam":wparam.0,"lparam":lparam.0,"count":state.events,"clicks":state.clicks,"keys":state.keys,"point":state.point,"white":state.white}));
             }
         });
+        let hidden_capture = STATES.with_borrow(|states| {
+            states
+                .get(&(hwnd.0 as usize))
+                .is_some_and(|state| state.hidden_for.is_some())
+        });
         // SAFETY: capture and repaint concern only this fixture's own message-thread window.
         unsafe {
             if message == WM_LBUTTONDOWN {
+                if !hidden_capture {
+                    let _ = SetFocus(Some(hwnd));
+                }
                 SetCapture(hwnd);
             }
             if message == WM_LBUTTONUP {
                 let _ = ReleaseCapture();
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        if message == WM_LBUTTONDOWN
+            && let Err(error) = desktop_receipt(hwnd, "pointer_focus", serde_json::json!({}))
+        {
+            eprintln!("fixture pointer focus receipt: {error:#}");
+        }
+        if matches!(message, WM_KEYUP | WM_SYSKEYUP) && matches!(wparam.0, 0x1b | 0x0d) {
+            let probe = STATES.with_borrow(|states| {
+                states.iter().find_map(|(owner, state)| {
+                    let root = state.hidden_menu_for?;
+                    let selected = state.hidden_menu_result?;
+                    (*owner == hwnd.0 as usize || root == hwnd.0 as usize)
+                        .then_some((*owner, selected))
+                })
+            });
+            if let Some((owner, selected)) = probe {
+                let owner = HWND(owner as _);
+                if let Err(error) = desktop_receipt(
+                    owner,
+                    "hidden_menu_key_up",
+                    serde_json::json!({"receiver":hwnd.0 as usize,"key":wparam.0,"selected":selected}),
+                ) {
+                    eprintln!("fixture hidden menu UP receipt: {error:#}");
+                }
+                // SAFETY: restore only this fixture's focus after the real
+                // menu-ending UP, never while its remote ownership is held.
+                unsafe {
+                    let _ = PostMessageW(Some(owner), ACTION, WPARAM(HIDDEN_MENU_CLOSE), LPARAM(0));
+                }
+            }
         }
         let is_modal = STATES.with_borrow(|states| {
             states
@@ -176,9 +269,13 @@ unsafe extern "system" fn procedure(
         let command =
             if matches!(message, WM_KEYUP | WM_SYSKEYUP) && (lparam.0 as u64 & (1 << 30)) != 0 {
                 match wparam.0 {
-                    0x77 if !is_modal => Some(MENU),       // F8
-                    0x78 if !is_modal => Some(MODAL),      // F9
-                    0x79 if !is_modal => Some(NEW_WINDOW), // F10
+                    0x73 if !is_modal => Some(HIDDEN_MENU),    // F4
+                    0x74 if !is_modal => Some(HIDDEN_CAPTURE), // F5
+                    0x75 if !is_modal => Some(CLEAR_FOCUS),    // F6
+                    0x76 if !is_modal => Some(COMBO),          // F7
+                    0x77 if !is_modal => Some(MENU),           // F8
+                    0x78 if !is_modal => Some(MODAL),          // F9
+                    0x79 if !is_modal => Some(NEW_WINDOW),     // F10
                     _ => None,
                 }
             } else if message == WM_LBUTTONUP {
@@ -215,6 +312,9 @@ unsafe extern "system" fn procedure(
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
+            if hidden_capture && message == WM_LBUTTONUP {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
         return LRESULT(0);
     }
@@ -222,6 +322,13 @@ unsafe extern "system" fn procedure(
         // SAFETY: release this fixture's native capture when disconnect cleanup asks for cancellation.
         unsafe {
             let _ = ReleaseCapture();
+            if STATES.with_borrow(|states| {
+                states
+                    .get(&(hwnd.0 as usize))
+                    .is_some_and(|state| state.hidden_for.is_some())
+            }) {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
         STATES.with_borrow_mut(|states| {
             if let Some(state) = states.get_mut(&(hwnd.0 as usize)) {
@@ -345,9 +452,16 @@ unsafe extern "system" fn procedure(
             }
         }
         if let Some(state) = state {
+            if let Some(root) = state.hidden_for {
+                STATES.with_borrow_mut(|states| {
+                    if let Some(root) = states.get_mut(&root) {
+                        root.capture_probe = None;
+                    }
+                });
+            }
             eprintln!(
                 "{}",
-                serde_json::json!({"event":"fixture_family","action":"destroyed","hwnd":hwnd.0 as usize,"owner":state.owner,"kind":if state.owner.is_some(){"modal"}else{"top_level"}})
+                serde_json::json!({"event":"fixture_family","action":"destroyed","hwnd":hwnd.0 as usize,"owner":state.owner,"kind":if state.hidden_for.is_some(){"hidden_capture"}else if state.hidden_menu_for.is_some(){"hidden_menu"}else if state.owner.is_some(){"modal"}else{"top_level"}})
             );
             if let Some(owner) = state.owner.filter(|owner| {
                 !STOPPING.get()
@@ -468,11 +582,427 @@ fn create_window(owner: Option<HWND>, activate: bool) -> Result<HWND> {
     }
 }
 
+unsafe extern "system" fn combo_procedure(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    owner: usize,
+) -> LRESULT {
+    // SAFETY: both subclasses are installed only on this fixture's standard
+    // controls and removed before destruction. Default processing remains intact.
+    unsafe {
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(combo_procedure), id);
+        }
+        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+        if message == WM_LBUTTONUP {
+            let owner = HWND(owner as _);
+            if let Ok(combo) = GetDlgItem(Some(owner), COMBO_ID as i32)
+                && SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0
+            {
+                // This receipt follows the actual opening UP, rather than the
+                // earlier CBN_DROPDOWN notification on DOWN.
+                let _ = PostMessageW(Some(owner), ACTION, WPARAM(COMBO_READY), LPARAM(0));
+            }
+        }
+        result
+    }
+}
+
+fn desktop_receipt(hwnd: HWND, action: &str, details: serde_json::Value) -> Result<()> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: reads only this fixture UI thread and fixed native button codes.
+    unsafe {
+        GetGUIThreadInfo(GetCurrentThreadId(), &mut info)?;
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"fixture_desktop","action":action,"hwnd":hwnd.0 as usize,
+                "focus":info.hwndFocus.0 as usize,"foreground":GetForegroundWindow().0 as usize,
+                "capture":info.hwndCapture.0 as usize,"left_down":GetAsyncKeyState(1)<0,
+                "menu_owner":info.hwndMenuOwner.0 as usize,"menu_mode":info.flags.contains(GUI_INMENUMODE),
+                "right_down":GetAsyncKeyState(2)<0,"details":details})
+        );
+    }
+    Ok(())
+}
+
+fn screen_rect(hwnd: HWND, rect: RECT) -> Result<[i32; 4]> {
+    let mut start = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let mut end = POINT {
+        x: rect.right,
+        y: rect.bottom,
+    };
+    // SAFETY: both points and the fixture-owned control remain live during queries.
+    unsafe {
+        ensure!(
+            ClientToScreen(hwnd, &mut start).as_bool(),
+            "locate fixture control start"
+        );
+        ensure!(
+            ClientToScreen(hwnd, &mut end).as_bool(),
+            "locate fixture control end"
+        );
+    }
+    Ok([start.x, start.y, end.x, end.y])
+}
+
+fn hidden_menu(root: HWND) -> Result<()> {
+    struct Probe {
+        owner: HWND,
+        root: HWND,
+        menu: HMENU,
+        keep_owner: bool,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let owned = STATES.with_borrow(|states| {
+                states
+                    .get(&(self.owner.0 as usize))
+                    .is_some_and(|state| state.hidden_menu_for == Some(self.root.0 as usize))
+            });
+            // SAFETY: this exact recorded helper and menu were created below.
+            // Owner shutdown may already have destroyed the helper.
+            unsafe {
+                if owned && !self.keep_owner {
+                    let _ = DestroyWindow(self.owner);
+                }
+                let _ = DestroyMenu(self.menu);
+            }
+        }
+    }
+    // SAFETY: the menu and hidden owner exist only on this fixture UI thread.
+    // Foreground permission is attempted normally, with its real result logged.
+    unsafe {
+        ensure!(
+            STATES.with_borrow(|states| !states
+                .values()
+                .any(|state| state.hidden_menu_for == Some(root.0 as usize))),
+            "hidden menu probe already exists"
+        );
+        let menu = CreatePopupMenu()?;
+        let owner = match CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("AnyRemoteHostFixture"),
+            w!("AnyRemote hidden menu owner"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            Some(root),
+            None,
+            None,
+            None,
+        ) {
+            Ok(owner) => owner,
+            Err(error) => {
+                let _ = DestroyMenu(menu);
+                return Err(error.into());
+            }
+        };
+        STATES.with_borrow_mut(|states| {
+            states.insert(
+                owner.0 as usize,
+                State {
+                    hidden_menu_for: Some(root.0 as usize),
+                    menu: Some(menu.0 as usize),
+                    ..Default::default()
+                },
+            );
+        });
+        let mut probe = Probe {
+            owner,
+            root,
+            menu,
+            keep_owner: false,
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            TOGGLE,
+            w!("Close menu without opening a window"),
+        )?;
+        let mut point = POINT { x: 34, y: 150 };
+        ensure!(
+            ClientToScreen(root, &mut point).as_bool(),
+            "locate hidden-owner menu"
+        );
+        let granted = SetForegroundWindow(owner).as_bool();
+        desktop_receipt(
+            root,
+            "hidden_menu_open",
+            serde_json::json!({"owner":owner.0 as usize,"foreground_granted":granted}),
+        )?;
+        let selected = TrackPopupMenuEx(
+            menu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
+            point.x,
+            point.y,
+            owner,
+            None,
+        )
+        .0;
+        let live = STATES.with_borrow(|states| {
+            states
+                .get(&(root.0 as usize))
+                .is_some_and(|state| !state.closing)
+                && states.contains_key(&(owner.0 as usize))
+        });
+        if live && !STOPPING.get() {
+            STATES.with_borrow_mut(|states| {
+                if let Some(state) = states.get_mut(&(owner.0 as usize)) {
+                    state.menu = None;
+                    state.hidden_menu_result = Some(selected);
+                }
+            });
+            desktop_receipt(
+                owner,
+                "hidden_menu_returned",
+                serde_json::json!({"selected":selected,"root":root.0 as usize,"visible":IsWindowVisible(owner).as_bool()}),
+            )?;
+            // Keep the hidden foreground owner alive after the native menu
+            // has ended. Its real Esc/Enter UP performs deferred recovery.
+            probe.keep_owner = true;
+        }
+    }
+    Ok(())
+}
+
 fn action(hwnd: HWND, command: usize) -> Result<()> {
     if STOPPING.get() {
         return Ok(());
     }
     match command {
+        HIDDEN_MENU => hidden_menu(hwnd)?,
+        HIDDEN_MENU_CLOSE => {
+            let pending = STATES.with_borrow(|states| {
+                let state = states.get(&(hwnd.0 as usize))?;
+                Some((state.hidden_menu_for?, state.hidden_menu_result?))
+            });
+            if let Some((root, selected)) = pending {
+                // SAFETY: this exact retained helper and root belong to this
+                // fixture thread. Recovery follows its native terminating UP.
+                unsafe {
+                    DestroyWindow(hwnd)?;
+                    let live = STATES.with_borrow(|states| {
+                        states.get(&root).is_some_and(|state| !state.closing)
+                    });
+                    if live && !STOPPING.get() {
+                        let root = HWND(root as _);
+                        let _ = SetForegroundWindow(root);
+                        let _ = SetFocus(Some(root));
+                        desktop_receipt(
+                            root,
+                            "hidden_menu_closed",
+                            serde_json::json!({"selected":selected}),
+                        )?;
+                    }
+                }
+            }
+        }
+        HIDDEN_CAPTURE => {
+            ensure!(
+                STATES.with_borrow(|states| states
+                    .get(&(hwnd.0 as usize))
+                    .is_some_and(|state| state.capture_probe.is_none())),
+                "hidden capture probe already exists"
+            );
+            let mut origin = POINT { x: 0, y: 0 };
+            // SAFETY: a hidden owned top-level models an application's capture
+            // helper. It shares the foreground fixture thread, never activates,
+            // and is destroyed on actual UP, cancellation or owner shutdown.
+            unsafe {
+                ensure!(
+                    ClientToScreen(hwnd, &mut origin).as_bool(),
+                    "locate hidden capture helper"
+                );
+                let hidden = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("AnyRemoteHostFixture"),
+                    w!("AnyRemote hidden capture helper"),
+                    WS_POPUP,
+                    origin.x,
+                    origin.y,
+                    200,
+                    110,
+                    Some(hwnd),
+                    None,
+                    None,
+                    None,
+                )?;
+                STATES.with_borrow_mut(|states| {
+                    states
+                        .get_mut(&(hwnd.0 as usize))
+                        .expect("live fixture")
+                        .capture_probe = Some(hidden.0 as usize);
+                    states.insert(
+                        hidden.0 as usize,
+                        State {
+                            hidden_for: Some(hwnd.0 as usize),
+                            ..Default::default()
+                        },
+                    );
+                });
+                SetCapture(hidden);
+                desktop_receipt(
+                    hwnd,
+                    "hidden_capture_ready",
+                    serde_json::json!({"helper":hidden.0 as usize,"visible":IsWindowVisible(hidden).as_bool(),"minimized":IsIconic(hidden).as_bool()}),
+                )?;
+            }
+        }
+        CLEAR_FOCUS => {
+            // SAFETY: only this fixture thread's own focus changes. No window
+            // is activated and no input is injected by this test action.
+            unsafe {
+                let _ = SetFocus(None);
+            }
+            desktop_receipt(hwnd, "focus_cleared", serde_json::json!({}))?;
+        }
+        COMBO => {
+            ensure!(
+                STATES.with_borrow(|states| states
+                    .get(&(hwnd.0 as usize))
+                    .is_some_and(|state| state.combo.is_none())),
+                "fixture combo already exists"
+            );
+            // SAFETY: standard child control belongs to this fixture; its client
+            // y=122 placement leaves the black/white probe region unchanged.
+            unsafe {
+                let combo = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("COMBOBOX"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                    34,
+                    122,
+                    230,
+                    100,
+                    Some(hwnd),
+                    Some(HMENU(COMBO_ID as _)),
+                    None,
+                    None,
+                )?;
+                STATES.with_borrow_mut(|states| {
+                    states
+                        .get_mut(&(hwnd.0 as usize))
+                        .expect("live fixture")
+                        .combo = Some(combo.0 as usize)
+                });
+                for label in [
+                    w!("Keep current pixels"),
+                    w!("Toggle black / white"),
+                    w!("Keep current pixels again"),
+                ] {
+                    ensure!(
+                        SendMessageW(
+                            combo,
+                            CB_ADDSTRING,
+                            None,
+                            Some(LPARAM(label.as_ptr() as isize))
+                        )
+                        .0 >= 0,
+                        "populate fixture combo"
+                    );
+                }
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
+                let mut info = COMBOBOXINFO {
+                    cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                    ..Default::default()
+                };
+                GetComboBoxInfo(combo, &mut info)?;
+                for control in [combo, info.hwndList] {
+                    ensure!(
+                        SetWindowSubclass(control, Some(combo_procedure), 1, hwnd.0 as usize)
+                            .as_bool(),
+                        "observe fixture dropdown UP"
+                    );
+                }
+                desktop_receipt(
+                    hwnd,
+                    "combo_created",
+                    serde_json::json!({"combo":combo.0 as usize,"arrow":screen_rect(combo, info.rcButton)?}),
+                )?;
+            }
+        }
+        MENU_READY => {
+            let menu = STATES.with_borrow(|states| {
+                states
+                    .get(&(hwnd.0 as usize))
+                    .and_then(|state| state.menu.map(|menu| (menu, state.hidden_menu_for)))
+            });
+            if let Some((menu, root)) = menu {
+                let mut item = RECT::default();
+                // SAFETY: the menu remains alive inside its native nested loop.
+                let visible = unsafe {
+                    GetMenuItemRect(Some(hwnd), HMENU(menu as _), 0, &mut item)?;
+                    IsWindowVisible(hwnd).as_bool()
+                };
+                desktop_receipt(
+                    hwnd,
+                    if root.is_some() {
+                        "hidden_menu_ready"
+                    } else {
+                        "menu_ready"
+                    },
+                    serde_json::json!({"item":[item.left,item.top,item.right,item.bottom],"root":root,"visible":visible}),
+                )?;
+            }
+        }
+        COMBO_READY => {
+            let combo = STATES
+                .with_borrow(|states| states.get(&(hwnd.0 as usize)).and_then(|state| state.combo))
+                .context("fixture combo missing")?;
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            let mut item = RECT::default();
+            // SAFETY: the native combo owns this list; its item rectangle is
+            // returned to a live local buffer by a synchronous standard message.
+            unsafe {
+                GetComboBoxInfo(HWND(combo as _), &mut info)?;
+                ensure!(
+                    SendMessageW(
+                        info.hwndList,
+                        LB_GETITEMRECT,
+                        Some(WPARAM(1)),
+                        Some(LPARAM((&mut item as *mut RECT) as isize))
+                    )
+                    .0 != -1,
+                    "locate fixture combo item"
+                );
+            }
+            desktop_receipt(
+                hwnd,
+                "combo_ready",
+                serde_json::json!({"combo":combo,"list":info.hwndList.0 as usize,"item":screen_rect(info.hwndList,item)?}),
+            )?;
+        }
+        COMBO_CLOSE => {
+            let combo = STATES.with_borrow_mut(|states| {
+                states
+                    .get_mut(&(hwnd.0 as usize))
+                    .and_then(|state| state.combo.take())
+            });
+            if let Some(combo) = combo {
+                // SAFETY: deferred destruction touches only the fixture-owned child.
+                unsafe {
+                    DestroyWindow(HWND(combo as _))?;
+                    let _ = SetFocus(Some(hwnd));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                desktop_receipt(hwnd, "combo_closed", serde_json::json!({}))?;
+            }
+        }
         NEW_WINDOW => {
             create_window(None, true)?;
         }
@@ -520,6 +1050,12 @@ fn action(hwnd: HWND, command: usize) -> Result<()> {
                 AppendMenuW(menu.0, MF_STRING, TOGGLE, w!("&Toggle black / white"))?;
                 AppendMenuW(menu.0, MF_STRING, MODAL, w!("Open &modal dialog"))?;
                 AppendMenuW(menu.0, MF_STRING, NEW_WINDOW, w!("&New independent window"))?;
+                STATES.with_borrow_mut(|states| {
+                    states
+                        .get_mut(&(hwnd.0 as usize))
+                        .expect("live fixture")
+                        .menu = Some(menu.0.0 as usize)
+                });
                 let mut point = POINT { x: 34, y: 150 };
                 ensure!(
                     ClientToScreen(hwnd, &mut point).as_bool(),
@@ -538,6 +1074,11 @@ fn action(hwnd: HWND, command: usize) -> Result<()> {
                     None,
                 )
                 .0 as usize;
+                STATES.with_borrow_mut(|states| {
+                    if let Some(state) = states.get_mut(&(hwnd.0 as usize)) {
+                        state.menu = None;
+                    }
+                });
                 eprintln!(
                     "{}",
                     serde_json::json!({"event":"fixture_family","action":"menu_selected","hwnd":hwnd.0 as usize,"command":selected})

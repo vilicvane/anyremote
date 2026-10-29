@@ -1,6 +1,6 @@
 //! Bounded video framing with lossless alpha compression. No native GPU API.
 
-use crate::protocol::Geometry;
+use crate::protocol::{Geometry, ViewTarget};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -60,20 +60,121 @@ pub fn validate_surfaces(surfaces: &[SurfaceMapping], origin: [i32; 2]) -> Resul
     Ok(())
 }
 
+/// The geometry and input scope belonging to exactly one captured picture.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub enum ViewMapping {
+    Window {
+        window_id: u64,
+        geometry: Geometry,
+        surfaces: Vec<SurfaceMapping>,
+    },
+    Desktop {
+        display_id: u64,
+        revision: u64,
+        bounds: [i32; 4],
+        dpi: u32,
+    },
+}
+
+impl ViewMapping {
+    pub fn origin(&self) -> [i32; 2] {
+        match self {
+            Self::Window { geometry, .. } => geometry.capture_origin,
+            Self::Desktop { bounds, .. } => [bounds[0], bounds[1]],
+        }
+    }
+
+    pub fn matches_target(&self, target: ViewTarget) -> bool {
+        match (self, target) {
+            (Self::Window { window_id: a, .. }, ViewTarget::Window { window_id: b, .. }) => *a == b,
+            (Self::Desktop { display_id: a, .. }, ViewTarget::Desktop { display_id: b }) => *a == b,
+            _ => false,
+        }
+    }
+
+    pub fn layout_revision(&self) -> u64 {
+        match self {
+            Self::Window { geometry, .. } => geometry.layout_revision,
+            Self::Desktop { revision, .. } => *revision,
+        }
+    }
+
+    pub fn window(&self) -> Option<(u64, &Geometry, &[SurfaceMapping])> {
+        match self {
+            Self::Window {
+                window_id,
+                geometry,
+                surfaces,
+            } => Some((*window_id, geometry, surfaces)),
+            Self::Desktop { .. } => None,
+        }
+    }
+
+    pub fn surfaces(&self) -> &[SurfaceMapping] {
+        match self {
+            Self::Window { surfaces, .. } => surfaces,
+            Self::Desktop { .. } => &[],
+        }
+    }
+
+    pub fn validate(&self, size: [u32; 2]) -> Result<()> {
+        ensure!(
+            size.iter().all(|n| *n > 0 && *n <= 16384),
+            "invalid mapping extent"
+        );
+        match self {
+            Self::Window {
+                window_id,
+                geometry,
+                surfaces,
+            } => {
+                ensure!(*window_id != 0, "zero root window identity");
+                for rectangle in [geometry.window, geometry.client] {
+                    ensure!(
+                        rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1],
+                        "empty or inverted video geometry"
+                    );
+                }
+                validate_surfaces(surfaces, geometry.capture_origin)?;
+                ensure!(
+                    surfaces
+                        .iter()
+                        .any(|surface| surface.window_id == *window_id),
+                    "composed picture is missing its root window"
+                );
+            }
+            Self::Desktop {
+                display_id,
+                revision,
+                bounds,
+                dpi,
+            } => {
+                ensure!(
+                    *display_id != 0 && *revision != 0 && *dpi != 0,
+                    "invalid display identity or revision"
+                );
+                ensure!(
+                    (0..2).all(|axis| i64::from(bounds[axis + 2]) - i64::from(bounds[axis])
+                        == i64::from(size[axis])),
+                    "display bounds differ from captured extent"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Metadata that must travel with exactly one video picture.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct VideoHeader {
     /// Window mapping incarnation owned by the current connection.
     pub attachment: u64,
-    /// Stable host window lifetime, never a raw HWND.
-    pub window_id: u64,
     /// Host-owned geometry binding used to validate pointer coordinates.
     pub mapping_id: u64,
-    /// Snapshot associated with these pixels; clients cannot create control tokens from it.
-    pub geometry: Geometry,
-    /// Exact composition and input routing associated with these pixels.
-    pub surfaces: Vec<SurfaceMapping>,
+    /// Exact source, composition and input routing associated with these pixels.
+    pub mapping: ViewMapping,
     /// Logical video stream identity.
     pub stream_id: u64,
     /// Encoder incarnation, incremented on resize or recreation.
@@ -113,7 +214,6 @@ impl VideoHeader {
         ensure!(
             [
                 self.attachment,
-                self.window_id,
                 self.mapping_id,
                 self.stream_id,
                 self.generation,
@@ -145,19 +245,7 @@ impl VideoHeader {
                     .is_some(),
             "invalid video timing"
         );
-        for rectangle in [self.geometry.window, self.geometry.client] {
-            ensure!(
-                rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1],
-                "empty or inverted video geometry"
-            );
-        }
-        validate_surfaces(&self.surfaces, self.geometry.capture_origin)?;
-        ensure!(
-            self.surfaces
-                .iter()
-                .any(|surface| surface.window_id == self.window_id),
-            "composed picture is missing its root window"
-        );
+        self.mapping.validate(self.size)?;
         Ok(())
     }
 }

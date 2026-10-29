@@ -70,6 +70,7 @@ impl Runtime {
             Command::ListLaunchers
             | Command::ListApps
             | Command::ListWindows
+            | Command::ListDisplays
             | Command::Status
             | Command::Detach { .. } => {}
             _ if !self.authority.allowed() => {

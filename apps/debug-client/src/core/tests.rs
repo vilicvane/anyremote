@@ -23,8 +23,10 @@ pub(super) fn active() -> ClientCore {
     core.attachment = Some(Attachment {
         id: 10,
         connection_id: 1,
-        app_id: 1,
-        window_id: 20,
+        target: ViewTarget::Window {
+            app_id: 1,
+            window_id: 20,
+        },
     });
     core.windows.push(window(true, 1));
     core
@@ -235,7 +237,10 @@ fn late_detached_for_old_attachment_does_not_cancel_new_selection() {
     )
     .unwrap();
     assert_eq!(core.attachment.as_ref().unwrap().id, 10);
-    assert_eq!(core.switching.desired().unwrap().window, Some(40));
+    assert_eq!(
+        core.switching.desired().unwrap().target,
+        Some(SelectionTarget::Window(40))
+    );
 }
 
 #[test]
@@ -261,10 +266,12 @@ fn first_idr_before_attached_survives_clear_effect_before_presentation() {
             attachment: Attachment {
                 id: 10,
                 connection_id: 1,
-                app_id: 1,
-                window_id: 20,
+                target: ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 20,
+                },
             },
-            window: window(true, 1),
+            view: ViewInfo::Window(window(true, 1)),
         },
         Instant::now(),
     )
@@ -665,7 +672,7 @@ fn repeated_cleanup_tightens_floor_and_old_ack_cannot_resume_the_sender() {
     assert!(!core.input.synchronized());
     assert!(core.take_effects().is_empty());
     let mut background = header(9, 1);
-    background.surfaces[0].foreground = false;
+    crate::test_support::surfaces(&mut background)[0].foreground = false;
     core.resume_input(Some(&background), Instant::now())
         .unwrap();
     assert!(core.take_effects().is_empty());

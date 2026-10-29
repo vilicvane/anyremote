@@ -52,18 +52,7 @@ async fn pair(credentials: &Credentials) -> anyhow::Result<(Server, Link, Link)>
 fn frame() -> VideoFrame {
     VideoFrame {
         header: VideoHeader {
-            attachment: 1,
-            window_id: 2,
-            mapping_id: 3,
-            geometry: Geometry {
-                position_revision: 1,
-                layout_revision: 1,
-                input_revision: 1,
-                window: [0, 0, 64, 64],
-                client: [0, 0, 64, 64],
-                capture_origin: [0, 0],
-            },
-            surfaces: vec![anyremote_session::media::SurfaceMapping {
+            mapping: anyremote_session::media::ViewMapping::Window {
                 window_id: 2,
                 geometry: Geometry {
                     position_revision: 1,
@@ -73,10 +62,24 @@ fn frame() -> VideoFrame {
                     client: [0, 0, 64, 64],
                     capture_origin: [0, 0],
                 },
-                enabled: true,
-                foreground: true,
-                capture_timestamp_100ns: 1,
-            }],
+                surfaces: vec![anyremote_session::media::SurfaceMapping {
+                    window_id: 2,
+                    geometry: Geometry {
+                        position_revision: 1,
+                        layout_revision: 1,
+                        input_revision: 1,
+                        window: [0, 0, 64, 64],
+                        client: [0, 0, 64, 64],
+                        capture_origin: [0, 0],
+                    },
+                    enabled: true,
+                    foreground: true,
+                    capture_timestamp_100ns: 1,
+                }],
+            },
+            attachment: 1,
+            mapping_id: 3,
+
             stream_id: 1,
             generation: 1,
             sequence: 1,

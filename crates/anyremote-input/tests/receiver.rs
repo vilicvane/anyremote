@@ -86,12 +86,103 @@ fn event(epoch: u64, vk: u16, down: bool) -> KeyboardEvent {
     }
 }
 
-fn reset(receiver: &mut KeyboardReceiver<Backend>, sequence: u64, epoch: u64) {
+fn reset<B: KeyboardBackend<Error = &'static str>>(
+    receiver: &mut KeyboardReceiver<B>,
+    sequence: u64,
+    epoch: u64,
+) {
     let state = receiver
         .apply(sequence, &[KeyboardEvent::KeyboardReset { epoch }])
         .unwrap();
     assert!(state.synchronized);
     assert!(state.pressed.is_empty());
+}
+
+/// A desktop grant permits owned UPs after the DOWN changes the foreground.
+struct DesktopBackend(Backend);
+
+impl KeyboardBackend for DesktopBackend {
+    type Error = &'static str;
+
+    fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Self::Error> {
+        self.0.ensure_target(owned)
+    }
+
+    fn ensure_owned_up(&self, _owned: &[KeyIdentity]) -> Result<(), Self::Error> {
+        self.ensure_release()
+    }
+
+    fn ensure_release(&self) -> Result<(), Self::Error> {
+        self.0.ensure_release()
+    }
+
+    fn key_code(&self, key: KeyIdentity) -> Result<u16, Self::Error> {
+        self.0.key_code(key)
+    }
+
+    fn is_down(&self, code: u16) -> Result<bool, Self::Error> {
+        self.0.is_down(code)
+    }
+
+    fn insert(&mut self, key: KeyIdentity, down: bool, count: u16) -> Result<u16, Self::Error> {
+        self.0.insert(key, down, count)
+    }
+}
+
+#[test]
+fn desktop_owned_up_survives_target_change_but_cannot_admit_a_new_down() {
+    let (_, native) = receiver();
+    let mut receiver = KeyboardReceiver::new(DesktopBackend(Backend(native.clone())));
+    reset(&mut receiver, 1, 1);
+    native.borrow_mut().invalidate_after = Some(1);
+    receiver.apply(2, &[event(1, 0x41, true)]).unwrap();
+    assert!(!native.borrow().target);
+
+    let state = receiver.apply(3, &[event(1, 0x41, false)]).unwrap();
+    assert!(state.synchronized);
+    assert!(state.pressed.is_empty());
+    let error = receiver.apply(4, &[event(1, 0x42, true)]).unwrap_err();
+    assert_eq!(error.cause, ReceiveFailure::Backend("target changed"));
+    assert_eq!(
+        native.borrow().calls,
+        [(key(0x41), true, 1), (key(0x41), false, 1)]
+    );
+    assert!(!receiver.state().synchronized);
+}
+
+#[test]
+fn desktop_owned_up_retains_ownership_when_original_context_is_unavailable() {
+    let (_, native) = receiver();
+    let mut receiver = KeyboardReceiver::new(DesktopBackend(Backend(native.clone())));
+    reset(&mut receiver, 1, 1);
+    receiver.apply(2, &[event(1, 0x41, true)]).unwrap();
+    native.borrow_mut().releases = false;
+    let error = receiver.apply(3, &[event(1, 0x41, false)]).unwrap_err();
+    assert_eq!(error.cause, ReceiveFailure::Backend("desktop unavailable"));
+    assert_eq!(
+        error.cleanup,
+        Some(ReceiveFailure::Backend("desktop unavailable"))
+    );
+    assert_eq!(receiver.state().pressed, [key(0x41)]);
+    assert!(!receiver.state().synchronized);
+    assert_eq!(native.borrow().calls, [(key(0x41), true, 1)]);
+
+    native.borrow_mut().releases = true;
+    receiver.release_all().unwrap();
+    assert!(receiver.state().pressed.is_empty());
+}
+
+#[test]
+fn default_owned_up_still_requires_the_fixed_target() {
+    let (mut receiver, native) = receiver();
+    reset(&mut receiver, 1, 1);
+    receiver.apply(2, &[event(1, 0x41, true)]).unwrap();
+    native.borrow_mut().target = false;
+    let error = receiver.apply(3, &[event(1, 0x41, false)]).unwrap_err();
+    assert_eq!(error.cause, ReceiveFailure::Backend("target changed"));
+    assert!(error.cleanup.is_none());
+    assert!(receiver.state().pressed.is_empty());
+    assert!(!receiver.state().synchronized);
 }
 
 #[test]

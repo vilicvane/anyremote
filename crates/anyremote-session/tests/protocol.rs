@@ -8,6 +8,41 @@ fn request() -> RequestId {
     RequestId::new(19).unwrap()
 }
 
+#[test]
+fn display_catalog_and_attachment_keep_window_and_desktop_namespaces_distinct() {
+    use anyremote_session::{Attachment, DisplayInfo, ViewInfo, ViewTarget};
+    let display = DisplayInfo {
+        display_id: 8,
+        name: "Fixture display".into(),
+        revision: 1,
+        bounds: [-100, 0, 0, 100],
+        dpi: 96,
+        primary: false,
+    };
+    let mut attached = ServerEvent::Attached {
+        request_id: request(),
+        attachment: Attachment {
+            id: 1,
+            connection_id: 2,
+            target: ViewTarget::Desktop { display_id: 8 },
+        },
+        view: ViewInfo::Desktop(display.clone()),
+    };
+    attached.validate().unwrap();
+    let ServerEvent::Attached { view, .. } = &mut attached else {
+        unreachable!()
+    };
+    *view = ViewInfo::Window(window(true));
+    assert!(attached.validate().is_err());
+    assert!(
+        ServerEvent::DisplaysChanged {
+            displays: vec![display.clone(), display]
+        }
+        .validate()
+        .is_err()
+    );
+}
+
 fn failure(code: ErrorCode) -> Failure {
     Failure {
         code,

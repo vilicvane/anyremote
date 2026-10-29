@@ -42,7 +42,7 @@ impl Args {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid flag"))?;
             ensure!(flag.starts_with("--"), "unexpected argument");
-            let value = if flag == "--software" {
+            let value = if matches!(flag.as_str(), "--software" | "--desktop") {
                 "true".into()
             } else {
                 all.next().context("flag requires a value")?
@@ -295,6 +295,7 @@ fn start(mut args: Args) -> Result<()> {
     let listen = args.string("--listen")?;
     let _: std::net::SocketAddr = listen.parse()?;
     let software = args.0.remove("--software").is_some();
+    let desktop = args.0.remove("--desktop").is_some();
     let text_service = args.0.remove("--text-service").map(PathBuf::from);
     args.finish()?;
     if let Some(path) = &text_service {
@@ -433,6 +434,9 @@ fn start(mut args: Args) -> Result<()> {
         ];
         if software {
             launch.args.push("--software".into());
+        }
+        if desktop {
+            launch.args.push("--desktop".into());
         }
         if let Some(path) = text_service {
             // TIP registration names this exact installed path; never copy or install it here.

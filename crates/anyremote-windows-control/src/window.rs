@@ -203,6 +203,7 @@ pub(crate) struct Shared {
     pub(crate) changed: Condvar,
     changed_event: OwnedHandle,
     pub(crate) desktop: Arc<Desktop>,
+    pub(crate) input_desktop: crate::desktop::Desktop,
     property: Vec<u16>,
     registration: Mutex<()>,
 }
@@ -258,6 +259,7 @@ pub struct WindowTracker {
 impl WindowTracker {
     /// Open the calling thread's desktop and start a dedicated WinEvent message thread.
     pub fn new() -> Result<Self, Error> {
+        let input_desktop = crate::desktop::Desktop::observe()?;
         // SAFETY: The current thread ID is live and GetThreadDesktop returns a borrowed handle.
         let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
             .map_err(|e| Error::native("read calling thread desktop", e))?;
@@ -300,6 +302,7 @@ impl WindowTracker {
                     .map_err(|error| Error::native("create window change event", error))?,
             ),
             desktop,
+            input_desktop,
             property,
             registration: Mutex::new(()),
         });
@@ -329,7 +332,11 @@ impl WindowTracker {
         crate::discovery::discover(self, &self.shared, &mut retained)
     }
 
-    fn track_shared(shared: &Arc<Shared>, hwnd: HWND) -> Result<TrackedWindow, Error> {
+    pub(crate) fn input_registry(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    pub(crate) fn track_shared(shared: &Arc<Shared>, hwnd: HWND) -> Result<TrackedWindow, Error> {
         let _registration = shared
             .registration
             .lock()

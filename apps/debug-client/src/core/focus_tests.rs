@@ -79,8 +79,7 @@ fn explicit_stdio_focus_recovers_once_after_cleanup_and_fresh_presented_mapping(
             attachment: 10,
             mapping_id: 4,
             size: old.size,
-            geometry: old.geometry.clone(),
-            surfaces: old.surfaces.clone(),
+            mapping: old.mapping.clone(),
         },
         now,
     )
@@ -103,7 +102,7 @@ fn explicit_stdio_focus_recovers_once_after_cleanup_and_fresh_presented_mapping(
         assert!(take_input(&mut core).is_empty());
     }
     let mut background = header(5, 3);
-    background.surfaces[0].foreground = false;
+    crate::test_support::surfaces(&mut background)[0].foreground = false;
     core.resume_input(Some(&background), now).unwrap();
     assert!(take_input(&mut core).is_empty());
     core.resume_input(Some(&header(6, 3)), now).unwrap();

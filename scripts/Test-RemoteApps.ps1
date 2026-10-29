@@ -7,6 +7,8 @@ param(
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [string]$LauncherId = 'fixture',
     [switch]$AppFixture,
+    [switch]$Desktop,
+    [switch]$LocalFixtureEvidence,
     [switch]$ReturnLocal
 )
 
@@ -18,6 +20,11 @@ $executable = Join-Path $BinaryDirectory 'anyremote-debug-client.exe'
 if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw 'Missing anyremote-debug-client.exe.' }
 if (-not (Test-Path -LiteralPath $IdentityFile -PathType Leaf)) { throw 'IdentityFile must exist.' }
 if ([string]::IsNullOrWhiteSpace($LauncherId)) { throw 'LauncherId is required.' }
+if ($Desktop -and -not $AppFixture) { throw '-Desktop requires the dedicated -AppFixture, never an arbitrary APP.' }
+if ($LocalFixtureEvidence -and (-not $AppFixture -or -not $Desktop -or $env:COMPUTERNAME -cne 'ANYREMOTE-LAB' -or
+    -not [Net.IPAddress]::IsLoopback([Net.IPEndPoint]::Parse($Endpoint).Address))) {
+    throw '-LocalFixtureEvidence requires the dedicated desktop APP fixture on the ANYREMOTE-LAB loopback endpoint.'
+}
 if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'EvidenceDirectory must be new.' }
 $null = New-Item -ItemType Directory -Path $EvidenceDirectory
 
@@ -28,9 +35,11 @@ if (-not ('RemoteAppsProcess' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 public sealed class RemoteAppsProcess : IDisposable {
     public sealed class Line { public string Stream; public string Text; public long Timestamp; }
@@ -105,6 +114,44 @@ public sealed class RemoteAppsProcess : IDisposable {
         Process.Dispose(); Lines.Dispose();
     }
 }
+public sealed class RemoteFixtureReceipts : IDisposable {
+    readonly StreamReader reader;
+    readonly FileSystemWatcher watcher;
+    readonly AutoResetEvent changed = new AutoResetEvent(false);
+    readonly Queue<string> lines = new Queue<string>();
+    string pending = "";
+    long consumed;
+    Exception failure;
+    public RemoteFixtureReceipts(string path) {
+        watcher = new FileSystemWatcher(Path.GetDirectoryName(path), Path.GetFileName(path));
+        watcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size;
+        watcher.Changed += (_, e) => Signal();
+        watcher.Error += (_, e) => { failure = e.GetException(); Signal(); };
+        watcher.EnableRaisingEvents = true;
+        reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false, true));
+    }
+    void Signal() { try { changed.Set(); } catch (ObjectDisposedException) {} }
+    void Pump() {
+        if (failure != null) throw new IOException("Fixture evidence watcher failed", failure);
+        string added = reader.ReadToEnd();
+        consumed += added.Length;
+        if (consumed > 32L * 1024 * 1024) throw new IOException("Fixture evidence exceeds 32 MiB");
+        pending += added;
+        int end;
+        while ((end = pending.IndexOf('\n')) >= 0) {
+            if (end > 65536 || lines.Count >= 32768) throw new IOException("Fixture receipt bound exceeded");
+            lines.Enqueue(pending.Substring(0, end).TrimEnd('\r'));
+            pending = pending.Substring(end + 1);
+        }
+        if (pending.Length > 65536) throw new IOException("Fixture receipt line exceeds bound");
+    }
+    public string Read(int milliseconds) {
+        Pump();
+        if (lines.Count == 0 && milliseconds > 0) { changed.WaitOne(milliseconds); Pump(); }
+        return lines.Count == 0 ? null : lines.Dequeue();
+    }
+    public void Dispose() { watcher.EnableRaisingEvents = false; watcher.Dispose(); reader.Dispose(); changed.Dispose(); }
+}
 '@
 }
 
@@ -118,12 +165,15 @@ $script:ownedAppExited = $false
 $script:connected = $false
 $script:returnRequested = $false
 $script:lastPresentation = $null
+$script:fixtureReceipts = $null
+$script:fixtureProcess = $null
+$script:fixtureObserved = [Collections.Generic.List[object]]::new()
 $result = [ordered]@{
     passed = $false; endpoint = $Endpoint; launcher_id = $LauncherId; checks = $checks
     app_fixture = [bool]$AppFixture
     app = $null; windows = @(); client_pid = $null; return_local_requested = [bool]$ReturnLocal
     video_samples = $videoSamples; return_denial_source = $null
-    error = $null; cleanup_error = $null; remote_app_cleanup = 'not_started'
+    error = $null; error_stack = $null; cleanup_error = $null; remote_app_cleanup = 'not_started'
 }
 
 function Read-Client([int]$WaitMilliseconds) {
@@ -185,6 +235,67 @@ function Check([string]$Description) {
     Write-Output $Description
 }
 
+function Open-FixtureReceipts {
+    $process = Get-Process -Id $script:ownedApp.process_id -ErrorAction Stop
+    $null = $process.Handle # Retain the actual process, not only its reusable PID.
+    $expected = [IO.Path]::GetFullPath((Join-Path $BinaryDirectory 'anyremote-windows-host.exe'))
+    if ($process.Path -ine $expected -or $process.HasExited) { throw 'Local fixture executable identity differs.' }
+    $started = $process.StartTime.ToUniversalTime()
+    $directories = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter "anyremote-app-fixture-$($process.Id)-*" | Where-Object {
+        $_.Name -match '^anyremote-app-fixture-\d+-(\d+)$' -and
+        [DateTimeOffset]::FromUnixTimeMilliseconds([long]([decimal]$Matches[1] / 1000000)).UtcDateTime -ge $started.AddMilliseconds(-1) -and
+        [DateTimeOffset]::FromUnixTimeMilliseconds([long]([decimal]$Matches[1] / 1000000)).UtcDateTime -le $started.AddSeconds(10)
+    })
+    if ($directories.Count -ne 1 -or ($directories[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Current fixture evidence directory is missing or ambiguous.' }
+    $log = Get-Item -LiteralPath (Join-Path $directories[0].FullName 'host.stderr.log')
+    if ($log.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Fixture log must not be a reparse point.' }
+    $script:fixtureProcess = $process
+    $script:fixtureReceipts = [RemoteFixtureReceipts]::new($log.FullName)
+    $result.local_fixture = @{ process_id=$process.Id; created_100ns=$started.ToFileTimeUtc(); image=$expected; log=$log.FullName; receipts=@() }
+}
+
+function Read-Fixture([int]$WaitMilliseconds) {
+    if ($script:fixtureProcess.HasExited) { throw 'Owned fixture exited while waiting for native receipt.' }
+    $line = $script:fixtureReceipts.Read($WaitMilliseconds)
+    if ($null -eq $line) { return $false }
+    if ($script:fixtureObserved.Count -ge 32768) { throw 'Native fixture receipt capacity exceeded.' }
+    $value = $line | ConvertFrom-Json -AsHashtable -Depth 32
+    if ($value.event -eq 'fixture_family' -and $value.action -eq 'error') { throw "Fixture action failed: $($value.message)" }
+    $script:fixtureObserved.Add($value)
+    return $true
+}
+
+function Fixture-Mark {
+    while (Read-Fixture 0) {}
+    return $script:fixtureObserved.Count
+}
+
+function Wait-Fixture([scriptblock]$Predicate, [int]$After = 0) {
+    $deadline = [Diagnostics.Stopwatch]::GetTimestamp() + 10 * [Diagnostics.Stopwatch]::Frequency
+    $index = $After
+    while ($true) {
+        while ($index -lt $script:fixtureObserved.Count) {
+            $value = $script:fixtureObserved[$index++]
+            if (& $Predicate $value) {
+                $result.local_fixture.receipts += $value
+                return $value
+            }
+        }
+        $remaining = [int][Math]::Ceiling(($deadline - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
+        if ($remaining -le 0) { throw "Timed out waiting for native fixture receipt: $Predicate" }
+        $null = Read-Fixture ([Math]::Min($remaining, 1000))
+    }
+}
+
+function Release-LocalShift {
+    # Switching releases remote ownership, but the local sender must still see
+    # the real physical UP. Until then it blocks fresh keys to prevent accidental
+    # shortcuts. This old UP must not be forwarded into the replacement view.
+    $id = Send-Client @{ cmd = 'key'; message = 257; virtual_key = 160; lparam = 3223977985 }
+    $event = Wait-Client { param($value) $value.id -eq $id -and $value.event -in @('reply', 'error', 'input_ignored') }
+    if ($event.event -ne 'input_ignored') { throw 'Old Shift UP was not consumed locally after the view switch.' }
+}
+
 function Read-Pixels([string]$Command, [object[]]$Points) {
     $id = Send-Client @{ cmd = $Command; points = $Points }
     $sample = Wait-Client { param($event) $event.id -eq $id -and $event.event -in @('sample', 'error') }
@@ -193,7 +304,7 @@ function Read-Pixels([string]$Command, [object[]]$Points) {
 }
 
 function Source-Capture($Header, [ulong]$WindowId) {
-    $surface = @($Header.surfaces | Where-Object window_id -EQ $WindowId)
+    $surface = @($Header.mapping.Window.surfaces | Where-Object window_id -EQ $WindowId)
     if ($surface.Count -ne 1 -or $surface[0].capture_timestamp_100ns -le 0) {
         throw 'Frame has no source-window capture timestamp.'
     }
@@ -216,7 +327,7 @@ function Focus-Fixture([ulong]$Attachment, [ulong]$WindowId, [object[]]$Points) 
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
         do {
             $sample = Current-Pixels $Attachment $Points
-            $surface = @($sample.header.surfaces | Where-Object window_id -EQ $WindowId)
+            $surface = @($sample.header.mapping.Window.surfaces | Where-Object window_id -EQ $WindowId)
             $fresh = $surface.Count -eq 1 -and $surface[0].enabled -and
                 $surface[0].geometry.input_revision -ge $activation.window.geometry.input_revision
             if ($fresh) { break }
@@ -250,7 +361,7 @@ function Assert-FixtureToggle([ulong]$Attachment, [ulong]$WindowId, [object[]]$P
         $pixel = $presented.points[0].bgra
         $matches = if ($White) { $pixel[0] -gt 235 -and $pixel[1] -gt 235 -and $pixel[2] -gt 235 } else { $pixel[0] -lt 20 -and $pixel[1] -lt 20 -and $pixel[2] -lt 20 }
         if ($matches -and $presented.source -eq 'presented' -and $presented.header.attachment -eq $Attachment -and
-            $presented.header.window_id -eq $WindowId -and $presented.capture_timestamp_100ns -gt 0 -and
+            $presented.header.mapping.Window.window_id -eq $WindowId -and $presented.capture_timestamp_100ns -gt 0 -and
             (Source-Capture $presented.header $WindowId) -gt $AfterCapture) {
             return @{ white = $White; decoded = $decoded; presented = $presented }
         }
@@ -262,13 +373,13 @@ function Assert-PresentedWindow($Window, [string]$Stage) {
     $mark = $script:observed.Count
     $attached = Reply @{ cmd = 'attach'; window_id = $Window.window_id } 'Attached'
     $attachment = $attached.attachment.id
-    if ($attached.attachment.window_id -ne $Window.window_id -or $attached.attachment.app_id -ne $script:ownedApp.app_id) {
+    if ($attached.attachment.target.Window.window_id -ne $Window.window_id -or $attached.attachment.target.Window.app_id -ne $script:ownedApp.app_id) {
         throw 'Video attachment selected another APP or window lifetime.'
     }
     $frame = Wait-Client { param($event)
-        $event.event -eq 'frame' -and $event.presented -and $event.attachment -eq $attachment -and $event.window_id -eq $Window.window_id
+        $event.event -eq 'frame' -and $event.presented -and $event.attachment -eq $attachment -and $event.mapping.Window.window_id -eq $Window.window_id
     } $mark 30
-    $surface = @($frame.surfaces | Where-Object window_id -EQ $Window.window_id)
+    $surface = @($frame.mapping.Window.surfaces | Where-Object window_id -EQ $Window.window_id)
     if ($surface.Count -ne 1 -or $frame.timing.capture_timestamp_100ns -le 0) { throw 'Presented frame has no matching native capture metadata.' }
     $geometry = $surface[0].geometry
     if ($AppFixture) {
@@ -288,7 +399,7 @@ function Assert-PresentedWindow($Window, [string]$Stage) {
     $decoded = Read-Pixels 'sample' $points
     $presented = Read-Pixels 'sample-presented' $points
     foreach ($sample in @($decoded, $presented)) {
-        if ($sample.header.window_id -ne $Window.window_id -or $sample.header.attachment -ne $attachment -or
+        if ($sample.header.mapping.Window.window_id -ne $Window.window_id -or $sample.header.attachment -ne $attachment -or
             $sample.header.capture_timestamp_100ns -le 0 -or $sample.points.Count -ne $points.Count) {
             throw 'Pixel sample belongs to another attachment or lacks source capture evidence.'
         }
@@ -330,6 +441,294 @@ function Assert-PresentedWindow($Window, [string]$Stage) {
     $script:lastPresentation = @{ attachment = $attachment; capture_timestamp_100ns = $capture }
     $detached = Reply @{ cmd = 'detach' } 'Detached'
     if ($detached.attachment -ne $attachment -or $detached.cleanup -ne 'Complete') { throw 'Video detach did not confirm cleanup for the sampled attachment.' }
+}
+
+function Wait-DesktopReady([ulong]$Attachment, [ulong]$AfterMapping) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $id = Send-Client @{ cmd = 'state' }
+        $state = Wait-Client { param($event) $event.event -eq 'state' -and $event.id -eq $id }
+        if ($state.attachment.id -eq $Attachment -and $state.synchronized -and -not $state.arming -and
+            $state.frame.attachment -eq $Attachment -and $state.frame.mapping_id -gt $AfterMapping) { return $state }
+        $mark = $script:observed.Count
+        $null = Reply @{ cmd = 'keyframe' } 'KeyframeRequested'
+        $null = Wait-Client { param($event) $event.event -eq 'frame' -and $event.presented -and $event.attachment -eq $Attachment } $mark 10
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Desktop input did not arm after reset and a newer presented image.'
+}
+
+function Tap-DesktopKey([int]$VirtualKey) {
+    $down = Reply @{ cmd = 'key'; message = 256; virtual_key = $VirtualKey; lparam = 1 } 'InputResult'
+    $up = Reply @{ cmd = 'key'; message = 257; virtual_key = $VirtualKey; lparam = 3221225473 } 'InputResult'
+    if ($down.state.keyboard.pressed.Count -ne 1 -or $up.state.keyboard.pressed.Count -ne 0) { throw 'Desktop fixture key ownership did not complete.' }
+}
+
+function Click-DesktopPoint([object[]]$Point) {
+    $down = Reply @{ cmd = 'button'; point = $Point; button = 'left'; down = $true } 'InputResult'
+    $up = Reply @{ cmd = 'button'; point = $Point; button = 'left'; down = $false } 'InputResult'
+    if ($down.state.buttons.Count -ne 1 -or $up.state.buttons.Count -ne 0) { throw 'Desktop pointer ownership did not complete.' }
+}
+
+function Desktop-RectanglePoint([object[]]$Rectangle, $Display) {
+    if ($Rectangle.Count -ne 4 -or $Rectangle[2] -le $Rectangle[0] -or $Rectangle[3] -le $Rectangle[1]) { throw 'Native fixture control has invalid geometry.' }
+    $x = [int][Math]::Floor(($Rectangle[0] + $Rectangle[2]) / 2) - [int]$Display.bounds[0]
+    $y = [int][Math]::Floor(($Rectangle[1] + $Rectangle[3]) / 2) - [int]$Display.bounds[1]
+    $point = @($x, $y)
+    if ($point[0] -lt 0 -or $point[1] -lt 0 -or $point[0] -ge ($Display.bounds[2] - $Display.bounds[0]) -or $point[1] -ge ($Display.bounds[3] - $Display.bounds[1])) {
+        throw 'Native fixture control is outside the selected monitor.'
+    }
+    return ,$point
+}
+
+function Park-DesktopProbe([ulong]$Attachment, $Display, [object[]]$Points, [object[]]$ClientBounds, [ulong]$Root = 0) {
+    # Monitor capture includes the real cursor. Keep its hotspot away from the
+    # pixel probe after activation/control clicks, inside this fixture client.
+    if ($Points.Count -ne 1 -or $Points[0].Count -ne 2 -or $ClientBounds.Count -ne 4) { throw 'Cursor exclusion requires one fixture pixel probe and native client bounds.' }
+    $away = @(([int]$Points[0][0] + 40), [int]$Points[0][1])
+    $screenX = [int]$away[0] + [int]$Display.bounds[0]
+    $screenY = [int]$away[1] + [int]$Display.bounds[1]
+    if ($LocalFixtureEvidence) {
+        if ($Root -eq 0) { throw 'Cursor exclusion requires the bound native fixture window.' }
+        $mark = Fixture-Mark
+        $lastMove = $script:fixtureObserved | Where-Object { $_.event -eq 'fixture_input' -and $_.hwnd -eq $Root -and $_.message -eq 512 } | Select-Object -Last 1
+        # The fixture suppresses duplicate native move positions. Choose a
+        # distinct safe point so this receipt proves the new pointer command.
+        if ($null -ne $lastMove -and $lastMove.point[0] -eq ($screenX - [int]$ClientBounds[0]) -and $lastMove.point[1] -eq ($screenY - [int]$ClientBounds[1])) {
+            $away[0] += 4
+            $screenX += 4
+        }
+    }
+    if ($screenX -lt $ClientBounds[0] -or $screenX -ge $ClientBounds[2] -or $screenY -lt $ClientBounds[1] -or $screenY -ge $ClientBounds[3] -or
+        $screenX -lt $Display.bounds[0] -or $screenX -ge $Display.bounds[2] -or $screenY -lt $Display.bounds[1] -or $screenY -ge $Display.bounds[3]) {
+        throw 'Cursor exclusion point lies outside the selected fixture client or monitor.'
+    }
+    $nativePoint = @(($screenX - [int]$ClientBounds[0]), ($screenY - [int]$ClientBounds[1]))
+    $ack = Reply @{ cmd='pointer'; point=$away } 'InputResult'
+    if ($ack.attachment -ne $Attachment -or $ack.state.buttons.Count -ne 0) { throw 'Cursor exclusion did not acknowledge the intended desktop attachment with no held buttons.' }
+    $moved = $null
+    if ($LocalFixtureEvidence) {
+        $moved = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $Root -and $e.message -eq 512 -and $e.point[0] -eq $nativePoint[0] -and $e.point[1] -eq $nativePoint[1] } $mark
+    }
+    return @{ point=$away; native_point=$nativePoint; acknowledgement=$ack; native=$moved }
+}
+
+function Assert-DesktopColor([ulong]$Attachment, $Display, [object[]]$Points, [bool]$White, [long]$AfterCapture) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $decoded = Current-Pixels $Attachment $Points
+        if ($decoded.header.capture_timestamp_100ns -le $AfterCapture) { continue }
+        $presented = Read-Pixels 'sample-presented' $Points
+        $matches = $true
+        foreach ($sample in @($decoded, $presented)) {
+            $pixel = $sample.points[0].bgra
+            $color = if ($White) { $pixel[0] -gt 235 -and $pixel[1] -gt 235 -and $pixel[2] -gt 235 } else { $pixel[0] -lt 20 -and $pixel[1] -lt 20 -and $pixel[2] -lt 20 }
+            $matches = $matches -and $color -and $sample.header.attachment -eq $Attachment -and
+                $sample.header.mapping.Desktop.display_id -eq $Display.display_id -and $sample.header.capture_timestamp_100ns -gt $AfterCapture
+        }
+        if ($matches -and $presented.source -eq 'presented' -and $presented.capture_timestamp_100ns -gt 0) {
+            return @{ white=$White; decoded=$decoded; presented=$presented }
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Desktop action did not produce new expected decoded and independently presented pixels.'
+}
+
+function Assert-DesktopControls([ulong]$Attachment, $Display, [object[]]$Points, [ulong]$Root, [object[]]$ClientBounds) {
+    $evidence = [ordered]@{}
+    $result.desktop_controls = $evidence
+    $mark = Fixture-Mark
+    Tap-DesktopKey 119 # F8 opens the native menu after its UP.
+    $menu = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'menu_ready' -and $e.hwnd -eq $Root } $mark
+    if ($menu.capture -eq 0 -or $menu.left_down -or $menu.right_down) { throw 'Menu test did not reach native capture with no physical button held.' }
+    $before = Current-Pixels $Attachment $Points
+    Click-DesktopPoint (Desktop-RectanglePoint $menu.details.item $Display)
+    $selected = Wait-Fixture { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'menu_selected' -and $e.hwnd -eq $Root } $mark
+    if ($selected.command -ne 4) { throw 'Desktop click did not select the native menu Toggle item.' }
+    $evidence.menu_cursor = Park-DesktopProbe $Attachment $Display $Points $ClientBounds $Root
+    $evidence.menu = Assert-DesktopColor $Attachment $Display $Points $true $before.header.capture_timestamp_100ns
+    Tap-DesktopKey 135
+    $evidence.menu_restored = Assert-DesktopColor $Attachment $Display $Points $false $evidence.menu.presented.header.capture_timestamp_100ns
+
+    $mark = Fixture-Mark
+    Tap-DesktopKey 117 # F6 clears only this fixture thread's focus after UP.
+    $cleared = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'focus_cleared' -and $e.hwnd -eq $Root } $mark
+    if ($cleared.focus -ne 0 -or $cleared.foreground -ne $Root) { throw 'Fixture did not establish the focused-foreground eligibility failure.' }
+    $before = Current-Pixels $Attachment $Points
+    $reset = Reply @{ cmd = 'inputreset' } 'InputResult'
+    if (-not $reset.state.keyboard.synchronized -or $reset.state.keyboard.pressed.Count -ne 0 -or $reset.state.buttons.Count -ne 0) { throw 'Desktop reset without native focus did not succeed cleanly.' }
+    $null = Wait-DesktopReady $Attachment $before.header.mapping_id
+    $mark = Fixture-Mark
+    Click-DesktopPoint $Points[0]
+    $focused = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'pointer_focus' -and $e.hwnd -eq $Root } $mark
+    if ($focused.focus -ne $Root -or $focused.foreground -ne $Root) { throw 'Actual desktop pointer click did not restore native fixture focus.' }
+    $evidence.focus_cursor = Park-DesktopProbe $Attachment $Display $Points $ClientBounds $Root
+    Tap-DesktopKey 135
+    $evidence.focus = Assert-DesktopColor $Attachment $Display $Points $true $before.header.capture_timestamp_100ns
+    Tap-DesktopKey 135
+    $evidence.focus_restored = Assert-DesktopColor $Attachment $Display $Points $false $evidence.focus.presented.header.capture_timestamp_100ns
+
+    $mark = Fixture-Mark
+    Tap-DesktopKey 118 # F7 creates a standard combo; only the real arrow click opens it.
+    $created = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'combo_created' -and $e.hwnd -eq $Root } $mark
+    Click-DesktopPoint (Desktop-RectanglePoint $created.details.arrow $Display)
+    $opened = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'combo_ready' -and $e.hwnd -eq $Root } $mark
+    if ($opened.capture -eq 0 -or $opened.left_down -or $opened.right_down) { throw 'Combo test did not retain native capture after its opening UP.' }
+    $before = Current-Pixels $Attachment $Points
+    Click-DesktopPoint (Desktop-RectanglePoint $opened.details.item $Display)
+    $selected = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'combo_selected' -and $e.hwnd -eq $Root } $mark
+    if ($selected.details.selected -ne 1) { throw 'Desktop click selected the wrong native combo item.' }
+    $null = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'combo_closed' -and $e.hwnd -eq $Root } $mark
+    $evidence.combo_cursor = Park-DesktopProbe $Attachment $Display $Points $ClientBounds $Root
+    $evidence.combo = Assert-DesktopColor $Attachment $Display $Points $true $before.header.capture_timestamp_100ns
+    Tap-DesktopKey 135
+    $evidence.combo_restored = Assert-DesktopColor $Attachment $Display $Points $false $evidence.combo.presented.header.capture_timestamp_100ns
+
+    $mark = Fixture-Mark
+    Tap-DesktopKey 116 # F5 gives native capture to a hidden fixture-owned helper.
+    $hidden = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'hidden_capture_ready' -and $e.hwnd -eq $Root } $mark
+    $helper = [ulong]$hidden.details.helper
+    if ($helper -eq 0 -or $hidden.capture -ne $helper -or $hidden.details.visible -or $hidden.details.minimized -or
+        $hidden.focus -ne $Root -or $hidden.foreground -ne $Root -or $hidden.left_down -or $hidden.right_down) {
+        throw 'Hidden capture test did not establish the exact native helper while retaining fixture foreground and no held buttons.'
+    }
+    $probePoint = @(([int]$Points[0][0] + 3), [int]$Points[0][1])
+    $null = Reply @{ cmd='pointer'; point=$probePoint } 'InputResult'
+    $null = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $helper -and $e.message -eq 512 } $mark
+    Click-DesktopPoint $probePoint
+    $null = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $helper -and $e.message -eq 513 } $mark
+    $null = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $helper -and $e.message -eq 514 } $mark
+    $null = Wait-Fixture { param($e) $e.event -eq 'fixture_family' -and $e.hwnd -eq $helper -and $e.action -eq 'destroyed' -and $e.kind -eq 'hidden_capture' } $mark
+    $evidence.hidden_capture = @{ helper=$helper; point=$probePoint; native=$hidden }
+
+    $evidence.hidden_menu = [ordered]@{}
+    foreach ($ending in @(@{ name='escape'; key=27; selected=0 }, @{ name='enter'; key=13; selected=4 })) {
+        $mark = Fixture-Mark
+        Tap-DesktopKey 115 # F4 opens a real native menu with a hidden fixture-owned owner.
+        $menu = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'hidden_menu_ready' -and $e.details.root -eq $Root } $mark
+        if ($menu.details.visible -or -not $menu.menu_mode -or $menu.menu_owner -ne $menu.hwnd -or
+            $menu.foreground -ne $menu.hwnd -or $menu.capture -eq 0 -or $menu.left_down -or $menu.right_down) {
+            throw 'Native hidden-menu premise was not established; do not claim hidden-owner keyboard coverage.'
+        }
+        if ($ending.name -eq 'enter') { Tap-DesktopKey 40 } # Highlight its sole no-window item with Down.
+        $down = Reply @{ cmd='key'; message=256; virtual_key=$ending.key; lparam=1 } 'InputResult'
+        if ($down.attachment -ne $Attachment -or -not $down.state.keyboard.synchronized -or $down.state.keyboard.pressed.Count -ne 1) {
+            throw 'Hidden-menu ending key DOWN did not retain synchronized ownership.'
+        }
+        $returned = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'hidden_menu_returned' -and $e.hwnd -eq $menu.hwnd } $mark
+        if ($returned.details.selected -ne $ending.selected -or $returned.details.visible -or $returned.menu_mode -or $returned.capture -ne 0 -or $returned.foreground -ne $menu.hwnd) {
+            throw 'Native menu did not end on DOWN while leaving its hidden owner foreground for the separate UP.'
+        }
+        $up = Reply @{ cmd='key'; message=257; virtual_key=$ending.key; lparam=3221225473 } 'InputResult'
+        if ($up.attachment -ne $Attachment -or -not $up.state.keyboard.synchronized -or $up.state.keyboard.pressed.Count -ne 0) {
+            throw 'Hidden-menu ending key UP lost synchronization after the native menu ended.'
+        }
+        $nativeUp = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'hidden_menu_key_up' -and $e.hwnd -eq $menu.hwnd -and $e.details.key -eq $ending.key } $mark
+        if ($nativeUp.foreground -ne $menu.hwnd -or $nativeUp.menu_mode -or $nativeUp.capture -ne 0) {
+            throw 'Fixture restored focus before the actual native menu-ending UP.'
+        }
+        $null = Wait-Fixture { param($e) $e.event -eq 'fixture_family' -and $e.hwnd -eq $menu.hwnd -and $e.action -eq 'destroyed' -and $e.kind -eq 'hidden_menu' } $mark
+        $closed = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'hidden_menu_closed' -and $e.hwnd -eq $Root } $mark
+        if ($closed.details.selected -ne $ending.selected -or $closed.menu_mode -or $closed.capture -ne 0 -or $closed.focus -ne $Root -or $closed.foreground -ne $Root) { throw 'Native menu-ending UP did not complete deferred fixture recovery.' }
+        $evidence.hidden_menu[$ending.name] = @{ native=$menu; returned=$returned; down=$down; up=$up; native_up=$nativeUp; closed=$closed }
+    }
+    Check 'Native menu/combo selection, hidden capture routing and hidden-owner Esc/Enter UP synchronization pass; reset without native focus succeeds and a real click restores F24 delivery and pixels.'
+}
+
+function Assert-DesktopSwitch($Window) {
+    $nativeRoot = [ulong]0
+    if ($LocalFixtureEvidence) {
+        if ($Window.title -notmatch '^AnyRemote source (\d+)$') { throw 'Selected APP window is not a named native fixture source.' }
+        $ordinal = [int]$Matches[1]
+        $native = Wait-Fixture { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'created' -and $e.kind -eq 'top_level' -and $e.ordinal -eq $ordinal }
+        $nativeRoot = [ulong]$native.hwnd
+        $nativeSwitchMark = Fixture-Mark
+    }
+    $displays = @((Reply @{ cmd = 'list-displays' } 'Displays').displays)
+    $display = $displays | Where-Object primary | Select-Object -First 1
+    if (-not $display) { throw 'No desktop display is authorized; start this test host with --desktop.' }
+    $appView = Reply @{ cmd = 'attach'; window_id = $Window.window_id } 'Attached'
+    $appId = [ulong]$appView.attachment.id
+    $appFrame = Wait-Client { param($event) $event.event -eq 'frame' -and $event.presented -and $event.attachment -eq $appId }
+    $geometry = $appFrame.mapping.Window.geometry
+    $points = ,@([int]($geometry.client[0] - $geometry.capture_origin[0] + 100), [int]($geometry.client[1] - $geometry.capture_origin[1] + 75))
+    Focus-Fixture $appId $Window.window_id $points
+    $shift = Reply @{ cmd = 'key'; message = 256; virtual_key = 160; lparam = 2752513 } 'InputResult'
+    if ($shift.state.keyboard.pressed.Count -ne 1) { throw 'APP view did not own the test Shift key.' }
+    $mark = $script:observed.Count
+    $desktopView = Reply @{ cmd = 'desktop'; display_id = $display.display_id } 'Attached'
+    $desktopId = [ulong]$desktopView.attachment.id
+    if ($desktopId -eq $appId -or $desktopView.attachment.connection_id -ne $appView.attachment.connection_id -or
+        $desktopView.attachment.target.Desktop.display_id -ne $display.display_id) { throw 'Desktop switch changed connection or reused the APP attachment.' }
+    $frame = Wait-Client { param($event) $event.event -eq 'frame' -and $event.presented -and $event.attachment -eq $desktopId } $mark
+    if ($frame.mapping.Desktop.display_id -ne $display.display_id -or $frame.mapping.Desktop.revision -ne $display.revision -or
+        $frame.size[0] -ne ($display.bounds[2] - $display.bounds[0]) -or $frame.size[1] -ne ($display.bounds[3] - $display.bounds[1])) {
+        throw 'Presented desktop is not bound to the selected display topology.'
+    }
+    Release-LocalShift
+    $reset = Reply @{ cmd = 'inputreset' } 'InputResult'
+    if (-not $reset.state.keyboard.synchronized -or $reset.state.keyboard.pressed.Count -ne 0 -or $reset.state.buttons.Count -ne 0) {
+        throw 'Desktop input was granted before APP input was cleaned.'
+    }
+    # Reset acknowledgment does not arm desktop input until a newer matching
+    # image has actually been presented. Observe that gate rather than sleeping.
+    $null = Wait-DesktopReady $desktopId $frame.mapping_id
+    # The fixture's black/white area is client y=32..110; y=0 is its fixed
+    # colored status panel and intentionally never toggles on F24.
+    $desktopPoints = ,@([int]($geometry.client[0] - $display.bounds[0] + 100), [int]($geometry.client[1] - $display.bounds[1] + 75))
+    if ($desktopPoints[0][0] -lt 0 -or $desktopPoints[0][1] -lt 0 -or $desktopPoints[0][0] -ge $frame.size[0] -or $desktopPoints[0][1] -ge $frame.size[1]) {
+        throw 'Fixture is outside the selected test display.'
+    }
+    $result.desktop_cursor = Park-DesktopProbe $desktopId $display $desktopPoints $geometry.client $nativeRoot
+    $samples = [Collections.Generic.List[object]]::new()
+    foreach ($white in @($true, $false)) {
+        $null = Reply @{ cmd = 'key'; message = 256; virtual_key = 135; lparam = 1 } 'InputResult'
+        $null = Reply @{ cmd = 'key'; message = 257; virtual_key = 135; lparam = 3221225473 } 'InputResult'
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        $matches = $false
+        do {
+            $decoded = Current-Pixels $desktopId $desktopPoints
+            $pixel = $decoded.points[0].bgra
+            $matches = if ($white) { $pixel[0] -gt 235 -and $pixel[1] -gt 235 -and $pixel[2] -gt 235 } else { $pixel[0] -lt 20 -and $pixel[1] -lt 20 -and $pixel[2] -lt 20 }
+            if (-not $matches) { continue }
+            $presented = Read-Pixels 'sample-presented' $desktopPoints
+            $pixel = $presented.points[0].bgra
+            $matches = if ($white) { $pixel[0] -gt 235 -and $pixel[1] -gt 235 -and $pixel[2] -gt 235 } else { $pixel[0] -lt 20 -and $pixel[1] -lt 20 -and $pixel[2] -lt 20 }
+            $matches = $matches -and $presented.header.attachment -eq $desktopId -and $presented.header.mapping.Desktop.display_id -eq $display.display_id
+        } while (-not $matches -and [DateTime]::UtcNow -lt $deadline)
+        if (-not $matches) { throw 'Desktop F24 input did not change real decoded and presented fixture pixels.' }
+        $samples.Add(@{ white = $white; decoded = $decoded; presented = $presented })
+    }
+    if ($LocalFixtureEvidence) { Assert-DesktopControls $desktopId $display $desktopPoints $nativeRoot $geometry.client }
+    # A title-bar click exercises desktop nonclient routing, which APP view
+    # intentionally filters. Only this test-created fixture receives the click.
+    $title = @([int]($geometry.window[0] - $display.bounds[0] + 100), [int]($geometry.client[1] - $display.bounds[1] - 10))
+    $down = Reply @{ cmd = 'button'; point = $title; button = 'left'; down = $true } 'InputResult'
+    $up = Reply @{ cmd = 'button'; point = $title; button = 'left'; down = $false } 'InputResult'
+    if ($down.state.buttons.Count -ne 1 -or $up.state.buttons.Count -ne 0) { throw 'Desktop title-bar input did not establish and release button ownership.' }
+    if ($LocalFixtureEvidence) { $nativeReturnMark = Fixture-Mark }
+    $null = Reply @{ cmd = 'key'; message = 256; virtual_key = 160; lparam = 2752513 } 'InputResult'
+    $returned = Reply @{ cmd = 'attach'; window_id = $Window.window_id } 'Attached'
+    if ($returned.attachment.id -in @($appId, $desktopId) -or $returned.attachment.connection_id -ne $appView.attachment.connection_id -or
+        $returned.attachment.target.Window.window_id -ne $Window.window_id -or $returned.view.Window.process_id -ne $Window.process_id) {
+        throw 'Returning from desktop did not preserve the original APP and connection with a fresh view.'
+    }
+    Release-LocalShift
+    if ($LocalFixtureEvidence) {
+        # WM_KEYDOWN/UP reports generic VK_SHIFT; the scan code preserves left Shift.
+        $null = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $nativeRoot -and $e.message -eq 257 -and $e.wparam -eq 16 -and (([ulong]$e.lparam -shr 16) -band 0xff) -eq 0x2a } $nativeReturnMark
+        $shiftEvents = @($script:fixtureObserved | Select-Object -Skip $nativeSwitchMark | Where-Object { $_.event -eq 'fixture_input' -and $_.hwnd -eq $nativeRoot -and $_.wparam -eq 16 -and (([ulong]$_.lparam -shr 16) -band 0xff) -eq 0x2a })
+        $downs = @($shiftEvents | Where-Object message -EQ 256).Count
+        $ups = @($shiftEvents | Where-Object message -EQ 257).Count
+        if ($downs -ne 2 -or $ups -ne 2) { throw 'Both APP/desktop switches must have exact native Shift DOWN/UP receipt pairs.' }
+        $result.local_fixture.shift_ownership = @{ down=$downs; up=$ups; events=$shiftEvents }
+    }
+    $session = (Reply @{ cmd = 'windows-session' } 'WindowsSessionStatus').status
+    $app = @((Reply @{ cmd = 'apps' } 'Apps').apps | Where-Object app_id -EQ $script:ownedApp.app_id)
+    if ($session.session_identity -cne $initialSession.session_identity -or $session.generation -ne $initialSession.generation -or
+        $app.Count -ne 1 -or $app[0].process_id -ne $Window.process_id) { throw 'View switching changed the Windows logon or APP process lifetime.' }
+    $detached = Reply @{ cmd = 'detach' } 'Detached'
+    if ($detached.cleanup -ne 'Complete') { throw 'APP/desktop round trip left input cleanup pending.' }
+    $result.desktop = @{ display = $display; app_view = $appView; desktop_view = $desktopView; returned_view = $returned; pixels = $samples.ToArray() }
+    Check 'Same-connection APP to desktop to APP preserves the login and APP; held input is cleaned, whole-display pixels/F24 and nonclient button ownership pass.'
 }
 
 function Close-OwnedApp {
@@ -396,6 +795,7 @@ try {
         throw 'Fixture windows do not belong to the process launched for this APP.'
     }
     $result.windows = $windows
+    if ($LocalFixtureEvidence) { Open-FixtureReceipts }
     $apps = (Reply @{ cmd = 'apps' } 'Apps').apps
     $listed = @($apps | Where-Object app_id -EQ $appId)
     if ($listed.Count -ne 1 -or $listed[0].process_id -ne $script:ownedApp.process_id -or $listed[0].state -ne 'Running') {
@@ -405,6 +805,7 @@ try {
     $videoWindow = $windows | Sort-Object window_id | Select-Object -First 1
     Assert-PresentedWindow $videoWindow 'launched'
     Check 'New APP source pixels are decoded and independently captured from the viewer; source and presented timestamps, size and native geometry are recorded.'
+    if ($Desktop) { Assert-DesktopSwitch $videoWindow }
 
     $disconnectMark = $script:observed.Count
     $id = Send-Client @{ cmd = 'disconnect' }
@@ -465,6 +866,7 @@ try {
     $result.passed = $true
 } catch {
     $result.error = $_.Exception.Message
+    $result.error_stack = $_.ScriptStackTrace
 } finally {
     if ($null -ne $script:client) {
         if (-not $result.passed -and $null -ne $script:ownedApp -and -not $script:ownedAppExited) {
@@ -487,6 +889,11 @@ try {
         try { $script:client.Dispose() }
         catch { $result.cleanup_error = (@($result.cleanup_error, $_.Exception.Message) | Where-Object { $_ }) -join '; ' }
     }
+    if ($null -ne $script:fixtureReceipts) {
+        try { $script:fixtureReceipts.Dispose() }
+        catch { $result.cleanup_error = (@($result.cleanup_error, $_.Exception.Message) | Where-Object { $_ }) -join '; ' }
+    }
+    if ($null -ne $script:fixtureProcess) { $script:fixtureProcess.Dispose() }
     if ($result.cleanup_error) { $result.passed = $false }
     $result | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'result.json') -Encoding utf8
 }

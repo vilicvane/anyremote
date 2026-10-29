@@ -1,3 +1,4 @@
+use crate::attachment_switch::SelectionTarget;
 use anyhow::{Result, ensure};
 use anyremote_input::{Button, RawKey};
 use std::{
@@ -352,16 +353,16 @@ impl Viewer {
         SURFACE_EMPTY.set(false);
     }
 
-    pub fn set_windows(&self, windows: Vec<(u64, String)>) {
-        ui::set_windows(windows);
+    pub fn set_views(&self, windows: Vec<(SelectionTarget, String)>) {
+        ui::set_views(windows);
     }
 
-    pub fn selected_window(&self) -> Option<u64> {
-        ui::selected_window()
+    pub fn selected_view(&self) -> Option<SelectionTarget> {
+        ui::selected_view()
     }
 
-    pub fn select_window(&self, window_id: u64) {
-        ui::select_window(window_id);
+    pub fn select_view(&self, target: SelectionTarget) {
+        ui::select_view(target);
     }
 
     pub fn set_status(&self, status: &str) {

@@ -1,13 +1,17 @@
 //! Disposable process owning every WGC, compositor and codec resource.
 use crate::{
-    encoder_worker::EncoderWorker,
+    encoder_worker::{Completion, EncoderWorker},
     family::Member,
-    media_ipc::{self, Command, Event, SceneSpec, SurfaceSpec},
+    media_ipc::{self, Command, Event, SceneSource, SceneSpec, SurfaceSpec},
     media_stream::MediaStream,
+    monitor_media::{MonitorMedia, observe_capture_displays},
     native,
 };
 use anyhow::{Context, Result, ensure};
-use anyremote_session::{Geometry, WindowRole, media::VideoFrame};
+use anyremote_session::{
+    Geometry, ViewTarget, WindowRole,
+    media::{VideoFrame, ViewMapping},
+};
 use anyremote_windows_control::{TrackedWindow, WindowTracker};
 use anyremote_windows_graphics::{Device, DevicePolicy};
 use std::{
@@ -42,22 +46,64 @@ impl Output {
     }
 }
 
+enum WorkerStream {
+    Window(MediaStream),
+    Monitor(MonitorMedia),
+}
+
+impl WorkerStream {
+    fn sent(&mut self, delivered: bool) {
+        match self {
+            Self::Window(s) => s.sent(delivered),
+            Self::Monitor(s) => s.sent(delivered),
+        }
+    }
+    fn request_keyframe(&mut self) {
+        match self {
+            Self::Window(s) => s.request_keyframe(),
+            Self::Monitor(s) => s.request_keyframe(),
+        }
+    }
+    fn discard_completion(&mut self, completion: Completion) {
+        match self {
+            Self::Window(s) => s.discard_completion(completion),
+            Self::Monitor(s) => s.discard_completion(completion),
+        }
+    }
+    fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
+        match self {
+            Self::Window(s) => s.complete(completion),
+            Self::Monitor(s) => s.complete(completion),
+        }
+    }
+    fn poll(&mut self, encoder: &EncoderWorker) -> Result<()> {
+        match self {
+            Self::Window(s) => s.poll(encoder),
+            Self::Monitor(s) => s.poll(encoder),
+        }
+    }
+}
+
 struct Configured {
     spec: SceneSpec,
     targets: HashMap<u64, TrackedWindow>,
-    stream: Option<MediaStream>,
+    stream: Option<WorkerStream>,
     invalidated: bool,
 }
 impl Configured {
     fn members(&mut self, tracker: &WindowTracker) -> Result<Vec<Member>> {
-        let ids: HashSet<_> = self.spec.surfaces.iter().map(|s| s.window_id).collect();
+        let SceneSource::WindowFamily { surfaces } = &self.spec.source else {
+            anyhow::bail!("monitor scene has no window members")
+        };
+        let ViewTarget::Window { app_id, window_id } = self.spec.identity.target else {
+            anyhow::bail!("window scene target differs")
+        };
+        let ids: HashSet<_> = surfaces.iter().map(|s| s.window_id).collect();
         ensure!(
-            ids.len() == self.spec.surfaces.len()
-                && ids.contains(&self.spec.identity.window_id)
+            ids.len() == surfaces.len()
+                && ids.contains(&window_id)
                 && ids.len() <= 64
-                && self
-                    .spec
-                    .surfaces
+                && surfaces
                     .iter()
                     .filter(|s| s.visible && !s.minimized)
                     .count()
@@ -65,8 +111,7 @@ impl Configured {
             "invalid authorized capture identities"
         );
         self.targets.retain(|id, _| ids.contains(id));
-        self.spec
-            .surfaces
+        surfaces
             .iter()
             .enumerate()
             .map(|(index, spec)| {
@@ -85,7 +130,7 @@ impl Configured {
                 Ok(Member {
                     target,
                     snapshot,
-                    app_id: self.spec.identity.app_id,
+                    app_id,
                     parent: None,
                     role: WindowRole::Independent,
                     z_order: index as u32,
@@ -95,9 +140,10 @@ impl Configured {
     }
 
     fn remap(&self, frame: &mut VideoFrame) -> Result<()> {
-        let by_child: HashMap<_, _> = self
-            .spec
-            .surfaces
+        let SceneSource::WindowFamily { surfaces } = &self.spec.source else {
+            return Ok(());
+        };
+        let by_child: HashMap<_, _> = surfaces
             .iter()
             .map(|spec| {
                 let child = self
@@ -112,12 +158,18 @@ impl Configured {
 }
 
 fn remap_frame(frame: &mut VideoFrame, by_child: &HashMap<u64, &SurfaceSpec>) -> Result<()> {
-    let root = by_child
-        .get(&frame.header.window_id)
-        .context("unknown capture root")?;
-    frame.header.window_id = root.window_id;
-    parent_revisions(&mut frame.header.geometry, root);
-    for surface in &mut frame.header.surfaces {
+    let ViewMapping::Window {
+        window_id,
+        geometry,
+        surfaces,
+    } = &mut frame.header.mapping
+    else {
+        anyhow::bail!("window capture returned desktop mapping")
+    };
+    let root = by_child.get(window_id).context("unknown capture root")?;
+    *window_id = root.window_id;
+    parent_revisions(geometry, root);
+    for surface in surfaces {
         let spec = by_child
             .get(&surface.window_id)
             .context("unknown capture surface")?;
@@ -196,35 +248,70 @@ impl Worker {
     }
 
     fn apply(&mut self) -> Result<()> {
-        let members = self
-            .configured
-            .as_mut()
-            .context("missing scene")?
-            .members(&self.tracker)?;
         self.initialize_media()?;
-        let configured = self.configured.as_mut().expect("configured above");
-        if let Some(stream) = &mut configured.stream {
-            stream.observe(configured.spec.revision, &members)?;
-        } else {
-            let target = configured
-                .targets
-                .get(&configured.spec.identity.window_id)
-                .context("missing root")?;
-            let mut identity = configured.spec.identity.clone();
-            identity.window_id = target.id().value();
-            configured.stream = Some(MediaStream::new(
-                identity,
-                configured.spec.revision,
-                target,
-                &members,
-                self.device.as_ref().expect("initialized above").clone(),
-                (self.thread, WAKE),
-                self.diagnostics,
-            )?);
+        let configured = self.configured.as_mut().context("missing scene")?;
+        let device = self.device.as_ref().expect("initialized above").clone();
+        match configured.spec.source.clone() {
+            SceneSource::WindowFamily { .. } => {
+                let members = configured.members(&self.tracker)?;
+                if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
+                    stream.observe(configured.spec.revision, &members)?;
+                } else {
+                    let ViewTarget::Window { app_id, window_id } = configured.spec.identity.target
+                    else {
+                        anyhow::bail!("window capture target differs")
+                    };
+                    let target = configured.targets.get(&window_id).context("missing root")?;
+                    let mut identity = configured.spec.identity.clone();
+                    identity.target = ViewTarget::Window {
+                        app_id,
+                        window_id: target.id().value(),
+                    };
+                    configured.stream = Some(WorkerStream::Window(MediaStream::new(
+                        identity,
+                        configured.spec.revision,
+                        target,
+                        &members,
+                        device,
+                        (self.thread, WAKE),
+                        self.diagnostics,
+                    )?));
+                }
+            }
+            SceneSource::Monitor { spec } => {
+                ensure!(
+                    configured.spec.identity.target
+                        == (ViewTarget::Desktop {
+                            display_id: spec.display_id
+                        }),
+                    "monitor capture target differs"
+                );
+                if let Some(WorkerStream::Monitor(stream)) = &mut configured.stream {
+                    stream.observe(configured.spec.revision, &spec)?;
+                } else {
+                    let mut matched = Vec::new();
+                    for target in observe_capture_displays()? {
+                        if spec.matches_native(&target) {
+                            matched.push(target);
+                        }
+                    }
+                    if matched.len() != 1 {
+                        return Err(anyremote_windows_control::Error::StateChanged.into());
+                    }
+                    let target = matched.pop().expect("one monitor matched");
+                    configured.stream = Some(WorkerStream::Monitor(MonitorMedia::new(
+                        &configured.spec.identity,
+                        configured.spec.revision,
+                        &spec,
+                        target,
+                        device,
+                        (self.thread, WAKE),
+                    )?));
+                }
+            }
         }
         Ok(())
     }
-
     fn handle_scene_result(&mut self, result: Result<()>) -> Result<()> {
         match result {
             Err(error) if scene_invalidated(&error) => {
@@ -234,6 +321,9 @@ impl Worker {
                     .context("invalidation without a scene")?;
                 if !configured.invalidated {
                     configured.invalidated = true;
+                    if self.diagnostics {
+                        eprintln!("media source invalidated: {error:#}");
+                    }
                     self.output.event(Event::Invalidated {
                         attachment: configured.spec.identity.id,
                         revision: configured.spec.revision,
@@ -269,24 +359,31 @@ impl Worker {
             }
             return Ok(());
         }
-        let members = match configured.members(&self.tracker) {
-            Ok(members) => members,
-            Err(error) => {
-                if let (Some(stream), Some(completion)) = (&mut configured.stream, completion) {
-                    stream.discard_completion(completion);
-                }
-                return Err(error);
+        let observed = match &configured.spec.source {
+            SceneSource::WindowFamily { .. } => {
+                configured.members(&self.tracker).and_then(|members| {
+                    let Some(WorkerStream::Window(stream)) = &mut configured.stream else {
+                        anyhow::bail!("missing window media")
+                    };
+                    stream.observe(configured.spec.revision, &members)
+                })
+            }
+            SceneSource::Monitor { spec } => {
+                let Some(WorkerStream::Monitor(stream)) = &mut configured.stream else {
+                    anyhow::bail!("missing monitor media")
+                };
+                stream.observe(configured.spec.revision, spec)
             }
         };
-        let Some(stream) = &mut configured.stream else {
-            return Ok(());
-        };
-        if let Err(error) = stream.observe(configured.spec.revision, &members) {
-            if let Some(completion) = completion {
+        if let Err(error) = observed {
+            if let (Some(stream), Some(completion)) = (&mut configured.stream, completion) {
                 stream.discard_completion(completion);
             }
             return Err(error);
         }
+        let Some(stream) = &mut configured.stream else {
+            return Ok(());
+        };
         if let Some(completion) = completion
             && let Some((revision, mut frame)) = stream.complete(completion)?
         {
@@ -373,6 +470,10 @@ pub(crate) fn run(software: bool, diagnostics: bool) -> Result<()> {
 }
 
 fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
+    // Display lifetime authority stays in the parent. Native observations add
+    // no display notice HWND to this WGC thread, avoiding an extra synchronous
+    // broadcast recipient if capture close stalls. WGC's OS internals may still
+    // create their own helper windows; no blanket windowlessness is assumed.
     let (_apartment, _pixels, tracker, thread) = output.work(|| {
         let apartment = native::Apartment::new()?;
         let pixels = native::PhysicalPixels::new()?;
@@ -475,6 +576,17 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_races_retire_the_scene_instead_of_failing_the_worker() {
+        use anyremote_windows_control::Error;
+        for error in [Error::StateChanged, Error::StaleTarget] {
+            assert!(scene_invalidated(&error.into()));
+        }
+        // A broken packet/codec is a terminal worker error, not a request to
+        // silently retry a poisoned encoder or retain incomplete credit state.
+        assert!(!scene_invalidated(&anyhow::anyhow!("codec failed")));
+    }
 
     #[test]
     fn remapping_revisions_preserves_child_measured_physical_geometry() {

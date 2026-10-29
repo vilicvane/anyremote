@@ -10,7 +10,7 @@
 | `anyremote-input` | 原始键盘消息解析、发送/接收批次与 epoch、部分注入计数、键盘/鼠标所有权和失败释放保留 | 有序传输、连接身份、OS 注入、坐标映射、权限及 IME |
 | `anyremote-text` | UTF-16 上下文、组词与一次性提交模型、严格事务序号、类型化失败及正文脱敏诊断 | 网络授权、原生编辑、客户端输入法与候选界面 |
 | `anyremote-windows-text` | 强窗口身份下的异步 TSF 会话、上下文通知、组词与提交、显式撤销和清理结果 | TIP 安装、APP 授权、控制租约、协议与客户端输入法接入 |
-| `anyremote-windows-control` | 强窗口生命周期、事件观测与桌面发现事实、物理几何与版本、显式窗口 scope 内的串行键鼠控制、联合 reset 与失败清理保留 | APP 家族归属/授权策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
+| `anyremote-windows-control` | 强窗口/显示器生命周期、事件观测与桌面发现事实、物理几何与版本、显式窗口或显示器 scope 内的串行键鼠控制、联合 reset 与失败清理保留 | APP/桌面授权策略、连接路由、捕获帧绑定、响应失焦/断连、UAC 与 IME |
 | `anyremote-windows-session` | 登录强身份、事件驱动的 WTS 事实、显式连接/断开/锁定请求、保留进程强身份的目标用户启动 | 远端授权、RDS provider/IDD、APP 归属、凭据、恢复日志与本机锁态策略 |
 | `anyremote-windows-audio` | 进程树音频、默认/指定麦克风、系统语音处理、事件取消和设备变化通知 | 编码、播放、虚拟麦克风、同步、网络缓冲与用户授权 |
 | `anyremote-windows-webauthn` | 类型化创建/认证请求、原样 clientData、原生认证器选择、取消、原始结果字节 | 可信请求来源与 RP 策略、服务端签名验证、MS-RDPEWA、会话通道和产品代码签名 |
@@ -30,7 +30,13 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，主进程保留窗口强身份、APP 目录、输入与映射验证。这个边界处理已复现的 CaptureService 同步关闭死锁，保持同设备 GPU 图像协同；它属于应用层故障策略，不把进程管理或私有 IPC 加入公共捕获库。故障后不自动重建以免继续遗留服务端资源，具体期限、状态与验收见 [关闭死锁诊断](capture-service-deadlock.md)。
 
-应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理原生输入清理，`WindowStream` 管理多表面捕获绑定、私有 GPU 合成与视频发送，独立有界线程持有编码器。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
+应用内按状态所有者分模块：客户端的 `ClientCore` 管理协议与附着，`InputState` 管理输入握手，`VideoView` 管理实际呈现的图像及映射；host 的 `family::Catalog` 管理 APP 授权与窗口归属，`ActiveAttachment` 管理原生输入清理，`ViewResources::{Window,Desktop}` 各自持有匹配的输入与媒体资源，类型上不能组合错配。每个变体将 stream 放在最后，保证输入清理/隔离先于媒体退休；原 `ViewStream` 模块已移除。父进程的 `WindowStream` / `DesktopStream` 仅保留强身份和输入映射。媒体子进程的 `MediaStream` / `MonitorMedia` 拥有各自捕获与 GPU 图像，共用 `MediaDelivery` 的单帧发送背压和有界编码线程。它们目前保留为私有模块，不因代码拆分新增公共 crate。公共控制库仍是原生按键所有权的唯一来源，会话层只保存控制租约。
+
+公共 `DisplayTracker` 仍通过事件掌握显示生命周期；`observe_displays()` 只返回无生命周期 ID 的 `DisplayObservation`，不能创建输入目标。媒体子进程使用后者，不在 WGC 线程增加显示通知 HWND。子进程显示读取失败，以及捕获启动或帧读取失败后确认的拓扑改变，均退休 scene 并保留原始诊断；未变拓扑上的捕获失败及编码器/包错误仍属媒体故障。编码完成的观察错误保留类型并归还 credit。`KeyboardBackend::ensure_owned_up` 默认仍检查目标，只有 Windows 桌面控制覆写为原活动桌面的释放检查；APP 语义不变。
+
+类型化 `ViewTarget` / `ViewMapping` 区分窗口和显示器；切换先清理旧 attachment，再保留同连接、Windows 登录和 APP 实例建立新视图。host/协调器以 `--desktop`（启动脚本 `-Desktop`）单独授权完整普通权限桌面交互，包括运行对话框、任务栏与 launcher 列表外的 APP；launcher 限制仍只约束协议启动命令，普通 UIPI 边界不变。
+
+2026-10-29 已完成此切换检查点：`ANYREMOTE-LAB` console 软件回环的 `run-10` 通过八项桌面/原生输入检查，`regression-06` 以同一二进制通过全部 36 项回归；四轮实际 Claude Opus 5.5 Extra 英文审查后的最新静态复审无新阻断缺陷。原生探针另确认了 OLE message-only 捕获与安全取消缺口，当前输入可能保持隔离直到原始手势取消；它是下一独立阶段，先于 UAC。完整桌面授权不等于所有 APP 输入均已支持。协调器 `-Desktop` 接管、硬件、WAN 和拓扑变化全链路仍未验收；桌面 TSF、UAC/安全桌面、高完整性输入、并行视图和显示配置仍待实现。证据与失败记录见 [桌面往返验证记录](remote-debug.md#桌面往返验证记录2026-10-29)。
 
 ## 公共 API 约定
 
@@ -62,12 +68,14 @@ WGC 捕获对象的创建线程还必须处理 Windows 消息。VM 对照中，�
 
 需要协调的状态有三个不同层次：窗口 `WindowId` 防止句柄复用；位置/布局/输入版本判断当前几何是否可用；连接内部的键盘 epoch 与批次号管理远端持键，鼠标也携带同一 epoch。它们不能互相替代。普通平移不改变布局版本，已投递的原生事件仍使旧输入几何失效；新 reset 会联合清理键盘和鼠标。输入控制器每个进程/桌面仅允许一个，失败 UP 保留，Drop 后未清理完的状态转入隔离记录并阻止接管。具体线程、事件交错和原生注入限制见包 README。
 
+`DisplayTracker` 在调用线程的消息循环中接收显示变化，并返回带 `DisplayId`、拓扑 revision、物理范围、DPI 和显示器事实的强身份；拓扑变化使旧身份和映射失效。零显示器是可恢复的空目录，原生观测或几何错误退休旧身份但允许后续恢复；仅身份或 revision 耗尽永久关闭 tracker。相关移除/恢复和错误恢复已有单元回归，拓扑变化的端到端链路仍待验收。`DesktopInputController` 复用现有接收器、按钮所有权和失败清理隔离，允许普通桌面的非客户区及前台 APP 切换，不引入第二套 SendInput 状态机，也不绕过 UIPI。输入释放不依赖旧映射仍有效。捕获子进程重新枚举原生显示器并核对事实，不能把两进程的 HMONITOR 或 tracker ID 当作共同身份。
+
 | 模块 | 后续适合的拆分 | 本批未直接打包的原因 |
 | --- | --- | --- |
 | 音频编码与呈现 | Opus 适配、音频播放，按时钟/缓冲状态划分 | D3D11 图像/转换和 H.264 已抽取；视频窗口、交换链与 APP/桌面合成仍在应用层 |
 | TSF 输入法后续 | 管理员 APP 的固定目标 broker 与客户端适配分别接入 | 普通权限远端已拆为 text 模型、Windows 适配和独立 TIP 部署；本机输入法及跨权限入口留待对应阶段 |
 | 会话与远程显示 | 会话控制库、WRDS provider 插件、IDD 驱动部署分别管理 | 会话库与应用层协调器已接入；驱动、签名和安装器不作为普通 rlib，仍有已记录的 RDP 接管限制 |
-| 更广泛的 APP/桌面归属 | 基于公开 discovery token 扩展应用层策略 | host 已支持显式 root/进程授权及配置启动的 Job APP；完整桌面与外部 broker 归属仍待实现，启动器策略不固定到基础包 |
+| 更广泛的 APP/桌面归属 | 基于公开 discovery token 扩展应用层策略 | host 已支持显式 root/进程授权及配置启动的 Job APP；显式单显示器桌面往返已通过 VM 软件回环验收，外部 broker 归属仍待实现，启动器策略不固定到基础包 |
 | QUIC | 复用 Quinn，应用层只抽象所需通道语义 | 预研同步适配器自带全局 runtime、固定 ALPN、证书名和每 APP 连接约定，不直接作为公共 API |
 | 文件/剪贴板与协议 | 消息模型、文件接收状态机和 Windows 剪贴板适配分开 | 预研代码含固定实验限额、同步应答和磁盘 staging 策略，需要结合正式数据通道设计 |
 

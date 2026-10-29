@@ -3,14 +3,14 @@
 // Linux builds these private state modules for tests without their Windows adapter.
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use crate::{
-    attachment_switch::{AttachmentSwitch, Plan, Selection, Step},
+    attachment_switch::{AttachmentSwitch, Plan, Selection, SelectionTarget, Step},
     input_state::{FocusRecovery, InputState},
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
-    AppInfo, Attachment, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome,
-    InputRequest, LauncherInfo, LeaseState, RequestId, ServerEvent, TextCommand, WindowInfo,
-    WindowsSessionInfo,
+    AppInfo, Attachment, CleanupResult, Command, ControlRequest, DisplayInfo, InputCommand,
+    InputOutcome, InputRequest, LauncherInfo, LeaseState, RequestId, ServerEvent, TextCommand,
+    ViewInfo, ViewTarget, WindowInfo, WindowsSessionInfo,
 };
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +34,7 @@ pub(crate) enum Effect {
     Disconnect(u64),
     ClearVideo { queue: bool },
     SelectWindow(u64),
+    SelectDisplay(u64),
     WindowsChanged,
     Log(Value),
 }
@@ -73,17 +74,19 @@ pub(crate) struct ClientCore {
     session: Option<u64>,
     pub attachment: Option<Attachment>,
     pub switching: AttachmentSwitch,
-    remembered: Option<u64>,
+    remembered: Option<SelectionTarget>,
     resume_after_cleanup: Option<ResumeAfterCleanup>,
     /// Highest control or presented mapping observed for the current attachment;
     /// this is only a recovery floor, never an input authorization snapshot.
     observed_mapping: u64,
+    presented_desktop: Option<anyremote_session::media::ViewMapping>,
     text_observation: Option<TextObservation>,
     lease: LeaseState,
     wire: u64,
     pending: HashMap<u64, Pending>,
     pub input: InputState,
     pub windows: Vec<WindowInfo>,
+    pub displays: Vec<DisplayInfo>,
     pub apps: Vec<AppInfo>,
     pub launchers: Vec<LauncherInfo>,
     authority: authority::Authority,
@@ -97,15 +100,17 @@ impl ClientCore {
             session: None,
             attachment: None,
             switching: AttachmentSwitch::default(),
-            remembered,
+            remembered: remembered.map(SelectionTarget::Window),
             resume_after_cleanup: None,
             observed_mapping: 0,
+            presented_desktop: None,
             text_observation: None,
             lease: LeaseState::Available,
             wire: 0,
             pending: HashMap::new(),
             input: InputState::default(),
             windows: Vec::new(),
+            displays: Vec::new(),
             apps: Vec::new(),
             launchers: Vec::new(),
             authority: authority::Authority::default(),
@@ -173,11 +178,20 @@ impl ClientCore {
             .context("no active attachment")
     }
     pub fn foreground(&self) -> bool {
+        if self.is_desktop() {
+            return true;
+        }
         self.windows.iter().any(|w| {
             w.foreground
-                && crate::window_catalog::root(&self.windows, w.window_id)
-                    .is_some_and(|root| Some(root) == self.attachment.as_ref().map(|a| a.window_id))
+                && crate::window_catalog::root(&self.windows, w.window_id).is_some_and(|root| {
+                    Some(root) == self.attachment.as_ref().and_then(|a| a.target.window_id())
+                })
         })
+    }
+    pub fn is_desktop(&self) -> bool {
+        self.attachment
+            .as_ref()
+            .is_some_and(|a| matches!(a.target, ViewTarget::Desktop { .. }))
     }
     fn next_id(&mut self, ids: Vec<u64>, epoch: Option<u64>, now: Instant) -> Result<RequestId> {
         ensure!(self.connected(), "not connected");
@@ -210,6 +224,7 @@ impl ClientCore {
         if matches!(
             command,
             Command::Attach { .. }
+                | Command::AttachDesktop { .. }
                 | Command::Activate { .. }
                 | Command::Resize { .. }
                 | Command::LaunchApp { .. }
@@ -289,9 +304,36 @@ impl ClientCore {
     pub fn reset_input(&mut self, id: u64, now: Instant) -> Result<()> {
         self.require_remote()?;
         self.attached()?;
+        ensure!(
+            !self.is_desktop(),
+            "desktop reset requires a presented mapping"
+        );
         let reset = self.invalidate()?;
         self.input.queue_reset(reset, id);
         self.flush_keys(now)
+    }
+
+    pub fn focus_desktop(
+        &mut self,
+        id: u64,
+        header: &anyremote_session::media::VideoHeader,
+        now: Instant,
+    ) -> Result<()> {
+        self.require_remote()?;
+        let attachment = self.attached()?;
+        let target = self.attachment.as_ref().expect("attachment checked").target;
+        ensure!(
+            matches!(target, ViewTarget::Desktop { .. })
+                && header.attachment == attachment
+                && header.mapping.matches_target(target),
+            "presented frame does not belong to this desktop attachment"
+        );
+        let reset = self.invalidate()?;
+        self.presented_desktop = Some(header.mapping.clone());
+        self.input.queue_view_reset(reset, header, id, now);
+        self.flush_keys(now)?;
+        self.control(0, Command::RequestKeyframe { attachment }, now)?;
+        Ok(())
     }
 
     /// Resume after proven cleanup and a fresh presented mapping. Membership
@@ -308,7 +350,23 @@ impl ClientCore {
                 .as_ref()
                 .is_some_and(|a| a.id == header.attachment)
         {
+            ensure!(
+                header
+                    .mapping
+                    .matches_target(self.attachment.as_ref().expect("attachment matched").target),
+                "presented mapping belongs to another view source"
+            );
             self.observed_mapping = self.observed_mapping.max(header.mapping_id);
+            if self.is_desktop() {
+                if self
+                    .presented_desktop
+                    .as_ref()
+                    .is_some_and(|old| old != &header.mapping)
+                {
+                    self.release(now)?;
+                }
+                self.presented_desktop = Some(header.mapping.clone());
+            }
         }
         let Some(resume) = self.resume_after_cleanup else {
             return Ok(());
@@ -332,10 +390,7 @@ impl ClientCore {
         };
         if header.mapping_id <= resume.mapping
             || !self.foreground()
-            || !header
-                .surfaces
-                .iter()
-                .any(|surface| surface.enabled && surface.foreground)
+            || !crate::input_gate::input_ready(&header.mapping)
             || matches!(resume.intent, ResumeIntent::Focus(focus) if !focus.matches(header, &self.windows))
         {
             return Ok(());
@@ -377,7 +432,11 @@ impl ClientCore {
             header.attachment == attachment,
             "displayed mapping belongs to another attachment"
         );
-        let target = crate::input_gate::hit_surface(point, header.size, &header.surfaces)
+        let (_, _, surfaces) = header
+            .mapping
+            .window()
+            .context("activation clicks require a window view")?;
+        let target = crate::input_gate::hit_surface(point, header.size, surfaces)
             .context("click has no captured native target")?;
         self.resume_after_cleanup = None;
         let (sequence, cancelled) =
@@ -408,6 +467,10 @@ impl ClientCore {
     pub fn activate(&mut self, id: u64, mapping: u64, now: Instant) -> Result<()> {
         self.require_remote()?;
         let attachment = self.attached()?;
+        ensure!(
+            !self.is_desktop(),
+            "desktop input uses a presented frame reset, not window activation"
+        );
         self.invalidate()?;
         let wire = self.control(id, Command::Activate { attachment }, now)?;
         self.input.activate(wire, attachment, mapping, now);
@@ -426,16 +489,32 @@ impl ClientCore {
             ),
             other => other,
         };
-        if let Some(old) = self.switching.select(Selection { id, window }) {
+        self.select_target(id, window.map(SelectionTarget::Window), now)
+    }
+
+    pub fn select_desktop(&mut self, id: u64, display: u64, now: Instant) -> Result<()> {
+        ensure!(display != 0, "display ID must be nonzero");
+        self.select_target(id, Some(SelectionTarget::Desktop(display)), now)
+    }
+
+    fn select_target(
+        &mut self,
+        id: u64,
+        target: Option<SelectionTarget>,
+        now: Instant,
+    ) -> Result<()> {
+        ensure!(self.connected(), "not connected");
+        if target.is_some() {
+            self.require_remote()?;
+        }
+        if let Some(old) = self.switching.select(Selection { id, target }) {
             self.error(
                 old.id,
                 "superseded",
-                "a newer window selection replaced this request",
+                "a newer view selection replaced this request",
             );
         }
-        self.log(
-            json!({"event":"selection","id":id,"window_id":window,"attachment":self.attachment}),
-        );
+        self.log(json!({"event":"selection","id":id,"target":target,"attachment":self.attachment}));
         self.drive_switch(None, now)
     }
     fn cancel_selection(&mut self, code: &str, reason: &str) {
@@ -447,11 +526,12 @@ impl ClientCore {
         self.invalidate()?;
         self.attachment = None;
         self.observed_mapping = 0;
+        self.presented_desktop = None;
         self.effects.push(Effect::ClearVideo { queue });
         Ok(())
     }
     fn drive_switch(&mut self, completion: Option<&ServerEvent>, now: Instant) -> Result<()> {
-        let current = self.attachment.as_ref().map(|a| (a.id, a.window_id));
+        let current = self.attachment.as_ref().map(|a| (a.id, a.target.into()));
         let Some(plan) = self.switching.plan(current) else {
             return Ok(());
         };
@@ -462,28 +542,59 @@ impl ClientCore {
                 self.effects.push(Effect::ClearVideo { queue: true });
                 let command = match step {
                     Step::Detach(attachment) => Command::Detach { attachment },
-                    Step::Attach(window_id) => Command::Attach { window_id },
+                    Step::Attach(SelectionTarget::Window(window_id)) => {
+                        Command::Attach { window_id }
+                    }
+                    Step::Attach(SelectionTarget::Desktop(display_id)) => {
+                        Command::AttachDesktop { display_id }
+                    }
                 };
                 let wire = self.control(0, command, now)?;
                 self.switching.sent(wire, step);
             }
             Plan::Complete(selection) => {
-                self.remembered = selection.window;
-                if let Some(window) = selection.window {
-                    self.effects.push(Effect::SelectWindow(window));
+                self.remembered = selection.target;
+                if let Some(target) = selection.target {
+                    self.select_effect(target);
                 }
                 if selection.id != 0 {
                     // Local no-op is a local result, never a forged protocol reply with id=0.
-                    let message = completion.map(|e|serde_json::to_value(e).expect("protocol serialization"))
-                        .unwrap_or_else(|| json!({"Attached":{"attachment":self.attachment,
-                            "window":self.windows.iter().find(|w|Some(w.window_id)==selection.window)}}));
+                    let message = completion
+                        .map(|e| serde_json::to_value(e).expect("protocol serialization"))
+                        .unwrap_or_else(|| {
+                            json!({"Attached":{"attachment":self.attachment,
+                            "view":self.attached_view()}})
+                        });
                     self.log(json!({"event":"reply","id":selection.id,"wire_id":completion.and_then(ServerEvent::request_id),"message":message,"unchanged":completion.is_none()}));
                 } else {
-                    self.log(json!({"event":"selection_complete","id":selection.id,"window_id":selection.window,"attachment":self.attachment,"unchanged":completion.is_none()}));
+                    self.log(json!({"event":"selection_complete","id":selection.id,"target":selection.target,"attachment":self.attachment,"unchanged":completion.is_none()}));
                 }
             }
         }
         Ok(())
+    }
+    fn attached_view(&self) -> Option<ViewInfo> {
+        match self.attachment.as_ref()?.target {
+            ViewTarget::Window { window_id, .. } => self
+                .windows
+                .iter()
+                .find(|window| window.window_id == window_id)
+                .cloned()
+                .map(ViewInfo::Window),
+            ViewTarget::Desktop { display_id } => self
+                .displays
+                .iter()
+                .find(|display| display.display_id == display_id)
+                .cloned()
+                .map(ViewInfo::Desktop),
+        }
+    }
+
+    fn select_effect(&mut self, target: SelectionTarget) {
+        self.effects.push(match target {
+            SelectionTarget::Window(id) => Effect::SelectWindow(id),
+            SelectionTarget::Desktop(id) => Effect::SelectDisplay(id),
+        });
     }
     pub fn connect(&mut self, id: u64) -> Result<()> {
         ensure!(
@@ -686,11 +797,15 @@ impl ClientCore {
                     self.authority = authority::Authority::default();
                     self.apps.clear();
                     self.launchers.clear();
+                    self.windows.clear();
+                    self.displays.clear();
+                    self.effects.push(Effect::WindowsChanged);
                     self.log(json!({"event":"session_changed","previous":self.session,"current":session_id,"reattach_required":true}));
                 }
                 self.session = Some(*session_id);
                 self.control(0, Command::WindowsSessionStatus, now)?;
                 self.control(0, Command::ListWindows, now)?;
+                self.control(0, Command::ListDisplays, now)?;
                 self.control(0, Command::ListApps, now)?;
                 self.control(0, Command::ListLaunchers, now)?;
             }
@@ -703,9 +818,9 @@ impl ClientCore {
                 if self.attachment.is_none()
                     && !self.switching.busy()
                     && self.remote_allowed()
-                    && let Some(window) = self.remembered
+                    && let Some(target) = self.remembered
                 {
-                    self.select(0, Some(window), now)?;
+                    self.select_target(0, Some(target), now)?;
                 }
             }
             ServerEvent::Launchers { launchers, .. } => self.launchers.clone_from(launchers),
@@ -717,11 +832,11 @@ impl ClientCore {
             ServerEvent::Attached {
                 request_id,
                 attachment,
-                window,
+                view,
             } => {
                 if !self
                     .switching
-                    .confirmed(request_id.get(), Step::Attach(attachment.window_id))
+                    .confirmed(request_id.get(), Step::Attach(attachment.target.into()))
                 {
                     self.error(
                         0,
@@ -735,9 +850,16 @@ impl ClientCore {
                     self.effects.push(Effect::ClearVideo { queue: false });
                     self.attachment = Some(attachment.clone());
                     self.observed_mapping = 0;
-                    self.update_window(window);
-                    self.effects
-                        .push(Effect::SelectWindow(attachment.window_id));
+                    self.presented_desktop = None;
+                    match view {
+                        ViewInfo::Window(window) => self.update_window(window),
+                        ViewInfo::Desktop(display) => {
+                            self.displays.retain(|d| d.display_id != display.display_id);
+                            self.displays.push(display.clone());
+                            self.effects.push(Effect::WindowsChanged);
+                        }
+                    }
+                    self.select_effect(attachment.target.into());
                     self.drive_switch(Some(&event), now)?;
                     if !self.remote_allowed() {
                         self.effects.push(Effect::ClearVideo { queue: true });
@@ -747,6 +869,35 @@ impl ClientCore {
             ServerEvent::Windows { windows, .. } => {
                 self.windows.clone_from(windows);
                 self.effects.push(Effect::WindowsChanged);
+            }
+            ServerEvent::Displays { displays, .. } | ServerEvent::DisplaysChanged { displays } => {
+                self.displays.clone_from(displays);
+                self.effects.push(Effect::WindowsChanged);
+                let display_exists = |target: SelectionTarget| match target {
+                    SelectionTarget::Desktop(id) => displays.iter().any(|d| d.display_id == id),
+                    SelectionTarget::Window(_) => true,
+                };
+                if self
+                    .remembered
+                    .is_some_and(|target| !display_exists(target))
+                {
+                    self.remembered = None;
+                }
+                if self
+                    .switching
+                    .desired()
+                    .and_then(|s| s.target)
+                    .is_some_and(|target| !display_exists(target))
+                {
+                    self.cancel_selection("display_removed", "selected display lifetime ended");
+                }
+                if self
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|a| !display_exists(a.target.into()))
+                {
+                    self.clear_attachment(true)?;
+                }
             }
             ServerEvent::Mapping {
                 attachment,
@@ -947,7 +1098,7 @@ impl ClientCore {
                 }
             }
             ServerEvent::WindowClosed { window_id } => {
-                if self.remembered == Some(*window_id) {
+                if self.remembered == Some(SelectionTarget::Window(*window_id)) {
                     self.remembered = None;
                 }
                 self.windows.retain(|w| w.window_id != *window_id);
@@ -955,14 +1106,14 @@ impl ClientCore {
                 if self
                     .switching
                     .desired()
-                    .is_some_and(|s| s.window == Some(*window_id))
+                    .is_some_and(|s| s.target == Some(SelectionTarget::Window(*window_id)))
                 {
                     self.cancel_selection(
                         "window_closed",
                         "selected window closed during transition",
                     );
                 }
-                if Some(*window_id) == self.attachment.as_ref().map(|a| a.window_id) {
+                if Some(*window_id) == self.attachment.as_ref().and_then(|a| a.target.window_id()) {
                     self.remembered = None;
                     self.cancel_selection(
                         "window_closed",
@@ -977,16 +1128,19 @@ impl ClientCore {
                         .iter()
                         .any(|w| w.window_id == id && w.app_id == *app_id)
                 };
-                let remembered_closed = self.remembered.is_some_and(removed);
+                let remembered_closed = self
+                    .remembered
+                    .and_then(SelectionTarget::window)
+                    .is_some_and(removed);
                 let selection_closed = self
                     .switching
                     .desired()
-                    .and_then(|s| s.window)
+                    .and_then(|s| s.target.and_then(SelectionTarget::window))
                     .is_some_and(removed);
                 let attachment_closed = self
                     .attachment
                     .as_ref()
-                    .is_some_and(|a| a.app_id == *app_id);
+                    .is_some_and(|a| a.target.app_id() == Some(*app_id));
                 self.windows.retain(|w| w.app_id != *app_id);
                 self.effects.push(Effect::WindowsChanged);
                 if remembered_closed || attachment_closed {
@@ -1007,9 +1161,8 @@ impl ClientCore {
                     if let Some(selection) = self.switching.cancel() {
                         self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event}));
                     }
-                    if let Some(attachment) = &self.attachment {
-                        self.effects
-                            .push(Effect::SelectWindow(attachment.window_id));
+                    if let Some(attachment) = self.attachment.clone() {
+                        self.select_effect(attachment.target.into());
                         self.control(
                             0,
                             Command::RequestKeyframe {
@@ -1042,6 +1195,8 @@ impl ClientCore {
     }
 }
 
+#[cfg(test)]
+mod desktop_tests;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(test)]

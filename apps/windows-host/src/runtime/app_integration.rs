@@ -91,8 +91,15 @@ impl Runtime {
                 if self
                     .active
                     .as_ref()
-                    .is_some_and(|a| a.identity.app_id == *app_id)
+                    .is_some_and(|a| match a.identity.target {
+                        ViewTarget::Window {
+                            app_id: active_app, ..
+                        } => active_app == *app_id,
+                        ViewTarget::Desktop { .. } => true,
+                    })
                 {
+                    // A desktop can currently own input in the APP being closed.
+                    // Release before its windows disappear or change foreground.
                     let cleanup = self.release_view();
                     ensure!(
                         matches!(cleanup, CleanupResult::Complete),

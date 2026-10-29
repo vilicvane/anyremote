@@ -2,7 +2,7 @@
 
 This private Windows application exercises the session protocol and native
 viewer. It is separate from the product launcher and `apps/desktop`.
-The native window contains the video surface, window list and command buttons,
+The native window contains the video surface, APP/desktop list and command buttons,
 input status, a JSON command editor, and a bounded protocol event log. Commands
 can be entered in that editor; protocol events are also emitted as JSON lines on
 standard output. Standard error is reserved for process diagnostics. No media
@@ -38,11 +38,41 @@ stretches its image to the current video surface size. The local controls and
 JSON editor keep their own keyboard input; Tab on the video surface remains a
 remote raw key. Resizing the local viewer does not resize the remote window.
 
-Click a row in Remote windows to display that window, then click its remote
+Click an APP row in the remote views list to display that window, then click its remote
 client area in the video to send input. Attach / switch also displays the selected
 row. Switching releases and detaches the old target before attaching the new one;
 rapid selections keep only the latest requested target. The status line names
-the current window and shows the pending target during a switch.
+the current view and shows the pending target during a switch.
+
+Hosts started with explicit desktop authority also publish display rows. Selecting
+a Desktop row switches to that complete display, including the taskbar and window
+title bars. Selecting the original APP row returns to the same running APP using
+the same connection and Windows logon; views get fresh attachment IDs. Both directions
+wait for native keyboard/pointer and TSF cleanup before granting the replacement.
+Desktop focus resets against an actually presented matching frame, waits for the
+reset ACK and a newer frame, and does not activate a fabricated root window.
+For scripted input, wait for `state.synchronized=true` and `state.arming=false`;
+the reset ACK alone does not prove that the subsequent picture was presented.
+Foreground changes between APPs on that desktop do not pause input. Local viewer
+focus loss still releases it. A display topology change retires its identity and
+requires an explicit new selection. This ordinary-desktop mode does not add UAC,
+elevated-target input or desktop-view TSF.
+
+The same operations are available through JSONL:
+
+```json
+{"id":1,"cmd":"list-displays"}
+{"id":2,"cmd":"desktop","display_id":1}
+{"id":3,"cmd":"focus"}
+{"id":4,"cmd":"attach","window_id":42}
+```
+
+Use the IDs returned by this host. `Attached.view` and `attachment.target`
+distinguish `Window` and `Desktop`; frame and mapping events carry a typed
+`mapping` with either window geometry/surfaces or display bounds/revision/DPI.
+Window and display IDs may have the same numeric value without representing
+the same source. No HWND, HMONITOR or fake client rectangle is sent for a desktop.
+
 The list groups native relationships by APP and parent, showing `Independent`,
 `Owned`, and `Menu` roles plus disabled/foreground observations. Selecting an
 owned/menu row selects its confirmed independent ancestor. New popups are
@@ -62,7 +92,7 @@ hover and wheel requests never manufacture a click. Keyboard input still waits
 for the source to become foreground; an application can refuse mouse activation.
 A five-second deadline, or a change of focus, attachment, or image layout,
 cancels that gesture. Captured title bars and borders remain visible but
-are excluded from ordinary pointer positioning. Releasing a button outside the
+are excluded from APP-view pointer positioning. Releasing a button outside the
 video still releases the corresponding owned remote button.
 If an owned UP is blocked behind motion or another DOWN while activation is
 still pending, the gesture is cancelled and owned input is released immediately.
@@ -95,11 +125,13 @@ also include their internal `wire_id`.
 
 | JSON command | Meaning |
 | --- | --- |
-| `{"id":1,"cmd":"list"}` | Enumerate host windows and stable window IDs. |
+| `{"id":1,"cmd":"list"}` | Enumerate host windows and authorized displays. The correlated reply contains windows; displays arrive separately. |
+| `{"id":12,"cmd":"list-displays"}` | Enumerate authorized display lifetimes. |
+| `{"id":14,"cmd":"desktop","display_id":1}` | Switch to one complete display without restarting the APP or Windows logon. |
 | `{"id":2,"cmd":"attach","window_id":42}` | Attach one window; does not grant foreground/input. |
-| `{"id":3,"cmd":"focus"}` | Activate the attached host window; on success send a fresh keyboard reset. |
+| `{"id":3,"cmd":"focus"}` | Activate the attached APP, or use the desktop's presented mapping; wait for reset and a fresh picture. |
 | `{"id":4,"cmd":"inputreset"}` | Explicitly reset input and acquire the current epoch. |
-| `{"id":13,"cmd":"begin-click","point":[60,100],"button":"left"}` | Send a real initial DOWN, including when programmatic foreground activation was denied; send the matching ordinary button UP afterward. |
+| `{"id":13,"cmd":"begin-click","point":[60,100],"button":"left"}` | APP view only: send a real initial DOWN, including when programmatic foreground activation was denied; send the matching ordinary button UP afterward. |
 | `{"id":5,"cmd":"resize","size":[803,451]}` | Request remote physical client size. |
 | `{"id":6,"cmd":"keyframe"}` | Request an IDR with recovery parameters. |
 | `{"id":7,"cmd":"state"}` | Emit local queue/input/display state and request server state. |

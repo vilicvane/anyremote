@@ -1,4 +1,4 @@
-//! Lifetime-aware observation and input for Windows application windows.
+//! Lifetime-aware observation and input for Windows application windows and displays.
 #![doc = include_str!("../README.md")]
 
 #[cfg(windows)]
@@ -7,6 +7,8 @@ mod click;
 mod desktop;
 #[cfg(windows)]
 mod discovery;
+#[cfg(windows)]
+mod display;
 #[cfg(windows)]
 mod error;
 #[cfg(windows)]
@@ -21,10 +23,18 @@ mod window;
 #[cfg(windows)]
 pub use discovery::{DesktopSnapshot, DiscoveredWindow, UnavailableWindow};
 #[cfg(windows)]
+pub use display::{
+    DisplayId, DisplayObservation, DisplaySnapshot, DisplayTracker, TrackedDisplay,
+    observe_displays,
+};
+#[cfg(windows)]
 pub use error::Error;
 #[cfg(windows)]
 pub use geometry::Rect;
 #[cfg(windows)]
-pub use input::{CleanupError, ClientPoint, ControlError, ControlFailure, InputController};
+pub use input::{
+    CleanupError, ClientPoint, ControlError, ControlFailure, DesktopInputController,
+    InputController, ScreenPoint,
+};
 #[cfg(windows)]
 pub use window::{TrackedWindow, WindowId, WindowSnapshot, WindowTracker};

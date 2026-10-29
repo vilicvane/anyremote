@@ -4,7 +4,7 @@ use anyremote_session::{
     Attachment, Geometry,
     media::{MAX_FRAME_BYTES, VideoFrame, VideoHeader},
 };
-use anyremote_windows_control::WindowSnapshot;
+use anyremote_windows_control::{DisplayObservation, DisplaySnapshot, WindowSnapshot};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
 
@@ -65,8 +65,67 @@ impl SurfaceSpec {
 pub(crate) struct SceneSpec {
     pub identity: Attachment,
     pub revision: u64,
+    pub source: SceneSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SceneSource {
     /// Authorized family in top-to-bottom order, including currently hidden members.
-    pub surfaces: Vec<SurfaceSpec>,
+    WindowFamily {
+        surfaces: Vec<SurfaceSpec>,
+    },
+    Monitor {
+        spec: MonitorSpec,
+    },
+}
+
+/// Native facts are compared across processes; tracker identities are not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MonitorSpec {
+    pub display_id: u64,
+    pub revision: u64,
+    pub device_name: String,
+    pub bounds: [i32; 4],
+    pub virtual_bounds: [i32; 4],
+    pub dpi: [u32; 2],
+    pub primary: bool,
+}
+
+impl MonitorSpec {
+    pub fn from_snapshot(snapshot: &DisplaySnapshot) -> Self {
+        let rect = |r: anyremote_windows_control::Rect| [r.left, r.top, r.right, r.bottom];
+        Self {
+            display_id: snapshot.id.value(),
+            revision: snapshot.revision,
+            device_name: snapshot.device_name.clone(),
+            bounds: rect(snapshot.bounds),
+            virtual_bounds: rect(snapshot.virtual_bounds),
+            dpi: snapshot.dpi,
+            primary: snapshot.primary,
+        }
+    }
+
+    pub fn matches_native(&self, observation: &DisplayObservation) -> bool {
+        let rect = |r: anyremote_windows_control::Rect| [r.left, r.top, r.right, r.bottom];
+        self.device_name == observation.device_name
+            && self.bounds == rect(observation.bounds)
+            && self.virtual_bounds == rect(observation.virtual_bounds)
+            && self.dpi == observation.dpi
+            && self.primary == observation.primary
+    }
+
+    pub fn mapping(&self) -> Result<anyremote_session::media::ViewMapping> {
+        ensure!(
+            self.dpi[0] != 0 && self.dpi[0] == self.dpi[1],
+            "unsupported display DPI axes"
+        );
+        Ok(anyremote_session::media::ViewMapping::Desktop {
+            display_id: self.display_id,
+            revision: self.revision,
+            bounds: self.bounds,
+            dpi: self.dpi[0],
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

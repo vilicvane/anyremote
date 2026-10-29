@@ -1,8 +1,48 @@
 use super::{
-    ActivationOutcome, AppInfo, CleanupResult, Command, ControlRequest, InputCommand, InputOutcome,
-    InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo, ServerEvent, WindowInfo, WindowRole,
-    WindowsSessionInfo, WindowsSessionState,
+    ActivationOutcome, AppInfo, CleanupResult, Command, ControlRequest, DisplayInfo, InputCommand,
+    InputOutcome, InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo, ServerEvent, ViewInfo,
+    ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo, WindowsSessionState,
 };
+
+impl ViewTarget {
+    pub fn validate(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            match self {
+                Self::Window { app_id, window_id } => app_id != 0 && window_id != 0,
+                Self::Desktop { display_id } => display_id != 0,
+            },
+            "view lifetime identities must be nonzero"
+        );
+        Ok(())
+    }
+}
+
+impl DisplayInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.display_id != 0 && self.revision != 0 && self.dpi != 0,
+            "invalid display identity or revision"
+        );
+        anyhow::ensure!(
+            !self.name.is_empty() && self.name.len() <= 1024 && !self.name.contains('\0'),
+            "invalid display name"
+        );
+        anyhow::ensure!(
+            (0..2).all(|axis| self.bounds[axis + 2] > self.bounds[axis]),
+            "invalid display bounds"
+        );
+        Ok(())
+    }
+}
+
+impl ViewInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Window(window) => window.validate(),
+            Self::Desktop(display) => display.validate(),
+        }
+    }
+}
 
 fn launcher_id(id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -82,6 +122,9 @@ impl ControlRequest {
             ),
             Command::Attach { window_id } => {
                 anyhow::ensure!(window_id != 0, "window ID must be nonzero")
+            }
+            Command::AttachDesktop { display_id } => {
+                anyhow::ensure!(display_id != 0, "display ID must be nonzero")
             }
             Command::Detach { attachment }
             | Command::Activate { attachment }
@@ -338,6 +381,18 @@ impl ServerEvent {
                     window.validate()?;
                 }
             }
+            Self::Displays { displays, .. } | Self::DisplaysChanged { displays } => {
+                anyhow::ensure!(displays.len() <= 64, "display count exceeds limit");
+                for (index, display) in displays.iter().enumerate() {
+                    display.validate()?;
+                    anyhow::ensure!(
+                        !displays[..index]
+                            .iter()
+                            .any(|other| other.display_id == display.display_id),
+                        "duplicate display identity"
+                    );
+                }
+            }
             Self::WindowOpened { window } | Self::WindowChanged { window } => window.validate()?,
             Self::WindowClosed { window_id } => {
                 anyhow::ensure!(*window_id != 0, "window identity must be nonzero")
@@ -346,23 +401,22 @@ impl ServerEvent {
                 anyhow::ensure!(*app_id != 0, "APP identity must be nonzero")
             }
             Self::Attached {
-                attachment, window, ..
+                attachment, view, ..
             } => {
-                window.validate()?;
+                view.validate()?;
+                attachment.target.validate()?;
                 anyhow::ensure!(
                     attachment.id != 0
                         && attachment.connection_id != 0
-                        && attachment.app_id == window.app_id
-                        && attachment.window_id == window.window_id,
-                    "attachment and root window identities differ"
+                        && attachment.target == view.target(),
+                    "attachment and view identities differ"
                 );
             }
             Self::Mapping {
                 attachment,
                 mapping_id,
-                geometry,
+                mapping,
                 size,
-                surfaces,
             } => {
                 anyhow::ensure!(
                     *attachment != 0
@@ -370,7 +424,7 @@ impl ServerEvent {
                         && size.iter().all(|n| *n > 0 && *n <= 16384),
                     "invalid mapping identity or extent"
                 );
-                crate::media::validate_surfaces(surfaces, geometry.capture_origin)?;
+                mapping.validate(*size)?;
             }
             Self::Activation {
                 attachment,

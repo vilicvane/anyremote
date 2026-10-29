@@ -4,18 +4,38 @@ This is the first Windows host application over authenticated QUIC sessions.
 It is a workspace application (`publish = false`), separate from the desktop
 product frontend. It uses the formal control, capture, graphics and video crates.
 
+The APP ↔ selected-monitor switching checkpoint is complete: `run-10` passed
+eight VM checks and `regression-06` passed all 36 existing regressions on
+2026-10-29. Four actual English Claude Opus 5.5 Extra reviews informed the fixes;
+the latest static review found no new blocking defect. Evidence uses separate
+host/client processes on the guest console, QUIC loopback and the explicit
+software path. It does not validate coordinator desktop handoff, hardware encoding
+or a cross-machine connection. Native probing confirmed an OLE drag
+capture/cancellation gap, which is the next discrete stage before UAC.
+
 ```powershell
 cargo run -p anyremote-windows-host -- --init-identities NEW_IDENTITY_DIRECTORY
 cargo run -p anyremote-windows-host -- --listen 127.0.0.1:4433 --identity NEW_IDENTITY_DIRECTORY/server.json --window DECIMAL_HWND
 ```
 
-There are two explicit authorization scopes, with at most 64 starting windows:
+There are two explicit window authorization scopes, with at most 64 starting windows:
 
 - `--window HWND` admits that strong window lifetime and its observed same-process
   owner/menu descendants. Other independent windows in the process are excluded.
 - `--app-window HWND` also retains a handle to that process lifetime and admits
   its independent top-level windows as they appear. This debug-host grant does
   not define a general Windows APP as a PID or authorize other processes.
+
+`--desktop` separately authorizes full ordinary-privilege interactive control of
+the current login's desktop, including Run, the taskbar and applications outside
+the launcher list. Launcher restrictions constrain the protocol launch command,
+not programs opened through the authorized desktop's system UI. Normal UIPI
+boundaries still apply. The grant can be used alone or with window/launcher
+grants. Without it, `ListDisplays`
+returns an empty directory and `AttachDesktop` is rejected. The client chooses
+a current host-issued display ID, never an HMONITOR. `Start-RemoteDebug.ps1`
+and `Start-WindowsSession.ps1` expose the same explicit grant as `-Desktop`;
+the session coordinator forwards `--desktop` to its ordinary user host.
 
 `--launchers ABSOLUTE_JSON_PATH` adds configured launchers. Each definition has
 `id`, `label`, an existing absolute `executable`, `arguments`, and optional
@@ -48,9 +68,13 @@ admitted window closing ends an explicit debug-window grant with `AppClosed`.
 Managed launcher APPs instead remain until `AppExited`. Under a process
 grant, closing the initial window leaves surviving independent windows available.
 Detaching or disconnecting leaves external applications running. One attachment
-is active at a time: it displays a selected root plus its associated surfaces.
-Selecting another independent root replaces the attachment after confirmed input
-cleanup. Reconnect creates new connection/attachment IDs for surviving windows.
+is active at a time: it displays a selected root plus its associated surfaces,
+or one selected monitor. Switching between APP and desktop retires the old
+attachment and confirms keyboard/pointer/text cleanup before attaching the new
+view. The QUIC connection, Windows login and APP process/job remain the same.
+Reconnect creates new connection/attachment IDs for surviving sources.
+Parallel views, combined multi-monitor capture and display configuration are
+not implemented in this stage.
 
 `--listen ADDRESS:PORT` is the QUIC UDP endpoint; the default is loopback port
 4433. The supplied identity establishes mutual TLS trust and a peer certificate
@@ -67,19 +91,34 @@ backend fallback. `--fixture` is restricted to the dedicated `ANYREMOTE-LAB` and
 black/white content. Visible panels show input counts, pointer coordinates and
 the last key/button action; a small receipt also changes with every input. The
 black/white sampling region remains clear for acceptance checks. Fixture mode
-logs source paints, native input and window/menu lifecycle events. F8 opens a
-native menu, F9 an owned modal window that disables its owner, F10 an independent
+logs source paints, native input and window/menu lifecycle events. F4 opens a
+hidden-owner menu, F5 a hidden capture window, F6 clears focus, and F7 opens a
+native combo dropdown. F8 opens a native menu, F9 an owned modal window that disables its owner, F10 an independent
 top-level, F11 closes only the current window, and Esc closes the modal. The
 fixture has its own UI thread so native menu tracking does not block the host
 input actor. Neither source uses a periodic animation timer. Never run the fixture on a normal user
 desktop by bypassing that machine check.
 
+`Test-RemoteApps.ps1 -AppFixture -Desktop -LocalFixtureEvidence` reads this run's
+native fixture receipts only on the `ANYREMOTE-LAB` loopback endpoint. It checks
+menu/combo selection, reset without focus, hidden capture and hidden-owner menus,
+alongside the existing APP/desktop roundtrip. Esc/Enter DOWN ends the hidden-owner
+menu before a separate UP; the test verifies that owner remains foreground and
+the UP retains synchronized input and arrives before fixture restoration. The
+script checks generic VK_SHIFT plus scan code and parks the pointer outside all
+sampled pixels. `run-10` passed all eight checks. These fixture windows do not establish OLE
+`DoDragDrop` capture or cancellation support.
+
 The parent runtime owns the native MTA thread, Windows message pump, strong
-window identities and input controller. Network tasks communicate with it
+window/display identities and input controller. Network tasks communicate with it
 through a bounded command queue. `ActiveAttachment` funnels release, retirement
 and disconnect through one cleanup path. Public `WindowTracker::discover`
 supplies native facts; APP admission remains host policy. Parent `WindowStream`
-retains only authorized scene snapshots and input mapping history.
+and `DesktopStream` retain only authorized scene snapshots and input mapping
+history. `ViewResources::{Window,Desktop}` owns matching input/stream resources
+in each variant, so they cannot be paired incorrectly. The stream is last to
+preserve input cleanup/quarantine before media retirement; the former
+`ViewStream` module has been removed.
 An incomplete catalog observation retries at 10 ms intervals for at most one
 second, releasing input and rejecting new input until observation recovers;
 releases remain available. This is bounded recovery, not normal polling.
@@ -89,8 +128,22 @@ encoder. It receives only explicit authorized scenes over private stdin/stdout
 pipes, and returns bounded H.264/alpha packets. Raw BGRA images remain on its
 shared D3D11 device. The child receives no QUIC identity or input authority.
 Its local window identities cannot create parent input targets: the parent
-checks scene revision, retained window lifetimes, surface order and native
-geometry before publishing a picture and its mapping.
+checks scene revision, retained source lifetimes, surface order and native
+geometry before publishing a picture and its mapping. For monitors, the child
+uses read-only `DisplayObservation` values and checks device name, physical bounds,
+DPI and virtual-desktop facts; native handles and tracker IDs are not compared
+across processes. These observations carry no lifetime ID or input authority and
+add no display-notice HWND to the WGC thread. This makes no claim about helper
+windows inside Windows' WGC implementation. The parent retains its event-driven
+`DisplayTracker` and validates every returned frame against the authorized lifetime.
+Window and monitor capture share `MediaDelivery` and the existing
+bounded encoder, rather than creating a second send-credit state machine.
+
+Native display-read failures invalidate the scene while retaining the diagnostic
+chain. A failed monitor-capture start or frame read is likewise classified as scene invalidation
+only if re-observation fails or shows changed native facts; unchanged facts leave
+the original capture error terminal. Completion predicates preserve typed errors
+and return encoding credit. Codec and packet failures remain terminal media errors.
 
 There is one pending scene update, one encoded picture awaiting delivery credit,
 one queued encode job and one encoder completion. Native work is event driven;
@@ -119,10 +172,24 @@ is not a proven repair. See [diagnosis and regression cases](../../docs/capture-
 The root and visible associated windows share one attachment and encoded video
 stream. A private GPU compositor draws premultiplied BGRA layers in native
 z-order on a transparent physical-pixel canvas, without CPU composition/readback.
-Each frame and `Mapping` carries a front-to-back `surfaces` table with window
+Each window frame and `Mapping` carries `mapping.Window` with a front-to-back
+`surfaces` table, window
 identity, geometry, enabled/foreground state and that surface's capture time.
 The host translates image pixels to the matching native client area; disabled
 owners and nonclient regions do not become clickable through an overlaid surface.
+
+Desktop frames instead carry `mapping.Desktop`: display ID, topology revision,
+physical bounds and DPI. `Attachment.target` and `Attached.view` are likewise
+typed window/desktop variants; desktop views have no invented window/client
+rectangle. Pointer coordinates are validated against the selected display and
+translated to physical screen coordinates. Ordinary desktop nonclient input
+and foreground changes between APPs are allowed. Display topology changes
+retire the old display lifetime, attachment and mappings; clients must select a
+fresh display ID. This does not recreate a closed monitor capture automatically.
+An empty monitor topology is recoverable. Failed native observations or invalid
+geometry retire old identities without permanently closing the tracker; only
+identity or revision exhaustion is terminal. Unit regressions cover removal,
+empty topology and recovery, while topology changes still need end-to-end testing.
 
 Recent mapping history retains only metadata, bounded to 64 entries. A family
 has at most 64 authorized input targets and 16 visible capture surfaces; the
@@ -166,7 +233,25 @@ its epoch. A `Detached` reply or unsolicited `AttachmentRetired` notification
 reports logical retirement and native cleanup separately. Failed cleanup keeps
 the lease in `Releasing` and blocks replacement;
 a later attach retries the native pending cleanup before claiming a target.
+Desktop focus does not request window activation: the client waits for an
+actually presented matching display, a reset ACK and a newer mapping before
+opening the input gate. Its controller shares the same keyboard/button
+ownership and cleanup core. Reset-only desktop batches do not require a focused
+foreground APP. Captured desktop pointers validate the original desktop, strong
+capture-owner lifetime and physical-input conflicts without requiring that owner
+to be visible. Foreground menu mode additionally validates its native menu-owner
+relationship. Owned keyboard UPs require the original active desktop's release
+eligibility, so a menu ending on DOWN does not invalidate its matching UP.
+The backend's default owned-UP policy still checks the target; APP behavior is
+unchanged. A button release does not need a live old mapping.
 Secure desktops and elevated-target input are not implemented by this host.
+A native OLE probe confirmed that `DoDragDrop` can capture a message-only
+`CLIPBRDWNDCLASS` window excluded by the current desktop-membership check.
+Successful `WM_CANCELMODE` delivery left that drag and capture active about
+218 ms later. Generic safe cancellation is still missing; input may remain
+quarantined until the original native gesture is cancelled. Accepting the
+capture HWND alone would not solve cancellation. The full ordinary-desktop
+grant does not imply complete input support for every APP.
 
 `--text-service ABSOLUTE_DLL_PATH` enables remote text through an explicitly
 installed, matching `anyremote_windows_text_tip.dll`. Machine registration and
@@ -175,6 +260,8 @@ neither. `TextCommand` discovers native capabilities and drives composition or
 one committed Unicode insertion over the input stream. Results use `TextResult`,
 independent of keyboard ACKs. Text generations bind the authorized attachment,
 target and keyboard epoch; caret events also carry verified physical geometry.
+Remote text currently accepts APP views only; desktop text requests return an
+explicit unavailable result. Desktop TSF routing is a later stage.
 
 Revocation releases keyboard/pointer input immediately. The control lease stays
 `Releasing` until both input and text cleanup are confirmed. A missing HWND is
@@ -195,3 +282,31 @@ provided by the separate debug client and acceptance scripts. The dedicated-VM
 `Test-RemoteWindowFamily.ps1` checks menus, modality, independent windows and APP
 closure; `-ViewerFocus` additionally tests focused-viewer automatic input recovery.
 These posted viewer messages exercise WndProc routing, not physical local input.
+
+`Test-RemoteApps.ps1 -AppFixture -Desktop` is the VM acceptance entry for a host
+started with `--desktop` and a fixture launcher.
+It checks APP → primary-monitor desktop → original APP on one connection,
+stable logon/APP identity, fresh attachments, mapped dimensions, decoded and
+actually presented F24 pixels, nonclient button ownership and switching cleanup.
+`-LocalFixtureEvidence` adds automated native Shift UP and desktop-control checks
+on the dedicated loopback VM; other runs need independent fixture-log checks. A
+protocol cleanup result alone is not proof that the source consumed the release. See
+[Windows session acceptance](../../docs/windows-session.md#验收) for parameters.
+
+The 2026-10-29 `run-10` passed eight APP/desktop checks, including decoded and
+independently captured viewer pixels, stable APP identity, switching cleanup,
+native menus/dropdowns, reset without focus, hidden capture and separate hidden-menu
+Esc/Enter DOWN/UP with synchronized native receipts. `regression-06` passed all
+15 baseline, 13 window-family/focus and eight media-isolation checks using the same
+host/client binaries. All phases exited with code 0, without forced termination
+or cleanup errors. The harness waits for actual presentation and synchronized,
+non-arming input before a new family key DOWN; it does not force focus/reset or
+replay rejected input.
+
+The final source passes 69 host tests (two private subprocess entries ignored),
+strict Clippy and Rust 1.88 checks. Four actual `claude-opus-5-5` / `xhigh` English
+reviews led to matching view resources, desktop input and media-topology fixes.
+See the [desktop acceptance record](../../docs/remote-debug.md#桌面往返验证记录2026-10-29)
+for the preserved failed runs, final evidence and scope. OLE capture/cancellation
+is the next discrete gap before UAC; desktop TSF and elevated-target input also
+remain unfinished.

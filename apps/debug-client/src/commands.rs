@@ -31,6 +31,11 @@ pub enum Command {
     Attach {
         window_id: u64,
     },
+    #[serde(rename = "list-displays")]
+    Displays,
+    Desktop {
+        display_id: u64,
+    },
     Detach,
     Focus,
     Resize {

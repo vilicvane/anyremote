@@ -3,21 +3,7 @@ use super::*;
 fn frame(alpha: Option<Vec<u8>>) -> VideoFrame {
     VideoFrame {
         header: VideoHeader {
-            attachment: 1,
-            window_id: 2,
-            mapping_id: 3,
-            stream_id: 4,
-            generation: 5,
-            sequence: 6,
-            geometry: Geometry {
-                position_revision: 1,
-                layout_revision: 2,
-                input_revision: 3,
-                window: [-50, -20, 50, 80],
-                client: [-45, -10, 45, 70],
-                capture_origin: [-50, -20],
-            },
-            surfaces: vec![SurfaceMapping {
+            mapping: ViewMapping::Window {
                 window_id: 2,
                 geometry: Geometry {
                     position_revision: 1,
@@ -27,10 +13,27 @@ fn frame(alpha: Option<Vec<u8>>) -> VideoFrame {
                     client: [-45, -10, 45, 70],
                     capture_origin: [-50, -20],
                 },
-                enabled: true,
-                foreground: true,
-                capture_timestamp_100ns: 1,
-            }],
+                surfaces: vec![SurfaceMapping {
+                    window_id: 2,
+                    geometry: Geometry {
+                        position_revision: 1,
+                        layout_revision: 2,
+                        input_revision: 3,
+                        window: [-50, -20, 50, 80],
+                        client: [-45, -10, 45, 70],
+                        capture_origin: [-50, -20],
+                    },
+                    enabled: true,
+                    foreground: true,
+                    capture_timestamp_100ns: 1,
+                }],
+            },
+            attachment: 1,
+            mapping_id: 3,
+            stream_id: 4,
+            generation: 5,
+            sequence: 6,
+
             size: [100, 100],
             frame_rate: [60, 1],
             timestamp_100ns: 100,
@@ -104,7 +107,10 @@ async fn invalid_recovery_hints_timing_geometry_and_alpha_fail_before_writing() 
     value.header.attachment = 0;
     variants.push(value);
     let mut value = frame(None);
-    value.header.geometry.client = [0, 0, 0, 0];
+    let ViewMapping::Window { geometry, .. } = &mut value.header.mapping else {
+        unreachable!()
+    };
+    geometry.client = [0, 0, 0, 0];
     variants.push(value);
     variants.push(frame(Some(vec![0; 10])));
     for value in variants {
@@ -132,14 +138,17 @@ async fn framed_reader_consumes_exactly_one_picture() {
 #[tokio::test]
 async fn composed_surface_order_and_independent_capture_times_roundtrip() {
     let mut frame = frame(None);
-    let mut popup = frame.header.surfaces[0].clone();
+    let ViewMapping::Window { surfaces, .. } = &mut frame.header.mapping else {
+        unreachable!()
+    };
+    let mut popup = surfaces[0].clone();
     popup.window_id = 42;
     popup.geometry.window = [-40, -10, 20, 40];
     popup.geometry.client = [-38, 0, 18, 38];
     popup.capture_timestamp_100ns = 88;
-    frame.header.surfaces[0].enabled = false;
-    frame.header.surfaces[0].foreground = false;
-    frame.header.surfaces.insert(0, popup);
+    surfaces[0].enabled = false;
+    surfaces[0].foreground = false;
+    surfaces.insert(0, popup);
     let mut bytes = Vec::new();
     write_frame(&mut bytes, &frame).await.unwrap();
     assert_eq!(read_frame(&mut &bytes[..]).await.unwrap(), frame);
@@ -149,14 +158,53 @@ async fn composed_surface_order_and_independent_capture_times_roundtrip() {
 fn malformed_surface_routes_cannot_become_a_pointer_mapping() {
     for mutation in 0..6 {
         let mut header = frame(None).header;
+        let ViewMapping::Window { surfaces, .. } = &mut header.mapping else {
+            unreachable!()
+        };
         match mutation {
-            0 => header.surfaces.clear(),
-            1 => header.surfaces.push(header.surfaces[0].clone()),
-            2 => header.surfaces[0].geometry.capture_origin[0] += 1,
-            3 => header.surfaces[0].window_id = 42,
-            4 => header.surfaces[0].capture_timestamp_100ns = -1,
-            _ => header.surfaces[0].geometry.client = [0; 4],
+            0 => surfaces.clear(),
+            1 => surfaces.push(surfaces[0].clone()),
+            2 => surfaces[0].geometry.capture_origin[0] += 1,
+            3 => surfaces[0].window_id = 42,
+            4 => surfaces[0].capture_timestamp_100ns = -1,
+            _ => surfaces[0].geometry.client = [0; 4],
         }
         assert!(header.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn desktop_mapping_roundtrip_has_no_window_identity_or_surfaces() {
+    let mut original = frame(None);
+    original.header.mapping = ViewMapping::Desktop {
+        display_id: 2,
+        revision: 9,
+        bounds: [-100, -50, 0, 50],
+        dpi: 144,
+    };
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &original).await.unwrap();
+    assert_eq!(read_frame(&mut &bytes[..]).await.unwrap(), original);
+    assert!(
+        original
+            .header
+            .mapping
+            .matches_target(ViewTarget::Desktop { display_id: 2 })
+    );
+    assert!(!original.header.mapping.matches_target(ViewTarget::Window {
+        app_id: 1,
+        window_id: 2
+    }));
+    for bounds in [
+        [-100, -50, 1, 50],
+        [i32::MIN, 0, i32::MAX, 100],
+        [0, 0, 0, 100],
+    ] {
+        let mut malformed = original.clone();
+        let ViewMapping::Desktop { bounds: target, .. } = &mut malformed.header.mapping else {
+            unreachable!()
+        };
+        *target = bounds;
+        assert!(malformed.validate().is_err());
     }
 }

@@ -1,19 +1,19 @@
 //! Child-owned capture binding, composition and encoding delivery.
 use crate::{
     compositor::Compositor,
-    encoder_worker::{Completion, EncoderWorker, Job},
+    encoder_worker::{Completion, EncoderWorker},
     family::Member,
+    media_delivery::{MediaDelivery, Picture},
     native,
 };
 use anyhow::{Context, Result};
 use anyremote_session::{
     Attachment, Geometry,
-    media::{SurfaceMapping, VideoFrame, VideoHeader},
+    media::{SurfaceMapping, VideoFrame, ViewMapping},
 };
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
 use anyremote_windows_graphics::{Device, Image};
-use anyremote_windows_video::{AlphaPlane, Cancellation};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone)]
@@ -132,61 +132,13 @@ impl Scene {
             .collect()
     }
 }
-#[derive(Default)]
-struct Delivery {
-    dirty: bool,
-    force_keyframe: bool,
-    encoding: bool,
-    sending: bool,
-}
-impl Delivery {
-    fn request_keyframe(&mut self) {
-        self.force_keyframe = true;
-        self.dirty = true;
-    }
-    fn ready(&self) -> bool {
-        self.dirty && !self.encoding && !self.sending
-    }
-    fn submitted(&mut self) {
-        self.dirty = false;
-        self.force_keyframe = false;
-        self.encoding = true;
-    }
-    fn encoded(&mut self, usable: bool) {
-        self.encoding = false;
-        self.sending = usable;
-        if !usable {
-            self.request_keyframe();
-        }
-    }
-    fn complete_revision(&mut self, submitted: u64, current: u64) -> bool {
-        if submitted != current {
-            self.encoded(false);
-            false
-        } else {
-            true
-        }
-    }
-    fn sent(&mut self, delivered: bool) {
-        if !self.sending {
-            return;
-        }
-        self.sending = false;
-        if !delivered {
-            self.request_keyframe();
-        }
-    }
-}
 pub(crate) struct MediaStream {
     identity: Attachment,
     revision: u64,
     root: TrackedWindow,
     surfaces: HashMap<u64, Surface>,
     order: Vec<u64>,
-    pending: Option<Scene>,
-    cancellation: Cancellation,
-    next_mapping: u64,
-    delivery: Delivery,
+    delivery: MediaDelivery<Scene>,
     diagnostics: bool,
     device: Arc<Device>,
     compositor: Compositor,
@@ -196,7 +148,7 @@ pub(crate) struct MediaStream {
 impl Drop for MediaStream {
     fn drop(&mut self) {
         self.trace("stream_drop_begin");
-        let _ = self.cancellation.cancel();
+        self.delivery.cancel();
         self.trace("capture_drop_begin");
         self.surfaces.clear();
         self.trace("capture_drop_end");
@@ -213,18 +165,12 @@ impl MediaStream {
         diagnostics: bool,
     ) -> Result<Self> {
         let mut stream = Self {
-            identity,
+            identity: identity.clone(),
             revision,
             root: target.clone(),
             surfaces: HashMap::new(),
             order: Vec::new(),
-            pending: None,
-            cancellation: Cancellation::new()?,
-            next_mapping: 1,
-            delivery: Delivery {
-                force_keyframe: true,
-                ..Default::default()
-            },
+            delivery: MediaDelivery::new(identity.id)?,
             diagnostics,
             compositor: Compositor::new(device.clone())?,
             device,
@@ -245,7 +191,7 @@ impl MediaStream {
             self.delivery.request_keyframe();
         }
         let root_visible = members.iter().any(|m| {
-            m.target.id().value() == self.identity.window_id
+            m.target.id().value() == self.root.id().value()
                 && m.snapshot.visible
                 && !m.snapshot.minimized
         });
@@ -255,7 +201,7 @@ impl MediaStream {
             .collect();
         let order: Vec<_> = members.iter().map(|m| m.target.id().value()).collect();
         if order != self.order {
-            self.delivery.dirty = true;
+            self.delivery.dirty(true);
             self.order = order;
         }
         // The parent capture persists when a popup appears or disappears.
@@ -263,7 +209,7 @@ impl MediaStream {
         for member in members {
             let id = member.target.id().value();
             if let Some(surface) = self.surfaces.get_mut(&id) {
-                self.delivery.dirty |= surface.observe(&member.snapshot);
+                self.delivery.dirty(surface.observe(&member.snapshot));
             } else {
                 let (thread, wake) = (self.thread, self.wake);
                 let capture = Capture::start_with_device(
@@ -286,7 +232,7 @@ impl MediaStream {
                         },
                     },
                 );
-                self.delivery.dirty = true;
+                self.delivery.dirty(true);
             }
         }
         Ok(())
@@ -298,32 +244,15 @@ impl MediaStream {
         self.delivery.sent(delivered);
     }
     pub fn discard_completion(&mut self, completion: Completion) {
-        if completion.attachment == self.identity.id && self.pending.take().is_some() {
-            self.delivery.encoded(false);
-        }
+        self.delivery.discard_completion(completion);
     }
+
     fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> Result<bool> {
-        let snapshots: Vec<_> = snapshots.collect();
-        if snapshots
-            .iter()
-            .map(|s| s.id.value())
-            .ne(self.order.iter().copied())
-        {
-            return Ok(false);
-        }
-        for snapshot in snapshots {
-            let Some(current) = self.surfaces.get(&snapshot.id.value()) else {
-                return Ok(false);
-            };
-            if !same_input(snapshot, &current.target.snapshot()?) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        current(&self.surfaces, &self.order, snapshots)
     }
     pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
         for surface in self.surfaces.values_mut() {
-            self.delivery.dirty |= surface.poll()?;
+            self.delivery.dirty(surface.poll()?);
         }
         if !self.delivery.ready() || self.order.is_empty() {
             return Ok(());
@@ -358,82 +287,54 @@ impl MediaStream {
             .map(|s| s.captured)
             .max()
             .context("empty capture scene")?;
-        if worker.submit(Job {
-            attachment: self.identity.id,
+        let mapping = ViewMapping::Window {
+            window_id: self.root.id().value(),
+            geometry: geometry(&scene.root, scene.origin),
+            surfaces: scene.wire(),
+        };
+        self.delivery.submit(
+            worker,
             image,
-            captured,
-            keyframe: self.delivery.force_keyframe,
-            cancellation: self.cancellation.clone(),
-        })? {
-            self.pending = Some(scene);
-            self.delivery.submitted();
-        }
-        Ok(())
+            Picture {
+                revision: scene.revision,
+                snapshot: scene,
+                mapping,
+                captured,
+            },
+        )
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
-        if completion.attachment != self.identity.id {
-            return Ok(None);
-        }
-        let scene = self
-            .pending
-            .take()
-            .context("encoder result without a scene")?;
-        // A Configure may arrive while encoding. Its pixels and errors belong
-        // to the submitted revision, never to the newly authorized scene.
-        if !self
-            .delivery
-            .complete_revision(scene.revision, self.revision)
-        {
-            return Ok(None);
-        }
-        let packet = completion.packet?;
-        match self.current(scene.surfaces.iter().map(|s| &s.snapshot)) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => {
-                self.delivery.encoded(false);
-                return Ok(None);
-            }
-        }
-        let mapping_id = self.next_mapping;
-        self.next_mapping = self
-            .next_mapping
-            .checked_add(1)
-            .context("mapping identity exhausted")?;
-        let geometry = geometry(&scene.root, scene.origin);
-        let surfaces = scene.wire();
-        let captured = scene
-            .surfaces
-            .iter()
-            .map(|s| s.captured)
-            .max()
-            .context("empty scene")?;
-        let frame = VideoFrame {
-            header: VideoHeader {
-                attachment: self.identity.id,
-                window_id: self.identity.window_id,
-                mapping_id,
-                geometry: geometry.clone(),
-                surfaces: surfaces.clone(),
-                stream_id: packet.description().stream_id,
-                generation: packet.description().generation,
-                sequence: packet.sequence(),
-                size: packet.description().size,
-                frame_rate: packet.frame_rate(),
-                timestamp_100ns: packet.timing().timestamp_100ns,
-                duration_100ns: packet.timing().duration_100ns,
-                capture_timestamp_100ns: captured,
-                keyframe: packet.is_keyframe(),
-            },
-            h264: packet.data().to_vec(),
-            alpha: match packet.alpha() {
-                AlphaPlane::Opaque => None,
-                AlphaPlane::Full(bytes) => Some(bytes.clone()),
-            },
-        };
-        self.delivery.encoded(true);
-        Ok(Some((scene.revision, frame)))
+        let surfaces = &self.surfaces;
+        let order = &self.order;
+        self.delivery.complete(completion, self.revision, |scene| {
+            current(surfaces, order, scene.surfaces.iter().map(|s| &s.snapshot))
+        })
     }
 }
+fn current<'a>(
+    surfaces: &HashMap<u64, Surface>,
+    order: &[u64],
+    snapshots: impl Iterator<Item = &'a WindowSnapshot>,
+) -> Result<bool> {
+    let snapshots: Vec<_> = snapshots.collect();
+    if snapshots
+        .iter()
+        .map(|s| s.id.value())
+        .ne(order.iter().copied())
+    {
+        return Ok(false);
+    }
+    for snapshot in snapshots {
+        let Some(current) = surfaces.get(&snapshot.id.value()) else {
+            return Ok(false);
+        };
+        if !same_input(snapshot, &current.target.snapshot()?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
     a.layout_matches(b)
         && a.input_revision == b.input_revision
@@ -477,54 +378,5 @@ mod tests {
         assert_eq!(binding.bound, Some(1));
         assert!(binding.resolve(|v| Ok(Bind::Ready(*v))).unwrap());
         assert_eq!(binding.bound, Some(2));
-    }
-    #[test]
-    fn invalidated_encoding_and_failed_send_require_idr() {
-        let mut delivery = Delivery {
-            dirty: true,
-            ..Default::default()
-        };
-        delivery.submitted();
-        delivery.encoded(false);
-        assert!(delivery.ready() && delivery.force_keyframe);
-        delivery.submitted();
-        delivery.encoded(true);
-        assert!(!delivery.ready());
-        delivery.sent(false);
-        assert!(delivery.ready() && delivery.force_keyframe);
-    }
-    #[test]
-    fn obsolete_scene_completion_returns_credit_and_requires_idr() {
-        let mut delivery = Delivery {
-            dirty: true,
-            ..Default::default()
-        };
-        delivery.submitted();
-        assert!(!delivery.complete_revision(3, 4));
-        assert!(delivery.ready() && delivery.force_keyframe);
-        delivery.submitted();
-        assert!(delivery.complete_revision(4, 4));
-        delivery.encoded(true);
-        assert!(!delivery.ready());
-        delivery.request_keyframe();
-        assert!(!delivery.ready());
-        delivery.sent(true);
-        assert!(delivery.ready() && delivery.force_keyframe);
-    }
-    #[test]
-    fn credit_before_publication_cannot_start_a_second_encode() {
-        let mut delivery = Delivery {
-            dirty: true,
-            ..Default::default()
-        };
-        delivery.submitted();
-        delivery.request_keyframe();
-        delivery.sent(false);
-        assert!(delivery.encoding && !delivery.ready());
-        assert!(delivery.force_keyframe);
-        delivery.encoded(true);
-        assert!(!delivery.ready());
-        delivery.sent(true);
-        assert!(delivery.ready() && delivery.force_keyframe);
     }
 }

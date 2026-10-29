@@ -2,6 +2,15 @@
 
 ## 0.1.0
 
+- Add event-driven monitor lifetimes, topology snapshots and explicit selected-monitor
+  desktop input sharing the existing coordinated keyboard/button owner and quarantine.
+- Retire display identities after delivered topology notifications, including equal-geometry
+  ABA changes, and preserve stale-display-independent cleanup for accepted input.
+- Add read-only display observations without a notice window for supervised capture
+  children; these native facts carry no lifetime identity or input authorization.
+- Route desktop input through retained native menu/capture owners, including hidden
+  owners; allow reset without focus and finish owned key UPs after a menu closes.
+
 - Add bounded desktop discovery with shared strong window identities, physical
   geometry, native relationships/styles/class/z-order and explicit access gaps.
 - Add explicit input scopes for modal/menu windows with one keyboard/button

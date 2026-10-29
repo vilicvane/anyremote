@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use anyremote_input::{Button, Keyboard, KeyboardEvent, KeyboardState, RawKey};
 use anyremote_session::{
     ActivationOutcome, InputCommand, WindowInfo,
-    media::{SurfaceMapping, VideoHeader},
+    media::{SurfaceMapping, VideoHeader, ViewMapping},
 };
 use std::{
     collections::VecDeque,
@@ -70,7 +70,7 @@ impl FocusRecovery {
             .map_or(0, |window| window.geometry.input_revision);
         header.attachment == self.0.attachment
             && header.mapping_id > self.0.mapping
-            && header.surfaces.iter().any(|surface| {
+            && header.mapping.surfaces().iter().any(|surface| {
                 surface.window_id == self.0.window
                     && surface.enabled
                     && surface.foreground
@@ -99,7 +99,7 @@ struct Gesture {
     attachment: u64,
     layout: u64,
     size: [u32; 2],
-    surfaces: Vec<SurfaceMapping>,
+    mapping: ViewMapping,
     pointer: Pointer,
 }
 
@@ -209,6 +209,16 @@ impl InputState {
     }
 
     pub fn queue_resume(&mut self, reset: KeyboardEvent, header: &VideoHeader, now: Instant) {
+        self.queue_view_reset(reset, header, 0, now);
+    }
+
+    pub fn queue_view_reset(
+        &mut self,
+        reset: KeyboardEvent,
+        header: &VideoHeader,
+        id: u64,
+        now: Instant,
+    ) {
         self.phase = Handshake::Reset {
             barrier: Some(Barrier {
                 attachment: header.attachment,
@@ -221,7 +231,7 @@ impl InputState {
                 deadline: now + Duration::from_secs(5),
             }),
         };
-        self.keys.push_back((reset, 0));
+        self.keys.push_back((reset, id));
     }
 
     pub fn queue_focus_retry(
@@ -290,7 +300,8 @@ impl InputState {
         now: Instant,
     ) -> Result<(u64, Vec<u64>)> {
         let target = header
-            .surfaces
+            .mapping
+            .surfaces()
             .iter()
             .find(|surface| surface.window_id == window)
             .context("activation click target is absent from presented surfaces")?;
@@ -413,9 +424,9 @@ impl InputState {
         }
         let value = Gesture {
             attachment: header.attachment,
-            layout: header.geometry.layout_revision,
+            layout: header.mapping.layout_revision(),
             size: header.size,
-            surfaces: header.surfaces.clone(),
+            mapping: header.mapping.clone(),
             pointer,
         };
         if matches!(pointer, Pointer::Move(_))
@@ -498,21 +509,22 @@ impl InputState {
             .map_or(0, |window| window.geometry.input_revision);
         let fresh = header.attachment == barrier.attachment
             && header.mapping_id > barrier.mapping
-            && header.surfaces.iter().any(|surface| {
-                if barrier.window == 0 {
-                    surface.enabled && surface.foreground
-                } else {
-                    surface.window_id == barrier.window
-                        && surface.geometry.input_revision
-                            >= input_revision.max(barrier.input_revision)
-                }
-            });
-        let foreground = foreground && header.surfaces.iter().any(|surface| surface.foreground);
+            && (matches!(header.mapping, ViewMapping::Desktop { .. }) && barrier.window == 0
+                || header.mapping.surfaces().iter().any(|surface| {
+                    if barrier.window == 0 {
+                        surface.enabled && surface.foreground
+                    } else {
+                        surface.window_id == barrier.window
+                            && surface.geometry.input_revision
+                                >= input_revision.max(barrier.input_revision)
+                    }
+                }));
+        let foreground = foreground && crate::input_gate::input_ready(&header.mapping);
         let compatible = self.gesture.iter().all(|g| {
             g.attachment == header.attachment
-                && g.layout == header.geometry.layout_revision
+                && g.layout == header.mapping.layout_revision()
                 && g.size == header.size
-                && same_scene(&g.surfaces, &header.surfaces)
+                && same_mapping(&g.mapping, &header.mapping)
         });
         if !compatible {
             return Ok(vec![PointerEffect::Release("gesture_scene_changed")]);
@@ -578,6 +590,25 @@ impl InputState {
             }
         }
         Ok(effects)
+    }
+}
+
+fn same_mapping(before: &ViewMapping, after: &ViewMapping) -> bool {
+    match (before, after) {
+        (
+            ViewMapping::Window {
+                window_id: a,
+                surfaces: sa,
+                ..
+            },
+            ViewMapping::Window {
+                window_id: b,
+                surfaces: sb,
+                ..
+            },
+        ) => a == b && same_scene(sa, sb),
+        (ViewMapping::Desktop { .. }, ViewMapping::Desktop { .. }) => before == after,
+        _ => false,
     }
 }
 

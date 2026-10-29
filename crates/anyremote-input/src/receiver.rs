@@ -21,6 +21,15 @@ pub trait KeyboardBackend {
     /// These original identities remain unchanged when the keyboard layout does.
     fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Self::Error>;
 
+    /// Confirms that an ordinary UP for an already owned key can be sent.
+    /// The default retains fixed-target eligibility. A whole-desktop backend
+    /// may use `ensure_release` instead, because the matching DOWN can close a
+    /// menu or change foreground before its UP arrives. This is never called
+    /// for a new DOWN, repeat, reset or unowned release.
+    fn ensure_owned_up(&self, owned: &[KeyIdentity]) -> Result<(), Self::Error> {
+        self.ensure_target(owned)
+    }
+
     /// Confirms that owned releases can be sent in the original input context.
     fn ensure_release(&self) -> Result<(), Self::Error>;
 
@@ -213,7 +222,8 @@ impl<B: KeyboardBackend> KeyboardReceiver<B> {
     /// A reset must be the sole event and increase the epoch. It consumes that
     /// epoch even when cleanup or target validation fails. All ordinary events
     /// are validated against a simulated ownership state before any are injected.
-    /// Native target eligibility is checked again before each actual event.
+    /// Native target eligibility is checked again before each DOWN/repeat;
+    /// owned UPs use [`KeyboardBackend::ensure_owned_up`].
     pub fn apply(
         &mut self,
         sequence: u64,
@@ -368,14 +378,14 @@ impl<B: KeyboardBackend> KeyboardReceiver<B> {
         repeat_count: u16,
     ) -> Result<(), ReceiveFailure<B::Error>> {
         let identities: Vec<_> = self.owned.iter().map(|owned| owned.key).collect();
-        self.backend
-            .ensure_target(&identities)
-            .map_err(ReceiveFailure::Backend)?;
         let owned = self
             .owned
             .iter()
             .position(|owned| owned.key.same_physical_key(key));
         if down {
+            self.backend
+                .ensure_target(&identities)
+                .map_err(ReceiveFailure::Backend)?;
             let candidate = if let Some(index) = owned {
                 self.owned[index]
             } else {
@@ -407,6 +417,9 @@ impl<B: KeyboardBackend> KeyboardReceiver<B> {
         } else {
             // Whole-batch validation proved this identity belongs to us.
             let index = owned.expect("validated owned UP");
+            self.backend
+                .ensure_owned_up(&identities)
+                .map_err(ReceiveFailure::Backend)?;
             let inserted = self
                 .backend
                 .insert(self.owned[index].key, false, 1)

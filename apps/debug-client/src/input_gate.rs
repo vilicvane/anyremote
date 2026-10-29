@@ -1,4 +1,24 @@
-use anyremote_session::media::SurfaceMapping;
+use anyremote_session::media::{SurfaceMapping, ViewMapping};
+
+pub(crate) fn input_ready(mapping: &ViewMapping) -> bool {
+    match mapping {
+        ViewMapping::Desktop { .. } => true,
+        ViewMapping::Window { surfaces, .. } => surfaces
+            .iter()
+            .any(|surface| surface.enabled && surface.foreground),
+    }
+}
+
+/// Desktop views include the taskbar and nonclient pixels; APP views only admit
+/// the topmost authorized surface's enabled client area.
+pub(crate) fn in_view(point: [i32; 2], size: [u32; 2], mapping: &ViewMapping) -> bool {
+    match mapping {
+        ViewMapping::Desktop { .. } => {
+            (0..2).all(|axis| point[axis] >= 0 && (point[axis] as u32) < size[axis])
+        }
+        ViewMapping::Window { surfaces, .. } => in_client(point, size, surfaces),
+    }
+}
 
 /// Resolve the frontmost window, including disabled windows and nonclient areas.
 /// Those areas block surfaces below them rather than allowing click-through.

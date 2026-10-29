@@ -45,6 +45,17 @@ fn object_name(handle: HANDLE) -> Result<String, Error> {
 
 impl Desktop {
     pub(crate) fn current() -> Result<Self, Error> {
+        let value = Self::observe()?;
+        // Input into security desktops is deliberately outside this library's contract.
+        if !value.station.eq_ignore_ascii_case("WinSta0")
+            || !value.name.eq_ignore_ascii_case("Default")
+        {
+            return Err(Error::WrongDesktop);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn observe() -> Result<Self, Error> {
         let mut session = 0;
         // SAFETY: Queries for the calling process/thread, with valid output storage.
         let (station, desktop) = unsafe {
@@ -57,18 +68,11 @@ impl Desktop {
                     .map_err(|e| Error::native("GetThreadDesktop", e))?,
             )
         };
-        let value = Self {
+        Ok(Self {
             session,
             station: object_name(HANDLE(station.0))?,
             name: object_name(HANDLE(desktop.0))?,
-        };
-        // Input into security desktops is deliberately outside this library's contract.
-        if !value.station.eq_ignore_ascii_case("WinSta0")
-            || !value.name.eq_ignore_ascii_case("Default")
-        {
-            return Err(Error::WrongDesktop);
-        }
-        Ok(value)
+        })
     }
 
     pub(crate) fn ensure_active(&self) -> Result<(), Error> {

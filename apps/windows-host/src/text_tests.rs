@@ -59,8 +59,10 @@ fn failed_then_complete_in_one_drain_preserves_keyboard_revocation_edge() {
     let identity = Attachment {
         id: 3,
         connection_id: 1,
-        app_id: 1,
-        window_id: 2,
+        target: anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 2,
+        },
     };
     let mut poll = Poll::default();
     poll.observe(
@@ -234,8 +236,10 @@ fn unsolicited_native_failure_preserves_diagnostic_and_same_drain_revocation() {
     let identity = Attachment {
         id: 3,
         connection_id: 1,
-        app_id: 1,
-        window_id: 2,
+        target: anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 2,
+        },
     };
     let error = failure(
         FailureKind::Native {

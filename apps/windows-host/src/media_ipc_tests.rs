@@ -1,5 +1,8 @@
 use super::*;
-use anyremote_session::media::SurfaceMapping;
+use anyremote_session::{
+    ViewTarget,
+    media::{SurfaceMapping, ViewMapping},
+};
 use std::io::{self, Cursor};
 
 fn geometry() -> Geometry {
@@ -17,16 +20,18 @@ fn frame(alpha: Option<Vec<u8>>) -> VideoFrame {
     VideoFrame {
         header: VideoHeader {
             attachment: 7,
-            window_id: 8,
             mapping_id: 9,
-            geometry: geometry(),
-            surfaces: vec![SurfaceMapping {
+            mapping: ViewMapping::Window {
                 window_id: 8,
                 geometry: geometry(),
-                enabled: true,
-                foreground: true,
-                capture_timestamp_100ns: 100,
-            }],
+                surfaces: vec![SurfaceMapping {
+                    window_id: 8,
+                    geometry: geometry(),
+                    enabled: true,
+                    foreground: true,
+                    capture_timestamp_100ns: 100,
+                }],
+            },
             stream_id: 7,
             generation: 2,
             sequence: 3,
@@ -235,22 +240,26 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
         identity: Attachment {
             id: 1,
             connection_id: 2,
-            app_id: 3,
-            window_id: 4,
+            target: ViewTarget::Window {
+                app_id: 3,
+                window_id: 4,
+            },
         },
         revision: 5,
-        surfaces: vec![SurfaceSpec {
-            window_id: 4,
-            hwnd: 0x1234,
-            pid: 6,
-            thread_id: 7,
-            geometry: geometry(),
-            dpi: 144,
-            visible: true,
-            enabled: false,
-            minimized: false,
-            foreground: false,
-        }],
+        source: SceneSource::WindowFamily {
+            surfaces: vec![SurfaceSpec {
+                window_id: 4,
+                hwnd: 0x1234,
+                pid: 6,
+                thread_id: 7,
+                geometry: geometry(),
+                dpi: 144,
+                visible: true,
+                enabled: false,
+                minimized: false,
+                foreground: false,
+            }],
+        },
     };
     let commands = [
         Command::Configure {
@@ -289,4 +298,83 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
             "truncated command at {end}"
         );
     }
+}
+
+fn monitor() -> MonitorSpec {
+    MonitorSpec {
+        display_id: 19,
+        revision: 23,
+        device_name: "\\\\.\\DISPLAY2".into(),
+        bounds: [-8, -6, 0, 0],
+        virtual_bounds: [-8, -6, 1920, 1080],
+        dpi: [144, 144],
+        primary: false,
+    }
+}
+
+#[test]
+fn monitor_scene_and_pixels_keep_display_identity_without_window_fields() {
+    let scene = SceneSpec {
+        identity: Attachment {
+            id: 7,
+            connection_id: 2,
+            target: ViewTarget::Desktop { display_id: 19 },
+        },
+        revision: 5,
+        source: SceneSource::Monitor { spec: monitor() },
+    };
+    let mut command = Vec::new();
+    write_command(
+        &mut command,
+        &Command::Configure {
+            operation: 9,
+            scene: Some(scene.clone()),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(read_command(&mut &command[..]).unwrap(), Command::Configure { operation: 9, scene: Some(decoded) } if decoded == scene)
+    );
+
+    let mut expected = frame(None);
+    expected.header.mapping = monitor().mapping().unwrap();
+    let mut wire = Vec::new();
+    write_event(
+        &mut wire,
+        &Event::Frame {
+            revision: 5,
+            frame: Box::new(expected.clone()),
+        },
+    )
+    .unwrap();
+    let Event::Frame { frame: actual, .. } =
+        read_event(&mut Fragmented(Cursor::new(wire))).unwrap()
+    else {
+        panic!("expected monitor pixels")
+    };
+    assert_eq!(*actual, expected);
+    assert!(!actual.header.mapping.matches_target(ViewTarget::Window {
+        app_id: 1,
+        window_id: 19
+    }));
+    assert!(actual.header.mapping.window().is_none());
+}
+
+#[test]
+fn monitor_size_mismatch_is_rejected_before_payload_read() {
+    let mut header = frame(None).header;
+    header.mapping = monitor().mapping().unwrap();
+    header.size[0] += 1;
+    assert!(
+        read_event(&mut header_only(&EventHeader::Frame {
+            revision: 1,
+            header,
+            h264: 16,
+            alpha: 0
+        }))
+        .is_err()
+    );
+    let mut spec = monitor();
+    spec.dpi[1] = 192;
+    assert!(spec.mapping().is_err());
 }

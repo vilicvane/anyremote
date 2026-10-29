@@ -46,7 +46,7 @@ impl Runtime {
                 self.state
                     .require_control(connection, request.attachment)
                     .map_err(|error| crate::text::failure(FailureKind::Busy, error.to_string()))?;
-                let keyboard = active.input.keyboard_state();
+                let keyboard = active.view.keyboard_state();
                 if !keyboard.synchronized || keyboard.epoch != epoch {
                     return Err(crate::text::failure(
                         FailureKind::StaleContext,
@@ -58,7 +58,12 @@ impl Runtime {
                 TextCommand::Open { window_id } => {
                     let members = self
                         .catalog
-                        .family(active.identity.window_id)
+                        .family(active.identity.target.window_id().ok_or_else(|| {
+                            crate::text::failure(
+                                FailureKind::Unavailable,
+                                "select an APP view to use its remote text service",
+                            )
+                        })?)
                         .map_err(crate::text::platform_failure)?;
                     let target = members
                         .iter()
@@ -122,17 +127,19 @@ impl Runtime {
             .active
             .as_ref()
             .is_some_and(|active| active.identity == owner)
-            && self.catalog.family(owner.window_id).is_ok_and(|family| {
-                family.iter().any(|member| {
-                    self.text
-                        .target()
-                        .is_some_and(|target| target.id() == member.target.id())
-                        && member.role != WindowRole::Menu
-                        && member.snapshot.foreground
-                        && member.snapshot.enabled
-                        && member.snapshot.visible
-                        && !member.snapshot.minimized
-                        && self.text.matches_layout(&member.snapshot)
+            && owner.target.window_id().is_some_and(|window_id| {
+                self.catalog.family(window_id).is_ok_and(|family| {
+                    family.iter().any(|member| {
+                        self.text
+                            .target()
+                            .is_some_and(|target| target.id() == member.target.id())
+                            && member.role != WindowRole::Menu
+                            && member.snapshot.foreground
+                            && member.snapshot.enabled
+                            && member.snapshot.visible
+                            && !member.snapshot.minimized
+                            && self.text.matches_layout(&member.snapshot)
+                    })
                 })
             });
         if eligible {

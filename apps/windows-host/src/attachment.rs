@@ -1,24 +1,146 @@
 //! A view's native resources and the single path for releasing their input.
-use crate::window_stream::WindowStream;
-use anyhow::Result;
+use crate::{desktop_stream::DesktopStream, window_stream::WindowStream};
+use anyhow::{Context, Result, bail};
 use anyremote_session::{
-    Attachment, Button, CleanupResult, ErrorCode, Failure, InputSnapshot, LeaseState, SessionState,
+    Attachment, Button, CleanupResult, ErrorCode, Failure, InputSnapshot, LeaseState, ServerEvent,
+    SessionState, media::VideoFrame,
 };
-use anyremote_windows_control::{ClientPoint, InputController, TrackedWindow, WindowSnapshot};
+use anyremote_windows_control::{
+    ClientPoint, DesktopInputController, DisplaySnapshot, InputController, ScreenPoint,
+    TrackedDisplay, TrackedWindow, WindowSnapshot,
+};
+
+pub(crate) struct WindowView {
+    pub target: TrackedWindow,
+    pub input: InputController,
+    pub previous: WindowSnapshot,
+    pub family_foreground: bool,
+    pub stream: WindowStream,
+}
+
+pub(crate) struct DesktopView {
+    pub target: TrackedDisplay,
+    pub input: DesktopInputController,
+    pub previous: DisplaySnapshot,
+    pub stream: DesktopStream,
+}
+
+/// Window and desktop input can only pair with their corresponding stream type.
+/// Input precedes the stream in each variant so final cleanup runs first.
+pub(crate) enum ViewResources {
+    Window(WindowView),
+    Desktop(DesktopView),
+}
+
+impl ViewResources {
+    pub fn window(&self) -> Result<&WindowView> {
+        match self {
+            Self::Window(window) => Ok(window),
+            Self::Desktop(_) => bail!("operation requires a window view"),
+        }
+    }
+
+    pub fn window_mut(&mut self) -> Result<&mut WindowView> {
+        match self {
+            Self::Window(window) => Ok(window),
+            Self::Desktop(_) => bail!("operation requires a window view"),
+        }
+    }
+
+    pub fn keyboard_state(&self) -> anyremote_input::KeyboardState {
+        match self {
+            Self::Window(view) => view.input.keyboard_state(),
+            Self::Desktop(view) => view.input.keyboard_state(),
+        }
+    }
+
+    pub fn owns_button(&self, button: anyremote_input::Button) -> bool {
+        match self {
+            Self::Window(view) => view.input.owns_button(button),
+            Self::Desktop(view) => view.input.owns_button(button),
+        }
+    }
+
+    pub fn keyboard(
+        &mut self,
+        sequence: u64,
+        events: &[anyremote_input::KeyboardEvent],
+    ) -> Result<()> {
+        match self {
+            Self::Window(view) => {
+                view.input.keyboard(sequence, events)?;
+            }
+            Self::Desktop(view) => {
+                view.input.keyboard(sequence, events)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        match self {
+            Self::Window(view) => view.input.release_all().map_err(Into::into),
+            Self::Desktop(view) => view.input.release_all().map_err(Into::into),
+        }
+    }
+
+    pub fn trace(&self, stage: &str) {
+        match self {
+            Self::Window(view) => view.stream.trace(stage),
+            Self::Desktop(view) => view.stream.trace(stage),
+        }
+    }
+
+    /// Whether the current source lifetime ended and must be retired.
+    pub fn invalidated(&mut self, revision: u64) -> Result<bool> {
+        match self {
+            Self::Window(view) => view.stream.invalidated(revision).map(|()| false),
+            Self::Desktop(view) => Ok(view.stream.invalidated(revision)),
+        }
+    }
+
+    pub fn request_keyframe(&mut self) {
+        match self {
+            Self::Window(view) => view.stream.request_keyframe(),
+            Self::Desktop(view) => view.stream.request_keyframe(),
+        }
+    }
+
+    pub fn last_mapping_id(&self) -> u64 {
+        match self {
+            Self::Window(view) => view.stream.last_mapping_id(),
+            Self::Desktop(view) => view.stream.last_mapping_id(),
+        }
+    }
+
+    pub fn sent(&mut self, delivered: bool) {
+        match self {
+            Self::Window(view) => view.stream.sent(delivered),
+            Self::Desktop(view) => view.stream.sent(delivered),
+        }
+    }
+
+    pub fn complete(
+        &mut self,
+        revision: u64,
+        frame: VideoFrame,
+    ) -> Result<Option<(ServerEvent, VideoFrame)>> {
+        match self {
+            Self::Window(view) => view.stream.complete(revision, frame),
+            Self::Desktop(view) => view.stream.complete(revision, frame),
+        }
+    }
+}
 
 pub(crate) struct ActiveAttachment {
     pub identity: Attachment,
-    pub target: TrackedWindow,
-    pub input: InputController,
-    pub stream: WindowStream,
-    pub previous: WindowSnapshot,
-    pub family_foreground: bool,
+    pub view: ViewResources,
 }
 
 impl ActiveAttachment {
     pub fn input_snapshot(&self) -> InputSnapshot {
         InputSnapshot {
-            keyboard: self.input.keyboard_state().into(),
+            keyboard: self.view.keyboard_state().into(),
             buttons: [
                 Button::Left,
                 Button::Right,
@@ -27,29 +149,143 @@ impl ActiveAttachment {
                 Button::X2,
             ]
             .into_iter()
-            .filter(|button| self.input.owns_button((*button).into()))
+            .filter(|button| self.view.owns_button((*button).into()))
             .collect(),
         }
     }
 
-    pub fn pointer(
-        &self,
+    pub fn begin_click(
+        &mut self,
+        sequence: u64,
+        epoch: u64,
         mapping: u64,
         point: [i32; 2],
-        release: bool,
-    ) -> Result<(WindowSnapshot, ClientPoint)> {
-        if release {
-            return Ok((self.previous.clone(), ClientPoint { x: 0, y: 0 }));
+        button: anyremote_input::Button,
+    ) -> Result<()> {
+        match &mut self.view {
+            ViewResources::Window(view) => {
+                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                view.input
+                    .begin_click(sequence, epoch, &snapshot, point, button)?;
+            }
+            ViewResources::Desktop(view) => {
+                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                view.input.begin_click(
+                    sequence,
+                    epoch,
+                    &snapshot,
+                    ScreenPoint {
+                        x: point[0],
+                        y: point[1],
+                    },
+                    button,
+                )?;
+            }
         }
-        self.stream.pointer(mapping, point)
+        Ok(())
+    }
+
+    pub fn move_pointer(&mut self, epoch: u64, mapping: u64, point: [i32; 2]) -> Result<()> {
+        match &mut self.view {
+            ViewResources::Window(view) => {
+                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                view.input.move_pointer(epoch, &snapshot, point)?;
+            }
+            ViewResources::Desktop(view) => {
+                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                view.input.move_pointer(
+                    epoch,
+                    &snapshot,
+                    ScreenPoint {
+                        x: point[0],
+                        y: point[1],
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn button(
+        &mut self,
+        epoch: u64,
+        mapping: u64,
+        point: [i32; 2],
+        button: anyremote_input::Button,
+        down: bool,
+    ) -> Result<()> {
+        match &mut self.view {
+            ViewResources::Window(view) => {
+                let (snapshot, point) = if down {
+                    view.stream.pointer(mapping, point)?
+                } else {
+                    (view.previous.clone(), ClientPoint { x: 0, y: 0 })
+                };
+                view.input.button(epoch, &snapshot, point, button, down)?;
+            }
+            ViewResources::Desktop(view) => {
+                let (snapshot, point) = if down {
+                    view.stream.pointer(mapping, point)?
+                } else {
+                    (view.previous.clone(), [0, 0])
+                };
+                view.input.button(
+                    epoch,
+                    &snapshot,
+                    ScreenPoint {
+                        x: point[0],
+                        y: point[1],
+                    },
+                    button,
+                    down,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn wheel(
+        &mut self,
+        epoch: u64,
+        mapping: u64,
+        point: [i32; 2],
+        delta: i16,
+        horizontal: bool,
+    ) -> Result<()> {
+        match &mut self.view {
+            ViewResources::Window(view) => {
+                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                view.input
+                    .wheel(epoch, &snapshot, point, delta, horizontal)?;
+            }
+            ViewResources::Desktop(view) => {
+                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                view.input.wheel(
+                    epoch,
+                    &snapshot,
+                    ScreenPoint {
+                        x: point[0],
+                        y: point[1],
+                    },
+                    delta,
+                    horizontal,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn window_id(&self) -> Result<u64> {
+        self.identity
+            .target
+            .window_id()
+            .context("operation requires a window view")
     }
 
     pub fn release(&mut self, state: &mut SessionState, text: CleanupResult) -> CleanupResult {
-        self.stream.trace("input_release_begin");
-        let cleanup = release_lease(state, self.identity.id, text, || {
-            self.input.release_all().map_err(anyhow::Error::from)
-        });
-        self.stream.trace("input_release_end");
+        self.view.trace("input_release_begin");
+        let cleanup = release_lease(state, self.identity.id, text, || self.view.release_all());
+        self.view.trace("input_release_end");
         cleanup
     }
 
@@ -60,10 +296,10 @@ impl ActiveAttachment {
         state: &mut SessionState,
         text: CleanupResult,
     ) -> Result<CleanupResult> {
-        self.stream.trace("retire_begin");
+        self.view.trace("retire_begin");
         state.detach(self.identity.connection_id, self.identity.id)?;
         let cleanup = self.release(state, text);
-        self.stream.trace("attachment_drop_begin");
+        self.view.trace("attachment_drop_begin");
         drop(self);
         Ok(cleanup)
     }
@@ -106,7 +342,15 @@ mod tests {
     fn retired_view_cannot_let_another_controller_acquire_pending_ownership() {
         let mut state = SessionState::new(1).unwrap();
         let connection = state.connect("fixture".into()).unwrap();
-        let a = state.attach(connection, 1, 10).unwrap();
+        let a = state
+            .attach(
+                connection,
+                anyremote_session::ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 10,
+                },
+            )
+            .unwrap();
         state.claim_control(connection, a.id).unwrap();
         state.detach(connection, a.id).unwrap();
         let failed = release_lease(&mut state, a.id, CleanupResult::Complete, || {
@@ -114,7 +358,12 @@ mod tests {
         });
         assert!(matches!(failed, CleanupResult::Pending { .. }));
         assert!(state.snapshot().attachments.is_empty());
-        let b = state.attach(connection, 1, 20).unwrap();
+        let b = state
+            .attach(
+                connection,
+                anyremote_session::ViewTarget::Desktop { display_id: 20 },
+            )
+            .unwrap();
         assert!(state.claim_control(connection, b.id).is_err());
         assert!(matches!(
             release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),
@@ -142,7 +391,15 @@ mod tests {
     fn text_cleanup_does_not_delay_native_up_but_blocks_the_next_controller() {
         let mut state = SessionState::new(1).unwrap();
         let connection = state.connect("fixture".into()).unwrap();
-        let a = state.attach(connection, 1, 10).unwrap();
+        let a = state
+            .attach(
+                connection,
+                anyremote_session::ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 10,
+                },
+            )
+            .unwrap();
         state.claim_control(connection, a.id).unwrap();
         let mut released = false;
         let cleanup = release_lease(
@@ -165,7 +422,12 @@ mod tests {
             state.snapshot().lease,
             LeaseState::Releasing { attachment: a.id }
         );
-        let b = state.attach(connection, 1, 20).unwrap();
+        let b = state
+            .attach(
+                connection,
+                anyremote_session::ViewTarget::Desktop { display_id: 20 },
+            )
+            .unwrap();
         assert!(state.claim_control(connection, b.id).is_err());
         assert!(matches!(
             release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),

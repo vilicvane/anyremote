@@ -80,13 +80,66 @@ pub enum WindowRole {
     Menu,
 }
 
-/// One connection's view of an independent window and its composed popup family.
+/// Locally authorized source of a view. IDs never expose native handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewTarget {
+    Window { app_id: u64, window_id: u64 },
+    Desktop { display_id: u64 },
+}
+
+impl ViewTarget {
+    pub fn window_id(self) -> Option<u64> {
+        match self {
+            Self::Window { window_id, .. } => Some(window_id),
+            Self::Desktop { .. } => None,
+        }
+    }
+
+    pub fn app_id(self) -> Option<u64> {
+        match self {
+            Self::Window { app_id, .. } => Some(app_id),
+            Self::Desktop { .. } => None,
+        }
+    }
+}
+
+/// One observed display lifetime on the authorized ordinary desktop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub display_id: u64,
+    pub name: String,
+    pub revision: u64,
+    pub bounds: [i32; 4],
+    pub dpi: u32,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewInfo {
+    Window(WindowInfo),
+    Desktop(DisplayInfo),
+}
+
+impl ViewInfo {
+    pub fn target(&self) -> ViewTarget {
+        match self {
+            Self::Window(window) => ViewTarget::Window {
+                app_id: window.app_id,
+                window_id: window.window_id,
+            },
+            Self::Desktop(display) => ViewTarget::Desktop {
+                display_id: display.display_id,
+            },
+        }
+    }
+}
+
+/// One connection's view, independent of the lifetime of its APP or display.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub id: u64,
     pub connection_id: u64,
-    pub app_id: u64,
-    pub window_id: u64,
+    pub target: ViewTarget,
 }
 
 /// A host-configured launch entry. Executable paths and command lines stay local.
@@ -171,8 +224,12 @@ pub enum Command {
         expected_revision: u64,
     },
     ListWindows,
+    ListDisplays,
     Attach {
         window_id: u64,
+    },
+    AttachDesktop {
+        display_id: u64,
     },
     Detach {
         attachment: u64,
@@ -507,10 +564,17 @@ pub enum ServerEvent {
         request_id: RequestId,
         windows: Vec<WindowInfo>,
     },
+    Displays {
+        request_id: RequestId,
+        displays: Vec<DisplayInfo>,
+    },
+    DisplaysChanged {
+        displays: Vec<DisplayInfo>,
+    },
     Attached {
         request_id: RequestId,
         attachment: Attachment,
-        window: WindowInfo,
+        view: ViewInfo,
     },
     /// The requested attachment is logically retired even when cleanup is
     /// pending. A pending result must not authorize an automatic replacement.
@@ -582,9 +646,8 @@ pub enum ServerEvent {
     Mapping {
         attachment: u64,
         mapping_id: u64,
-        geometry: Geometry,
+        mapping: crate::media::ViewMapping,
         size: [u32; 2],
-        surfaces: Vec<crate::media::SurfaceMapping>,
     },
     Lease {
         lease: LeaseState,
@@ -612,6 +675,7 @@ impl ServerEvent {
             | Self::WindowsSessionStatus { request_id, .. }
             | Self::LocalReturnRequested { request_id, .. }
             | Self::Windows { request_id, .. }
+            | Self::Displays { request_id, .. }
             | Self::Attached { request_id, .. }
             | Self::Detached { request_id, .. }
             | Self::Activation { request_id, .. }
@@ -625,6 +689,7 @@ impl ServerEvent {
             | Self::AppChanged { .. }
             | Self::AppExited { .. }
             | Self::WindowsSessionChanged { .. }
+            | Self::DisplaysChanged { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }

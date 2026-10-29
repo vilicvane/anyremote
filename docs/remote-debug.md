@@ -2,7 +2,9 @@
 
 `apps/windows-host` 和 `apps/debug-client` 是正式 workspace 中的第一条远程窗口链路。客户端专用于开发和验收：一个原生窗口同时显示远端画面、窗口列表与操作按钮、输入状态、JSON 命令编辑器及协议日志。标准输出仍逐行提供请求结果、服务端事件、输入状态和视频信息，便于留存证据。它不承担产品桌面、APP 启动器或导航设计。
 
-`crates/anyremote-session` 是内部包（`publish = false`），管理协议、连接身份、附着与控制租约，以及相互认证的 QUIC。Windows host 在原生线程上管理窗口、输入和捕获，另用有界工作线程编码。三个包均不依赖预研目录或 `apps/desktop`。
+`crates/anyremote-session` 是内部包（`publish = false`），管理协议、连接身份、附着与控制租约，以及相互认证的 QUIC。Windows host 在原生线程上管理窗口、显示器身份和输入；受监督的媒体子进程持有捕获、GPU 合成和有界编码线程。三个包均不依赖预研目录或 `apps/desktop`。
+
+2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换检查点：`ANYREMOTE-LAB` 的 `run-10` 通过八项桌面及原生输入检查，`regression-06` 以同一 host/client 二进制通过全部 36 项原有回归。四轮实际 Claude Opus 5.5 Extra 英文审查后的最新静态复审无新阻断缺陷。当前证据使用来宾 console 内的独立 host/client、QUIC 回环和显式软件路径，不代表协调器接管、跨机器或硬件全链路已验收。原生探针另已确认 OLE 拖放捕获与安全取消缺口，作为下一独立阶段先于 UAC 处理；此检查点不代表完整 Windows 后端已完成。
 
 ## 启动
 
@@ -18,6 +20,9 @@
 # 或显式授权该窗口的进程生命周期内出现的独立顶层窗口。
 ./scripts/Start-RemoteDebug.ps1 -Mode Host -AppWindow 123456
 
+# 同时显式授权当前登录的桌面视图，允许客户端在 APP 与单显示器间切换。
+./scripts/Start-RemoteDebug.ps1 -Mode Host -AppWindow 123456 -Desktop
+
 # 另一个终端：默认连接 127.0.0.1:47990。
 ./scripts/Start-RemoteDebug.ps1 -Mode Client
 ```
@@ -28,7 +33,9 @@
 
 host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Window`（exe `--window`）接纳指定 root 及其同进程 owner/menu 后代；`-AppWindow`（exe `--app-window`）额外保留原进程句柄，接纳该进程生命周期中的独立顶层窗口。后者是明确选择的调试策略，不把任意 PID 等同 APP，也不授权其他进程。host `ready` 给出初始 `window_id`，之后通过 `WindowOpened`、`WindowChanged`、`WindowClosed` 更新带 `app_id`、`role` 和 `parent_window_id` 的目录；最后一个已接纳窗口关闭时发送 `AppClosed`。
 
-窗口关闭后该身份永久失效；断连、分离和重连不会关闭外部应用。当前 host 同时呈现一个 attachment，其 root、菜单及关联弹层合成一幅画面。切换独立窗口时客户端顺序执行 detach 和 attach；在进程授权下，关闭最初窗口不会结束仍有其他窗口的 APP。会话模型保留多视图的发展空间。
+`-Desktop`（exe `--desktop`）是独立的本机授权，可以单独使用或与窗口、launcher 授权组合。它授予该登录的完整普通权限桌面交互，包括运行对话框、任务栏及 launcher 列表之外的 APP；launcher 限制只约束协议启动命令，不限制用户通过已授权桌面的系统 UI 启动程序。普通 UIPI 边界仍然适用。未指定时 `list-displays` 返回空目录，桌面附着被拒绝；APP 授权不会隐含开放整个桌面。客户端从 host 返回的显示 ID 选择一个显示器，不传 HMONITOR。
+
+窗口关闭后该身份永久失效；断连、分离和重连不会关闭外部应用。当前 host 同时呈现一个 attachment：窗口模式合成 root、菜单及关联弹层，桌面模式捕获选定显示器。切换顺序是退休旧视图、确认键鼠及文本清理、再创建新 attachment；保持同一 QUIC 连接、Windows 登录和 APP 实例。它不创建第二个登录或重新启动 APP。在进程授权下，关闭最初窗口不会结束仍有其他窗口的 APP。并行视图仍待后续实现。
 
 ## 协议调用与画面交互
 
@@ -49,11 +56,22 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 {"id":12,"cmd":"quit"}
 ```
 
-`focus` 请求远端激活；host 只调用一次原生激活，最多等待三秒取得稳定观察，`Activation` 同时返回前台资格和窗口几何。结果为 `Foreground` 时客户端自动发送键盘 reset，收到 accepted `InputResult` 且 `state.keyboard.synchronized=true` 后才可输入。该期限不强行中断同步 Windows 调用。`resize` 改远端 root 物理客户区，`view` 只改本地显示比例。失焦或需要清理的状态变化会释放远端持键并关闭输入屏障；可以再次 `focus` 或显式 `inputreset`，且仍须等待 reset 确认。Windows 前台资格限制不会被绕过。
+桌面入口使用 `list-displays` 返回的当前 ID；GUI 列表也显示显示器名称和尺寸：
 
-画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际合成图像。每帧和 `Mapping` 的 `surfaces` 按前到后列出窗口身份、物理几何、enabled/foreground 状态及各自捕获时间，host 据此选择实际输入目标，阻止点击穿过禁用 owner 或遮挡层。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。窗口缩放由本地交换链处理。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。
+```json
+{"id":13,"cmd":"list-displays"}
+{"id":14,"cmd":"desktop","display_id":1}
+{"id":15,"cmd":"focus"}
+{"id":16,"cmd":"attach","window_id":1}
+```
 
-点击远端客户区时，首次点击会等待远端激活、reset ACK 和更新后的图像映射；输入状态栏显示等待、就绪或暂停。等待中的手势有界，五秒内未就绪、失焦、分离、断连或画面布局改变会取消。图像包含的远端标题栏与边框不属于客户区，原生悬停和按下在本地过滤，避免无意触发远端输入失同步；已按下按钮在画面外松开时仍发送释放。
+窗口视图的 `focus` 请求远端激活；host 只调用一次原生激活，最多等待三秒取得稳定观察，`Activation` 同时返回前台资格和窗口几何。结果为 `Foreground` 时客户端自动发送键盘 reset，收到 accepted `InputResult` 且 `state.keyboard.synchronized=true` 后才可输入。桌面视图不制造窗口激活；客户端等待所选显示器的真实呈现、reset ACK 和更新后的映射才开放输入。该期限不强行中断同步 Windows 调用。`resize` 仅改窗口视图的远端 root 物理客户区，桌面分辨率配置尚不提供；`view` 只改本地显示比例。失焦或需要清理的状态变化会释放远端持键并关闭输入屏障；可以再次 `focus` 或显式 `inputreset`，且仍须等待 reset 确认。Windows 前台资格限制不会被绕过。
+
+桌面 reset-only 批次只要求原活动桌面和显示身份有效，不要求前台 APP 有焦点，因此可随后用真实点击建立焦点。桌面菜单/下拉框保持捕获时，输入仍核验原桌面、强窗口身份、捕获 owner 和外来持键冲突，不因 owner 隐藏或最小化就拒绝已授权的捕获路由；前台原生菜单模式下另核验菜单 owner 关系。已归本控制器所有的键 UP 在桌面模式仅要求原活动桌面可释放，菜单在 DOWN 后结束不会把其 UP 变成新的焦点授权。APP 控制器保留原目标检查。
+
+画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际捕获图像。每帧和 `Mapping` 使用类型化 `mapping`：`Window` 包含 `window_id`、`geometry` 和按前到后排列的 `surfaces`；`Desktop` 包含 `display_id`、拓扑 `revision`、物理 `bounds` 和 DPI。窗口映射用于选择实际输入目标，阻止点击穿过禁用 owner 或遮挡层；桌面映射使用显示器的物理屏幕坐标，允许标题栏等非客户区交互及普通权限 APP 间切换。`Attached` 的 `attachment.target` 与 `view` 同样使用 `Window` / `Desktop` 变体。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。窗口缩放由本地交换链处理。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。
+
+窗口视图点击远端客户区时，首次点击会等待远端激活、reset ACK 和更新后的图像映射；输入状态栏显示等待、就绪或暂停。等待中的手势有界，五秒内未就绪、失焦、分离、断连或画面布局改变会取消。窗口视图包含的远端标题栏与边框不属于客户区，原生悬停和按下在本地过滤；桌面视图允许这些非客户区操作。已按下按钮在画面外松开时仍发送释放。
 
 ```json
 {"id":20,"cmd":"inputreset"}
@@ -72,6 +90,8 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 ## 状态与传输边界
 
 - 会话、连接、窗口生命周期、附着、图像映射、视频代际和输入 epoch 各自管理不同状态。重连保留同一 host 的源窗口，生成新的连接与附着；host 重启后不自动复用旧窗口 ID。
+- 显示器具有独立强身份。显示拓扑变化退休旧显示 ID 和桌面 attachment，先清理输入，再广播新的目录；旧映射不能重绑定到新显示器，客户端需重新选择。零显示器是可恢复的空目录；原生观测或几何错误退休旧身份，后续成功观察产生新身份，仅 ID/revision 耗尽永久关闭 tracker。当前只呈现一个显示器，不合并多个显示器为一幅桌面。
+- 父进程掌握显示强身份；媒体子进程使用无生命周期 ID、不能授权输入的 `DisplayObservation`，不在 WGC 线程增加显示通知 HWND。显示读取失败仅退休对应 scene，并保留原始诊断。捕获启动或帧读取失败后若重新观察确认拓扑改变或不可读取，也作为 scene 失效；原生事实未变时仍是媒体故障。编码完成后的观察错误保留类型并归还编码 credit；编码器/包错误仍会终止受监督的子进程。这里不声称 Windows WGC 内部没有辅助窗口。
 - 原生输入清理成功后才释放控制租约。失败时保留清理状态并阻止接管。客户端失焦和重连不会重放断线前的持键；物理 UP 后才允许新 DOWN。
 - 控制和输入使用独立可靠双向流；每帧视频使用可单独取消的单向流，同一链路只有一个发送中的帧。底层共享 QUIC 拥塞控制，无每 APP 独立连接。
 - 服务端保留最新原始图像，编码后不任意丢弃 P 帧。客户端编码队列容量为三；丢帧或解码错误后等待新 IDR 并请求恢复。透明度使用独立无损 R8 plane，在线上选择原始数据或 LZ4，解析前检查长度。
@@ -80,7 +100,7 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 - 合成使用共享 D3D11 设备、透明画布和预乘 alpha，不做 CPU 合成读回。目录最多 256 个窗口，每 family 最多 64 个输入目标、16 个可见 surface；最近 64 条映射只保存元数据。画布每轴最多 16384 像素、BGRA 最多 256 MiB。
 - 窗口、网络命令与捕获正常通过事件唤醒原生线程。遇到不完整窗口观察时，每 10 ms 重试、总计最多一秒；期间释放输入并拒绝新的注入，仍允许释放操作。持续失败会报告 fault 并退休附件。超时用于握手、网络存活、受阻传输和恢复，不用于批处理输入。突然终止客户端时，host 最迟在 QUIC 的 30 秒存活期限后进入断连清理；正常 disconnect 主动关闭连接。
 
-本阶段尚不提供音频、IME、UAC/安全桌面、跨进程 APP 归属、完整桌面切换、带宽自适应或部署服务。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
+桌面拓扑变化的端到端验收仍待执行。原生 OLE 探针已确认 `DoDragDrop` 可捕获 message-only `CLIPBRDWNDCLASS`，当前顶层桌面成员检查拒绝该 HWND；成功发送 `WM_CANCELMODE` 后约 218 ms，捕获和拖放仍在继续。通用安全取消尚未实现，输入可能保持隔离直到原始原生手势被取消；仅允许该捕获 HWND 不能解决取消问题。`--desktop` 的完整普通桌面授权不等于已支持每个 APP 的所有输入手势。OLE 捕获/取消是本切换检查点之后、UAC 之前的下一独立缺口。远端 TSF 已有独立 APP 视图入口，桌面视图的文本请求明确返回不可用；客户端原生候选界面接入、UAC/安全桌面、高完整性输入、音频、并行视图、显示配置与带宽自适应仍未完成。Job 管理的跨进程 APP 归属和会话部署入口见 [Windows 会话与 APP](windows-session.md)。输入 ACK 表示控制器已处理原生注入及状态，不能代替任意应用已经消费消息的回执。下述 CaptureService 源关闭死锁仍未修复；成功验收不消除该原生系统风险。
 
 ## 验收入口
 
@@ -106,6 +126,23 @@ cargo build -p anyremote-windows-host -p anyremote-debug-client --locked
 证据目录必须不存在。脚本以 `--stdio` 启动客户端并生成本轮独立身份，检查原生 F24 DOWN/UP、QUIC 画面和真实显示像素、物理坐标、奇数尺寸变更、持键断连与重连、客户端突然退出、源关闭和进程清理。还会校验进程身份后向视频子窗口投递鼠标消息，覆盖首次聚焦点击、标题栏悬停后点击及画面外松开；这证明 WndProc 到远端输入路径，真实系统鼠标点击另行验收，不能把两者混为同一项证据。使用软件编解码路径。`--fixture` 限定实验 VM，不关闭任何外部窗口；手动调试时 client 可传 `--no-activate`，避免同桌面验收抢走源窗口前台。
 
 fixture 初始两个窗口共享显式进程授权，各自保留 F24 黑白像素区域。F8 打开原生菜单，F9 打开禁用 owner 的模态窗口，F10 新建独立顶层窗口，F11 只关闭当前窗口，Esc 关闭模态窗口。其独立 UI 线程运行原生菜单循环，host 输入线程可继续处理网络命令；日志记录原生输入、绘制和窗口/菜单生命周期。窗口家族脚本检查菜单真实选项、模态客户区精确点击与实际显示像素，以及关闭原窗口后兄弟窗口存活、最后窗口触发 `AppClosed`。`-ViewerFocus` 不在弹层关闭后调用 Focus/Inputreset，而检查清理映射上界、实际呈现、新 epoch 与 ACK 的恢复顺序。
+
+桌面往返入口是 `Test-RemoteApps.ps1 -AppFixture -Desktop`，须连接已用 `--desktop` 启动且配置了本轮 fixture launcher 的 host。它检查同连接 APP → 桌面 → 原 APP、同登录/APP PID、独立 attachment、显示映射、F24 解码与实际呈现像素、标题栏按钮所有权及切换清理。仅在 `ANYREMOTE-LAB` 的回环端点增加 `-LocalFixtureEvidence`，才读取本轮 APP 原生日志并自动核验 Shift UP、F8 菜单、F7 下拉框、F6 无焦点 reset、F5 隐藏捕获窗口和 F4 隐藏 owner 菜单。F4 分开发送 Esc/Enter DOWN 与 UP，先证明菜单已在 DOWN 后结束且隐藏 owner 仍为前台，再检查 UP 的原生回执和同步 ACK。其他环境仍需独立取得原生回执。切换后远端清理发送 UP，本地仍需收到实际 UP 才解除发送端的持键屏障；脚本显式模拟该本地释放。桌面像素探针先将真实指针停到采样区外，保持原有像素断言。具体参数见 [Windows 会话验收](windows-session.md#验收)。
+
+## 桌面往返验证记录（2026-10-29）
+
+- `artifacts/windows-desktop-20261029/run-04/evidence/` 的 worker 与 APP 结果均为通过，七项检查覆盖 launcher/APP 归属、实际 APP 像素、APP→桌面→原 APP、断线重连保持 APP、重连后的实际像素和正常 `CloseApp` / `AppExited`。切换保持同一 QUIC 连接、Windows 登录、APP PID 和窗口强身份，attachment 各自换代。
+- 主显示器为 1920×1080；桌面 F24 黑白变化同时经过解码采样和独立 WGC viewer 采样，标题栏按下/释放的按钮所有权检查通过。fixture 原生日志记录 Shift DOWN/UP 各两次、F24 DOWN/UP 各六次。host 退出码和任务结果均为 0，无清理错误。
+- `run-02` 保留了测试未补本地 Shift UP 的失败，`run-03` 保留了桌面采样落入固定色板的失败。脚本改为补本地释放并采样客户区 y=75 的黑白区域，未放宽产品的持键屏障或像素断言。
+- 合并视图资源后的 `run-05` 重跑七项 APP/桌面检查通过，原生 Shift DOWN/UP 各两次、F24 DOWN/UP 各六次，host 和任务退出结果均为 0，无清理错误。`regression-03` 通过原有基线 15 项、窗口家族/焦点 13 项、媒体隔离 8 项，共 36 项；此前 `regression-01` 的旧 `Attached.window` 字段及 `regression-02` 的 connected 早于 RemoteAllowed 的脚本竞态均保留失败记录，修正字段和授权等待后通过，未放宽断言。
+- 四轮实际 Claude `claude-opus-5-5`、`xhigh` 英文审查保存在 `claude-review/`、其 `followup/`、`final/`、`ownership-review/` 子目录。已采纳匹配资源类型合并、桌面捕获/无焦点 reset、显示通知隔离与恢复，以及隐藏菜单结束后的 owned UP 和捕获启动/完成时的拓扑错误分类；第四轮确认这些源代码修复，无新阻断缺陷。独立核对后，帧读取失败也采用仅在失败时重新观察拓扑的同一分类，未变拓扑仍保留媒体故障。审查为静态阅读，不代替原生验收。
+- `run-08` 已到达并通过原生 F8/F7/F6/F5/F4 扩展步骤，随后因脚本把 WM_KEYUP 的通用 `VK_SHIFT=16` 错当成左 Shift 的 160 而失败；原生日志实际有两组 scan code 0x2a 的 Shift DOWN/UP。`run-09` 在桌面 F24 初始采样被指针遮挡，保留失败像素和原生按键记录。脚本已按通用 VK 加扫描码核对 Shift，并统一调用 `Park-DesktopProbe` 避开采样区；F4 同步检查也已加强，未放宽像素或输入断言。
+- 最终重建后的 `run-10` 已通过八项检查，包括 F8 原生菜单、F7 下拉框、F6 无焦点 reset、F5 隐藏捕获，以及加强后的 F4 隐藏菜单 Esc/Enter 分离 DOWN/UP。F4 证明菜单在 DOWN 后结束、隐藏 owner 仍为前台，随后 UP 获同步 ACK 且实际原生 UP 在 fixture 恢复前到达。切换保持连接 1、APP 1、PID 9664、窗口 112，attachment 为 2→3→4；worker 于 05:48:06.137Z 至 05:48:44.432Z 运行，host 退出码和任务结果均为 0、无清理错误，精确任务已移除。18 个导出文件已校验，归档 SHA256 为 `E0EA086EBC87ADF675C4D27BB77EA5B48D15E505300D0A72B8748177016D64AD`。`run-10/native-controls-verification.json` 独立核对 Shift 2 组、F24 10 组原生 DOWN/UP 和 F4 的菜单返回后原生 UP/同步 ACK。
+- `regression-04` 在基线 15 项和窗口家族前六项通过后失败：模态点击发生于 reset ACK 之后、fresh presented mapping 之前，被输入屏障拒绝。`Family-Frame` 已改为实际呈现采样，菜单/模态输入额外等待 synchronized 且非 arming；产品二进制未变。失败归档 SHA256 为 `E15152BF670513A91177C121427FEA4D676EDD95BFD9A05D5D85C69DD1F41A36`，无清理错误且精确任务已移除。
+- `regression-05` 在窗口家族前 11 项通过后，兄弟窗口关闭引发输入状态恢复，脚本未等恢复完成便发送下一次 F11，整轮失败。`Wait-FamilyInput` 现用于每次 `Tap-FamilyKey` 的新 DOWN 前，等待实际呈现和 synchronized 且非 arming；不强制 focus/reset、不重放被拒绝输入，也不改变产品或二进制。失败归档 SHA256 为 `A334AB49A7108DBF5E5748A699D7FCDE239DF488E663A320E54B33702EC91937`，20 个文件已校验，精确任务已移除。
+- 最终 `regression-06` 通过基线 15 项、窗口家族/焦点 13 项、媒体隔离 8 项，共 36 项；各阶段退出码 0，无强制终止或清理错误。worker 于 `05:58:23.323Z` 至 `05:59:10.623Z` 运行，host/client 二进制哈希与 `run-10` 一致。归档 SHA256 为 `08D51D7C2AE3B5473D7F9D3E52D87E7609055FA2C596580B3F29AD01B03E90CA`，27 个导出文件已核对；精确任务结果 0 且已移除，`06:01:33Z` 检查来宾所有登录中的 AnyRemote 进程为零。此结果完成本次切换检查点的原生与回归验证，历史失败证据保留。
+- `ole-probe-01/findings.txt` 记录独立原生探针：message-only 捕获不属于当前接纳的桌面顶层窗口，`WM_CANCELMODE` 未在观测期限内结束拖放。probe 专有的源取消标志加 owned UP 得到 `DRAGDROP_S_CANCEL`、effect 0、未调用 `GetData`；该私有取消能力不可用于任意第三方 APP，因此不证明通用安全取消。探针不是产品控制器的端到端调用；当前 OLE 限制与下一阶段范围见上文。
+- 本次为已登录来宾 console 内的独立 host/client、真实 QUIC 回环及显式软件路径。未覆盖协调器 `-Desktop` 接管/归还、跨机器 WAN、硬件编解码、显示拓扑变化的完整链路或 UAC，不把此记录作为整个 Windows 后端已完成的结论。
 
 ## 验证记录（2026-10-13）
 

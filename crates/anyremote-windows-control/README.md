@@ -1,6 +1,6 @@
 # anyremote-windows-control
 
-Event-driven window observation and owned native input for current Windows.
+Event-driven window/display observation and owned native input for current Windows.
 Observation and control share the same `TrackedWindow`; keyboard state comes
 from `anyremote-input`, without another copy of its ownership state. MIT licensed.
 
@@ -87,6 +87,66 @@ membership; matching a PID alone never authorizes control.
 facts and per-window gaps without activating windows or injecting input.
 
 ## One coordinated input owner
+
+`DisplayTracker` observes monitor identities and physical topology on its creating
+thread. A hidden top-level notice window receives display/settings broadcasts;
+the caller must pump Windows messages, then call `take_changed()` and `refresh()`.
+It has no polling timer or worker. `TrackedDisplay::snapshot()` also re-reads native
+topology before returning the strong display identity, physical monitor and virtual
+screen bounds, device name, two-axis DPI and primary designation. Enumeration is
+bounded to 64 monitors. Neither display trackers nor their targets are Send/Sync.
+
+A native topology difference retires every identity in the previous topology.
+Delivered display-change/DPI notifications retire it even if the geometry returns
+unchanged, so removal/reappearance cannot revive an old target. Native events not
+yet delivered remain an unavoidable observation race. Retained targets fail after
+the tracker is dropped. A failed native topology read also retires prior targets;
+recovery creates new identities even when the geometry is unchanged. `HMONITOR`
+and a device name are interoperability metadata,
+not substitutes for the tracker identity. Bind each captured frame to its actual
+snapshot; never label an old frame with a freshly read snapshot.
+
+`observe_displays()` instead returns read-only `DisplayObservation` values without
+creating a window, notification hook or thread. These have no lifetime ID and cannot
+be used as input targets. This is useful in a capture child whose WGC thread may
+stall: it need not own a top-level window that could block synchronous broadcasts.
+Native facts and borrowed monitor handles must be checked again before use; equal
+facts cannot detect removal/reappearance between queries. The controlling process
+must retain its event-driven `DisplayTracker` and validate every returned frame
+against the authorized lifetime before publication.
+
+`DesktopInputController::new(display, &windows)` explicitly grants ordinary-desktop
+input for one tracked monitor. Its `WindowTracker` must observe the same desktop.
+It shares `InputController`'s keyboard receiver, pointer ownership, process/desktop
+gate and failed-release quarantine, so only one controller of either kind may
+exist. Pointer coordinates are physical screen pixels within the selected monitor,
+including nonclient areas and shell windows; keyboard input follows the current
+foreground window even when it belongs to another APP or monitor. Ordinary APP
+focus changes therefore do not revoke desktop authorization.
+
+Native menus/dropdowns may retain capture after every button is up, including on
+a hidden owner. Desktop pointer routing validates that live capture and its strong
+window identity without requiring visibility. The current foreground menu owner
+is also eligible while Windows reports menu mode. A standalone desktop reset needs
+no focused window. New keyboard DOWNs/repeats still require a valid destination;
+owned key UPs require the original active desktop, so an Esc/Enter DOWN can close
+a menu without invalidating its matching UP. APP-scoped eligibility is unchanged.
+
+Desktop first-click input never raises a window or changes topmost flags. It sends
+one actual DOWN after the usual fresh-reset and foreign-input checks; Windows mouse
+activation decides the outcome. Pointer DOWN retains strong native window identities
+for cancellation. Cleanup also tracks a new capture owner on the authorized desktop
+if a menu takes capture before another pointer event. Unknown or inaccessible
+capture identities keep cleanup pending. Display loss and stale mappings do not
+prevent owned UP/cleanup, and viewer focus loss, disconnect or view replacement must
+still call `release_all`. Desktop input does not elevate, bypass UIPI, switch to the
+secure desktop or provide IME text input.
+
+`cargo run -p anyremote-windows-control --example displays -- 30` prints monitor
+facts and delivered topology changes without capturing pixels or injecting input.
+Use `--once` instead of `30` to query native facts once without a notice window.
+
+### Window scopes
 
 `InputController` is neither Send nor Sync and claims one controller per process
 and desktop. It runs only on the original active, unlocked WinSta0/Default

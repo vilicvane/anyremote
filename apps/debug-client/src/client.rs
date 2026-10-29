@@ -1,8 +1,9 @@
 use crate::{
+    attachment_switch::SelectionTarget,
     commands::{self, Command, Request},
     core::{ClientCore, Effect},
     frame_queue::FrameQueue,
-    input_gate::in_client,
+    input_gate::in_view,
     input_state::{Pointer, PointerEffect},
     mapping::image_point,
     network::{self, Events, Incoming, Outgoing},
@@ -141,10 +142,29 @@ impl Client {
                     self.video.clear(queue)?;
                     self.viewer.clear_surface();
                 }
-                Effect::SelectWindow(window) => self.viewer.select_window(window),
-                Effect::WindowsChanged => self
-                    .viewer
-                    .set_windows(crate::window_catalog::rows(&self.core.windows)),
+                Effect::SelectWindow(window) => {
+                    self.viewer.select_view(SelectionTarget::Window(window))
+                }
+                Effect::SelectDisplay(display) => {
+                    self.viewer.select_view(SelectionTarget::Desktop(display))
+                }
+                Effect::WindowsChanged => self.viewer.set_views(
+                    crate::window_catalog::rows(&self.core.windows)
+                        .into_iter()
+                        .map(|(id, label)| (SelectionTarget::Window(id), label))
+                        .chain(self.core.displays.iter().map(|display| {
+                            (
+                                SelectionTarget::Desktop(display.display_id),
+                                format!(
+                                    "Desktop · {} · {}×{}",
+                                    display.name,
+                                    i64::from(display.bounds[2]) - i64::from(display.bounds[0]),
+                                    i64::from(display.bounds[3]) - i64::from(display.bounds[1])
+                                ),
+                            )
+                        }))
+                        .collect(),
+                ),
                 Effect::Log(value) => emit(value)?,
             }
         }
@@ -173,6 +193,13 @@ impl Client {
         Ok(())
     }
     fn activate(&mut self, id: u64) -> Result<()> {
+        if self.core.is_desktop() {
+            let header = self
+                .video
+                .header()
+                .context("desktop focus requires a presented frame")?;
+            return self.core.focus_desktop(id, header, Instant::now());
+        }
         self.core.activate(
             id,
             self.video.header().map_or(0, |h| h.mapping_id),
@@ -188,8 +215,8 @@ impl Client {
         self.core.attached()?;
         let header = self.video.header().context("no displayed frame mapping")?;
         ensure!(
-            in_client(point, header.size, &header.surfaces),
-            "click outside remote client area"
+            in_view(point, header.size, &header.mapping),
+            "click outside the remote input region"
         );
         self.core
             .begin_click(id, header, point, button, Instant::now())?;
@@ -199,7 +226,8 @@ impl Client {
         let forwarding = forwarding
             && self.core.remote_allowed()
             && self.core.attachment.is_some()
-            && !self.core.switching.busy();
+            && !self.core.switching.busy()
+            && !self.core.input.arming();
         match self.core.input.observe(id, raw, forwarding) {
             Ok(true) => self.core.flush_keys(Instant::now()),
             Ok(false) => {
@@ -222,14 +250,18 @@ impl Client {
             self.core.input.synchronized(),
             "input reset not acknowledged"
         );
+        ensure!(
+            release || !self.core.input.arming(),
+            "input is waiting for a fresh presented mapping"
+        );
         let header = self.video.header().context("no displayed frame mapping")?;
         ensure!(
             header.attachment == attachment,
             "displayed frame belongs to another attachment"
         );
         ensure!(
-            release || in_client(point, header.size, &header.surfaces),
-            "point outside remote client area"
+            release || in_view(point, header.size, &header.mapping),
+            "point outside the remote input region"
         );
         Ok(header.mapping_id)
     }
@@ -276,7 +308,12 @@ impl Client {
             }
             Command::List => {
                 self.core.control(id, Control::ListWindows, now)?;
+                self.core.control(0, Control::ListDisplays, now)?;
             }
+            Command::Displays => {
+                self.core.control(id, Control::ListDisplays, now)?;
+            }
+            Command::Desktop { display_id } => self.core.select_desktop(id, display_id, now)?,
             Command::Attach { window_id } => self.core.select(id, Some(window_id), now)?,
             Command::Detach => self.core.select(id, None, now)?,
             Command::Focus => self.activate(id)?,
@@ -308,9 +345,9 @@ impl Client {
                 let queue = self.frames.lock().expect("frame queue poisoned");
                 emit(
                     json!({"event":"state","id":id,"connected":self.core.connected(),"attachment":self.core.attachment,
-                    "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.window),
-                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"frame":self.video.header(),"windows":self.core.windows,
-                    "apps":self.core.apps,"launchers":self.core.launchers,"windows_session":self.core.windows_session(),"remote_allowed":self.core.remote_allowed(),
+                    "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.target),
+                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"arming":self.core.input.arming(),"frame":self.video.header(),"windows":self.core.windows,
+                    "displays":self.core.displays,"apps":self.core.apps,"launchers":self.core.launchers,"windows_session":self.core.windows_session(),"remote_allowed":self.core.remote_allowed(),
                     "queued":queue.len(),"dropped":queue.dropped(),"pending":self.core.pending_count(),"focused":self.core.input.focused()}),
                 )?;
                 drop(queue);
@@ -318,7 +355,13 @@ impl Client {
                     self.core.control(id, Control::Status, now)?;
                 }
             }
-            Command::Inputreset => self.core.reset_input(id, now)?,
+            Command::Inputreset => {
+                if self.core.is_desktop() {
+                    self.activate(id)?;
+                } else {
+                    self.core.reset_input(id, now)?;
+                }
+            }
             Command::TextOpen { window_id } => {
                 self.core
                     .text(id, anyremote_session::TextCommand::Open { window_id }, now)?
@@ -434,13 +477,12 @@ impl Client {
                 use viewer::Action;
                 let command = match action {
                     Action::List => Some(Command::List),
-                    Action::SelectWindow(window_id) => Some(Command::Attach { window_id }),
-                    Action::Attach => Some(Command::Attach {
-                        window_id: self
-                            .viewer
-                            .selected_window()
-                            .context("select a window first")?,
-                    }),
+                    Action::SelectView(target) => Some(selection_command(target)),
+                    Action::Attach => Some(selection_command(
+                        self.viewer
+                            .selected_view()
+                            .context("select an APP or desktop first")?,
+                    )),
                     Action::Detach => Some(Command::Detach),
                     Action::State => Some(Command::State),
                     Action::Keyframe => Some(Command::Keyframe),
@@ -521,8 +563,8 @@ impl Client {
         };
         let point = image_point(local, self.viewer.size()?, header.size);
         let release = matches!(event, viewer::Event::Button(_, _, false));
-        // Captured caption/shadow is display-only; an owned UP may be outside.
-        if !release && point.is_none_or(|p| !in_client(p, header.size, &header.surfaces)) {
+        // APP views exclude nonclient pixels; an owned UP may be outside either view.
+        if !release && point.is_none_or(|p| !in_view(p, header.size, &header.mapping)) {
             return Ok(());
         }
         let point = point.unwrap_or([0, 0]);
@@ -599,24 +641,24 @@ impl Client {
         } else if !self.core.remote_allowed() {
             "Remote control unavailable - local Windows session authorization required"
         } else if self.core.switching.busy() {
-            "Switching window - waiting for attachment cleanup / acknowledgment"
+            "Switching view - waiting for attachment cleanup / acknowledgment"
         } else if self.core.attachment.is_none() {
-            "Select a remote window and Attach"
+            "Select a remote APP or desktop and Attach"
         } else if self.core.input.arming() {
-            "Input waiting for remote activation / reset acknowledgment"
+            "Input waiting for reset acknowledgment and a fresh picture"
         } else if !self.core.input.focused() {
-            "Input paused - click the video to control the remote window"
+            "Input paused - click the video to control the remote view"
         } else if !self.core.input.synchronized() {
-            "Input paused - click the remote client area to retry activation"
+            "Input paused - click the video to enable input"
         } else if !self.core.foreground() {
             "Input paused - remote window is not foreground; click to activate"
         } else {
-            "Input ready - remote client area accepts mouse and keyboard"
+            "Input ready - remote view accepts mouse and keyboard"
         };
         let status = format!(
-            "{input} | window {} | switching to {:?} | attachment {} | epoch {} | frame {} | pending {}",
-            self.core.attachment.as_ref().map_or(0, |a| a.window_id),
-            self.core.switching.desired().and_then(|s| s.window),
+            "{input} | view {:?} | switching to {:?} | attachment {} | epoch {} | frame {} | pending {}",
+            self.core.attachment.as_ref().map(|a| a.target),
+            self.core.switching.desired().and_then(|s| s.target),
             self.core.attachment.as_ref().map_or(0, |a| a.id),
             self.core.input.epoch(),
             self.video.rendered(),
@@ -626,6 +668,13 @@ impl Client {
             self.viewer.set_status(&status);
             self.last_status = status;
         }
+    }
+}
+
+fn selection_command(target: SelectionTarget) -> Command {
+    match target {
+        SelectionTarget::Window(window_id) => Command::Attach { window_id },
+        SelectionTarget::Desktop(display_id) => Command::Desktop { display_id },
     }
 }
 
@@ -753,7 +802,7 @@ pub fn run() -> Result<()> {
                 }
             }
             let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
-                .then(|| client.core.attachment.as_ref().map(|a| a.id))
+                .then_some(client.core.attachment.as_ref())
                 .flatten();
             let update = client.video.tick(attachment, &client.viewer)?;
             client.apply_video(update)?;

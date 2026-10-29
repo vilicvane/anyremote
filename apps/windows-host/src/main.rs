@@ -7,6 +7,8 @@ mod attachment;
 #[cfg(windows)]
 mod compositor;
 #[cfg(windows)]
+mod desktop_stream;
+#[cfg(windows)]
 mod encoder_worker;
 #[cfg(windows)]
 mod family;
@@ -15,6 +17,8 @@ mod fixture;
 #[cfg(windows)]
 mod logging;
 #[cfg(windows)]
+mod media_delivery;
+#[cfg(windows)]
 mod media_ipc;
 #[cfg(windows)]
 mod media_process;
@@ -22,6 +26,8 @@ mod media_process;
 mod media_stream;
 #[cfg(windows)]
 mod media_worker;
+#[cfg(windows)]
+mod monitor_media;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
@@ -86,6 +92,7 @@ fn main() -> anyhow::Result<()> {
         app_windows: Vec::new(),
         fixture: false,
         software: false,
+        desktop: false,
         text_service: None,
         launchers: None,
         session_control: None,
@@ -114,6 +121,7 @@ fn main() -> anyhow::Result<()> {
             }
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
+            "--desktop" => settings.desktop = true,
             "--text-service" => {
                 settings.text_service = Some(PathBuf::from(
                     args.next()
@@ -151,7 +159,7 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }

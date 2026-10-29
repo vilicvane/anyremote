@@ -1,12 +1,15 @@
 //! Parent-owned presentation mappings. No WGC, GPU or encoder resource lives here.
 use crate::{
     family::Member,
-    media_ipc::{SceneSpec, SurfaceSpec},
+    media_ipc::{SceneSource, SceneSpec, SurfaceSpec},
     media_process::MediaProcess,
     native,
 };
 use anyhow::{Context, Result, ensure};
-use anyremote_session::{Attachment, Geometry, ServerEvent, media::VideoFrame};
+use anyremote_session::{
+    Attachment, Geometry, ServerEvent,
+    media::{VideoFrame, ViewMapping},
+};
 use anyremote_windows_control::{ClientPoint, TrackedWindow, WindowSnapshot};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -52,10 +55,12 @@ impl WindowStream {
         let scene = SceneSpec {
             identity: identity.clone(),
             revision: 1,
-            surfaces: members
-                .iter()
-                .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
-                .collect(),
+            source: SceneSource::WindowFamily {
+                surfaces: members
+                    .iter()
+                    .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
+                    .collect(),
+            },
         };
         media.borrow_mut().set_scene(Some(scene.clone()))?;
         Ok(Self {
@@ -82,8 +87,12 @@ impl WindowStream {
             .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
             .collect::<Vec<_>>();
         self.members = members.to_vec();
-        if self.scene.surfaces != surfaces {
-            self.scene.surfaces = surfaces;
+        if self.scene.source
+            != (SceneSource::WindowFamily {
+                surfaces: surfaces.clone(),
+            })
+        {
+            self.scene.source = SceneSource::WindowFamily { surfaces };
             self.refresh()?;
         }
         Ok(())
@@ -123,7 +132,7 @@ impl WindowStream {
 
     fn visible(&self) -> Vec<&Member> {
         let root_visible = self.members.iter().any(|m| {
-            m.target.id().value() == self.identity.window_id
+            m.target.id().value() == self.root.id().value()
                 && m.snapshot.visible
                 && !m.snapshot.minimized
         });
@@ -174,12 +183,21 @@ impl WindowStream {
         }
         let snapshots: Vec<_> = self.visible().iter().map(|m| m.snapshot.clone()).collect();
         let root = self.root.snapshot()?;
+        let ViewMapping::Window {
+            window_id,
+            geometry: wire_geometry,
+            surfaces: wire_surfaces,
+        } = &mut frame.header.mapping
+        else {
+            return Ok(None);
+        };
+        let SceneSource::WindowFamily { surfaces: specs } = &self.scene.source else {
+            unreachable!()
+        };
         let valid = self.current(&snapshots)?
-            && frame.header.window_id == self.identity.window_id
-            && frame.header.surfaces.len() == snapshots.len()
-            && frame
-                .header
-                .surfaces
+            && *window_id == self.root.id().value()
+            && wire_surfaces.len() == snapshots.len()
+            && wire_surfaces
                 .iter()
                 .zip(&snapshots)
                 .all(|(wire, snapshot)| {
@@ -190,25 +208,23 @@ impl WindowStream {
                         && wire.enabled == snapshot.enabled
                         && wire.foreground == snapshot.foreground
                 })
-            && self
-                .scene
-                .surfaces
+            && specs
                 .iter()
-                .any(|s| s.window_id == self.identity.window_id && s.matches_native(&root))
-            && frame.header.geometry.window == SurfaceSpec::from_snapshot(&root).geometry.window
-            && frame.header.geometry.client == SurfaceSpec::from_snapshot(&root).geometry.client;
+                .any(|s| s.window_id == self.root.id().value() && s.matches_native(&root))
+            && wire_geometry.window == SurfaceSpec::from_snapshot(&root).geometry.window
+            && wire_geometry.client == SurfaceSpec::from_snapshot(&root).geometry.client;
         if !valid {
             return Ok(None);
         }
-        let origin = frame.header.geometry.capture_origin;
+        let origin = wire_geometry.capture_origin;
         let mapping_id = self.next_mapping;
         self.next_mapping = self
             .next_mapping
             .checked_add(1)
             .context("mapping identity exhausted")?;
         frame.header.mapping_id = mapping_id;
-        frame.header.geometry = geometry(&root, origin);
-        for (surface, snapshot) in frame.header.surfaces.iter_mut().zip(&snapshots) {
+        *wire_geometry = geometry(&root, origin);
+        for (surface, snapshot) in wire_surfaces.iter_mut().zip(&snapshots) {
             surface.geometry = geometry(snapshot, origin);
         }
         frame.validate()?;
@@ -223,8 +239,7 @@ impl WindowStream {
         let mapping = ServerEvent::Mapping {
             attachment: self.identity.id,
             mapping_id,
-            geometry: frame.header.geometry.clone(),
-            surfaces: frame.header.surfaces.clone(),
+            mapping: frame.header.mapping.clone(),
             size: frame.header.size,
         };
         Ok(Some(mapping))

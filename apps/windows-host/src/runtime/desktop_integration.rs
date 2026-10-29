@@ -1,0 +1,183 @@
+//! Explicit local desktop grants and display-lifetime admission.
+use super::*;
+use anyremote_windows_control::DisplaySnapshot;
+
+fn info(snapshot: &DisplaySnapshot) -> DisplayInfo {
+    DisplayInfo {
+        display_id: snapshot.id.value(),
+        name: snapshot.device_name.clone(),
+        revision: snapshot.revision,
+        bounds: [
+            snapshot.bounds.left,
+            snapshot.bounds.top,
+            snapshot.bounds.right,
+            snapshot.bounds.bottom,
+        ],
+        dpi: snapshot.dpi[0],
+        primary: snapshot.primary,
+    }
+}
+
+impl Runtime {
+    pub(super) fn desktop_control(
+        &mut self,
+        connection: u64,
+        request: &ControlRequest,
+    ) -> Result<bool> {
+        match request.command {
+            Command::ListDisplays => {
+                self.observe_displays(true);
+                self.control_event(
+                    connection,
+                    ServerEvent::Displays {
+                        request_id: request.id,
+                        displays: self.announced_displays.clone(),
+                    },
+                );
+            }
+            Command::AttachDesktop { display_id } => {
+                ensure!(
+                    self.displays.is_some(),
+                    "desktop access was not authorized locally; start the host with --desktop"
+                );
+                self.observe_displays(true);
+                ensure!(
+                    self.display_fault.is_none(),
+                    "display observation is unavailable"
+                );
+                self.prepare_attach()?;
+                let target = self
+                    .display_targets
+                    .iter()
+                    .find(|target| target.id().value() == display_id)
+                    .context("unknown or retired display ID")?
+                    .clone();
+                let snapshot = target.snapshot()?;
+                let display = info(&snapshot);
+                let input = DesktopInputController::new(target.clone(), &self.tracker)?;
+                let identity = self
+                    .state
+                    .attach(connection, ViewTarget::Desktop { display_id })?;
+                let stream = match DesktopStream::new(
+                    identity.clone(),
+                    &target,
+                    self.worker.clone(),
+                    self.diagnostics,
+                ) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        self.state.detach(connection, identity.id)?;
+                        return Err(error);
+                    }
+                };
+                self.active = Some(ActiveAttachment {
+                    identity: identity.clone(),
+                    view: ViewResources::Desktop(DesktopView {
+                        target,
+                        input,
+                        previous: snapshot,
+                        stream,
+                    }),
+                });
+                self.control_event(
+                    connection,
+                    ServerEvent::Attached {
+                        request_id: request.id,
+                        attachment: identity,
+                        view: ViewInfo::Desktop(display),
+                    },
+                );
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn observe_displays(&mut self, force: bool) {
+        let Some(tracker) = &mut self.displays else {
+            return;
+        };
+        let changed = tracker.take_changed();
+        let now = Instant::now();
+        let retry_due = self
+            .display_recovery
+            .as_ref()
+            .is_some_and(|r| now >= r.next);
+        if !force && !changed && !retry_due {
+            return;
+        }
+        let observation = (|| -> Result<_> {
+            let targets = tracker.refresh()?;
+            let displays = targets
+                .iter()
+                .map(|target| target.snapshot().map(|snapshot| info(&snapshot)))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((targets, displays))
+        })();
+        match observation {
+            Ok((targets, displays)) => {
+                // Display removal, replacement or topology change retires the
+                // old lifetime. Never rebind an old mapping to a new monitor.
+                let stale = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| match &active.view {
+                        ViewResources::Desktop(view) => view.target.validate().is_err(),
+                        ViewResources::Window(_) => false,
+                    });
+                if stale {
+                    self.retire_unsolicited(RetirementReason::SourceClosed);
+                }
+                self.display_targets = targets;
+                self.display_fault = None;
+                self.display_recovery = None;
+                if self.announced_displays != displays {
+                    self.announced_displays = displays.clone();
+                    self.broadcast(ServerEvent::DisplaysChanged { displays });
+                }
+            }
+            Err(error) => {
+                // Reconfiguration can race enumeration without another display
+                // notification. Retry only for one second; ordinary input and
+                // successful observation remain event-driven.
+                let terminal = matches!(
+                    error.downcast_ref::<anyremote_windows_control::Error>(),
+                    Some(
+                        anyremote_windows_control::Error::Closed
+                            | anyremote_windows_control::Error::ObservationLost
+                    )
+                );
+                if terminal
+                    || !self
+                        .display_recovery
+                        .get_or_insert_with(|| ObservationRecovery::new(now))
+                        .retry(now)
+                {
+                    self.display_recovery = None;
+                }
+                let failure = Self::failure(ErrorCode::Platform, error);
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| matches!(active.view, ViewResources::Desktop(_)))
+                {
+                    self.retire_unsolicited(RetirementReason::Failure(failure.clone()));
+                }
+                self.display_targets.clear();
+                if !self.announced_displays.is_empty() {
+                    self.announced_displays.clear();
+                    self.broadcast(ServerEvent::DisplaysChanged {
+                        displays: Vec::new(),
+                    });
+                }
+                if self.display_fault.as_ref() != Some(&failure) {
+                    self.broadcast(ServerEvent::Fault {
+                        attachment: None,
+                        error: failure.clone(),
+                    });
+                }
+                self.display_fault = Some(failure);
+            }
+        }
+    }
+}
