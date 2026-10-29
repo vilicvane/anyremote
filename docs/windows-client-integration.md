@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 当前登录的 Medium host | 明确授权窗口／APP launcher；加 `--desktop` 后可选普通桌面显示器 | APP 生命周期、APP↔单显示器切换、键鼠、普通桌面 OLE 与软件视频已有原生验收。普通 UIPI 边界仍适用 |
 | 当前登录的 Medium host＋High 助手 | 同一管理员登录的普通终端启动 `--desktop --input-broker INSTALLED_EXE`，本机用户完成真实 UAC | High／Medium 目标、跨窗口持键、异步分离、持键断连清理已验收。整个 desktop attachment 由 High 控制；APP attachment 仍走 Medium。协调模式的 helper 路径由受保护配置给出，不能同时另传命令行 broker 路径 |
-| 正式协调会话 | 本机选择已登录、Active／Unlocked 的会话，安装 provider／可信 IDD，用 `Start-WindowsSession.ps1` 明确接管；可带 `-Desktop` | 同一 build04 的 Medium03／High03 已分别通过九项 APP／桌面检查、持键归还、正式 Stop 后 APP 保留。High03 还验证了延迟超过45秒的真实 UAC、InputPrepared→远端 Activate、唯一 High owner 与组合清理；失败恢复与取消另行验证 |
+| 正式协调会话 | 本机选择已登录、Active／Unlocked 的会话，安装 provider／可信 IDD，用 `Start-WindowsSession.ps1` 明确接管；可带 `-Desktop` | 同一 build04 的 Medium03／High03 已分别通过九项 APP／桌面检查、持键归还、正式 Stop 后 APP 保留。High03 还验证了延迟超过45秒的真实 UAC、InputPrepared→远端 Activate、唯一 High owner 与组合清理；High04 另覆盖提权前端口占用失败的正式 Recover，其余取消／异常恢复独立验证 |
 | APP 文本附加配置 | host 配置已安装且已为目标用户启用的 `--text-service ABSOLUTE_DLL_PATH` | 普通权限 APP 的 TSF 组词、Unicode 提交与清理已有原生验收；安装工具目前限制实验 VM。桌面 TextOpen 明确返回 Unavailable，High 文本未接入 |
 
 `--desktop` 授权整个普通桌面的交互，包括任务栏、运行对话框与 launcher 列表外的 APP；launcher 白名单只限制协议 `LaunchApp`。High 助手的本机 UAC 同意不代表客户端可以看到或操纵 UAC 安全桌面。所有配置当前只允许一个活动 attachment，可有多个连接查询状态，不提供并行交互视图。
@@ -167,6 +167,6 @@ Close 可以在输入已失效时清理精确的旧 generation；未知 Apply �
 
 ## 后续就绪门槛
 
-基础客户端现在可以并行接入以上已有契约；普通与 High 协调模式的准入、交互、归还和停止清理已有同一构建的原生基线。扩大为统一 Windows 后端的交付承诺前，仍需完成失败恢复与剩余启动取消等专项检查，并在一个明确支持的部署环境用同一交付快照完成跨机 APP→桌面→APP、实际画面／键鼠／APP 文本、断线与本机归还。软件媒体可作为显式配置，不需要先实现所有硬件或 WAN 优化。
+基础客户端现在可以并行接入以上已有契约；普通与 High 协调模式的准入、交互、归还和停止清理已有同一构建的原生基线。扩大为统一 Windows 后端的交付承诺前，已另通过提权前端口占用失败的正式 Recover；仍需完成其余异常恢复与启动取消专项检查，并在一个明确支持的部署环境用同一交付快照完成跨机 APP→桌面→APP、实际画面／键鼠／APP 文本、断线与本机归还。软件媒体可作为显式配置，不需要先实现所有硬件或 WAN 优化。
 
 桌面文本和基本音频是“日常完整桌面可用”的独立门槛；安全桌面需要独立实现及权限／恢复验证。剪贴板、文件、Passkey、并行视图、显示配置和带宽自适应可各自推进，不阻塞已有客户端契约的实现。后续若需新增能力发现或线上消息，应单独评审其协议范围，不能在客户端里假造当前 host 不存在的 API。
