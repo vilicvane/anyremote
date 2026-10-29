@@ -18,6 +18,7 @@ pub struct AgentConfig {
 }
 #[derive(Clone, Copy)]
 pub enum AgentSignal {
+    StartupClaim,
     Revoke,
     ReturnRequested,
     Ready,
@@ -48,6 +49,7 @@ impl AgentConfig {
     }
     pub fn event_name(&self, signal: AgentSignal) -> String {
         let suffix = match signal {
+            AgentSignal::StartupClaim => "StartupClaim",
             AgentSignal::Revoke => "Revoke",
             AgentSignal::ReturnRequested => "ReturnRequested",
             AgentSignal::Ready => "Ready",

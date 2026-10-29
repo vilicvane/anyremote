@@ -182,6 +182,8 @@ Host 在同一清理入口合并原生输入和文本服务结果，以事件唤
 - `ole-probe-01/findings.txt` 记录当时的独立原生探针：message-only 捕获不属于桌面顶层枚举，`WM_CANCELMODE` 未在观测期限内结束拖放。probe 专有的源取消标志加 owned UP 得到 `DRAGDROP_S_CANCEL`、effect 0、未调用 `GetData`；该私有取消能力不可用于任意第三方 APP，因此不证明通用安全取消。该历史探针不是产品控制器的端到端调用；后续正式 OLE 实现、验收与保留边界见上节。
 - 本次为已登录来宾 console 内的独立 host/client、真实 QUIC 回环及显式软件路径。未覆盖协调器 `-Desktop` 接管/归还、跨机器 WAN、硬件编解码、显示拓扑变化的完整链路或 UAC，不把此记录作为整个 Windows 后端已完成的结论。
 
+后续独立的协调器桌面检查点已通过启动失败 Recover、provider／IDD 桌面接管、持键归还和 host Stop 后原 APP 保留，见 [Windows 会话验收](windows-session.md#验收)；这不改变本节 console 运行的原始范围。
+
 ## 验证记录（2026-10-13）
 
 - Windows workspace 全 target 测试、文档示例、严格 Clippy/rustdoc、Rust 1.88 检查及八个公共包解包后的构建通过。新增内部会话与 host/client 共 20 项测试覆盖认证失败、通道独立性、取消/超时、长度限制、清理门控、原始输入信息、坐标与 IDR 恢复。

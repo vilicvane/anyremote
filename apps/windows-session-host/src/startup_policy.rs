@@ -33,6 +33,7 @@ pub struct StartupPolicy {
     #[serde(skip)]
     identity: SessionIdentity,
     remote_observed: bool,
+    remote_connect_epoch: Option<i64>,
     ready: bool,
     display_ready: bool,
     rejection: Option<Rejection>,
@@ -46,6 +47,7 @@ impl StartupPolicy {
         Self {
             identity,
             remote_observed: remote(&original),
+            remote_connect_epoch: None,
             ready: false,
             display_ready: false,
             rejection: None,
@@ -81,6 +83,19 @@ impl StartupPolicy {
             // Do not authorize it or label it a confirmed human takeover.
             self.ambiguous_handoff = true;
             self.reject(Rejection::AmbiguousHandoff);
+        }
+        // A query can already reflect a new remote connection while its WTS
+        // notification is still in flight. Keep this admission prerequisite
+        // separate from snapshot-based history used to detect local takeover.
+        if change.causes.remote_disconnect
+            || self
+                .remote_connect_epoch
+                .is_some_and(|epoch| epoch != snapshot.connect_time_100ns)
+        {
+            self.remote_connect_epoch = None;
+        }
+        if change.causes.remote_connect && !change.causes.remote_disconnect {
+            self.remote_connect_epoch = Some(snapshot.connect_time_100ns);
         }
         self.remote_observed |= remote(snapshot);
         self.current = Some(snapshot.clone());
@@ -132,7 +147,10 @@ impl StartupPolicy {
         self.rejection.is_none()
             && self.ready
             && self.display_ready
-            && self.current.as_ref().is_some_and(remote_unlocked)
+            && self.current.as_ref().is_some_and(|snapshot| {
+                remote_unlocked(snapshot)
+                    && self.remote_connect_epoch == Some(snapshot.connect_time_100ns)
+            })
     }
 
     fn reject(&mut self, reason: Rejection) {

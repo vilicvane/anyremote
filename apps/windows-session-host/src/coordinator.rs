@@ -202,7 +202,7 @@ fn provider_closed(journal: &Journal) -> Result<bool> {
 
 struct Events {
     provider: [Handle; 7],
-    agent: [Handle; 5],
+    agent: [Handle; 6],
 }
 const PROVIDER: [Signal; 7] = [
     Signal::Connect,
@@ -213,13 +213,21 @@ const PROVIDER: [Signal; 7] = [
     Signal::Failed,
     Signal::InputActivity,
 ];
-const AGENT: [AgentSignal; 5] = [
+const AGENT: [AgentSignal; 6] = [
     AgentSignal::Revoke,
     AgentSignal::ReturnRequested,
     AgentSignal::Ready,
     AgentSignal::Cleaned,
     AgentSignal::Stop,
+    AgentSignal::StartupClaim,
 ];
+fn agent_event_policy(signal: AgentSignal) -> (u32, bool) {
+    let access = match signal {
+        AgentSignal::Revoke | AgentSignal::Stop | AgentSignal::StartupClaim => 0x100000,
+        _ => 0x100002,
+    };
+    (access, !matches!(signal, AgentSignal::StartupClaim))
+}
 impl Events {
     fn new(provider: &Config, agent: &AgentConfig, service: &str) -> Result<Self> {
         let provider = PROVIDER.map(|s| {
@@ -243,16 +251,11 @@ impl Events {
             )
         });
         let agent = AGENT.map(|s| {
+            let (access, manual_reset) = agent_event_policy(s);
             native::event(
                 &agent.event_name(s),
-                &[(
-                    &agent.session.user_sid,
-                    match s {
-                        AgentSignal::Revoke | AgentSignal::Stop => 0x100000,
-                        _ => 0x100002,
-                    },
-                )],
-                true,
+                &[(&agent.session.user_sid, access)],
+                manual_reset,
             )
         });
         Ok(Self {
@@ -270,6 +273,7 @@ impl Events {
             AgentSignal::Ready => 2,
             AgentSignal::Cleaned => 3,
             AgentSignal::Stop => 4,
+            AgentSignal::StartupClaim => 5,
         };
         self.agent[index].0
     }
@@ -453,6 +457,9 @@ fn start(mut args: Args) -> Result<()> {
         journal.agent_launch_requested = true;
         journal.launch_recovery = LaunchRecovery::Unknown;
         phase(&mut journal, Phase::LaunchingAgent)?;
+        // Auto-reset, consumable once by one host startup. This run never retries
+        // launch or re-signals the claim, including after a failed process start.
+        native::signal(events.a(AgentSignal::StartupClaim))?;
         let host = match authorized.launch(&launch) {
             Ok(host) => host,
             Err(error) => {
@@ -533,15 +540,46 @@ fn start(mut args: Args) -> Result<()> {
         if journal.require_automatic_return().is_ok() {
             let _ = native::signal(events.p(Signal::Revoke));
         }
-        journal.fail(format!("{error:#}"));
+        let cleanup_observation_error = record_start_failure(&mut journal, error, || {
+            signaled(events.a(AgentSignal::Cleaned))
+        });
         save(&journal)?;
         emit(
             "pending",
-            json!({"run_id":journal.run_id,"reason":journal.failure}),
+            json!({"run_id":journal.run_id,"reason":journal.failure,"cleanup_observation_error":cleanup_observation_error}),
         )?;
     }
     let _ = observer.shutdown(Duration::from_secs(2));
     result
+}
+
+fn record_start_failure(
+    journal: &mut Journal,
+    error: &anyhow::Error,
+    observe_cleaned: impl FnOnce() -> Result<bool>,
+) -> Option<String> {
+    let mut cleanup_observation_error = None;
+    if journal.agent_launch_requested
+        && !journal.agent_cleaned
+        && journal.launch_recovery == LaunchRecovery::Clear
+    {
+        // The caller retains this run's freshly created manual-reset event.
+        // A host signal before exit remains observable after the process wait
+        // reports exit; neither that exit nor a missing signal proves cleanup.
+        match observe_cleaned() {
+            Ok(true) => journal.agent_cleaned = true,
+            Ok(false) => (),
+            Err(error) => cleanup_observation_error = Some(format!("{error:#}")),
+        }
+    }
+    let mut reason = format!("{error:#}");
+    if let Some(diagnostic) = &cleanup_observation_error {
+        reason.push_str(&format!(
+            "; observing host cleanup confirmation failed: {diagnostic}"
+        ));
+    }
+    journal.fail(reason);
+    cleanup_observation_error
 }
 
 fn wait_start(
@@ -769,15 +807,20 @@ fn persist_startup_facts(journal: &mut Journal, policy: &StartupPolicy) -> Resul
     }
     Ok(())
 }
+fn record_authority_change(journal: &mut Journal, change: &SessionChange) -> bool {
+    journal.local_takeover |= change.causes.local_takeover;
+    // Startup notifications never become an exemption after the host launch.
+    // A coalesced unlock or unchanged connection epoch cannot erase a lock.
+    change.causes.local_takeover || change.causes.logoff || change.causes.lock
+}
+
 fn changed(journal: &mut Journal, observer: &SessionObserver) -> Result<bool> {
     let mut revoked = false;
     let deadline = Instant::now() + native::CONFIRM;
     loop {
         match observer.try_recv() {
             Ok(Some(change)) => {
-                journal.local_takeover |= change.causes.local_takeover;
-                revoked |=
-                    change.causes.local_takeover || change.causes.logoff || change.causes.lock;
+                revoked |= record_authority_change(journal, &change);
                 if revoked {
                     save(journal)?;
                 }
@@ -1020,3 +1063,6 @@ fn recover(directory: &Path) -> Result<()> {
         json!({"run_id":journal.run_id,"host_stop_required":host_stop_required,"host_status_error":host_status_error}),
     )
 }
+
+#[cfg(test)]
+mod tests;

@@ -44,7 +44,22 @@ mod window_stream;
 mod windows_session;
 
 #[cfg(windows)]
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    use std::io::Write;
+    let mut logs = None;
+    match run(&mut logs) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // Keep redirected native handles alive until the terminal error is
+            // written. Result's default Termination reports only after locals drop.
+            let _ = writeln!(std::io::stderr().lock(), "Error: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
     let mut args = std::env::args().skip(1);
@@ -60,7 +75,7 @@ fn main() -> anyhow::Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         );
-        let _logs = logging::Logs::open(&std::env::temp_dir().join(name))?;
+        *logs = Some(logging::Logs::open(&std::env::temp_dir().join(name))?);
         return fixture::Fixture::run_standalone();
     }
     if std::env::args().nth(1).as_deref() == Some("--text-fixture") {
@@ -163,10 +178,13 @@ fn main() -> anyhow::Result<()> {
             ),
         }
     }
-    let _logs = log_directory
+    *logs = log_directory
         .as_deref()
         .map(logging::Logs::open)
         .transpose()?;
+    let mut startup_cleanup =
+        windows_session::StartupCleanup::new(settings.session_control.as_deref())
+            .context("establish no-input startup cleanup authority")?;
     ensure!(
         settings.windows.len() + settings.app_windows.len() <= 64,
         "at most 64 explicitly authorized windows are supported"
@@ -174,17 +192,24 @@ fn main() -> anyhow::Result<()> {
     let identity = anyremote_session::Identity::load(
         &identity.context("--identity server.json is required")?,
     )?;
+    // Complete fallible local setup before a native actor needs shutdown.
+    let tokio = tokio::runtime::Runtime::new()?;
     let (ready, result) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("anyremote-windows".into())
         .spawn(move || runtime::run(settings, ready))?;
-    let bridge = result
-        .recv()
-        .context("Windows host initialization stopped")??;
-    let tokio = tokio::runtime::Runtime::new()?;
+    let bridge = match result.recv() {
+        Ok(Ok(bridge)) => bridge,
+        Ok(Err(error)) => return Err(join_failed_startup(thread, Some(error))),
+        Err(_) => return Err(join_failed_startup(thread, None)),
+    };
     let result = tokio.block_on(async {
         let result = match anyremote_session::Server::bind(listen, &identity) {
-            Ok(server) => network::serve(server, bridge.clone()).await,
+            Ok(server) => {
+                // From this point the runtime exclusively proves input cleanup.
+                startup_cleanup.disarm();
+                network::serve(server, bridge.clone()).await
+            }
             Err(error) => Err(error),
         };
         let _ = bridge.send(runtime::Message::Stop).await;
@@ -196,6 +221,32 @@ fn main() -> anyhow::Result<()> {
     cleanup?;
     result
 }
+
+#[cfg(windows)]
+fn join_failed_startup(
+    thread: std::thread::JoinHandle<anyhow::Result<()>>,
+    reported: Option<anyhow::Error>,
+) -> anyhow::Error {
+    // An error sent through Ready can precede native teardown. Wait before the
+    // startup guard or redirected logs drop; no network request was admitted.
+    match (reported, thread.join()) {
+        (Some(error), Ok(_)) => error,
+        (None, Ok(Err(error))) => {
+            error.context("Windows host initialization stopped before readiness")
+        }
+        (None, Ok(Ok(()))) => {
+            anyhow::anyhow!("Windows host initialization stopped before readiness")
+        }
+        (reported, Err(_)) => reported
+            .unwrap_or_else(|| {
+                anyhow::anyhow!("Windows host initialization stopped before readiness")
+            })
+            .context("Windows host initialization thread panicked during teardown"),
+    }
+}
+
+#[cfg(all(windows, test))]
+mod startup_tests;
 
 #[cfg(not(windows))]
 fn main() {

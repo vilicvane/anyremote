@@ -9,7 +9,8 @@ param(
     [switch]$AppFixture,
     [switch]$Desktop,
     [switch]$LocalFixtureEvidence,
-    [switch]$ReturnLocal
+    [switch]$ReturnLocal,
+    [switch]$RetainAppOnReturn
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,7 @@ if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw 'Missing a
 if (-not (Test-Path -LiteralPath $IdentityFile -PathType Leaf)) { throw 'IdentityFile must exist.' }
 if ([string]::IsNullOrWhiteSpace($LauncherId)) { throw 'LauncherId is required.' }
 if ($Desktop -and -not $AppFixture) { throw '-Desktop requires the dedicated -AppFixture, never an arbitrary APP.' }
+if ($RetainAppOnReturn -and (-not $ReturnLocal -or -not $Desktop)) { throw '-RetainAppOnReturn requires -ReturnLocal -Desktop.' }
 if ($LocalFixtureEvidence -and (-not $AppFixture -or -not $Desktop -or $env:COMPUTERNAME -cne 'ANYREMOTE-LAB' -or
     -not [Net.IPAddress]::IsLoopback([Net.IPEndPoint]::Parse($Endpoint).Address))) {
     throw '-LocalFixtureEvidence requires the dedicated desktop APP fixture on the ANYREMOTE-LAB loopback endpoint.'
@@ -172,6 +174,8 @@ $result = [ordered]@{
     passed = $false; endpoint = $Endpoint; launcher_id = $LauncherId; checks = $checks
     app_fixture = [bool]$AppFixture
     app = $null; windows = @(); client_pid = $null; return_local_requested = [bool]$ReturnLocal
+    return_local_attempted = $false; post_return_launch_outcome = 'not_attempted'
+    retain_app_on_return = [bool]$RetainAppOnReturn; retained_app = $null; desktop_return = $null
     video_samples = $videoSamples; return_denial_source = $null
     error = $null; error_stack = $null; cleanup_error = $null; remote_app_cleanup = 'not_started'
 }
@@ -251,7 +255,7 @@ function Open-FixtureReceipts {
     if ($log.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Fixture log must not be a reparse point.' }
     $script:fixtureProcess = $process
     $script:fixtureReceipts = [RemoteFixtureReceipts]::new($log.FullName)
-    $result.local_fixture = @{ process_id=$process.Id; created_100ns=$started.ToFileTimeUtc(); image=$expected; log=$log.FullName; receipts=@() }
+    $result.local_fixture = @{ process_id=$process.Id; created_100ns=$started.ToFileTimeUtc(); image=$expected; log=$log.FullName; session_id=$process.SessionId; receipts=@() }
 }
 
 function Read-Fixture([int]$WaitMilliseconds) {
@@ -731,6 +735,155 @@ function Assert-DesktopSwitch($Window) {
     Check 'Same-connection APP to desktop to APP preserves the login and APP; held input is cleaned, whole-display pixels/F24 and nonclient button ownership pass.'
 }
 
+function Prepare-DesktopReturn($Window) {
+    $evidence = [ordered]@{ native_root = 0; native_mark = $null; native_return_mark = $null; native_down = $null; native_up = $null }
+    $result.desktop_return = $evidence
+    $result.retained_app = @{
+        app = $script:ownedApp; windows = $result.windows
+        windows_session_id = $initialSession.windows_session_id
+        session_identity = $initialSession.session_identity; generation = $initialSession.generation
+        local_process = $null; native_windows = @()
+    }
+    if ($LocalFixtureEvidence) {
+        if ($Window.title -notmatch '^AnyRemote source (\d+)$') { throw 'Retained APP window is not a named native fixture source.' }
+        $ordinal = [int]$Matches[1]
+        $created = foreach ($source in @(1, 2)) {
+            Wait-Fixture { param($e) $e.event -eq 'fixture_family' -and $e.action -eq 'created' -and $e.kind -eq 'top_level' -and $e.ordinal -eq $source }
+        }
+        $evidence.native_root = [ulong]($created | Where-Object ordinal -EQ $ordinal).hwnd
+        if ($evidence.native_root -eq 0 -or $script:fixtureProcess.SessionId -ne $initialSession.windows_session_id) {
+            throw 'Retained native fixture does not belong to the granted Windows session.'
+        }
+        $result.retained_app.local_process = @{
+            process_id = $result.local_fixture.process_id; created_100ns = $result.local_fixture.created_100ns
+            image = $result.local_fixture.image; log = $result.local_fixture.log; session_id = $result.local_fixture.session_id
+        }
+        $result.retained_app.native_windows = @($created | ForEach-Object hwnd)
+    }
+
+    $mark = $script:observed.Count
+    $appView = Reply @{ cmd = 'attach'; window_id = $Window.window_id } 'Attached'
+    $appId = [ulong]$appView.attachment.id
+    if ($appView.attachment.target.Window.app_id -ne $script:ownedApp.app_id -or $appView.view.Window.process_id -ne $script:ownedApp.process_id) {
+        throw 'Desktop return preparation selected another APP lifetime.'
+    }
+    $frame = Wait-Client { param($e) $e.event -eq 'frame' -and $e.presented -and $e.attachment -eq $appId -and $e.mapping.Window.window_id -eq $Window.window_id } $mark
+    $geometry = $frame.mapping.Window.geometry
+    $points = ,@([int]($geometry.client[0] - $geometry.capture_origin[0] + 100), [int]($geometry.client[1] - $geometry.capture_origin[1] + 75))
+    Focus-Fixture $appId $Window.window_id $points
+    $current = Current-Pixels $appId $points
+    $geometry = $current.header.mapping.Window.geometry
+    $display = (Reply @{ cmd = 'list-displays' } 'Displays').displays | Where-Object primary | Select-Object -First 1
+    if (-not $display) { throw 'Desktop return requires an authorized primary display.' }
+    $mark = $script:observed.Count
+    $desktopView = Reply @{ cmd = 'desktop'; display_id = $display.display_id } 'Attached'
+    $desktopId = [ulong]$desktopView.attachment.id
+    if ($desktopId -eq $appId -or $desktopView.attachment.connection_id -ne $appView.attachment.connection_id -or
+        $desktopView.attachment.target.Desktop.display_id -ne $display.display_id) { throw 'Desktop return changed connection or selected another display.' }
+    $frame = Wait-Client { param($e) $e.event -eq 'frame' -and $e.presented -and $e.attachment -eq $desktopId } $mark
+    if ($frame.mapping.Desktop.display_id -ne $display.display_id -or $frame.mapping.Desktop.revision -ne $display.revision -or
+        $frame.size[0] -ne ($display.bounds[2] - $display.bounds[0]) -or $frame.size[1] -ne ($display.bounds[3] - $display.bounds[1])) {
+        throw 'Desktop return frame does not match the selected topology.'
+    }
+    $reset = Reply @{ cmd = 'inputreset' } 'InputResult'
+    if ($reset.attachment -ne $desktopId -or -not $reset.state.keyboard.synchronized -or $reset.state.keyboard.pressed.Count -ne 0 -or $reset.state.buttons.Count -ne 0) {
+        throw 'Desktop return did not start with empty synchronized input ownership.'
+    }
+    $null = Wait-DesktopReady $desktopId $frame.mapping_id
+    $points = ,@([int]($geometry.client[0] - $display.bounds[0] + 100), [int]($geometry.client[1] - $display.bounds[1] + 75))
+    if (($geometry.client[2] - $geometry.client[0]) -le 144 -or ($geometry.client[3] - $geometry.client[1]) -le 75 -or
+        $points[0][0] -lt 0 -or $points[0][1] -lt 0 -or $points[0][0] -ge $frame.size[0] -or $points[0][1] -ge $frame.size[1]) {
+        throw 'Desktop return fixture click is outside its native client or selected display.'
+    }
+    $currentWindow = @((Reply @{ cmd = 'list' } 'Windows').windows | Where-Object window_id -EQ $Window.window_id)
+    if ($currentWindow.Count -ne 1 -or $currentWindow[0].process_id -ne $script:ownedApp.process_id -or -not $currentWindow[0].foreground -or
+        ($currentWindow[0].geometry.client -join ',') -cne ($geometry.client -join ',')) {
+        throw 'Fixture foreground or client geometry changed before the desktop return click.'
+    }
+    if ($LocalFixtureEvidence) { $focusMark = Fixture-Mark }
+    Click-DesktopPoint $points[0]
+    if ($LocalFixtureEvidence) {
+        $focus = Wait-Fixture { param($e) $e.event -eq 'fixture_desktop' -and $e.action -eq 'pointer_focus' -and $e.hwnd -eq $evidence.native_root } $focusMark
+        if ($focus.foreground -ne $evidence.native_root -or $focus.focus -ne $evidence.native_root) { throw 'Desktop return click did not focus the exact native fixture.' }
+        $evidence.native_focus = $focus
+    }
+    $focused = @((Reply @{ cmd = 'list' } 'Windows').windows | Where-Object window_id -EQ $Window.window_id)
+    if ($focused.Count -ne 1 -or $focused[0].process_id -ne $script:ownedApp.process_id -or -not $focused[0].foreground) {
+        throw 'Desktop return foreground is not the retained APP window.'
+    }
+    $evidence.cursor = Park-DesktopProbe $desktopId $display $points $geometry.client $evidence.native_root
+    $before = Current-Pixels $desktopId $points
+    Tap-DesktopKey 135
+    $evidence.white = Assert-DesktopColor $desktopId $display $points $true $before.header.capture_timestamp_100ns
+    Tap-DesktopKey 135
+    $evidence.black = Assert-DesktopColor $desktopId $display $points $false $evidence.white.presented.header.capture_timestamp_100ns
+    $evidence.display = $display
+    $evidence.app_view = $appView
+    $evidence.desktop_view = $desktopView
+    if ($LocalFixtureEvidence) { $evidence.native_mark = Fixture-Mark }
+    $evidence.held_shift_ack = Reply @{ cmd = 'key'; message = 256; virtual_key = 160; lparam = 2752513 } 'InputResult'
+    $held = $evidence.held_shift_ack
+    if ($held.attachment -ne $desktopId -or -not $held.state.keyboard.synchronized -or $held.state.keyboard.pressed.Count -ne 1 -or
+        $held.state.keyboard.pressed[0].scan_code -ne 42 -or $held.state.buttons.Count -ne 0) { throw 'Desktop did not own exactly the return-test Shift key.' }
+    if ($LocalFixtureEvidence) {
+        $evidence.native_down = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $evidence.native_root -and $e.message -eq 256 -and $e.wparam -eq 16 -and (([ulong]$e.lparam -shr 16) -band 0xff) -eq 0x2a } $evidence.native_mark
+    }
+}
+
+function Get-DesktopReturnShiftReceipts {
+    $evidence = $result.desktop_return
+    $script:fixtureObserved | Select-Object -Skip $evidence.native_mark | Where-Object { $_.event -eq 'fixture_input' -and
+        $_.hwnd -eq $evidence.native_root -and $_.wparam -eq 16 -and (([ulong]$_.lparam -shr 16) -band 0xff) -eq 0x2a -and $_.message -in @(256, 257) }
+}
+
+function Assert-DesktopReturnHeld {
+    $evidence = $result.desktop_return
+    $evidence.native_return_mark = Fixture-Mark
+    $events = @(Get-DesktopReturnShiftReceipts)
+    $downs = @($events | Where-Object message -EQ 256).Count
+    $ups = @($events | Where-Object message -EQ 257).Count
+    $evidence.pre_return_shift_ownership = @{ down = $downs; up = $ups; events = $events }
+    if ($downs -ne 1 -or $ups -ne 0) { throw 'Desktop Shift was released or repeated before ReturnLocal was sent.' }
+}
+
+function Assert-DesktopReturn($Before, $Returned, [int]$After) {
+    $evidence = $result.desktop_return
+    $evidence.before = $Before
+    $evidence.returned = $Returned
+    # Never send the sender's physical Shift UP here: the native UP must be
+    # caused by ReturnLocal cleanup before this client quits or detaches.
+    if ($LocalFixtureEvidence) {
+        $evidence.native_up = Wait-Fixture { param($e) $e.event -eq 'fixture_input' -and $e.hwnd -eq $evidence.native_root -and
+            $e.message -eq 257 -and $e.wparam -eq 16 -and (([ulong]$e.lparam -shr 16) -band 0xff) -eq 0x2a -and $e.count -gt $evidence.native_down.count } $evidence.native_return_mark
+    }
+    $status = (Reply @{ cmd = 'windows-session' } 'WindowsSessionStatus').status
+    if ($status.state -ne 'LocalOnly' -or $status.cleanup -ne 'Complete') {
+        $changed = Wait-Client { param($e) $e.message.WindowsSessionChanged.status.state -eq 'LocalOnly' -and
+            $e.message.WindowsSessionChanged.status.cleanup -eq 'Complete' -and $e.message.WindowsSessionChanged.status.revision -ge $status.revision } $After 60
+        $status = $changed.message.WindowsSessionChanged.status
+    }
+    if ($status.generation -ne $initialSession.generation -or $status.session_identity -cne $initialSession.session_identity -or
+        $status.windows_session_id -ne $initialSession.windows_session_id -or $status.revision -le $Before.revision) {
+        throw 'Desktop return completed against another Windows session or authorization generation.'
+    }
+    $alive = @((Reply @{ cmd = 'apps' } 'Apps').apps | Where-Object app_id -EQ $script:ownedApp.app_id)
+    if ($alive.Count -ne 1 -or $alive[0].process_id -ne $script:ownedApp.process_id -or $alive[0].state -ne 'Running') {
+        throw 'Original APP did not remain Running after desktop return.'
+    }
+    if ($LocalFixtureEvidence) {
+        $null = Fixture-Mark
+        if ($script:fixtureProcess.HasExited) { throw 'The retained native APP process exited during return.' }
+        $events = @(Get-DesktopReturnShiftReceipts)
+        $downs = @($events | Where-Object message -EQ 256).Count
+        $ups = @($events | Where-Object message -EQ 257).Count
+        if ($downs -ne 1 -or $ups -ne 1) { throw 'Desktop return must produce exactly one native Shift DOWN/UP pair.' }
+        $evidence.shift_ownership = @{ down = $downs; up = $ups; events = $events }
+    }
+    $evidence.status = $status
+    $evidence.retained_app = $alive[0]
+    $result.remote_app_cleanup = 'retained_after_desktop_return; external host-exit verification required'
+}
+
 function Close-OwnedApp {
     if ($null -eq $script:ownedApp -or $script:ownedAppExited) { return }
     if ($script:returnRequested) { throw 'Remote authority was already returned; leave this APP for local recovery.' }
@@ -836,22 +989,42 @@ try {
     Assert-PresentedWindow $videoWindow 'reconnected'
     Check 'The same APP window produces a new attachment and actual presented pixels after reconnect.'
 
-    Close-OwnedApp
-    if (@((Reply @{ cmd = 'apps' } 'Apps').apps | Where-Object app_id -EQ $appId).Count -ne 0) { throw 'Exited APP remains in the live directory.' }
-    Check 'CloseApp requested ordinary close and AppExited confirmed that this test-owned APP exited.'
+    if ($RetainAppOnReturn) {
+        Prepare-DesktopReturn $videoWindow
+    } else {
+        Close-OwnedApp
+        if (@((Reply @{ cmd = 'apps' } 'Apps').apps | Where-Object app_id -EQ $appId).Count -ne 0) { throw 'Exited APP remains in the live directory.' }
+        Check 'CloseApp requested ordinary close and AppExited confirmed that this test-owned APP exited.'
+    }
 
     if ($ReturnLocal) {
         $beforeReturn = (Reply @{ cmd = 'windows-session' } 'WindowsSessionStatus').status
         if ($beforeReturn.state -ne 'RemoteAllowed') { throw 'Authority was revoked before explicit return.' }
-        $returned = (Reply @{ cmd = 'return-local'; expected_revision = $beforeReturn.revision } 'LocalReturnRequested').status
+        if ($RetainAppOnReturn -and ($beforeReturn.generation -ne $initialSession.generation -or $beforeReturn.session_identity -cne $initialSession.session_identity)) {
+            throw 'Windows session grant changed while desktop return held Shift.'
+        }
+        if ($RetainAppOnReturn -and $LocalFixtureEvidence) { Assert-DesktopReturnHeld }
+        $returnMark = $script:observed.Count
+        # A reply timeout cannot prove revocation was not accepted. Preserve the
+        # APP from this point, including if a future caller reuses Close-OwnedApp.
         $script:returnRequested = $true
+        $result.return_local_attempted = $true
+        $returned = (Reply @{ cmd = 'return-local'; expected_revision = $beforeReturn.revision } 'LocalReturnRequested').status
+        $result.return_reply = $returned
         if ($returned.generation -ne $beforeReturn.generation -or $returned.revision -le $beforeReturn.revision -or $returned.state -eq 'RemoteAllowed') {
             throw 'ReturnLocal did not revoke this exact grant with a newer revision.'
         }
+        if ($RetainAppOnReturn) {
+            Assert-DesktopReturn $beforeReturn $returned $returnMark
+            $proof = if ($LocalFixtureEvidence) { 'received exactly one native Shift DOWN/UP pair' } else { 'reported held-input cleanup; native Shift UP was not independently observed' }
+            Check "Desktop ReturnLocal $proof and reached LocalOnly/Complete in the same logon grant; the original APP remains Running for independent host-exit retention checks."
+        }
         $status = (Reply @{ cmd = 'windows-session' } 'WindowsSessionStatus').status
         if ($status.generation -ne $beforeReturn.generation -or $status.state -eq 'RemoteAllowed') { throw 'Remote permission resumed without a new local grant.' }
+        $result.post_return_launch_outcome = 'unconfirmed; an additional APP may exist; inspect the saved reply and host evidence'
         $id = Send-Client @{ cmd = 'launch'; launcher_id = $LauncherId }
         $denied = Wait-Client { param($event) $event.id -eq $id -and $event.event -in @('error', 'reply') }
+        $result.post_return_launch_reply = $denied
         $localDenial = $denied.event -eq 'error' -and $denied.code -eq 'command' -and
             $denied.message -eq 'Windows session does not permit remote control; local authorization is required'
         $serverDenial = $denied.event -eq 'reply' -and $denied.message.Error.error.code -eq 'SessionUnavailable'
@@ -859,8 +1032,15 @@ try {
             throw 'Launch remained admitted after authority was returned.'
         }
         $result.return_denial_source = if ($serverDenial) { 'host_reply' } else { 'client_admission' }
+        $result.post_return_launch_outcome = "rejected_by_$($result.return_denial_source)"
         $stillDenied = (Reply @{ cmd = 'windows-session' } 'WindowsSessionStatus').status
         if ($stillDenied.generation -ne $beforeReturn.generation -or $stillDenied.state -eq 'RemoteAllowed') { throw 'Host did not retain the revoked generation after the denied request.' }
+        if ($RetainAppOnReturn) {
+            if ($stillDenied.state -ne 'LocalOnly' -or $stillDenied.cleanup -ne 'Complete' -or
+                $stillDenied.session_identity -cne $initialSession.session_identity -or $stillDenied.windows_session_id -ne $initialSession.windows_session_id -or
+                $stillDenied.revision -lt $result.desktop_return.status.revision) { throw 'Desktop return did not retain its confirmed cleanup barrier.' }
+            $result.desktop_return.final_status = $stillDenied
+        }
         Check "ReturnLocal revoked this grant at a newer revision; host status retained the revocation and launch was rejected by $($result.return_denial_source). Client admission alone does not prove a server rejection; native console/lock restoration is checked by the coordinator harness."
     }
     $result.passed = $true
@@ -870,15 +1050,19 @@ try {
 } finally {
     if ($null -ne $script:client) {
         if (-not $result.passed -and $null -ne $script:ownedApp -and -not $script:ownedAppExited) {
-            try {
-                if (-not $script:connected) {
-                    $mark = $script:observed.Count
-                    $id = Send-Client @{ cmd = 'reconnect' }
-                    $null = Wait-Client { param($event) $event.event -eq 'connected' -and $event.id -eq $id } $mark
-                    $null = Wait-Client { param($event) $null -ne $event.message.WindowsSessionStatus } $mark
-                }
-                Close-OwnedApp
-            } catch { $result.cleanup_error = $_.Exception.Message; $result.remote_app_cleanup = 'unconfirmed; no process was killed' }
+            if ($RetainAppOnReturn) {
+                $result.remote_app_cleanup = 'retained_after_incomplete_acceptance; local recovery required; no close requested'
+            } else {
+                try {
+                    if (-not $script:connected) {
+                        $mark = $script:observed.Count
+                        $id = Send-Client @{ cmd = 'reconnect' }
+                        $null = Wait-Client { param($event) $event.event -eq 'connected' -and $event.id -eq $id } $mark
+                        $null = Wait-Client { param($event) $null -ne $event.message.WindowsSessionStatus } $mark
+                    }
+                    Close-OwnedApp
+                } catch { $result.cleanup_error = $_.Exception.Message; $result.remote_app_cleanup = 'unconfirmed; no process was killed' }
+            }
         }
         try {
             if (-not $script:client.Process.HasExited) {

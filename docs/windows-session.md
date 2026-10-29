@@ -2,7 +2,7 @@
 
 本阶段把显式选择的 Windows 登录、远端显示、配置启动的 APP 与 QUIC 调试协议接在一起。目标用户必须已登录，开始时处于明确的 Active / Unlocked 状态；锁定、锁态未知或非活动会话在创建 run journal、注册 provider 和发起连接前拒绝，需先在本机解锁。网络客户端不能选择任意用户、提交密码、传入可执行路径或恢复已撤销的授权。
 
-2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换与普通桌面 OLE 捕获／安全取消检查点：`run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查及 `regression-11` 的 36 项回归，共 84 项使用同一冻结 host/client 二进制通过。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查收尾无剩余阻断发现，详见 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。这些运行使用来宾 console；尚未通过协调器验收新增 `-Desktop` 接管／归还，不能把末节历史会话验收当作该路径的新验收。APP scope OLE、桌面 TSF、UAC/安全桌面、高完整性输入、并行视图及产品客户端仍未完成。
+2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换与普通桌面 OLE 捕获／安全取消检查点：`run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查及 `regression-11` 的 36 项回归，共 84 项使用同一冻结 host/client 二进制通过。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查收尾无剩余阻断发现，详见 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续协调器桌面检查点又通过启动失败的正式 Recover，以及 `-Desktop` 接管、持键归还和 Stop 后原 APP 保留，见下文。APP scope OLE、桌面 TSF、UAC/安全桌面、高完整性输入、并行视图及产品客户端仍未完成。
 
 ## 状态归属
 
@@ -175,6 +175,10 @@ provider 的既有 worker 消费通知后更新单调活动时钟，`GetLastInpu
 
 `launch_recovery` 是新的必填字段。发起 host 启动前写入 `Unknown`；成功记录已验证的 host 身份后设为 `Clear`。验证失败、主线程从未恢复时，公共 `Error::LaunchCleanup` 保留精确 `ProcessLifetime` 句柄，协调器将独立的 `ProcessLifetimeIdentity`（PID/创建时间）记录为 `Suspended` 并尝试终止；只有确认该进程退出，才能撤回启动意图。Recover 只对这类明确未运行的进程执行强身份清理，不把正常 host 的退出当作 `Cleaned`。身份读取失败、权限拒绝或创建结果不明均保持 Pending，并禁止主动归还 provider/console。缺少该字段的历史 journal 保留对应旧二进制处理，不迁移或填默认值。
 
+已恢复执行的 host 若在开放网络输入前发生配置或初始化错误，由经过精确登录／协调器身份校验的启动守卫明确发送 `Cleaned`。守卫还必须消费协调器在本轮启动前仅授予一次的 auto-reset `StartupClaim`；用户句柄只能等待、不能重新置位，重复 host 不会取得清理权。host 与协调器必须同时更新。进入网络处理前，守卫立即撤销，之后只有运行时能确认实际输入／文本清理。协调器的失败路径会保存已收到的清理证明，即使 host 已退出；缺少该事件时仍不以进程消失或未见 Ready 推断安全。初始化失败先等待原生线程退出，日志句柄一直保留到终止错误写出，避免启动失败只留下空文件。参数、日志或守卫身份校验本身失败，以及进程突然终止，仍可能没有清理证明，不能自动补写旧记录。
+
+启动准入还要求收到真实 remote-connect 通知，并将处理该通知时查询到的 `connect_time` 与当前连接对照，避免仅凭先到达的远程状态快照提前启动。remote-disconnect 或连接 epoch 改变会撤销此前的准入依据。WTS 通知本身只带事件类型和会话 ID，并不携带连接时间；查询若已跨越另一次重连，仍不能把它当作该连接的原子凭据。这一门槛不保证后续通知已全部排空，启动后的 lock／logoff／本地接管仍会撤权。
+
 本轮实测 provider/console 切换不能保证保留已有锁态；`LockWorkStation` 又是异步请求，终止调用进程不能撤销已提交的锁屏。因此协调器移除了自动锁屏 helper，不接受从锁定状态开始接管，也不以“先锁再连接”或“接回后补锁”声称无暴露。异常记录若原先为 Locked，则保持 Pending，等待用户实际在本机接回和原生 Close 证据；不会主动 Close、连接 console 或锁屏。自动保持或恢复原锁态当前不支持，后续需单独确定平台方案和验收。公共 `Session::lock` 仍是显式原生 API，不参与此自动恢复流程。自定义 provider 使用过的登录不能交给普通 RDP 的已知限制仍在，见 [预研边界](research-reference.md)。
 
 ## 验收
@@ -201,13 +205,23 @@ ACL 脚本只解析替代的安全描述符，不修改本机 ACL/注册表；Ru
 ./scripts/Test-RemoteApps.ps1 -BinaryDirectory .\target\debug `
   -Endpoint 'REMOTE_IP:47990' -IdentityFile C:\AnyRemote\ClientIdentity\client.json `
   -EvidenceDirectory .\artifacts\remote-desktop-NEW_RUN -LauncherId fixture -AppFixture -Desktop
+
+# 归还时仍持有桌面按键，并保留原 APP 供 Stop 后独立核对。
+./scripts/Test-RemoteApps.ps1 -BinaryDirectory .\target\debug `
+  -Endpoint 'REMOTE_IP:47990' -IdentityFile C:\AnyRemote\ClientIdentity\client.json `
+  -EvidenceDirectory .\artifacts\remote-desktop-return-NEW_RUN `
+  -LauncherId fixture -AppFixture -Desktop -ReturnLocal -RetainAppOnReturn
 ```
 
-该脚本还会实际附着、解码，并重新捕获 viewer 像素，在断线前后分别验证呈现、不同 attachment 和增长的源采集时间。只有显式 `-AppFixture` 才要求两个测试窗口、固定色板，并发送 F24 验证白色变化后恢复黑色；普通 launcher 不执行这些输入或内容断言。`-ReturnLocal` 会在 APP 正常退出后请求归还，并检查后续启动被拒绝。完成归还仍需检查协调器的 `returned` 与日志，而不能只凭协议请求被接受。
+该脚本还会实际附着、解码，并重新捕获 viewer 像素，在断线前后分别验证呈现、不同 attachment 和增长的源采集时间。只有显式 `-AppFixture` 才要求两个测试窗口、固定色板，并发送 F24 验证白色变化后恢复黑色；普通 launcher 不执行这些输入或内容断言。`-ReturnLocal` 默认在 APP 正常退出后请求归还，并检查后续启动被拒绝。完成归还仍需检查协调器的 `returned` 与日志，而不能只凭协议请求被接受。
+
+组合 `-RetainAppOnReturn -ReturnLocal -Desktop` 会保留本轮 APP，在新的桌面 attachment 中持有 Shift 后请求归还，并等待同一授权代际的 `LocalOnly`／`CleanupComplete`。在专用 `ANYREMOTE-LAB` 回环环境增加 `-LocalFixtureEvidence`，会在发送归还前确认本阶段恰好 DOWN 1／UP 0，再从这个新边界核对实际 UP，最终要求 DOWN／UP 各一次。检查发生在客户端退出或清理本地按键前，客户端补发的释放不能充当源端清理证据。归还结果不明时保留 APP 和证据。测试结果中的原进程身份用于后续独立核对：正式协调器 `Return`／`Stop` 完成后确认真实 provider Close、原 console 恢复、原 APP 的 PID／创建时间／token 不变，再对该实例普通关闭。此脚本本身不执行协调器停止或宣称已完成这部分证明。
 
 `-Desktop` 要求同时使用 `-AppFixture`，新增同连接 APP → 主显示器桌面 → 原 APP 检查：Windows 登录/授权 generation 与 APP PID 不变，attachment 换代，桌面物理尺寸与显示 ID/revision 对应，F24 改变解码和 viewer 实际像素，标题栏按下/释放有独立按钮所有权，持键切换后完成清理。仅在 `ANYREMOTE-LAB` 回环端点增加 `-LocalFixtureEvidence`，才自动读取本轮 APP 原生日志并检查 Shift UP、菜单/下拉框、无焦点 reset、隐藏捕获及隐藏 owner 菜单；其他环境须另核对原生回执。隐藏菜单的 Esc/Enter 分开发送 DOWN/UP，核验菜单结束后 UP 仍同步。协议清理状态不能代替原生输入回执；显示拓扑变化后的旧 ID 拒绝仍需端到端验收。
 
 2026-10-29 前一切换检查点的 `run-10` 通过八项 APP/桌面检查，包括隐藏菜单 Esc/Enter 分离 DOWN/UP 的原生回执与同步 ACK；`regression-06` 通过基线 15 项、窗口家族/焦点 13 项、媒体隔离 8 项。两轮使用同一 host/client 二进制，各阶段退出码 0，无强制终止或清理错误。脚本在新的窗口家族按键 DOWN 前等待实际呈现与同步且非 arming 的输入状态，不强制 focus/reset，也不重放被拒绝输入。后续 OLE 最终快照已以 `run-11`／`regression-11` 重跑这两类验收，历史失败与最终结果分别见 [桌面往返记录](remote-debug.md#桌面往返验证记录2026-10-29) 和 [OLE 记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。运行范围仍为普通权限 console host/client、QUIC 回环与软件路径，不证明协调器 provider/IDD 桌面交接、`ReturnLocal`、硬件或跨机器全链路。
+
+2026-10-29 协调器桌面检查点使用 `artifacts/windows-desktop-session-20261029/` 的独立运行记录。`run-03` 的原始 BOM 配置在开放网络前被拒绝，实际错误落盘、无 Ready，协调器保存真实 Cleaned 与 provider Close 后正式 Recover 达到 Complete，独立查询确认原 console；原失败退出码 1 保留。`run-04` 经正式 provider／IDD 取得 3840×2160 桌面，九项 APP／桌面／重连／持键归还检查通过，正式 Return／Stop 均完成。host 退出后，原 APP 的 PID／创建时间／镜像／Medium token 与两个源 HWND 不变，保存证据后仅普通关闭，退出码 0。归还后的 launch 拒绝来自客户端准入，未冒充服务器拒绝。此轮仍为同 VM QUIC 回环、软件编解码和已批准的来宾 IDD 实验开关，不代表硬件、WAN、UAC 或普通 Windows 安装的完整验收；失败历史、配套二进制及审查结论见 [.agents/project-memory/59.md](../.agents/project-memory/59.md)。
 
 在 `ANYREMOTE-LAB` 或隔离对照 VM `ANYREMOTE-A9457` 中，可将 launcher 指向本轮 `anyremote-windows-host.exe`，参数为 `["--app-fixture"]`。它作为独立 APP 创建两个原生测试窗口，可用 F4 隐藏 owner 菜单、F5 隐藏捕获窗口、F6 清除焦点、F7 下拉框、F8 菜单、F9 模态框、F10 新窗口、F11 关闭当前窗口、F24 黑白切换；关闭最后一个窗口后进程退出。每次启动的日志在目标用户 `%TEMP%\anyremote-app-fixture-*`。该入口不需要 stdin，也不向普通用户桌面开放测试注入。F4/F5 不能替代 OLE 验收：正式桌面 OLE 路径另用独立进程 fixture 验证 message-only 捕获、异步 `WM_CANCELMODE` 完成后的语义取消及零 Drop，入口见 [OLE 验收](remote-debug.md#验收入口)。这不扩张 APP scope，也不保证任意第三方源接受取消；拒绝取消时保留隔离，不因期限到达强制松开鼠标。
 

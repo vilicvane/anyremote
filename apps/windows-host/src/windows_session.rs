@@ -4,12 +4,14 @@ use anyhow::{Context, Result, ensure};
 use anyremote_session::{
     CleanupResult, WindowsSessionInfo, WindowsSessionReason as Reason, WindowsSessionState as State,
 };
-use anyremote_windows_session::{ConnectionState, LockState, Session, SessionObserver};
+use anyremote_windows_session::{
+    ConnectionState, LockState, Session, SessionIdentity, SessionObserver,
+};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::*,
     },
     core::PCWSTR,
@@ -38,11 +40,8 @@ struct Control {
     input_activity: Handle,
 }
 fn open(config: &AgentConfig, signal: AgentSignal, modify: bool) -> Result<Handle> {
-    let name: Vec<_> = config
-        .event_name(signal)
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let name = config.event_name(signal);
+    let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
     let access = if modify {
         SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE
     } else {
@@ -50,9 +49,9 @@ fn open(config: &AgentConfig, signal: AgentSignal, modify: bool) -> Result<Handl
     };
     // SAFETY: the coordinator created this exact protected event; opening never
     // creates objects or grants rights that are absent from its ACL.
-    Ok(Handle(unsafe {
-        OpenEventW(access, false, PCWSTR(name.as_ptr()))?
-    }))
+    let handle = unsafe { OpenEventW(access, false, PCWSTR(wide.as_ptr())) }
+        .with_context(|| format!("open coordinator agent event {name}"))?;
+    Ok(Handle(handle))
 }
 impl Control {
     fn new(config: &AgentConfig) -> Result<Self> {
@@ -62,7 +61,8 @@ impl Control {
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                 false,
                 config.controller_pid,
-            )?
+            )
+            .with_context(|| format!("open coordinator process {}", config.controller_pid))?
         });
         let mut created = FILETIME::default();
         let (mut exited, mut kernel, mut user) = (
@@ -72,22 +72,21 @@ impl Control {
         );
         // SAFETY: retained process and independent writable output storage.
         unsafe {
-            GetProcessTimes(owner.0, &mut created, &mut exited, &mut kernel, &mut user)?;
+            GetProcessTimes(owner.0, &mut created, &mut exited, &mut kernel, &mut user)
+                .context("read coordinator process creation time")?;
         }
         ensure!(
             (u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
                 == config.controller_created_100ns,
             "coordinator PID was reused"
         );
-        let activity_name: Vec<_> = config
-            .input_activity_event_name()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let activity_name = config.input_activity_event_name();
+        let activity_wide: Vec<_> = activity_name.encode_utf16().chain(Some(0)).collect();
         // SAFETY: the host only signals this protected auto-reset event. It
         // must never consume the provider's activity notification by waiting.
         let input_activity = Handle(unsafe {
-            OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(activity_name.as_ptr()))?
+            OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(activity_wide.as_ptr()))
+                .with_context(|| format!("open coordinator input activity event {activity_name}"))?
         });
         Ok(Self {
             owner,
@@ -98,6 +97,85 @@ impl Control {
             cleaned: open(config, AgentSignal::Cleaned, true)?,
             input_activity,
         })
+    }
+}
+
+fn load_config(path: &Path, identity: &SessionIdentity) -> Result<AgentConfig> {
+    ensure!(
+        std::fs::metadata(path)
+            .with_context(|| format!("read agent configuration metadata {}", path.display()))?
+            .len()
+            <= 16 * 1024,
+        "agent configuration exceeds limit"
+    );
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read agent configuration {}", path.display()))?;
+    let config: AgentConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse agent configuration {}", path.display()))?;
+    config
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("validate agent configuration")?;
+    ensure!(
+        &config.session == identity,
+        "agent belongs to another Windows logon lifetime"
+    );
+    Ok(config)
+}
+
+/// Proves that a failed startup never admitted network-owned input. Once the
+/// network service can receive requests, only the runtime may confirm cleanup.
+/// The coordinator grants this proof to at most one host per run; a duplicate
+/// startup must not report cleanup on behalf of an already active host.
+pub(crate) struct StartupCleanup {
+    cleaned: Option<Handle>,
+}
+impl StartupCleanup {
+    pub fn new(config_path: Option<&Path>) -> Result<Self> {
+        let Some(path) = config_path else {
+            return Ok(Self { cleaned: None });
+        };
+        let session = Session::current().context("identify current Windows logon")?;
+        let config = load_config(path, session.identity())?;
+        // Complete all identity/control validation before consuming the one
+        // startup claim. Authority must never consume or replenish this event.
+        let control = Control::new(&config)?;
+        let claim = open(&config, AgentSignal::StartupClaim, false)?;
+        Self::claim(control.cleaned, &claim)
+    }
+
+    fn claim(cleaned: Handle, claim: &Handle) -> Result<Self> {
+        // SAFETY: the caller retains the coordinator's auto-reset claim event;
+        // a successful wait consumes its single grant without waiting or retry.
+        match unsafe { WaitForSingleObject(claim.0, 0) } {
+            WAIT_OBJECT_0 => Ok(Self {
+                cleaned: Some(cleaned),
+            }),
+            WAIT_TIMEOUT => {
+                anyhow::bail!("coordinator startup claim is unavailable or already consumed")
+            }
+            _ => Err(windows::core::Error::from_thread())
+                .context("consume coordinator startup claim"),
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.cleaned = None;
+    }
+}
+impl Drop for StartupCleanup {
+    fn drop(&mut self) {
+        if let Some(cleaned) = &self.cleaned {
+            // SAFETY: this retained event belongs to the validated coordinator
+            // and exact logon lifetime. No network request was ever admitted.
+            if let Err(error) = unsafe { SetEvent(cleaned.0) } {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "startup cleanup notification failed: {error}"
+                );
+            }
+        }
     }
 }
 
@@ -112,19 +190,7 @@ impl Authority {
     pub fn new(config_path: Option<&Path>) -> Result<Self> {
         let session = Session::current()?;
         let config = config_path
-            .map(|path| -> Result<AgentConfig> {
-                ensure!(
-                    std::fs::metadata(path)?.len() <= 16 * 1024,
-                    "agent configuration exceeds limit"
-                );
-                let config: AgentConfig = serde_json::from_slice(&std::fs::read(path)?)?;
-                config.validate().map_err(anyhow::Error::msg)?;
-                ensure!(
-                    &config.session == session.identity(),
-                    "agent belongs to another Windows logon lifetime"
-                );
-                Ok(config)
-            })
+            .map(|path| load_config(path, session.identity()))
             .transpose()?;
         let observer = session.observe()?;
         let snapshot = observer.current()?;

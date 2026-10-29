@@ -91,6 +91,72 @@ fn wait_event(event: &Handle) -> WAIT_EVENT {
     unsafe { WaitForSingleObject(event.0, 0) }
 }
 
+fn startup_claim() -> Handle {
+    let claim = event();
+    // SAFETY: this private auto-reset event models the coordinator's one grant.
+    unsafe { SetEvent(claim.0).unwrap() };
+    claim
+}
+
+#[test]
+fn startup_error_confirms_no_input_only_while_the_guard_is_armed() {
+    fn fail_before_network(cleaned: &Handle, claim: &Handle) -> Result<()> {
+        let _startup = StartupCleanup::claim(duplicate(cleaned, EVENT_MODIFY_STATE.0), claim)?;
+        anyhow::bail!("identity initialization failed")
+    }
+
+    let cleaned = event();
+    assert!(fail_before_network(&cleaned, &startup_claim()).is_err());
+    assert_eq!(wait_event(&cleaned), WAIT_OBJECT_0);
+    assert_eq!(wait_event(&cleaned), WAIT_TIMEOUT);
+}
+
+#[test]
+fn network_handoff_prevents_startup_guard_from_claiming_cleanup() {
+    fn fail_after_handoff(cleaned: &Handle, claim: &Handle) -> Result<()> {
+        let mut startup = StartupCleanup::claim(duplicate(cleaned, EVENT_MODIFY_STATE.0), claim)?;
+        startup.disarm();
+        anyhow::bail!("network service failed")
+    }
+
+    let cleaned = event();
+    assert!(fail_after_handoff(&cleaned, &startup_claim()).is_err());
+    assert_eq!(wait_event(&cleaned), WAIT_TIMEOUT);
+}
+
+#[test]
+fn duplicate_host_cannot_report_cleanup_after_the_first_hands_off() {
+    let cleaned = event();
+    let claim = startup_claim();
+    let mut first =
+        StartupCleanup::claim(duplicate(&cleaned, EVENT_MODIFY_STATE.0), &claim).unwrap();
+    first.disarm();
+    drop(first);
+
+    let duplicate = StartupCleanup::claim(duplicate(&cleaned, EVENT_MODIFY_STATE.0), &claim);
+    assert!(duplicate.is_err());
+    drop(duplicate);
+    assert_eq!(wait_event(&cleaned), WAIT_TIMEOUT);
+}
+
+#[test]
+fn failed_claim_does_not_arm_cleanup_or_consume_the_actual_grant() {
+    let cleaned = event();
+    let claim = startup_claim();
+    let cannot_wait = duplicate(&claim, EVENT_MODIFY_STATE.0);
+    let failed = StartupCleanup::claim(duplicate(&cleaned, EVENT_MODIFY_STATE.0), &cannot_wait);
+    let error = failed.err().expect("a claim needs synchronization access");
+    assert_eq!(
+        error.downcast_ref::<windows::core::Error>().unwrap().code(),
+        windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+    );
+    assert_eq!(wait_event(&cleaned), WAIT_TIMEOUT);
+
+    let valid = StartupCleanup::claim(duplicate(&cleaned, EVENT_MODIFY_STATE.0), &claim).unwrap();
+    drop(valid);
+    assert_eq!(wait_event(&cleaned), WAIT_OBJECT_0);
+}
+
 fn with_activity(input_activity: Handle) -> Authority {
     let mut authority = granted();
     authority.control = Some(Control {
