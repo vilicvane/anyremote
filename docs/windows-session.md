@@ -214,7 +214,7 @@ ACL 脚本只解析替代的安全描述符，不修改本机 ACL/注册表；Ru
 
 故障注入只针对本轮记录的协调器或测试进程，不终止系统服务来模拟成功。当前公共包装器没有“一键制造故障”模式；在受控验收中保留现场，再用 `Invoke-WindowsSession.ps1 -Action Recover` 检查结果。
 
-## 当前验证结果与 IDD 阻断（2026-10-24）
+## 当前验证结果与 IDD 边界（2026-10-29）
 
 代码检查已通过 Windows 工作区全目标测试、Linux 可移植测试、严格 Clippy、Rust 1.88 检查、rustdoc 和新公共 crate 的独立打包构建。后续 provider 生命周期修正另通过 21 项测试、严格 Clippy 与 Rust 1.88；安装 ACL 的 19 项检查、runner 的 20 项检查及 PowerShell/生成 launcher 语法检查也通过。驱动通过 WDK `/W4 /WX` 构建与包验证。以下 VM 结果单独说明实际平台行为，不能由这些代码检查替代。
 
@@ -223,6 +223,7 @@ ACL 脚本只解析替代的安全描述符，不修改本机 ACL/注册表；Ru
 | 实际 Close 的持久恢复 | run03 的真实 Close 回执在原事件句柄释放后仍被匹配的协调器验证；Recover 以退出码 0 完成 `provider_done` 与 console 恢复。该轮未创建交互 host，不能替代活动输入/文本清理验收，也不证明后续范围的原锁态恢复。 |
 | run04 / run05 | 保留原 `Pending`、`handoff_ambiguous` 和证据；有效 Close 回执不消除接管顺序歧义，也不把旧记录改写成 Complete。 |
 | IDD 初始化 | 原 VM 26300.9711 的 run05 在下述 OS 功能门槛失败；独立 26300.9457 VM 的 `ab9457-run-04` 使用同一正式驱动通过 Adapter.Ready、Monitor.Arrival、Frame.Acquired，原生显示查询确认 3840×2160。 |
+| 9711 来宾临时绕行后的完整会话 | 2026-10-29，`ANYREMOTE-LAB` 仅保留已批准的来宾功能 58945678 禁用覆盖，正式驱动与宿主配置未改。`run-02` Ready 后，`Apps-attempt02` 六项 APP/真实像素/F24 输入/重连/关闭检查通过，显示为 3840×2160，host 为普通用户 token。`Return-attempt02` 记录源窗口 Shift UP 和 LocalOnly/CleanupComplete；协调器 Return/Stop 完成、原退出码 0，实际 Close 回执匹配且 journal Complete，清理、provider_done、console_restored 均成立，无 handoff 歧义。`AfterHostExit-attempt02` 验证同一 APP/PID/创建时间/token 保留，再普通关闭退出 0。范围限软件编码、VM 内 loopback QUIC 与正常归还，不代表系统修复、硬件编码或跨机网络验收。 |
 | 完整会话正常接入与归还 | `ab9457-run-04` 从 Active/Unlocked 接管原登录，真实 LogonNotify token 匹配原 Session/SID/AuthLUID，普通权限 host 成功启动；六项 APP/画面/输入/重连/关闭检查全部通过。随后新 APP 的原生 Shift DOWN → ReturnLocal → 原生 Shift UP、LocalOnly/CleanupComplete 均通过；真实 Close 回执、console 恢复和 journal Complete 已确认，正式 Stop 正常退出。宿主退出后 APP 保留同 PID/创建时间/用户 token，再由普通窗口关闭正常退出；独立查询确认原登录 Active/Unlocked、console ID 恢复且原 explorer 实例未变。自动原锁态恢复不属于当前支持范围。 |
 | 控制器异常退出与恢复 | `ab9457-run-05` 再次接入后，用保留的精确进程句柄终止本轮协调器，保留退出码 43781；该轮没有持键或活动 APP。provider 独立写入真实 Close 回执，旧 journal 此时仍为 Active，host 仍存活。正式 Recover 核验回执并完成恢复，随后 Stop helper 按强进程身份确认残留 host 退出；原协调器异常退出不会被改写为正常。独立 SYSTEM 查询确认同一原登录仍为 Active/Unlocked、console ID 恢复。 |
 | 独立 APP 宿主 | `app-local-01/acceptance-01` 六项通过，最终 host 又在 `app-local-04-test/acceptance-01` 完整通过：配置启动、两个独立窗口归属、解码与 viewer WGC 实际像素/F24 白黑变化、重连保留 APP ID/PID/强窗口 ID、重连使用新 attachment 且源采集时间增长，以及 `CloseApp` 后实际 `AppExited`。补充验收确认持 Shift 后 `ReturnLocal` 达到 LocalOnly / CleanupComplete，源窗口实际收到 Shift UP。`app-local-05-retention` 确认最终 host 正常退出且 stdout/stderr 都关闭时，APP 仍保留相同 PID、创建时间和用户/session/logon token，随后普通关闭窗口使 APP 正常退出。 |
@@ -233,6 +234,10 @@ ACL 脚本只解析替代的安全描述符，不修改本机 ACL/注册表；Ru
 本机保留的操作入口为 `artifacts/windows-session-20261023/app-local-06-live/Open-DebugClient.ps1`，它核对本轮 host 的 PID/创建时间、映像和 UDP 端口归属后打开客户端；`Stop-Host.ps1` 对同一 host 请求正常退出，并保留 APP。这些脚本依赖本机实验 VM 和本轮身份文件，不进入 Git，也不替代上面的通用验收入口。客户端本轮已收到 `Attached` 和实际 `presented=true` 的帧。
 
 run05 环境为 Windows build **26300.9711 / 26H2**、IddCx **10.0.26100.4202**，检查时没有 pending reboot。本轮驱动进程 PID 5108（十六进制 `13F4`）的 WPP 显示：`IddAdapter::Init` 在 `adapter.cpp:260` 因 `DXGK_FEATURE_EXCLUSIVE_ENGINE_ACCESS_INTERFACE not enabled in OS` 抛出 `0x80004005`；随后的 IddCx 异常路径却返回 `STATUS_SUCCESS`，而适配器句柄为空。驱动的空句柄守卫阻止继续使用无效对象，未产生显示，也没有修复该系统路径。证据确认了本环境的直接阻断点，尚不能据此断言其在其他 Windows build 上的表现或功能未启用的系统配置成因。
+
+后续使用与 9457 成功组相同的最终组件、从 Active/Unlocked 会话启动，在 9711 再次复现相同 WPP 错误。精确系统符号与两端只读查询进一步定位到 GPU-PV 宿主与来宾的 Windows 功能启用状态不一致，见 [IDD 初始化调查](windows-idd-initialization.md)。这排除了旧组件和起始锁屏状态作为该次阻断的原因；尚未将临时系统配置绕行视为正式驱动修复。
+
+2026-10-29 的有条件通过结果及导出证据位于 `artifacts/windows-idd-20261029/evidence/`，guest 原记录保留在 `C:\AnyRemoteLab\windows-idd-20261024` 的 `run-02` 及相关目录。Start 在 Ready 后缺少客户端身份文件、首次 Apps 因 helper 无普通用户读取权限而未运行的失败记录均保留；旧 Apps 任务退出 0 且无输出不算验收。补齐测试准备、单文件读取权限及严格错误传播后，使用新的 `*-attempt02` 任务实测通过。私有功能覆盖仍只属于来宾实验，撤销 helper 的只读 Check 不等于已撤销或已完成恢复重启。
 
 独立对照 VM **26300.9457 / 26H2** 使用独立账户、没有网络接口且未迁移原 VM 凭据。它在 `ab9457-run-04` 成功接入同一既有登录并交付真实画面；provider 回调、driver 日志、原生显示、host token 与 QUIC 像素验收相互对应。两台机器的 IddCx 文件版本字符串都是 **10.0.26100.4202**，但文件大小和 SHA-256 不同，不能共用 PDB/TMF 或仅按版本字符串判断二进制相同。该对照确认路线在较旧构建可用，并缩小了当前环境差异；它没有单独证明某个 Windows 更新是全部差异的唯一原因。
 
