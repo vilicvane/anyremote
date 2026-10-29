@@ -42,6 +42,10 @@ fn journal() -> Journal {
         session,
         controller_pid: 10,
         controller_created_100ns: 800,
+        input_backend: InputBackend::MediumOnly,
+        activation_may_have_been_sent: false,
+        activation_deadline_tick_ms: 0,
+        admitted_connect_time_100ns: 0,
         directory: std::env::current_dir().unwrap(),
         phase: Phase::LaunchingAgent,
         provider_requested: true,
@@ -54,6 +58,217 @@ fn journal() -> Journal {
         console_restored: false,
         failure: None,
     }
+}
+
+#[test]
+fn activation_cutoff_uses_shared_host_deadline_even_when_receipt_is_delayed() {
+    // H starts connect before B authenticates/accepts; no shared process clock origin is invented.
+    let h_connect = 1_000;
+    let b_accept = 2_000;
+    let h_deadline = h_connect + 140_000;
+    let b_deadline = b_accept + 155_000;
+    for observed in [3_000, 50_000, 130_000] {
+        let prepared = prepared_cutoff(h_deadline, observed).unwrap();
+        let cutoff = activation_cutoff(observed + 1_000, Some(prepared));
+        assert!(cutoff <= h_deadline - 5_000);
+        assert!(h_deadline + 5_000 < b_deadline);
+        assert!(cutoff <= observed + 130_000);
+        assert!(cutoff <= observed + 1_000 + 120_000);
+    }
+    assert!(prepared_cutoff(h_deadline, h_deadline - 5_000).is_err());
+    assert_eq!(activation_cutoff(9_000, None), 129_000); // Medium remains one handoff budget.
+}
+
+#[test]
+fn activation_and_installation_do_not_inherit_user_modify_access() {
+    assert_eq!(agent_event_policy(AgentSignal::InputPrepared), (2, true));
+    assert_eq!(agent_event_policy(AgentSignal::Activate), (0x100000, true));
+    assert_eq!(
+        agent_event_policy(AgentSignal::StartupClaim),
+        (0x100000, false)
+    );
+    assert_eq!(agent_event_policy(AgentSignal::Cleaned), (0x100002, true));
+}
+
+fn local_events() -> Events {
+    let event = || {
+        // SAFETY: each fresh unnamed manual-reset event is owned by this test.
+        Handle(unsafe { CreateEventW(None, true, false, None).unwrap() })
+    };
+    Events {
+        installation_ready: event(),
+        provider: std::array::from_fn(|_| event()),
+        agent: std::array::from_fn(|_| event()),
+    }
+}
+
+#[test]
+fn startup_cancellation_wins_over_simultaneous_preparation_signals() {
+    for cancellation in [
+        AgentSignal::Revoke,
+        AgentSignal::ReturnRequested,
+        AgentSignal::Stop,
+    ] {
+        let events = local_events();
+        require_startup_authority(&events, None).unwrap();
+        native::signal(events.installation_ready.0).unwrap();
+        native::signal(events.a(AgentSignal::InputPrepared)).unwrap();
+        native::signal(events.a(AgentSignal::Ready)).unwrap();
+        native::signal(events.a(cancellation)).unwrap();
+        assert!(require_startup_authority(&events, None).is_err());
+        let error =
+            wait_installation(&events, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.to_string(), "startup canceled");
+    }
+}
+
+#[test]
+fn revoke_alone_wakes_installation_wait_without_go() {
+    let events = local_events();
+    let raw = events.a(AgentSignal::Revoke).0 as usize;
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        native::signal(HANDLE(raw as *mut _)).unwrap();
+    });
+    let error = wait_installation(&events, Instant::now() + Duration::from_secs(1)).unwrap_err();
+    child.join().unwrap();
+    assert_eq!(error.to_string(), "startup canceled");
+    assert!(!signaled(events.installation_ready.0).unwrap());
+}
+
+#[test]
+fn ended_provider_cannot_record_connect_intent_or_override_preparation() {
+    for terminal in [Signal::Failed, Signal::Done] {
+        for prior_intent in [false, true] {
+            let events = local_events();
+            let mut state = journal();
+            state.phase = Phase::PreparingInput;
+            state.provider_requested = prior_intent;
+            native::signal(events.a(AgentSignal::InputPrepared)).unwrap();
+            native::signal(events.p(terminal)).unwrap();
+            assert!(
+                request_provider_connect(&mut state, &events, None, tick_ms() + 1_000).is_err()
+            );
+            assert_eq!(state.provider_requested, prior_intent);
+            assert_eq!(state.phase, Phase::PreparingInput);
+            assert!(!signaled(events.p(Signal::Connect)).unwrap());
+            assert!(
+                !state.provider_done,
+                "terminal event alone is not Close proof"
+            );
+        }
+    }
+}
+
+#[test]
+fn expired_connect_cutoff_cannot_record_an_intent() {
+    let events = local_events();
+    let mut state = journal();
+    state.provider_requested = false;
+    let phase = state.phase;
+    let error = request_provider_connect(&mut state, &events, None, 0).unwrap_err();
+    assert_eq!(error.to_string(), "Connect cutoff expired");
+    assert!(!state.provider_requested);
+    assert_eq!(state.phase, phase);
+    assert!(!signaled(events.p(Signal::Connect)).unwrap());
+}
+
+#[test]
+fn provider_terminal_events_wake_local_consent_without_input_prepared() {
+    for terminal in [Signal::Failed, Signal::Done] {
+        for include_prepared in [false, true] {
+            let events = local_events();
+            let dormant = local_events();
+            let raw = events.p(terminal).0 as usize;
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                native::signal(HANDLE(raw as *mut _)).unwrap();
+            });
+            let observed = startup::wait_preparation_change(
+                &events,
+                dormant.a(AgentSignal::Stop),
+                dormant.a(AgentSignal::Ready),
+                include_prepared,
+                Instant::now() + Duration::from_secs(1),
+            );
+            worker.join().unwrap();
+            observed.unwrap();
+            assert!(require_startup_authority(&events, None).is_err());
+            assert!(!signaled(events.a(AgentSignal::InputPrepared)).unwrap());
+            assert!(!signaled(events.p(Signal::Connect)).unwrap());
+        }
+    }
+}
+
+#[test]
+fn provider_terminal_events_wake_installation_without_go() {
+    for terminal in [Signal::Failed, Signal::Done] {
+        let events = local_events();
+        let raw = events.p(terminal).0 as usize;
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            native::signal(HANDLE(raw as *mut _)).unwrap();
+        });
+        let observed = wait_installation(&events, Instant::now() + Duration::from_secs(1));
+        worker.join().unwrap();
+        assert!(observed.unwrap_err().to_string().starts_with("provider "));
+        assert!(!signaled(events.installation_ready.0).unwrap());
+    }
+}
+
+#[test]
+fn admitted_high_remote_epoch_is_sticky_but_medium_has_no_activation_fact() {
+    let mut state = journal();
+    let mut change = SessionChange {
+        revision: 1,
+        snapshot: state.original.clone(),
+        causes: Default::default(),
+    };
+    change.snapshot.console_session_id = Some(2);
+    change.snapshot.connect_time_100ns = 900;
+    assert!(!record_authority_change(&mut state, &change));
+    state.activation_may_have_been_sent = true;
+    state.admitted_connect_time_100ns = 900;
+    assert!(!record_authority_change(&mut state, &change));
+    change.causes.remote_disconnect = true;
+    assert!(record_authority_change(&mut state, &change));
+    change.causes.remote_disconnect = false;
+    change.snapshot.connect_time_100ns = 901;
+    assert!(record_authority_change(&mut state, &change));
+}
+
+#[test]
+fn cleanup_wait_accepts_late_signal_and_prioritizes_proof_over_simultaneous_exit() {
+    // SAFETY: fresh unnamed manual-reset events owned by this test.
+    let cleaned = Handle(unsafe { CreateEventW(None, true, false, None).unwrap() });
+    // SAFETY: fresh unnamed event stands in for the signaled retained lifetime.
+    let exited = Handle(unsafe { CreateEventW(None, true, true, None).unwrap() });
+    assert!(
+        await_agent_cleaned(
+            cleaned.0,
+            Some(exited.0),
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err()
+    );
+    native::signal(cleaned.0).unwrap();
+    await_agent_cleaned(
+        cleaned.0,
+        Some(exited.0),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap();
+    // SAFETY: retained event is reset only by the owning test.
+    unsafe {
+        windows::Win32::System::Threading::ResetEvent(cleaned.0).unwrap();
+    }
+    let raw = cleaned.0.0 as usize;
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        native::signal(HANDLE(raw as *mut _)).unwrap();
+    });
+    await_agent_cleaned(cleaned.0, None, Instant::now() + Duration::from_secs(1)).unwrap();
+    child.join().unwrap();
 }
 
 #[test]

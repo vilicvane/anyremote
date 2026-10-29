@@ -7,6 +7,47 @@ fn pending() -> CleanupResult {
 }
 
 #[test]
+fn available_binding_does_not_complete_a_session_before_owner_termination() {
+    let high_pending = CleanupResult::Pending {
+        error: Runtime::failure(
+            ErrorCode::CleanupPending,
+            "owner Stopped or exit is unconfirmed",
+        ),
+    };
+    let mut state = SessionState::new(1).unwrap();
+    let connection = state.connect("client".into()).unwrap();
+    let attachment = state
+        .attach(connection, ViewTarget::Desktop { display_id: 1 })
+        .unwrap()
+        .id;
+    state.claim_control(connection, attachment).unwrap();
+    state.begin_release(attachment).unwrap();
+    state.confirm_released(attachment).unwrap();
+    assert_eq!(state.snapshot().lease, LeaseState::Available);
+    assert_eq!(
+        combine_terminal_cleanup(CleanupResult::Complete, high_pending.clone()),
+        high_pending
+    );
+    assert_eq!(
+        combine_terminal_cleanup(CleanupResult::Complete, CleanupResult::Complete),
+        CleanupResult::Complete
+    );
+}
+
+#[test]
+fn owner_exit_cannot_hide_local_or_text_cleanup_failure() {
+    let local_pending = pending();
+    assert_eq!(
+        combine_terminal_cleanup(local_pending.clone(), CleanupResult::Complete),
+        local_pending
+    );
+    assert_eq!(
+        combine_terminal_cleanup(local_pending.clone(), pending()),
+        local_pending
+    );
+}
+
+#[test]
 fn unrelated_wakes_do_not_retry_pending_cleanup() {
     let start = Instant::now();
     let mut recovery = CleanupRecovery::new(4, start, 7, true, 0);
@@ -49,6 +90,22 @@ fn late_text_completion_wakes_cleanup_without_a_window_event() {
     assert_eq!(recovery.next(), None);
     assert!(!recovery.due(start + Duration::from_secs(2), 7, false, 0, false));
     assert!(recovery.due(start + Duration::from_secs(3), 7, true, 0, false));
+}
+
+#[test]
+fn late_broker_notice_wakes_expired_cleanup_with_the_same_window_revision() {
+    let start = Instant::now();
+    let mut recovery = CleanupRecovery::new(4, start, 7, true, 2);
+    recovery.pending(start + RETRY_BUDGET, pending());
+    let late = start + RETRY_BUDGET * 2;
+    assert!(!recovery.due(late, 7, true, 2, false));
+    assert!(recovery.due(late, 7, true, 3, false));
+    recovery.pending(late, pending());
+    assert_eq!(
+        recovery.next(),
+        None,
+        "a notice does not renew the retry budget"
+    );
 }
 
 #[test]
@@ -173,9 +230,22 @@ fn broker_runtime(
     mpsc::Receiver<Outbound>,
     u64,
 ) {
+    broker_runtime_with_supervisor(live, release, crate::input_broker::tests::supervisor())
+}
+
+fn broker_runtime_with_supervisor(
+    live: bool,
+    release: bool,
+    supervisor: (InputBroker, crate::input_broker::tests::TestPeer),
+) -> (
+    Runtime,
+    crate::input_broker::tests::TestPeer,
+    mpsc::Receiver<Outbound>,
+    u64,
+) {
     // Read-only observers and an inert pipe worker: no windows are shown,
     // no media is captured and no elevated/native input process is launched.
-    let (broker, peer) = crate::input_broker::tests::supervisor();
+    let (broker, peer) = supervisor;
     let broker = Rc::new(RefCell::new(broker));
     let (events, received) = mpsc::channel(16);
     let (media, _media_receiver) = mpsc::channel(1);
@@ -207,7 +277,7 @@ fn broker_runtime(
         text: TextHost::new(None),
         applications: Applications::new(None, 0, WAKE).unwrap(),
         application_fault: None,
-        authority: Authority::new(None).unwrap(),
+        authority: crate::windows_session::tests::local_granted(),
         displays: None,
         display_targets: Vec::new(),
         announced_displays: Vec::new(),
@@ -713,7 +783,7 @@ fn retire_synthetic_binding(runtime: &mut Runtime, peer: &crate::input_broker::t
 }
 
 #[test]
-fn runtime_late_broker_retirement_releases_detached_lease_without_local_event() {
+fn runtime_late_broker_retirement_releases_detached_lease_after_retry_budget() {
     use crate::broker_protocol as wire;
     let _apartment = native::Apartment::new().unwrap();
     let (mut runtime, peer, mut received, attachment) = broker_runtime(false, true);
@@ -721,7 +791,7 @@ fn runtime_late_broker_retirement_releases_detached_lease_without_local_event() 
         runtime.state.snapshot().lease,
         LeaseState::Releasing { attachment }
     );
-    let revision = runtime.tracker.revision();
+    assert_eq!(runtime.cleanup_recovery.as_ref().unwrap().next(), None);
     assert!(matches!(
         runtime.poll_cleanup(false),
         CleanupResult::Pending { .. }
@@ -748,7 +818,8 @@ fn runtime_late_broker_retirement_releases_detached_lease_without_local_event() 
     });
     runtime.poll_broker();
     assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
-    assert_eq!(runtime.tracker.revision(), revision);
+    // The real desktop observer may receive unrelated external notifications.
+    // The deterministic reducer test above covers a strictly unchanged revision.
     assert!(matches!(
         runtime.poll_cleanup(false),
         CleanupResult::Complete
@@ -760,6 +831,225 @@ fn runtime_late_broker_retirement_releases_detached_lease_without_local_event() 
         })
     ));
     assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn runtime_shutdown_revokes_an_available_grant_and_retains_the_owner_exit_barrier() {
+    use crate::broker_protocol as wire;
+    use anyremote_session::WindowsSessionState;
+    let _apartment = native::Apartment::new().unwrap();
+    let (mut runtime, peer, mut received, _) = broker_runtime(false, true);
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Retired;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding.clone()),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+    assert_eq!(
+        runtime.authority.info().state,
+        WindowsSessionState::RemoteAllowed
+    );
+    assert_eq!(runtime.poll_cleanup(false), CleanupResult::Complete);
+    while received.try_recv().is_ok() {}
+
+    // This is the path for an initialization/Ready failure while no input lease
+    // remains. Available alone cannot publish session cleanup or skip Revoke.
+    runtime.retire_for_shutdown().unwrap();
+    assert!(!runtime.authority.allowed());
+    runtime.confirm_session_cleanup().unwrap();
+    assert!(matches!(
+        runtime.authority.info().cleanup,
+        CleanupResult::Pending { .. }
+    ));
+    assert_ne!(
+        runtime.authority.info().state,
+        WindowsSessionState::LocalOnly
+    );
+
+    peer.send(wire::HelperFrame {
+        notice_seq: 4,
+        notice: wire::Notice::Stopped {
+            status: wire::Status {
+                run: wire::RunPhase::Stopping,
+                binding: Some(binding),
+            },
+        },
+    });
+    // The inert test peer retains this real test process. Its exit notification
+    // deliberately cannot substitute for the retained process being signaled.
+    peer.exited();
+    runtime.poll_broker();
+    runtime.confirm_session_cleanup().unwrap();
+    assert!(matches!(
+        runtime.authority.info().cleanup,
+        CleanupResult::Pending { .. }
+    ));
+    assert_ne!(
+        runtime.authority.info().state,
+        WindowsSessionState::LocalOnly
+    );
+    while let Ok(event) = received.try_recv() {
+        assert!(!matches!(
+            event,
+            Outbound::Control(ServerEvent::WindowsSessionChanged { status })
+                if matches!(status.cleanup, CleanupResult::Complete)
+        ));
+    }
+}
+
+#[test]
+#[ignore = "input-free child entry used by the terminal cleanup regression"]
+fn terminal_cleanup_peer_child() {
+    if std::env::var_os("ANYREMOTE_CLEANUP_TEST_CHILD").is_some() {
+        use std::io::Read;
+        // EOF also ends normally if the parent test fails. Never kill a child.
+        let _ = std::io::stdin().read(&mut [0_u8; 1]);
+    }
+}
+
+#[test]
+fn coordinated_shutdown_retains_late_stopped_and_actual_exit_until_stop() {
+    use crate::broker_protocol as wire;
+    use std::{
+        io::Write,
+        os::windows::{io::AsHandle, process::CommandExt},
+        process::{Command, Stdio},
+        sync::Arc,
+    };
+    let _apartment = native::Apartment::new().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::cleanup::tests::terminal_cleanup_peer_child",
+            "--ignored",
+        ])
+        .env("ANYREMOTE_CLEANUP_TEST_CHILD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .unwrap();
+    let original = Arc::new(child.as_handle().try_clone_to_owned().unwrap());
+    let native_peer = crate::broker_peer::Peer::from_retained_handle(original).unwrap();
+    let supervisor = crate::input_broker::tests::supervisor_for_peer(native_peer);
+    let (mut runtime, peer, mut received, _) =
+        broker_runtime_with_supervisor(false, true, supervisor);
+    let (authority, control) = crate::windows_session::tests::coordinated();
+    runtime.authority = authority;
+    let mut binding = runtime
+        .input_broker
+        .as_ref()
+        .unwrap()
+        .borrow()
+        .status()
+        .unwrap()
+        .clone();
+    binding.phase = wire::BindingPhase::Retired;
+    binding.cleanup = Some(wire::Cleanup::Complete {});
+    peer.send(wire::HelperFrame {
+        notice_seq: 3,
+        notice: wire::Notice::Changed {
+            reason: wire::ChangeReason::CleanupProgress,
+            status: wire::Status {
+                run: wire::RunPhase::Allowed,
+                binding: Some(binding.clone()),
+            },
+        },
+    });
+    runtime.poll_broker();
+    assert_eq!(runtime.poll_cleanup(false), CleanupResult::Complete);
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+    assert!(runtime.authority.allowed());
+    while received.try_recv().is_ok() {}
+    runtime.retire_for_shutdown().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let worker = std::thread::spawn(move || {
+        struct StopOnDrop<'a>(&'a crate::windows_session::tests::TestControl);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+        let _stop_on_failure = StopOnDrop(&control);
+        // Deliberately cross the real wait's absolute observation deadline.
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(40),
+        );
+        assert!(!control.cleaned(0), "budget expiry cannot publish Cleaned");
+        assert!(child.try_wait().unwrap().is_none());
+        peer.send(wire::HelperFrame {
+            notice_seq: 4,
+            notice: wire::Notice::Stopped {
+                status: wire::Status {
+                    run: wire::RunPhase::Stopping,
+                    binding: Some(binding),
+                },
+            },
+        });
+        assert!(
+            !control.cleaned(30),
+            "Stopped without actual peer exit stays Pending"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert!(child.wait().unwrap().success());
+        // This notification only wakes the runtime; production still queries
+        // the independently retained original process handle in shutdown_cleanup.
+        peer.exited();
+        assert!(
+            control.cleaned(5000),
+            "late Stopped plus actual exit must signal Cleaned"
+        );
+        control.reset_cleaned();
+        peer.exited();
+        assert!(
+            !control.cleaned(30),
+            "terminal proof is signaled exactly once"
+        );
+        control.stop();
+    });
+    let finished = runtime.finish_cleanup_until(deadline);
+    worker.join().unwrap();
+    finished.unwrap();
+    assert!(runtime.authority.stopping());
+    assert_eq!(runtime.authority.info().cleanup, CleanupResult::Complete);
+    let complete = std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|event| {
+            matches!(event, Outbound::Control(ServerEvent::WindowsSessionChanged { status })
+            if status.cleanup == CleanupResult::Complete)
+        })
+        .count();
+    assert_eq!(complete, 1);
+}
+
+#[test]
+fn standalone_shutdown_still_bounds_unknown_terminal_cleanup() {
+    let _apartment = native::Apartment::new().unwrap();
+    let (mut runtime, _peer, _, _) = broker_runtime(false, true);
+    runtime.retire_for_shutdown().unwrap();
+    let error = runtime.finish_cleanup_until(Instant::now()).unwrap_err();
+    assert!(error.to_string().contains("cleanup unconfirmed"));
+    assert!(matches!(
+        runtime.authority.info().cleanup,
+        CleanupResult::Pending { .. }
+    ));
 }
 
 #[test]

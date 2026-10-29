@@ -4,7 +4,7 @@
 
 ## 范围与身份
 
-入口必须同时指定 `--desktop --input-broker INSTALLED_EXE`，且暂不支持 `--session-control`。没有该选项时，原有 Medium 控制路径保持不变。助手控制普通 `WinSta0\Default` 桌面中的完整桌面 attachment，包括其中的 Medium 目标，不按每次命中的权限临时切换注入进程。APP attachment 仍由 Medium host 管理；High APP 窗口家族、High 文本／TSF、UAC／安全桌面、SYSTEM 目标及协调器接入不在本阶段范围。
+独立 host 入口同时指定 `--desktop --input-broker INSTALLED_EXE`。协调入口使用 `Start-WindowsSession.ps1 -Desktop -InputBroker INSTALLED_EXE`，将路径写入受保护的私有会话配置；带 `--session-control` 的 host 不再接受另一个命令行 broker 路径。省略 High 选项时使用原有 Medium 控制路径。助手控制普通 `WinSta0\Default` 桌面中的完整桌面 attachment，包括其中的 Medium 目标，不按每次命中的权限临时切换注入进程。APP attachment 仍由 Medium host 管理；High APP 窗口家族、High 文本／TSF、UAC／安全桌面和 SYSTEM 目标仍不支持。协调启动与清理已在 build04 的 High03 完成联合原生验收，包含延迟 UAC、持键归还与停止后 APP 保留；失败恢复和取消仍按专项分别记录。
 
 host 与助手互相保留实际进程句柄，校验 PID、创建时间、映像、会话和 token，并通过原生双向 `TokenLinkedToken` 关系证明它们属于同一 UAC 登录对。Medium 与 High 的 AuthenticationId 可以不同，不能用 LUID 相等替代关联 token 证明。另一账户的管理员凭据、新登录、UIAccess、AppContainer 或带 restricting SID 的 token 均不接纳。OS 返回的 linked token 只读取事实，不用于模拟身份或启动进程。
 
@@ -64,6 +64,18 @@ host 通过本机 `runas` 请求启动已安装助手，用户完成 UAC 后才�
 
 示例中的 `1` 不是固定显示器身份。输入仍须经过实际画面呈现、映射和 reset ACK 屏障。可在 host 终端输入 `quit` 或按 Ctrl+C 请求正常关闭；不要用结束进程代替清理验收。普通 APP／桌面操作与基础回归入口见 [远程调试](remote-debug.md)。
 
+## 协调会话启动
+
+协调入口先等待安装与 TermService 重载真正完成，再由 S 在原 Active／Unlocked console 上启动 Medium H。H 预先绑定监听地址，但尚不服务网络；端口冲突因此发生在 UAC 和输入 owner 创建之前。真实 UAC 同意后，H 认证 High bootstrap B 并报告 InputPrepared，B 此时没有输入 actor。S 在 provider／IDD 接管和远端连接 epoch 已确认后，落盘单向 activation intent 与受保护的 admission 记录，再发送一次 Activate。H 在真正写入 StartOwner 前重新检查 S、撤权、同一连接 epoch 和截止时间，然后完成原三记录、无 Job C 身份核验和 Hello。
+
+安装等待为300秒，本机 consent／准备、provider 接管和 Ready 分别使用明确期限。H 的 Activate 上限为开始连接 bootstrap 前的 GetTickCount64 加140秒；B 在认证 H 后才开始155秒停驻期限，S 再取更短的剩余预算。活动通知和墙钟变化不会延长期限。InputPrepared 只给用户 signal 权限，Activate 只给 wait 权限。S 在受保护 run 根目录预先创建 `input-preparation.json`，始终通过拒绝 DELETE sharing 的原始句柄读取；H 只能写入既有文件，不能替换文件或修改 ACL。时间回执仍是不可信输入，只用于期限约束，不代替原生事件、精确进程或会话授权。
+
+provider 在收到 Connect 之前仅等待该请求或 listener／manager 结束、Revoke、原始 S 进程退出，不再另设早于本机 UAC 准备预算的计时器。S 在准备期间同时监听 provider Failed／Done，并在记录接管意图前和实际发送前复核；意图一旦落盘就不因后续竞态撤回。OnConnected 之后的登录确认45秒和实际 Close 等待30秒保持独立。旧版本若已记录 Connect 意图却没有 Close 证明，不能根据进程消失或日志缺失补写 Complete；行政退注册也不替代原生 Close。
+
+启动监督一直保留 S、B/C 和事件句柄，Hello 可能开始发送前就把通信任务及 owner 放入可收束的 slot。Runtime 完成全部初始化才取走它；所有 Runtime 退出先撤权再执行输入／文本／High 终结清理。失败的 H 在确认清理后保留 Control，等待 S 把 Cleaned 落盘并发送 Stop。S 等待合并 Cleaned 后才关闭 provider；未知 H 退出、未知 owner 创建或缺失终结证据仍为 Pending。私有配置和 journal 新字段必填，旧运行记录不自动迁移。
+
+上述启动与正常归还契约已有 High03 联合原生证据，见下文；恢复／取消负例仍独立计数。`session-ancestry-01` 仅验证了真实 scheduled SYSTEM→公开 Session::launch Medium H→runas B→无 Job C 及正常退出；没有 provider、Hello 或输入，不能代替联合验收。
+
 ## 状态归属与清理
 
 Medium host 验证远端授权、attachment、输入 epoch 和实际呈现映射，再发送有序的私有操作。High 助手保留自己的 `WindowTracker`、`DisplayTracker` 和唯一 `DesktopInputController`，独立验证真实显示器事实及原生目标。两侧 tracker ID 只用于各自关联，不能互相当作 Windows 身份。
@@ -74,7 +86,7 @@ Medium host 验证远端授权、attachment、输入 epoch 和实际呈现映射
 
 助手的原生线程持续泵消息并保留未完成的释放／取消义务。父进程退出或 IPC 断开触发撤销，不以 Drop、进程退出、消息投递成功或等待期限冒充清理完成；助手在 Pending 时可以继续独立存活。它不加入 kill-on-close Job，也不由 host 在清理超时后强杀。
 
-正常 host Stop 同时等待输入／文本清理、经验证的助手 `Stopped` 终结通知，以及被保留的精确助手进程实际退出。没有建立过桌面绑定时也必须经过这个终结屏障。broker 的关闭等待预算为五秒；需要文本清理时整体预算为八秒。期限只限制 host 的等待，不能中断任意 APP 的原生处理；到期保留“不确定／未完成”结果。UAC 同意由本机用户决定；其后的各角色准备过程各有十五秒绝对期限，不随 Ready 或每条消息重新计时。host 的 Hello／HelloAck 五秒上限还受剩余启动期限约束，普通操作和助手写出期限为五秒；这些期限用于故障处理，不用于积攒输入。
+正常 host Stop 同时等待输入／文本清理、经验证的助手 `Stopped` 终结通知，以及被保留的精确助手进程实际退出。没有建立过桌面绑定时也必须经过这个终结屏障。broker 的初始关闭观察预算为五秒；需要文本清理时整体预算为八秒。standalone 到期返回未确认结果；协调模式到期后继续保留同一个 Runtime、文本与 broker 证明通道，依靠原生事件接收迟到证明，不重置重试预算。只有全部清理完成才通知 Cleaned，并继续等待协调器 Stop；仅收到 `Stopped`、但原始 C 句柄仍存活不能完成。期限不能中断任意 APP 的原生处理。UAC 同意由本机用户决定；普通 bootstrap／owner 准备各有十五秒绝对期限，协调模式 B 的额外155秒停驻期限如上所述，不随 Ready 或每条消息重新计时。host 的 Hello／HelloAck 五秒上限还受剩余启动期限约束，普通操作和助手写出期限为五秒；这些期限用于故障处理，不用于积攒输入。
 
 ## 私有模块与复盘边界
 
@@ -103,7 +115,7 @@ host 的 `--log-directory` 保留结构化 stderr 事件：`input_broker_authent
 
 实际 Claude 设计与实现英文审查已完成。实现审查未发现新的阻断级启动问题，但指出显式 Release 回复可能采用早于同一 drain 最新清理结果的快照；该 M1 已修复并纳入上述聚合检查。包含 M1、诊断修正和严格 bootstrap 日志判据的最终增量复审首轮遭遇 HTTP 429／配额限制，输入、输出 token 均为零，不构成实际审查结果。22:40（Asia/Shanghai）后唯一重试使用实际 `claude-opus-5-5`／firstParty、xhigh 完成，未发现 blocking／high／medium 问题；结果位于 `claude-review/bootstrap-final-delta/attempt-02/result.json`，SHA256 `48EE1054ADFAD5E32876884428D406EF1010C29261C880A260A8EBFE806CA59E`。复审的冻结输入早于后续握手／取消实测，其 pending 描述不能覆盖后来的实际证据；源码复审也不替代 native 验收。
 
-当前启动链为 Medium H → 真实 runas High bootstrap B → 一次受保护同映像 owner C。B 始终不创建输入 actor，只接受 `StartOwner`、发送 `OwnerCreated` 并验证 `OwnerAdopted`。H 独立保留并核验 C 的映像、linked token／登录和原生无 Job 状态，完成 adoption 后观察原 B 句柄实际 exit 0，再等待 C Ready、核验最终管道 PID 并执行原 Hello。C 只依赖原 H／Revoke／固定准备期限，在 Hello 前复核无 Job。H 的安装 lease 和启动撤销 guard 保留至 HelloAck 与 supervisor 安装完成；B／C 的 Revoke 句柄只读。没有 Prepared 阶段、递归创建、降级注入或强杀路径。
+当前启动链为 Medium H → 真实 runas High bootstrap B → 一次受保护同映像 owner C。B 始终不创建输入 actor，只接受 `StartOwner`、发送 `OwnerCreated` 并验证 `OwnerAdopted`。H 独立保留并核验 C 的映像、linked token／登录和原生无 Job 状态，完成 adoption 后观察原 B 句柄实际 exit 0，再等待 C Ready、核验最终管道 PID 并执行原 Hello。C 只依赖原 H／Revoke／固定准备期限，在 Hello 前复核无 Job。H 的安装 lease 和启动撤销 guard 保留至 HelloAck 与 supervisor 安装完成；B／C 的 Revoke 句柄只读。bootstrap 线上仍只有三条记录；协调器 InputPrepared 是独立事件。没有递归创建、降级注入或强杀路径。
 
 该设计保留了先前反例的边界：无 Job 的 Explorer Medium worker 仍可能通过 runas 得到有 Job 的 High B；GUI、manifest 和 Shell 创建回调均未消除该现象。随后固定同映像 breakaway 与 Medium 独立查询探针通过，但任何直接 Job flags 或创建成功都不替代最终 C 的实际无 Job 检查。Job 的完整来源仍未由这些对照证明。
 
@@ -131,6 +143,16 @@ host 的 `--log-directory` 保留结构化 stderr 事件：`input_broker_authent
 
 2026-10-30（Asia/Shanghai）的 `held-cleanup-04`（run `f632493d0abf4d2781c92c34fd4099b6`）在同一冻结产品上整体通过。真实 controller ACK、原生 DOWN 与同一精确 High Full observer 的按下快照构成正向校准；仅发送实际 Disconnect 后，得到原生 Shift／Left UP 和该 observer 的释放快照。独立 Medium 观察者继续核对窗口／几何，零按键值不作释放证明。完整日志证明边界内只有两条 DOWN，没有 Release、额外 UP、reset、失焦事件或重绑。新 Medium 客户端以新 connection 连接同一 host session，实际 Status 确认空 attachment／Available。原客户端、观察客户端、H10440／C6176 和两个 fixture 均正常 exit0；Stopped13、8完成操作、唯一绑定退休。56文件归档 SHA256 `1ADAEB6E2353D8CE7EF803ECD40338E4041F6F4CFBD6182068545CA51A523F86`，不含私钥。新脚本保存实际 stdin 写入边界，仅允许该边界至匹配 requested 回执间至多一条精确本地媒体关闭通知；本成功运行实际没有这条通知，旧 held03 保持失败。
 
-显式 Release 的原生验收、真实客户端失焦、High OLE，以及 pending-UAC／Hello 已开始后的取消仍待完成。上述 13 项检查也不覆盖其他登录、Low／AppContainer、产品 Hello nonce 或状态化操作序号的原生负例。既有 [普通桌面 OLE 验收](remote-debug.md#桌面-ole-验证记录2026-10-29) 和 [协调器接管／归还验收](windows-session.md#验收) 不替代这些剩余证明，也不能将固定 fixture 的结果扩展为任意 High APP、High TSF 或安全桌面支持。当前生命周期、传输和状态归约已有独立模块，最终复盘无需追加结构重构；后续能力仍需独立实现与验收。
+`held-release-02`（run `b9c96b4b6cda4a709dd77b23a64ca357`）于 2026-10-30（Asia/Shanghai）整体通过。host／helper 沿用上述冻结二进制，debug-client 增加关联请求 ID 的 `release` 命令，debug exe SHA256 `61C9E82E8ECF669AACAEF0E45575D6C6F5FCCD5F3445E040B94E37AF102702F2`。单次 Release 的原始结果为 Rejected/CleanupPending，随后实际 InputState Complete、Lease Available 和同 attachment Status 成立；同一 Full High observer 观察 Shift／Left 的原生 UP 与物理清空。唯一 reset／呈现屏障后先消费旧 UP，再完成实际 F24 DOWN／UP；旧 UP 没有重发到服务端。同一连接／attachment／helper binding 保持，最后正常 Detach、空 Status 与 Available，Stopped17 记录12次操作、唯一绑定退休；client、H2076／C5044 和两个 fixture 正常 exit0。59文件允许列表归档 SHA256 `7E7C7A9ECBA9C5A6B5919FF3625C32E25F2830CD598274F8C81FDED5A68CA315`，不含私钥。
+
+实际 Claude Release 复审指出旧 run02 没有紧邻 Release 的新事件标记，Shift UP 相对 write 的时间只能推断。独立 v3 的 `held-release-03`（run `8eca59fe36df40eebb3601650aafaf91`）在同一冻结后端上重新通过：真实 Shift DOWN count5、Left DOWN count7，紧邻 SendRelease 的新 mark7；两项 UP 为8／9。Release id16／wire22 原始 Pending→Complete／Available，同一 attachment／连接在 epoch6 后消费旧 UP 并完成 F24 pair。client、H10880／C5064 和两 fixture 正常 exit0。59文件归档 SHA256 `516E9DCC99983BB34B9D2E44DC7E40CDA8A0DBE23714990B1BF8E67348147D17`，独立审计 `66BEB481D769E269F7AD2DABD57FA0774C99BD5604420F95F26ED33C53F979BF`。原生事件没有时间戳，新 mark 不消除读取快照到 stdin write 之间的短窗口，因此不声称严格 post-write 时间证明。
+
+此前 `held-release-01` 在新 F24 被客户端正确忽略处失败：脚本尚未消费旧 Shift UP，reset 按设计保留 physical held-key blocker。修正后的独立 v2 模板调整动作顺序，未放宽 Accepted 或原生事件要求；旧轮及超时保留 fixture 的记录保持失败，后续独立普通窗口关闭只负责收尾。原生 Release 的立即 Complete 分支、High OLE，以及 pending-UAC／Hello 已开始后的取消仍待独立覆盖。上述 13 项检查也不覆盖其他登录、Low／AppContainer、产品 Hello nonce 或状态化操作序号的原生负例。既有 [普通桌面 OLE 验收](remote-debug.md#桌面-ole-验证记录2026-10-29) 和 [协调器接管／归还验收](windows-session.md#验收) 不替代这些剩余证明，也不能将固定 fixture 的结果扩展为任意 High APP、High TSF 或安全桌面支持。当前生命周期、传输和状态归约已有独立模块，后续能力仍需独立实现与验收。
+
+`held-focus-01`（run `ab6c5cc97ee342d183690125b12a953b`）在同一冻结后端上完成真实客户端失焦验收。客户端自身 State 按钮把焦点从 viewer surface 移走，实际 focus=false 后唯一原生 id0 Release wire23 得到 Pending，再收到 Complete／Available；同一 High Full observer 记录校准后的物理清空，fixture 收到 Shift／Left UP。同 attachment1／connection1 在 reset epoch6、旧 UP 本地消费后完成真实 F24 DOWN／UP。H6216／C7240、client 与两个 fixture 均正常 exit0，Stopped17、12操作、唯一 binding 退休。62文件允许列表归档 SHA256 `C228A91EC940FB169BD6DBCA5F6F4EAD735416BF97FACA19762DABDF6605F8A5`，root 独立核对原始日志／观察／退出与全部 hashes 的审计 SHA256 `0D84C92F4C6ADCC22F6EEBB97914F23083B77818C0015E81CE0D9AB03B139820`。前后 GUI-thread 快照证明实际 focus 变化，但不排除按钮处理内部短暂 capture 变化；本结果不扩展为协调 High、安全桌面或任意 High APP 支持。
 
 实验期间 AppSandbox daemon 40180 曾意外退出，用户确认未手动关闭，根因仍未知。只读追踪确认旧启动脚本仅终止另一个经身份核验的 GUI，随后才创建 40180；消失前所查测试调用也没有终止该 daemon。已知 VM 画面从 12:11:59Z 成功到 12:23:24Z 连接失败，这只是失联观察区间，不是精确退出时间。旧进程没有保留退出码或当时的 Job／祖先 Job 证据，现有日志不能排除所有外部触发者。来源与置信边界保存在 `artifacts/windows-input-broker-20261029/host-daemon-loss/daemon-investigation.json`。`ShouldTerminateOnLastHandleClosed=true` 只解释 daemon 退出后实验 VM 消失的后果；恢复原 VM 和新增退出码监督均不等于根因已修复。
+
+2026-10-30 的协调 `Medium03`／`High03` 使用同一冻结 build04，五应用347项测试、严格 Clippy、Rust1.88 与 fmt通过。两轮各自完成九项真实 APP／桌面检查、持Shift归还、正式 Return／Stop、同一原生 APP／token／双窗口跨停止保留，再以两次普通 WM_CLOSE 正常退出；provider实际 Close、原始协调进程exit0、卸载和原console恢复齐全。High03 的本机真实 UAC 提示被刻意延迟，provider 同一 guest 时钟从 Controller.Waiting 到 OnConnected.Begin 相隔112.404秒，覆盖旧45秒超时；H4544→B5952→唯一无Job C8856、绑定的 InputPrepared／Activate、HelloAck、Stopped 和实际 C 退出均有证据。产品未提供 C／H 独立 exit-code，不能额外声称其 exit0。Medium03归档 `B70FA1C67E6082B17E361FE382E5033C7EA8648751B383754615B66D09C7E627`，High03归档 `82211D66B6568CFC96E1554676C10FC1A005E55D7A061254AA1149D1471BCCCF`；均为原VM、软件媒体与QUIC回环，测试目标仍是Medium fixture，不替代协调模式对High目标、High OLE或跨机验收。
+
+旧High02保留失败：真实consent前provider45秒超时，后续Connect没有原生Close，journal保持Pending；行政卸载和下一轮观察旧TermService进程实际退出均不补造Close。修正preConnect为事件驱动，不改OnConnected后45秒及Close30秒。实际Claude Opus5.5/xhigh的设计、实现、清理与preConnect增量审查完成，最后两轮无blocking／high／medium；后续可改进更早Revoke与post-persist故障注入测试，worker未启动或服务异常退出的未知结果仍保守Pending，不扩大现有公共API。

@@ -23,6 +23,10 @@ fn journal() -> Journal {
         },
         controller_pid: 10,
         controller_created_100ns: 800,
+        input_backend: crate::control_model::InputBackend::MediumOnly,
+        activation_may_have_been_sent: false,
+        activation_deadline_tick_ms: 0,
+        admitted_connect_time_100ns: 0,
         directory: std::env::current_dir().unwrap(),
         host: None,
         phase: Phase::Active,
@@ -36,6 +40,48 @@ fn journal() -> Journal {
         console_restored: false,
         failure: None,
     }
+}
+
+#[test]
+fn new_scope_and_activation_facts_are_required_not_defaulted() {
+    for field in [
+        "input_backend",
+        "activation_may_have_been_sent",
+        "activation_deadline_tick_ms",
+        "admitted_connect_time_100ns",
+    ] {
+        let mut value = serde_json::to_value(journal()).unwrap();
+        value.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<Journal>(value).is_err(),
+            "missing {field}"
+        );
+    }
+}
+
+#[test]
+fn activation_intent_requires_exact_high_owner_epoch_and_cutoff() {
+    let mut state = journal();
+    state.activation_may_have_been_sent = true;
+    state.activation_deadline_tick_ms = 10_000;
+    state.admitted_connect_time_100ns = 702;
+    assert!(state.validate().is_err());
+    state.input_backend = crate::control_model::InputBackend::DesktopHigh {
+        installed_broker: state.directory.join("installed.exe"),
+    };
+    assert!(state.validate().is_err());
+    state.host = Some(ProcessIdentity {
+        pid: 25,
+        creation_time_100ns: 900,
+        session: state.session.clone(),
+    });
+    state.validate().unwrap();
+    let saved: Journal = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(saved.activation_may_have_been_sent);
+    assert_eq!(saved.admitted_connect_time_100ns, 702);
+    assert!(saved.require_complete().is_err());
+    state.activation_may_have_been_sent = false;
+    assert!(state.validate().is_err());
 }
 
 #[test]

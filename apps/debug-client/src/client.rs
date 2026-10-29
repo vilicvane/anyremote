@@ -362,6 +362,7 @@ impl Client {
                     self.core.reset_input(id, now)?;
                 }
             }
+            Command::Release => self.core.release_input(id, now)?,
             Command::TextOpen { window_id } => {
                 self.core
                     .text(id, anyremote_session::TextCommand::Open { window_id }, now)?

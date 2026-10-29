@@ -10,9 +10,11 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     Prepared,
+    PreparingInput,
     Connecting,
     ProviderReady,
     LaunchingAgent,
+    ActivatingAgent,
     Active,
     CleaningAgent,
     ClosingProvider,
@@ -47,6 +49,12 @@ pub struct Journal {
     pub original: SessionSnapshot,
     pub controller_pid: u32,
     pub controller_created_100ns: u64,
+    pub input_backend: crate::control_model::InputBackend,
+    /// Written before the only Activate signal. Recover never reissues it.
+    pub activation_may_have_been_sent: bool,
+    /// Shared GetTickCount64 cutoff and WTS connection epoch; zero before activation.
+    pub activation_deadline_tick_ms: u64,
+    pub admitted_connect_time_100ns: i64,
     pub directory: PathBuf,
     pub host: Option<ProcessIdentity>,
     pub phase: Phase,
@@ -73,9 +81,29 @@ impl Journal {
             session: self.session.clone(),
             controller_pid: self.controller_pid,
             controller_created_100ns: self.controller_created_100ns,
+            input_backend: self.input_backend.clone(),
         }
         .validate()
         .map_err(anyhow::Error::msg)?;
+        if self.activation_may_have_been_sent {
+            anyhow::ensure!(
+                matches!(
+                    self.input_backend,
+                    crate::control_model::InputBackend::DesktopHigh { .. }
+                ) && self.activation_deadline_tick_ms > 0
+                    && self.admitted_connect_time_100ns > 0
+                    && self.provider_requested
+                    && self.agent_launch_requested
+                    && self.host.is_some()
+                    && self.launch_recovery == LaunchRecovery::Clear,
+                "activation intent lacks its admitted High owner/connection/cutoff"
+            );
+        } else {
+            anyhow::ensure!(
+                self.activation_deadline_tick_ms == 0 && self.admitted_connect_time_100ns == 0,
+                "activation facts exist without durable activation intent"
+            );
+        }
         anyhow::ensure!(
             self.original.session_id == self.session.session_id
                 && self.original.logon_time_100ns == self.session.logon_time_100ns

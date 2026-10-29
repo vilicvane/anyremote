@@ -295,9 +295,17 @@ impl ClientCore {
         Ok(reset)
     }
     pub fn release(&mut self, now: Instant) -> Result<()> {
+        self.release_with_id(0, now)
+    }
+    pub fn release_input(&mut self, id: u64, now: Instant) -> Result<()> {
+        self.attached()?;
+        ensure!(self.connected(), "not connected");
+        self.release_with_id(id, now)
+    }
+    fn release_with_id(&mut self, id: u64, now: Instant) -> Result<()> {
         self.invalidate()?;
         if self.attachment.is_some() && !self.switching.busy() && self.connected() {
-            self.send_input(vec![0], InputCommand::Release, now)?;
+            self.send_input(vec![id], InputCommand::Release, now)?;
         }
         Ok(())
     }
@@ -1208,6 +1216,8 @@ impl ClientCore {
 mod desktop_tests;
 #[cfg(test)]
 mod focus_tests;
+#[cfg(test)]
+mod release_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

@@ -24,6 +24,8 @@ GPU 视频往返及实验 VM 中的输入→捕获→编解码→实际显示像
 
 Windows host 与独立协议调试客户端的启动、JSONL 调用、可交互画面及完整链路验收见 [远程调试入口](docs/remote-debug.md)。它们使用内部 `anyremote-session` 包协调 QUIC、附着、输入租约和视频状态。
 
+产品客户端可按 [Windows 客户端接入契约](docs/windows-client-integration.md) 接入已有能力；其中列明部署配置、线上消息、视频／输入屏障、清理恢复语义及尚未接线的功能。
+
 Windows 会话授权、远端显示、APP 宿主及本机归还入口见 [Windows 会话与 APP](docs/windows-session.md)。会话基础 API、特权协调器、RDS provider 和交互用户 host 分别拥有自己的状态；网络断线保留 APP，重新取得控制需要仍然有效的本机授权。
 
 Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，

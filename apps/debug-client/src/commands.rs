@@ -44,6 +44,8 @@ pub enum Command {
     Keyframe,
     State,
     Inputreset,
+    /// Release owned input; observe the server result and cleanup events for completion.
+    Release,
     /// Open a text service for one authorized family surface; requires an input lease.
     #[serde(rename = "text-open")]
     TextOpen {

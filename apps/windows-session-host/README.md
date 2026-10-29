@@ -39,6 +39,14 @@ remote TSF path. The DLL must already exist at a protected absolute path and be
 registered for the target user. The coordinator forwards that exact path without
 copying or installing it; omitting the option keeps text service integration off.
 
+Optional `start --desktop --input-broker ABSOLUTE_INSTALLED_EXE` selects the
+protected High desktop helper. The supported wrapper is
+`Start-WindowsSession.ps1 -Desktop -InputBroker ABSOLUTE_INSTALLED_EXE`.
+The backend choice is required in the private agent configuration and journal;
+old records are not automatically migrated. The High03 native gate verified
+delayed local consent, remote admission, held-key return and combined cleanup.
+Failure recovery and cancellation require their own evidence.
+
 The coordinator copies immutable provider/agent inputs with explicit ACLs, creates
 run-scoped events and writes `journal.json` before changing the Windows connection.
 Each journal replacement flushes file data and uses an atomic write-through rename.
@@ -49,12 +57,20 @@ old instance retired before installing that exact DLL using
 new instance; the wrapper starts only services still stopped and never stops the
 new instance after registration. This order prevents the new provider's first
 connection from entering a service instance that the wrapper then restarts.
-Connect is a retained manual-reset
-event; late provider loading can observe it. Setup confirmation has a 120-second
-deadline. No retry silently creates a second connection attempt.
+After installation and service reload, the wrapper signals the exact protected
+`installation_ready_event` published by `prepared`, within its 300-second
+installation deadline. Before this Go barrier the coordinator creates neither a
+WTS observer nor an interactive host. Connect is a retained manual-reset event;
+late provider loading can observe it. Handoff has a separate 120-second ceiling,
+further shortened by a prepared High helper's monotonic cutoff. No retry creates
+a second connection attempt.
 
-Both provider logon/display confirmation and a fresh active, unlocked remote
-snapshot precede creation of the interactive host. Host launches
+For Medium-only runs, provider logon/display confirmation and a fresh active,
+unlocked remote snapshot precede creation of the interactive host. High runs
+launch H on the original console after Go, complete genuine local UAC, and park
+the input-free bootstrap before requesting provider handoff. Only verified remote
+admission permits the one-time Activate and creation of the High input owner.
+Host launches
 explicitly require a non-elevated session primary token with integrity no higher
 than Medium. Elevated or Medium-plus tokens are rejected; no linked token is
 selected implicitly. They run on the selected session's default desktop, without
@@ -65,7 +81,7 @@ Provider notification callbacks do not call WTS. `LogonNotify` checks the suppli
 token's SID, session ID and original authentication LUID, then wakes its worker.
 Only that worker, after the native connection calls return and a fresh original-logon
 query succeeds, signals provider `Ready`. A missing or mismatched token is rejected;
-`DisplayReady` alone does not authorize host creation.
+`DisplayReady` alone does not authorize remote input admission.
 
 Accepted native keyboard/pointer operations and admitted user text operations
 signal one auto-reset
@@ -90,9 +106,12 @@ not yet been granted. A repeated initial console-connect is not a human takeover
 Once an active remote state with a known different console session has been
 observed, a return to the original console cancels setup. A missing console ID is
 only a transition, never admission evidence. Ready and display notifications do
-not bypass pending session observations. Before launch, the coordinator reopens
-the full original identity and requires a fresh active, unlocked remote snapshot.
-After host creation, the strict running-session revocation policy applies.
+not bypass pending session observations. Before remote admission, the coordinator
+reopens the full original identity and requires a fresh active, unlocked remote
+snapshot. High H revalidates that admitted connection epoch and the shared
+GetTickCount64 cutoff immediately before StartOwner; Revoke, Return and Stop are
+observed throughout preparation and activation.
+After verified remote admission, the strict running-session revocation policy applies.
 
 `session_observed`, `session_refreshing`, `startup_identity_checked` and
 `startup_rejected` JSONL records expose the phase, observation revision, causes and

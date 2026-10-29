@@ -4,6 +4,14 @@ use anyremote_debug_client::{
 };
 
 #[test]
+fn explicit_release_preserves_the_request_id_and_reserves_zero_for_native_events() {
+    let request = commands::parse(r#"{"id":73,"cmd":"release"}"#).unwrap();
+    assert_eq!(request.id, 73);
+    assert!(matches!(request.command, Command::Release));
+    assert!(commands::parse(r#"{"id":0,"cmd":"release"}"#).is_err());
+}
+
+#[test]
 fn app_and_local_return_commands_have_no_arbitrary_command_or_resume_entry() {
     assert!(
         matches!(commands::parse(r#"{"id":1,"cmd":"launch","launcher_id":"editor"}"#).unwrap().command, Command::Launch { launcher_id } if launcher_id == "editor")

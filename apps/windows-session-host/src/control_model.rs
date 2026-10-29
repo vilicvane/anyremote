@@ -1,6 +1,7 @@
 //! Private coordinator/interactive-agent contract, shared as source.
 use anyremote_windows_session::SessionIdentity;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 mod activity_event {
     // The coordinator also includes the provider contract, whose isolated module
     // uses this same source. Include the helper within each private contract.
@@ -15,8 +16,41 @@ pub struct AgentConfig {
     pub session: SessionIdentity,
     pub controller_pid: u32,
     pub controller_created_100ns: u64,
+    pub input_backend: InputBackend,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum InputBackend {
+    MediumOnly,
+    DesktopHigh { installed_broker: PathBuf },
+}
+
+pub const INPUT_PREPARATION_FILE: &str = "input-preparation.json";
+pub const ACTIVATION_FILE: &str = "activation.json";
+
+/// H's timing receipt is not authentication or input authority. Its deadline is
+/// Windows GetTickCount64 milliseconds, shared monotonically across processes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputPreparation {
+    pub run_id: String,
+    pub generation: u64,
+    pub host: anyremote_windows_session::ProcessIdentity,
+    pub activate_by_tick_ms: u64,
+}
+
+/// S writes this protected, single-use admission before signaling Activate.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activation {
+    pub run_id: String,
+    pub generation: u64,
+    pub host: anyremote_windows_session::ProcessIdentity,
+    pub admitted_connect_time_100ns: i64,
+    pub activate_by_tick_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentSignal {
     StartupClaim,
     Revoke,
@@ -24,9 +58,16 @@ pub enum AgentSignal {
     Ready,
     Cleaned,
     Stop,
+    InputPrepared,
+    Activate,
 }
 impl AgentConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let InputBackend::DesktopHigh { installed_broker } = &self.input_backend
+            && !installed_broker.is_absolute()
+        {
+            return Err("High input requires an absolute installed broker path");
+        }
         if self.generation == 0
             || self.session.session_id == 0
             || self.controller_pid == 0
@@ -55,8 +96,18 @@ impl AgentConfig {
             AgentSignal::Ready => "Ready",
             AgentSignal::Cleaned => "Cleaned",
             AgentSignal::Stop => "Stop",
+            AgentSignal::InputPrepared => "InputPrepared",
+            AgentSignal::Activate => "Activate",
         };
         format!("Global\\AnyRemote.Session.{}.Agent.{suffix}", self.run_id)
+    }
+
+    /// Separate from agent events: only SYSTEM/Administrators can signal Go.
+    pub fn installation_ready_event_name(&self) -> String {
+        format!(
+            "Global\\AnyRemote.Session.{}.InstallationReady",
+            self.run_id
+        )
     }
 
     /// The host may only signal this coordinator-created auto-reset event.

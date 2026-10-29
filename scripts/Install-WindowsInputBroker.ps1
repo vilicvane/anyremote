@@ -213,7 +213,7 @@ try {
         sha256 = $hash
         installed_utc = [DateTime]::UtcNow.ToString('O')
         desktop = 'WinSta0\Default'
-        deployment = 'standalone linked-token administrator only'
+        deployment = 'linked-token administrator with explicit local authorization'
         started = $false
     }
     New-SessionInstallRecord (Join-Path $destination 'installation.json') $record

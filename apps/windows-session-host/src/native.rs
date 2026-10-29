@@ -17,6 +17,9 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
+mod preparation;
+pub use preparation::PreparationReceipt;
+
 pub struct Handle(pub HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {

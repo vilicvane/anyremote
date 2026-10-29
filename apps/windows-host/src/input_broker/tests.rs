@@ -12,7 +12,7 @@ impl TestPeer {
         self.mailbox.put(Ok(frame));
     }
 
-    fn exited(&self) {
+    pub(crate) fn exited(&self) {
         self.mailbox.peer_exited(Ok(()));
     }
 
@@ -22,8 +22,12 @@ impl TestPeer {
 }
 
 pub(crate) fn supervisor() -> (InputBroker, TestPeer) {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let peer = crate::broker_peer::Peer::current().unwrap();
+    supervisor_for_peer(peer)
+}
+
+pub(crate) fn supervisor_for_peer(peer: Arc<crate::broker_peer::Peer>) -> (InputBroker, TestPeer) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nonce = format!(
         "{:032x}{:032x}",
         std::process::id(),
@@ -46,6 +50,8 @@ pub(crate) fn supervisor() -> (InputBroker, TestPeer) {
             mailbox: mailbox.clone(),
             progress: bound(),
             exit_reported: false,
+            startup: None,
+            expected_ack: None,
         },
         TestPeer { mailbox, commands },
     )

@@ -2,6 +2,10 @@
 
 This private Windows application exercises the session protocol and native
 viewer. It is separate from the product launcher and `apps/desktop`.
+The [client integration contract](../../docs/windows-client-integration.md)
+describes the current wire protocol, supported host configurations and acceptance
+boundaries for connecting a product client. JSONL commands below are this debug
+application's adapter interface, not the network protocol itself.
 The native window contains the video surface, APP/desktop list and command buttons,
 input status, a JSON command editor, and a bounded protocol event log. Commands
 can be entered in that editor; protocol events are also emitted as JSON lines on
@@ -55,8 +59,14 @@ For scripted input, wait for `state.synchronized=true` and `state.arming=false`;
 the reset ACK alone does not prove that the subsequent picture was presented.
 Foreground changes between APPs on that desktop do not pause input. Local viewer
 focus loss still releases it. A display topology change retires its identity and
-requires an explicit new selection. This ordinary-desktop mode does not add UAC,
-elevated-target input or desktop-view TSF.
+requires an explicit new selection. A standalone host with a locally installed,
+explicitly authorized High input broker can control High and Medium targets in
+the same desktop attachment using this existing client protocol. The broker's
+local UAC startup and native acceptance are documented
+[separately](../../docs/windows-input-broker.md); the separate High03 gate also
+verified coordinated startup and cleanup. Secure-desktop control, High APP-view input and
+desktop-view TSF remain unavailable. Ordinary-desktop OLE cancellation has native
+acceptance; that evidence does not cover High OLE or APP-scope OLE.
 
 The same operations are available through JSONL:
 
@@ -131,6 +141,7 @@ also include their internal `wire_id`.
 | `{"id":2,"cmd":"attach","window_id":42}` | Attach one window; does not grant foreground/input. |
 | `{"id":3,"cmd":"focus"}` | Activate the attached APP, or use the desktop's presented mapping; wait for reset and a fresh picture. |
 | `{"id":4,"cmd":"inputreset"}` | Explicitly reset input and acquire the current epoch. |
+| `{"id":15,"cmd":"release"}` | Release owned input and invalidate the epoch while retaining the attachment; wait for the actual server result and any asynchronous cleanup. |
 | `{"id":13,"cmd":"begin-click","point":[60,100],"button":"left"}` | APP view only: send a real initial DOWN, including when programmatic foreground activation was denied; send the matching ordinary button UP afterward. |
 | `{"id":5,"cmd":"resize","size":[803,451]}` | Request remote physical client size. |
 | `{"id":6,"cmd":"keyframe"}` | Request an IDR with recovery parameters. |
@@ -156,6 +167,20 @@ included window closes. `AppCloseRequested` confirms a normal
 close request, not termination: an application may keep a save dialog open.
 The local `state` output includes `apps`, `launchers`, `windows_session` and
 `remote_allowed` alongside attachment and input state.
+
+`release` sends the existing wire `InputCommand::Release` with the caller's
+request ID; it does not detach, close the APP or report local completion before
+the server replies. Its single correlated `InputResult` may report
+Accepted/Complete or Rejected with CleanupPending/Pending; preserve that result
+without relabeling it. For Pending, keep input disabled and observe the matching
+`InputState` cleanup becoming Complete and the lease becoming Available; check
+the final `Status` when confirming acceptance. The control and input streams
+can deliver these facts in either order, including before the reply. Keep any
+known text-generation cleanup obligation as well. Do not send another Release
+or reset to manufacture completion. The attachment remains visible, and new
+input requires a fresh `focus` / `inputreset` handshake and presentation barrier.
+If disconnected, unattached or switching views, the command returns a local
+command error instead of claiming a release succeeded.
 
 The host's network `session_id`, Windows logon identity digest, local authority
 generation, APP ID and input epoch have separate lifetimes. A reconnect confirms

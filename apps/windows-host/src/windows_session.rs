@@ -20,10 +20,19 @@ use windows::{
 pub(crate) const LOCAL_GENERATION: u64 = 1;
 
 #[path = "../../windows-session-host/src/control_model.rs"]
+// The same private model also contains coordinator-only installation helpers.
+#[allow(dead_code)]
 mod control_model;
 use control_model::{AgentConfig, AgentSignal};
+mod startup;
+pub(crate) use startup::StartupControl;
 
 struct Handle(HANDLE);
+// SAFETY: Only process/event handles are wrapped here. Windows synchronizes
+// their waits/signals; Arc ownership keeps each handle live through its users.
+unsafe impl Send for Handle {}
+// SAFETY: No thread-affine native object is stored in this wrapper.
+unsafe impl Sync for Handle {}
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: owned native handle, closed once.
@@ -125,68 +134,13 @@ fn load_config(path: &Path, identity: &SessionIdentity) -> Result<AgentConfig> {
     Ok(config)
 }
 
-/// Proves that a failed startup never admitted network-owned input. Once the
-/// network service can receive requests, only the runtime may confirm cleanup.
-/// The coordinator grants this proof to at most one host per run; a duplicate
-/// startup must not report cleanup on behalf of an already active host.
-pub(crate) struct StartupCleanup {
-    cleaned: Option<Handle>,
-}
-impl StartupCleanup {
-    pub fn new(config_path: Option<&Path>) -> Result<Self> {
-        let Some(path) = config_path else {
-            return Ok(Self { cleaned: None });
-        };
-        let session = Session::current().context("identify current Windows logon")?;
-        let config = load_config(path, session.identity())?;
-        // Complete all identity/control validation before consuming the one
-        // startup claim. Authority must never consume or replenish this event.
-        let control = Control::new(&config)?;
-        let claim = open(&config, AgentSignal::StartupClaim, false)?;
-        Self::claim(control.cleaned, &claim)
-    }
-
-    fn claim(cleaned: Handle, claim: &Handle) -> Result<Self> {
-        // SAFETY: the caller retains the coordinator's auto-reset claim event;
-        // a successful wait consumes its single grant without waiting or retry.
-        match unsafe { WaitForSingleObject(claim.0, 0) } {
-            WAIT_OBJECT_0 => Ok(Self {
-                cleaned: Some(cleaned),
-            }),
-            WAIT_TIMEOUT => {
-                anyhow::bail!("coordinator startup claim is unavailable or already consumed")
-            }
-            _ => Err(windows::core::Error::from_thread())
-                .context("consume coordinator startup claim"),
-        }
-    }
-
-    pub fn disarm(&mut self) {
-        self.cleaned = None;
-    }
-}
-impl Drop for StartupCleanup {
-    fn drop(&mut self) {
-        if let Some(cleaned) = &self.cleaned {
-            // SAFETY: this retained event belongs to the validated coordinator
-            // and exact logon lifetime. No network request was ever admitted.
-            if let Err(error) = unsafe { SetEvent(cleaned.0) } {
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "startup cleanup notification failed: {error}"
-                );
-            }
-        }
-    }
-}
-
 pub(crate) struct Authority {
     observer: Option<SessionObserver>,
     control: Option<Control>,
     status: WindowsSessionInfo,
     console: bool,
     cleaned: bool,
+    admitted_connect_time_100ns: Option<i64>,
 }
 impl Authority {
     pub fn new(config_path: Option<&Path>) -> Result<Self> {
@@ -207,6 +161,20 @@ impl Authority {
                 "coordinated agent requires the confirmed remote session"
             );
         }
+        let admitted_connect_time_100ns = if let (Some(path), Some(config)) = (config_path, &config)
+            && matches!(
+                config.input_backend,
+                control_model::InputBackend::DesktopHigh { .. }
+            ) {
+            let activation = startup::read_activation(path, config)?;
+            ensure!(
+                snapshot.connect_time_100ns == activation.admitted_connect_time_100ns,
+                "remote connection changed after coordinated activation"
+            );
+            Some(activation.admitted_connect_time_100ns)
+        } else {
+            None
+        };
         let digest = Sha256::digest(serde_json::to_vec(session.identity())?);
         let status = WindowsSessionInfo {
             windows_session_id: session.identity().session_id,
@@ -231,6 +199,7 @@ impl Authority {
             status,
             console: snapshot.is_console(),
             cleaned: false,
+            admitted_connect_time_100ns,
         })
     }
     pub fn mark_ready(&self) -> Result<()> {
@@ -280,6 +249,10 @@ impl Authority {
         self.control
             .as_ref()
             .is_some_and(|c| unsafe { WaitForSingleObject(c.stop.0, 0) == WAIT_OBJECT_0 })
+    }
+    /// Retained coordinator acknowledgement, without the already-revoked handles.
+    pub fn stop_handle(&self) -> Option<HANDLE> {
+        self.control.as_ref().map(|control| control.stop.0)
     }
     fn revise(&mut self) -> Result<()> {
         self.status.revision = self
@@ -342,6 +315,9 @@ impl Authority {
                         reason = Some(Reason::Locked);
                     } else if change.causes.remote_disconnect
                         || change.snapshot.state != ConnectionState::Active
+                        || self
+                            .admitted_connect_time_100ns
+                            .is_some_and(|epoch| epoch != change.snapshot.connect_time_100ns)
                     {
                         reason = Some(Reason::Disconnected);
                     }
@@ -399,4 +375,4 @@ impl Authority {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

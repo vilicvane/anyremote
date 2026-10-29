@@ -350,3 +350,21 @@ function Wait-SessionRunnerEvent($Watcher, $Task, [string]$Event, [DateTime]$Dea
         $Watcher.Wait([int][Math]::Min([int]::MaxValue, [Math]::Ceiling($remaining)))
     }
 }
+
+function Assert-SessionRunnerBudget($Task, [DateTime]$Deadline, [int]$MinimumSeconds = 0) {
+    if (Test-Path -LiteralPath $Task.exit) { throw 'Coordinator exited during installation; do not signal Go.' }
+    if (($Deadline - [DateTime]::UtcNow).TotalSeconds -le $MinimumSeconds) {
+        throw 'Insufficient coordinator installation budget; do not continue service reload or signal Go.'
+    }
+}
+
+function Request-SessionRunnerReturn([string]$Control, [string]$Coordinator, [string]$RunDirectory) {
+    $directory = New-SessionRunnerDirectory (Join-Path $Control ('startup-cancel-' + [Guid]::NewGuid().ToString('N')))
+    $watcher = [AnyRemoteSessionWatcher]::new($directory)
+    try {
+        $task = Start-SessionRunnerTask $directory $Coordinator @('return', '--run-directory', $RunDirectory)
+        $requested = Wait-SessionRunnerEvent $watcher $task 'requested' ([DateTime]::UtcNow.AddSeconds(30))
+        if ($requested.data.operation -cne 'return') { throw 'Cancellation did not confirm the existing return command.' }
+        return @{ requested = $true; evidence = $directory; task = $task.task }
+    } finally { $watcher.Dispose() }
+}

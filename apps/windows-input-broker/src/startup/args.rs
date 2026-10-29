@@ -10,11 +10,13 @@ pub(super) struct Args {
     pub nonce: String,
     pub parent: peer::ProcessIdentity,
     pub role: Role,
+    pub coordinated: bool,
 }
 
 pub(super) fn arguments(values: impl IntoIterator<Item = OsString>) -> Result<Args> {
     let mut args = values.into_iter();
     let (mut nonce, mut role) = (None, None);
+    let mut preparation = None;
     let (mut pid, mut created, mut image) = (None, None, None);
     while let Some(option) = args.next() {
         let value = args.next().context("broker option needs a value")?;
@@ -45,6 +47,13 @@ pub(super) fn arguments(values: impl IntoIterator<Item = OsString>) -> Result<Ar
                 )
             }
             Some("--host-image") if image.is_none() => image = Some(PathBuf::from(value)),
+            Some("--preparation") if preparation.is_none() => {
+                preparation = Some(
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid preparation mode"))?,
+                );
+            }
             _ => anyhow::bail!("unknown or repeated private broker option"),
         }
     }
@@ -57,10 +66,16 @@ pub(super) fn arguments(values: impl IntoIterator<Item = OsString>) -> Result<Ar
         "owner" => Role::Owner,
         _ => anyhow::bail!("unknown private broker role"),
     };
+    let coordinated = match preparation.as_deref() {
+        None => false,
+        Some("coordinated") if matches!(role, Role::Bootstrap) => true,
+        _ => anyhow::bail!("preparation mode only applies to a coordinated bootstrap"),
+    };
     Ok(Args {
         nonce,
         parent,
         role,
+        coordinated,
     })
 }
 

@@ -21,6 +21,7 @@ param(
     [Parameter(Mandatory)][string]$UserName,
     [Parameter(Mandatory)][string]$Domain,
     [string]$TextService,
+    [string]$InputBroker,
     [string]$Listen = '0.0.0.0:47990',
     [switch]$Software,
     [switch]$Desktop,
@@ -46,6 +47,12 @@ if ($TextService) {
     $TextService = Get-SessionInstallerPath $TextService
     Assert-SessionInstallerProtected $TextService
 }
+if ($InputBroker) {
+    if (!$Desktop) { throw '-InputBroker requires explicit -Desktop.' }
+    $InputBroker = Get-SessionInstallerPath $InputBroker
+    if (!(Test-Path -LiteralPath $InputBroker -PathType Leaf)) { throw 'Installed input broker does not exist.' }
+    Assert-SessionInstallerProtected $InputBroker
+}
 $sessions = @([AnyRemoteSessionRunner]::LoggedOnSessions())
 if ($SessionId -notin $sessions -or @($sessions | Where-Object { $_ -ne $SessionId }).Count) {
     throw "Service reload requires the selected session to be the only logged-on session. Present: $sessions"
@@ -58,7 +65,7 @@ $control = New-SessionRunnerDirectory ($run + '.control')
 $state = [ordered]@{ run_directory = $run; coordinator = (Get-SessionInstallerPath $Coordinator);
     session_id = $SessionId; listen = $Listen; task = $null; phase = 'starting'; failure = $null;
     running_dependents = $dependents; provider_record = $null; service_before = $null; service_after = $null; service_stop = $null;
-    service_restore = @() }
+    service_restore = @(); cancellation = $null; input_backend = $(if ($InputBroker) { 'DesktopHigh' } else { 'MediumOnly' }) }
 $record = Join-Path $control 'control.json'
 New-SessionInstallRecord $record $state
 $watcher = [AnyRemoteSessionWatcher]::new($control)
@@ -70,12 +77,18 @@ try {
     if ($Software) { $arguments += '--software' }
     if ($Desktop) { $arguments += '--desktop' }
     if ($TextService) { $arguments += @('--text-service', $TextService) }
+    if ($InputBroker) { $arguments += @('--input-broker', $InputBroker) }
     $task = Start-SessionRunnerTask $control $state.coordinator $arguments
     $state.task = $task
     Save-SessionInstallRecord $record $state
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     $prepared = Wait-SessionRunnerEvent $watcher $task 'prepared' $deadline
     if ([IO.Path]::GetFullPath($prepared.data.directory) -cne $run -or $prepared.data.session_id -ne $SessionId) { throw 'Prepared response does not match the requested run.' }
+    $installationDeadline = [DateTime]::FromFileTimeUtc([long]$prepared.data.installation_deadline_100ns)
+    $installationEvent = 'Global\AnyRemote.Session.' + $prepared.data.run_id + '.InstallationReady'
+    if ($prepared.data.installation_ready_event -cne $installationEvent) { throw 'Installation event does not match this prepared run.' }
+    # The service operations may consume 180 seconds; leave a separate install margin.
+    Assert-SessionRunnerBudget $task $installationDeadline 210
     $state.provider_record = [string]$prepared.data.provider_record
     $state.service_before = Get-CimInstance Win32_Service -Filter "Name='TermService'" | Select-Object Name, State, StartMode, ProcessId
     $state.phase = 'reloading_service'
@@ -83,10 +96,12 @@ try {
     # Repeat the admission check immediately before the disruptive operation.
     if (@([AnyRemoteSessionRunner]::LoggedOnSessions() | Where-Object { $_ -ne $SessionId }).Count) { throw 'Another user logged on during preparation; refusing service reload.' }
     foreach ($name in $dependents) {
+        Assert-SessionRunnerBudget $task $installationDeadline
         $dependent = Get-Service $name
         $dependent.Stop()
         $dependent.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
     }
+    Assert-SessionRunnerBudget $task $installationDeadline
     $state.service_stop = Stop-SessionRunnerService 'TermService'
     Save-SessionInstallRecord $record $state
     # Windows hot-loads enabled listener registrations in a running service.
@@ -94,12 +109,35 @@ try {
     # already have restarted it; do not stop that new instance after registration.
     $state.phase = 'installing_provider'
     Save-SessionInstallRecord $record $state
+    Assert-SessionRunnerBudget $task $installationDeadline
     & "$PSScriptRoot/Install-WindowsSessionProvider.ps1" -DllPath $prepared.data.provider_dll -Record $state.provider_record | Out-Null
+    Assert-SessionRunnerBudget $task $installationDeadline
     Start-SessionRunnerService 'TermService'
     foreach ($name in $dependents) {
+        Assert-SessionRunnerBudget $task $installationDeadline
         Start-SessionRunnerService $name
     }
     $state.service_after = Get-CimInstance Win32_Service -Filter "Name='TermService'" | Select-Object Name, State, StartMode, ProcessId
+    Assert-SessionRunnerBudget $task $installationDeadline
+    $go = [AnyRemoteSessionSignal]::Open($installationEvent)
+    try {
+        Assert-SessionRunnerBudget $task $installationDeadline
+        $go.Set()
+    } finally { $go.Dispose() }
+    $state.phase = $(if ($InputBroker) { 'waiting_local_consent' } else { 'connecting' })
+    Save-SessionInstallRecord $record $state
+    # Consent, handoff and listener readiness have independent absolute budgets.
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    if ($InputBroker) {
+        $preparing = Wait-SessionRunnerEvent $watcher $task 'input_preparing' $deadline
+        $deadline = [DateTime]::FromFileTimeUtc([long]$preparing.data.input_prepared_deadline_100ns)
+    }
+    $connecting = Wait-SessionRunnerEvent $watcher $task 'connecting' $deadline
+    $deadline = [DateTime]::FromFileTimeUtc([long]$connecting.data.handoff_deadline_100ns)
+    $state.phase = 'connecting'
+    Save-SessionInstallRecord $record $state
+    $starting = Wait-SessionRunnerEvent $watcher $task 'agent_starting' $deadline
+    $deadline = [DateTime]::FromFileTimeUtc([long]$starting.data.ready_deadline_100ns)
     $state.phase = 'waiting_ready'
     Save-SessionInstallRecord $record $state
     $ready = Wait-SessionRunnerEvent $watcher $task 'ready' $deadline
@@ -110,6 +148,12 @@ try {
     $originalError = $_
     $state.phase = 'pending'
     $state.failure = $originalError.Exception.Message
+    if ($null -ne $state.task) {
+        # Cancel first: restoring services must never leave a late UAC approval
+        # able to activate a run this wrapper already reported as failed.
+        try { $state.cancellation = Request-SessionRunnerReturn $control $state.coordinator $run }
+        catch { $state.cancellation = @{ requested = $false; error = $_.Exception.Message } }
+    }
     if ($null -ne $state.service_before) {
         foreach ($name in @('TermService') + $dependents) {
             try {

@@ -12,6 +12,20 @@ use std::{
 
 const VERSION: u32 = 1;
 pub const PREPARATION: Duration = Duration::from_secs(15);
+pub const HOST_ACTIVATION_MS: u64 = 140_000;
+pub const BOOTSTRAP_PARK_MS: u64 = 155_000;
+
+/// Shared monotonic milliseconds since this Windows boot; never wall-clock time.
+pub fn tick_ms() -> u64 {
+    // SAFETY: Reads the system-wide monotonic tick counter and has no side effects.
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+pub fn remaining_ticks(deadline: u64) -> Result<Duration> {
+    let remaining = deadline.saturating_sub(tick_ms());
+    ensure!(remaining != 0, "input startup deadline elapsed");
+    Ok(Duration::from_millis(remaining))
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +99,12 @@ pub struct Deadline(tokio::time::Instant);
 impl Deadline {
     pub fn new() -> Self {
         Self(tokio::time::Instant::now() + PREPARATION)
+    }
+
+    pub fn until_tick(deadline: u64) -> Result<Self> {
+        Ok(Self(
+            tokio::time::Instant::now() + remaining_ticks(deadline)?,
+        ))
     }
 
     pub fn remaining(self) -> Result<Duration> {

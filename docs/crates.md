@@ -24,11 +24,11 @@ Windows 原生实现使用 `anyremote-windows-*`，公开 API 中的 HWND、D3D1
 
 这些包尚未发布，重命名后使用新包名和 Rust crate 路径，不保留旧名转发包。Terminal Demo 仍叫 `anyremote-terminal-demo`；它的服务名、socket 名及协议标识属于演示程序，不随基础库重命名。
 
-`anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。
+`anyremote-session` 是正式应用内部协议包，设置 `publish = false`，不属于上述公共基础库。它结合实际 QUIC 通道管理会话与附着状态，并由 `apps/windows-host` 和 `apps/debug-client` 使用。调试客户端直接展示协议调用、状态和可交互画面，入口见 [远程调试](remote-debug.md)。产品客户端可按 [Windows 客户端接入契约](windows-client-integration.md) 并行接入；公共库能力、host 接线与原生验收在该文档中分别列明。
 
 `anyremote-windows-session` 只返回经验证的 Windows 登录身份与事实，不把 WTS 连接成功当作远端授权。`apps/windows-session-host` 协调特权连接和恢复日志，`apps/windows-session-provider` 与 `drivers/windows-remote-display` 承担平台接入，交互用户 `windows-host` 用 Windows Job 管理配置启动的 APP。它们属于应用层，不因每项内部状态而新增公共 crate。详细边界与入口见 [Windows 会话与 APP](windows-session.md)。
 
-`apps/windows-input-broker` 是不发布的私有 High 桌面输入助手。它仅通过显式本机安装和 `--desktop --input-broker` 接入 standalone Medium host；High 助手拥有完整桌面输入控制器，APP 输入、网络与媒体仍由 Medium host 管理。当前实现和本地检查已接入，真实 High 输入及本阶段静态审查仍待验收；范围、安装和退出证明见 [高完整性输入助手](windows-input-broker.md)。
+`apps/windows-input-broker` 是不发布的私有 High 桌面输入助手。它仅通过显式本机安装和 `--desktop --input-broker` 接入 standalone Medium host；High 助手拥有完整桌面输入控制器，APP 输入、网络与媒体仍由 Medium host 管理。真实 UAC 启动、Hello 前取消、High／Medium 目标输入与画面、跨窗口持键、异步分离及持键断连清理已通过，最终增量静态复审无剩余高／中严重度发现。协调器接入、High OLE 及其余独立验收仍未完成；范围、安装和退出证明见 [高完整性输入助手](windows-input-broker.md)。
 
 host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，主进程保留窗口强身份、APP 目录、输入与映射验证。这个边界处理已复现的 CaptureService 同步关闭死锁，保持同设备 GPU 图像协同；它属于应用层故障策略，不把进程管理或私有 IPC 加入公共捕获库。故障后不自动重建以免继续遗留服务端资源，具体期限、状态与验收见 [关闭死锁诊断](capture-service-deadlock.md)。
 
@@ -38,7 +38,7 @@ host 将 WGC、GPU 合成和编码放在同一个受监督的媒体子进程，�
 
 类型化 `ViewTarget` / `ViewMapping` 区分窗口和显示器；切换先清理旧 attachment，再保留同连接、Windows 登录和 APP 实例建立新视图。host/协调器以 `--desktop`（启动脚本 `-Desktop`）单独授权完整普通权限桌面交互，包括运行对话框、任务栏与 launcher 列表外的 APP；launcher 限制仍只约束协议启动命令，普通 UIPI 边界不变。
 
-2026-10-29 已完成普通桌面切换与 OLE message-only 捕获／安全取消检查点：`ANYREMOTE-LAB` console 软件回环的同一冻结二进制通过八项桌面检查、两组各 20 项 OLE 检查及 36 项回归，共 84 项；实际 Claude Opus 5.5 Extra 英文静态审查已完成，见 [项目记录 58](../.agents/project-memory/58.md) 和 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续独立协调器快照另通过启动失败后的正式 Recover，以及 provider／IDD 桌面接管、持 Shift 归还等九项检查，并在正式 Stop 后独立确认原 APP 保留；范围见 [项目记录 59](../.agents/project-memory/59.md) 和 [会话验收](windows-session.md#验收)。两阶段的二进制与证据不混算。完整桌面授权不等于所有 APP 输入均已支持；WAN、硬件、拓扑变化全链路仍未验收。High 输入助手已进入实现后的验收阶段；桌面 TSF、UAC／安全桌面、High APP 独立视图输入、并行视图和显示配置仍待完成。
+2026-10-29 已完成普通桌面切换与 OLE message-only 捕获／安全取消检查点：`ANYREMOTE-LAB` console 软件回环的同一冻结二进制通过八项桌面检查、两组各 20 项 OLE 检查及 36 项回归，共 84 项；实际 Claude Opus 5.5 Extra 英文静态审查已完成，见 [项目记录 58](../.agents/project-memory/58.md) 和 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续独立协调器快照另通过启动失败后的正式 Recover，以及 provider／IDD 桌面接管、持 Shift 归还等九项检查，并在正式 Stop 后独立确认原 APP 保留；范围见 [项目记录 59](../.agents/project-memory/59.md) 和 [会话验收](windows-session.md#验收)。各阶段的二进制与证据不混算。完整桌面授权不等于所有 APP 输入均已支持；WAN、硬件、拓扑变化全链路仍未验收。standalone High 输入的核心检查点已通过，但协调器与 High 助手尚不能组合；桌面 TSF、UAC 安全桌面的远端画面／控制、High APP 独立视图输入、并行视图和显示配置仍待完成。音频和 WebAuthn 公共库尚未接入 host／session 协议，剪贴板和文件传输也没有当前线上契约。
 
 ## 公共 API 约定
 

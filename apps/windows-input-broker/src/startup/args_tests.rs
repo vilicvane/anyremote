@@ -59,3 +59,18 @@ fn zero_nonce_and_relative_or_incomplete_native_claims_fail() {
     truncated.pop();
     assert!(arguments(truncated).is_err());
 }
+
+#[test]
+fn parked_preparation_is_explicit_and_bootstrap_only() {
+    assert!(!arguments(base()).unwrap().coordinated);
+    let mut coordinated = base();
+    coordinated.extend(["--preparation".into(), "coordinated".into()]);
+    assert!(arguments(coordinated.clone()).unwrap().coordinated);
+    coordinated[9] = "owner".into();
+    assert!(arguments(coordinated).is_err());
+    for mode in ["standalone", "forever", ""] {
+        let mut invalid = base();
+        invalid.extend(["--preparation".into(), mode.into()]);
+        assert!(arguments(invalid).is_err());
+    }
+}

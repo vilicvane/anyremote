@@ -15,7 +15,7 @@ pub(super) async fn serve(
     host: Arc<peer::Peer>,
     bootstrap_peer: Arc<peer::Peer>,
     login: peer::LinkedLogin,
-    deadline: bootstrap::Deadline,
+    mut deadline: bootstrap::Deadline,
     mut diagnostics: File,
 ) -> Result<()> {
     let ready = transport::Event::open(&args.nonce, transport::EventKind::BootstrapReady)?;
@@ -28,8 +28,20 @@ pub(super) async fn serve(
         let server = transport::Server::create_for(&args.nonce, transport::PipePurpose::Bootstrap, &login)?;
         ready.signal()?;
         let mut connection = deadline.step(server.accept(&host, deadline.remaining()?), &revoke, &host, None).await?;
+        // H samples its activation origin before initiating this exact pipe
+        // connection. Native accept authenticates H before T_B is sampled, so
+        // T_H <= T_B. H's 140s cutoff plus its 5s write stays below this 155s cap.
+        let park_until = args.coordinated.then(|| bootstrap::tick_ms() + bootstrap::BOOTSTRAP_PARK_MS);
+        if let Some(until) = park_until {
+            deadline = bootstrap::Deadline::until_tick(until)?;
+        }
         let start: bootstrap::HostFrame = deadline.step(transport::read_frame(&mut connection, Some(deadline.remaining()?)), &revoke, &host, None).await?;
         start.start(&attempt)?;
+        if let Some(until) = park_until {
+            bootstrap::remaining_ticks(until)?;
+            deadline = bootstrap::Deadline::new();
+            ensure!(peer::verify_linked_pair(&host, &bootstrap_peer)? == login, "bootstrap login changed while awaiting activation");
+        }
         writeln!(diagnostics, "{}", serde_json::json!({"event":"bootstrap_authenticated","role":"bootstrap","attempt":attempt}))?;
         ensure!(!revoke.is_signaled()? && host.is_alive()?, "host revoked child creation");
         deadline.remaining()?;

@@ -91,6 +91,19 @@ fn closed_schema_rejects_unknown_fields_and_cross_role_frames() {
     assert!(serde_json::from_value::<HostFrame>(created).is_err());
 }
 
+#[test]
+fn activation_write_cutoff_precedes_authenticated_bootstrap_expiry() {
+    // Native connect invocation precedes the corresponding authenticated accept.
+    // Delayed preparation/notification must not move H's earlier sampled origin.
+    for acceptance_delay in [0_u64, 1, 10_000, 14_999] {
+        let host_origin = 500_000;
+        let bootstrap_origin = host_origin + acceptance_delay;
+        let last_host_write = host_origin + HOST_ACTIVATION_MS + 5_000;
+        let bootstrap_expiry = bootstrap_origin + BOOTSTRAP_PARK_MS;
+        assert!(last_host_write + 10_000 <= bootstrap_expiry);
+    }
+}
+
 #[tokio::test]
 async fn cancellation_guard_is_armed_until_explicit_transfer() {
     let nonce = format!(

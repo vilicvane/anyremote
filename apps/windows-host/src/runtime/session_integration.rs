@@ -128,11 +128,29 @@ impl Runtime {
         });
     }
 
+    /// Every runtime exit retires the grant before reporting terminal cleanup,
+    /// including startup/listener errors that did not receive a local Return.
+    pub(super) fn retire_for_shutdown(&mut self) -> Result<()> {
+        let was_allowed = self.authority.allowed();
+        let revoked = self.authority.revoke(WindowsSessionReason::Unavailable);
+        if was_allowed && !self.authority.allowed() {
+            self.retire_session();
+        }
+        revoked.map(|_| ())
+    }
+
     pub(super) fn confirm_session_cleanup(&mut self) -> Result<()> {
         if self.authority.allowed() {
             return Ok(());
         }
-        let cleanup = self.poll_cleanup(false);
+        let cleanup = self.poll_terminal_cleanup(false);
+        self.confirm_session_cleanup_with(cleanup)
+    }
+
+    pub(super) fn confirm_session_cleanup_with(&mut self, cleanup: CleanupResult) -> Result<()> {
+        if self.authority.allowed() {
+            return Ok(());
+        }
         if self.authority.cleanup(cleanup)? {
             self.broadcast(ServerEvent::WindowsSessionChanged {
                 status: self.authority.info(),

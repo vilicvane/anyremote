@@ -147,3 +147,7 @@
 --- 679eb4f ---
 
 60. [agent] 已完成本机授权 High 普通桌面输入的核心检查点：真实 UAC bootstrap／无 Job owner、Hello 前取消、High／Medium 输入与画面、跨窗口持键、异步分离及持键断连后原生释放／租约归还通过；独立 13 项 peer／framing 原生检查通过。174 项产品测试、严格 Clippy、Rust 1.88 和 fmt 通过，实际 Claude Opus 5.5 Extra 最终英文复审无剩余高／中严重度发现，复盘无需追加结构重构。保持 Medium 网络／媒体和唯一输入账本，无公共 API／线上协议变更；仍为 standalone，显式 Release、真实失焦、High OLE 和其余取消／权限负例待独立原生验收，协调器与安全桌面未接入。失败证据与 AppSandbox 原 daemon 退出原因未知的边界见 [60.md](./60.md)。
+
+--- 5b3e028 ---
+
+61. [user] 要求继续完成可供客户端接入的 Windows 后端，并告知可开始接入的时机。[agent] 基础客户端现在可按接入契约并行实现。High Release／真实失焦已独立通过；协调High已完成准入和组合清理，build04的Medium03／High03分别通过九项APP／桌面检查、持键归还、正式Stop及APP保留，High03真实UAC延迟对应provider等待112.404秒。347项测试和实际Claude Opus5.5 Extra多阶段英文审查通过，末轮无高／中严重度问题；旧High02超时失败及原AppSandbox退出未知原因保留。失败恢复／剩余取消和跨机仍独立验证，桌面文本／音频／安全桌面尚未完成；记录见 [61.md](./61.md)。

@@ -67,3 +67,71 @@ fn shell_spelling_removes_only_a_canonical_local_disk_prefix() {
         assert!(shell_path(Path::new(ambiguous)).is_err(), "{ambiguous}");
     }
 }
+
+#[tokio::test]
+async fn start_owner_local_failures_are_unsent_but_a_write_failure_is_sticky() {
+    use tokio::io::AsyncReadExt;
+    #[derive(Clone, Copy)]
+    struct RejectSerialization;
+    impl serde::Serialize for RejectSerialization {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("deliberate local encode failure"))
+        }
+    }
+    let expired = bootstrap::Deadline::until_tick(bootstrap::tick_ms() + 100).unwrap();
+    tokio::time::sleep(expired.remaining().unwrap() + Duration::from_millis(1)).await;
+    for case in 0..3 {
+        let supervision = Supervision::default();
+        let (mut writer, mut reader) = tokio::io::duplex(128);
+        let result = match case {
+            0 => write_start_owner(&mut writer, &true, expired, None, &supervision).await,
+            1 => {
+                write_start_owner(
+                    &mut writer,
+                    &RejectSerialization,
+                    bootstrap::Deadline::new(),
+                    None,
+                    &supervision,
+                )
+                .await
+            }
+            _ => {
+                write_start_owner(
+                    &mut writer,
+                    &true,
+                    bootstrap::Deadline::new(),
+                    Some(0),
+                    &supervision,
+                )
+                .await
+            }
+        };
+        assert!(result.is_err());
+        assert!(
+            supervision.prehello_settled(),
+            "local case {case} must not invent a child request"
+        );
+        drop(writer);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes.is_empty());
+    }
+    let supervision = Supervision::default();
+    let (mut writer, reader) = tokio::io::duplex(128);
+    drop(reader);
+    assert!(
+        write_start_owner(
+            &mut writer,
+            &true,
+            bootstrap::Deadline::new(),
+            None,
+            &supervision,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        !supervision.prehello_settled(),
+        "once writing begins a lost outcome remains unknown"
+    );
+}

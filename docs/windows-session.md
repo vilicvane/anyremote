@@ -2,7 +2,9 @@
 
 本阶段把显式选择的 Windows 登录、远端显示、配置启动的 APP 与 QUIC 调试协议接在一起。目标用户必须已登录，开始时处于明确的 Active / Unlocked 状态；锁定、锁态未知或非活动会话在创建 run journal、注册 provider 和发起连接前拒绝，需先在本机解锁。网络客户端不能选择任意用户、提交密码、传入可执行路径或恢复已撤销的授权。
 
-2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换与普通桌面 OLE 捕获／安全取消检查点：`run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查及 `regression-11` 的 36 项回归，共 84 项使用同一冻结 host/client 二进制通过。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查收尾无剩余阻断发现，详见 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续协调器桌面检查点又通过启动失败的正式 Recover，以及 `-Desktop` 接管、持键归还和 Stop 后原 APP 保留，见下文。APP scope OLE、桌面 TSF、UAC/安全桌面、高完整性输入、并行视图及产品客户端仍未完成。
+2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换与普通桌面 OLE 捕获／安全取消检查点：`run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查及 `regression-11` 的 36 项回归，共 84 项使用同一冻结 host/client 二进制通过。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查收尾无剩余阻断发现，详见 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续协调器桌面检查点又通过启动失败的正式 Recover，以及 `-Desktop` 接管、持键归还和 Stop 后原 APP 保留，见下文。
+
+另一个独立阶段已完成 standalone High 助手的真实 UAC 启动、High／Medium 输入和持键断连清理，见 [High 输入助手](windows-input-broker.md)。它尚未接入本节协调器：host 明确拒绝同时使用 `--input-broker` 与 `--session-control`，不能将两阶段各自通过视为联合归还／恢复已通过。APP scope OLE、High OLE、桌面 TSF、UAC 安全桌面的远端画面／控制及并行视图仍有独立缺口。产品客户端可按 [当前接入契约](windows-client-integration.md) 并行实现基础功能；`apps/desktop` 尚未接入实时会话。
 
 ## 状态归属
 
@@ -135,15 +137,15 @@ anyremote-windows-session-host.exe recover --run-directory C:\ProgramData\AnyRem
 
 示例 Session ID、账户和路径必须替换为本次查询的值。输入目录与文件必须受管理员/SYSTEM 保护，不能是 reparse 路径；机器密文仍按凭据管理，不能放进仓库。交互 host 只读自身配置/身份文件，只能写单独的日志子目录。`--log-directory` 将无继承 stdio 的进程日志写到 `host.stdout.jsonl` 与 `host.stderr.log`。
 
-`protect-credential` 在提权交互控制台中运行，输出父目录必须已受保护、目标文件必须不存在；重定向 stdin 会被拒绝。密文绑定生成它的 Windows 机器，复制到另一台机器不能作为登录输入。其余核心 CLI 要求 LocalSystem。直接调用 `start` 不会代替安装脚本：它在 `prepared` 后等待本机安装/服务加载，启动确认期限为 120 秒；常规操作使用上面的包装入口完成这一步。
+`protect-credential` 在提权交互控制台中运行，输出父目录必须已受保护、目标文件必须不存在；重定向 stdin 会被拒绝。密文绑定生成它的 Windows 机器，复制到另一台机器不能作为登录输入。其余核心 CLI 要求 LocalSystem。直接调用 `start` 不会代替安装脚本：它在 `prepared` 后等待本机安装／服务加载及 InstallationReady，期限为300秒；实际接管确认另有120秒期限。High 的准备／激活期限见 [协调启动](windows-input-broker.md#协调会话启动)。常规操作使用上面的包装入口完成这些步骤。
 
-provider 通知回调不调用 WTS，避免在 TermService 持有内部会话锁时重入。`LogonNotify` 只校验回调 token 的 SID、会话 ID 和原始认证 LUID，并通知独立 worker；worker 在原生连接调用返回后重新查询原登录，撤销或关闭均优先于 `Ready`。协调器随后仍复核完整会话身份和状态。空 token 或身份不符会拒绝启动，`DisplayReady` 本身不授予控制权限；这套顺序仍需本轮 VM 验证，不能由编译通过推定实际回调 token 一定匹配。
+provider 通知回调不调用 WTS，避免在 TermService 持有内部会话锁时重入。`LogonNotify` 只校验回调 token 的 SID、会话 ID 和原始认证 LUID，并通知独立 worker；worker 在原生连接调用返回后重新查询原登录，撤销或关闭均优先于 `Ready`。协调器随后仍复核完整会话身份和状态。空 token 或身份不符会拒绝启动，`DisplayReady` 本身不授予控制权限；历史成功轮次及本次 Medium03／High03 已验证该正向顺序，不扩展为空 token／错误身份等全部原生负例。
 
 原生键盘/指针操作被接受，或真实用户的文本 Apply 被接纳到异步原生路径后，host 才发送 `InputActivity`；查询、reset、release 与自动清理不算活动。文本此时表示已收到并接纳用户意图，不代表 TSF 编辑已完成；后续拒绝或结果未知仍保留各自的类型化回执。协调器预创建并持有一个名称同时绑定 run ID 和 generation 的 auto-reset 事件：SYSTEM/Administrators 保留管理权限，目标用户仅有 `EVENT_MODIFY_STATE`，TermService 仅有 `SYNCHRONIZE`。host 不能等待并消费通知，provider 不能置位；连续通知合并为一个待处理槽，不排队保存输入，也不新增轮询线程或计时器。事件随最后一个句柄关闭而消失，不作为持久清理证明或新的控制授权。
 
 provider 的既有 worker 消费通知后更新单调活动时钟，`GetLastInputTime` 只读返回距最近消费活动的毫秒数，不调用 WTS、不等待 host。尚无输入时以连接对象创建时刻为基准；正常线程调度延迟不被伪装成精确的输入接收时间。活动不会延长任何启动确认期限，也不会恢复已撤销的会话。host 通知失败会撤权并清理，已经执行的原生输入仍如实返回 Accepted。此前原 VM run04 的 WTS InfoEx 查询 `0x80070078` 与 provider 返回 `E_NOTIMPL` 强相关，尚未确证完整因果链。修正后的原 VM run05 观察到正常 WTS 返回，但未启动交互 host。后续成功的 `ab9457-run-04` 已验证真实输入活动：F24 阶段 provider idle 从 142087 ms 降到 76 ms，随后多次回落到 7–16 ms；持 Shift 阶段从 424807 ms 降到 62 ms。日志关联确认 host 活动反馈被 provider 消费；这些数值不是输入网络延迟测量，Windows 空闲策略行为仍未专项验收。
 
-协调器将接管过渡与已授权运行分开：`Connecting` 期间，原登录的锁定、解锁及 console 断开可属于 Windows 接管流程，此时尚未启动交互 host；初始 console 上的重复 connect 通知也不直接认定为人工接回。已经观察到 Active 且 console 明确属于其他会话后，再回到原 console 会撤销启动。console ID 暂不可用只表示过渡，不能据此判为远端。Ready、DisplayReady 与 WTS 观察统一处理，最终重新核验完整登录身份及 Active/Unlocked/已知非本机 console 状态后才启动 host；host 创建后恢复严格撤权规则。
+协调器将接管过渡与已授权运行分开：`Connecting` 期间，原登录的锁定、解锁及 console 断开可属于 Windows 接管流程；初始 console 上的重复 connect 通知也不直接认定为人工接回。已经观察到 Active 且 console 明确属于其他会话后，再回到原 console 会撤销启动。console ID 暂不可用只表示过渡，不能据此判为远端。Ready、DisplayReady 与 WTS 观察统一处理，最终重新核验完整登录身份及 Active/Unlocked/已知非本机 console 状态。Medium 在准入后启动 H；High 在原 console 预先启动 H 完成本机 UAC，准入后才发送 Activate，由 H 核验连接 epoch 和期限，再创建输入 owner。严格运行期撤权规则从已验证的远端准入开始，不以 H 的创建时刻代替。
 
 `session_observed` 记录 phase、revision、causes、snapshot 和决策，另有 `session_refreshing`、`startup_identity_checked` 与 `startup_rejected`。合并通知无法判明接管顺序，或撤销时原生观察仍未完成，会独立持久化 `handoff_ambiguous`；它不等于已确认人工接回。Recover 可继续确认输入清理和实际 Close，但不会自动切 console、锁定用户或宣布 Complete。缺少这个必填字段的历史 journal 使用其对应原版协调器，不把字段缺失推定为无歧义。
 
@@ -175,7 +177,7 @@ provider 的既有 worker 消费通知后更新单调活动时钟，`GetLastInpu
 
 `launch_recovery` 是新的必填字段。发起 host 启动前写入 `Unknown`；成功记录已验证的 host 身份后设为 `Clear`。验证失败、主线程从未恢复时，公共 `Error::LaunchCleanup` 保留精确 `ProcessLifetime` 句柄，协调器将独立的 `ProcessLifetimeIdentity`（PID/创建时间）记录为 `Suspended` 并尝试终止；只有确认该进程退出，才能撤回启动意图。Recover 只对这类明确未运行的进程执行强身份清理，不把正常 host 的退出当作 `Cleaned`。身份读取失败、权限拒绝或创建结果不明均保持 Pending，并禁止主动归还 provider/console。缺少该字段的历史 journal 保留对应旧二进制处理，不迁移或填默认值。
 
-已恢复执行的 host 若在开放网络输入前发生配置或初始化错误，由经过精确登录／协调器身份校验的启动守卫明确发送 `Cleaned`。守卫还必须消费协调器在本轮启动前仅授予一次的 auto-reset `StartupClaim`；用户句柄只能等待、不能重新置位，重复 host 不会取得清理权。host 与协调器必须同时更新。进入网络处理前，守卫立即撤销，之后只有运行时能确认实际输入／文本清理。协调器的失败路径会保存已收到的清理证明，即使 host 已退出；缺少该事件时仍不以进程消失或未见 Ready 推断安全。初始化失败先等待原生线程退出，日志句柄一直保留到终止错误写出，避免启动失败只留下空文件。参数、日志或守卫身份校验本身失败，以及进程突然终止，仍可能没有清理证明，不能自动补写旧记录。
+已恢复执行的 host 先校验精确登录／协调器身份，并消费本轮仅授予一次的 auto-reset `StartupClaim`；用户句柄只能等待、不能重新置位，重复 host 不会取得清理权。确定尚未创建输入 actor 的配置／初始化失败可由启动守卫确认 `Cleaned`。High 一旦 Hello 可能写出，便禁用守卫的 DropCleaned；此后必须由持有 broker 的启动 slot 或运行时显式确认普通输入／文本清理、认证 Stopped 和原 owner 退出，协调模式继续保留 Control 到 Stop。网络开放与否不能代替该证明。host 与协调器必须同时更新。协调器的失败路径会保存已收到的清理证明，即使 host 已退出；缺少该事件时仍不以进程消失或未见 Ready 推断安全。初始化失败先等待原生线程退出，日志句柄一直保留到终止错误写出，避免启动失败只留下空文件。参数、日志或守卫身份校验本身失败，以及进程突然终止，仍可能没有清理证明，不能自动补写旧记录。
 
 启动准入还要求收到真实 remote-connect 通知，并将处理该通知时查询到的 `connect_time` 与当前连接对照，避免仅凭先到达的远程状态快照提前启动。remote-disconnect 或连接 epoch 改变会撤销此前的准入依据。WTS 通知本身只带事件类型和会话 ID，并不携带连接时间；查询若已跨越另一次重连，仍不能把它当作该连接的原子凭据。这一门槛不保证后续通知已全部排空，启动后的 lock／logoff／本地接管仍会撤权。
 
@@ -240,6 +242,8 @@ ACL 脚本只解析替代的安全描述符，不修改本机 ACL/注册表；Ru
 | 真实输入与空闲统计 | 对照 host Accepted 键鼠输入或已接纳文本 Apply 与 provider `Connection.GetLastInputTime` 的 idle 毫秒值；输入后归零附近再增长，查询/reset/自动清理不重置；活动不能延长启动期限或重新授权 |
 
 故障注入只针对本轮记录的协调器或测试进程，不终止系统服务来模拟成功。当前公共包装器没有“一键制造故障”模式；在受控验收中保留现场，再用 `Invoke-WindowsSession.ps1 -Action Recover` 检查结果。
+
+协调 High 配置可在已安装受保护 helper 后增加 `-Desktop -InputBroker INSTALLED_EXE`。包装器完成 provider 安装／服务重载才发布 InstallationReady；H 在原 console 完成本机 UAC，S 确认远端准入后发送 Activate。启动失败和归还共用合并 Cleaned 屏障，包含文本／普通输入、High Stopped 及精确 owner 退出；旧私有配置／journal 不自动迁移。该联合流程已通过 build04 High03 的延迟 UAC／九项交互／持键归还／正常停止清理与 APP 保留验收；恢复和取消负例独立记录，详见 [High 协调启动](windows-input-broker.md#协调会话启动)。
 
 ## 当前验证结果与 IDD 边界（2026-10-29）
 

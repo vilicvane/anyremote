@@ -476,27 +476,41 @@ pub async fn write_frame<T: Serialize>(
     value: &T,
     timeout: Duration,
 ) -> std::result::Result<(), WriteError> {
-    let bytes = encode_frame(value).map_err(|source| WriteError {
+    let frame = encode_frame(value).map_err(|source| WriteError {
         may_have_been_sent: false,
         source,
     })?;
-    tokio::time::timeout(timeout, async {
-        writer
-            .write_all(&(bytes.len() as u32).to_le_bytes())
-            .await?;
-        writer.write_all(&bytes).await?;
-        writer.flush().await
-    })
-    .await
-    .context("broker write deadline elapsed")
-    .and_then(|result| result.context("broker pipe write failed"))
-    .map_err(|source| WriteError {
-        may_have_been_sent: true,
-        source,
-    })
+    frame.write(writer, timeout).await
 }
 
-fn encode_frame(value: &impl Serialize) -> Result<Vec<u8>> {
+/// A bounded, already serialized private frame. No local preparation remains
+/// when an owner marks the following write as possibly admitted by its peer.
+pub struct EncodedFrame(Vec<u8>);
+
+impl EncodedFrame {
+    pub async fn write(
+        &self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        timeout: Duration,
+    ) -> std::result::Result<(), WriteError> {
+        tokio::time::timeout(timeout, async {
+            writer
+                .write_all(&(self.0.len() as u32).to_le_bytes())
+                .await?;
+            writer.write_all(&self.0).await?;
+            writer.flush().await
+        })
+        .await
+        .context("broker write deadline elapsed")
+        .and_then(|result| result.context("broker pipe write failed"))
+        .map_err(|source| WriteError {
+            may_have_been_sent: true,
+            source,
+        })
+    }
+}
+
+pub fn encode_frame(value: &impl Serialize) -> Result<EncodedFrame> {
     struct Bounded(Vec<u8>);
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -512,7 +526,7 @@ fn encode_frame(value: &impl Serialize) -> Result<Vec<u8>> {
     }
     let mut bytes = Bounded(Vec::new());
     serde_json::to_writer(&mut bytes, value)?;
-    Ok(bytes.0)
+    Ok(EncodedFrame(bytes.0))
 }
 
 #[cfg(test)]

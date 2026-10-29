@@ -109,7 +109,7 @@ pub(crate) struct Settings {
     pub(crate) text_service: Option<std::path::PathBuf>,
     pub(crate) launchers: Option<std::path::PathBuf>,
     pub(crate) session_control: Option<std::path::PathBuf>,
-    pub(crate) input_broker: Option<InputBroker>,
+    pub(crate) input_broker: crate::input_broker::BrokerSlot,
 }
 
 struct Client {
@@ -232,12 +232,11 @@ pub(crate) fn run(
         ensure!(
             settings
                 .input_broker
-                .as_ref()
-                .is_none_or(|broker| settings.session_control.is_none()
-                    && settings.desktop
+                .generation()
+                .is_none_or(|generation| settings.desktop
                     && authority.allowed()
-                    && broker.generation() == authority.info().generation),
-            "input helper does not match current standalone authority"
+                    && generation == authority.info().generation),
+            "input helper does not match current session authority"
         );
         let tracker = WindowTracker::new()?;
         let mut catalog = Catalog::default();
@@ -266,7 +265,7 @@ pub(crate) fn run(
         let session_id =
             u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?.max(1);
         let ready_targets=catalog.members.values().map(|member|serde_json::json!({"window_id":member.target.id().value(),"app_id":member.app_id,"hwnd":member.target.hwnd().0 as usize})).collect();
-        let runtime = Runtime {
+        let mut runtime = Runtime {
             tracker,
             catalog,
             observed: 0,
@@ -297,15 +296,19 @@ pub(crate) fn run(
             display_fault: None,
             display_recovery: None,
             cleanup_recovery: None,
-            input_broker: settings
-                .input_broker
-                .map(|broker| Rc::new(RefCell::new(broker))),
+            input_broker: None,
             broker_work: None,
             broker_queue: high_input::PendingRequests::default(),
             broker_attempt: 1,
             broker_attach_wait: None,
         };
         let (sender, receiver) = mpsc::channel(64);
+        // The startup slot retains C across every fallible native allocation.
+        // Only a completely initialized runtime takes terminal responsibility.
+        runtime.input_broker = settings
+            .input_broker
+            .take()
+            .map(|broker| Rc::new(RefCell::new(broker)));
         Ok((
             dpi,
             fixture,
@@ -327,10 +330,12 @@ pub(crate) fn run(
             anyhow::bail!("{message}");
         }
     };
-    if ready.send(Ok(bridge)).is_err() {
-        return Ok(());
-    }
+    let ready_delivered = ready.send(Ok(bridge)).is_ok();
     let loop_result = (|| -> Result<()> {
+        ensure!(
+            ready_delivered,
+            "host readiness receiver ended before runtime handoff"
+        );
         loop {
             runtime.observe_authority()?;
             runtime.poll_broker();
@@ -417,10 +422,14 @@ pub(crate) fn run(
     if runtime.diagnostics {
         native::trace("native_loop_stopped", None);
     }
+    let retirement = runtime.retire_for_shutdown();
     let connections: Vec<_> = runtime.clients.keys().copied().collect();
     for connection in connections {
         runtime.disconnect(connection);
     }
+    // Retire network admission even while coordinated native cleanup waits for
+    // late proof or Stop. The runtime retains the independent proof owners.
+    drop(receiver);
     if let Some(broker) = &runtime.input_broker {
         broker.borrow_mut().shutdown();
     }
@@ -430,6 +439,7 @@ pub(crate) fn run(
     // Every actor exit, including observer/event failures, reaches the same
     // native teardown. Preserve the triggering error without skipping cleanup.
     loop_result
+        .and(retirement)
         .and(cleanup)
         .and(input_cleanup)
         .and(session_cleanup)

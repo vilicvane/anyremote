@@ -19,6 +19,9 @@ use windows::Win32::{
 const TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_CAPACITY: usize = 64;
 
+mod startup;
+pub(crate) use startup::BrokerSlot;
+
 pub(crate) enum BrokerEvent {
     Completed {
         op_id: u64,
@@ -60,6 +63,7 @@ struct Inbox {
 struct Mailbox {
     inbox: Mutex<Inbox>,
     wake: OwnedHandle,
+    notify: tokio::sync::Notify,
 }
 
 impl Mailbox {
@@ -73,6 +77,7 @@ impl Mailbox {
             }),
             // SAFETY: CreateEventW returned a newly owned handle.
             wake: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -97,6 +102,7 @@ impl Mailbox {
         unsafe {
             let _ = SetEvent(self.handle());
         }
+        self.notify.notify_one();
     }
 
     fn drain(&self) -> (VecDeque<wire::HelperFrame>, Option<String>) {
@@ -121,6 +127,7 @@ impl Mailbox {
         unsafe {
             let _ = SetEvent(self.handle());
         }
+        self.notify.notify_one();
     }
 }
 
@@ -134,115 +141,11 @@ pub(crate) struct InputBroker {
     mailbox: Arc<Mailbox>,
     progress: Progress,
     exit_reported: bool,
+    startup: Option<crate::broker_launch::StartupGuard>,
+    expected_ack: Option<wire::HelloAck>,
 }
 
 impl InputBroker {
-    pub async fn start(mut connected: ConnectedBroker, authority_generation: u64) -> Result<Self> {
-        let nonce = parse_nonce(&connected.nonce)?;
-        let hello = wire::HostHello {
-            version: wire::VERSION,
-            run_nonce: nonce,
-            host: connected.login.host.clone(),
-            expected_helper: connected.login.helper.clone(),
-            authority_generation,
-            login: connected.login.medium.login.clone(),
-        };
-        let frame = wire::HostFrame::Hello(hello);
-        frame.validate()?;
-        broker_transport::write_frame(
-            &mut connected.connection,
-            &frame,
-            connected.startup.deadline.remaining()?.min(TIMEOUT),
-        )
-        .await?;
-        let reply: wire::HelperFrame = broker_transport::read_frame(
-            &mut connected.connection,
-            Some(connected.startup.deadline.remaining()?.min(TIMEOUT)),
-        )
-        .await?;
-        reply.validate()?;
-        let wire::Notice::HelloAck(ack) = &reply.notice else {
-            bail!("broker did not acknowledge startup");
-        };
-        ensure!(
-            reply.notice_seq == 1
-                && ack.version == wire::VERSION
-                && ack.run_nonce == nonce
-                && ack.host == connected.login.host
-                && ack.helper == connected.login.helper
-                && ack.host_token == connected.login.medium
-                && ack.helper_token == connected.login.high
-                && ack.linked_medium_authentication_id == connected.login.medium_authentication_id,
-            "broker handshake differs from authenticated native peers"
-        );
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "event": "input_broker_authenticated", "notice_seq": reply.notice_seq,
-                "version": ack.version, "authority_generation": authority_generation,
-                "run_nonce": connected.nonce, "host": ack.host, "helper": ack.helper,
-                "host_token": ack.host_token, "helper_token": ack.helper_token,
-                "linked_medium_authentication_id": ack.linked_medium_authentication_id,
-            })
-        );
-        let mailbox = Arc::new(Mailbox::new()?);
-        let revoke = Arc::new(connected.revoke);
-        let (mut reader, mut output) = tokio::io::split(connected.connection);
-        let (writer, mut commands) = mpsc::channel::<wire::HostFrame>(4);
-        let read_mailbox = mailbox.clone();
-        let read_revoke = revoke.clone();
-        let read = tokio::spawn(async move {
-            loop {
-                let result = broker_transport::read_frame(&mut reader, None).await;
-                let failed = result.is_err();
-                read_mailbox.put(result);
-                if failed {
-                    let _ = read_revoke.signal();
-                    break;
-                }
-            }
-        });
-        let write_mailbox = mailbox.clone();
-        let write_revoke = revoke.clone();
-        let write = tokio::spawn(async move {
-            while let Some(frame) = commands.recv().await {
-                if let Err(error) =
-                    broker_transport::write_frame(&mut output, &frame, TIMEOUT).await
-                {
-                    let _ = write_revoke.signal();
-                    write_mailbox.put(Err(error.into()));
-                    break;
-                }
-            }
-        });
-        let exit_peer = connected.peer.clone();
-        let exit_mailbox = mailbox.clone();
-        let exited = tokio::spawn(async move {
-            exit_mailbox.peer_exited(exit_peer.wait_for_exit().await);
-        });
-        let broker = Self {
-            _peer: connected.peer,
-            revoke,
-            writer,
-            tasks: vec![read, write, exited],
-            mailbox,
-            progress: Progress {
-                notice_seq: reply.notice_seq,
-                next_operation: 1,
-                pending: None,
-                binding: None,
-                failure: None,
-                stopping: false,
-                stopped: false,
-                generation: authority_generation,
-                observed_run: wire::RunPhase::Allowed,
-            },
-            exit_reported: false,
-        };
-        connected.startup.disarm();
-        Ok(broker)
-    }
-
     pub fn event(&self) -> HANDLE {
         self.mailbox.handle()
     }
@@ -534,6 +437,13 @@ impl InputBroker {
         let (frames, failure) = self.mailbox.drain();
         let mut events = Vec::new();
         for frame in frames {
+            if self.expected_ack.is_some() {
+                if let Err(error) = self.acknowledge(frame) {
+                    self.fault(format!("broker startup protocol: {error:#}"), &mut events);
+                    break;
+                }
+                continue;
+            }
             let terminal = matches!(frame.notice, wire::Notice::Stopped { .. });
             let pending_operation_id = self.progress.pending.as_ref().map(|pending| pending.id);
             if let Err(error) = self.progress.apply_frame(frame, &mut events) {

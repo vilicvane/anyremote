@@ -19,6 +19,21 @@ foreach ($case in $cases) {
     Write-Output "PASS $($case.name)"
 }
 
+# Installation Go must never outlive the prepared coordinator or begin a reload
+# without the complete existing service budget plus installation margin.
+$aliveTask = @{ exit = Join-Path ([IO.Path]::GetTempPath()) ('missing-session-exit-' + [Guid]::NewGuid().ToString('N')) }
+Assert-SessionRunnerBudget $aliveTask ([DateTime]::UtcNow.AddSeconds(300)) 210
+foreach ($case in @(
+    @{ name = 'expired installation'; task = $aliveTask; deadline = [DateTime]::UtcNow.AddSeconds(-1); margin = 0 },
+    @{ name = 'insufficient service budget'; task = $aliveTask; deadline = [DateTime]::UtcNow.AddSeconds(200); margin = 210 },
+    @{ name = 'coordinator already exited'; task = @{ exit = $PSCommandPath }; deadline = [DateTime]::UtcNow.AddSeconds(300); margin = 0 }
+)) {
+    $rejected = $false
+    try { Assert-SessionRunnerBudget $case.task $case.deadline $case.margin } catch { $rejected = $true }
+    if (!$rejected) { throw "Installation admitted: $($case.name)" }
+    Write-Output "PASS $($case.name)"
+}
+
 # Compile production code together with a low-privilege test fixture. Production
 # Global events are SYSTEM/Administrators-only; an anonymous event exercises the
 # exact output pump and scan/wait contract without requesting elevation.

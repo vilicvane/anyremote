@@ -131,7 +131,7 @@ fn validate_logon_token(control: &Control, token: HANDLE, connection: u64) -> Re
 fn wait_for_connect(handles: &[HANDLE; 5], timeout_ms: u32) -> Result<()> {
     // Listener/manager retirement, revoke and controller death all precede
     // the explicit Connect request. There is no separate START notification gate.
-    // SAFETY: The caller retains all five handles throughout the bounded wait.
+    // SAFETY: The caller retains all five handles throughout the wait.
     let wait = unsafe { WaitForMultipleObjects(handles, false, timeout_ms) };
     match wait {
         value if value == WAIT_EVENT(WAIT_OBJECT_0.0 + 4) => Ok(()),
@@ -431,7 +431,10 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                             control.connect.0,
                         ];
                         log_event("Controller.Waiting", id, None, None);
-                        wait_for_connect(&waiting, 45_000)?;
+                        // S owns the installation/consent deadlines. Before an
+                        // explicit Connect there is no connection to time out;
+                        // retirement, revoke or the exact S lifetime ends this wait.
+                        wait_for_connect(&waiting, INFINITE)?;
                         control.validate_session(control.config.target_session_id)?;
                         let credential = Some(Arc::new(credentials(control)?));
                         let closed =

@@ -4,14 +4,20 @@ This is the first Windows host application over authenticated QUIC sessions.
 It is a workspace application (`publish = false`), separate from the desktop
 product frontend. It uses the formal control, capture, graphics and video crates.
 
-The APP ↔ selected-monitor switching checkpoint is complete: `run-10` passed
-eight VM checks and `regression-06` passed all 36 existing regressions on
-2026-10-29. Four actual English Claude Opus 5.5 Extra reviews informed the fixes;
-the latest static review found no new blocking defect. Evidence uses separate
-host/client processes on the guest console, QUIC loopback and the explicit
-software path. It does not validate coordinator desktop handoff, hardware encoding
-or a cross-machine connection. Native probing confirmed an OLE drag
-capture/cancellation gap, which is the next discrete stage before UAC.
+The ordinary-desktop APP ↔ selected-monitor switching and OLE cancellation
+checkpoint passed 84 VM checks on one frozen host/client build on 2026-10-29.
+A separate coordinator checkpoint verified desktop handoff, held-key return and
+APP survival after host Stop. The standalone High input broker subsequently
+passed native High/Medium input, asynchronous detach and held-input disconnect
+cleanup checks. These are separate acceptance snapshots, using QUIC loopback
+and explicit software media; they do not establish hardware or cross-machine
+acceptance. Coordinated High startup and cleanup passed the separate High03
+native gate, including consent delayed beyond 45 seconds and retained-APP Stop.
+Secure-desktop control remains
+unimplemented. See the
+[client integration contract](../../docs/windows-client-integration.md),
+[ordinary-desktop evidence](../../docs/remote-debug.md) and
+[High input evidence](../../docs/windows-input-broker.md).
 
 ```powershell
 cargo run -p anyremote-windows-host -- --init-identities NEW_IDENTITY_DIRECTORY
@@ -244,14 +250,23 @@ relationship. Owned keyboard UPs require the original active desktop's release
 eligibility, so a menu ending on DOWN does not invalidate its matching UP.
 The backend's default owned-UP policy still checks the target; APP behavior is
 unchanged. A button release does not need a live old mapping.
-Secure desktops and elevated-target input are not implemented by this host.
-A native OLE probe confirmed that `DoDragDrop` can capture a message-only
-`CLIPBRDWNDCLASS` window excluded by the current desktop-membership check.
-Successful `WM_CANCELMODE` delivery left that drag and capture active about
-218 ms later. Generic safe cancellation is still missing; input may remain
-quarantined until the original native gesture is cancelled. Accepting the
-capture HWND alone would not solve cancellation. The full ordinary-desktop
-grant does not imply complete input support for every APP.
+With a separately installed helper, `--desktop --input-broker INSTALLED_EXE`
+routes the whole desktop attachment's keyboard/pointer ownership to the linked
+High process. The host stays Medium. Coordinated starts select the installed
+helper through `Start-WindowsSession.ps1 -Desktop -InputBroker INSTALLED_EXE`;
+the protected session configuration is the only backend source, so a coordinated
+host rejects a separate `--input-broker` argument. APP attachments still use the
+Medium path. The real UAC
+prompt authorizes local helper startup, not remote control of the secure desktop.
+See [installation and remaining High checks](../../docs/windows-input-broker.md).
+
+Ordinary desktop OLE now recognizes message-only capture through the accepted
+gesture's retained native thread identity. Cleanup waits for the asynchronous
+`WM_CANCELMODE` callback and, when still valid, scoped semantic cancellation;
+it does not equate message delivery with completed cleanup. The two native OLE
+acceptance groups passed. Failed cancellation still retains ownership and blocks
+replacement. APP-scope OLE and High OLE acceptance remain separate gaps; a full
+desktop grant does not promise cancellation support in every third-party APP.
 
 `--text-service ABSOLUTE_DLL_PATH` enables remote text through an explicitly
 installed, matching `anyremote_windows_text_tip.dll`. Machine registration and

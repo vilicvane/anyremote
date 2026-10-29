@@ -145,8 +145,8 @@ impl Runtime {
 
     /// Network work is already retired. Wait only on our native/text events and
     /// dispatch this thread's messages; never drain the bridge's request queue.
-    /// The deadline bounds this host wait, not execution in another APP. Pending
-    /// quarantine cannot survive termination of this process.
+    /// Standalone shutdown has a fixed wait budget. Coordinated shutdown retains
+    /// the proof owner after that budget, including after S dies, until Stop.
     pub(super) fn finish_cleanup(&mut self) -> Result<()> {
         let text = self.text.owner().cloned();
         if let Some(owner) = &text {
@@ -160,41 +160,63 @@ impl Runtime {
             } else {
                 RETRY_BUDGET
             };
+        self.finish_cleanup_until(deadline)
+    }
+
+    fn finish_cleanup_until(&mut self, deadline: Instant) -> Result<()> {
+        let stop = self.authority.stop_handle();
         let mut first = true;
+        let mut budget_reported = false;
         loop {
             self.poll_broker();
             self.poll_text();
             // Even an expired fallback budget gets one final native observation.
             // Further attempts remain event/deadline driven and do not restart it.
-            let cleanup = self.poll_cleanup(std::mem::take(&mut first));
-            let broker_shutdown = self
-                .input_broker
-                .as_ref()
-                .map_or(CleanupResult::Complete, |broker| {
-                    broker.borrow_mut().shutdown_cleanup()
-                });
-            self.confirm_session_cleanup()?;
-            if matches!(cleanup, CleanupResult::Complete)
-                && matches!(broker_shutdown, CleanupResult::Complete)
-            {
+            let cleanup = self.poll_terminal_cleanup(std::mem::take(&mut first));
+            self.confirm_session_cleanup_with(cleanup.clone())?;
+            let complete = matches!(cleanup, CleanupResult::Complete);
+            if stop.is_none() && complete {
+                return Ok(());
+            }
+            if self.authority.stopping() {
+                ensure!(
+                    complete,
+                    "coordinator stopped before terminal cleanup: {cleanup:?}"
+                );
                 return Ok(());
             }
             let now = Instant::now();
-            ensure!(
-                now < deadline,
-                "native input/text cleanup unconfirmed at host shutdown: {cleanup:?}; helper shutdown: {broker_shutdown:?}"
-            );
-            let next = self
+            if now >= deadline && !budget_reported {
+                ensure!(
+                    stop.is_some(),
+                    "native input/text/helper cleanup unconfirmed at host shutdown: {cleanup:?}"
+                );
+                budget_reported = true;
+                if !complete {
+                    eprintln!(
+                        "coordinated shutdown retains pending cleanup after its observation budget: {cleanup:?}"
+                    );
+                }
+            }
+            let retry = self
                 .cleanup_recovery
                 .as_ref()
-                .and_then(CleanupRecovery::next)
-                .map_or(deadline, |next| next.min(deadline));
-            let timeout = next
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(u128::from(u32::MAX - 1)) as u32;
+                .and_then(CleanupRecovery::next);
+            let next = if budget_reported {
+                retry
+            } else {
+                Some(retry.map_or(deadline, |next| next.min(deadline)))
+            };
+            let timeout = next.map_or(INFINITE, |next| {
+                next.saturating_duration_since(now)
+                    .as_millis()
+                    .min(u128::from(u32::MAX - 1)) as u32
+            });
             let mut events = vec![self.tracker.change_event()];
             events.extend(self.text.event());
+            // Revoke and S death may remain signaled forever. The retired actor
+            // needs only Stop; adding those handles would cause an unbounded spin.
+            events.extend(stop);
             events.extend(
                 self.input_broker
                     .as_ref()
@@ -222,6 +244,26 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// Binding retirement permits another view; session retirement also needs
+    /// the owner's authenticated Stopped record and retained process exit.
+    pub(super) fn poll_terminal_cleanup(&mut self, requested: bool) -> CleanupResult {
+        let local = self.poll_cleanup(requested);
+        let broker = self
+            .input_broker
+            .as_ref()
+            .map_or(CleanupResult::Complete, |broker| {
+                broker.borrow_mut().shutdown_cleanup()
+            });
+        combine_terminal_cleanup(local, broker)
+    }
+}
+
+fn combine_terminal_cleanup(local: CleanupResult, broker: CleanupResult) -> CleanupResult {
+    match local {
+        CleanupResult::Complete => broker,
+        pending => pending,
     }
 }
 

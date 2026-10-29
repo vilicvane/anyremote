@@ -59,6 +59,47 @@ fn every_cancellation_wins_over_connect_and_is_rechecked_before_admission() {
 }
 
 #[test]
+fn parked_connect_wait_wakes_on_connect_or_each_original_cancellation_handle() {
+    use std::{sync::mpsc, time::Duration};
+
+    struct CancelOnDrop(Arc<[Event; 5]>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: Both the test and worker retain the test-owned stop event.
+            unsafe { SetEvent(self.0[0].0).unwrap() };
+        }
+    }
+
+    for signaled in 0..5 {
+        let events = Arc::new(events::<5>());
+        let _cancel = CancelOnDrop(events.clone());
+        let worker_events = events.clone();
+        let (started, starting) = mpsc::sync_channel(1);
+        let (done, observed) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let handles = worker_events.each_ref().map(|event| event.0);
+            started.send(()).unwrap();
+            let result = wait_for_connect(&handles, INFINITE);
+            let _ = done.send(result);
+        });
+        starting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // SAFETY: Only one of the five retained, unnamed test events is signaled.
+        unsafe { SetEvent(events[signaled].0).unwrap() };
+        let result = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        if signaled == 4 {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().code(), E_ABORT);
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn cancellation_or_close_wins_over_concurrent_logon_notification() {
     for cancelled in 0..5 {
         let events: [Event; 6] = events();
