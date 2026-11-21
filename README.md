@@ -14,6 +14,7 @@ The research covers controlling apps on a Mac from clients on different platform
 - [QUIC interaction and control ownership](docs/mac-remote-interaction-prestudy.md)
 - [Native IME experiments](docs/mac-remote-ime-prestudy.md)
 - [H.264 latency, recovery and consent-overlay findings](docs/mac-remote-video-prestudy.md)
+- [Application menu enumeration and invocation](docs/mac-remote-menu-prestudy.md)
 
 The Windows research viewer uses the graphics and video crates inside this checkout. The remaining repository files are the fork-time dependency/reference snapshot. Formal development continues on `main`; do not redirect the viewer's path dependencies to another checkout.
 

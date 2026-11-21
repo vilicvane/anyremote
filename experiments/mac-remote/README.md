@@ -6,6 +6,9 @@ Windows research repository. The AppKit fixture and ScreenCaptureKit probe use
 Swift to exercise the macOS SDK directly; reusable product implementations remain
 separate Rust work.
 
+New native device tests share [AnyRemote Test Lab](test-lab/README.md). Its first
+two modes cover [Safari and TextEdit menu enumeration and invocation](../../docs/mac-remote-menu-prestudy.md).
+
 Build with macOS Command Line Tools:
 
 ```sh
