@@ -754,6 +754,77 @@ unsafe fn set_selection(
         result
     }
 }
+/// Copy at most the number of input scopes supported by the text protocol.
+/// A malformed list cannot authorize reading or editing this field.
+///
+/// # Safety
+/// For counts in 1..=128, a non-null pointer must refer to that many elements.
+unsafe fn copy_input_scopes(scopes: *const InputScope, count: u32) -> Option<Vec<i32>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if count > 128 || scopes.is_null() {
+        return None;
+    }
+    // SAFETY: count is within the protocol bound and the caller owns the COM array.
+    Some(
+        unsafe { std::slice::from_raw_parts(scopes, count as usize) }
+            .iter()
+            .map(|s| s.0)
+            .collect(),
+    )
+}
+
+fn read_input_scopes(scope: &ITfInputScope) -> Option<Vec<i32>> {
+    let mut scopes = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: this interface returns a COM-allocated array on success. Copy it
+    // before releasing it, including on the oversized-list rejection path.
+    unsafe {
+        scope.GetInputScopes(&mut scopes, &mut count).ok()?;
+        let values = copy_input_scopes(scopes, count);
+        CoTaskMemFree(Some(scopes.cast()));
+        values
+    }
+}
+
+fn apply_input_scope_property(c: &mut Context, value: &windows::Win32::System::Variant::VARIANT) {
+    use windows::Win32::System::Variant::*;
+    // SAFETY: GetValue returned an initialized VARIANT. Only VT_UNKNOWN
+    // selects punkVal, whose borrowed lifetime ends before VariantClear.
+    let scopes = unsafe {
+        match value.Anonymous.Anonymous.vt {
+            VT_EMPTY => return,
+            VT_UNKNOWN => value
+                .Anonymous
+                .Anonymous
+                .Anonymous
+                .punkVal
+                .as_ref()
+                .and_then(|unknown| unknown.cast::<ITfInputScope>().ok())
+                .and_then(|scope| read_input_scopes(&scope)),
+            _ => None,
+        }
+    };
+    match scopes {
+        Some(scopes) => {
+            c.sensitive |= scopes.iter().any(|scope| {
+                matches!(
+                    InputScope(*scope),
+                    IS_PASSWORD
+                        | IS_PRIVATE
+                        | IS_NUMERIC_PASSWORD
+                        | IS_NUMERIC_PIN
+                        | IS_ALPHANUMERIC_PIN
+                        | IS_ALPHANUMERIC_PIN_SET
+                )
+            });
+            c.input_scopes = scopes;
+        }
+        None => c.sensitive = true,
+    }
+}
+
 unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Context> {
     // SAFETY: The granted cookie authorizes these apartment-local context/range reads; native outputs are owned locals.
     unsafe {
@@ -774,26 +845,7 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
             && let Ok(mut value) = prop.GetValue(cookie, &range)
         {
             use windows::Win32::System::Variant::*;
-            if value.Anonymous.Anonymous.vt == VT_UNKNOWN
-                && let Some(unknown) = value.Anonymous.Anonymous.Anonymous.punkVal.as_ref()
-                && let Ok(scope) = unknown.cast::<ITfInputScope>()
-            {
-                let mut scopes = std::ptr::null_mut();
-                let mut count = 0;
-                if scope.GetInputScopes(&mut scopes, &mut count).is_ok() && !scopes.is_null() {
-                    if count <= 128 {
-                        c.input_scopes = std::slice::from_raw_parts(scopes, count as usize)
-                            .iter()
-                            .map(|s| s.0)
-                            .collect();
-                        c.sensitive |= c
-                            .input_scopes
-                            .iter()
-                            .any(|s| matches!(*s, 31 | 61 | 63..=66));
-                    }
-                    CoTaskMemFree(Some(scopes.cast()));
-                }
-            }
+            apply_input_scope_property(&mut c, &value);
             let _ = VariantClear(&mut value);
         }
         let allowed = OWNER.with(|o| {
@@ -2329,6 +2381,27 @@ impl ITfDisplayAttributeProvider_Impl for Tip_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absent_empty_and_unreadable_scope_lists_are_distinct() {
+        use windows::Win32::System::Variant::{VARIANT, VT_UNKNOWN};
+        let mut context = Context::default();
+        apply_input_scope_property(&mut context, &VARIANT::default());
+        assert!(!context.sensitive);
+        let mut missing_interface = VARIANT::default();
+        // SAFETY: zero-initialized data holds a null interface pointer.
+        unsafe { (*missing_interface.Anonymous.Anonymous).vt = VT_UNKNOWN };
+        apply_input_scope_property(&mut context, &missing_interface);
+        assert!(context.sensitive);
+        let list = [IS_TEXT, IS_PASSWORD];
+        // SAFETY: the two-element read uses the test array. Null and
+        // oversized requests are rejected before any element access.
+        unsafe {
+            assert_eq!(copy_input_scopes(list.as_ptr(), 2), Some(vec![57, 31]));
+            assert_eq!(copy_input_scopes(std::ptr::null(), 0), Some(vec![]));
+            assert_eq!(copy_input_scopes(std::ptr::null(), 1), None);
+            assert_eq!(copy_input_scopes(list.as_ptr(), 129), None);
+        }
+    }
     #[test]
     fn profile_confirmation_requires_s_ok_and_preserves_native_status() {
         for operation in ["GetActiveProfile", "ActivateProfile"] {
