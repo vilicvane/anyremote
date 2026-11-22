@@ -179,6 +179,9 @@ fn observation_and_runtime_cleanup() {
     ));
     runtime.observe();
     assert!(runtime.catalog_fault.is_some());
+    crate::logging::write_diagnostic(|_| {
+        panic!("the actual observation diagnostic already proved this stderr sink is closed")
+    });
     assert!(
         std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
             event,

@@ -112,9 +112,21 @@ struct Shared {
     thread_id: u32,
     wake: u32,
     timeout: Duration,
+    #[cfg(test)]
+    stderr_reads: Mutex<(usize, usize)>,
+    #[cfg(test)]
+    stderr_read_changed: Condvar,
 }
 
 impl Shared {
+    #[cfg(test)]
+    fn record_stderr_read(&self, bytes: usize) {
+        let mut reads = self.stderr_reads.lock().unwrap();
+        reads.0 += bytes;
+        reads.1 += 1;
+        self.stderr_read_changed.notify_all();
+    }
+
     fn push(&self, notice: Notice) {
         let mut inbox = self.inbox.lock().unwrap_or_else(|error| error.into_inner());
         inbox.push(notice, Instant::now(), self.timeout);
@@ -304,6 +316,10 @@ impl MediaProcess {
             thread_id,
             wake,
             timeout,
+            #[cfg(test)]
+            stderr_reads: Mutex::new((0, 0)),
+            #[cfg(test)]
+            stderr_read_changed: Condvar::new(),
         });
         let mut process = Self {
             child,
@@ -363,10 +379,12 @@ impl MediaProcess {
                         loop {
                             match read_log_line(&mut diagnostics) {
                                 Ok(Some(line)) => {
+                                    #[cfg(test)]
+                                    logger.record_stderr_read(line.len());
                                     // Serialize complete lines with Host diagnostics.
                                     // Keep draining if the parent's sink closes so
                                     // a full pipe cannot block the worker's cleanup.
-                                    let _ = std::io::stderr().lock().write_all(&line);
+                                    crate::logging::write_diagnostic(|sink| sink.write_all(&line));
                                 }
                                 Ok(None) => break,
                                 Err(error) => {
@@ -1161,23 +1179,47 @@ while ($null -ne ($request = Read-Command)) {
         // receipt, proving the production reader kept draining a bounded pipe.
         let mut process = worker("stderr_burst");
         ready(&mut process);
+        let configure_deadline = Instant::now() + OPERATION_TIMEOUT;
         process.set_scene(None).unwrap();
         loop {
             process.poll().unwrap();
             if process.progress.configure.is_none() && process.writes.is_empty() {
                 break;
             }
-            let remaining = process
-                .deadline()
-                .unwrap()
-                .saturating_duration_since(Instant::now());
+            let remaining = configure_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "stderr-burst worker did not acknowledge Configure before its fixed deadline"
+            );
             process.shared.wait(remaining);
         }
+        // Applied and stderr use independent pipes. Wait for actual reader
+        // counts before asking for Shutdown; an unknown/misspelled worker mode
+        // that silently emits no bytes can no longer satisfy this test.
+        assert_stderr_reads(&process.shared, (256 * 1024, 64), configure_deadline);
+        let shutdown_deadline = Instant::now() + OPERATION_TIMEOUT;
         process.shutdown().unwrap();
+        assert_stderr_reads(&process.shared, (512 * 1024, 128), shutdown_deadline);
         assert!(process.stop_applied && process.exited);
         assert!(process.failure.is_none());
         assert!(process.termination_error.is_none());
         assert!(process.child.try_wait().unwrap().unwrap().success());
+    }
+
+    fn assert_stderr_reads(shared: &Shared, expected: (usize, usize), deadline: Instant) {
+        let mut reads = shared.stderr_reads.lock().unwrap();
+        while reads.0 < expected.0 || reads.1 < expected.1 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "stderr reader missed the fixed deadline: read {reads:?} bytes/lines, expected {expected:?}"
+            );
+            (reads, _) = shared
+                .stderr_read_changed
+                .wait_timeout(reads, remaining)
+                .unwrap();
+        }
+        assert_eq!(*reads, expected, "unexpected stderr burst bytes/lines");
     }
 
     #[test]
