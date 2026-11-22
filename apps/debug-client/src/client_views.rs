@@ -88,10 +88,6 @@ impl Views {
     }
 }
 
-impl Client {
-    pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
-        let window = match event {
-            ServerEvent::WindowChanged { window } | ServerEvent::WindowOpened { window } => window,
 #[derive(Default)]
 struct ForegroundFollow {
     // The local selection has already received input authority in its source
@@ -115,6 +111,10 @@ impl ForegroundFollow {
     }
 }
 
+impl Client {
+    pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
+        let window = match event {
+            ServerEvent::WindowChanged { window } | ServerEvent::WindowOpened { window } => window,
             _ => return,
         };
         let previous = self
@@ -301,6 +301,11 @@ impl ForegroundFollow {
 
     pub(super) fn native_for_view(&mut self, owner: u64, event: viewer::Event) -> Result<()> {
         if owner == self.view.viewer.id() {
+            if matches!(event, viewer::Event::Focus(false)) {
+                // A user can leave and reenter the same HWND before the next
+                // catalog drain. The new focus must earn its own baseline.
+                self.views.follow = ForegroundFollow::default();
+            }
             if self.view.capture_selection_press(&event, false) {
                 return Ok(());
             }
@@ -311,11 +316,6 @@ impl ForegroundFollow {
                 return Ok(());
             }
             return self.native(event);
-            if matches!(event, viewer::Event::Focus(false)) {
-                // A user can leave and reenter the same HWND before the next
-                // catalog drain. The new focus must earn its own baseline.
-                self.views.follow = ForegroundFollow::default();
-            }
         }
         let Some((&id, view)) = self
             .views
