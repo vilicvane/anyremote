@@ -21,7 +21,7 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo package --workspace --exclude anyremote-terminal-demo --exclude anyremote-video-demo --exclude anyremote-session --exclude anyremote-windows-host --exclude anyremote-debug-client --exclude anyremote-windows-text-service --exclude anyremote-windows-session-host --exclude anyremote-windows-session-provider --locked
+      - run: ./scripts/Test-PublicCratePackages.ps1
   msrv:
     runs-on: windows-latest
     steps:
