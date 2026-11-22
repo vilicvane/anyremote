@@ -1,5 +1,71 @@
 use super::*;
 
+#[test]
+fn cloaked_shell_helpers_do_not_exhaust_reusable_connectors() {
+    // The ID4 failure had one held primary output plus a cloaked Explorer
+    // helper on each of the other three outputs. No APP occupied those paths.
+    let mut unavailable = [true; MAX_PATHS];
+    for occupied in &mut unavailable[1..] {
+        *occupied = !shell_display_ui(6944, 6944, "EdgeUiInputTopWndClass", || Some(1));
+    }
+    assert_eq!(free_connector(0, 4, &unavailable).unwrap(), Some(1));
+    // A real APP on that output is still a reason to preserve it, even cloaked.
+    unavailable[1] = !shell_display_ui(8000, 6944, "EdgeUiInputTopWndClass", || Some(1));
+    assert_eq!(free_connector(0, 4, &unavailable).unwrap(), Some(2));
+}
+
+#[test]
+fn shell_helper_exemption_requires_exact_identity_class_and_owner_cloak() {
+    assert!(shell_display_ui(42, 42, "EdgeUiInputTopWndClass", || Some(
+        1
+    )));
+    for flags in [
+        None,
+        Some(0),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        Some(6),
+        Some(7),
+        Some(8),
+        Some(9),
+        Some(u32::MAX),
+    ] {
+        assert!(!shell_display_ui(42, 42, "EdgeUiInputTopWndClass", || {
+            flags
+        }));
+    }
+    for (pid, shell_pid, class) in [
+        (0, 0, "EdgeUiInputTopWndClass"),
+        (42, 0, "EdgeUiInputTopWndClass"),
+        (43, 42, "EdgeUiInputTopWndClass"),
+        (42, 42, "edgeuiinputtopwndclass"),
+        (42, 42, "CabinetWClass"),
+        (42, 42, "AnyRemote.TextFixture"),
+    ] {
+        assert!(!shell_display_ui(pid, shell_pid, class, || {
+            panic!("unrelated windows must not use the cloak exemption")
+        }));
+    }
+}
+
+#[test]
+fn existing_shell_surfaces_keep_their_exact_process_classification() {
+    for class in [
+        "Shell_SecondaryTrayWnd",
+        "Shell_TrayWnd",
+        "WorkerW",
+        "Progman",
+    ] {
+        assert!(shell_display_ui(42, 42, class, || panic!(
+            "no new DWM query"
+        )));
+        assert!(!shell_display_ui(43, 42, class, || panic!("not the shell")));
+        assert!(!shell_display_ui(0, 0, class, || panic!("unknown shell")));
+    }
+}
+
 fn scale(dpi: u32, revision: u64) -> Scale {
     Scale { dpi, revision }
 }

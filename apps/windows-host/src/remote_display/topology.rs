@@ -92,6 +92,29 @@ fn window_monitor(window: &TrackedWindow, session: u32) -> Result<HMONITOR> {
 #[derive(Default)]
 pub(crate) struct DisplayPool(Weak<RefCell<Group>>);
 
+fn shell_display_ui(
+    pid: u32,
+    shell_pid: u32,
+    class: &str,
+    cloaked: impl FnOnce() -> Option<u32>,
+) -> bool {
+    if pid == 0 || pid != shell_pid {
+        return false;
+    }
+    match class {
+        "Shell_SecondaryTrayWnd" | "Shell_TrayWnd" | "WorkerW" | "Progman" => true,
+        // Explorer creates one of these WS_VISIBLE but DWM-cloaked helper
+        // windows per output. It is not an APP occupying the added screen.
+        // A failed query, an unknown flag, or an uncloaked window stays occupied.
+        "EdgeUiInputTopWndClass" => {
+            // The observed owner-cloaked helper has exactly this value. Do not
+            // generalize to shell-cloaked, inherited, or combined states.
+            cloaked() == Some(windows::Win32::Graphics::Dwm::DWM_CLOAKED_APP)
+        }
+        _ => false,
+    }
+}
+
 /// Removing an output also moves every window the user or APP put there.
 /// Keep the session topology when a newly occupied output has become part
 /// of the user's layout. The coordinator still owns its lifetime.
@@ -99,6 +122,7 @@ fn extensions_in_use(paths: &[Path]) -> Result<bool> {
     use windows::{
         Win32::{
             Foundation::{HWND, LPARAM},
+            Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             UI::WindowsAndMessaging::*,
         },
         core::BOOL,
@@ -122,12 +146,22 @@ fn extensions_in_use(paths: &[Path]) -> Result<bool> {
                     let n = GetClassNameW(hwnd, &mut class) as usize;
                     // Only the actual shell's per-monitor desktop/taskbar UI is
                     // implicit in the topology. Explorer folder windows count.
-                    let shell_ui = pid != 0
-                        && pid == scan.shell_pid
-                        && matches!(
-                            String::from_utf16_lossy(&class[..n]).as_str(),
-                            "Shell_SecondaryTrayWnd" | "Shell_TrayWnd" | "WorkerW" | "Progman"
-                        );
+                    let shell_ui = shell_display_ui(
+                        pid,
+                        scan.shell_pid,
+                        String::from_utf16_lossy(&class[..n]).as_str(),
+                        || {
+                            let mut flags = 0u32;
+                            DwmGetWindowAttribute(
+                                hwnd,
+                                DWMWA_CLOAKED,
+                                (&raw mut flags).cast(),
+                                size_of::<u32>() as u32,
+                            )
+                            .ok()
+                            .map(|()| flags)
+                        },
+                    );
                     scan.occupied = !shell_ui;
                 }
             }
