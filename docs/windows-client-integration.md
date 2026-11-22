@@ -106,6 +106,8 @@ ControlRequest 的实际 JSON 示例：
 
 ### APP 映射窗口的尺寸与手势
 
+`WindowInfo.frame` 是 v4 的可选字段。无法判断外框或使用旧 Host 时字段可以缺省，客户端应将其视为未知。对可辨识的独立窗口，`system_caption` 表示源窗口使用系统标题栏，`can_minimize`、`can_maximize` 和 `can_resize` 分别报告原生样式是否提供相应能力。自绘标题栏可能保留 `WS_CAPTION` 样式，Host 会同时测量实际客户区。已打开的映射也需处理 `WindowChanged`，例如源 APP 可以在尺寸不变时去掉最大化按钮。Windows 支持用 `SWP_FRAMECHANGED` 应用这样的样式修改。[Windows 外框变更](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos)
+
 打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
 
 `WindowViewport.mode` 为 `Adapted` 时，受控远程显示器已采用请求的缩放，支持逐显示器 DPI 的源应用可以按该密度重排和绘制。`Adjusted` 表示源端采用相邻的显示缩放档位，`Preserved` 表示保留源显示配置。这两种情况下，Host 按实际源显示器 DPI 与客户端 DPI 之比换算客户区尺寸，客户端保持自己的 DPI。三种结果均回报源 HWND 的 `window_dpi`、所在显示器的 `monitor_dpi` 和实测的源客户区 `size`。应用可以限制窗口大小，DPI-unaware 窗口可以始终报告 96。[Windows 窗口 DPI 语义](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
@@ -120,7 +122,7 @@ ControlRequest 的实际 JSON 示例：
 
 `SelectView { attachment }` 成功时返回 `ViewSelected`。切换期间先完成旧输入和文本的原生清理。遇到 `CleanupPending` 时等待清理进度后重试。新选中视图需要新键盘 epoch 和实际呈现的匹配图像。未选中窗口仍可以持续显示。若新目标在原生绑定时消失，`ViewSelectionChanged` 可以报告空选择。关闭选中窗口后，客户端可明确选择另一个已打开窗口。
 
-客户端向每个选中的 attachment 发送 `SetWindowViewport`。普通桌面保留源显示配置，Host 换算客户区并在新的捕获上返回 `Preserved` 和 `min_mapping_id`。协调器授予专用 IDD 时，Host 按源设备和显示器容器 ID 分配显示路径。同一输出上已有映射时，Host 为另一个窗口选择空闲路径，必要时增加一条，最多四条。切换选中窗口会保留后台窗口的路径及缩放。分离时先恢复各自的缩放、窗口位置和尺寸，再收回新增的空闲输出。外部窗口已占用的输出会保留。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
+客户端向每个选中的 attachment 发送 `SetWindowViewport`。普通桌面保留源显示配置，Host 换算客户区并在新的捕获上返回 `Preserved` 和 `min_mapping_id`。协调器授予专用 IDD 时，Host 按源设备和显示器容器 ID 分配显示路径。同一输出上已有映射时，Host 为另一个窗口选择空闲路径，必要时增加一条，最多四条。切换选中窗口会保留后台窗口的路径及缩放。分离时先恢复各自的缩放、窗口位置和尺寸，再收回新增的空闲输出。外部窗口已占用的输出会保留。增减输出会触发 Windows 切换桌面布局，其他窗口可能恢复成之前使用该布局时的尺寸。固定两条路径的对照见[窗口尺寸与显示拓扑实测](windows-session.md#app-视图与源显示器-dpi)。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
 
 VIEW2 与 UI2 的配套开发包已实际切换 235×400 竖窗和 640×254 横窗，两者各自收到新的映射下限。分别向两个客户端窗口键入 7 和 9，源端对应的编辑框各自收到一个字符。关闭竖窗映射后，横窗继续接收输入，源窗口与文字均保留。本机原始记录在 `artifacts/desktop-mode-20261122/` 的 `new-multi-{select,pixel}.json`、`pair-input.jsonl` 和 `pair-after-close.json`。
 

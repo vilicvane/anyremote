@@ -212,6 +212,91 @@ fn idle() -> (Runtime, mpsc::Receiver<Outbound>, u64) {
 }
 
 #[test]
+fn applied_source_frame_style_emits_window_changed_without_resize_or_relisting() {
+    if isolated("applied_source_frame_style_emits_window_changed_without_resize_or_relisting") {
+        return;
+    }
+    let _desktop = TestDesktop::new();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, mut events, _) = idle();
+    // SAFETY: only visible on our private, never-activated desktop. Our
+    // thread owns this top-level window and uses its normal nonclient layout.
+    let window = Window(unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("Window frame observation"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            30,
+            30,
+            500,
+            330,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let target = runtime.tracker.track(window.0).unwrap();
+    let id = target.id().value();
+    runtime.catalog.authorize(target, false).unwrap();
+    settle(&mut runtime);
+    let original = runtime.announced[&id].clone();
+    assert!(original.frame.unwrap().can_maximize);
+    drain(&mut events);
+    // SAFETY: read the normal style of our live fixture.
+    let style = unsafe { GetWindowLongW(window.0, GWL_STYLE) } as u32;
+    for (bits, expected) in [(style & !WS_MAXIMIZEBOX.0, false), (style, true)] {
+        // SAFETY: update only our own fixture on its creating thread. Apply
+        // the frame without moving, resizing or activating the window.
+        unsafe {
+            assert_ne!(SetWindowLongW(window.0, GWL_STYLE, bits as i32), 0);
+            SetWindowPos(
+                window.0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            let revision = runtime.tracker.revision();
+            settle(&mut runtime);
+            if let Some(changed) = drain(&mut events)
+                .into_iter()
+                .find_map(|event| match event {
+                    ServerEvent::WindowChanged { window }
+                        if window.window_id == id
+                            && window.frame.is_some_and(|f| f.can_maximize == expected) =>
+                    {
+                        Some(window)
+                    }
+                    _ => None,
+                })
+            {
+                assert_eq!(changed.geometry.window, original.geometry.window);
+                assert_eq!(changed.geometry.client, original.geometry.client);
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "missing native frame change: maximize={expected}"
+            );
+            runtime
+                .tracker
+                .wait_for_change(revision, Some(remaining))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn admission_requires_authorized_independent_root() {
     if isolated("admission_requires_authorized_independent_root") {
         return;
