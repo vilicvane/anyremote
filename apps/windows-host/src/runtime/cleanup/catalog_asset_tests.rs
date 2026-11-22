@@ -1,11 +1,11 @@
-//! Actor lifecycle tests use real, never-shown HWND lifetimes and the actual
+//! Actor lifecycle tests use real HWND lifetimes on a private desktop and the actual
 //! worker/channel/event path. Only native asset acquisition is controlled; the
-//! minimized-root admission and identity checks are real. Each child attaches
-//! its fixture thread to a fresh non-input desktop before creating any UI; it
-//! never switches the user's input desktop. Unrelated tests' global WinEvents
+//! minimized-root admission and identity checks are real. Each child runs a
+//! fresh UI thread on a non-input desktop and joins it before closing that
+//! desktop. It never switches the user's input desktop. Other global WinEvents
 //! therefore cannot prevent this catalog from converging. These are not WGC
 //! pixel or native input acceptance tests.
-use super::native_test_desktop::TestDesktop;
+use super::native_test_desktop::{location_marker, run};
 use super::*;
 use anyremote_session::{WindowAsset, WindowAssetKind, WindowBitmap};
 use std::sync::{Arc, mpsc as channel};
@@ -55,6 +55,50 @@ impl Window {
             assert_eq!(IsIconic(window.0).as_bool(), minimized);
         }
         window
+    }
+
+    fn owned(owner: &Self) -> Self {
+        // SAFETY: a real owned popup on this fixture's private non-input
+        // desktop. It cannot appear on or activate the user's input desktop.
+        Self(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("AnyRemote private owned catalog fixture"),
+                WS_POPUP | WS_VISIBLE,
+                50,
+                50,
+                100,
+                80,
+                Some(owner.0),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+    }
+
+    fn independent() -> Self {
+        // SAFETY: this visible independent root exists only on the private
+        // non-input desktop. NOACTIVATE prevents activation even there.
+        Self(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("AnyRemote private managed catalog fixture"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                40,
+                40,
+                320,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
     }
 }
 impl Drop for Window {
@@ -152,8 +196,50 @@ fn authorize(runtime: &mut Runtime, window: &Window) -> u64 {
     let id = target.id().value();
     assert!(!target.snapshot().unwrap().visible);
     runtime.catalog.authorize(target, false).unwrap();
+    // A grant change is not a native WinEvent. Production startup grants all
+    // seeds before its first observation; this incremental fixture must also
+    // invalidate the sealed catalog, just as managed-grant changes do.
+    runtime.observed = 0;
     settle(runtime);
+    assert_eq!(runtime.announced[&id].window_id, id);
     id
+}
+
+fn managed_grant(runtime: &mut Runtime, target: &TrackedWindow) -> u64 {
+    assert_eq!(target.snapshot().unwrap().pid, std::process::id());
+    let app = runtime.catalog.reserve_managed().unwrap();
+    runtime
+        .catalog
+        .update_managed(
+            app,
+            vec![native::ProcessLease::open(std::process::id()).unwrap()],
+        )
+        .unwrap();
+    runtime.observed = 0;
+    settle(runtime);
+    let id = target.id().value();
+    assert_eq!(runtime.catalog.members[&id].app_id, app);
+    assert_eq!(runtime.catalog.members[&id].target.id(), target.id());
+    assert_eq!(runtime.catalog.members[&id].role, WindowRole::Independent);
+    assert_eq!(runtime.announced[&id].app_id, app);
+    app
+}
+
+fn asset_replies(runtime: &Runtime, events: Vec<ServerEvent>, roots: &[u64]) -> Vec<ServerEvent> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            ServerEvent::WindowChanged { window } => {
+                assert!(
+                    roots.contains(&window.window_id),
+                    "unrelated change: {window:?}"
+                );
+                assert_eq!(runtime.announced.get(&window.window_id), Some(&window));
+                None
+            }
+            event => Some(event),
+        })
+        .collect()
 }
 fn request(runtime: &mut Runtime, connection: u64, id: u64, window: u64, kind: WindowAssetKind) {
     runtime.message(Message::Control {
@@ -216,7 +302,10 @@ fn applied_source_frame_style_emits_window_changed_without_resize_or_relisting()
     if isolated("applied_source_frame_style_emits_window_changed_without_resize_or_relisting") {
         return;
     }
-    let _desktop = TestDesktop::new();
+    run(applied_source_frame_style);
+}
+
+fn applied_source_frame_style() {
     let _dpi = native::PhysicalPixels::new().unwrap();
     let (mut runtime, mut events, _) = idle();
     // SAFETY: only visible on our private, never-activated desktop. Our
@@ -301,15 +390,22 @@ fn admission_requires_authorized_independent_root() {
     if isolated("admission_requires_authorized_independent_root") {
         return;
     }
-    let _desktop = TestDesktop::new();
+    run(admission);
+}
+
+fn admission() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::new(false);
-    let owned = Window::new(true);
+    let owned = Window::owned(&window);
     let (mut runtime, mut events, connection) = idle();
     let gate = gates(&mut runtime);
     let id = authorize(&mut runtime, &window);
-    let owned_id = authorize(&mut runtime, &owned);
+    let owned_id = runtime.tracker.track(owned.0).unwrap().id().value();
+    let member = &runtime.catalog.members[&owned_id];
+    assert_eq!(member.role, WindowRole::Owned);
+    assert_eq!(member.parent, Some(id));
+    assert_eq!(member.app_id, runtime.catalog.members[&id].app_id);
     drain(&mut events);
     request(&mut runtime, connection, 1, id, WindowAssetKind::Icon);
     request(
@@ -319,12 +415,19 @@ fn admission_requires_authorized_independent_root() {
         id + 100_000,
         WindowAssetKind::Icon,
     );
-    runtime.catalog.members.get_mut(&owned_id).unwrap().role = WindowRole::Owned;
+    // Reconcile again inside admission: the real owner relationship, unlike a
+    // patched Member.role cache, must remain owned after native discovery.
+    runtime.observed = 0;
     request(&mut runtime, connection, 3, owned_id, WindowAssetKind::Icon);
+    assert_eq!(runtime.catalog.members[&owned_id].role, WindowRole::Owned);
     let replies = drain(&mut events);
     for request_id in 1..=3 {
         rejected(&replies, request_id);
     }
+    assert!(replies.iter().any(|event| matches!(event,
+        ServerEvent::Error { request_id, error, .. }
+            if request_id.get() == 3
+                && error.message == "window is not an authorized directory root")));
     assert_eq!(runtime.assets.test_pending_len(), 0);
     assert!(gate.try_recv().is_err());
     assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
@@ -343,15 +446,20 @@ fn per_root_correlation_preserves_an_existing_active_input_lease() {
     if isolated("per_root_correlation_preserves_an_existing_active_input_lease") {
         return;
     }
-    let _desktop = TestDesktop::new();
+    run(correlation);
+}
+
+fn correlation() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let first = Window::new(true);
     let second = Window::new(true);
+    let marker = Window::new(false);
     let (mut runtime, mut peer, mut events, attachment) = broker_runtime(true, false);
     let connection = runtime.active.as_ref().unwrap().identity.connection_id;
     let first_id = authorize(&mut runtime, &first);
     let second_id = authorize(&mut runtime, &second);
+    let marker_target = runtime.tracker.track(marker.0).unwrap();
     let gate = gates(&mut runtime);
     drain(&mut events);
     let before = runtime.active.as_ref().unwrap().input_snapshot();
@@ -375,11 +483,22 @@ fn per_root_correlation_preserves_an_existing_active_input_lease() {
     );
     let b = started(&gate);
     assert_eq!((a.window, b.window), (first_id, second_id));
+    // Force an actual directory observation while both asset workers are
+    // pending. It may emit WindowChanged, but never input/lease transitions.
+    // SAFETY: mutate only the title of our own hidden window, with no input.
+    unsafe { SetWindowTextW(first.0, w!("Catalog title changed while assets pending")).unwrap() };
+    location_marker(&runtime.tracker, &marker_target);
+    assert_ne!(runtime.observed, runtime.tracker.revision());
     finish(b, 22);
     complete(&mut runtime, 1);
     finish(a, 11);
     complete(&mut runtime, 0);
     let replies = drain(&mut events);
+    assert!(replies.iter().any(|event| matches!(event,
+        ServerEvent::WindowChanged { window }
+            if window.window_id == first_id
+                && window.title == "Catalog title changed while assets pending")));
+    let replies = asset_replies(&runtime, replies, &[first_id, second_id]);
     for (id, window, byte) in [(11, first_id, 11), (12, second_id, 22)] {
         assert!(
             replies.iter().any(|event| matches!(event,
@@ -391,7 +510,7 @@ fn per_root_correlation_preserves_an_existing_active_input_lease() {
     assert_eq!(
         replies.len(),
         2,
-        "metadata must not emit input or lease changes"
+        "only the two correlated assets and scoped directory observations are allowed"
     );
     assert_eq!(runtime.state.snapshot().lease, lease);
     assert_eq!(runtime.active.as_ref().unwrap().identity.id, attachment);
@@ -407,7 +526,10 @@ fn bounded_slots_and_thumbnail_exclusion_wait_for_real_worker_completion() {
     if isolated("bounded_slots_and_thumbnail_exclusion_wait_for_real_worker_completion") {
         return;
     }
-    let _desktop = TestDesktop::new();
+    run(bounded_slots);
+}
+
+fn bounded_slots() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::new(true);
@@ -450,18 +572,17 @@ fn bounded_slots_and_thumbnail_exclusion_wait_for_real_worker_completion() {
         finish(job, 9);
     }
     complete(&mut runtime, 0);
-    let replies = drain(&mut events);
+    let replies = asset_replies(&runtime, drain(&mut events), &[id]);
     assert_eq!(replies.len(), 8);
-    assert!(
-        replies
-            .iter()
-            .all(|event| matches!(event, ServerEvent::Error { .. }))
-    );
+    for request_id in std::iter::once(21).chain(30..37) {
+        rejected(&replies, request_id);
+    }
     request(&mut runtime, connection, 42, id, WindowAssetKind::Thumbnail);
     finish(started(&gate), 42);
     complete(&mut runtime, 0);
+    let replies = asset_replies(&runtime, drain(&mut events), &[id]);
     assert!(
-        matches!(&drain(&mut events)[..], [ServerEvent::WindowAsset { request_id, .. }] if request_id.get() == 42)
+        matches!(&replies[..], [ServerEvent::WindowAsset { request_id, .. }] if request_id.get() == 42)
     );
 }
 
@@ -470,7 +591,10 @@ fn return_local_fences_late_pixels_and_rejects_new_admission() {
     if isolated("return_local_fences_late_pixels_and_rejects_new_admission") {
         return;
     }
-    let _desktop = TestDesktop::new();
+    run(return_local);
+}
+
+fn return_local() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::new(true);
@@ -512,27 +636,58 @@ fn disconnected_client_and_changed_root_cannot_receive_late_results() {
     if isolated("disconnected_client_and_changed_root_cannot_receive_late_results") {
         return;
     }
-    let _desktop = TestDesktop::new();
+    run(late_results);
+}
+
+fn late_results() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
-    let window = Window::new(true);
+    let window = Window::independent();
     let (mut runtime, mut events, connection) = idle();
-    let id = authorize(&mut runtime, &window);
+    let target = runtime.tracker.track(window.0).unwrap();
+    let id = target.id().value();
+    let first_app = managed_grant(&mut runtime, &target);
     let gate = gates(&mut runtime);
     drain(&mut events);
     request(&mut runtime, connection, 61, id, WindowAssetKind::Icon);
     let changed = started(&gate);
-    runtime.catalog.members.get_mut(&id).unwrap().app_id += 1;
+    // Real managed lifecycle methods change the grant while preserving both
+    // the catalog's APP high-water mark and the native HWND identity.
+    runtime.catalog.retire_managed(first_app);
+    let second_app = managed_grant(&mut runtime, &target);
+    assert!(second_app > first_app);
+    // Reconcile once more inside completion: it cannot restore the old grant.
+    runtime.observed = 0;
     finish(changed, 61);
     complete(&mut runtime, 0);
-    rejected(&drain(&mut events), 61);
+    assert_eq!(runtime.observed, runtime.tracker.revision());
+    assert_eq!(runtime.catalog.members[&id].app_id, second_app);
+    assert_eq!(runtime.catalog.members[&id].target.id(), target.id());
+    let replies = drain(&mut events);
+    rejected(&replies, 61);
+    assert!(replies.iter().any(|event| matches!(event,
+        ServerEvent::Error { request_id, error, .. }
+            if request_id.get() == 61 && error.message == "window authorization changed")));
     request(&mut runtime, connection, 62, id, WindowAssetKind::Icon);
     let removed = started(&gate);
-    let member = runtime.catalog.members.remove(&id).unwrap();
+    runtime.catalog.retire_managed(second_app);
+    runtime.observed = 0;
+    settle(&mut runtime);
+    assert!(removed.cancel.cancelled());
+    assert_eq!(
+        runtime.assets.test_pending_len(),
+        1,
+        "cancel is not completion"
+    );
+    runtime.observed = 0;
     finish(removed, 62);
     complete(&mut runtime, 0);
+    target.validate().unwrap();
+    assert!(!runtime.catalog.members.contains_key(&id));
     rejected(&drain(&mut events), 62);
-    runtime.catalog.members.insert(id, member);
+    let third_app = managed_grant(&mut runtime, &target);
+    assert!(third_app > second_app);
+    drain(&mut events);
     request(&mut runtime, connection, 63, id, WindowAssetKind::Thumbnail);
     let disconnected = started(&gate);
     runtime.message(Message::Disconnect { connection });
