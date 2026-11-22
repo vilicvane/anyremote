@@ -272,10 +272,6 @@ export function Launcher({
   const assets = useWindowAssets(
     remote?.status === 'online' ? gateway.windowAssets : undefined,
     resultsRef,
-    visible
-      .filter((entry) => entry.window)
-      .map((entry) => entry.id)
-      .join(','),
     selected?.window ? selected.id : undefined,
     activationCounter,
   );

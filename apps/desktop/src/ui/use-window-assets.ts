@@ -10,7 +10,6 @@ import { VisibleWindowAssets } from '../state/window-assets';
 export function useWindowAssets(
   source: WindowAssets | undefined,
   list: RefObject<HTMLDivElement | null>,
-  windowIds: string,
   selectedId: string | undefined,
   activation: number,
 ) {
@@ -48,29 +47,54 @@ export function useWindowAssets(
 
   useEffect(() => {
     const root = list.current;
-    if (!source || !root || !windowIds) return;
-    const rows = root.querySelectorAll<HTMLElement>('[data-remote-window-id]');
-    const visible = new Set<string>();
-    const update = () => store.show(document.hidden ? [] : [...visible]);
+    const options = root?.querySelector('[role="listbox"]');
+    if (!source || !root || !options) return;
+    const visible = new Map<Element, string>();
+    const update = () =>
+      store.show(document.hidden ? [] : [...visible.values()]);
+    let live = true;
     const observer = new IntersectionObserver(
       (entries) => {
+        if (!live) return;
         for (const entry of entries) {
           const id = (entry.target as HTMLElement).dataset.remoteWindowId;
-          if (!id) continue;
-          if (entry.isIntersecting) visible.add(id);
-          else visible.delete(id);
+          if (!id || entry.target.parentElement !== options) continue;
+          if (entry.isIntersecting) visible.set(entry.target, id);
+          else visible.delete(entry.target);
         }
         update();
       },
       { root },
     );
-    rows.forEach((row) => observer.observe(row));
+    const observeRow = (row: Node) => {
+      if (row instanceof HTMLElement && row.dataset.remoteWindowId)
+        observer.observe(row);
+    };
+    // Live catalog edits and search both reuse keyed rows. Keep observing
+    // those rows so their confirmed icon and progress remain available.
+    const changes = new MutationObserver((records) => {
+      let retired = false;
+      for (const record of records) {
+        record.removedNodes.forEach((row) => {
+          if (row instanceof Element && row.parentElement !== options) {
+            observer.unobserve(row);
+            if (visible.delete(row)) retired = true;
+          }
+        });
+        record.addedNodes.forEach(observeRow);
+      }
+      if (retired) update();
+    });
+    changes.observe(options, { childList: true });
+    options.childNodes.forEach(observeRow);
     document.addEventListener('visibilitychange', update);
     return () => {
+      live = false;
+      changes.disconnect();
       observer.disconnect();
       document.removeEventListener('visibilitychange', update);
       store.show([]);
     };
-  }, [source, store, list, windowIds, activation]);
+  }, [source, store, list, activation]);
   return store;
 }

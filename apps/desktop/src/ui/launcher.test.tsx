@@ -10,7 +10,7 @@ import {
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BrowserGateway } from '../adapters/browser';
-import type { DirectorySnapshot } from '../domain/model';
+import type { Artwork, AssetKind, DirectorySnapshot } from '../domain/model';
 import type { ClipboardExchange } from '../domain/gateway';
 import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
@@ -128,6 +128,67 @@ const remoteDirectory: DirectorySnapshot = {
 };
 
 describe('Windows Remote launcher', () => {
+  it('keeps confirmed row artwork when another remote window opens or closes', async () => {
+    // Deliver the same initial visibility notification a WebView sends for
+    // each newly observed row. Previously all rows were observed again.
+    class RowObserver {
+      constructor(
+        private readonly notify: (
+          entries: Partial<IntersectionObserverEntry>[],
+        ) => void,
+      ) {}
+      observe(row: Element) {
+        queueMicrotask(() =>
+          this.notify([{ target: row, isIntersecting: true }]),
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', RowObserver);
+    try {
+      const { gateway, replace } = await setup();
+      const read = vi.fn(
+        async (_id: string, kind: AssetKind): Promise<Artwork> =>
+          kind === 'TaskbarProgress'
+            ? { kind: 'progress', value: { state: 'normal', value: 37 } }
+            : { kind: 'unavailable' },
+      );
+      Object.assign(gateway, {
+        windowAssets: { read, subscribe: async () => () => {} },
+      });
+      replace(remoteDirectory);
+      const first = remoteDirectory.windows[0]!;
+      await screen.findByRole('progressbar');
+      const originalReads = () =>
+        read.mock.calls.filter(([id]) => id === first.id);
+      const initialReads = originalReads().length;
+
+      replace({
+        ...remoteDirectory,
+        windows: [
+          ...remoteDirectory.windows,
+          { ...first, id: 'w-1-3-5', title: '新窗口' },
+        ],
+      });
+      expect(screen.getByRole('progressbar')).toHaveAttribute(
+        'aria-valuenow',
+        '37',
+      );
+      await waitFor(() =>
+        expect(screen.getAllByRole('progressbar')).toHaveLength(2),
+      );
+      replace(remoteDirectory);
+      await act(async () => {});
+      expect(screen.getByRole('progressbar')).toHaveAttribute(
+        'aria-valuenow',
+        '37',
+      );
+      expect(originalReads()).toHaveLength(initialReads);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('uses host-scoped commands for launch, normal APP close and session return', async () => {
     const { gateway, replace, user } = await setup();
     const commands = {
