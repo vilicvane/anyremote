@@ -172,7 +172,10 @@ async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() ->
                 MediaPacket::Video(frame) => picture = Some(frame),
             }
         }
-        assert_eq!(samples.as_ref(), Some(&audio));
+        assert_eq!(
+            samples,
+            Some(anyremote_session::audio::AudioPacket::Pcm(audio.clone()))
+        );
         assert_eq!(picture.as_ref(), Some(&video));
         Ok::<_, anyhow::Error>(())
     };
@@ -190,6 +193,50 @@ async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() ->
             .await??
             .is_some()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn negotiated_opus_requires_exactly_one_packet_and_fin() -> anyhow::Result<()> {
+    use anyremote_session::{
+        MediaPacket,
+        audio::{AudioPacket, OPUS_BYTES, OPUS_FRAMES, PcmHeader, write_packet},
+    };
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+    let packet = AudioPacket::Opus {
+        header: PcmHeader {
+            attachment: 4,
+            generation: 2,
+            sequence: 1,
+            frames: OPUS_FRAMES,
+            device_position: 480,
+            qpc_100ns: 15000,
+            timestamp_valid: true,
+            discontinuity: true,
+            silent: false,
+        },
+        payload: vec![0x91; OPUS_BYTES],
+    };
+    let mut receiver = client.media_receiver();
+    let mut bytes = Vec::new();
+    write_packet(&mut bytes, &packet).await?;
+    for malformed in [
+        &bytes[..bytes.len() - 1],
+        &[bytes.as_slice(), &[0]].concat()[..],
+    ] {
+        let mut stream = host.connection.open_uni().await?;
+        stream.write_all(malformed).await?;
+        stream.finish()?;
+        assert!(receiver.recv_packet().await.is_err());
+    }
+    let mut sender = host.audio_sender();
+    let expiry = Instant::now() + Duration::from_secs(2);
+    let (received, sent) = tokio::join!(receiver.recv_packet(), async {
+        sender.start_app(&packet, expiry).await?.await
+    });
+    sent?;
+    assert!(matches!(received?, MediaPacket::Audio(value) if value==packet));
     Ok(())
 }
 

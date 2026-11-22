@@ -140,7 +140,7 @@ impl ControlRequest {
                 );
             }
             Command::Detach { attachment }
-            | Command::StartAppAudio { attachment }
+            | Command::StartAppAudio { attachment, .. }
             | Command::RequestMicrophone { attachment }
             | Command::SelectView { attachment }
             | Command::Activate { attachment }
@@ -344,11 +344,17 @@ impl ServerEvent {
                 version,
                 session_id,
                 connection_id,
+                app_audio,
+                app_audio_opus10,
                 ..
             } => {
                 anyhow::ensure!(
                     *version == super::PROTOCOL_VERSION && *session_id != 0 && *connection_id != 0,
                     "invalid session welcome or protocol version"
+                );
+                anyhow::ensure!(
+                    !app_audio_opus10 || *app_audio,
+                    "APP audio profile without playback capability"
                 );
             }
             Self::MicrophoneStarted {

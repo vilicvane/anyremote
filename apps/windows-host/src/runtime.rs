@@ -682,6 +682,7 @@ impl Runtime {
                             connection_id: connection,
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
+                            app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),
                         },
                     );

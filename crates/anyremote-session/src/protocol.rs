@@ -294,6 +294,8 @@ pub enum Command {
     /// Capture the attached APP's process tree under an explicit local audio grant.
     StartAppAudio {
         attachment: u64,
+        #[serde(default, skip_serializing_if = "crate::audio::AudioProfile::is_pcm")]
+        profile: crate::audio::AudioProfile,
     },
     StopAppAudio {
         attachment: u64,
@@ -675,6 +677,9 @@ pub enum ServerEvent {
         connection_id: u64,
         clipboard_exchange: bool,
         app_audio: bool,
+        /// An optional APP downlink profile; unadvertised v4 peers use PCM.
+        #[serde(default)]
+        app_audio_opus10: bool,
         microphone: bool,
     },
     Windows {
@@ -703,11 +708,13 @@ pub enum ServerEvent {
         generation: u64,
         reason: Option<Failure>,
     },
-    /// The bound process capture is open. Its PCM format is fixed by ARA1.
+    /// The authorized process capture and the selected encoder are ready.
     AppAudioStarted {
         request_id: RequestId,
         attachment: u64,
         generation: u64,
+        #[serde(default, skip_serializing_if = "crate::audio::AudioProfile::is_pcm")]
+        profile: crate::audio::AudioProfile,
     },
     /// A requested stop is correlated. Source loss/revocation stops unsolicited.
     AppAudioStopped {

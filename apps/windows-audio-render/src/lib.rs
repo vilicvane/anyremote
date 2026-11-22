@@ -9,6 +9,10 @@ pub use native::{Endpoint, Playback};
 mod packets;
 #[cfg(windows)]
 pub use packets::split_capture;
+#[cfg(windows)]
+mod codec;
+#[cfg(windows)]
+pub use codec::{AppDecoder, AppEncoder};
 
 #[cfg(any(windows, test))]
 mod queue;

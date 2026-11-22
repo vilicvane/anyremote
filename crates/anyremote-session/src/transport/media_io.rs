@@ -1,6 +1,6 @@
 use super::{ABANDONED, Connection, RecvStream, SendStream};
 use crate::{
-    audio::{self, PcmFrame},
+    audio::{self, AudioPacket, PcmFrame},
     media::{self, VideoFrame},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,12 +17,13 @@ use tokio::{
 #[derive(Debug)]
 pub enum MediaPacket {
     Video(VideoFrame),
-    Audio(PcmFrame),
+    Audio(AudioPacket),
 }
 
 enum Payload<'a> {
     Video(&'a VideoFrame),
     Audio(&'a PcmFrame),
+    AppAudio(&'a AudioPacket),
 }
 
 #[derive(Clone)]
@@ -54,6 +55,21 @@ pub struct AudioSender {
 }
 
 impl AudioSender {
+    /// Submit an explicitly negotiated APP packet with the shared audio credit.
+    pub async fn start_app(
+        &mut self,
+        frame: &AudioPacket,
+        deadline: Instant,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
+        Ok(start(
+            &self.connection,
+            &self.credit,
+            Payload::AppAudio(frame),
+            deadline,
+        )
+        .await?
+        .acknowledged())
+    }
     /// Twelve typical 10 ms WASAPI packets cover the longest 120 ms audio
     /// deadline without coupling the capture cadence to transport ACKs.
     /// Each packet keeps its original expiry and video has separate credit.
@@ -103,6 +119,10 @@ async fn start(
             Payload::Audio(frame) => {
                 guard.stream.set_priority(-1)?;
                 audio::write_frame(&mut guard.stream, frame).await?;
+            }
+            Payload::AppAudio(frame) => {
+                guard.stream.set_priority(-1)?;
+                audio::write_packet(&mut guard.stream, frame).await?;
             }
         }
         guard.stream.finish()?;
@@ -191,7 +211,12 @@ async fn read(mut guard: ReceiveGuard, deadline: Instant) -> Result<MediaPacket>
         guard.stream.read_exact(&mut magic).await?;
         let packet = match magic {
             media::MAGIC => MediaPacket::Video(media::read_payload(&mut guard.stream).await?),
-            audio::MAGIC => MediaPacket::Audio(audio::read_payload(&mut guard.stream).await?),
+            audio::MAGIC => MediaPacket::Audio(AudioPacket::Pcm(
+                audio::read_payload(&mut guard.stream).await?,
+            )),
+            audio::OPUS_MAGIC => {
+                MediaPacket::Audio(audio::read_opus_payload(&mut guard.stream).await?)
+            }
             _ => anyhow::bail!("unknown media stream format"),
         };
         ensure!(

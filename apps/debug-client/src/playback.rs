@@ -1,10 +1,13 @@
-//! The network delivers PCM directly to the one authorized native output. The
+//! The network decodes the negotiated profile for one authorized native output. The
 //! viewer thread owns control requests. WASAPI open, reset and teardown never
 //! run on either of those threads.
 use crate::core::ClientCore;
 use anyhow::Result;
-use anyremote_session::{Command, ServerEvent, audio::PcmFrame};
-use anyremote_windows_audio_render::{Endpoint, Playback};
+use anyremote_session::{
+    Command, ServerEvent,
+    audio::{AudioPacket, AudioProfile},
+};
+use anyremote_windows_audio_render::{AppDecoder, Endpoint, Playback};
 use std::{
     io::Write,
     sync::{Arc, Condvar, Mutex},
@@ -21,7 +24,9 @@ struct Binding {
 struct Stream {
     binding: Binding,
     output: Playback,
-    sequence: Mutex<u64>,
+    profile: AudioProfile,
+    decoder: Mutex<AppDecoder>,
+    wake: Arc<dyn Fn() + Send + Sync>,
     error: Mutex<Option<String>>,
 }
 
@@ -40,18 +45,28 @@ struct Shared {
 pub(crate) struct Receiver(Arc<Shared>);
 
 impl Receiver {
-    pub(crate) fn packet(&self, frame: PcmFrame) {
+    pub(crate) fn packet(&self, frame: AudioPacket) {
         let stream = self.0.state.lock().unwrap().active.clone();
         let Some(stream) = stream.filter(|s| {
-            s.binding.attachment == frame.header.attachment
-                && s.binding.generation == frame.header.generation
+            s.binding.attachment == frame.header().attachment
+                && s.binding.generation == frame.header().generation
         }) else {
             return;
         };
-        let mut last = stream.sequence.lock().unwrap();
-        if frame.header.sequence > *last {
-            *last = frame.header.sequence;
-            let _ = stream.output.push(&frame.pcm);
+        match stream.decoder.lock().unwrap().decode(frame) {
+            Ok(Some(pcm)) => {
+                let _ = stream.output.push(&pcm);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = stream.output.stop();
+                let mut failure = stream.error.lock().unwrap();
+                if failure.is_none() {
+                    *failure = Some(error.to_string());
+                    drop(failure);
+                    (stream.wake)();
+                }
+            }
         }
     }
     pub(crate) fn clear(&self) {
@@ -103,7 +118,7 @@ pub(crate) struct Output {
     worker: Option<thread::JoinHandle<()>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     target: Option<(u64, u64)>,
-    request: Option<u64>,
+    request: Option<(u64, AudioProfile)>,
     binding: Option<Binding>,
     retired: Option<Binding>,
     failure: Option<String>,
@@ -132,7 +147,7 @@ impl Output {
         };
         serde_json::json!({
             "attachment":stream.binding.attachment, "generation":stream.binding.generation,
-            "last_sequence":*stream.sequence.lock().unwrap(), "rendered_frames":stream.output.rendered_frames()
+            "profile": stream.profile, "last_sequence":stream.decoder.lock().unwrap().sequence(), "rendered_frames":stream.output.rendered_frames()
         })
     }
 
@@ -162,8 +177,22 @@ impl Output {
             self.failure = None;
             self.target = target;
             if let Some((_, attachment)) = target {
-                self.request =
-                    Some(core.control(0, Command::StartAppAudio { attachment }, Instant::now())?);
+                let profile = if core.app_audio_opus10 {
+                    AudioProfile::Opus10
+                } else {
+                    AudioProfile::Pcm
+                };
+                self.request = Some((
+                    core.control(
+                        0,
+                        Command::StartAppAudio {
+                            attachment,
+                            profile,
+                        },
+                        Instant::now(),
+                    )?,
+                    profile,
+                ));
             }
         }
         if let Some(Binding {
@@ -217,16 +246,19 @@ impl Output {
                 request_id,
                 attachment,
                 generation,
-            } if self.request == Some(request_id.get())
+                profile,
+            } if self.request.is_some_and(|(id, _)| id == request_id.get())
                 && self.target.is_some_and(|(_, id)| id == *attachment) =>
             {
-                self.request = None;
+                let (_, requested) = self.request.take().expect("matched pending audio request");
                 let binding = Binding {
                     attachment: *attachment,
                     generation: *generation,
                 };
                 self.binding = Some(binding);
-                if let Err(error) = self.start(binding) {
+                if requested != *profile {
+                    self.failure = Some("Host confirmed a different APP audio profile".into());
+                } else if let Err(error) = self.start(binding, *profile) {
                     self.failure = Some(error.to_string());
                 }
             }
@@ -260,14 +292,15 @@ impl Output {
             }
             ServerEvent::Error {
                 request_id, error, ..
-            } if self.request == Some(request_id.get()) => {
+            } if self.request.is_some_and(|(id, _)| id == request_id.get()) => {
                 self.request = None;
                 self.failure = Some(error.message.clone());
             }
             _ => {}
         }
     }
-    fn start(&mut self, binding: Binding) -> Result<()> {
+    fn start(&mut self, binding: Binding, profile: AudioProfile) -> Result<()> {
+        let decoder = AppDecoder::new(binding.attachment, binding.generation, profile)?;
         let output = Playback::new()?;
         if self.worker.is_none() {
             let sink = self.receiver.clone();
@@ -281,7 +314,9 @@ impl Output {
         self.receiver.replace(Some(Arc::new(Stream {
             binding,
             output,
-            sequence: Default::default(),
+            profile,
+            decoder: Mutex::new(decoder),
+            wake: self.wake.clone(),
             error: Default::default(),
         })));
         Ok(())
@@ -295,5 +330,32 @@ impl Drop for Output {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_session::RequestId;
+
+    #[test]
+    fn mismatched_negotiation_never_opens_a_native_device() {
+        let mut output = Output::new(Arc::new(|| {}));
+        output.target = Some((1, 3));
+        output.request = Some((9, AudioProfile::Opus10));
+        output.server(&ServerEvent::AppAudioStarted {
+            request_id: RequestId::new(9).unwrap(),
+            attachment: 3,
+            generation: 8,
+            profile: AudioProfile::Pcm,
+        });
+        assert!(output.failure.is_some());
+        assert!(output.worker.is_none());
+        assert!(output.diagnostic().is_null());
+        assert!(
+            output
+                .binding
+                .is_some_and(|binding| binding.generation == 8)
+        );
     }
 }

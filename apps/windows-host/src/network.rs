@@ -303,7 +303,7 @@ async fn send_audio(
                 let started = tokio::select! {
                     biased;
                     _ = delivery.allowed.changed() => continue,
-                    result = sender.start(&delivery.frame, delivery.expires) => result,
+                    result = sender.start_app(&delivery.frame, delivery.expires) => result,
                 };
                 let Ok(acknowledgement) = started else { continue };
                 writes.spawn(async move {

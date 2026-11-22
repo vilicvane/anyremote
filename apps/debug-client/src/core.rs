@@ -104,6 +104,7 @@ pub(crate) struct ClientCore {
     pub desktop_ready_revision: Option<u64>,
     clipboard_exchange: bool,
     pub app_audio: bool,
+    pub app_audio_opus10: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
     pub retained: std::collections::BTreeMap<u64, Attachment>,
@@ -160,6 +161,7 @@ impl ClientCore {
             desktop_ready_revision: None,
             clipboard_exchange: false,
             app_audio: false,
+            app_audio_opus10: false,
             microphone: false,
             attachment: None,
             retained: Default::default(),
@@ -775,6 +777,7 @@ impl ClientCore {
         self.connection_id = None;
         self.clipboard_exchange = false;
         self.app_audio = false;
+        self.app_audio_opus10 = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
@@ -1052,11 +1055,13 @@ impl ClientCore {
                 connection_id,
                 clipboard_exchange,
                 app_audio,
+                app_audio_opus10,
                 microphone,
                 ..
             } => {
                 self.clipboard_exchange = *clipboard_exchange;
                 self.app_audio = *app_audio;
+                self.app_audio_opus10 = *app_audio_opus10;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
                 if self.session.is_some_and(|old| old != *session_id) {

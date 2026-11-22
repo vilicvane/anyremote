@@ -1,7 +1,10 @@
 //! Explicit APP process-tree capture, outside the native input actor. A retired
 //! stream keeps its original thread until native capture has actually dropped.
 use anyhow::{Context, Result, ensure};
-use anyremote_session::{RequestId, audio::PcmFrame};
+use anyremote_session::{
+    RequestId,
+    audio::{AudioPacket, AudioProfile},
+};
 use anyremote_windows_audio::{Cancellation, Capture, Processing, Source};
 use anyremote_windows_control::TrackedWindow;
 use std::{
@@ -29,7 +32,7 @@ pub(crate) const PACKET_AGE: Duration = Duration::from_millis(120);
 /// The network must race every in-flight stream against this permanent grant
 /// revocation; checking only while dequeuing leaves bytes writable after Stop.
 pub(crate) struct Delivery {
-    pub frame: PcmFrame,
+    pub frame: AudioPacket,
     pub expires: Instant,
     pub allowed: tokio::sync::watch::Receiver<bool>,
 }
@@ -39,11 +42,12 @@ pub(crate) struct Scope {
     pub connection: u64,
     pub attachment: u64,
     pub generation: u64,
+    pub profile: AudioProfile,
 }
 
 pub(crate) struct Stamped {
     pub at: Instant,
-    pub frame: PcmFrame,
+    pub frame: AudioPacket,
 }
 
 #[derive(Default)]
@@ -54,7 +58,7 @@ struct Mailbox {
 }
 
 impl Mailbox {
-    fn push(&mut self, mut frame: PcmFrame, now: Instant) {
+    fn push(&mut self, mut frame: AudioPacket, now: Instant) {
         while self
             .frames
             .front()
@@ -66,9 +70,9 @@ impl Mailbox {
         }
         if self.gap {
             if let Some(first) = self.frames.front_mut() {
-                first.frame.header.discontinuity = true;
+                first.frame.mark_discontinuity();
             } else {
-                frame.header.discontinuity = true;
+                frame.mark_discontinuity();
             }
             self.gap = false;
         }
@@ -142,6 +146,7 @@ impl Audio {
         request: RequestId,
         attachment: u64,
         target: TrackedWindow,
+        profile: AudioProfile,
     ) -> Result<u64> {
         ensure!(
             self.slots.len() < MAX_CAPTURES,
@@ -164,6 +169,7 @@ impl Audio {
             connection,
             attachment,
             generation,
+            profile,
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancellation = Cancellation::new()?;
@@ -361,12 +367,16 @@ fn capture(
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
+    let mut encoder = anyremote_windows_audio_render::AppEncoder::new(
+        scope.attachment,
+        scope.generation,
+        scope.profile,
+    )?;
     mailbox
         .lock()
         .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?
         .started = true;
     wake(event);
-    let mut sequence = 1;
     let mut packet_error = None;
     let reason = capture.run(cancellation, |packet| {
         let produced = Instant::now();
@@ -375,18 +385,13 @@ fn capture(
         }
         let result = (|| -> Result<()> {
             target.validate()?;
-            let frames = anyremote_windows_audio_render::split_capture(
-                scope.attachment,
-                scope.generation,
-                &mut sequence,
-                &packet,
-            )?;
+            let frames = encoder.encode(&packet, produced)?;
             let mut mailbox = mailbox
                 .lock()
                 .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
             if !cancelled.load(Ordering::Acquire) {
-                for frame in frames {
-                    mailbox.push(frame, produced);
+                for (captured, frame) in frames {
+                    mailbox.push(frame, captured);
                 }
             }
             drop(mailbox);

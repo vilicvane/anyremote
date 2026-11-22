@@ -112,10 +112,10 @@ fn transient_catalog_observation_keeps_the_original_audio_generation_and_input_l
     assert_eq!(host.observed, pending_revision);
     let during = packets.try_recv().unwrap();
     assert_eq!(
-        during.frame.header.generation,
-        first.frame.header.generation
+        during.frame.header().generation,
+        first.frame.header().generation
     );
-    assert_eq!(during.frame.header.sequence, 2);
+    assert_eq!(during.frame.header().sequence, 2);
     assert!(*during.allowed.borrow() && *first.allowed.borrow());
     assert!(
         controls.try_recv().is_err(),
@@ -128,10 +128,10 @@ fn transient_catalog_observation_keeps_the_original_audio_generation_and_input_l
     host.advance_audio();
     let recovered = packets.try_recv().unwrap();
     assert_eq!(
-        recovered.frame.header.generation,
-        first.frame.header.generation
+        recovered.frame.header().generation,
+        first.frame.header().generation
     );
-    assert_eq!(recovered.frame.header.sequence, 3);
+    assert_eq!(recovered.frame.header().sequence, 3);
     assert_eq!(host.state.snapshot().lease, lease);
     let now = target.snapshot().unwrap();
     assert_eq!(

@@ -60,7 +60,10 @@ impl Runtime {
         request: &ControlRequest,
     ) -> Result<bool> {
         match request.command {
-            Command::StartAppAudio { attachment } => {
+            Command::StartAppAudio {
+                attachment,
+                profile,
+            } => {
                 if !self.app_audio {
                     self.control_event(
                         connection,
@@ -77,7 +80,7 @@ impl Runtime {
                 }
                 let target = self.audio_target(connection, attachment)?;
                 self.audio
-                    .start(connection, request.id, attachment, target)?;
+                    .start(connection, request.id, attachment, target, profile)?;
             }
             Command::StopAppAudio {
                 attachment,
@@ -123,6 +126,7 @@ impl Runtime {
                         request_id: request,
                         attachment: scope.attachment,
                         generation: scope.generation,
+                        profile: scope.profile,
                     },
                 ),
                 Notice::Frame { scope, delivery } => {

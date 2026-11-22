@@ -1,5 +1,5 @@
 use super::*;
-use anyremote_session::audio::{MAX_FRAMES, PcmHeader};
+use anyremote_session::audio::{MAX_FRAMES, PcmFrame, PcmHeader};
 use anyremote_windows_audio::Packet;
 use anyremote_windows_control::WindowTracker;
 use std::sync::mpsc;
@@ -17,6 +17,7 @@ fn scope() -> Scope {
         connection: 4,
         attachment: 8,
         generation: 9,
+        profile: AudioProfile::Pcm,
     }
 }
 
@@ -53,7 +54,7 @@ impl TestCapture {
         packet.header.generation = self.scope.generation;
         let mut mailbox = self.mailbox.lock().unwrap();
         if !self.cancelled.load(Ordering::Acquire) {
-            mailbox.push(packet, Instant::now());
+            mailbox.push(AudioPacket::Pcm(packet), Instant::now());
         }
     }
     pub(crate) fn finish(&self) {
@@ -81,6 +82,7 @@ impl Audio {
         let generation = self.next;
         self.next += 1;
         let scope = Scope {
+            profile: AudioProfile::Pcm,
             connection,
             attachment,
             generation,
@@ -230,15 +232,15 @@ fn backlog_drops_oldest_and_marks_first_surviving_packet_not_an_unrelated_later_
     let mut mailbox = Mailbox::default();
     let now = Instant::now();
     for seq in 1..=6 {
-        mailbox.push(frame(seq), now);
+        mailbox.push(AudioPacket::Pcm(frame(seq)), now);
     }
     assert_eq!(mailbox.frames.len(), 5);
-    assert_eq!(mailbox.frames[0].frame.header.sequence, 2);
-    assert!(mailbox.frames[0].frame.header.discontinuity);
-    mailbox.push(frame(7), now + PACKET_AGE);
+    assert_eq!(mailbox.frames[0].frame.header().sequence, 2);
+    assert!(mailbox.frames[0].frame.header().discontinuity);
+    mailbox.push(AudioPacket::Pcm(frame(7)), now + PACKET_AGE);
     assert_eq!(mailbox.frames.len(), 1);
-    assert_eq!(mailbox.frames[0].frame.header.sequence, 7);
-    assert!(mailbox.frames[0].frame.header.discontinuity);
+    assert_eq!(mailbox.frames[0].frame.header().sequence, 7);
+    assert!(mailbox.frames[0].frame.header().discontinuity);
 }
 
 struct Window(HWND);
@@ -280,7 +282,7 @@ fn stop_revokes_queued_delivery_immediately_but_waits_for_original_thread_exit()
         started: true,
         ..Default::default()
     };
-    mailbox.push(frame(1), Instant::now());
+    mailbox.push(AudioPacket::Pcm(frame(1)), Instant::now());
     let (release, waiting) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         waiting.recv().unwrap();
@@ -362,7 +364,7 @@ fn own_process_loopback_stops_only_after_native_capture_and_original_thread_exit
     assert_eq!(target.snapshot().unwrap().pid, std::process::id());
     let mut audio = Audio::new().unwrap();
     let generation = audio
-        .start(4, RequestId::new(3).unwrap(), 8, target)
+        .start(4, RequestId::new(3).unwrap(), 8, target, AudioProfile::Pcm)
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut started = false;

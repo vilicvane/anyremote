@@ -1,0 +1,337 @@
+//! One low-delay codec state per authorized APP audio generation.
+use crate::split_capture;
+use anyhow::{Context, Result, ensure};
+use anyremote_session::audio::{
+    AudioPacket, AudioProfile, FRAME_BYTES, OPUS_BYTES, OPUS_FRAMES, PcmHeader, SAMPLE_RATE,
+};
+use anyremote_windows_audio::Packet;
+use std::time::Instant;
+
+/// Capture-thread encoder scoped to a single authorized attachment and generation.
+pub struct AppEncoder {
+    attachment: u64,
+    generation: u64,
+    sequence: u64,
+    opus: Option<OpusEncoder>,
+}
+struct OpusEncoder {
+    codec: opus::Encoder,
+    samples: Vec<i16>,
+    first: Option<(Instant, PcmHeader)>,
+    next_position: Option<u64>,
+}
+impl AppEncoder {
+    /// Create empty codec history for the profile selected during admission.
+    pub fn new(attachment: u64, generation: u64, profile: AudioProfile) -> Result<Self> {
+        ensure!(
+            attachment != 0 && generation != 0,
+            "invalid APP audio identity"
+        );
+        let opus = if profile == AudioProfile::Opus10 {
+            let mut codec = opus::Encoder::new(
+                SAMPLE_RATE,
+                opus::Channels::Stereo,
+                opus::Application::LowDelay,
+            )?;
+            codec.set_bitrate(opus::Bitrate::Bits(128_000))?;
+            codec.set_vbr(false)?;
+            Some(OpusEncoder {
+                codec,
+                samples: Vec::with_capacity(OPUS_FRAMES as usize * 2),
+                first: None,
+                next_position: None,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            attachment,
+            generation,
+            sequence: 1,
+            opus,
+        })
+    }
+    /// Assemble at most one unfinished 10 ms frame. A discontinuity drops its
+    /// unfinished prefix rather than combining samples from different times.
+    pub fn encode(
+        &mut self,
+        packet: &Packet,
+        captured: Instant,
+    ) -> Result<Vec<(Instant, AudioPacket)>> {
+        let Some(opus) = &mut self.opus else {
+            return Ok(split_capture(
+                self.attachment,
+                self.generation,
+                &mut self.sequence,
+                packet,
+            )?
+            .into_iter()
+            .map(|p| (captured, AudioPacket::Pcm(p)))
+            .collect());
+        };
+        ensure!(
+            (1..=SAMPLE_RATE).contains(&packet.frames)
+                && packet.pcm.len() == packet.frames as usize * FRAME_BYTES,
+            "invalid native audio extent"
+        );
+        ensure!(
+            !packet.silent || packet.pcm.iter().all(|v| *v == 0),
+            "nonzero silent input"
+        );
+        let mut discontinuity = packet.discontinuity
+            || opus
+                .next_position
+                .is_some_and(|p| p != packet.device_position);
+        if discontinuity {
+            opus.samples.clear();
+            opus.first = None;
+            opus.codec.reset_state()?;
+        }
+        opus.next_position = Some(
+            packet
+                .device_position
+                .checked_add(u64::from(packet.frames))
+                .context("audio position overflow")?,
+        );
+        let mut offset = 0usize;
+        let mut out = Vec::new();
+        while offset < packet.frames as usize {
+            if let Some((_, header)) = &mut opus.first {
+                header.timestamp_valid &= packet.timestamp_valid;
+                header.silent &= packet.silent;
+            } else {
+                let qpc_100ns = if packet.timestamp_valid {
+                    packet
+                        .qpc_100ns
+                        .checked_add(offset as u64 * 10_000_000 / u64::from(SAMPLE_RATE))
+                        .context("audio timestamp overflow")?
+                } else {
+                    packet.qpc_100ns
+                };
+                opus.first = Some((
+                    captured,
+                    PcmHeader {
+                        attachment: self.attachment,
+                        generation: self.generation,
+                        sequence: self.sequence,
+                        frames: OPUS_FRAMES,
+                        device_position: packet.device_position + offset as u64,
+                        qpc_100ns,
+                        timestamp_valid: packet.timestamp_valid,
+                        discontinuity,
+                        silent: packet.silent,
+                    },
+                ));
+            }
+            let count = (OPUS_FRAMES as usize - opus.samples.len() / 2)
+                .min(packet.frames as usize - offset);
+            let samples = &packet.pcm[offset * FRAME_BYTES..(offset + count) * FRAME_BYTES];
+            opus.samples.extend(
+                samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b)),
+            );
+            offset += count;
+            if opus.samples.len() == OPUS_FRAMES as usize * 2 {
+                let payload = opus.codec.encode_vec(&opus.samples, OPUS_BYTES)?;
+                ensure!(
+                    payload.len() == OPUS_BYTES,
+                    "unexpected Opus CBR payload length"
+                );
+                let (at, header) = opus
+                    .first
+                    .take()
+                    .expect("full samples have a source header");
+                out.push((at, AudioPacket::Opus { header, payload }));
+                self.sequence = self
+                    .sequence
+                    .checked_add(1)
+                    .context("audio sequence exhausted")?;
+                opus.samples.clear();
+                discontinuity = false;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// In-order playback state for one authenticated, negotiated APP audio stream.
+pub struct AppDecoder {
+    attachment: u64,
+    generation: u64,
+    last: u64,
+    opus: Option<opus::Decoder>,
+}
+impl AppDecoder {
+    /// Bind an empty decoder to the exact grant selected by both peers.
+    pub fn new(attachment: u64, generation: u64, profile: AudioProfile) -> Result<Self> {
+        ensure!(
+            attachment != 0 && generation != 0,
+            "invalid APP audio identity"
+        );
+        Ok(Self {
+            attachment,
+            generation,
+            last: 0,
+            opus: if profile == AudioProfile::Opus10 {
+                Some(opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo)?)
+            } else {
+                None
+            },
+        })
+    }
+    /// The last successfully decoded packet, or zero before any playback.
+    pub fn sequence(&self) -> u64 {
+        self.last
+    }
+    /// Skip late packets and stale identities before touching the decoder.
+    /// Gaps reset prediction and go straight to the latest sound; no PLC queue.
+    pub fn decode(&mut self, packet: AudioPacket) -> Result<Option<Vec<u8>>> {
+        let header = packet.header();
+        if (header.attachment, header.generation) != (self.attachment, self.generation)
+            || header.sequence <= self.last
+        {
+            return Ok(None);
+        }
+        let sequence = header.sequence;
+        let pcm = match (packet, &mut self.opus) {
+            (AudioPacket::Pcm(frame), None) => {
+                frame.validate()?;
+                frame.pcm
+            }
+            (AudioPacket::Opus { header, payload }, Some(decoder)) => {
+                header.validate()?;
+                ensure!(
+                    header.frames == OPUS_FRAMES
+                        && payload.len() == OPUS_BYTES
+                        && opus::packet::get_nb_frames(&payload)? == 1
+                        && decoder.get_nb_samples(&payload)? == OPUS_FRAMES as usize,
+                    "invalid negotiated Opus packet"
+                );
+                if header.discontinuity || self.last.checked_add(1) != Some(sequence) {
+                    decoder.reset_state()?;
+                }
+                let mut samples = [0i16; OPUS_FRAMES as usize * 2];
+                ensure!(
+                    decoder.decode(&payload, &mut samples, false)? == OPUS_FRAMES as usize,
+                    "unexpected Opus decode duration"
+                );
+                if header.silent {
+                    samples.fill(0);
+                }
+                samples.into_iter().flat_map(i16::to_le_bytes).collect()
+            }
+            _ => anyhow::bail!("unexpected APP audio profile"),
+        };
+        self.last = sequence;
+        Ok(Some(pcm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn sample(position: u64) -> i16 {
+        (8000. * (position as f64 * 440. * std::f64::consts::TAU / 48000.).sin()) as i16
+    }
+    fn packet(position: u64, n: u32) -> Packet {
+        Packet {
+            device_position: position,
+            qpc_100ns: 10_000 + position * 10_000_000 / 48_000,
+            timestamp_valid: true,
+            frames: n,
+            silent: false,
+            discontinuity: false,
+            pcm: (position..position + u64::from(n))
+                .flat_map(|i| {
+                    [sample(i), sample(i)]
+                        .into_iter()
+                        .flat_map(i16::to_le_bytes)
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn opus10_uses_first_sample_clock_for_split_captures_and_recovers_the_tone() {
+        let mut enc = AppEncoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let mut dec = AppDecoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let first = Instant::now();
+        let mut at = first;
+        let mut position = 0;
+        let mut result = Vec::new();
+        for n in [37, 503, 19, 881, 480, 2880] {
+            for (stamp, frame) in enc.encode(&packet(position, n), at).unwrap() {
+                let AudioPacket::Opus { header, payload } = &frame else {
+                    panic!("expected negotiated Opus")
+                };
+                assert_eq!(payload.len(), 160);
+                assert_eq!(header.device_position, result.len() as u64 / 4);
+                assert!(
+                    header
+                        .qpc_100ns
+                        .abs_diff(10_000 + header.device_position * 10_000_000 / 48_000)
+                        <= 1
+                );
+                if header.sequence == 1 {
+                    assert_eq!(stamp, first);
+                }
+                result.extend(dec.decode(frame).unwrap().unwrap());
+            }
+            at += Duration::from_millis(1);
+            position += u64::from(n);
+        }
+        assert_eq!(dec.sequence(), 10);
+        assert_eq!(result.len(), 4800 * 4);
+        // LowDelay at 48 kHz adds 120 frames of algorithmic lookahead.
+        let (mut wanted, mut error) = (0., 0.);
+        for i in 480..4400 {
+            let ideal = f64::from(sample(i));
+            let index = (i as usize + 120) * 4;
+            let actual = f64::from(i16::from_le_bytes(
+                result[index..index + 2].try_into().unwrap(),
+            ));
+            wanted += ideal * ideal;
+            error += (actual - ideal).powi(2);
+        }
+        assert!(10. * (wanted / error).log10() > 20.);
+    }
+    #[test]
+    fn gaps_stale_generations_profile_and_toc_do_not_feed_previous_audio() {
+        let now = Instant::now();
+        let mut enc = AppEncoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let mut dec = AppDecoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        assert!(enc.encode(&packet(0, 230), now).unwrap().is_empty());
+        let mut p = packet(1000, 960);
+        p.discontinuity = true;
+        p.silent = true;
+        p.pcm.fill(0);
+        let frames = enc.encode(&p, now).unwrap();
+        let current = frames[0].1.clone();
+        assert_eq!(current.header().device_position, 1000);
+        assert!(current.header().discontinuity);
+        let mut retired = current.clone();
+        let AudioPacket::Opus { header, .. } = &mut retired else {
+            unreachable!()
+        };
+        header.generation = 6;
+        assert!(dec.decode(retired).unwrap().is_none());
+        let mut malformed = current.clone();
+        let AudioPacket::Opus { payload, .. } = &mut malformed else {
+            unreachable!()
+        };
+        payload[0] = 3 << 3; // SILK 60 ms disagrees with the negotiated 10 ms.
+        assert!(dec.decode(malformed).is_err());
+        assert_eq!(dec.sequence(), 0);
+        let mut seq = 1;
+        let pcm = split_capture(3, 7, &mut seq, &p).unwrap().remove(0);
+        assert!(dec.decode(AudioPacket::Pcm(pcm)).is_err());
+        let latest = dec.decode(frames[1].1.clone()).unwrap().unwrap();
+        assert_eq!(latest, vec![0; OPUS_FRAMES as usize * 4]);
+        assert!(dec.decode(current).unwrap().is_none());
+        assert_eq!(dec.sequence(), 2);
+    }
+}

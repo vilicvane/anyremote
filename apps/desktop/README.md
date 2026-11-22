@@ -4,7 +4,7 @@ Windows 客户端以 Carbon 风格的搜索弹层列出授权窗口。入口使�
 
 ## 运行
 
-需要 Node.js 22.12+、pnpm 10.29.3、Rust 1.90+，Windows MSVC C++ Build Tools 和 WebView2 Runtime。在 `apps/desktop` 执行：
+需要 Node.js 22.12+、pnpm 10.29.3、Rust 1.90+、Windows MSVC C++ Build Tools、CMake 和 WebView2 Runtime。构建会从锁定的源码静态编译 libopus。请将 CMake 加入 PATH，或用环境变量 `CMAKE` 指向 `cmake.exe`。在 `apps/desktop` 执行：
 
 ```powershell
 pnpm install --frozen-lockfile
