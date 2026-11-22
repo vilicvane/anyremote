@@ -21,6 +21,8 @@
 
 早期测试中，窗口变化期间音频曾提前结束。Host 修正授权复查后，`cross-vm-04` 对授权窗口连续移动 50 次。客户端收到 58 次窗口变化，始终使用同一音频代次。四秒回读共 191,040 帧，187,200 帧含授权标记，邻居标记为零。以上使用配套开发包。中间一次 `cross-vm-03` 混用了不同开发版本，客户端遇到陌生的 InputDesktopReady 后断开。最终 v4 将协议版本绑定到 TLS ALPN，旧版会在开流前被拒绝。原始记录在本机 `artifacts/desktop-audio-20261122/`。
 
+随后在 VIEW2／UI2 上用 v4 配对重验。控制记录包含 `Welcome.version=4`、`InputDesktopReady.revision=2` 和一次 `AppAudioStarted`。客户端记录了 51 条窗口变化，四秒进程回读的 191,520 帧中，190,080 帧含 1 kHz 授权标记，1.7 kHz 邻居标记为零。控制记录和音频计数分别见同目录的 `cross-vm-v4-client.jsonl` 和 `cross-vm-v4-marker.log`。
+
 传输格式为 48 kHz 双声道 s16le，每包最多 20 ms，保留原生 QPC、设备位置及间断标记。音频使用 `ARA1` 独立单向流，由同一个媒体接收入口分发音频和视频。下行包从采集回调起只有 120 ms 发送期限，撤权同时中止已排队和仍在发送的旧代次数据。
 
 `StartAppAudio` 要求本机显式 `--allow-app-audio` 和当前 attachment，客户端不指定 PID。实际源为该独立根窗口进程及 Windows 定义的子进程树，并非所有同 `app_id` 的无亲缘进程。Host 核验根进程与自己的登录会话及 AuthenticationId，并保留原生进程／窗口身份；公开 API 不提供逐后代 token 过滤，不能把根检查描述为整树同登录证明。停止后等 WASAPI 对象释放和原采集线程退出才发布 `AppAudioStopped`。
