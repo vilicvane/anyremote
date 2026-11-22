@@ -89,11 +89,17 @@ fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source
         let mut core = tests::active();
         let original = core.attachment.clone().unwrap();
         core.retained.insert(original.id, original.clone());
+        let frame = anyremote_session::WindowFrame {
+            system_caption: false,
+            can_resize: true,
+            can_minimize: true,
+            can_maximize: false,
+        };
         let mut resume = DesktopResume::default();
         let mut deliver = |core: &mut ClientCore, event: ServerEvent| {
             resume.observe(core, &event, |_| {
                 Some(WindowPosition {
-                    frame: None,
+                    frame: Some(frame),
                     bounds: [-700, 37, -60, 400],
                     maximized: true,
                     minimized: false,
@@ -158,6 +164,7 @@ fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source
         assert_eq!(placement.is_some(), !source_closed);
         if let Some(position) = placement {
             assert_eq!(position.bounds, [-700, 37, -60, 400]);
+            assert_eq!(position.frame, Some(frame));
             assert!(position.maximized && !position.minimized);
         }
     }
