@@ -231,7 +231,37 @@ fn a_stale_directory_snapshot_or_stopped_observer_cannot_publish_frame_hints() {
     let current = snapshot(&target);
     assert_ne!(expected.window, current.window);
     assert_eq!(read(&target, &expected), None);
-    assert_eq!(read(&target, &current), Some(all(true)));
+    // SetWindowPos returned, but its WinEvent can still invalidate a sample
+    // between snapshot and read. Retry only an observed change, never a stable
+    // Unknown classification. Unrelated tracker changes can likewise make an
+    // individual native snapshot return StateChanged.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let current = loop {
+        let before = snapshot(&target);
+        let revision = tracker.revision();
+        let actual = read(&target, &before);
+        if actual.is_some() {
+            assert_eq!(actual, Some(all(true)));
+            break before;
+        }
+        let after = target.snapshot();
+        let last_revision = tracker.revision();
+        let changed = match &after {
+            Ok(after) => !same_sample(&before, after) || revision != last_revision,
+            Err(anyremote_windows_control::Error::StateChanged) => true,
+            Err(error) => panic!("frame fixture observation failed: {error:?}"),
+        };
+        assert!(
+            changed,
+            "stable frame fixture returned Unknown: before={before:?}, after={after:?}, tracker={revision}/{last_revision}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "frame fixture kept changing: before={before:?}, after={after:?}, tracker={revision}/{last_revision}"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(read(&target, &expected), None);
     drop(tracker);
     assert_eq!(read(&target, &current), None);
 }
