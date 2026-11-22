@@ -1238,12 +1238,12 @@ mod tests {
             eprintln!("8.3 launch subcase unavailable: this path has no short-name alias");
             return;
         }
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!(
+            "{module}::native_process_image_matches_retained_file_without_dos_alias_comparison"
+        );
         let mut child = std::process::Command::new(&short)
-            .args([
-                "--exact",
-                "broker_peer::tests::native_process_image_matches_retained_file_without_dos_alias_comparison",
-                "--nocapture",
-            ])
+            .args(["--exact", &test, "--nocapture"])
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1268,6 +1268,11 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("test result: ok. 1 passed; 0 failed;")
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("queried_native="));
     }
 
     #[test]
