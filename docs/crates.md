@@ -143,7 +143,9 @@ WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动
 
 ## Windows 软件 H.264 解码验证（2026-11-23）
 
-- **从有效关键帧恢复。** 在 `b241e8e` 的 GitHub Windows runner 上，持续解码的实例输出了图像；全新的软件解码器收到同一个含 SPS、PPS 的 IDR 后却要求更多输入。该次日志没有保留帧号或码流，原因尚未确定。本机 50 个新进程均通过，随后 `17fb368` 和 `5dad15b` 的 runner 也通过了原断言。测试现会在再次失败时记录时间戳、NAL 顺序和有界的合成测试帧，供重放。[首次失败](https://github.com/vilicvane/anyremote/actions/runs/45059832908/job/137323050442)
+- **从有效关键帧恢复。** GitHub Windows 上出现过两次正例失败。在 `b241e8e`，持续解码的实例已经输出图像，全新实例收到同一个 IDR 后却要求更多输入。在 `e8794f7`，公开恢复测试提交了时间戳为零的首帧，也在第一次取图时收到 `MF_E_TRANSFORM_NEED_MORE_INPUT`。其间有多轮通过。[首次失败](https://github.com/vilicvane/anyremote/actions/runs/45059832908/job/137323050442) · [公开恢复测试失败](https://github.com/vilicvane/anyremote/actions/runs/45063869606/job/137335596708)
+- 本机将单个测试进程限制在两个逻辑处理器，并在其中并行运行四份独立的软件解码测试，两份在首轮收到同一个 378 字节的合成 IDR 后失败。该帧包含 SPS、PPS 和一张 80×64 编码图像。再次用固定字节重放，Windows 成功输出时，首帧的全部 7,680 字节 NV12 像素与 FFmpeg 解码结果一致。只改首帧标记或设置单个解码工作线程仍能复现。原码流和逐帧校验值见本机 `artifacts/ci-windows-b241e8e/codec-affinity-01/`。
+- **输入缓冲区。** 该解码器要求至少 4,096 字节的缓冲区，旧代码只为这个输入请求了 378 字节。编解码两端现按各自输入流报告的容量和对齐分配内存，传入的有效长度保持为原码流长度。相同八帧重放中，原分配在 80 个新实例中失败 24 次，按系统要求分配后仍失败 23 次。[微软输入缓冲区约定](https://learn.microsoft.com/windows/win32/api/mftransform/ns-mftransform-mft_input_stream_info)
 - **流声明尺寸与 SPS 不符。** 在 `17fb368` 的另一项测试中，声明为 128×64 的解码器收到了 64×64 的帧。Windows 在首次请求输出时返回 `MF_E_TRANSFORM_NEED_MORE_INPUT`，解码器拒绝了该帧。`9889090` 将这个结果归入“一个完整访问单元没有产生一帧”的协议错误，并保留原始 HRESULT。输出尺寸、时间戳、像素和错误后的解码状态仍有各自的断言。这个返回值本身无法判断 SPS 尺寸。[尺寸负例日志](https://github.com/vilicvane/anyremote/actions/runs/45062183883/job/137330344252)
 
 ## 窗口家族与输入 scope 验证（2026-10-13）

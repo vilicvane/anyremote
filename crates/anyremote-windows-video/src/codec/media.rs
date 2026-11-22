@@ -96,23 +96,26 @@ pub(super) fn alignment(bytes: u32) -> Result<u32> {
         .context("sample alignment overflow")?
         - 1)
 }
-pub(super) fn sample(
+pub(super) fn input_sample(
+    transform: &IMFTransform,
+    id: u32,
     data: &[u8],
     time: i64,
     duration: i64,
-    align: u32,
-    capacity: u32,
     limit: usize,
 ) -> Result<IMFSample> {
+    let mut info = MFT_INPUT_STREAM_INFO::default();
+    // SAFETY: The input stream is negotiated and info is writable.
+    unsafe { transform.GetInputStreamInfo(id, &mut info)? };
     let length = u32::try_from(data.len()).context("sample exceeds MF's u32 length")?;
-    let capacity = capacity.max(length);
+    let capacity = info.cbSize.max(length);
     ensure!(
         capacity as usize <= limit,
         Failure::Protocol("input sample exceeds allocation limit")
     );
     // SAFETY: Checked buffer sizes and valid synchronous COM value arguments.
     unsafe {
-        let buffer = MFCreateAlignedMemoryBuffer(capacity, alignment(align)?)?;
+        let buffer = MFCreateAlignedMemoryBuffer(capacity, alignment(info.cbAlignment)?)?;
         {
             let lock = BufferLock::new(&buffer)?;
             ensure!(

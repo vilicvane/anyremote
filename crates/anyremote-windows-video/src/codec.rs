@@ -8,7 +8,7 @@ pub use events::Cancellation;
 use events::Events;
 pub(crate) use events::Wait;
 pub(crate) use media::nal_types;
-use media::{Runtime, bytes, media_type, output_sample, sample, set, stream_ids};
+use media::{Runtime, bytes, input_sample, media_type, output_sample, set, stream_ids};
 use std::{rc::Rc, sync::Arc};
 use windows::{
     Win32::{
@@ -442,19 +442,12 @@ impl Encoder {
                     data.len() == length,
                     Failure::Protocol("NV12 input length mismatch")
                 );
-                let mut info = MFT_INPUT_STREAM_INFO::default();
-                // SAFETY: The output structure is correctly initialized and writable.
-                unsafe {
-                    self.core
-                        .transform
-                        .GetInputStreamInfo(self.core.input, &mut info)?;
-                }
-                sample(
+                input_sample(
+                    &self.core.transform,
+                    self.core.input,
                     data,
                     time,
                     duration,
-                    info.cbAlignment,
-                    info.cbSize,
                     self.config.max_sample_bytes,
                 )?
             }
@@ -676,7 +669,14 @@ impl Decoder {
                 Failure::Protocol("new decoder requires an Annex B IDR with SPS/PPS")
             );
         }
-        let input = sample(encoded, time, duration, 16, 0, self.max_sample_bytes)?;
+        let input = input_sample(
+            &self.core.transform,
+            self.core.input,
+            encoded,
+            time,
+            duration,
+            self.max_sample_bytes,
+        )?;
         self.core
             .input(&input, wait)
             .context("H.264 decoder input/event")?;

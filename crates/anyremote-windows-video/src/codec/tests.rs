@@ -30,6 +30,32 @@ fn wait(cancellation: &Cancellation) -> Wait<'_> {
     }
 }
 
+#[test]
+fn compressed_input_reserves_the_native_minimum_and_keeps_the_payload_length() {
+    let decoder = decoder([64, 64]);
+    let transform = &decoder.core.transform;
+    let id = decoder.core.input;
+    let data = [0, 0, 0, 1, 9, 16];
+    let mut info = MFT_INPUT_STREAM_INFO::default();
+    // SAFETY: The live decoder owns the negotiated input stream.
+    unsafe { transform.GetInputStreamInfo(id, &mut info).unwrap() };
+    let capacity = (info.cbSize as usize).max(data.len());
+    let input = input_sample(transform, id, &data, 0, 166_667, capacity).unwrap();
+    // SAFETY: The sample retains its one input buffer during the size queries.
+    unsafe {
+        let buffer = input.GetBufferByIndex(0).unwrap();
+        assert!(buffer.GetMaxLength().unwrap() as usize >= capacity);
+        assert_eq!(buffer.GetCurrentLength().unwrap() as usize, data.len());
+    }
+    assert_eq!(bytes(&input, data.len()).unwrap(), data);
+    assert_eq!(
+        input_sample(transform, id, &data, 0, 166_667, capacity - 1)
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(&Failure::Protocol("input sample exceeds allocation limit")),
+    );
+}
+
 // This failure diagnostic is exclusive to the generated 64x64 test below,
 // never production/native capture. Oversized packets are explicitly omitted.
 fn synthetic_replay(packet: &[u8]) -> String {
