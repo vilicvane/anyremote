@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | APP 音频／麦克风 | 授权 APP 进程树采集、Opus／PCM 下行和 WASAPI 播放已通过双 VM 信号隔离验证。客户端通信输入经用户显式授权，可传入指定虚拟麦克风。关麦、分离、断线均通过双机回读 | 长期音画同步与真实设备通话质量 |
 | 剪贴板／文件 | 选中的 attachment 可以显式 Push／Pull 文本与普通文件，逐文件核对 SHA-256。VIEW2 与 UI2 已完成产品交换 | 直接拖放到远端 APP、虚拟文件、富文本 |
-| WebAuthn／Passkey | Windows 原生请求与取消、内部请求校验，以及正式 provider 对指定动态通道的只读观测 | 正式协调会话的系统来源实测、用户同意及端到端认证 |
+| WebAuthn／Passkey | Windows 原生请求与取消、内部请求校验。正式协调会话已观察到系统查询平台认证器时请求打开动态通道 | 通道收发、每次认证的调用来源核验、用户同意及认证往返 |
 | 输入桌面 | 只读检测当前登录的桌面变化，退休原视图、音频和输入，清理完成后发出对应 revision 的 Ready | UAC 安全桌面的视频、凭据界面及输入 |
 
 ## 音频
@@ -71,7 +71,7 @@ Carbon 的操作面板和原生映射共用同一传输名额。在 UI2 的 Wind
 
 可借鉴 [预研 Passkey 报告](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/passkey.md)、`research/src/system_passkey.rs`、`rdpewa.rs`、`passkey_stream.rs` 和 `research/crates/virtual-channel/`。旧实验包含用户完成的 Windows Hello、签名客户端经系统选择器调用 1Password、远端无扩展 Edge 创建／使用及签名验证；签名信任影响了该机器的提供器可见性。它不证明当前正式 crate／客户端已完成转发，不授权复用临时证书或旧凭据。仅浏览器扩展中的密码管理器、直接 USB/HID CTAP、SSH FIDO、智能卡和 Windows 登录不属于该系统 API 路径。
 
-客户端可先完成明确的认证请求／取消／结果 UI 和本机原生适配；产品签名、请求信任与远程路由仍须落实，不能以“系统选择器存在”推导特定密码管理器可用。
+2026-11-23，在 ID4 的正式协调会话中，普通用户进行一次平台认证器可用性查询，Windows 返回 `S_OK`，可用性为 false。已加载的 provider 在同一次会话收到一个新的 `WebAuthN_Channel` 回调。回调时登录与会话标识匹配，协调器仍在运行。四个原 APP 均保留。此回调只给出通道名和会话状态，无法据此识别调用应用、认证网站或用户意图。该版本返回 `E_NOTIMPL`，本次查询未启动认证器。逐项核对的本机记录见 `artifacts/window-state-20261123/id4-mode-actor-01/evidence-audit.json`。
 
 ## 安全桌面
 

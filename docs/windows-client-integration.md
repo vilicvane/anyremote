@@ -213,7 +213,7 @@ Close 可以在输入已失效时清理精确的旧 generation；未知 Apply �
 | APP 文本 | text/windows-text 库＋TIP／host／协议 | [remote-text](remote-text.md#本轮验证记录2026-10-23) 的实际编辑、组词与清理；不推广到桌面／High 或所有第三方编辑器 |
 | 视频 | graphics/capture/video 库＋真实 host 传输与 client 呈现 | 本阶段主要为软件编码，VIEW2 与 UI2 的配套开发包已独立呈现横、竖两路源窗口。硬件编解码与 WAN 质量另行验收 |
 | 音频 | APP 进程树通过协商后的 Opus 或 PCM 下行，客户端使用 WASAPI 播放。显式配置的虚拟麦克风入口接受单独授权的 PCM 上行 | 双机回读确认新旧 v4 互通、应用音频隔离、虚拟麦克风信号及关麦、分离和断线静音。固定延迟下的收发包数和采样对照见[音频验收](windows-client-channels.md#音频) |
-| Passkey | Windows 原生绑定、内部请求政策和 provider 只读通道观测 | 正式协调会话的系统来源、同意和认证往返仍待验收 |
+| Passkey | Windows 原生绑定与内部请求校验。已在正式协调会话观察到系统可用性查询触发 provider 动态通道回调 | 通道收发、每次认证的调用来源核验、用户同意及认证往返仍待验收 |
 | 剪贴板／文件 | 本地开关授权的显式 Push／Pull，绑定选中 attachment 与独立交换流 | 双 VM 的 Unicode 文本与普通文件往返、散列校验及取消已有证据。直接向远端 APP 原生拖放另行验收 |
 
 跨客户端可复用的现有验证入口包括 [协议／传输测试](../crates/anyremote-session/tests/)、[客户端状态测试](../apps/debug-client/src/core/)、[普通远程验收脚本](remote-debug.md#验收入口) 与各阶段原生记录。静态测试、包能力、VM 原生检查和真实跨机验收分别计数，不合并为一个“后端全部通过”。
