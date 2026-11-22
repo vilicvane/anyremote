@@ -257,6 +257,13 @@ impl MediaProcess {
         worker
     }
 
+    #[cfg(test)]
+    pub(crate) fn barrier_test_worker() -> Self {
+        let mut worker = tests::worker("barrier_credit");
+        tests::ready(&mut worker);
+        worker
+    }
+
     pub(crate) fn new(
         software: bool,
         diagnostics: bool,
@@ -1138,14 +1145,29 @@ function Write-DiagnosticBurst {
 }
 Send-Event '"Ready"'
 if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'exit') { exit 0 }
+$credits = 0
+$captureEpoch = 0
 while ($null -ne ($request = Read-Command)) {
     if ($null -ne $request.Configure) {
         if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'stall_config') { [Threading.Thread]::Sleep(-1) }
         Write-DiagnosticBurst
         Send-Event ('{"Applied":{"operation":' + $request.Configure.operation + '}}')
+        if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'barrier_credit' -and $null -ne $request.Configure.scene) {
+            $captureEpoch = $request.Configure.scene.capture_epoch
+            Send-Event ('{"Invalidated":{"attachment":1,"revision":' + (100 + $captureEpoch) + '}}')
+        }
+    } elseif ($null -ne $request.Credit -and $env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'barrier_credit') {
+        $credits++
+        if ($credits -ne 1 -or $request.Credit.attachment -ne 1 -or $request.Credit.delivered -ne $false) {
+            throw 'expected exactly one discarded-picture credit for attachment 1'
+        }
+        Send-Event '{"Invalidated":{"attachment":1,"revision":1}}'
     } elseif ($null -ne $request.Shutdown) {
         if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'stall_shutdown') { [Threading.Thread]::Sleep(-1) }
         Write-DiagnosticBurst
+        if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'barrier_credit' -and ($credits -ne 1 -or $captureEpoch -lt 2)) {
+            throw 'missing discarded-picture credit or capture invalidation'
+        }
         Send-Event ('{"Applied":{"operation":' + $request.Shutdown.operation + '}}')
         exit 0
     }

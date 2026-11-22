@@ -78,6 +78,10 @@ fn window_runtime(
         false,
     )
     .unwrap();
+    runtime
+        .media_routes
+        .bind(attachment, &runtime.worker)
+        .unwrap();
     runtime.active = Some(ActiveAttachment {
         identity,
         view: ViewResources::Window(Box::new(WindowView {

@@ -101,3 +101,160 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     assert!(routes.worker(2).is_none());
     routes.shutdown();
 }
+
+#[test]
+fn capture_barrier_discards_only_route_held_pixels_and_returns_one_credit() {
+    use crate::runtime::cleanup::tests::native_test_desktop;
+    use windows::core::w;
+    if native_test_desktop::isolated(concat!(
+        module_path!(),
+        "::capture_barrier_discards_only_route_held_pixels_and_returns_one_credit"
+    )) {
+        return;
+    }
+    native_test_desktop::run(|| {
+        struct Hidden(HWND);
+        impl Drop for Hidden {
+            fn drop(&mut self) {
+                // SAFETY: this thread's own hidden window, on its private desktop.
+                unsafe { DestroyWindow(self.0).unwrap() };
+            }
+        }
+        // SAFETY: hidden own-thread standard window on the private non-input
+        // desktop. The test never captures pixels, activates or injects input.
+        let window = Hidden(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("capture barrier fixture"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                160,
+                90,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(window.0).unwrap();
+        let worker = Rc::new(RefCell::new(MediaProcess::barrier_test_worker()));
+        let other = Rc::new(RefCell::new(MediaProcess::idle_test_worker()));
+        let mut routes = Routes::new(worker.clone(), true, false, 0);
+        routes.add_test_worker(other.clone());
+        routes.bind(1, &worker).unwrap();
+        routes.bind(2, &other).unwrap();
+        let mut stream = WindowStream::new(
+            anyremote_session::Attachment {
+                id: 1,
+                connection_id: 1,
+                target: ViewTarget::Window {
+                    app_id: 1,
+                    window_id: target.id().value(),
+                },
+            },
+            &target,
+            &[],
+            worker.clone(),
+            false,
+        )
+        .unwrap();
+        let (events, mut event_rx) = mpsc::channel(8);
+        let (media, mut media_rx) = mpsc::channel(1);
+        // Already-enqueued network credit must remain untouched by the barrier.
+        assert!(media.try_send(frame(99).1).is_ok());
+        let clients = HashMap::from([(
+            1,
+            Client {
+                events,
+                media,
+                audio: mpsc::channel(4).0,
+                microphone: tokio::sync::watch::channel(None).0,
+                cancellation: Cancellation::new().unwrap(),
+            },
+        )]);
+        for id in [1, 2] {
+            let (mapping, picture) = frame(id);
+            routes.queue(1, mapping, picture).unwrap();
+        }
+        assert!(routes.flush(&clients).is_empty());
+        assert!(event_rx.try_recv().is_err());
+        assert!(stream.capture_ready());
+        assert_eq!(routes.viewport_barrier(1, &mut stream).unwrap(), 1);
+        assert!(!stream.capture_ready());
+        // Repeating a barrier without a held frame must not mint another credit.
+        assert_eq!(routes.viewport_barrier(1, &mut stream).unwrap(), 1);
+        assert!(Rc::ptr_eq(&routes.worker(1).unwrap(), &worker));
+        assert!(
+            clients[&1]
+                .events
+                .try_send(Outbound::Control(ServerEvent::WindowModeResult {
+                    request_id: RequestId::new(1).unwrap(),
+                    attachment: 1,
+                    generation: 1,
+                    mode: anyremote_session::WindowMode::Normal,
+                }))
+                .is_ok()
+        );
+        for _ in 0..3 {
+            assert!(routes.flush(&clients).is_empty());
+        }
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Outbound::Control(ServerEvent::WindowModeResult { .. })
+        ));
+        assert_eq!(media_rx.try_recv().unwrap().header.attachment, 99);
+        assert!(routes.flush(&clients).is_empty());
+        assert_eq!(media_rx.try_recv().unwrap().header.attachment, 2);
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Outbound::Control(ServerEvent::Mapping { attachment: 2, .. })
+        ));
+        assert!(event_rx.try_recv().is_err());
+        assert!(media_rx.try_recv().is_err());
+
+        // Observe the real child IPC's invalidation receipt, not a test-side
+        // counter. Its successful Shutdown also requires exactly one false
+        // Credit for attachment 1 and rejects duplicate/wrong-target credits.
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                worker.borrow_mut().take().unwrap(),
+                Some(Output::Invalidated { attachment: 1, revision }) if revision >= 102
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "capture epoch never reached the worker"
+            );
+            std::thread::yield_now();
+        }
+        let (mut mapping, mut picture) = frame(1);
+        if let ServerEvent::Mapping { mapping_id, .. } = &mut mapping {
+            *mapping_id = 2;
+        }
+        picture.header.mapping_id = 2;
+        picture.header.sequence = 2;
+        routes.queue(1, mapping, picture).unwrap();
+        assert!(routes.flush(&clients).is_empty());
+        // Once in client.media, this frame owns the ordinary network ACK.
+        // A further barrier must not issue a second false Credit for it.
+        routes.viewport_barrier(1, &mut stream).unwrap();
+        assert_eq!(media_rx.try_recv().unwrap().header.mapping_id, 2);
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Outbound::Control(ServerEvent::Mapping {
+                attachment: 1,
+                mapping_id: 2,
+                ..
+            })
+        ));
+        drop(stream);
+        worker.borrow_mut().shutdown().unwrap();
+        other.borrow_mut().shutdown().unwrap();
+    });
+}

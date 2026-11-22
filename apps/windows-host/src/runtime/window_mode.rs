@@ -170,13 +170,7 @@ impl Runtime {
         };
         // Retire mapping IDs and cached capture pixels even through a fast
         // minimize/restore round trip that happens to yield identical bounds.
-        self.active
-            .as_mut()
-            .context("window mode attachment retired")?
-            .view
-            .window_mut()?
-            .stream
-            .viewport_barrier()?;
+        self.window_capture_barrier(request.connection, request.attachment)?;
         Ok(Some(mode))
     }
 

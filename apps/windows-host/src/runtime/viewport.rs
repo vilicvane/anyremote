@@ -439,13 +439,7 @@ impl Runtime {
             .context("viewport source retired")?;
         source.record_viewport_applied()?;
         // Refresh even for pure DPI changes with identical client bounds.
-        let view = self
-            .active
-            .as_mut()
-            .context("viewport attachment retired")?
-            .view
-            .window_mut()?;
-        let floor = view.stream.viewport_barrier()?;
+        let floor = self.window_capture_barrier(request.connection, request.attachment)?;
         self.viewport
             .request
             .as_mut()

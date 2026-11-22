@@ -129,6 +129,28 @@ impl Routes {
             .map(|slot| slot.worker.clone())
     }
 
+    fn viewport_barrier(&mut self, attachment: u64, stream: &mut WindowStream) -> Result<u64> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.attachment == Some(attachment))
+            .context("media attachment retired before capture barrier")?;
+        // Take before either fallible operation: even a failed scene update
+        // must not leave an old mapping/picture available to a later flush.
+        // This is only route-held credit; a frame already sent to the network
+        // still owns its ordinary MediaSent acknowledgement.
+        let discarded = slot.pending.take().is_some();
+        let refreshed = stream.viewport_barrier();
+        let credited = if discarded {
+            slot.worker.borrow_mut().sent(attachment, false)
+        } else {
+            Ok(())
+        };
+        let floor = refreshed?;
+        credited?;
+        Ok(floor)
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.slots
             .iter()
@@ -234,6 +256,22 @@ impl Routes {
 mod tests;
 
 impl Runtime {
+    pub(super) fn window_capture_barrier(
+        &mut self,
+        connection: u64,
+        attachment: u64,
+    ) -> Result<u64> {
+        self.require_selected(connection, attachment)?;
+        let stream = &mut self
+            .active
+            .as_mut()
+            .context("window attachment retired before capture barrier")?
+            .view
+            .window_mut()?
+            .stream;
+        self.media_routes.viewport_barrier(attachment, stream)
+    }
+
     pub(super) fn video_views(&mut self) {
         for (owner, output) in self.media_routes.take() {
             let Some(attachment) = owner else {
