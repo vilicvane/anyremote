@@ -273,6 +273,10 @@ pub fn drain_routed() -> Vec<(u64, Event)> {
     EVENTS.with_borrow_mut(|events| events.drain(..).collect())
 }
 
+pub fn has_pending_events() -> bool {
+    EVENTS.with_borrow(|events| !events.is_empty())
+}
+
 fn point(value: LPARAM) -> [i32; 2] {
     [i32::from(value.0 as i16), i32::from((value.0 >> 16) as i16)]
 }

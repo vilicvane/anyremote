@@ -118,7 +118,7 @@ impl DesktopResume {
 
     /// Called after the GUI has reconciled the preceding reply. One request at
     /// a time shares the same correlated protocol path as an explicit open.
-    pub fn advance(&mut self, core: &mut ClientCore) -> anyhow::Result<()> {
+    pub fn advance(&mut self, core: &mut ClientCore, viewport_pending: bool) -> anyhow::Result<()> {
         let Some((connection, generation, identity)) = &self.session else {
             return Ok(());
         };
@@ -135,6 +135,7 @@ impl DesktopResume {
         if !core.remote_allowed()
             || core.switching.busy()
             || core.view_transition()
+            || viewport_pending
             || self.saved.iter().any(|s| !s.retired)
         {
             return Ok(());

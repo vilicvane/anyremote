@@ -2199,7 +2199,15 @@ impl ViewerPump {
             return Ok(u32::MAX);
         }
         if client.observer.is_some() {
-            client.views.resume.advance(&mut client.core)?;
+            // Creating a replacement HWND can enqueue its initial viewport
+            // after this pump drained native input. The host cannot accept
+            // another Attach while negotiating that viewport.
+            let viewport_pending =
+                viewer::has_pending_events() || client.viewport.pending.is_some();
+            client
+                .views
+                .resume
+                .advance(&mut client.core, viewport_pending)?;
         }
         client.core.timeout(Instant::now())?;
         client.apply_effects()?;
@@ -2225,6 +2233,7 @@ impl ViewerPump {
                 .len()
                 > 0)
             || parked_ready
+            || viewer::has_pending_events()
             || !self.events.is_empty()
         {
             return Ok(0);

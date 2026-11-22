@@ -36,7 +36,7 @@ fn ordinary_desktop_resume_requires_the_original_grant_retirement_and_ready_revi
         let mut deliver = |core: &mut ClientCore, event: ServerEvent| {
             resume.observe(core, &event, |_| None);
             core.server(event, Instant::now()).unwrap();
-            resume.advance(core).unwrap();
+            resume.advance(core, false).unwrap();
             core.take_effects()
         };
         let has_attach = |effects: &[Effect]| {
@@ -99,7 +99,7 @@ fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source
                 })
             });
             core.server(event, Instant::now()).unwrap();
-            resume.advance(core).unwrap();
+            resume.advance(core, false).unwrap();
             let effects = core.take_effects();
             assert!(
                 !effects
@@ -160,6 +160,122 @@ fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source
             assert!(position.maximized && !position.minimized);
         }
     }
+}
+
+#[test]
+fn four_window_resume_waits_for_the_selected_viewport_without_losing_parked_sources() {
+    use crate::desktop_resume::DesktopResume;
+    use anyremote_session::{InputDesktopState, RetirementReason, ViewInfo};
+
+    let now = Instant::now();
+    let mut core = tests::active();
+    let mut resume = DesktopResume::default();
+    let mut previous = Vec::new();
+    for index in 0..4 {
+        let mut window = crate::test_support::window(true, 1);
+        window.window_id = 20 + index;
+        core.update_window(&window);
+        let attachment = Attachment {
+            id: 10 + index,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: window.app_id,
+                window_id: window.window_id,
+            },
+        };
+        core.retained.insert(attachment.id, attachment.clone());
+        previous.push(attachment);
+    }
+    core.attachment = previous.last().cloned();
+    let mut deliver = |core: &mut ClientCore, event: ServerEvent| {
+        resume.observe(core, &event, |_| None);
+        core.server(event, now).unwrap();
+    };
+    deliver(
+        &mut core,
+        ServerEvent::InputDesktopChanged {
+            revision: 2,
+            state: InputDesktopState::OtherDesktop,
+        },
+    );
+    for attachment in previous {
+        deliver(
+            &mut core,
+            ServerEvent::AttachmentRetired {
+                attachment: attachment.id,
+                reason: RetirementReason::Failure(Failure {
+                    code: ErrorCode::SessionUnavailable,
+                    message: "input desktop changed".into(),
+                }),
+                cleanup: CleanupResult::Complete,
+            },
+        );
+    }
+    deliver(
+        &mut core,
+        ServerEvent::InputDesktopChanged {
+            revision: 3,
+            state: InputDesktopState::DefaultActive,
+        },
+    );
+    deliver(&mut core, ServerEvent::InputDesktopReady { revision: 3 });
+    core.take_effects();
+
+    for (index, expected) in [23, 20, 21, 22].into_iter().enumerate() {
+        if index == 1 {
+            // First the HWND has only queued its viewport event, then its
+            // request is on the wire. Neither step may consume a saved view.
+            for _ in 0..2 {
+                resume.advance(&mut core, true).unwrap();
+                assert!(core.take_effects().is_empty());
+            }
+        }
+        resume.advance(&mut core, false).unwrap();
+        let request = core
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Control(r)
+                    if r.command
+                        == (Command::Attach {
+                            window_id: expected,
+                        }) =>
+                {
+                    Some(r.id)
+                }
+                _ => None,
+            })
+            .expect("the next original source should open exactly once");
+        let window = core
+            .windows
+            .iter()
+            .find(|w| w.window_id == expected)
+            .unwrap()
+            .clone();
+        let attachment = Attachment {
+            id: 100 + index as u64,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: window.app_id,
+                window_id: expected,
+            },
+        };
+        core.server(
+            ServerEvent::Attached {
+                request_id: request,
+                attachment,
+                view: ViewInfo::Window(window),
+                selected: index == 0,
+            },
+            now,
+        )
+        .unwrap();
+        core.take_effects();
+    }
+    resume.advance(&mut core, false).unwrap();
+    assert!(core.take_effects().is_empty());
+    assert_eq!(core.retained.len(), 4);
+    assert_eq!(core.attachment.as_ref().unwrap().id, 100);
 }
 
 #[test]
