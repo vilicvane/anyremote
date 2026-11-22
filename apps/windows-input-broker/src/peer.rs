@@ -636,14 +636,23 @@ fn process_matches_file(process: HANDLE, expected: &Path) -> Result<bool> {
                 .any(|part| matches!(part, Component::ParentDir)),
         "peer image requires an absolute normalized path"
     );
-    let name = wide(expected)?;
-    // SAFETY: Read metadata of the claimed existing image only. The native
-    // process image is compared independently of the caller's DOS-device map.
+    let handle = open_image_file(expected)?;
+    process_matches_retained_file(
+        process,
+        raw(&handle),
+        &file_name(raw(&handle), VOLUME_NAME_NT)?,
+    )
+}
+
+fn open_image_file(path: &Path) -> Result<OwnedHandle> {
+    let name = wide(path)?;
+    // SAFETY: Open existing file metadata only, without permitting deletion of
+    // this opened file. InstalledBinary separately retains every ancestor.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(name.as_ptr()),
             FILE_READ_ATTRIBUTES.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
@@ -651,9 +660,43 @@ fn process_matches_file(process: HANDLE, expected: &Path) -> Result<bool> {
         )?
     };
     // SAFETY: Successful CreateFile transferred one owned file handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-    Ok(process_image_name(process, PROCESS_NAME_NATIVE)?
-        .eq_ignore_ascii_case(&file_name(raw(&handle), VOLUME_NAME_NT)?))
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+fn process_matches_retained_file(
+    process: HANDLE,
+    expected: HANDLE,
+    expected_native: &str,
+) -> Result<bool> {
+    let native = process_image_name(process, PROCESS_NAME_NATIVE)?;
+    ensure!(
+        native.starts_with(r"\Device\"),
+        "unsupported native process image path"
+    );
+    // QueryFullProcessImageName may retain an 8.3 spelling. Resolve the native
+    // name through the object-manager root, never through a DOS drive mapping.
+    // Both opened handles must identify the same file AND normalized NT path;
+    // a matching name alone cannot substitute the retained expected file.
+    let image = open_image_file(Path::new(&format!(r"\\?\GLOBALROOT{native}")))?;
+    Ok(
+        file_name(raw(&image), VOLUME_NAME_NT)?.eq_ignore_ascii_case(expected_native)
+            && file_id(raw(&image))? == file_id(expected)?,
+    )
+}
+
+fn file_id(file: HANDLE) -> Result<(u64, [u8; 16])> {
+    let mut identity = FILE_ID_INFO::default();
+    // SAFETY: The retained file handle grants metadata access and the output
+    // points to a complete FILE_ID_INFO allocation of the documented size.
+    unsafe {
+        GetFileInformationByHandleEx(
+            file,
+            FileIdInfo,
+            (&raw mut identity).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )?;
+    }
+    Ok((identity.VolumeSerialNumber, identity.FileId.Identifier))
 }
 
 fn file_name(handle: HANDLE, volume: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Result<String> {
@@ -848,8 +891,11 @@ impl InstalledBinary {
     pub fn verify_process(&self, process: &Peer) -> Result<()> {
         ensure!(
             process.is_alive()?
-                && process_image_name(process.handle(), PROCESS_NAME_NATIVE)?
-                    .eq_ignore_ascii_case(&self.native_image),
+                && process_matches_retained_file(
+                    process.handle(),
+                    raw(&self._objects[0]),
+                    &self.native_image,
+                )?,
             "launched helper is not the retained installed executable"
         );
         Ok(())
@@ -1132,12 +1178,95 @@ mod tests {
     fn native_process_image_matches_retained_file_without_dos_alias_comparison() {
         let process = Peer::current().unwrap();
         assert!(process_matches_file(process.handle(), &process.identity().image).unwrap());
+        let image = open_image_file(&process.identity().image).unwrap();
+        let native = file_name(raw(&image), VOLUME_NAME_NT).unwrap();
+        eprintln!(
+            "queried_native={:?}; retained_native={native:?}",
+            process_image_name(process.handle(), PROCESS_NAME_NATIVE).unwrap()
+        );
+        let other = TemporaryFile::new();
+        assert!(!process_matches_file(process.handle(), &other.path).unwrap());
+        let other_handle = open_image_file(&other.path).unwrap();
+        // Even a matching name cannot substitute another retained file identity.
         assert!(
-            !process_matches_file(
-                process.handle(),
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
-            )
-            .unwrap()
+            !process_matches_retained_file(process.handle(), raw(&other_handle), &native).unwrap()
+        );
+        assert!(process_matches_file(process.handle(), Path::new("relative.exe")).is_err());
+    }
+
+    struct TemporaryFile {
+        path: PathBuf,
+    }
+
+    impl TemporaryFile {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "anyremote-peer-image-{}-{nonce}.bin",
+                std::process::id()
+            ));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TemporaryFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn native_process_image_accepts_its_actual_short_path_launch() {
+        use std::os::windows::process::CommandExt;
+        let image = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let name = wide(&image).unwrap();
+        let mut short = vec![0u16; 32768];
+        // SAFETY: Both the terminated source path and writable destination cover
+        // the declared lengths. This only queries an existing executable alias.
+        let length = unsafe { GetShortPathNameW(PCWSTR(name.as_ptr()), Some(&mut short)) };
+        assert!(length > 0 && (length as usize) < short.len());
+        let short = PathBuf::from(String::from_utf16(&short[..length as usize]).unwrap());
+        if short == image {
+            eprintln!("8.3 launch subcase unavailable: this path has no short-name alias");
+            return;
+        }
+        let mut child = std::process::Command::new(&short)
+            .args([
+                "--exact",
+                "broker_peer::tests::native_process_image_matches_retained_file_without_dos_alias_comparison",
+                "--nocapture",
+            ])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // SAFETY: This is the original, still-retained handle of our own test
+        // child. The bounded wait neither observes nor controls any other actor.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 10_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("owned short-path test child did not finish: {waited:?}");
+        }
+        let output = child.wait_with_output().unwrap();
+        eprintln!(
+            "short_launch={short:?}; {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 
