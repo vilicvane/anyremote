@@ -5,6 +5,10 @@
 mod native;
 #[cfg(windows)]
 pub use native::{Endpoint, Playback};
+#[cfg(windows)]
+mod packets;
+#[cfg(windows)]
+pub use packets::split_capture;
 
 #[cfg(any(windows, test))]
 mod queue;

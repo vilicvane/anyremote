@@ -156,6 +156,7 @@ name = "anyremote-windows-audio-render"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "anyremote-session",
  "anyremote-windows-audio",
  "windows",
  "windows-core",
