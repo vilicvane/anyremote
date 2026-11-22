@@ -8,7 +8,7 @@ macOS 预研位于 [research/macos-app-remoting 分支](https://github.com/vilic
 
 进入正式开发前的代码基线是 [`d6b2a40`](https://github.com/vilicvane/anyremote/commit/d6b2a40f8837f23efe0ba3009349e36bd5ba00d7)。完整范围和证据边界以 [验证状态](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/validation-status.md) 为入口；实验成功不能直接推广成所有 APP 均兼容。
 
-2026-10-09 的完整桌面及 UAC 恢复补充预研位于本机 research 提交 `e5ecd82`；它不改变正式版尚无产品实现的状态。
+2026-10-09 的完整桌面及 UAC 恢复补充预研位于本机 `research` 提交 `e5ecd82`。正式版现已在两台 Windows VM 之间完成同一 APP 与普通桌面的往返，返回时复用原窗口。客户端启动、协议版本及各项实测范围见[Windows 客户端接入契约](windows-client-integration.md)。
 
 2026-10-10 新增的 [任务栏缩略图工具栏专项验证](taskbar-thumbnail-toolbar.md) 位于正式仓库的独立 `experiments/thumbbar/`，不依赖预研源码构建。首次发布前采集与点击回传已通过；任意运行中 APP 的完整工具栏快照仍有根本缺口。
 
@@ -52,9 +52,10 @@ macOS 的入口和本机路径均相对 `research-macos/`：
 | 系统 WebAuthn、Passkey | `src/system_passkey.rs`、`src/passkey_stream.rs`、`src/bin/passkey_bridge.rs` | `passkey.md` |
 | 剪贴板、文件交换 | `src/clipboard_exchange.rs`、`src/data_transfer.rs`、`src/exchange_stream.rs` | `quic-demo.md` |
 
-## 已知边界
+## Windows 预研的验收范围
 
-- 2026-10-09 追加验证：同一会话的完整桌面捕获、重叠窗口及 APP 捕获共存；SYSTEM 助手捕获并取消 UAC 后，普通桌面及原 APP 捕获恢复。后续目标是在客户端切换 APP / 桌面视图并保留实例；切换协议、整桌面输入及连续安全桌面视频尚未接入。
+- 2026-10-09 的预研验证了同一会话的桌面与 APP 捕获可同时工作，也验证了取消固定 UAC 提示后原 APP 恢复捕获。正式 Host 会报告输入桌面变化，客户端需在普通桌面恢复后重新取得映射。UAC 安全桌面的视频和输入仍待接入。见[附加通道的安全桌面说明](windows-client-channels.md#安全桌面)。
+- 独立 DPI 预研使用两个 Host、两条 QUIC 连接，原生窗口分别在 96、144、192 DPI 下重建字体。正式版由同一连接持有多个 APP 视图。复验时需同时核对两窗口的实际 DPI、字体、呈现画面和分离后的原始位置。见[多 DPI 预研实测](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)。
 - 当前自定义会话 provider 使用过的同一登录会话，退出 AnyRemote 或回到本机后，仍不能交给普通 RDP 接管。保留原实例的本机与 AnyRemote 往返已验证；用户已接受前述限制。见 `research/docs/rdp-session-handoff-investigation.md`。
 - 源端刷新相位同步没有实现；帧率限制和显示反馈测量不能替代它。更底层显示路线属于可选的进一步预研。
 - 重度弱网仍存在排队延迟；自适应码率、媒体过期处理和独立控制下行需要在正式实现中补齐。
