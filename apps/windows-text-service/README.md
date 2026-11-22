@@ -5,7 +5,7 @@ formal `anyremote-windows-text` service implementation; it does not link researc
 code. This is the remote text endpoint, not a client-side IME or candidate UI.
 
 The installer verifies the machine name reported by Windows and runs only on
-the dedicated `ANYREMOTE-LAB` and `ANYREMOTE-A9457` VMs. Machine
+the dedicated `ANYREMOTE-LAB`, `ANYREMOTE-A9457` and `ANYREMOTE-VIEW2` VMs. Machine
 registration requires administrator privileges. User enablement is a separate
 operation that must run as the target interactive user, including when elevation
 uses a different administrator account.

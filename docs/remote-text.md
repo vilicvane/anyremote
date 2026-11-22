@@ -4,6 +4,10 @@ Windows 客户端的独立映射窗口使用本机输入法和候选栏。获得
 普通 APP 可通过远端 TIP 接收原生组词，支持一次性插入的编辑框可接收已提交
 的 Unicode 文本。调试客户端的 JSONL 入口可独立测试协议与故障处理。
 
+Host 仅为已选 APP 窗口家族中具有前台焦点的目标打开文本会话，并校验已确认的
+键盘 epoch。完整桌面映射的文本请求返回 `Unavailable`。管理员窗口的键鼠
+代理目前没有对应的 TSF 接口。
+
 ## 包与状态归属
 
 - `anyremote-text`：平台无关的 UTF-16 文本模型、上下文、组词事务和类型化失败。
@@ -96,7 +100,7 @@ transaction ID 和 UTF-16 text。它与 composition 共用单调 ID 域，不能
 安装器的命令与卸载边界见部署包 README。host 通过显式
 `--text-service ABSOLUTE_TIP_DLL_PATH` 启用能力，未配置时返回 Unavailable。
 
-安装工具通过 Windows 的实际计算机名限定在 `ANYREMOTE-LAB` 和 `ANYREMOTE-A9457`。
+安装工具通过 Windows 的实际计算机名限定在 `ANYREMOTE-LAB`、`ANYREMOTE-A9457` 和 `ANYREMOTE-VIEW2`。
 先以管理员执行 `install --dll ... --record ...`，
 再以目标交互用户执行 `enable --record ...`；运行时只检查启用状态，不替用户启用
 profile。结束后先停本轮测试进程，目标用户执行 `disable`，管理员执行 `uninstall`。
@@ -131,6 +135,14 @@ VM 验收。将实验控制台切到 Microsoft Pinyin 后，设置
 候选通知、空格选中“你好”一次以及下一次 Escape 取消均符合预期；两次组词
 均无 raw 键泄漏。这项测试观察客户端消息，候选位置另由 Win32 IMM 的
 设置／读取回归验证。未对候选窗截图做像素比对。
+
+2026-11-22，UI2 上的 Carbon 映射 VIEW2 的普通权限 RichEdit。客户端与源
+窗口均为 96 DPI。输入 `nihao` 时，源端原生控件读到 `ni'hao` 和活动
+composition；客户端截图显示微软拼音候选栏紧邻插入光标下方，第一候选为
+“你好”。按空格后，源控件实际读到 UTF-16 `4F60 597D`。再次输入 `ni`
+并按 Escape，原控件保留“你好”，composition 归零。双机记录及两次候选截图
+见 `artifacts/desktop-mode-20261122/pinyin-roundtrip-proof.json` 和同目录的
+`popup-pinyin-{nihao,ni}.png`。该轮候选栏位置观测仅覆盖 96 DPI。
 
 Windows TSF 的异步锁与原生组词机制依据微软文档：
 [RequestEditSession](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession)、
