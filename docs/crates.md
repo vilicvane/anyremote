@@ -141,6 +141,11 @@ WebAuthn 的历史真实 Hello/1Password 成功属于预研证据；本批自动
 - 本轮 VM 硬件编码没有通过：注册的 NVIDIA MFT 在激活时返回 `0x8000FFFF`，独立 synthetic 同样失败。AppSandbox 仍配置 RTX 5090 分区，guest 视频控制器枚举未列出 NVIDIA；这些证据不足以断言根因。本轮没有改变 VM 配置或现有服务，也没有静默降级。
 - 验收入口、详细结果及本机证据链接见 [Video Demo](../demos/video/README.md)，证据保存在忽略目录 `artifacts/windows-video-20261013/`。本轮未做真实 GPU reset 故障注入、网络拥塞、自适应码率、音画同步或完整产品客户端验收；透明内容目前使用完整未压缩 alpha plane。
 
+## Windows 软件 H.264 解码验证（2026-11-23）
+
+- **从有效关键帧恢复。** 在 `b241e8e` 的 GitHub Windows runner 上，持续解码的实例输出了图像；全新的软件解码器收到同一个含 SPS、PPS 的 IDR 后却要求更多输入。该次日志没有保留帧号或码流，原因尚未确定。本机 50 个新进程均通过，随后 `17fb368` 和 `5dad15b` 的 runner 也通过了原断言。测试现会在再次失败时记录时间戳、NAL 顺序和有界的合成测试帧，供重放。[首次失败](https://github.com/vilicvane/anyremote/actions/runs/45059832908/job/137323050442)
+- **流声明尺寸与 SPS 不符。** 在 `17fb368` 的另一项测试中，声明为 128×64 的解码器收到了 64×64 的帧。Windows 在首次请求输出时返回 `MF_E_TRANSFORM_NEED_MORE_INPUT`，解码器拒绝了该帧。`9889090` 将这个结果归入“一个完整访问单元没有产生一帧”的协议错误，并保留原始 HRESULT。输出尺寸、时间戳、像素和错误后的解码状态仍有各自的断言。这个返回值本身无法判断 SPS 尺寸。[尺寸负例日志](https://github.com/vilicvane/anyremote/actions/runs/45062183883/job/137330344252)
+
 ## 窗口家族与输入 scope 验证（2026-10-13）
 
 - 控制包新增公开 desktop discovery 事实与 `set_targets` 协同；host 私有 APP 目录、单 attachment 多 surface GPU 合成和逐 surface 输入映射已接入正式 QUIC 链路，没有新增公共合成或 APP 策略 crate。WARP 合成测试覆盖层序、预乘 alpha、裁剪、透明空隙、输出独立持有与限额。
