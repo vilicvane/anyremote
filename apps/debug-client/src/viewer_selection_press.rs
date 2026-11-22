@@ -1,28 +1,71 @@
 //! A physical primary-button press can start on a parked HWND before the
-//! server has selected its attachment. Retain only that gesture on that HWND.
+//! server has selected its attachment. A second physical click may arrive
+//! during the same round trip. Both belong to that HWND and the original scene.
 use super::{Event, SurfacePoint};
-use crate::{input_gate::in_view, input_state::same_mapping};
+use crate::{
+    input_gate::{hit_surface, in_view},
+    input_state::same_mapping,
+};
 use anyremote_input::Button;
 use anyremote_session::media::VideoHeader;
 use std::time::{Duration, Instant};
 
 pub(crate) struct SelectionPress {
     frame: VideoHeader,
+    target: u64,
+    first: Stroke,
+    second: Option<Stroke>,
+    expires: Instant,
+}
+
+struct Stroke {
     down: SurfacePoint,
     motion: Option<SurfacePoint>,
     up: Option<SurfacePoint>,
-    expires: Instant,
+}
+
+impl Stroke {
+    fn new(down: SurfacePoint) -> Self {
+        Self {
+            down,
+            motion: None,
+            up: None,
+        }
+    }
+
+    fn events(self, route: (u64, u64)) -> impl Iterator<Item = Event> {
+        let point = |p: SurfacePoint| SurfacePoint {
+            route: Some(route),
+            ..p
+        };
+        [
+            Some(Event::Button(point(self.down), Button::Left, true)),
+            self.motion.map(|p| Event::Move(point(p))),
+            self.up
+                .map(|p| Event::Button(point(p), Button::Left, false)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn target(point: SurfacePoint, frame: &VideoHeader) -> Option<u64> {
+    // A nonzero press ID identifies an unmodified left DOWN on this viewer.
+    let pixel = point.in_frame(frame)?;
+    if point.press == 0 || !in_view(pixel, frame.size, &frame.mapping) {
+        return None;
+    }
+    let (_, _, surfaces) = frame.mapping.window()?;
+    Some(hit_surface(pixel, frame.size, surfaces)?.window_id)
 }
 
 impl SelectionPress {
     pub fn start(point: SurfacePoint, frame: &VideoHeader, now: Instant) -> Option<Self> {
-        let pixel = point.in_frame(frame)?;
-        // A nonzero press ID is assigned only to a physical, unmodified left DOWN.
-        (point.press != 0 && in_view(pixel, frame.size, &frame.mapping)).then(|| Self {
+        Some(Self {
+            target: target(point, frame)?,
             frame: frame.clone(),
-            down: point,
-            motion: None,
-            up: None,
+            first: Stroke::new(point),
+            second: None,
             // Never deliver a click long after the user made it, even if the
             // selection protocol is still waiting on an unrelated cleanup.
             expires: now + Duration::from_millis(500),
@@ -38,24 +81,36 @@ impl SelectionPress {
             && same_mapping(&self.frame.mapping, &frame.mapping)
     }
 
-    /// A focus change, another press, a chord, or a different painted scene
-    /// invalidates the gesture. Hover after the UP does not belong to it.
+    /// Admit at most two successive primary presses on the same source surface.
+    /// Focus loss, chords, or a changed scene invalidate the buffered input.
     pub fn observe(&mut self, event: &Event, frame: &VideoHeader, now: Instant) -> bool {
         if !self.matches(frame, now) {
             return false;
         }
+        if let Event::Button(p, Button::Left, true) = *event {
+            if self.first.up.is_none()
+                || self.second.is_some()
+                || p.press == self.first.down.press
+                || target(p, frame) != Some(self.target)
+            {
+                return false;
+            }
+            self.second = Some(Stroke::new(p));
+            return true;
+        }
+        let stroke = self.second.as_mut().unwrap_or(&mut self.first);
         match *event {
             Event::Focus(true) => true,
-            Event::Move(_) if self.up.is_some() => true,
+            Event::Move(_) if stroke.up.is_some() => true,
             Event::Move(p) | Event::Button(p, Button::Left, false)
-                if self.up.is_none()
-                    && p.press == self.down.press
+                if stroke.up.is_none()
+                    && p.press == stroke.down.press
                     && p.signed_in_frame(frame).is_some() =>
             {
                 if matches!(event, Event::Move(_)) {
-                    self.motion = Some(p);
+                    stroke.motion = Some(p);
                 } else {
-                    self.up = Some(p);
+                    stroke.up = Some(p);
                 }
                 true
             }
@@ -73,19 +128,12 @@ impl SelectionPress {
         if !self.matches(frame, now) {
             return None;
         }
-        let point = |p: SurfacePoint| SurfacePoint {
-            route: Some((frame.attachment, frame.mapping_id)),
-            ..p
-        };
+        let route = (frame.attachment, frame.mapping_id);
         Some(
-            [
-                Some(Event::Button(point(self.down), Button::Left, true)),
-                self.motion.map(|p| Event::Move(point(p))),
-                self.up
-                    .map(|p| Event::Button(point(p), Button::Left, false)),
-            ]
-            .into_iter()
-            .flatten(),
+            [Some(self.first), self.second]
+                .into_iter()
+                .flatten()
+                .flat_map(move |s| s.events(route)),
         )
     }
 }
@@ -94,6 +142,68 @@ impl SelectionPress {
 mod tests {
     use super::*;
     use crate::test_support::{header, surfaces};
+
+    #[test]
+    fn double_click_waits_for_selection_without_fabricating_a_release_or_extending_its_deadline() {
+        let mut painted = header(7, 11);
+        let mut popup = surfaces(&mut painted)[0].clone();
+        popup.window_id = 21;
+        popup.geometry.window = [50, 0, 80, 100];
+        popup.geometry.client = popup.geometry.window;
+        surfaces(&mut painted).insert(0, popup);
+        let now = Instant::now();
+        let later = now + Duration::from_millis(420);
+        let point = |press, x| SurfacePoint {
+            route: Some((painted.attachment, painted.mapping_id)),
+            point: Some([x, 25]),
+            signed: Some([x, 25]),
+            press,
+        };
+        let button = |p, down| Event::Button(p, Button::Left, down);
+        let first = point(10, 20);
+        let second = point(11, 21);
+        let started = || SelectionPress::start(first, &painted, now).unwrap();
+        let once = || {
+            let mut press = started();
+            assert!(press.observe(&button(first, false), &painted, now));
+            press
+        };
+        let twice = || {
+            let mut press = once();
+            assert!(press.observe(&button(second, true), &painted, later));
+            press
+        };
+        let events = |press: SelectionPress| {
+            press
+                .events(&painted, later)
+                .unwrap()
+                .map(|event| match event {
+                    Event::Button(p, Button::Left, down) => (p.press, down),
+                    _ => panic!("unexpected event"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(events(twice()), [(10, true), (10, false), (11, true)]);
+        let mut complete = twice();
+        assert!(complete.observe(&button(second, false), &painted, later));
+        assert_eq!(
+            events(complete),
+            [(10, true), (10, false), (11, true), (11, false)]
+        );
+        assert!(!started().observe(&button(second, true), &painted, now));
+        assert!(!once().observe(&button(first, true), &painted, later));
+        assert!(!once().observe(&button(point(11, 60), true), &painted, later));
+        assert!(!twice().observe(&button(first, false), &painted, later));
+        assert!(!twice().observe(&Event::Focus(false), &painted, later));
+        assert!(
+            twice()
+                .events(&painted, now + Duration::from_millis(500))
+                .is_none()
+        );
+        let mut another = painted.clone();
+        another.attachment += 1;
+        assert!(twice().events(&another, later).is_none());
+    }
 
     #[test]
     fn fresh_selection_preserves_one_real_press_across_frames_of_the_same_scene() {
