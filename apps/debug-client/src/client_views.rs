@@ -26,9 +26,7 @@ pub(super) struct Views {
     close_requests: std::collections::BTreeSet<u64>,
     focus_request: Option<u64>,
     native_selection: Option<u64>,
-    // A native foreground edge on the source, observed while this exact
-    // mapped viewer owned local focus. Consume once after draining the catalog.
-    foreground_from: Option<u64>,
+    follow: ForegroundFollow,
     pub routes: FrameRoutes,
     pub resume: crate::desktop_resume::DesktopResume,
     device: Arc<Device>,
@@ -48,7 +46,7 @@ impl Views {
             close_requests: Default::default(),
             focus_request: None,
             native_selection: None,
-            foreground_from: None,
+            follow: ForegroundFollow::default(),
             resume: Default::default(),
             routes: FrameRoutes::default(),
             device,
@@ -94,6 +92,29 @@ impl Client {
     pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
         let window = match event {
             ServerEvent::WindowChanged { window } | ServerEvent::WindowOpened { window } => window,
+#[derive(Default)]
+struct ForegroundFollow {
+    // The local selection has already received input authority in its source
+    // family. The host releases that authority when the source loses focus.
+    settled: Option<u64>,
+    changed: bool,
+}
+
+impl ForegroundFollow {
+    fn update(&mut self, local: Option<u64>, settled: bool) {
+        if self.settled != local {
+            *self = Self::default();
+        }
+        if settled {
+            self.settled = local;
+        }
+    }
+
+    fn observe(&mut self, local: Option<u64>) {
+        self.changed |= local.is_some() && self.settled == local;
+    }
+}
+
             _ => return,
         };
         let previous = self
@@ -101,32 +122,34 @@ impl Client {
             .windows
             .iter()
             .find(|w| w.window_id == window.window_id);
-        if previous.is_some_and(|w| w.foreground) != window.foreground
-            && self.can_follow_foreground()
-        {
-            self.views.foreground_from = self.view.attachment;
+        if previous.is_some_and(|w| w.foreground) != window.foreground {
+            let local = self.focused_mapping();
+            self.views.follow.observe(local);
         }
     }
 
-    fn can_follow_foreground(&self) -> bool {
-        self.core.remote_allowed()
-            && !self.core.is_desktop()
-            && !self.core.view_transition()
-            && !self.core.switching.busy()
-            && self.views.focus_request.is_none()
-            && self.views.native_selection.is_none()
-            && self.views.close_requests.is_empty()
-            && self.core.input.focused()
-            && self.core.input.synchronized()
-            && !self.core.input.arming()
-            && self.view.viewer.has_input_focus()
+    fn focused_mapping(&self) -> Option<u64> {
+        self.view.attachment.filter(|_| {
+            self.core.remote_allowed()
+                && !self.core.is_desktop()
+                && !self.core.view_transition()
+                && !self.core.switching.busy()
+                && self.views.focus_request.is_none()
+                && self.views.native_selection.is_none()
+                && self.views.close_requests.is_empty()
+                && self.core.input.focused()
+                && self.view.viewer.has_input_focus()
+        })
     }
 
     fn follow_foreground(&mut self) {
-        let Some(from) = self.views.foreground_from.take() else {
-            return;
-        };
-        if self.view.attachment != Some(from) || !self.can_follow_foreground() {
+        let local = self.focused_mapping();
+        let settled = local.is_some()
+            && self.core.input.synchronized()
+            && !self.core.input.arming()
+            && self.core.foreground();
+        self.views.follow.update(local, settled);
+        if !std::mem::take(&mut self.views.follow.changed) {
             return;
         }
         let Some(root) = crate::window_catalog::foreground_root(&self.core.windows) else {
@@ -288,6 +311,11 @@ impl Client {
                 return Ok(());
             }
             return self.native(event);
+            if matches!(event, viewer::Event::Focus(false)) {
+                // A user can leave and reenter the same HWND before the next
+                // catalog drain. The new focus must earn its own baseline.
+                self.views.follow = ForegroundFollow::default();
+            }
         }
         let Some((&id, view)) = self
             .views
@@ -451,5 +479,48 @@ impl ViewSlot {
             return self.selection_press.is_some();
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::ForegroundFollow;
+
+    #[test]
+    fn source_release_can_precede_or_follow_the_foreground_edge() {
+        for release_first in [false, true] {
+            let mut follow = ForegroundFollow::default();
+            follow.update(Some(4), true);
+            if release_first {
+                follow.update(Some(4), false);
+            }
+            follow.observe(Some(4));
+            follow.update(Some(4), false);
+            assert!(std::mem::take(&mut follow.changed));
+            assert!(!follow.changed);
+        }
+    }
+
+    #[test]
+    fn focus_loss_and_manual_selection_discard_the_old_edge() {
+        let mut follow = ForegroundFollow::default();
+        follow.observe(Some(4));
+        assert!(!follow.changed);
+        follow.update(Some(4), true);
+        follow.observe(Some(4));
+        follow.update(None, false);
+        follow.observe(None);
+        follow.update(Some(4), false);
+        follow.observe(Some(4));
+        assert!(!follow.changed);
+        follow.update(Some(4), true);
+        follow.observe(Some(4));
+        follow.update(Some(5), false);
+        assert!(!follow.changed);
+        follow.observe(Some(5));
+        assert!(!follow.changed);
+        follow.update(Some(5), true);
+        follow.observe(Some(4));
+        assert!(!follow.changed);
     }
 }
