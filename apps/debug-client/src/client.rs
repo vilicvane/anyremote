@@ -299,6 +299,7 @@ impl Client {
                     ) {
                         viewport_state::OpenStep::Restore => {
                             // Restore the minimized source without arming keyboard input.
+                            self.view.layout = None;
                             self.cancel_pointer_gesture();
                             if self.shown == current {
                                 self.core.release(Instant::now())?;
@@ -318,7 +319,18 @@ impl Client {
                         }
                         viewport_state::OpenStep::Configure => {
                             self.restoration = None;
-                            if self.view.configured {
+                            if let Some(layout) = self.view.layout.filter(|layout| {
+                                layout.matches(
+                                    target,
+                                    self.view.viewer.local_viewport(target.attachment),
+                                    &window,
+                                    self.view.video.header(),
+                                )
+                            }) {
+                                self.viewport.wait_for(layout.floor);
+                                self.reported_attachment = Some(target.attachment);
+                                self.resume_viewport()?;
+                            } else if self.view.configured {
                                 self.view.viewer.retry_viewport(target.attachment);
                             } else {
                                 self.view
@@ -741,6 +753,7 @@ impl Client {
             self.core.release(now)?;
         }
         let wire = self.core.control(id, command, now)?;
+        self.view.layout = None;
         self.viewport.sent(viewport_state::Pending {
             wire,
             target,
@@ -772,10 +785,11 @@ impl Client {
         } = event
             && *attachment == request.target.attachment
         {
-            self.viewport.wait_for(viewport_state::FrameFloor {
+            let floor = viewport_state::FrameFloor {
                 target: request.target,
                 mapping: *min_mapping_id,
-            });
+            };
+            self.viewport.wait_for(floor);
             // Adjusted and Preserved return pixels at the source monitor's
             // scale. Keep the local viewport and map input through its crop.
             if follow.is_none()
@@ -785,6 +799,15 @@ impl Client {
                 self.view
                     .viewer
                     .accept_native_size(*attachment, request.viewport, *size)?;
+            }
+            if self.observer.is_some() && follow.is_none() {
+                self.view.layout = Some(viewport_state::ConfirmedLayout {
+                    floor,
+                    local: request.viewport,
+                    source_size: *size,
+                    window_dpi: *window_dpi,
+                    monitor_dpi: *monitor_dpi,
+                });
             }
             if self.observer.is_some() {
                 let _ = writeln!(
@@ -1996,6 +2019,7 @@ fn run_viewer(
             viewer,
             frames,
             attachment: None,
+            layout: None,
             configured: false,
             background_once: false,
         },

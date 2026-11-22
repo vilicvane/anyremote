@@ -926,6 +926,24 @@ impl Viewer {
         result
     }
 
+    /// Sample the live HWND on reselect. Windows can move or scale it while
+    /// another mapped window owns the session input.
+    pub fn local_viewport(&self, attachment: u64) -> Option<LocalViewport> {
+        self.state
+            .mapped_view
+            .get()
+            .filter(|v| v.attachment == attachment)?;
+        // SAFETY: the current viewer owns this PMv2 window on its GUI thread.
+        let dpi = unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                return None;
+            }
+            GetDpiForWindow(self.hwnd)
+        };
+        let size = client_extent(self.hwnd).ok()?;
+        (dpi != 0 && !size.contains(&0)).then_some(LocalViewport { size, dpi })
+    }
+
     /// Reopening a failed mapping retries its current viewport at the same
     /// screen location. Ordinary refocus leaves the source untouched.
     pub fn retry_viewport(&self, attachment: u64) {

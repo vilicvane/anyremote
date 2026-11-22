@@ -12,6 +12,7 @@ pub(super) struct ViewSlot {
     // Drop GPU presenters before destroying their HWND.
     pub viewer: Viewer,
     pub attachment: Option<u64>,
+    pub layout: Option<viewport_state::ConfirmedLayout>,
     pub configured: bool,
     pub background_once: bool,
 }
@@ -76,6 +77,7 @@ impl Views {
             frames,
             viewer,
             attachment: Some(attachment.id),
+            layout: None,
             configured,
             background_once: false,
         })

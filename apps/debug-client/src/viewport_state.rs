@@ -67,6 +67,46 @@ impl FrameFloor {
     }
 }
 
+/// A retained HWND can reuse a host layout on selection. Keyboard authority
+/// is acquired separately, after checking the frame actually on that surface.
+#[derive(Clone, Copy)]
+pub(crate) struct ConfirmedLayout {
+    pub floor: FrameFloor,
+    pub local: LocalViewport,
+    pub source_size: [u32; 2],
+    pub window_dpi: u32,
+    pub monitor_dpi: u32,
+}
+
+impl ConfirmedLayout {
+    pub fn matches(
+        &self,
+        target: Target,
+        local: Option<LocalViewport>,
+        window: &WindowInfo,
+        frame: Option<&VideoHeader>,
+    ) -> bool {
+        let Some(frame) = frame else { return false };
+        let Some((_, geometry, _)) = frame.mapping.window() else {
+            return false;
+        };
+        let [l, t, r, b] = window.geometry.client;
+        self.floor.target == target
+            && self.floor.admits(frame)
+            && window.window_id == target.root
+            && window.visible
+            && !window.minimized
+            && local == Some(self.local)
+            && window.dpi == self.window_dpi
+            && window.monitor_dpi == self.monitor_dpi
+            && r > l
+            && b > t
+            && [r.abs_diff(l), b.abs_diff(t)] == self.source_size
+            && geometry.layout_revision == window.geometry.layout_revision
+            && geometry.client == window.geometry.client
+    }
+}
+
 /// Control and video arrive on separate streams. Keep at most the latest
 /// decoded picture while the host's capture barrier is still unknown.
 pub(crate) enum Presentation {
@@ -183,6 +223,68 @@ impl ViewportState {
 mod tests {
     use super::*;
     use crate::test_support::header;
+
+    #[test]
+    fn reselect_reuses_only_the_presented_layout_of_the_same_live_window() {
+        let target = Target {
+            attachment: 10,
+            root: 20,
+        };
+        let local = LocalViewport {
+            size: [150, 150],
+            dpi: 144,
+        };
+        // A shared remote display may retain 96 DPI for a 144 DPI client.
+        let layout = ConfirmedLayout {
+            floor: FrameFloor { target, mapping: 8 },
+            local,
+            source_size: [100, 100],
+            window_dpi: 96,
+            monitor_dpi: 96,
+        };
+        let mut window = crate::test_support::window(false, 1);
+        let frame = header(9, 1);
+        let fits = |target, local, window: &WindowInfo, frame| {
+            layout.matches(target, local, window, frame)
+        };
+        assert!(fits(target, Some(local), &window, Some(&frame)));
+        assert!(!fits(
+            Target {
+                attachment: 11,
+                ..target
+            },
+            Some(local),
+            &window,
+            Some(&frame)
+        ));
+        assert!(!fits(
+            target,
+            Some(LocalViewport { dpi: 192, ..local }),
+            &window,
+            Some(&frame)
+        ));
+        assert!(!fits(
+            target,
+            Some(LocalViewport {
+                size: [160, 160],
+                ..local
+            }),
+            &window,
+            Some(&frame)
+        ));
+        assert!(!fits(target, None, &window, Some(&frame)));
+        assert!(!fits(target, Some(local), &window, None));
+        let stale = header(7, 1);
+        assert!(!fits(target, Some(local), &window, Some(&stale)));
+        window.monitor_dpi = 120;
+        assert!(!fits(target, Some(local), &window, Some(&frame)));
+        window.monitor_dpi = 96;
+        window.geometry.layout_revision += 1;
+        assert!(!fits(target, Some(local), &window, Some(&frame)));
+        window.geometry.layout_revision -= 1;
+        window.minimized = true;
+        assert!(!fits(target, Some(local), &window, Some(&frame)));
+    }
 
     #[test]
     fn mapped_pixels_wait_for_native_ack_even_when_only_dpi_changes() {
