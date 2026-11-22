@@ -142,6 +142,8 @@ v4 按每次命中协商此行为。独立、已激活的根窗口直接返回 `
 
 UI2 的 Carbon `784d7d9` 与 VIEW2 的 Host `a872a97` 已完成后台标题栏首击验收。点击前，A 在两端均为前台，B 是普通窗口。点击一次 B 的最大化按钮后，B 在两端均成为前台并最大化，客户区均为 1920×1009。A 在两端各自保留原位置和 518×290 客户区。窗口状态回读在 `artifacts/desktop-mode-20261122/parked-native-max-ac14-0c47.json`。同名 Host 日志记录了对 B 的激活尝试，客户端日志记录了新画面的呈现。此次双机日志没有逐项记录本次选择请求 ID 和输入法清理事件；正常收尾与失败时的请求归属另由 Host 回归覆盖。
 
+同一 Carbon 连接旧 Host `e98f418` 时，旧窗口的文本租约仍在清理，Host 明确拒绝了这次选择。本地 B 短暂最大化，点击后 46 毫秒已恢复普通状态。源 B 始终是普通窗口，源前台仍是 A。新 Host `a872a97` 成功切换时，两个应用保留各自的任务栏 AppUserModelID。同一 Host 配 Carbon `61491bb` 的双窗口对照中，分别从本地和源端最小化 A，B 的 HWND、布局和任务栏分组均保持原样。两次恢复 A 后，输入的字符都只进入 A。[拒绝后回滚](../artifacts/desktop-mode-20261122/parked-native-max-3742-0c47-rejected-rollback.json) · [双窗口隔离](../artifacts/desktop-mode-20261122/show-mode-peer-ac14-b6ab.json)
+
 客户端向每个选中的 attachment 发送 `SetWindowViewport`。普通桌面保留源显示配置，Host 换算客户区并在新的捕获上返回 `Preserved` 和 `min_mapping_id`。协调器授予专用 IDD 时，Host 按源设备和显示器容器 ID 分配显示路径。同一输出上已有映射时，Host 为另一个窗口选择空闲路径，必要时增加一条，最多四条。切换选中窗口会保留后台窗口的路径及缩放。分离时先恢复各自的缩放、窗口位置和尺寸，再收回新增的空闲输出。外部窗口已占用的输出会保留。增减输出会触发 Windows 切换桌面布局，其他窗口可能恢复成之前使用该布局时的尺寸。固定两条路径的对照见[窗口尺寸与显示拓扑实测](windows-session.md#app-视图与源显示器-dpi)。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
 
 VIEW2 与 UI2 的配套开发包已实际切换 235×400 竖窗和 640×254 横窗，两者各自收到新的映射下限。分别向两个客户端窗口键入 7 和 9，源端对应的编辑框各自收到一个字符。关闭竖窗映射后，横窗继续接收输入，源窗口与文字均保留。本机原始记录在 `artifacts/desktop-mode-20261122/` 的 `new-multi-{select,pixel}.json`、`pair-input.jsonl` 和 `pair-after-close.json`。
