@@ -208,6 +208,7 @@ dependencies = [
  "anyremote-text",
  "anyremote-windows-capture",
  "anyremote-windows-control",
+ "anyremote-windows-exchange",
  "anyremote-windows-graphics",
  "anyremote-windows-session",
  "anyremote-windows-text",

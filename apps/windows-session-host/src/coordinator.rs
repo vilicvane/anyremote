@@ -51,7 +51,7 @@ impl Args {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid flag"))?;
             ensure!(flag.starts_with("--"), "unexpected argument");
-            let value = if matches!(flag.as_str(), "--software" | "--desktop") {
+            let value = if matches!(flag.as_str(), "--software" | "--desktop" | "--allow-clipboard-exchange") {
                 "true".into()
             } else {
                 all.next().context("flag requires a value")?
@@ -314,6 +314,7 @@ fn start(mut args: Args) -> Result<()> {
     let _: std::net::SocketAddr = listen.parse()?;
     let software = args.0.remove("--software").is_some();
     let desktop = args.0.remove("--desktop").is_some();
+    let clipboard_exchange = args.0.remove("--allow-clipboard-exchange").is_some();
     let input_backend = match args.0.remove("--input-broker") {
         Some(path) => {
             ensure!(desktop, "--input-broker requires --desktop");
@@ -488,6 +489,9 @@ fn start(mut args: Args) -> Result<()> {
         }
         if desktop {
             launch.args.push("--desktop".into());
+        }
+        if clipboard_exchange {
+            launch.args.push("--allow-clipboard-exchange".into());
         }
         if let Some(path) = text_service {
             // TIP registration names this exact installed path; never copy or install it here.

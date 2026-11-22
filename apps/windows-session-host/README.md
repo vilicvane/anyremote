@@ -5,6 +5,9 @@ logon lifetime to the separate interactive host. It never accepts network contro
 requests or a network resume operation. The provider and display-driver installers
 are separate explicit operations; the coordinator does not restart TermService.
 
+Pass `start --allow-clipboard-exchange` to grant the selected remote attachment
+explicit clipboard and file exchange for this run. See [Windows exchange](../windows-exchange/README.md).
+
 `list` prints current native identities and WTS facts locally. `start` selects the
 explicit session ID, verifies its account SID and original logon/lock state, and
 retains that full identity throughout the run. The initial state must be Active

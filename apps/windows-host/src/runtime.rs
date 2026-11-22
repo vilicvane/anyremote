@@ -40,8 +40,10 @@ const WAKE: u32 = WM_APP + 41;
 mod app_integration;
 mod cleanup;
 mod desktop_integration;
+mod exchange;
 mod high_input;
 mod hit_test;
+pub(crate) use exchange::Permit as ExchangePermit;
 #[cfg(test)]
 mod recovery_tests;
 mod session_integration;
@@ -56,6 +58,20 @@ pub(crate) enum Outbound {
     Input(ServerEvent),
 }
 pub(crate) enum Message {
+    CheckExchange {
+        connection: u64,
+        request: anyremote_session::exchange::Request,
+        reply: oneshot::Sender<bool>,
+    },
+    BeginExchange {
+        connection: u64,
+        request: anyremote_session::exchange::Request,
+        reply: oneshot::Sender<Option<ExchangePermit>>,
+    },
+    EndExchange {
+        connection: u64,
+        request: anyremote_session::exchange::Request,
+    },
     Listening,
     Connect {
         peer: String,
@@ -110,6 +126,7 @@ pub(crate) struct Settings {
     pub(crate) fixture: bool,
     pub(crate) software: bool,
     pub(crate) desktop: bool,
+    pub(crate) clipboard_exchange: bool,
     pub(crate) text_service: Option<std::path::PathBuf>,
     pub(crate) launchers: Option<std::path::PathBuf>,
     pub(crate) session_control: Option<std::path::PathBuf>,
@@ -172,6 +189,7 @@ struct Runtime {
     authority: Authority,
     displays: DisplayTracker,
     desktop_authorized: bool,
+    clipboard_exchange: exchange::Exchanges,
     display_targets: Vec<TrackedDisplay>,
     announced_displays: Vec<DisplayInfo>,
     display_fault: Option<Failure>,
@@ -186,6 +204,7 @@ struct Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        self.clipboard_exchange.cancel();
         if self.diagnostics {
             native::trace("runtime_drop_begin", None);
         }
@@ -301,6 +320,7 @@ pub(crate) fn run(
             authority,
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
+            clipboard_exchange: exchange::Exchanges::new(settings.clipboard_exchange),
             display_targets: Vec::new(),
             announced_displays: Vec::new(),
             display_fault: None,
@@ -529,6 +549,24 @@ impl Runtime {
 
     fn message(&mut self, message: Message) {
         match message {
+            Message::CheckExchange {
+                connection,
+                request,
+                reply,
+            } => {
+                let _ = reply.send(self.exchange_current(connection, request));
+            }
+            Message::BeginExchange {
+                connection,
+                request,
+                reply,
+            } => {
+                self.begin_exchange(connection, request, reply);
+            }
+            Message::EndExchange {
+                connection,
+                request,
+            } => self.clipboard_exchange.finish(connection, request),
             Message::Connect {
                 peer,
                 events,
@@ -551,6 +589,7 @@ impl Runtime {
                             version: anyremote_session::PROTOCOL_VERSION,
                             session_id: self.state.session_id(),
                             connection_id: connection,
+                            clipboard_exchange: self.clipboard_exchange.enabled,
                         },
                     );
                     if let Some(error) = &self.worker_error {
@@ -604,6 +643,7 @@ impl Runtime {
             }
             Message::Stop | Message::Listening => {}
         }
+        self.reconcile_exchange();
     }
 
     fn info(&self, target: &TrackedWindow, snapshot: &WindowSnapshot) -> Result<WindowInfo> {
@@ -979,6 +1019,7 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
+        self.clipboard_exchange.retire(connection, attachment);
         ensure!(
             self.active.as_ref().is_some_and(
                 |a| a.identity.id == attachment && a.identity.connection_id == connection

@@ -170,7 +170,33 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     };
+    let exchanges = async {
+        use anyremote_session::exchange::{Stream, Status};
+        loop {
+            let mut stream=Stream::accept(&connection).await?;
+            let Ok(Ok(request))=tokio::time::timeout(Duration::from_secs(5),stream.request()).await else {continue;};
+            let (reply, result)=oneshot::channel();
+            bridge.send(Message::BeginExchange{connection:id,request,reply}).await?;
+            let Some(permit)=result.await? else {
+                if write_message(&mut stream.send,&Status::Refused).await.is_ok() && stream.send.finish().is_ok() {
+                    stream.complete();
+                }
+                continue;
+            };
+            let verify=async || -> Result<()> {
+                let (reply,result)=oneshot::channel();
+                bridge.send(Message::CheckExchange{connection:id,request,reply}).await?;
+                anyhow::ensure!(result.await?, "attachment no longer permits clipboard exchange");
+                Ok(())
+            };
+            let _=anyremote_windows_exchange::server(stream,request.direction,permit.native,permit.scope,verify).await;
+            bridge.send(Message::EndExchange{connection:id,request}).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(),anyhow::Error>(())
+    };
     let outcome = tokio::select! {
+        result=exchanges=>result,
         result=control_reader=>result,
         result=input_reader=>result,
         result=route=>result,

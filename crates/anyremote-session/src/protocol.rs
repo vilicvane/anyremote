@@ -659,6 +659,7 @@ pub enum ServerEvent {
         version: u32,
         session_id: u64,
         connection_id: u64,
+        clipboard_exchange: bool,
         app_audio: bool,
         microphone: bool,
     },

@@ -3,6 +3,8 @@
 This is the first Windows host application over authenticated QUIC sessions.
 It is a workspace application (`publish = false`), separate from the desktop
 product frontend. It uses the formal control, capture, graphics and video crates.
+Pass `--allow-clipboard-exchange` to grant the selected attachment explicit
+text and ordinary-file exchange for this run. See [Windows exchange](../windows-exchange/README.md).
 
 The ordinary-desktop APP ↔ selected-monitor switching and OLE cancellation
 checkpoint passed 84 VM checks on one frozen host/client build on 2026-10-29.

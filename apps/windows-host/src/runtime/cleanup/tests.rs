@@ -280,6 +280,7 @@ fn broker_runtime_with_supervisor(
         activation: None,
         viewport: Default::default(),
         hit_tests: hit_test::Worker::new(0).unwrap(),
+        clipboard_exchange: super::super::exchange::Exchanges::new(false),
         observation_recovery: None,
         catalog_fault: None,
         text: TextHost::new(None),

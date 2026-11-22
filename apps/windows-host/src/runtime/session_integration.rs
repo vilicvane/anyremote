@@ -107,6 +107,7 @@ impl Runtime {
     }
 
     fn retire_session(&mut self) {
+        self.clipboard_exchange.cancel();
         // Retire before dispatching another network request. A queued reset or
         // activation can never restore this generation's local authority.
         self.activation = None;

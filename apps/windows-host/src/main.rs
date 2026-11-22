@@ -136,6 +136,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         fixture: false,
         software: false,
         desktop: false,
+        clipboard_exchange: false,
         text_service: None,
         launchers: None,
         session_control: None,
@@ -166,6 +167,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
             "--desktop" => settings.desktop = true,
+            "--allow-clipboard-exchange" => settings.clipboard_exchange = true,
             "--input-broker" => {
                 ensure!(
                     input_broker.is_none(),
@@ -214,7 +216,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop [--input-broker INSTALLED_EXE]] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }

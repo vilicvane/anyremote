@@ -102,6 +102,32 @@ fn request(runtime: &mut Runtime, connection: u64, attachment: u64, id: u64) {
     });
 }
 
+#[test]
+fn exchange_requires_a_live_selected_binding_and_source_opt_in_even_without_input_focus() {
+    let source=OwnedWindow::new(false);
+    let (mut host,_events,connection,attachment,_)=window_runtime(&source);
+    let exchange=anyremote_session::exchange::Request{attachment,operation:1,direction:anyremote_session::exchange::Direction::Push};
+    let begin=|host:&mut Runtime, connection, request|{
+        let (reply,mut result)=oneshot::channel();
+        host.message(Message::BeginExchange{connection,request,reply});
+        result.try_recv().unwrap()
+    };
+    assert!(begin(&mut host,connection,exchange).is_none());
+    host.clipboard_exchange.enabled=true;
+    assert!(begin(&mut host,connection+1,exchange).is_none());
+    assert!(begin(&mut host,connection,anyremote_session::exchange::Request{attachment:attachment+1,..exchange}).is_none());
+    assert_eq!(host.state.snapshot().lease, LeaseState::Available);
+    let permit=begin(&mut host,connection,exchange).expect("an explicitly authorized view can transfer while unfocused");
+    assert!(begin(&mut host,connection,exchange).is_none());
+    assert!(host.exchange_current(connection,exchange));
+    let selected=host.active.take();
+    host.reconcile_exchange();
+    assert!(!host.exchange_current(connection,exchange));
+    host.active=selected;
+    assert!(!host.exchange_current(connection,exchange));
+    drop(permit);
+}
+
 fn drain(receiver: &mut mpsc::Receiver<Outbound>) -> Vec<ServerEvent> {
     std::iter::from_fn(|| receiver.try_recv().ok())
         .map(|outbound| match outbound {

@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 windows-core.workspace = true
 anyremote-session = { path = "../../crates/anyremote-session" }
+anyremote-windows-exchange = { path = "../windows-exchange" }
 anyremote-input = { path = "../../crates/anyremote-input" }
 anyremote-text = { path = "../../crates/anyremote-text" }
 anyremote-windows-text = { path = "../../crates/anyremote-windows-text" }
