@@ -107,6 +107,10 @@ fn service_modal(hwnd: HWND) {
     }
     let wait = MODAL_SERVICE.with_borrow(|service| service.as_ref().and_then(|s| s()));
     SERVICING_MODAL.set(false);
+    // A disconnect can destroy the active viewer inside the session pump.
+    if MODAL_WINDOW.get() != hwnd {
+        return;
+    }
     // SAFETY: timer and posted messages belong to the current live native
     // move loop; no application data or external handles cross this boundary.
     unsafe {
@@ -574,6 +578,11 @@ unsafe extern "system" fn window_proc(
                 }
             }
             return LRESULT(0);
+        }
+        WM_NCDESTROY if MODAL_WINDOW.get() == hwnd => {
+            // User32 can destroy a window inside SC_MOVE or SC_SIZE without
+            // first delivering the matching exit message.
+            MODAL_WINDOW.set(HWND::default());
         }
         WM_SETFOCUS if current().mapped_only.get() => {
             // SAFETY: the video child is the mapped window's sole content.

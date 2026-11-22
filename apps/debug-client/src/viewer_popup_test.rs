@@ -40,6 +40,8 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
         restored_window_placement();
         restore_after_monitor_removal();
         native_window_mode_changes();
+        retire_during_native_gesture();
+        cancel_native_resize_after_dpi_change();
         exercise();
         return;
     }
@@ -77,6 +79,114 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
     unsafe { CloseDesktop(HDESK(private as *mut _)).unwrap() };
     assert_eq!(waited, WAIT_OBJECT_0, "private desktop child timed out");
     assert!(status.success(), "private desktop child failed ({status})");
+}
+
+fn retire_during_native_gesture() {
+    for command in [SC_MOVE, SC_SIZE | WMSZ_BOTTOMRIGHT] {
+        let viewer = Viewer::new(true, true).unwrap();
+        let h = viewer.hwnd;
+        let mut source = test_support::window(true, 1);
+        // SAFETY: the owned HWND and the entire gesture run on a private desktop.
+        unsafe {
+            source.monitor_dpi = GetDpiForWindow(h);
+            viewer.configure_mapping(90, &source).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        let slot = Rc::new(RefCell::new(Some(viewer)));
+        let retired = slot.clone();
+        let calls = Rc::new(Cell::new(0));
+        let count = calls.clone();
+        let _service = ModalService::install(move || {
+            count.set(count.get() + 1);
+            if count.get() == 1 {
+                return Some(0);
+            }
+            // The ordinary disconnect pump drops the whole departing ViewSlot.
+            drop(retired.borrow_mut().take());
+            Some(u32::MAX)
+        });
+        // SAFETY: this directly starts User32's normal nested loop on the
+        // private viewer. No physical input or system foreground is changed.
+        unsafe {
+            SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(command as usize)), None);
+        }
+        assert!(calls.get() >= 2, "native loop did not service retirement");
+        assert!(slot.borrow().is_none());
+        assert!(
+            MODAL_WINDOW.get().0.is_null(),
+            "retired modal HWND still receives wakes"
+        );
+        let next = Viewer::new(true, true).unwrap();
+        let completed = calls.get();
+        // SAFETY: this wake belongs to a replacement HWND outside any native loop.
+        unsafe { SendMessageW(next.hwnd, WAKE, None, None) };
+        assert_eq!(calls.get(), completed);
+    }
+}
+
+fn cancel_native_resize_after_dpi_change() {
+    let viewer = Viewer::new(true, true).unwrap();
+    let h = viewer.hwnd;
+    let mut source = test_support::window(true, 1);
+    // SAFETY: the window and all messages belong to the private test desktop.
+    unsafe {
+        source.monitor_dpi = GetDpiForWindow(h);
+        viewer.configure_mapping(91, &source).unwrap();
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    let _ = drain_routed();
+    let initial = source.monitor_dpi;
+    let next = if initial == 144 { 192 } else { 144 };
+    let _service = ModalService::install(move || {
+        // SAFETY: the simulated monitor transition carries a live suggested
+        // rectangle. Escape is posted only to this test's system resize loop.
+        unsafe {
+            let mut rect = RECT::default();
+            GetWindowRect(h, &mut rect).unwrap();
+            rect.right += 20;
+            SendMessageW(
+                h,
+                WM_DPICHANGED,
+                Some(WPARAM(((next << 16) | next) as usize)),
+                Some(LPARAM(&rect as *const RECT as isize)),
+            );
+            PostMessageW(
+                Some(h),
+                WM_KEYDOWN,
+                WPARAM(usize::from(VK_ESCAPE.0)),
+                LPARAM(0),
+            )
+            .unwrap();
+        }
+        Some(u32::MAX)
+    });
+    // SAFETY: start a normal User32 sizing loop on the private viewer.
+    unsafe {
+        SendMessageW(
+            h,
+            WM_SYSCOMMAND,
+            Some(WPARAM((SC_SIZE | WMSZ_BOTTOMRIGHT) as usize)),
+            None,
+        );
+    }
+    assert!(MODAL_WINDOW.get().0.is_null());
+    let sizes: Vec<_> = drain_routed()
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            Event::Viewport {
+                attachment: 91,
+                current,
+            } => Some(current),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [LocalViewport {
+            size: client_extent(h).unwrap(),
+            dpi: next
+        }]
+    );
 }
 
 fn restored_window_placement() {
