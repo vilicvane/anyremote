@@ -201,6 +201,7 @@ fn window(foreground: bool) -> WindowInfo {
         enabled: true,
         minimized: false,
         foreground,
+        frame: None,
     }
 }
 

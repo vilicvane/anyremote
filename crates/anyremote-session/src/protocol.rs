@@ -88,6 +88,20 @@ pub struct WindowInfo {
     pub enabled: bool,
     pub minimized: bool,
     pub foreground: bool,
+    /// Observed native frame capabilities. Absence means unknown, not false.
+    /// This is presentation metadata, never authority to operate the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<WindowFrame>,
+}
+
+/// Native frame capabilities observed for this source window.
+/// Custom application chrome may provide additional controls independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub system_caption: bool,
+    pub can_minimize: bool,
+    pub can_maximize: bool,
+    pub can_resize: bool,
 }
 
 /// Confirmed native relationship; `Owned` does not imply modal behavior.
