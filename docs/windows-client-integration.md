@@ -216,4 +216,6 @@ Close 可以在输入已失效时清理精确的旧 generation；未知 Apply �
 
 Windows 产品客户端已在 VIEW2 与 UI2 之间验证 APP→桌面→同一 APP、微软拼音的组词／提交／取消，以及关闭本地映射后源窗口和文本保留。专用测试登录主动切换普通输入桌面时，客户端退休四个映射，回到 Default 后恢复四个新映射，各自显示对应源窗口的文字并保持用户原前台。原始记录为 `artifacts/desktop-mode-20261122/v4-secure-frames.json`。普通与 High 协调模式另有归还与停止清理专项验收。异常断连、启动取消与本机归还仍需同一部署快照的组合验收。
 
+在 VIEW2 的普通用户登录触发真实 UAC 后，系统启动 consent.exe，普通权限 Host 报告活动桌面未知。UI2 的四个本地映射全部收起。Windows 约 123 秒后返回 ERROR_CANCELLED，目标程序未启动。回到 Default 后四个映射重新建立，四个源进程、根窗口和编辑框 HWND 均保留，UI2 原有前台未变。记录见 `artifacts/desktop-mode-20261122/v4-actual-consent-proof.json`。
+
 完整桌面文本／IME、高权限 APP 组词、系统 Passkey 转发及 UAC 画面的接入条件见[附加通道说明](windows-client-channels.md)。
