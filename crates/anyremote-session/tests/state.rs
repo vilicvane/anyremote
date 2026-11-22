@@ -69,6 +69,7 @@ fn detached_cleanup_survives_disconnect_and_cannot_release_new_owner() -> anyhow
     );
     assert!(session.claim_control(second, other.id).is_err());
     session.confirm_released(view.id)?;
+    session.select(second, other.id)?;
     session.claim_control(second, other.id)?;
     assert!(session.confirm_released(view.id).is_err());
     session.require_control(second, other.id)?;
@@ -99,8 +100,50 @@ fn switching_views_requires_release_confirmation() -> anyhow::Result<()> {
     assert!(session.require_control(connection, a.id).is_err());
     assert!(session.claim_control(connection, b.id).is_err());
     session.confirm_released(a.id)?;
+    session.select(connection, b.id)?;
     session.claim_control(connection, b.id)?;
     assert_eq!(session.snapshot().attachments.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn selection_cannot_steal_another_connection_or_implicitly_follow_detach() -> anyhow::Result<()> {
+    use anyremote_session::ViewTarget;
+    let mut session = SessionState::new(1)?;
+    let first = session.connect("A".into())?;
+    let second = session.connect("B".into())?;
+    let a = session.attach(
+        first,
+        ViewTarget::Window {
+            app_id: 1,
+            window_id: 1,
+        },
+    )?;
+    let b = session.attach(
+        second,
+        ViewTarget::Window {
+            app_id: 2,
+            window_id: 2,
+        },
+    )?;
+    assert_eq!(session.snapshot().selected_attachment, Some(a.id));
+    assert!(session.select(second, b.id).is_err());
+    assert!(session.claim_control(second, b.id).is_err());
+    session.detach(first, a.id)?;
+    assert_eq!(session.snapshot().selected_attachment, None);
+    let c = session.attach(
+        first,
+        ViewTarget::Window {
+            app_id: 3,
+            window_id: 3,
+        },
+    )?;
+    assert_eq!(session.snapshot().selected_attachment, None);
+    session.select(second, b.id)?;
+    assert!(session.select(first, c.id).is_err());
+    session.disconnect(second);
+    assert_eq!(session.snapshot().selected_attachment, None);
+    session.select(first, c.id)?;
     Ok(())
 }
 

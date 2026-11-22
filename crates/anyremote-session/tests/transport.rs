@@ -133,6 +133,67 @@ async fn authenticated_channels_and_media_are_independent() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() -> anyhow::Result<()>
+{
+    use anyremote_session::{
+        MediaPacket,
+        audio::{PcmFrame, PcmHeader},
+    };
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+    let mut incomplete = host.connection.open_uni().await?;
+    incomplete.write_all(b"ARV1").await?;
+    let mut receiver = client.media_receiver();
+    let audio = PcmFrame {
+        header: PcmHeader {
+            attachment: 2,
+            generation: 3,
+            sequence: 1,
+            frames: 1,
+            device_position: 10,
+            qpc_100ns: 500,
+            timestamp_valid: true,
+            discontinuity: true,
+            silent: false,
+        },
+        pcm: vec![1, 0, 7, 0],
+    };
+    let mut video = frame();
+    video.header.attachment = 7;
+    let speaker = host.audio_sender();
+    let mut pictures = host.media_sender();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let collect = async {
+        let mut samples = None;
+        let mut picture = None;
+        for _ in 0..2 {
+            match receiver.recv_packet().await? {
+                MediaPacket::Audio(packet) => samples = Some(packet),
+                MediaPacket::Video(frame) => picture = Some(frame),
+            }
+        }
+        assert_eq!(samples.as_ref(), Some(&audio));
+        assert_eq!(picture.as_ref(), Some(&video));
+        Ok::<_, anyhow::Error>(())
+    };
+    let (a, v, received) = tokio::join!(
+        speaker.send(&audio, deadline),
+        pictures.send(&video, deadline),
+        tokio::time::timeout_at(deadline.into(), collect)
+    );
+    a?;
+    v?;
+    received??;
+    drop(receiver);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), incomplete.stopped())
+            .await??
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unrelated_authority_and_wrong_client_certificate_are_rejected() -> anyhow::Result<()> {
     let trusted = Credentials::new()?;
     let other = Credentials::new()?;

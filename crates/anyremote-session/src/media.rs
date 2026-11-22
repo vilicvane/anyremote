@@ -12,7 +12,7 @@ pub const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Bounded number of native surfaces represented by one composed picture.
 pub const MAX_SURFACES: usize = 16;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAGIC: [u8; 4] = *b"ARV1";
+pub(crate) const MAGIC: [u8; 4] = *b"ARV1";
 
 /// One captured surface in the composed picture's top-to-bottom input order.
 /// Window/client rectangles retain their native physical screen geometry;
@@ -365,6 +365,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VideoFra
     let mut magic = [0; 4];
     reader.read_exact(&mut magic).await?;
     ensure!(magic == MAGIC, "invalid video framing version");
+    read_payload(reader).await
+}
+
+pub(crate) async fn read_payload<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VideoFrame> {
     let header_len = reader.read_u32().await? as usize;
     let h264_len = reader.read_u32().await? as usize;
     let raw_len = reader.read_u32().await? as usize;

@@ -4,18 +4,15 @@
 //! consumed JSON frame cannot be resumed with a fresh call. Each media frame
 //! uses a disposable stream; cancellation resets/stops only that stream.
 
+mod media_io;
 mod tls;
+pub use media_io::{AudioSender, MediaPacket, MediaReceiver, MediaSender};
 pub use tls::{Identity, generate_identity_pair};
 
-use crate::media::{VideoFrame, read_frame, write_frame};
 use anyhow::{Context, Result, ensure};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Semaphore,
@@ -31,7 +28,7 @@ fn transport_config() -> Arc<TransportConfig> {
         // Control and input remain open. One disposable lower-priority
         // bidirectional stream per explicit clipboard/file operation.
         .max_concurrent_bidi_streams(3u32.into())
-        .max_concurrent_uni_streams(2u32.into())
+        .max_concurrent_uni_streams(8u32.into())
         .send_window(16 * 1024 * 1024)
         .stream_receive_window((8u32 * 1024 * 1024).into())
         .receive_window((16u32 * 1024 * 1024).into())
@@ -88,7 +85,8 @@ impl Server {
                 control: channels[0].take().expect("validated control"),
                 input: channels[1].take().expect("validated input"),
                 peer_id,
-                media_credit: Arc::new(Semaphore::new(1)),
+                media_credit: Arc::new(Semaphore::new(4)),
+                audio_credit: Arc::new(Semaphore::new(4)),
                 _endpoint: self.endpoint.clone(),
             })
         })
@@ -107,6 +105,7 @@ pub struct Link {
     pub input: Channel,
     pub peer_id: String,
     media_credit: Arc<Semaphore>,
+    audio_credit: Arc<Semaphore>,
     _endpoint: Endpoint,
 }
 impl Link {
@@ -117,8 +116,12 @@ impl Link {
         }
     }
     pub fn media_receiver(&self) -> MediaReceiver {
-        MediaReceiver {
+        MediaReceiver::new(self.connection.clone())
+    }
+    pub fn audio_sender(&self) -> AudioSender {
+        AudioSender {
             connection: self.connection.clone(),
+            credit: self.audio_credit.clone(),
         }
     }
 }
@@ -149,7 +152,8 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
             control,
             input: Channel { send, recv },
             peer_id,
-            media_credit: Arc::new(Semaphore::new(1)),
+            media_credit: Arc::new(Semaphore::new(4)),
+            audio_credit: Arc::new(Semaphore::new(4)),
             _endpoint: endpoint,
         })
     })
@@ -208,87 +212,4 @@ pub async fn read_message_with_timeout<R: AsyncRead + Unpin, T: DeserializeOwned
     })
     .await
     .context("session message receive deadline expired")?
-}
-
-/// One outstanding media stream per Link, including all senders created from it.
-pub struct MediaSender {
-    connection: Connection,
-    credit: Arc<Semaphore>,
-}
-impl MediaSender {
-    /// Waits for transport acknowledgement, not decoder presentation. Receive
-    /// windows bound unread bytes; the client must bound decoded queues and
-    /// request IDR after loss. An error requires discarding dependent P pictures.
-    pub async fn send(&mut self, frame: &VideoFrame, deadline: Instant) -> Result<()> {
-        tokio::time::timeout_at(deadline.into(), async {
-            let _credit = self.credit.acquire().await?;
-            let stream = self.connection.open_uni().await?;
-            let mut guard = SendGuard {
-                stream,
-                complete: false,
-            };
-            write_frame(&mut guard.stream, frame).await?;
-            guard.stream.finish()?;
-            ensure!(
-                guard.stream.stopped().await?.is_none(),
-                "receiver cancelled video frame"
-            );
-            guard.complete = true;
-            Ok(())
-        })
-        .await
-        .context("video transmission deadline expired")?
-    }
-}
-struct SendGuard {
-    stream: SendStream,
-    complete: bool,
-}
-impl Drop for SendGuard {
-    fn drop(&mut self) {
-        if !self.complete {
-            let _ = self.stream.reset(ABANDONED.into());
-        }
-    }
-}
-
-pub struct MediaReceiver {
-    connection: Connection,
-}
-impl MediaReceiver {
-    /// Idle waits have no deadline; a started frame has a ten-second deadline.
-    pub async fn recv(&mut self) -> Result<VideoFrame> {
-        self.recv_with_timeout(Duration::from_secs(10)).await
-    }
-    pub async fn recv_with_timeout(&mut self, frame_timeout: Duration) -> Result<VideoFrame> {
-        ensure!(!frame_timeout.is_zero(), "frame timeout must be positive");
-        let stream = self.connection.accept_uni().await?;
-        let mut guard = ReceiveGuard {
-            stream,
-            complete: false,
-        };
-        tokio::time::timeout(frame_timeout, async {
-            let frame = read_frame(&mut guard.stream).await?;
-            let mut tail = [0; 1];
-            ensure!(
-                guard.stream.read(&mut tail).await?.is_none(),
-                "video stream has trailing bytes"
-            );
-            guard.complete = true;
-            Ok(frame)
-        })
-        .await
-        .context("video receive deadline expired")?
-    }
-}
-struct ReceiveGuard {
-    stream: RecvStream,
-    complete: bool,
-}
-impl Drop for ReceiveGuard {
-    fn drop(&mut self) {
-        if !self.complete {
-            let _ = self.stream.stop(ABANDONED.into());
-        }
-    }
 }

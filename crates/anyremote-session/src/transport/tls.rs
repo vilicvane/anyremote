@@ -4,7 +4,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path, sync::Arc};
 
-const ALPN: &[u8] = b"anyremote-session-2";
+const ALPN: &[u8] = b"anyremote-session-3";
 pub(super) const NAME: &str = "anyremote-session";
 
 /// Private credential plus the trusted peer authority. No Debug implementation.

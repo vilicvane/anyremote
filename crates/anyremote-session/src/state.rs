@@ -9,6 +9,7 @@ pub struct SessionState {
     next_attachment: u64,
     connections: BTreeMap<u64, String>,
     attachments: BTreeMap<u64, Attachment>,
+    selected_attachment: Option<u64>,
     lease: LeaseState,
     lease_connection: Option<u64>,
 }
@@ -21,6 +22,7 @@ impl SessionState {
             next_attachment: 1,
             connections: BTreeMap::new(),
             attachments: BTreeMap::new(),
+            selected_attachment: None,
             lease: LeaseState::Available,
             lease_connection: None,
         })
@@ -56,8 +58,49 @@ impl SessionState {
             connection_id: connection,
             target,
         };
+        if self.attachments.is_empty() {
+            self.selected_attachment = Some(value.id);
+        }
         self.attachments.insert(value.id, value.clone());
         Ok(value)
+    }
+    /// Selection is separate from keyboard/input admission. Another live
+    /// connection's selection cannot be displaced even while its lease is idle.
+    pub fn select(&mut self, connection: u64, attachment: u64) -> Result<()> {
+        self.attachment(connection, attachment)?;
+        if let Some(selected) = self.selected_attachment {
+            ensure!(
+                self.attachments
+                    .get(&selected)
+                    .is_some_and(|a| a.connection_id == connection),
+                "another connection owns the selected view"
+            );
+            if selected == attachment {
+                return Ok(());
+            }
+        }
+        ensure!(
+            self.lease == LeaseState::Available,
+            "native input cleanup remains pending before view selection"
+        );
+        self.selected_attachment = Some(attachment);
+        Ok(())
+    }
+    /// Retire only selection after native cleanup, retaining every live view.
+    pub fn clear_selection(&mut self, connection: u64) -> Result<()> {
+        ensure!(
+            self.connections.contains_key(&connection),
+            "connection is retired"
+        );
+        ensure!(
+            self.lease == LeaseState::Available,
+            "native cleanup remains pending"
+        );
+        if let Some(selected) = self.selected_attachment {
+            self.attachment(connection, selected)?;
+        }
+        self.selected_attachment = None;
+        Ok(())
     }
     pub fn attachment(&self, connection: u64, attachment: u64) -> Result<&Attachment> {
         ensure!(
@@ -71,6 +114,10 @@ impl SessionState {
     }
     pub fn claim_control(&mut self, connection: u64, attachment: u64) -> Result<()> {
         self.attachment(connection, attachment)?;
+        ensure!(
+            self.selected_attachment == Some(attachment),
+            "attachment is not selected"
+        );
         match self.lease {
             LeaseState::Available => {
                 self.lease = LeaseState::Held { attachment };
@@ -118,6 +165,9 @@ impl SessionState {
     pub fn detach(&mut self, connection: u64, attachment: u64) -> Result<bool> {
         self.attachment(connection, attachment)?;
         self.attachments.remove(&attachment);
+        if self.selected_attachment == Some(attachment) {
+            self.selected_attachment = None;
+        }
         if self.lease == (LeaseState::Held { attachment })
             || self.lease == (LeaseState::Releasing { attachment })
         {
@@ -140,6 +190,12 @@ impl SessionState {
         };
         self.attachments
             .retain(|_, value| value.connection_id != connection);
+        if self
+            .selected_attachment
+            .is_some_and(|id| !self.attachments.contains_key(&id))
+        {
+            self.selected_attachment = None;
+        }
         if let Some(attachment) = release {
             self.lease = LeaseState::Releasing { attachment };
         }
@@ -149,6 +205,7 @@ impl SessionState {
         SessionSnapshot {
             session_id: self.session_id,
             attachments: self.attachments.values().cloned().collect(),
+            selected_attachment: self.selected_attachment,
             lease: self.lease.clone(),
         }
     }

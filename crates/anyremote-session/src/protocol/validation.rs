@@ -120,13 +120,29 @@ impl ControlRequest {
                 expected_revision != 0,
                 "expected session revision must be nonzero"
             ),
-            Command::Attach { window_id } => {
+            Command::Attach { window_id } | Command::ReadWindowAsset { window_id, .. } => {
                 anyhow::ensure!(window_id != 0, "window ID must be nonzero")
             }
             Command::AttachDesktop { display_id } => {
                 anyhow::ensure!(display_id != 0, "display ID must be nonzero")
             }
+            Command::StopMicrophone {
+                attachment,
+                generation,
+            }
+            | Command::StopAppAudio {
+                attachment,
+                generation,
+            } => {
+                anyhow::ensure!(
+                    attachment != 0 && generation != 0,
+                    "invalid APP audio lifetime"
+                );
+            }
             Command::Detach { attachment }
+            | Command::StartAppAudio { attachment }
+            | Command::RequestMicrophone { attachment }
+            | Command::SelectView { attachment }
             | Command::Activate { attachment }
             | Command::RequestKeyframe { attachment } => {
                 anyhow::ensure!(attachment != 0, "attachment must be nonzero")
@@ -321,6 +337,9 @@ impl ServerEvent {
     /// that a wire result does not contradict its own observed state.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
+            Self::InputDesktopChanged { revision, .. } | Self::InputDesktopReady { revision } => {
+                anyhow::ensure!(*revision != 0, "missing input desktop revision")
+            }
             Self::Welcome {
                 version,
                 session_id,
@@ -330,6 +349,31 @@ impl ServerEvent {
                 anyhow::ensure!(
                     *version == super::PROTOCOL_VERSION && *session_id != 0 && *connection_id != 0,
                     "invalid session welcome or protocol version"
+                );
+            }
+            Self::MicrophoneStarted {
+                attachment,
+                generation,
+                ..
+            }
+            | Self::MicrophoneStopped {
+                attachment,
+                generation,
+                ..
+            }
+            | Self::AppAudioStarted {
+                attachment,
+                generation,
+                ..
+            }
+            | Self::AppAudioStopped {
+                attachment,
+                generation,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *attachment != 0 && *generation != 0,
+                    "invalid APP audio lifetime"
                 );
             }
             Self::WindowViewport {
@@ -456,6 +500,15 @@ impl ServerEvent {
                     "invalid text cleanup identity"
                 );
             }
+            Self::WindowAsset {
+                window_id, asset, ..
+            } => {
+                anyhow::ensure!(*window_id != 0, "window ID must be nonzero");
+                asset.validate()?;
+            }
+            Self::WindowAssetChanged { window_id, .. } => {
+                anyhow::ensure!(*window_id != 0, "window ID must be nonzero");
+            }
             Self::Windows { windows, .. } => {
                 for window in windows {
                     window.validate()?;
@@ -474,7 +527,7 @@ impl ServerEvent {
                 }
             }
             Self::WindowOpened { window } | Self::WindowChanged { window } => window.validate()?,
-            Self::WindowClosed { window_id } => {
+            Self::WindowClosed { window_id } | Self::WindowAttention { window_id } => {
                 anyhow::ensure!(*window_id != 0, "window identity must be nonzero")
             }
             Self::AppClosed { app_id } => {
@@ -559,8 +612,27 @@ impl ServerEvent {
                     "resume mapping barrier requires completed cleanup"
                 );
             }
-            Self::Detached { attachment, .. } | Self::AttachmentRetired { attachment, .. } => {
+            Self::Detached { attachment, .. }
+            | Self::AttachmentRetired { attachment, .. }
+            | Self::ViewSelected { attachment, .. } => {
                 anyhow::ensure!(*attachment != 0, "retirement requires an attachment");
+            }
+            Self::Status { status, .. } => {
+                anyhow::ensure!(status.session_id != 0, "session identity must be nonzero");
+                if let Some(selected) = status.selected_attachment {
+                    anyhow::ensure!(
+                        status.attachments.iter().any(|a| a.id == selected),
+                        "selected attachment is not live"
+                    );
+                }
+            }
+            Self::ViewSelectionChanged {
+                selected_attachment,
+            } => {
+                anyhow::ensure!(
+                    *selected_attachment != Some(0),
+                    "selected attachment must be nonzero"
+                );
             }
             _ => (),
         }

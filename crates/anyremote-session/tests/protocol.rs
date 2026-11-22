@@ -9,6 +9,134 @@ fn request() -> RequestId {
 }
 
 #[test]
+fn view_selection_is_correlated_but_failed_selection_is_an_authoritative_push() -> anyhow::Result<()>
+{
+    use anyremote_session::{Command, SessionState, ViewTarget};
+    let select = ControlRequest {
+        id: request(),
+        command: Command::SelectView { attachment: 42 },
+    };
+    select.validate()?;
+    let wire = serde_json::to_vec(&select)?;
+    assert_eq!(serde_json::from_slice::<ControlRequest>(&wire)?, select);
+    assert!(
+        ControlRequest {
+            id: request(),
+            command: Command::SelectView { attachment: 0 },
+        }
+        .validate()
+        .is_err()
+    );
+    assert_eq!(
+        roundtrip(&ServerEvent::ViewSelected {
+            request_id: request(),
+            attachment: 42,
+        })?
+        .request_id(),
+        Some(request())
+    );
+    for selected_attachment in [None, Some(42)] {
+        assert_eq!(
+            roundtrip(&ServerEvent::ViewSelectionChanged {
+                selected_attachment,
+            })?
+            .request_id(),
+            None
+        );
+    }
+    assert!(
+        ServerEvent::ViewSelectionChanged {
+            selected_attachment: Some(0),
+        }
+        .validate()
+        .is_err()
+    );
+    let mut state = SessionState::new(1)?;
+    let connection = state.connect("selection fixture".into())?;
+    state.attach(
+        connection,
+        ViewTarget::Window {
+            app_id: 1,
+            window_id: 2,
+        },
+    )?;
+    let mut status = state.snapshot();
+    roundtrip(&ServerEvent::Status {
+        request_id: request(),
+        status: status.clone(),
+    })?;
+    status.selected_attachment = Some(42);
+    assert!(
+        ServerEvent::Status {
+            request_id: request(),
+            status
+        }
+        .validate()
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn full_catalog_thumbnail_fits_one_control_message_without_logging_pixels() {
+    use anyremote_session::{WindowAsset, WindowBitmap, transport::MAX_MESSAGE_BYTES};
+    let event = ServerEvent::WindowAsset {
+        request_id: request(),
+        window_id: 7,
+        asset: WindowAsset::Thumbnail(WindowBitmap {
+            width: 192,
+            height: 108,
+            rgba: vec![0xab; 192 * 108 * 4],
+        }),
+    };
+    event.validate().unwrap();
+    let wire = serde_json::to_vec(&event).unwrap();
+    assert!(wire.len() < MAX_MESSAGE_BYTES);
+    let decoded: ServerEvent = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(decoded, event);
+    assert!(event.diagnostic().to_string().len() < 220);
+    let mut bad = serde_json::to_value(event).unwrap();
+    bad["WindowAsset"]["asset"]["Thumbnail"]["width"] = serde_json::json!(193);
+    assert!(
+        serde_json::from_value::<ServerEvent>(bad.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    bad["WindowAsset"]["asset"]["Thumbnail"]["rgba"] = serde_json::json!("abcd-!");
+    assert!(serde_json::from_value::<ServerEvent>(bad).is_err());
+}
+
+#[test]
+fn unknown_taskbar_data_differs_from_known_no_progress() {
+    use anyremote_session::{
+        TaskbarProgress, TaskbarState, TaskbarValue, WindowAsset, WindowAssetKind,
+    };
+    let make = |asset| ServerEvent::WindowAsset {
+        request_id: request(),
+        window_id: 7,
+        asset,
+    };
+    let unknown = make(WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress));
+    let no_progress = make(WindowAsset::TaskbarProgress(TaskbarProgress {
+        state: TaskbarState::None,
+        value: None,
+    }));
+    assert_ne!(
+        serde_json::to_value(unknown).unwrap(),
+        serde_json::to_value(no_progress).unwrap()
+    );
+    let invalid = make(WindowAsset::TaskbarProgress(TaskbarProgress {
+        state: TaskbarState::Normal,
+        value: Some(TaskbarValue {
+            completed: 6,
+            total: 5,
+        }),
+    }));
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
 fn display_catalog_and_attachment_keep_window_and_desktop_namespaces_distinct() {
     use anyremote_session::{Attachment, DisplayInfo, ViewInfo, ViewTarget};
     let display = DisplayInfo {
@@ -27,6 +155,7 @@ fn display_catalog_and_attachment_keep_window_and_desktop_namespaces_distinct() 
             target: ViewTarget::Desktop { display_id: 8 },
         },
         view: ViewInfo::Desktop(display.clone()),
+        selected: true,
     };
     attached.validate().unwrap();
     let ServerEvent::Attached { view, .. } = &mut attached else {

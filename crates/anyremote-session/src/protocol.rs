@@ -1,8 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
+/// Active Windows input desktop observed in the locally bound Windows session.
+/// Winlogon identifies a desktop name. Its dialog or lock reason is unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InputDesktopState {
+    DefaultActive,
+    WinlogonDesktop,
+    OtherDesktop,
+    Unknown,
+    AuthorityUnavailable,
+}
+
+mod assets;
+pub use assets::*;
 mod conversions;
 mod validation;
 
@@ -259,12 +272,38 @@ pub enum Command {
         expected_revision: u64,
     },
     ListWindows,
+    /// Read one asset for an authorized independent window in this connection's catalog.
+    ReadWindowAsset {
+        window_id: u64,
+        kind: WindowAssetKind,
+    },
+    /// Capture the attached APP's process tree under an explicit local audio grant.
+    StartAppAudio {
+        attachment: u64,
+    },
+    StopAppAudio {
+        attachment: u64,
+        generation: u64,
+    },
+    /// Request an explicitly configured remote virtual microphone route.
+    RequestMicrophone {
+        attachment: u64,
+    },
+    StopMicrophone {
+        attachment: u64,
+        generation: u64,
+    },
     ListDisplays,
     Attach {
         window_id: u64,
     },
     AttachDesktop {
         display_id: u64,
+    },
+    /// Select an existing view after the previous input/text lease is clean.
+    /// This does not activate the native APP or establish a keyboard epoch.
+    SelectView {
+        attachment: u64,
     },
     Detach {
         attachment: u64,
@@ -472,6 +511,8 @@ pub enum LeaseState {
 pub struct SessionSnapshot {
     pub session_id: u64,
     pub attachments: Vec<Attachment>,
+    /// Selected input target, independent of whether its input lease is held.
+    pub selected_attachment: Option<u64>,
     pub lease: LeaseState,
 }
 
@@ -491,6 +532,8 @@ pub enum ErrorCode {
     Codec,
     Platform,
     SessionUnavailable,
+    /// The named optional channel has no authorized native route.
+    Unavailable,
     StaleSession,
     UnknownLauncher,
     UnknownApp,
@@ -577,6 +620,15 @@ pub enum ServerEvent {
     WindowsSessionChanged {
         status: WindowsSessionInfo,
     },
+    /// Sent after Welcome and whenever native desktop continuity is lost.
+    InputDesktopChanged {
+        revision: u64,
+        state: InputDesktopState,
+    },
+    /// Ordinary desktop admission resumed for this exact observed revision.
+    InputDesktopReady {
+        revision: u64,
+    },
     /// Single terminal result for a text request, independent of keyboard ACKs.
     /// An outer Err has no trustworthy native post-state; an Ok rejection keeps
     /// the native context so cleanup ownership is not forgotten.
@@ -607,10 +659,47 @@ pub enum ServerEvent {
         version: u32,
         session_id: u64,
         connection_id: u64,
+        app_audio: bool,
+        microphone: bool,
     },
     Windows {
         request_id: RequestId,
         windows: Vec<WindowInfo>,
+    },
+    WindowAsset {
+        request_id: RequestId,
+        window_id: u64,
+        asset: WindowAsset,
+    },
+    /// The corresponding cached asset may be stale. Carries no image or progress value.
+    WindowAssetChanged {
+        window_id: u64,
+        kind: WindowAssetKind,
+    },
+    /// The explicitly configured virtual microphone render endpoint is open.
+    MicrophoneStarted {
+        request_id: RequestId,
+        attachment: u64,
+        generation: u64,
+    },
+    MicrophoneStopped {
+        request_id: Option<RequestId>,
+        attachment: u64,
+        generation: u64,
+        reason: Option<Failure>,
+    },
+    /// The bound process capture is open. Its PCM format is fixed by ARA1.
+    AppAudioStarted {
+        request_id: RequestId,
+        attachment: u64,
+        generation: u64,
+    },
+    /// A requested stop is correlated. Source loss/revocation stops unsolicited.
+    AppAudioStopped {
+        request_id: Option<RequestId>,
+        attachment: u64,
+        generation: u64,
+        reason: Option<Failure>,
     },
     Displays {
         request_id: RequestId,
@@ -623,6 +712,15 @@ pub enum ServerEvent {
         request_id: RequestId,
         attachment: Attachment,
         view: ViewInfo,
+        selected: bool,
+    },
+    ViewSelected {
+        request_id: RequestId,
+        attachment: u64,
+    },
+    /// Authoritative selection loss/change without retiring any video view.
+    ViewSelectionChanged {
+        selected_attachment: Option<u64>,
     },
     /// The requested attachment is logically retired even when cleanup is
     /// pending. A pending result must not authorize an automatic replacement.
@@ -704,6 +802,11 @@ pub enum ServerEvent {
     WindowChanged {
         window: WindowInfo,
     },
+    /// A subsequent Shell attention hint for an already announced window.
+    /// Nonpersistent: no flash count, duration, clear operation or replay state.
+    WindowAttention {
+        window_id: u64,
+    },
     WindowClosed {
         window_id: u64,
     },
@@ -743,8 +846,12 @@ impl ServerEvent {
             | Self::WindowsSessionStatus { request_id, .. }
             | Self::LocalReturnRequested { request_id, .. }
             | Self::Windows { request_id, .. }
+            | Self::WindowAsset { request_id, .. }
+            | Self::AppAudioStarted { request_id, .. }
+            | Self::MicrophoneStarted { request_id, .. }
             | Self::Displays { request_id, .. }
             | Self::Attached { request_id, .. }
+            | Self::ViewSelected { request_id, .. }
             | Self::Detached { request_id, .. }
             | Self::Activation { request_id, .. }
             | Self::Resized { request_id, .. }
@@ -755,17 +862,24 @@ impl ServerEvent {
             | Self::InputResult { request_id, .. }
             | Self::TextResult { request_id, .. }
             | Self::Error { request_id, .. } => Some(*request_id),
+            Self::AppAudioStopped { request_id, .. }
+            | Self::MicrophoneStopped { request_id, .. } => *request_id,
             Self::Welcome { .. }
             | Self::AppChanged { .. }
             | Self::AppExited { .. }
             | Self::WindowsSessionChanged { .. }
+            | Self::InputDesktopChanged { .. }
+            | Self::InputDesktopReady { .. }
             | Self::DisplaysChanged { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }
             | Self::AttachmentRetired { .. }
             | Self::WindowOpened { .. }
+            | Self::WindowAssetChanged { .. }
+            | Self::ViewSelectionChanged { .. }
             | Self::WindowChanged { .. }
+            | Self::WindowAttention { .. }
             | Self::WindowClosed { .. }
             | Self::AppClosed { .. }
             | Self::Mapping { .. }
@@ -777,6 +891,17 @@ impl ServerEvent {
     /// Safe default protocol logging: omit native document excerpts and text
     /// payloads while preserving identity, outcome and position metadata.
     pub fn diagnostic(&self) -> serde_json::Value {
+        if let Self::WindowAsset {
+            request_id,
+            window_id,
+            asset,
+        } = self
+        {
+            return serde_json::json!({"WindowAsset":{
+                "request_id":request_id,"window_id":window_id,"kind":asset.kind(),
+                "available":!matches!(asset, WindowAsset::Unavailable(_))
+            }});
+        }
         let mut value = serde_json::json!(self);
         match self {
             Self::TextResult {

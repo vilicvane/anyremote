@@ -86,6 +86,7 @@ dependencies = [
  "anyhow",
  "anyremote-input",
  "anyremote-text",
+ "base64",
  "lz4_flex",
  "quinn",
  "rcgen",

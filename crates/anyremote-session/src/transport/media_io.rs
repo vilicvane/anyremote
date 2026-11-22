@@ -1,0 +1,181 @@
+use super::{ABANDONED, Connection, RecvStream, SendStream};
+use crate::{
+    audio::{self, PcmFrame},
+    media::{self, VideoFrame},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::Semaphore, task::JoinSet};
+
+/// One complete, validated frame from a server-initiated unidirectional stream.
+#[derive(Debug)]
+pub enum MediaPacket {
+    Video(VideoFrame),
+    Audio(PcmFrame),
+}
+
+enum Payload<'a> {
+    Video(&'a VideoFrame),
+    Audio(&'a PcmFrame),
+}
+
+#[derive(Clone)]
+pub struct MediaSender {
+    pub(super) connection: Connection,
+    pub(super) credit: Arc<Semaphore>,
+}
+
+impl MediaSender {
+    /// Wait for transport acknowledgement. The Host supplies at most one
+    /// outstanding frame per attachment. All video senders share four slots.
+    pub async fn send(&mut self, frame: &VideoFrame, deadline: Instant) -> Result<()> {
+        send(
+            &self.connection,
+            &self.credit,
+            Payload::Video(frame),
+            deadline,
+        )
+        .await
+    }
+}
+
+#[derive(Clone)]
+pub struct AudioSender {
+    pub(super) connection: Connection,
+    pub(super) credit: Arc<Semaphore>,
+}
+
+impl AudioSender {
+    /// Each PCM packet has a capture-relative expiry and independent credit.
+    pub async fn send(&self, frame: &PcmFrame, deadline: Instant) -> Result<()> {
+        send(
+            &self.connection,
+            &self.credit,
+            Payload::Audio(frame),
+            deadline,
+        )
+        .await
+    }
+}
+
+async fn send(
+    connection: &Connection,
+    credit: &Semaphore,
+    payload: Payload<'_>,
+    deadline: Instant,
+) -> Result<()> {
+    tokio::time::timeout_at(deadline.into(), async {
+        let _credit = credit.acquire().await?;
+        let mut guard = SendGuard {
+            stream: connection.open_uni().await?,
+            complete: false,
+        };
+        match payload {
+            Payload::Video(frame) => {
+                guard.stream.set_priority(-2)?;
+                media::write_frame(&mut guard.stream, frame).await?;
+            }
+            Payload::Audio(frame) => {
+                guard.stream.set_priority(-1)?;
+                audio::write_frame(&mut guard.stream, frame).await?;
+            }
+        }
+        guard.stream.finish()?;
+        ensure!(
+            guard.stream.stopped().await?.is_none(),
+            "receiver cancelled media frame"
+        );
+        guard.complete = true;
+        Ok(())
+    })
+    .await
+    .context("media transmission deadline expired")?
+}
+struct SendGuard {
+    stream: SendStream,
+    complete: bool,
+}
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.stream.reset(ABANDONED.into());
+        }
+    }
+}
+
+/// A single accept loop serves audio and every video attachment. Bound parallel
+/// reads so an incomplete picture cannot delay all smaller or newer streams.
+pub struct MediaReceiver {
+    connection: Connection,
+    reads: JoinSet<Result<MediaPacket>>,
+}
+impl MediaReceiver {
+    pub(super) fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            reads: JoinSet::new(),
+        }
+    }
+    pub async fn recv_packet(&mut self) -> Result<MediaPacket> {
+        self.next_packet(Duration::from_secs(10)).await
+    }
+    /// For sessions that have only requested video.
+    pub async fn recv(&mut self) -> Result<VideoFrame> {
+        self.recv_with_timeout(Duration::from_secs(10)).await
+    }
+    pub async fn recv_with_timeout(&mut self, timeout: Duration) -> Result<VideoFrame> {
+        match self.next_packet(timeout).await? {
+            MediaPacket::Video(frame) => Ok(frame),
+            MediaPacket::Audio(_) => anyhow::bail!("unexpected audio on a video-only receiver"),
+        }
+    }
+    async fn next_packet(&mut self, timeout: Duration) -> Result<MediaPacket> {
+        ensure!(!timeout.is_zero(), "frame timeout must be positive");
+        loop {
+            tokio::select! {
+                biased;
+                result = self.reads.join_next(), if !self.reads.is_empty() => {
+                    return result.context("media reader ended")?.context("media reader panicked")?;
+                }
+                stream = self.connection.accept_uni(), if self.reads.len() < 8 => {
+                    let guard = ReceiveGuard { stream: stream?, complete: false };
+                    self.reads.spawn(read(guard, Instant::now() + timeout));
+                }
+            }
+        }
+    }
+}
+
+async fn read(mut guard: ReceiveGuard, deadline: Instant) -> Result<MediaPacket> {
+    tokio::time::timeout_at(deadline.into(), async {
+        let mut magic = [0; 4];
+        guard.stream.read_exact(&mut magic).await?;
+        let packet = match magic {
+            media::MAGIC => MediaPacket::Video(media::read_payload(&mut guard.stream).await?),
+            audio::MAGIC => MediaPacket::Audio(audio::read_payload(&mut guard.stream).await?),
+            _ => anyhow::bail!("unknown media stream format"),
+        };
+        ensure!(
+            guard.stream.read(&mut [0; 1]).await?.is_none(),
+            "media stream has trailing bytes"
+        );
+        guard.complete = true;
+        Ok(packet)
+    })
+    .await
+    .context("media receive deadline expired")?
+}
+struct ReceiveGuard {
+    stream: RecvStream,
+    complete: bool,
+}
+impl Drop for ReceiveGuard {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.stream.stop(ABANDONED.into());
+        }
+    }
+}
