@@ -44,3 +44,40 @@ it('bounds reads, prioritizes the current thumbnail and discards retired replies
   store.highlight();
   expect(store.get('new', 'Thumbnail')).toBeUndefined();
 });
+
+it('keeps visible progress steady and coalesces changes during a read', async () => {
+  const progress = (value: number): Artwork => ({
+    kind: 'progress',
+    value: { state: 'normal', value },
+  });
+  const replies: ((asset: Artwork) => void)[] = [];
+  const store = new VisibleWindowAssets({
+    subscribe: async () => () => {},
+    read: async (_, kind) =>
+      kind === 'TaskbarProgress'
+        ? new Promise<Artwork>((resolve) => replies.push(resolve))
+        : { kind: 'unavailable' },
+  });
+  const read = () => store.get('w', 'TaskbarProgress');
+  const invalidate = () => store.invalidate('w', 'TaskbarProgress');
+  store.show(['w']);
+  replies[0]!(progress(37));
+  await vi.waitFor(() => expect(read()).toEqual(progress(37)));
+
+  invalidate();
+  invalidate();
+  invalidate();
+  expect(read()).toEqual(progress(37));
+  expect(replies).toHaveLength(2);
+  replies[1]!(progress(50));
+  await vi.waitFor(() => expect(replies).toHaveLength(3));
+  expect(read()).toEqual(progress(37));
+  replies[2]!(progress(74));
+  await vi.waitFor(() => expect(read()).toEqual(progress(74)));
+
+  invalidate();
+  replies[3]!({ kind: 'unavailable' });
+  await vi.waitFor(() => expect(read()).toEqual({ kind: 'unavailable' }));
+  store.show([]);
+  expect(read()).toBeUndefined();
+});

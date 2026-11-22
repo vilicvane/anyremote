@@ -4,7 +4,7 @@ import type { Artwork, AssetKind } from '../domain/model';
 interface Request {
   id: string;
   kind: AssetKind;
-  started: boolean;
+  state: 'queued' | 'reading' | 'invalidated' | 'ready';
   value?: Artwork;
 }
 
@@ -40,18 +40,26 @@ export class VisibleWindowAssets {
   }
 
   invalidate = (id: string, kind: AssetKind) => {
-    const key = `${id}/${kind}`;
-    if (!this.requests.has(key)) return;
-    this.requests.set(key, { id, kind, started: false });
-    this.changed();
-    this.pump();
+    const request = this.requests.get(`${id}/${kind}`);
+    if (!request) return;
+    // Keep the last confirmed value on this visible row while rereading it.
+    // An event during the read needs at most one subsequent request.
+    switch (request.state) {
+      case 'reading':
+        request.state = 'invalidated';
+        break;
+      case 'ready':
+        request.state = 'queued';
+        this.pump();
+        break;
+    }
   };
 
   private update() {
     const next = new Map<string, Request>();
     const retain = (id: string, kind: AssetKind) => {
       const key = `${id}/${kind}`;
-      next.set(key, this.requests.get(key) ?? { id, kind, started: false });
+      next.set(key, this.requests.get(key) ?? { id, kind, state: 'queued' });
     };
     if (this.selected) retain(this.selected, 'Thumbnail');
     for (const id of this.visible) {
@@ -73,8 +81,8 @@ export class VisibleWindowAssets {
     if (!this.source) return;
     for (const [key, request] of this.requests) {
       if (this.active >= 3) break;
-      if (request.started) continue;
-      request.started = true;
+      if (request.state !== 'queued') continue;
+      request.state = 'reading';
       ++this.active;
       // A result queued before a selection change or invalidation cannot replace its successor.
       void this.source
@@ -83,8 +91,13 @@ export class VisibleWindowAssets {
         .then((value) => {
           --this.active;
           if (this.requests.get(key) === request) {
-            request.value = value;
-            this.changed();
+            if (request.state === 'invalidated') {
+              request.state = 'queued';
+            } else {
+              request.state = 'ready';
+              request.value = value;
+              this.changed();
+            }
           }
           this.pump();
         });
