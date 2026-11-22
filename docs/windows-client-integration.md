@@ -114,6 +114,12 @@ Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制�
 
 在 VIEW2 与 UI2 的双机验收中，同一映射经历标准标题栏、自绘可调窗口、自绘固定窗口再回到标准标题栏。每一步的源客户区、本地客户区和视频区域实测一致。四次点击画面的最上方都在源窗口的第 0 行各产生一次按下和抬起，后台窗口保留原前台。客户端为 `53894c3`，记录在本机 `artifacts/desktop-mode-20261122/dynamic-frame-53894c3-pass.json`。
 
+源 APP 可以在一次普通客户区按下后自行调用 Windows 的系统移动命令。Windows 私有桌面对照表明，拖动整窗和拖出标签页都可以由同一 HWND 进入相同的移动循环，直到松键时 APP 才创建标签窗口。因此源 APP 持有完整的按下、移动和松键。客户端仅在源端确认位置变化后移动本地外框。
+
+v4 按每次命中协商此行为。独立、已激活的根窗口直接返回 `HTCLIENT` 时，Host 可在 `WindowHitTest` 中提供 `supports_root_drag`。客户端用命中请求 ID 绑定原始左键与后续移动。Host 只在该窗口的 GUI 线程处于系统移动循环、源窗口布局相同且输入租约仍有效时，给对应画面的 `Mapping.root_drag` 填入该 ID。客户端看到匹配的已呈现画面后，按两端原始位置和当前比例同步外框。后台窗口、弹层、布局或 DPI 变化都会结束跟随。缺少协商字段时沿用普通客户区输入。原生对照记录在本机 `artifacts/desktop-window-drag-20261123/out.txt`。
+
+在普通用户权限的两台 Windows VM 上，Carbon `467ff1d` 映射了 Host `70ad6d5` 授权的同一个 500×300 客户区。鼠标在自绘移动区域分六步拖动，每步 12×4 像素。源窗口和本地映射都移动了 72×24 像素，源窗口在松键时退出系统移动循环一次。随后在标签区域执行相同手势，源窗口收到一次按下、六次移动、一次松键，创建了一个独立标签窗口。此过程中两个原窗口的位置都保持固定。源窗口计数与客户端逐步实测矩形见 `artifacts/desktop-window-drag-20261123/paired-01.json`。第三方 APP 的自绘标题栏和标签逻辑仍需逐项实测。
+
 打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
 
 `WindowViewport.mode` 为 `Adapted` 时，受控远程显示器已采用请求的缩放，支持逐显示器 DPI 的源应用可以按该密度重排和绘制。`Adjusted` 表示源端采用相邻的显示缩放档位，`Preserved` 表示保留源显示配置。这两种情况下，Host 按实际源显示器 DPI 与客户端 DPI 之比换算客户区尺寸，客户端保持自己的 DPI。三种结果均回报源 HWND 的 `window_dpi`、所在显示器的 `monitor_dpi` 和实测的源客户区 `size`。应用可以限制窗口大小，DPI-unaware 窗口可以始终报告 96。[Windows 窗口 DPI 语义](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
