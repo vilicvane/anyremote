@@ -166,6 +166,8 @@ ID4 另在正式协调会话内用一条 v4 连接映射两个原生 APP，分�
 
 对于目录已公布的独立窗口，Host 收到源端 Shell 的重绘提示后会发送 `WindowAssetChanged(Icon)`。客户端重新读取图标，并将结果用于窗口目录和同一映射的本地 HWND。在 UI2／VIEW2 上，用 `24bfbcb` Host 替换再恢复源 HICON，目录中的 48×48 PNG 和本地 `WM_GETICON` 像素摘要均随之改变并各自回到初值，客户端前台 HWND 保持原值。原始结果在 `artifacts/desktop-mode-20261122/6f4c-816d-dynamic-icon.json`。
 
+同一窗口发出重绘提示时，Host 核实一次源窗口状态，再通知当时已收到该目录项的客户端。如果读取期间 Windows 恰好更新了窗口状态，Host 会保留这次提示，等下一次成功观察目录后重新核实。客户端无需轮询图标。窗口关闭、所属 APP 或原生 owner 变更、桌面切换或撤权都会作废旧提示。后来才取得该目录项的客户端按首次展示流程读取当前图标。
+
 ## 视频与输入建立
 
 每帧视频使用独立服务端单向流，线上为 `ARV1`、四个大端 `u32` 长度（JSON header／H.264／原始 alpha／线上 alpha）、一个 alpha 编码字节，然后依次为三个载荷。alpha 编码为 0 无平面、1 原始 R8、2 LZ4 block；H.264 为 Annex B access unit。`MediaReceiver` 组合有界解析、开始收帧后的期限和 EOF 检查；单独使用 `media::read_frame` 时，调用方仍须补上期限及尾部 EOF 检查。不用 JSON/base64 包装像素。

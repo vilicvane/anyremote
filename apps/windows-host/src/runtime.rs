@@ -1497,7 +1497,6 @@ impl Runtime {
         })();
         if let Err(error) = result {
             self.clear_asset_changes();
-            self.clear_attention();
             if matches!(
                 error.downcast_ref::<anyremote_windows_control::Error>(),
                 Some(
@@ -1512,6 +1511,10 @@ impl Runtime {
                     .observation_recovery
                     .get_or_insert_with(|| ObservationRecovery::new(now));
                 if recovery.retry(now) {
+                    // Keep independently authorized roots' icon hints only
+                    // while bounded catalog recovery is actually admitted.
+                    // A disappearing unrelated member need not erase them.
+                    self.suspend_attention();
                     // A partial enumeration need not have a subsequent WinEvent.
                     // Bounded retry is recovery, never normal input batching.
                     if first
@@ -1526,6 +1529,7 @@ impl Runtime {
                 }
             }
             self.observation_recovery = None;
+            self.clear_attention();
             self.observed = self.tracker.revision();
             crate::diagnostic!("window family observation: {error:#}");
             let failure = Self::failure(ErrorCode::Platform, error);

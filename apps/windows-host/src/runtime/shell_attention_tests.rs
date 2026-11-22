@@ -38,10 +38,41 @@ fn directory(model: &mut Model, connection: u64, ids: &[u64]) {
 }
 fn model() -> Model {
     let mut m = Model::default();
-    m.replace(1, vec![(10, 1, 1)]).unwrap();
+    m.replace(1, 1, vec![registered(10, 1, 1, 1, 0)]).unwrap();
     directory(&mut m, 7, &[1]);
     m
 }
+
+fn registered(
+    hwnd: usize,
+    window_id: u64,
+    app: u64,
+    revision: u64,
+    owner: usize,
+) -> RegisteredRoot {
+    RegisteredRoot {
+        scope: RootScope {
+            hwnd,
+            window_id,
+            app,
+            owner,
+        },
+        revision,
+    }
+}
+
+// These existing model cases supply a successful unchanged source snapshot.
+// Deferred/failed reads are exercised separately without consuming pending work.
+fn complete_pending(model: &mut Model) -> Vec<Hint> {
+    model
+        .pending()
+        .into_iter()
+        .flat_map(|hint| model.complete(&hint, hint.revision))
+        .collect()
+}
+
+#[path = "shell_redraw_tests.rs"]
+mod lost_redraw;
 
 #[test]
 fn exact_flash_authorized_roots_only_and_bounded_coalescing() {
@@ -50,14 +81,14 @@ fn exact_flash_authorized_roots_only_and_bounded_coalescing() {
         m.receive(event, 10);
     }
     m.receive(FLASH, 11);
-    assert!(m.drain().is_empty());
+    assert!(complete_pending(&mut m).is_empty());
     for _ in 0..100 {
         m.receive(FLASH, 10);
     }
-    let hints = m.drain();
+    let hints = complete_pending(&mut m);
     assert_eq!(hints.len(), 1);
     assert_eq!((hints[0].connection, hints[0].window_id), (7, 1));
-    assert!(m.drain().is_empty());
+    assert!(complete_pending(&mut m).is_empty());
 }
 #[test]
 fn new_connections_and_new_directory_entries_cannot_replay_an_earlier_hint() {
@@ -65,39 +96,46 @@ fn new_connections_and_new_directory_entries_cannot_replay_an_earlier_hint() {
     m.receive(FLASH, 10);
     directory(&mut m, 8, &[1]);
     directory(&mut m, 9, &[]);
-    let hints = m.drain();
+    let hints = complete_pending(&mut m);
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].connection, 7);
     m.receive(FLASH, 10);
-    assert_eq!(m.drain().len(), 2);
+    assert_eq!(complete_pending(&mut m).len(), 2);
     m.known.remove(&7);
     m.receive(FLASH, 10);
     directory(&mut m, 7, &[1]);
-    let hints = m.drain();
+    let hints = complete_pending(&mut m);
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].connection, 8);
 }
 #[test]
 fn changed_identity_revision_desktop_or_retired_directory_discards_old_hint() {
     for (epoch, roots) in [
-        (1, vec![(10, 2, 1)]),
-        (1, vec![(10, 1, 2)]),
-        (2, vec![(10, 1, 1)]),
+        (1, vec![registered(10, 2, 1, 1, 0)]),
+        (1, vec![registered(10, 1, 1, 2, 0)]),
+        (2, vec![registered(10, 1, 1, 1, 0)]),
         (1, vec![]),
     ] {
         let mut m = model();
         m.receive(FLASH, 10);
-        m.replace(epoch, roots).unwrap();
-        assert!(m.drain().is_empty());
+        m.replace(epoch, 2, roots).unwrap();
+        assert!(complete_pending(&mut m).is_empty());
     }
     let mut m = model();
     m.receive(FLASH, 10);
     m.delivered(7, &ServerEvent::WindowClosed { window_id: 1 });
-    assert!(m.drain().is_empty());
+    assert!(complete_pending(&mut m).is_empty());
     let mut m = model();
     m.receive(FLASH, 10);
-    assert!(m.replace(1, vec![(10, 1, 1), (10, 2, 1)]).is_err());
-    assert!(m.drain().is_empty());
+    assert!(
+        m.replace(
+            1,
+            1,
+            vec![registered(10, 1, 1, 1, 0), registered(10, 2, 1, 1, 0)]
+        )
+        .is_err()
+    );
+    assert!(complete_pending(&mut m).is_empty());
 }
 
 #[test]
@@ -106,13 +144,13 @@ fn unchanged_root_reconciliation_keeps_hint_without_replaying_it_to_new_director
     m.receive(FLASH, 10);
     // A directory refresh caused by an unrelated window keeps the same strong
     // source identity/revision and desktop epoch. No global revision is a source.
-    m.replace(1, vec![(10, 1, 1)]).unwrap();
+    m.replace(1, 1, vec![registered(10, 1, 1, 1, 0)]).unwrap();
     directory(&mut m, 7, &[1]);
     directory(&mut m, 8, &[1]);
-    let hints = m.drain();
+    let hints = complete_pending(&mut m);
     assert_eq!(hints.len(), 1);
     assert_eq!((hints[0].connection, hints[0].window_id), (7, 1));
-    assert!(m.drain().is_empty());
+    assert!(complete_pending(&mut m).is_empty());
 }
 #[test]
 fn hidden_observer_dispatch_filters_other_shell_messages_and_unregisters() {
@@ -130,7 +168,7 @@ fn hidden_observer_dispatch_filters_other_shell_messages_and_unregisters() {
             Some(LPARAM(11)),
         );
     }
-    assert!(observer.shared.borrow_mut().model.drain().is_empty());
+    assert!(complete_pending(&mut observer.shared.borrow_mut().model).is_empty());
     // SAFETY: same owned hidden window, testing the registered WndProc only.
     unsafe {
         let _ = SendMessageW(
@@ -146,7 +184,7 @@ fn hidden_observer_dispatch_filters_other_shell_messages_and_unregisters() {
             Some(LPARAM(10)),
         );
     }
-    let hints = observer.shared.borrow_mut().model.drain();
+    let hints = complete_pending(&mut observer.shared.borrow_mut().model);
     assert_eq!(hints.len(), 2);
     assert_ne!(hints[0].kind, hints[1].kind);
     observer.clear();
@@ -228,7 +266,17 @@ fn native_own_window_flash_reaches_registered_shell_observer() {
         let mut shared = observer.shared.borrow_mut();
         shared
             .model
-            .replace(1, vec![(source.0.0 as usize, target.id().value(), 1)])
+            .replace(
+                1,
+                1,
+                vec![registered(
+                    source.0.0 as usize,
+                    target.id().value(),
+                    1,
+                    1,
+                    0,
+                )],
+            )
             .unwrap();
         directory(&mut shared.model, 7, &[target.id().value()]);
     }
@@ -252,11 +300,7 @@ fn native_own_window_flash_reaches_registered_shell_observer() {
                 DispatchMessageW(&msg);
             }
         }
-        let hints: Vec<_> = observer
-            .shared
-            .borrow_mut()
-            .model
-            .drain()
+        let hints: Vec<_> = complete_pending(&mut observer.shared.borrow_mut().model)
             .into_iter()
             .filter(|hint| hint.kind == HintKind::Attention)
             .collect();
@@ -281,29 +325,31 @@ fn icon_and_attention_coalesce_independently_across_a_directory_refresh() {
     m.receive(FLASH, 10);
     m.receive(REDRAW, 10);
     directory(&mut m, 8, &[1]); // no replay to a new client
-    let mut hints = m.drain();
+    let mut hints = complete_pending(&mut m);
     assert_eq!(hints.len(), 2);
     assert!(hints.iter().all(|h| h.connection == 7 && h.window_id == 1));
     assert_ne!(hints.pop().unwrap().kind, hints.pop().unwrap().kind);
     m.receive(FLASH, 10);
     m.receive(REDRAW, 10);
-    m.replace(1, vec![(10, 1, 5)]).unwrap();
-    let hints = m.drain();
+    m.replace(1, 2, vec![registered(10, 1, 1, 5, 0)]).unwrap();
+    assert!(m.pending().iter().all(|hint| hint.revision == 5));
+    let hints = complete_pending(&mut m);
     assert_eq!(hints.len(), 2);
-    assert!(
-        hints
-            .iter()
-            .all(|h| h.kind == HintKind::Icon && h.revision == 5)
-    );
+    assert!(hints.iter().all(|h| h.kind == HintKind::Icon));
     m.receive(REDRAW, 10);
-    m.replace(1, vec![(10, 2, 1)]).unwrap(); // reused numeric HWND
-    assert!(m.drain().is_empty());
+    m.replace(1, 2, vec![registered(10, 2, 1, 1, 0)]).unwrap(); // reused numeric HWND
+    assert!(complete_pending(&mut m).is_empty());
 }
 
 #[test]
 fn redraw_bursts_fan_out_only_to_each_roots_existing_directory_grants() {
     let mut m = Model::default();
-    m.replace(1, vec![(10, 1, 1), (20, 2, 1)]).unwrap();
+    m.replace(
+        1,
+        1,
+        vec![registered(10, 1, 1, 1, 0), registered(20, 2, 1, 1, 0)],
+    )
+    .unwrap();
     directory(&mut m, 7, &[1, 2]);
     directory(&mut m, 8, &[1]);
     directory(&mut m, 9, &[]);
@@ -313,8 +359,7 @@ fn redraw_bursts_fan_out_only_to_each_roots_existing_directory_grants() {
         m.receive(REDRAW, 30); // no native root grant
     }
     directory(&mut m, 10, &[1, 2]); // new directory, no replay
-    let mut actual: Vec<_> = m
-        .drain()
+    let mut actual: Vec<_> = complete_pending(&mut m)
         .into_iter()
         .map(|h| {
             assert_eq!(h.kind, HintKind::Icon);
@@ -323,16 +368,20 @@ fn redraw_bursts_fan_out_only_to_each_roots_existing_directory_grants() {
         .collect();
     actual.sort_unstable();
     assert_eq!(actual, [(7, 1), (7, 2), (8, 1)]);
-    assert!(m.drain().is_empty());
+    assert!(complete_pending(&mut m).is_empty());
 }
 
 #[test]
 fn redraw_is_discarded_on_epoch_identity_or_directory_retirement() {
-    for (epoch, roots) in [(2, vec![(10, 1, 1)]), (1, vec![(10, 2, 1)]), (1, vec![])] {
+    for (epoch, roots) in [
+        (2, vec![registered(10, 1, 1, 1, 0)]),
+        (1, vec![registered(10, 2, 1, 1, 0)]),
+        (1, vec![]),
+    ] {
         let mut m = model();
         m.receive(REDRAW, 10);
-        m.replace(epoch, roots).unwrap();
-        assert!(m.drain().is_empty());
+        m.replace(epoch, 2, roots).unwrap();
+        assert!(complete_pending(&mut m).is_empty());
     }
     let mut owned = window(1);
     owned.role = WindowRole::Owned;
@@ -348,12 +397,12 @@ fn redraw_is_discarded_on_epoch_identity_or_directory_retirement() {
         let mut m = model();
         m.receive(REDRAW, 10);
         m.delivered(7, &event);
-        assert!(m.drain().is_empty());
+        assert!(complete_pending(&mut m).is_empty());
     }
     let mut m = model();
     m.receive(REDRAW, 10);
     m.known.remove(&7); // disconnect before drain
-    assert!(m.drain().is_empty());
+    assert!(complete_pending(&mut m).is_empty());
 }
 
 /// Actual actor/native-identity/control-queue path on a private non-input desktop.
@@ -364,12 +413,12 @@ mod actor {
     use super::*;
     use crate::runtime::cleanup::tests::{broker_runtime, native_test_desktop};
 
-    struct Window(HWND);
+    pub(super) struct Window(Option<HWND>);
     impl Window {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             // SAFETY: initially hidden, minimized, non-activating own window on
             // the private non-input desktop. No native input is used.
-            Self(unsafe {
+            Self(Some(unsafe {
                 CreateWindowExW(
                     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                     w!("STATIC"),
@@ -385,16 +434,48 @@ mod actor {
                     None,
                 )
                 .unwrap()
-            })
+            }))
+        }
+        pub(super) fn hwnd(&self) -> HWND {
+            self.0.unwrap()
+        }
+        pub(super) fn close(&mut self) {
+            if let Some(hwnd) = self.0.take() {
+                // SAFETY: destroys only this thread's own hidden fixture.
+                unsafe { DestroyWindow(hwnd).unwrap() };
+            }
         }
     }
     impl Drop for Window {
         fn drop(&mut self) {
-            // SAFETY: destroys only this thread's own hidden fixture.
-            unsafe { DestroyWindow(self.0).unwrap() };
+            self.close();
         }
     }
-    fn drain(receiver: &mut mpsc::Receiver<Outbound>) -> Vec<ServerEvent> {
+    pub(super) fn runtime(
+        windows: [HWND; 2],
+    ) -> (Runtime, mpsc::Receiver<Outbound>, [TrackedWindow; 2]) {
+        let observer = Observer::new().unwrap();
+        let (mut runtime, peer, mut received, _) = broker_runtime(false, false);
+        runtime.input_broker.take();
+        drop(peer);
+        runtime.state = SessionState::new(1).unwrap();
+        assert_eq!(runtime.state.connect("existing fixture".into()).unwrap(), 1);
+        runtime.attention = Some(observer);
+        let targets = windows.map(|hwnd| runtime.tracker.track(hwnd).unwrap());
+        for target in &targets {
+            runtime.catalog.authorize(target.clone(), false).unwrap();
+        }
+        runtime.observed = 0;
+        runtime.require_observed().unwrap();
+        assert!(
+            targets
+                .iter()
+                .all(|t| runtime.announced.contains_key(&t.id().value()))
+        );
+        drain(&mut received);
+        (runtime, received, targets)
+    }
+    pub(super) fn drain(receiver: &mut mpsc::Receiver<Outbound>) -> Vec<ServerEvent> {
         std::iter::from_fn(|| receiver.try_recv().ok())
             .map(|event| match event {
                 Outbound::Control(event) => event,
@@ -402,7 +483,7 @@ mod actor {
             })
             .collect()
     }
-    fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
+    pub(super) fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
         let (events, mut received) = mpsc::channel(16);
         let (result, mut connection) = oneshot::channel();
         runtime.message(Message::Connect {
@@ -417,7 +498,11 @@ mod actor {
         drain(&mut received);
         (connection.try_recv().unwrap(), received)
     }
-    fn list(runtime: &mut Runtime, connection: u64, received: &mut mpsc::Receiver<Outbound>) {
+    pub(super) fn list(
+        runtime: &mut Runtime,
+        connection: u64,
+        received: &mut mpsc::Receiver<Outbound>,
+    ) {
         runtime.message(Message::Control {
             connection,
             request: ControlRequest {
@@ -440,7 +525,7 @@ mod actor {
                 observer.hwnd,
                 message,
                 Some(WPARAM(REDRAW)),
-                Some(LPARAM(source.0.0 as isize)),
+                Some(LPARAM(source.hwnd().0 as isize)),
             )
         };
     }
@@ -477,24 +562,9 @@ mod actor {
         let marker = Window::new();
         // Create all native UI before the tracker so setup CREATE events cannot
         // be mistaken for a later marker or cross a root snapshot.
-        let observer = Observer::new().unwrap();
-        let (mut runtime, peer, mut received, _) = broker_runtime(false, false);
-        runtime.input_broker.take();
-        drop(peer);
-        runtime.state = SessionState::new(1).unwrap();
-        assert_eq!(runtime.state.connect("existing fixture".into()).unwrap(), 1);
-        runtime.attention = Some(observer);
-        let marker_target = runtime.tracker.track(marker.0).unwrap();
-        let mut ids = Vec::new();
-        for window in [&first, &second] {
-            let target = runtime.tracker.track(window.0).unwrap();
-            ids.push(target.id().value());
-            runtime.catalog.authorize(target, false).unwrap();
-        }
-        runtime.observed = 0;
-        runtime.require_observed().unwrap();
-        assert!(ids.iter().all(|id| runtime.announced.contains_key(id)));
-        drain(&mut received);
+        let (mut runtime, mut received, targets) = runtime([first.hwnd(), second.hwnd()]);
+        let marker_target = runtime.tracker.track(marker.hwnd()).unwrap();
+        let mut ids: Vec<_> = targets.iter().map(|target| target.id().value()).collect();
         let (connection2, mut received2) = connect(&mut runtime);
         let (_, mut unlisted) = connect(&mut runtime);
         list(&mut runtime, 1, &mut received);
@@ -514,13 +584,13 @@ mod actor {
         runtime.announce_attention();
         assert!(drain(&mut received).is_empty());
 
-        let target = runtime.tracker.track(first.0).unwrap();
+        let target = runtime.tracker.track(first.hwnd()).unwrap();
         let previous_revision = target.snapshot().unwrap().input_revision;
         redraw(&runtime, &first);
         // SAFETY: changes only the enabled state of our private fixture. This
         // is read by the real snapshot and invalidates input, not root identity.
         unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(first.0, false);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(first.hwnd(), false);
         }
         native_test_desktop::state_change_marker(&runtime.tracker, &marker_target);
         let current = target.snapshot().unwrap();
@@ -538,10 +608,10 @@ mod actor {
         // the private non-input desktop, which is never switched to the user.
         // Merely clearing WS_MINIMIZE does not restore Windows' show state.
         unsafe {
-            let _ = ShowWindow(first.0, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(first.0, SW_HIDE);
-            assert!(!IsWindowVisible(first.0).as_bool());
-            assert!(!IsIconic(first.0).as_bool());
+            let _ = ShowWindow(first.hwnd(), SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(first.hwnd(), SW_HIDE);
+            assert!(!IsWindowVisible(first.hwnd()).as_bool());
+            assert!(!IsIconic(first.hwnd()).as_bool());
         }
         runtime.announce_attention();
         assert!(drain(&mut received).is_empty());
@@ -560,16 +630,16 @@ mod actor {
         redraw(&runtime, &second);
         // SAFETY: changes only our own private fixture's native owner. Both
         // HWNDs stay on this test thread; no user window is acquired or changed.
-        unsafe { SetWindowLongPtrW(second.0, GWLP_HWNDPARENT, first.0.0 as isize) };
+        unsafe { SetWindowLongPtrW(second.hwnd(), GWLP_HWNDPARENT, first.hwnd().0 as isize) };
         assert_eq!(
             runtime
                 .tracker
-                .track(second.0)
+                .track(second.hwnd())
                 .unwrap()
                 .snapshot()
                 .unwrap()
                 .owner,
-            Some(first.0)
+            Some(first.hwnd())
         );
         runtime.announce_attention();
         assert!(drain(&mut received).is_empty());
