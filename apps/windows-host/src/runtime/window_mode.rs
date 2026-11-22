@@ -71,7 +71,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn mode_target(&self, connection: u64, attachment: u64) -> Result<TrackedWindow> {
+    pub(super) fn mode_target(&self, connection: u64, attachment: u64) -> Result<TrackedWindow> {
         self.require_selected(connection, attachment)?;
         ensure!(
             self.authority.allowed() && self.ordinary_desktop_ready(),

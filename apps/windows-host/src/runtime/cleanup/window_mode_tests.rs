@@ -33,8 +33,18 @@ fn invalid_mode_requests_leave_the_selected_window_and_lease_untouched() {
     let _apartment = native::Apartment::new().unwrap();
     let window = OwnedWindow::new(false);
     let (mut host, mut events, connection, attachment, before) = window_runtime(&window);
-    observe_fixture(&mut host);
+    // These admission checks must reject before catalog discovery. The input
+    // controller lives on the ordinary desktop, whose unrelated windows may
+    // legitimately keep changing throughout the test.
     drain(&mut events);
+    let hidden = host
+        .mode_target(connection, attachment)
+        .err()
+        .expect("hidden root admitted");
+    assert!(
+        hidden.to_string().contains("hidden or disabled"),
+        "{hidden:#}"
+    );
     change(
         &mut host,
         connection,
@@ -50,14 +60,6 @@ fn invalid_mode_requests_leave_the_selected_window_and_lease_untouched() {
         112,
         0,
         WindowModeAction::Restore,
-    );
-    change(
-        &mut host,
-        connection,
-        attachment,
-        113,
-        1,
-        WindowModeAction::Minimize,
     );
     host.desktop_ready_revision = None;
     change(
@@ -87,7 +89,6 @@ fn invalid_mode_requests_leave_the_selected_window_and_lease_untouched() {
         [
             (111, attachment + 1, ErrorCode::InvalidRequest),
             (112, attachment, ErrorCode::InvalidRequest),
-            (113, attachment, ErrorCode::InvalidRequest),
             (114, attachment, ErrorCode::SessionUnavailable),
         ]
     );
