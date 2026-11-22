@@ -6,6 +6,7 @@ fn window(id: u64) -> WindowInfo {
         window_id: id,
         app_id: 1,
         role: WindowRole::Independent,
+        frame: None,
         parent_window_id: None,
         title: "own fixture".into(),
         process_id: 1,

@@ -1,0 +1,290 @@
+//! These fixtures are never shown or activated. Native nonclient calculation,
+//! styles, HWND lifetime and physical snapshots are real; no user input or
+//! visible-user-window enumeration is used.
+use super::*;
+use anyremote_windows_control::WindowTracker;
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+    },
+    core::w,
+};
+
+#[derive(Clone, Copy)]
+enum Mode {
+    System,
+    ClientCaption,
+}
+
+unsafe extern "system" fn procedure(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: WM_NCCREATE receives our live Box<Mode>; the fixture retains it
+    // until after DestroyWindow. Only our own window messages carry these pointers.
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        let mode = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mode;
+        if message == WM_NCCALCSIZE && !mode.is_null() && matches!(*mode, Mode::ClientCaption) {
+            // Keep the supplied outer rectangle as the complete client area,
+            // despite retaining WS_CAPTION, as a custom title bar does.
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+struct Fixture {
+    hwnd: HWND,
+    _mode: Box<Mode>,
+    _pixels: native::PhysicalPixels,
+}
+impl Fixture {
+    fn new(style: WINDOW_STYLE, extended: WINDOW_EX_STYLE, mode: Mode) -> Self {
+        let pixels = native::PhysicalPixels::new().unwrap();
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            // SAFETY: static class and callback in this process, with no external code.
+            unsafe {
+                assert_ne!(
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(procedure),
+                        hInstance: HINSTANCE(GetModuleHandleW(None).unwrap().0),
+                        lpszClassName: w!("AnyRemote.Frame.PrivateFixture"),
+                        ..Default::default()
+                    }),
+                    0
+                );
+            }
+        });
+        let mode = Box::new(mode);
+        // SAFETY: no WS_VISIBLE or ShowWindow, activation or input. The local
+        // state stays live until this exact own window is destroyed on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                extended | WS_EX_NOACTIVATE,
+                w!("AnyRemote.Frame.PrivateFixture"),
+                w!("Native frame fixture"),
+                style,
+                100,
+                100,
+                640,
+                480,
+                None,
+                None,
+                Some(HINSTANCE(GetModuleHandleW(None).unwrap().0)),
+                Some((&*mode as *const Mode).cast()),
+            )
+            .unwrap()
+        };
+        // SAFETY: read-only verification of the newly created own fixture.
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        Self {
+            hwnd,
+            _mode: mode,
+            _pixels: pixels,
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: same-thread exact own window; state is dropped afterwards.
+        unsafe { DestroyWindow(self.hwnd).unwrap() };
+    }
+}
+
+fn snapshot(target: &TrackedWindow) -> WindowSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match target.snapshot() {
+            Ok(value) => return value,
+            Err(anyremote_windows_control::Error::StateChanged) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            error => panic!("fixture snapshot: {error:?}"),
+        }
+    }
+}
+fn stable_read(target: &TrackedWindow) -> (WindowSnapshot, Option<WindowFrame>) {
+    let expected = snapshot(target);
+    // Ordinary initial/native snapshots are stable; Unknown is never silently
+    // retried into a positive classification here.
+    let frame = read(target, &expected);
+    (expected, frame)
+}
+fn read(target: &TrackedWindow, expected: &WindowSnapshot) -> Option<WindowFrame> {
+    super::read(target, expected, native::monitor_dpi(target).ok()?)
+}
+fn all(system_caption: bool) -> WindowFrame {
+    WindowFrame {
+        system_caption,
+        can_minimize: true,
+        can_maximize: true,
+        can_resize: true,
+    }
+}
+
+#[test]
+fn native_normal_maximized_and_tool_frames_have_a_nonclient_caption() {
+    for (style, extended) in [
+        (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
+        (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, WINDOW_EX_STYLE(0)),
+        (WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW),
+    ] {
+        let fixture = Fixture::new(style, extended, Mode::System);
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(fixture.hwnd).unwrap();
+        let (snapshot, actual) = stable_read(&target);
+        assert_eq!(snapshot.maximized, style.contains(WS_MAXIMIZE));
+        assert_eq!(
+            actual,
+            Some(all(true)),
+            "style={style:?}, snapshot={snapshot:?}"
+        );
+    }
+}
+
+#[test]
+fn native_fixed_frame_and_captionless_frame_preserve_style_hints() {
+    for (style, expected) in [
+        (
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            WindowFrame {
+                system_caption: true,
+                can_minimize: true,
+                can_maximize: false,
+                can_resize: false,
+            },
+        ),
+        (
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+            all(false),
+        ),
+    ] {
+        let fixture = Fixture::new(style, WINDOW_EX_STYLE(0), Mode::System);
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(fixture.hwnd).unwrap();
+        assert_eq!(stable_read(&target).1, Some(expected));
+    }
+}
+
+#[test]
+fn native_custom_client_caption_does_not_duplicate_a_system_title_bar() {
+    let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::ClientCaption);
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let (snapshot, actual) = stable_read(&target);
+    assert_eq!(snapshot.client, snapshot.window);
+    assert_eq!(
+        style(fixture.hwnd, GWL_STYLE).unwrap() & WS_CAPTION.0,
+        WS_CAPTION.0
+    );
+    assert_eq!(actual, Some(all(false)));
+}
+
+#[test]
+fn native_minimized_frame_and_ended_lifetime_are_unknown() {
+    let fixture = Fixture::new(
+        WS_OVERLAPPEDWINDOW | WS_MINIMIZE,
+        WINDOW_EX_STYLE(0),
+        Mode::System,
+    );
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let expected = snapshot(&target);
+    assert!(expected.minimized);
+    assert_eq!(read(&target, &expected), None);
+    drop(fixture);
+    assert_eq!(read(&target, &expected), None);
+}
+
+#[test]
+fn a_stale_directory_snapshot_or_stopped_observer_cannot_publish_frame_hints() {
+    let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let expected = snapshot(&target);
+    // SAFETY: resize only this test's hidden non-activating window. No foreign
+    // HWND, z-order, activation, system display or input operation is involved.
+    unsafe {
+        SetWindowPos(
+            fixture.hwnd,
+            None,
+            0,
+            0,
+            650,
+            490,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap()
+    };
+    let current = snapshot(&target);
+    assert_ne!(expected.window, current.window);
+    assert_eq!(read(&target, &expected), None);
+    assert_eq!(read(&target, &current), Some(all(true)));
+    drop(tracker);
+    assert_eq!(read(&target, &current), None);
+}
+
+#[test]
+fn partial_caption_menu_and_mixed_dpi_geometry_stay_unknown() {
+    let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let expected = snapshot(&target);
+    let attrs = attributes(&target, &expected, native::monitor_dpi(&target).unwrap()).unwrap();
+    assert_eq!(classify(&expected, attrs), Some(all(true)));
+    let mut partial = expected.clone();
+    partial.client.top -= 1;
+    assert_eq!(classify(&partial, attrs), None);
+    let mut wrapped_menu = expected.clone();
+    wrapped_menu.client.top += attrs.caption_height;
+    assert_eq!(
+        classify(&wrapped_menu, Attributes { menu: 1, ..attrs }),
+        None
+    );
+    let mut eaten_menu = expected.clone();
+    eaten_menu.client.top = eaten_menu.window.top;
+    assert_eq!(classify(&eaten_menu, Attributes { menu: 1, ..attrs }), None);
+    let mut mixed = expected.clone();
+    mixed.dpi += 24;
+    assert_eq!(classify(&mixed, attrs), None);
+    assert_eq!(super::read(&target, &expected, expected.dpi + 24), None);
+    assert!(!same_sample(&expected, &mixed));
+    let mut interrupted = expected.clone();
+    interrupted.input_revision += 1;
+    assert!(!same_sample(&expected, &interrupted));
+    let mut unrelated = expected.clone();
+    unrelated.revision += 1;
+    assert!(same_sample(&expected, &unrelated));
+}
+
+#[test]
+fn native_frame_metadata_only_leaves_the_independent_root_directory() {
+    let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let mut member = crate::family::Member {
+        snapshot: snapshot(&target),
+        target,
+        app_id: 1,
+        parent: None,
+        role: anyremote_session::WindowRole::Independent,
+        z_order: 0,
+    };
+    assert_eq!(member.info().unwrap().frame, Some(all(true)));
+    member.role = anyremote_session::WindowRole::Owned;
+    assert_eq!(member.info().unwrap().frame, None);
+    member.role = anyremote_session::WindowRole::Menu;
+    assert_eq!(member.info().unwrap().frame, None);
+}

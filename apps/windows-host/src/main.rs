@@ -70,6 +70,8 @@ mod text;
 #[cfg(windows)]
 mod text_fixture;
 #[cfg(windows)]
+mod window_frame;
+#[cfg(windows)]
 mod window_icon;
 #[cfg(windows)]
 mod window_progress;

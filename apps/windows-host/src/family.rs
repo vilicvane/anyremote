@@ -115,15 +115,19 @@ pub(crate) struct Member {
 
 impl Member {
     pub fn info(&self) -> Result<WindowInfo> {
+        let monitor_dpi = native::monitor_dpi(&self.target)?;
         Ok(WindowInfo {
             window_id: self.target.id().value(),
             app_id: self.app_id,
             parent_window_id: self.parent,
             role: self.role,
+            frame: (self.role == WindowRole::Independent)
+                .then(|| crate::window_frame::read(&self.target, &self.snapshot, monitor_dpi))
+                .flatten(),
             title: native::title(&self.target)?,
             process_id: self.snapshot.pid,
             dpi: self.snapshot.dpi,
-            monitor_dpi: native::monitor_dpi(&self.target)?,
+            monitor_dpi,
             geometry: crate::window_stream::geometry(
                 &self.snapshot,
                 [self.snapshot.window.left, self.snapshot.window.top],
