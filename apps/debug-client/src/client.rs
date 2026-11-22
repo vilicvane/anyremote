@@ -294,7 +294,7 @@ impl Client {
                 .and_then(|id| self.core.windows.iter().find(|w| w.window_id == id))
                 .cloned()
             {
-                self.view.viewer.update_frame(window.frame)?;
+                self.view.viewer.sync_source_frame(&window)?;
                 if self.core.window_mode_control {
                     self.view
                         .modes
@@ -806,11 +806,14 @@ impl Client {
             if follow.is_none()
                 && !self.view.modes.blocks_input()
                 && self.observer.is_some()
-                && *mode == anyremote_session::WindowViewportMode::Adapted
+                && (*mode == anyremote_session::WindowViewportMode::Adapted
+                    || self.view.viewer.fixed_source_size())
             {
-                self.view
-                    .viewer
-                    .accept_native_size(*attachment, request.viewport, *size)?;
+                self.view.viewer.accept_native_size(
+                    *attachment,
+                    request.viewport,
+                    crate::viewport::scale(*size, request.viewport.dpi, *monitor_dpi),
+                )?;
             }
             if self.observer.is_some() && follow.is_none() && !self.view.modes.blocks_input() {
                 self.view.layout = Some(viewport_state::ConfirmedLayout {

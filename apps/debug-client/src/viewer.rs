@@ -694,6 +694,7 @@ pub struct Viewer {
     hwnd: HWND,
     surface: HWND,
     state: Rc<NativeState>,
+    source_frame: Cell<Option<(anyremote_session::WindowFrame, [u32; 2])>>,
     last_title: RefCell<String>,
     _classes: state::Classes,
     _dpi: Rc<state::Dpi>,
@@ -773,6 +774,7 @@ impl Viewer {
             hwnd,
             surface: HWND::default(),
             state,
+            source_frame: Cell::new(None),
             last_title: RefCell::new("AnyRemote protocol debug viewer".into()),
             _classes: classes,
             _dpi: dpi,
@@ -900,7 +902,7 @@ impl Viewer {
     }
 
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
-        self.update_frame(window.frame)?;
+        self.sync_source_frame(window)?;
         // SAFETY: top-level HWND belongs to this viewer thread and is PMv2.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let extent = viewport::local_client_extent(window, dpi);
@@ -916,6 +918,7 @@ impl Viewer {
     }
 
     pub fn configure_desktop(&self, display: &DisplayInfo) -> Result<()> {
+        self.source_frame.set(None);
         self.update_frame(Some(frame::STANDARD))?;
         // SAFETY: this PMv2 top-level HWND belongs to the viewer thread.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
@@ -1002,7 +1005,7 @@ impl Viewer {
         actual: [u32; 2],
     ) -> Result<()> {
         let _scope = self.state.enter();
-        let Some(mut view) = self
+        let Some(view) = self
             .state
             .mapped_view
             .get()
@@ -1010,7 +1013,17 @@ impl Viewer {
         else {
             return Ok(());
         };
-        if actual == requested.size || actual.contains(&0) || self.state.modal_depth.get() != 0 {
+        self.resize_native_client(view, requested.size, actual)
+    }
+
+    fn resize_native_client(
+        &self,
+        mut view: MappedView,
+        current: [u32; 2],
+        actual: [u32; 2],
+    ) -> Result<()> {
+        let _scope = self.state.enter();
+        if actual == current || actual.contains(&0) || self.state.modal_depth.get() != 0 {
             return Ok(());
         }
         // SAFETY: the current monitor and native frame belong to our own HWND.

@@ -25,6 +25,46 @@ pub(super) fn style_for(style: WINDOW_STYLE, frame: WindowFrame) -> WINDOW_STYLE
 }
 
 impl Viewer {
+    pub(crate) fn fixed_source_size(&self) -> bool {
+        self.state
+            .frame
+            .get()
+            .is_some_and(|frame| !frame.can_resize)
+    }
+
+    pub(crate) fn sync_source_frame(&self, window: &WindowInfo) -> Result<()> {
+        let Some(frame) = window.frame else {
+            return Ok(());
+        };
+        self.update_frame(Some(frame))?;
+        if window.minimized || !window.visible {
+            return Ok(());
+        }
+        // SAFETY: the viewer owns the PMv2 root. Both extents are compared
+        // in pixels of the local monitor, including system-scaled source apps.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let natural = viewport::local_client_extent(window, dpi);
+        let previous = self.source_frame.replace(Some((frame, natural)));
+        let Some(view) = self.state.mapped_view.get() else {
+            return Ok(());
+        };
+        let Some(local) = self.local_viewport(view.attachment) else {
+            return Ok(());
+        };
+        if previous == Some((frame, natural)) || local.size == natural {
+            return Ok(());
+        }
+        if !frame.can_resize {
+            self.resize_native_client(view, local.size, natural)?;
+        } else if previous.is_some_and(|(old, _)| old == frame) {
+            // A running viewport request may already be settling. Only a
+            // change of decoration reasserts the user's resizable viewport.
+            return Ok(());
+        }
+        self.retry_viewport(view.attachment);
+        Ok(())
+    }
+
     pub(crate) fn handles_hit(&self, hit: WindowHit) -> bool {
         can_handle(hit, self.state.frame.get())
     }
@@ -209,6 +249,52 @@ mod tests {
         // SAFETY: query only the test's own hidden PMv2 window.
         unsafe { ClientToScreen(hwnd, &mut origin) }.ok().unwrap();
         (origin, client_extent(hwnd).unwrap())
+    }
+
+    #[test]
+    fn custom_frame_reflows_once_and_a_fixed_window_tracks_its_natural_extent() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let mut source = crate::test_support::window(false, 1);
+        // SAFETY: only the isolated viewer window is inspected.
+        source.monitor_dpi = unsafe { GetDpiForWindow(viewer.hwnd) };
+        source.geometry.client = [4, 31, 512, 346];
+        source.frame = Some(STANDARD);
+        viewer.configure_mapping(43, &source).unwrap();
+        drain_routed();
+        let custom = WindowFrame {
+            system_caption: false,
+            ..STANDARD
+        };
+        source.frame = Some(custom);
+        source.geometry.client[1] = 1;
+        viewer.sync_source_frame(&source).unwrap();
+        let sizes = || {
+            drain_routed()
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Viewport { current, .. } => Some(current.size),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(), [[508, 315]]);
+        viewer.sync_source_frame(&source).unwrap();
+        assert!(sizes().is_empty());
+        source.frame = Some(WindowFrame {
+            can_resize: false,
+            ..custom
+        });
+        source.geometry.client[2] += 10;
+        source.geometry.client[3] += 5;
+        viewer.sync_source_frame(&source).unwrap();
+        assert_eq!(client_extent(viewer.hwnd).unwrap(), [518, 350]);
+        assert_eq!(sizes(), [[518, 350]]);
+        source.geometry.client[2] -= 20;
+        viewer.sync_source_frame(&source).unwrap();
+        assert_eq!(sizes(), [[498, 350]]);
+        viewer.sync_source_frame(&source).unwrap();
+        assert!(sizes().is_empty());
     }
 
     #[test]

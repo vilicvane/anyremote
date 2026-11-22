@@ -238,7 +238,7 @@ impl Client {
                     .iter()
                     .find(|window| Some(window.window_id) == attachment.target.window_id())
                 {
-                    view.viewer.update_frame(window.frame)?;
+                    view.viewer.sync_source_frame(window)?;
                     if self.core.window_mode_control {
                         view.modes.observe(window.mode, Some(attachment.id) == next);
                     }
