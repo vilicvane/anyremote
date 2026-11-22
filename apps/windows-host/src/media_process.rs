@@ -1105,6 +1105,11 @@ pub(crate) mod tests {
 
     // These workers exercise real anonymous pipes and Job termination, but have
     // no WGC, windows, input, credentials, or public executable test switches.
+    // PowerShell initialization is fixture setup, not the native worker's
+    // startup-performance contract or the operation under test. Keep one
+    // absolute setup bound; only a real Ready event ends this phase.
+    const FIXTURE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
     pub(super) fn worker(mode: &str) -> MediaProcess {
         let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -1143,6 +1148,7 @@ function Write-DiagnosticBurst {
     }
     $diagnostics.Flush()
 }
+if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'stall_startup') { [Threading.Thread]::Sleep(-1) }
 Send-Event '"Ready"'
 if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'exit') { exit 0 }
 $credits = 0
@@ -1178,7 +1184,12 @@ while ($null -ne ($request = Read-Command)) {
         let mut command = ProcessCommand::new(path);
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         command.env("ANYREMOTE_PRIVATE_TEST_MODE", mode);
-        MediaProcess::spawn(command, 0, 0, OPERATION_TIMEOUT).unwrap()
+        let mut process = MediaProcess::spawn(command, 0, 0, OPERATION_TIMEOUT).unwrap();
+        // Extend only the test fixture's initial deadline from the original
+        // pre-spawn instant. No reset on wakes, and no operation/reader timeout
+        // changes: production startup remains OPERATION_TIMEOUT.
+        *process.progress.startup.as_mut().unwrap() += FIXTURE_STARTUP_TIMEOUT - OPERATION_TIMEOUT;
+        process
     }
 
     pub(super) fn ready(process: &mut MediaProcess) {
@@ -1347,30 +1358,83 @@ while ($null -ne ($request = Read-Command)) {
     }
 
     #[test]
+    fn missing_or_late_ready_is_a_sticky_startup_failure_with_confirmed_owned_exit() {
+        for late_ready in [false, true] {
+            let mut process = worker("stall_startup");
+            let original_pid = process.child.id();
+            process.progress.startup = Some(Instant::now());
+            if late_ready {
+                // A receipt stamped after the fixed cutoff must not clear it.
+                // The real child deliberately never sends Ready in this mode.
+                process.shared.push(Notice::Event(Event::Ready));
+            }
+            let error = process.poll().unwrap_err().to_string();
+            assert!(error.contains("startup timed out"), "{error}");
+            assert!(!process.ready);
+            assert!(!process.shutdown_started);
+            let failure = process.failure.clone();
+            assert!(process.poll().is_err());
+            assert!(process.set_scene(None).is_err());
+            assert_eq!(process.failure, failure);
+            assert_eq!(process.child.id(), original_pid);
+            let error = process.shutdown().unwrap_err().to_string();
+            assert!(error.contains("startup timed out"), "{error}");
+            assert!(error.contains("exit confirmed"), "{error}");
+            assert!(process.exited);
+            assert!(process.child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn blocked_shutdown_has_a_bounded_forced_exit() {
         let mut process = worker("stall_shutdown");
+        let original_pid = process.child.id();
         ready(&mut process);
+        assert!(process.progress.startup.is_none());
+        assert!(process.child.try_wait().unwrap().is_none());
         process.timeout = Duration::from_millis(100);
         let started = Instant::now();
         let error = process.shutdown().unwrap_err().to_string();
         assert!(error.contains("shutdown timed out"), "{error}");
         assert!(error.contains("exit confirmed"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!process.stop_applied);
+        assert!(process.exited);
+        assert_eq!(process.child.id(), original_pid);
         assert!(process.child.try_wait().unwrap().is_some());
     }
 
     #[test]
     fn unexpected_clean_exit_is_still_a_sticky_failure() {
         let mut process = worker("exit");
-        let end = Instant::now() + OPERATION_TIMEOUT;
-        while process.poll().is_ok() {
-            assert!(Instant::now() < end);
-            process
-                .shared
-                .wait(end.saturating_duration_since(Instant::now()));
-        }
-        assert!(process.failure.is_some());
+        let original_pid = process.child.id();
+        let end = process.progress.startup.unwrap();
+        // The pipe can close before the process handle signals. Establish the
+        // original child's natural exit first; otherwise poll's correct EOF
+        // containment could terminate it before PowerShell finishes exiting.
+        assert!(
+            wait_process(
+                &process.child,
+                end.saturating_duration_since(Instant::now())
+            )
+            .unwrap(),
+            "fixture did not exit within its setup deadline"
+        );
+        assert!(process.child.try_wait().unwrap().unwrap().success());
+        assert!(process.poll().is_err());
+        let failure = process.failure.clone().unwrap();
+        // Either the pipe reader or process handle can report this real clean
+        // exit first. A fixture startup timeout is not this test's success.
+        assert!(
+            failure == "media worker protocol: worker closed its output pipe"
+                || failure.starts_with("media worker exited unexpectedly: "),
+            "{failure}"
+        );
+        assert!(process.poll().is_err());
+        assert_eq!(process.failure.as_deref(), Some(failure.as_str()));
         assert!(process.shutdown().is_err());
         assert!(process.exited);
+        assert_eq!(process.child.id(), original_pid);
+        assert!(process.child.try_wait().unwrap().unwrap().success());
     }
 }
