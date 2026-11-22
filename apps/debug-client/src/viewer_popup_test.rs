@@ -197,8 +197,17 @@ fn exercise() {
             &frame.mapping
         ));
         assert_eq!(
-            viewer.image_rect_to_surface(&frame, [480, 52, 480, 63]),
-            Some([440, 32, 440, 43])
+            viewer.ime_placement(
+                &frame,
+                crate::ime::ImePlacement {
+                    caret: [480, 52, 480, 63],
+                    document: [400, 35, 525, 100]
+                }
+            ),
+            Some(crate::ime::ImePlacement {
+                caret: [440, 32, 440, 43],
+                document: [360, 15, 485, 80]
+            })
         );
         SendMessageW(
             hwnd,
@@ -262,7 +271,13 @@ fn exercise() {
     }
     assert!(
         viewer
-            .image_rect_to_surface(&open, [480, 52, 480, 63])
+            .ime_placement(
+                &open,
+                crate::ime::ImePlacement {
+                    caret: [480, 52, 480, 63],
+                    document: [400, 35, 525, 100]
+                }
+            )
             .is_none()
     );
 }

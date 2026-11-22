@@ -835,12 +835,22 @@ impl Viewer {
         Crop::for_frame(header, self.state.mapped_only.get())
     }
 
-    pub fn image_rect_to_surface(&self, header: &VideoHeader, rect: [i32; 4]) -> Option<[i32; 4]> {
+    pub fn ime_placement(
+        &self,
+        header: &VideoHeader,
+        image: crate::ime::ImePlacement,
+    ) -> Option<crate::ime::ImePlacement> {
         let _scope = self.state.enter();
         let root = self.source_crop(header);
         let extent = self.size().ok()?;
-        root.local_rect(rect, extent)
-            .or_else(|| popup::caret(rect, root, extent))
+        let project = |rect| {
+            root.local_rect(rect, extent)
+                .or_else(|| popup::caret(rect, root, extent))
+        };
+        Some(crate::ime::ImePlacement {
+            caret: project(image.caret)?,
+            document: project(image.document)?,
+        })
     }
 
     pub fn popup_window(&self, header: &VideoHeader, crop: Crop) -> Result<Option<(HWND, Popup)>> {

@@ -128,6 +128,45 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     };
     let hwnd = window.0;
     let input = InputContext::get(hwnd).expect("interactive Windows IMM context");
+    // An owned dialog can extend to the left of the viewer. The IME asks
+    // the focused surface for both the caret and the dialog in screen pixels.
+    write_local(|s| {
+        s.placement = Some(ImePlacement {
+            caret: [-20, 8, -20, 24],
+            document: [-50, 0, 65, 75],
+        })
+    });
+    let mut position = IMECHARPOSITION {
+        dwSize: size_of::<IMECHARPOSITION>() as u32,
+        ..Default::default()
+    };
+    let mut origin = POINT::default();
+    // SAFETY: the test owns the window and supplies a complete writable structure.
+    unsafe {
+        assert!(ClientToScreen(hwnd, &mut origin).as_bool());
+        assert_eq!(
+            request(
+                hwnd,
+                IMR_QUERYCHARPOSITION as usize,
+                (&raw mut position) as isize
+            )
+            .0,
+            1
+        );
+    }
+    assert_eq!(
+        (position.pt.x, position.pt.y, position.cLineHeight),
+        (origin.x - 20, origin.y + 8, 16)
+    );
+    assert_eq!(
+        position.rcDocument,
+        RECT {
+            left: origin.x - 50,
+            top: origin.y,
+            right: origin.x + 65,
+            bottom: origin.y + 75
+        }
+    );
     set_position(hwnd, Some([5, 4, 6, 15]), 1);
     let mut c = CANDIDATEFORM::default();
     // SAFETY: input belongs to this HWND, and the output is a sized Win32 form.

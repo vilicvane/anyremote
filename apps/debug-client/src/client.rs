@@ -219,16 +219,16 @@ impl Client {
                 }
             }
         }
-        let caret = frame.and_then(|header| {
+        let placement = frame.and_then(|header| {
             self.view
                 .viewer
-                .image_rect_to_surface(header, self.ime.caret_in_image(header)?)
+                .ime_placement(header, self.ime.placement_in_image(header)?)
         });
         crate::native_ime::sync(
             self.view.viewer.surface_hwnd(),
             self.ime.editor(),
             self.ime.context(),
-            caret,
+            placement,
         );
         if self.ime_unavailable && self.ime.editor().is_some() {
             self.ime_unavailable = false;

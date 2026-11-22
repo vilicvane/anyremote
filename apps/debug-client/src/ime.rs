@@ -26,6 +26,14 @@ pub(crate) struct Editor {
     pub native_composition: bool,
 }
 
+/// The insertion point and the visible client area of the window hosting the
+/// editor. Both rectangles must refer to the same frame and coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImePlacement {
+    pub caret: [i32; 4],
+    pub document: [i32; 4],
+}
+
 pub(crate) enum Edit {
     Start,
     Update(Preedit),
@@ -76,7 +84,7 @@ impl Ime {
         self.context.as_ref()
     }
 
-    pub fn caret_in_image(&self, frame: &VideoHeader) -> Option<[i32; 4]> {
+    pub fn placement_in_image(&self, frame: &VideoHeader) -> Option<ImePlacement> {
         let editor = self.editor()?;
         let context = self.context.as_ref()?;
         let observed = self.geometry.as_ref()?;
@@ -103,12 +111,25 @@ impl Ime {
             return None;
         }
         let [x, y] = frame.mapping.origin();
-        Some([
-            caret[0].checked_sub(x)?,
-            caret[1].checked_sub(y)?,
-            caret[2].checked_sub(x)?,
-            caret[3].checked_sub(y)?,
-        ])
+        let bounds = g.client;
+        let extent = [
+            i32::try_from(frame.size[0]).ok()?,
+            i32::try_from(frame.size[1]).ok()?,
+        ];
+        let document = std::array::from_fn(|i| {
+            bounds[i]
+                .saturating_sub([x, y][i % 2])
+                .clamp(0, extent[i % 2])
+        });
+        Some(ImePlacement {
+            caret: [
+                caret[0].checked_sub(x)?,
+                caret[1].checked_sub(y)?,
+                caret[2].checked_sub(x)?,
+                caret[3].checked_sub(y)?,
+            ],
+            document,
+        })
     }
 
     pub fn enqueue(&mut self, editor: Editor, edit: Edit) {

@@ -1,7 +1,7 @@
 //! Local IMM adapter. All calls and caches belong exclusively to the mapped
 //! surface's GUI thread. A window procedure never waits for the remote editor.
 use crate::{
-    ime::{Edit, Editor},
+    ime::{Edit, Editor, ImePlacement},
     viewer::{self, Event},
 };
 mod input_scopes;
@@ -25,7 +25,7 @@ use windows::Win32::{
 struct Local {
     editor: Option<Editor>,
     composing: bool,
-    caret: Option<[i32; 4]>,
+    placement: Option<ImePlacement>,
     cursor: u32,
     feed: Option<Surrounding>,
     context_revision: Option<u64>,
@@ -206,8 +206,8 @@ fn cancel(hwnd: HWND) {
 /// Reapply it so the input method updates an already visible candidate popup.
 pub(crate) fn reposition(hwnd: HWND) {
     let _scope = viewer::enter_window(hwnd);
-    if let Some(caret) = read_local(|s| s.caret) {
-        set_position(hwnd, Some(caret), 0xf);
+    if let Some(placement) = read_local(|s| s.placement) {
+        set_position(hwnd, Some(placement.caret), 0xf);
     }
 }
 
@@ -215,14 +215,14 @@ pub(crate) fn sync(
     hwnd: HWND,
     editor: Option<Editor>,
     context: Option<&Context>,
-    caret: Option<[i32; 4]>,
+    placement: Option<ImePlacement>,
 ) {
     let _scope = viewer::enter_window(hwnd);
     // Native focus notifications can be in flight while the protocol queue
     // drains. Never repopulate an unfocused window's local document cache.
     // SAFETY: this queries the focus of the surface's owning thread.
-    let (editor, context, caret) = if unsafe { GetFocus() } == hwnd {
-        (editor, context, caret)
+    let (editor, context, placement) = if unsafe { GetFocus() } == hwnd {
+        (editor, context, placement)
     } else {
         (None, None, None)
     };
@@ -239,8 +239,8 @@ pub(crate) fn sync(
             state.cursor = 0;
         }
         state.editor = editor;
-        let place = state.caret != caret || changed;
-        state.caret = caret;
+        let place = state.placement != placement || changed;
+        state.placement = placement;
         let revision = context.map(|c| c.revision);
         let mut scope_update = None;
         if changed || state.context_revision != revision {
@@ -261,7 +261,7 @@ pub(crate) fn sync(
         write_local(|s| s.editor = editor);
     }
     if place {
-        set_position(hwnd, caret, 0xf);
+        set_position(hwnd, placement.map(|p| p.caret), 0xf);
     }
     if let Some(scopes) = scopes {
         input_scopes::apply(hwnd, &scopes);
@@ -508,7 +508,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         }
         WM_SYSCHAR => done,
         WM_IME_NOTIFY if w.0 == IMN_OPENCANDIDATE as usize => {
-            let caret = read_local(|s| s.caret);
+            let caret = read_local(|s| s.placement.map(|p| p.caret));
             set_position(hwnd, caret, l.0 as u32);
             None
         }
@@ -567,7 +567,7 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
         }
         // SAFETY: the input length now covers the aligned Win32 ABI structure.
         let query = unsafe { &mut *ptr };
-        let (caret, cursor) = read_local(|s| {
+        let (placement, cursor) = read_local(|s| {
             let confirmed = if !s.composing {
                 Some(0)
             } else {
@@ -578,27 +578,31 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
                     (selected == 0 && offset <= length && offset == s.cursor).then_some(offset)
                 })
             };
-            (s.caret, confirmed)
+            (s.placement, confirmed)
         });
         if Some(query.dwCharPos) == cursor
-            && let Some([left, top, _, bottom]) = caret
+            && let Some(ImePlacement {
+                caret: [left, top, _, bottom],
+                document: [l, t, r, b],
+            }) = placement
         {
             let mut at = POINT { x: left, y: top };
-            let mut rect = RECT::default();
-            let mut origin = POINT::default();
-            // SAFETY: coordinates belong to the verified client area of our live PMv2 HWND.
+            let mut begin = POINT { x: l, y: t };
+            let mut end = POINT { x: r, y: b };
+            // SAFETY: all points are relative to our PMv2 surface, including
+            // negative coordinates for an owned dialog extending past its root.
             unsafe {
-                if GetClientRect(hwnd, &mut rect).is_ok()
-                    && ClientToScreen(hwnd, &mut origin).as_bool()
+                if ClientToScreen(hwnd, &mut begin).as_bool()
+                    && ClientToScreen(hwnd, &mut end).as_bool()
                     && ClientToScreen(hwnd, &mut at).as_bool()
                 {
                     query.pt = at;
-                    query.cLineHeight = (bottom - top).max(1) as u32;
+                    query.cLineHeight = bottom.abs_diff(top).max(1);
                     query.rcDocument = RECT {
-                        left: origin.x,
-                        top: origin.y,
-                        right: origin.x.saturating_add(rect.right),
-                        bottom: origin.y.saturating_add(rect.bottom),
+                        left: begin.x,
+                        top: begin.y,
+                        right: end.x,
+                        bottom: end.y,
                     };
                     return LRESULT(1);
                 }

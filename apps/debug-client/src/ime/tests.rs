@@ -233,14 +233,20 @@ fn only_matching_presentation_can_position_candidates() {
         context: ctx,
     };
     ime.server(&observe(ctx.clone()));
-    assert_eq!(ime.caret_in_image(&frame), Some([12, 20, 12, 44]));
+    assert_eq!(
+        ime.placement_in_image(&frame),
+        Some(ImePlacement {
+            caret: [12, 20, 12, 44],
+            document: [4, 10, 95, 97]
+        })
+    );
     ctx.clipped = true;
     ime.server(&observe(ctx.clone()));
-    assert_eq!(ime.caret_in_image(&frame), None);
+    assert_eq!(ime.placement_in_image(&frame), None);
     ctx.clipped = false;
     ime.server(&observe(ctx));
     crate::test_support::surfaces(&mut frame)[0]
         .geometry
         .position_revision += 1;
-    assert_eq!(ime.caret_in_image(&frame), None);
+    assert_eq!(ime.placement_in_image(&frame), None);
 }

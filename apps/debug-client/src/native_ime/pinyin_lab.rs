@@ -137,7 +137,10 @@ fn microsoft_pinyin_selects_a_candidate_on_the_mapped_surface() -> Result<()> {
         hwnd,
         Some(editor()),
         Some(&Context::default()),
-        Some([65, 60, 67, 82]),
+        Some(ImePlacement {
+            caret: [65, 60, 67, 82],
+            document: [0, 0, 300, 200],
+        }),
     );
     pump(hwnd, Duration::from_millis(350), &mut observed);
     let input = InputContext::get(hwnd).expect("focused mapped input context");
