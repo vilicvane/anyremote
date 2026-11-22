@@ -563,6 +563,15 @@ impl TextHost {
     /// Revocation is an immediate signal, not a TSF wait. Keep the lease until
     /// the adapter proves native cleanup, even after its view has disappeared.
     pub fn revoke(&mut self, attachment: u64) -> CleanupResult {
+        #[cfg(test)]
+        if self.lease.is_none()
+            && self
+                .cleanup_observation
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == attachment)
+        {
+            return self.cleanup(attachment);
+        }
         let Some(lease) = self
             .lease
             .as_mut()

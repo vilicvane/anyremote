@@ -2,6 +2,9 @@
 //! adapter's cleanup observation is substituted; no TSF, capture or input is sent.
 use super::*;
 
+#[path = "selection_lifetime_tests.rs"]
+mod lifetime;
+
 fn isolated(name: &str) -> bool {
     // InputController requires Default. Keep the exact subprocess isolation and
     // never show/activate either self-owned fixture window; no private desktop.
@@ -70,10 +73,14 @@ impl Fixture {
         fixture
     }
 
-    fn releasing(&mut self, cleanup: CleanupResult) {
-        self.host.state.claim_control(self.connection, 1).unwrap();
-        self.host.state.begin_release(1).unwrap();
+    fn held(&mut self, cleanup: CleanupResult) {
         self.host.text.set_cleanup_observation_for_test(1, cleanup);
+        self.host.state.claim_control(self.connection, 1).unwrap();
+    }
+
+    fn releasing(&mut self, cleanup: CleanupResult) {
+        self.held(cleanup);
+        self.host.state.begin_release(1).unwrap();
     }
 
     fn select(&mut self, request: u64, attachment: u64) -> Result<()> {
@@ -190,7 +197,11 @@ fn selection_waits_for_actual_text_complete_and_replies_once_without_input_or_ac
         return;
     }
     let mut fixture = Fixture::new();
-    fixture.releasing(crate::text::pending_cleanup());
+    fixture.held(crate::text::pending_cleanup());
+    assert_eq!(
+        fixture.host.state.snapshot().lease,
+        LeaseState::Held { attachment: 1 }
+    );
     let a_worker = fixture.host.media_routes.worker(1).unwrap();
     let b_worker = fixture.host.media_routes.worker(2).unwrap();
     fixture.select(500, 2).unwrap();
