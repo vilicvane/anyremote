@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Binding {
     attachment: u64,
     generation: u64,
@@ -113,15 +113,32 @@ impl Receiver {
     }
 }
 
+/// The Host owns one native capture per connection. Its terminal event is the
+/// release barrier, including when the selected attachment changed during Start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Idle,
+    Starting {
+        attachment: u64,
+        request: u64,
+        profile: AudioProfile,
+    },
+    Active(Binding),
+    Stopping {
+        binding: Binding,
+        request: u64,
+    },
+}
+
 pub(crate) struct Output {
     receiver: Receiver,
     worker: Option<thread::JoinHandle<()>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    target: Option<(u64, u64)>,
-    request: Option<(u64, AudioProfile)>,
-    binding: Option<Binding>,
-    retired: Option<Binding>,
-    failure: Option<String>,
+    connection: Option<u64>,
+    target: Option<u64>,
+    attempted: bool,
+    route: Route,
+    render_error: Option<String>,
 }
 
 impl Output {
@@ -130,11 +147,11 @@ impl Output {
             receiver: Receiver::default(),
             worker: None,
             wake,
+            connection: None,
             target: None,
-            request: None,
-            binding: None,
-            retired: None,
-            failure: None,
+            attempted: false,
+            route: Route::Idle,
+            render_error: None,
         }
     }
     pub(crate) fn receiver(&self) -> Receiver {
@@ -152,149 +169,194 @@ impl Output {
     }
 
     pub(crate) fn sync(&mut self, core: &mut ClientCore) -> Result<()> {
+        let connection = core.connection_id.filter(|_| core.connected());
+        if self.connection != connection {
+            self.receiver.clear();
+            self.connection = connection;
+            self.target = None;
+            self.attempted = false;
+            self.route = Route::Idle;
+            self.render_error = None;
+        }
+        let Some(connection) = connection else {
+            return Ok(());
+        };
         let target = core
             .attachment
             .as_ref()
             .filter(|a| {
-                core.app_audio
+                a.connection_id == connection
+                    && core.app_audio
                     && core.remote_allowed()
                     && !core.switching.busy()
+                    && !core.input_view_changing()
                     && a.target.window_id().is_some()
             })
-            .and_then(|a| core.connection_id.map(|conn| (conn, a.id)));
+            .map(|a| a.id);
         if self.target != target {
+            // Local playback stops immediately, even if the source is still
+            // opening or the next selection changes again before it stops.
             self.receiver.clear();
-            self.request = None;
-            if self
-                .target
-                .is_some_and(|(conn, _)| core.connected() && Some(conn) == core.connection_id)
-            {
-                self.retired = self.binding.take().or(self.retired.take());
-            } else {
-                self.binding = None;
-                self.retired = None;
-            }
-            self.failure = None;
             self.target = target;
-            if let Some((_, attachment)) = target {
-                let profile = if core.app_audio_opus10 {
-                    AudioProfile::Opus10
-                } else {
-                    AudioProfile::Pcm
-                };
-                self.request = Some((
-                    core.control(
+            self.attempted = false;
+        }
+
+        match self.route {
+            Route::Idle if !self.attempted => {
+                if let Some(attachment) = self.target {
+                    let profile = if core.app_audio_opus10 {
+                        AudioProfile::Opus10
+                    } else {
+                        AudioProfile::Pcm
+                    };
+                    let request = core.control(
                         0,
                         Command::StartAppAudio {
                             attachment,
                             profile,
                         },
                         Instant::now(),
-                    )?,
-                    profile,
-                ));
-            }
-        }
-        if let Some(Binding {
-            attachment,
-            generation,
-        }) = self.retired.take()
-            && core.connected()
-        {
-            core.control(
-                0,
-                Command::StopAppAudio {
-                    attachment,
-                    generation,
-                },
-                Instant::now(),
-            )?;
-        }
-        let error = self.failure.take().or_else(|| {
-            self.receiver
-                .0
-                .state
-                .lock()
-                .unwrap()
-                .active
-                .as_ref()
-                .and_then(|stream| stream.error.lock().unwrap().take())
-        });
-        if let Some(error) = error {
-            self.receiver.clear();
-            if let Some(Binding {
-                attachment,
-                generation,
-            }) = self.binding.take()
-            {
-                core.control(
-                    0,
-                    Command::StopAppAudio {
+                    )?;
+                    self.route = Route::Starting {
                         attachment,
-                        generation,
-                    },
-                    Instant::now(),
-                )?;
+                        request,
+                        profile,
+                    };
+                    self.attempted = true;
+                }
             }
-            let _ = writeln!(std::io::stderr().lock(), "Remote audio stopped: {error}");
+            Route::Active(binding) => {
+                let error = self.render_error.take().or_else(|| {
+                    self.receiver
+                        .0
+                        .state
+                        .lock()
+                        .unwrap()
+                        .active
+                        .as_ref()
+                        .and_then(|stream| stream.error.lock().unwrap().take())
+                });
+                if self.target != Some(binding.attachment) || error.is_some() {
+                    self.receiver.clear();
+                    if let Some(error) = error {
+                        let _ = writeln!(std::io::stderr().lock(), "Remote audio stopped: {error}");
+                    }
+                    let request = core.control(
+                        0,
+                        Command::StopAppAudio {
+                            attachment: binding.attachment,
+                            generation: binding.generation,
+                        },
+                        Instant::now(),
+                    )?;
+                    self.route = Route::Stopping { binding, request };
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
     pub(crate) fn server(&mut self, event: &ServerEvent) {
-        match event {
-            ServerEvent::AppAudioStarted {
-                request_id,
-                attachment,
-                generation,
-                profile,
-            } if self.request.is_some_and(|(id, _)| id == request_id.get())
-                && self.target.is_some_and(|(_, id)| id == *attachment) =>
-            {
-                let (_, requested) = self.request.take().expect("matched pending audio request");
+        match (self.route, event) {
+            (
+                Route::Starting {
+                    attachment: original,
+                    request,
+                    profile: requested,
+                },
+                ServerEvent::AppAudioStarted {
+                    request_id,
+                    attachment,
+                    generation,
+                    profile,
+                },
+            ) if request == request_id.get() && original == *attachment => {
                 let binding = Binding {
                     attachment: *attachment,
                     generation: *generation,
                 };
-                self.binding = Some(binding);
-                if requested != *profile {
-                    self.failure = Some("Host confirmed a different APP audio profile".into());
-                } else if let Err(error) = self.start(binding, *profile) {
-                    self.failure = Some(error.to_string());
+                self.route = Route::Active(binding);
+                if self.target == Some(*attachment) {
+                    self.attempted = true;
+                    if requested != *profile {
+                        self.render_error =
+                            Some("Host confirmed a different APP audio profile".into());
+                    } else if let Err(error) = self.start(binding, *profile) {
+                        self.render_error = Some(error.to_string());
+                    }
                 }
             }
-            ServerEvent::AppAudioStopped {
-                attachment,
-                generation,
-                ..
-            } if self.binding
-                == Some(Binding {
-                    attachment: *attachment,
-                    generation: *generation,
-                }) =>
-            {
-                self.receiver.clear();
-                self.binding = None;
-            }
-            ServerEvent::AppAudioStarted {
-                attachment,
-                generation,
-                ..
-            } => {
-                // A grant can finish opening after the user selected another
-                // retained APP. Release its exact source generation remotely.
-                let stale = Binding {
+            (
+                route,
+                ServerEvent::AppAudioStopped {
+                    request_id,
+                    attachment,
+                    generation,
+                    reason,
+                },
+            ) => {
+                let binding = Binding {
                     attachment: *attachment,
                     generation: *generation,
                 };
-                if self.binding != Some(stale) {
-                    self.retired = Some(stale);
+                let released = match route {
+                    Route::Active(active) => active == binding && request_id.is_none(),
+                    Route::Stopping {
+                        binding: active,
+                        request,
+                    } => active == binding && request_id.is_none_or(|id| id.get() == request),
+                    _ => false,
+                };
+                if released {
+                    self.receiver.clear();
+                    self.render_error = None;
+                    self.route = Route::Idle;
+                    if let Some(reason) = reason {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "Remote audio stopped: {}",
+                            reason.message
+                        );
+                    }
                 }
             }
-            ServerEvent::Error {
-                request_id, error, ..
-            } if self.request.is_some_and(|(id, _)| id == request_id.get()) => {
-                self.request = None;
-                self.failure = Some(error.message.clone());
+            (
+                Route::Starting {
+                    attachment: original,
+                    request,
+                    ..
+                },
+                ServerEvent::Error {
+                    request_id,
+                    attachment,
+                    error,
+                },
+            ) if request == request_id.get() && attachment.is_none_or(|a| a == original) => {
+                self.route = Route::Idle;
+                self.attempted = self.target == Some(original);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Remote audio start failed: {}",
+                    error.message
+                );
+            }
+            (
+                Route::Stopping { binding, request },
+                ServerEvent::Error {
+                    request_id,
+                    attachment,
+                    error,
+                },
+            ) if request == request_id.get()
+                && attachment.is_none_or(|a| a == binding.attachment) =>
+            {
+                // An error cannot confirm that native capture has exited. A
+                // subsequent unsolicited terminal event for this binding can.
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Remote audio stop unconfirmed: {}",
+                    error.message
+                );
             }
             _ => {}
         }
@@ -334,28 +396,5 @@ impl Drop for Output {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use anyremote_session::RequestId;
-
-    #[test]
-    fn mismatched_negotiation_never_opens_a_native_device() {
-        let mut output = Output::new(Arc::new(|| {}));
-        output.target = Some((1, 3));
-        output.request = Some((9, AudioProfile::Opus10));
-        output.server(&ServerEvent::AppAudioStarted {
-            request_id: RequestId::new(9).unwrap(),
-            attachment: 3,
-            generation: 8,
-            profile: AudioProfile::Pcm,
-        });
-        assert!(output.failure.is_some());
-        assert!(output.worker.is_none());
-        assert!(output.diagnostic().is_null());
-        assert!(
-            output
-                .binding
-                .is_some_and(|binding| binding.generation == 8)
-        );
-    }
-}
+#[path = "playback_tests.rs"]
+mod tests;
