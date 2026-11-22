@@ -295,10 +295,19 @@ fn verify_owner(record: &Record) -> Result<()> {
 }
 
 fn owned_profiles(api: &ITfInputProcessorProfiles, record: &Record) -> Result<Vec<u16>> {
-    // GetLanguageList enumerates the registered languages. A recorded language
-    // may already be absent after partial rollback; EnumLanguageProfiles treats
-    // that absence as E_FAIL rather than returning an empty enumerator.
-    let all = languages(api)?;
+    // GetLanguageList can omit languages without a current-user input profile.
+    // Query our installed machine profiles for those languages too. A profile
+    // already removed during rollback can no longer be enumerated (E_FAIL).
+    let mut all = languages(api)?;
+    for &language in &record.languages {
+        let key = format!(
+            "{}\\LanguageProfile\\0x{language:08x}\\{{{PROFILE:?}}}",
+            tip_key()
+        );
+        if !all.contains(&language) && open(HKEY_LOCAL_MACHINE, &key)?.is_some() {
+            all.insert(language);
+        }
+    }
     let mut found = Vec::new();
     for language in all {
         // SAFETY: the enumerator and its outputs remain in this STA.
@@ -499,14 +508,15 @@ fn set_enabled(record_path: PathBuf, enabled: bool) -> Result<()> {
     verify_owner(&record)?;
     ensure!(
         open(HKEY_LOCAL_MACHINE, &(class_key() + "\\InprocServer32"))?.is_some(),
-        "installation is incomplete"
+        "owned in-process COM server is missing"
     );
     let _apartment = Apartment::new()?;
     let api = profiles()?;
     let found = owned_profiles(&api, &record)?;
     ensure!(
         found.len() == record.languages.len(),
-        "installation is incomplete"
+        "installed TSF language profiles differ from the installation record: found {found:?}, expected {:?}",
+        record.languages
     );
     let mut changed = Vec::new();
     let result = (|| -> Result<()> {

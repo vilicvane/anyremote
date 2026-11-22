@@ -48,6 +48,9 @@ failure. It does not activate a profile or select a new system/user default.
 After `disable` and `uninstall`, use a fresh record for another `install`; the
 disabled user preference can remain in place. Repeat `enable` explicitly as the
 target interactive user when the new installation should be usable.
+The installer verifies language profiles against the machine registration and
+TSF. This also covers installed languages omitted from the current user's
+`GetLanguageList` after a previous disable.
 
 Build and static checks are separate from native deployment acceptance. The
 owned-VM scenario is [Test-RemoteText.ps1](../../scripts/Test-RemoteText.ps1); it
