@@ -82,6 +82,9 @@ fn fixed_native_frame_keeps_its_current_extent_above_and_below_client_request() 
     }
     // A fixed-size APP can still change its own natural layout. Its latest
     // observed extent must be preserved, not cached from the initial request.
+    // Grow-to constants can both hit a small runner's native tracking maximum.
+    // Shrink from the actual outer extent so this source-side change is reachable.
+    let next = [before.window.width() - 64, before.window.height() - 48];
     // SAFETY: a synchronous placement of our own hidden window, no activation.
     unsafe {
         SetWindowPos(
@@ -89,13 +92,14 @@ fn fixed_native_frame_keeps_its_current_extent_above_and_below_client_request() 
             None,
             0,
             0,
-            1400,
-            1000,
+            i32::try_from(next[0]).unwrap(),
+            i32::try_from(next[1]).unwrap(),
             SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
         )
         .unwrap();
     }
     let changed = snapshot(&target);
+    assert_eq!([changed.window.width(), changed.window.height()], next);
     assert_ne!(changed.client, before.client);
     assert_eq!(
         viewport_resize_size(
