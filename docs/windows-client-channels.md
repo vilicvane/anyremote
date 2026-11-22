@@ -39,6 +39,8 @@ v4 的 APP 下行在 `Welcome.app_audio_opus10` 中公布 Opus 能力。客户�
 
 `StartAppAudio` 要求本机显式 `--allow-app-audio` 和当前 attachment，客户端不指定 PID。实际源为该独立根窗口进程及 Windows 定义的子进程树，并非所有同 `app_id` 的无亲缘进程。Host 核验根进程与自己的登录会话及 AuthenticationId，并保留原生进程／窗口身份；公开 API 不提供逐后代 token 过滤，不能把根检查描述为整树同登录证明。停止后等 WASAPI 对象释放和原采集线程退出才发布 `AppAudioStopped`。
 
+若窗口目录正在更新，Host 为每个连接保留一个原始启动请求，最多等 2 秒。目录稳定后，Host 再次核对同一个授权窗口、会话及桌面，才开始采集。等待期间若选中的目标被切走、窗口关闭或授权被撤销，原请求就结束。客户端依据原请求的 `AppAudioStarted` 或 `Error` 处理结果；回到之前的窗口时须使用新的请求。已启动的旧采集仍须正常停止并收到 `AppAudioStopped`，新目标才能启动。
+
 `RequestMicrophone` 仅向本机通过 `--virtual-microphone-endpoint <ID>` 配置的精确 render endpoint 输出；没有配置即 `Unavailable`，端点 ID 不是网络参数，也不自动选择默认扬声器。该端点由操作者明确选择为虚拟麦克风入口，MMDevice 的 render 类型本身不证明设备是虚拟设备。成功打开后才发布 `MicrophoneStarted`；客户端随后按 attachment／generation 发送 PCM。唯一 selected APP、原生前台及 Default 输入桌面必须仍匹配，旧代次、重放、失焦、切换和撤权不续传。`StopMicrophone` 与自动撤权立即停收并清队列，原 renderer 线程退出后才发布 `MicrophoneStopped`。源包分片、时钟、路由拒绝及原生线程退出均有独立测试。
 
 可借鉴 [预研麦克风](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/microphone.md)、[QUIC 验证](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/quic-demo.md) 以及 `research/src/audio_capture.rs`、`audio_codec.rs`、`microphone.rs`。已有进程树隔离、确定音频信号、Opus／QUIC 数据和虚拟设备入口证据；部分数据测试没有实际扬声器播放，不能据此宣布真实通话、AEC、长期同步或设备热切换全部通过。正式 crate 的取消／进程生命周期测试也不是完整音频通道验收。

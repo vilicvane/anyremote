@@ -3,6 +3,9 @@
 use super::*;
 use windows::core::w;
 
+#[path = "audio_start_tests.rs"]
+mod start;
+
 struct Window(Option<HWND>);
 impl Window {
     fn new() -> Self {

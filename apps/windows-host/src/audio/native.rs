@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+use anyremote_windows_control::TrackedWindow;
 use std::{
     mem::size_of,
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -9,7 +10,24 @@ use windows::Win32::{
         GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenSessionId, TokenStatistics,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
+    UI::WindowsAndMessaging::GetWindowThreadProcessId,
 };
+
+pub(crate) fn process_id(target: &TrackedWindow) -> Result<u32> {
+    // Audio follows this retained process, not a window geometry revision.
+    // Validate its HWND lifetime on both sides of the native identity query.
+    target.validate()?;
+    let mut pid = 0;
+    // SAFETY: read-only query of the validated HWND; destruction is rejected by
+    // the following strong identity check and zero outputs are rejected below.
+    let thread = unsafe { GetWindowThreadProcessId(target.hwnd(), Some(&mut pid)) };
+    target.validate()?;
+    ensure!(
+        thread != 0 && pid != 0,
+        "APP audio window process is unavailable"
+    );
+    Ok(pid)
+}
 
 fn logon(process: HANDLE) -> Result<(u32, u32, i32)> {
     let mut token = HANDLE::default();

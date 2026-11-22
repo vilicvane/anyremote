@@ -305,6 +305,7 @@ fn broker_runtime_with_supervisor(
         asset_changes: None,
         attention: None,
         audio: crate::audio::Audio::new().unwrap(),
+        pending_audio_starts: HashMap::new(),
         app_audio: false,
         microphone_endpoint: None,
         microphone: crate::microphone::Microphone::new().unwrap(),

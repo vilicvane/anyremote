@@ -1,0 +1,448 @@
+//! Real StartAppAudio dispatch, retained HWNDs, slots and worker retirement.
+//! Only native capture and the catalog's transient observation are substituted.
+//! Windows remain hidden on Default because selection owns an InputController;
+//! no controller is reset, activated, or sent input, and no device is opened.
+use super::*;
+use anyremote_session::audio::AudioProfile;
+use std::sync::mpsc as channel;
+use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+fn isolated(name: &str) -> bool {
+    native_test_desktop::isolated(&format!(
+        "runtime::cleanup::tests::audio_authority_tests::start::{name}"
+    ))
+}
+
+struct Fixture {
+    host: Runtime,
+    controls: mpsc::Receiver<Outbound>,
+    packets: mpsc::Receiver<crate::audio::Delivery>,
+    starts: channel::Receiver<crate::audio::TestCapture>,
+    connection: u64,
+    targets: [TrackedWindow; 2],
+    windows: [Window; 2],
+    _apartment: native::Apartment,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let apartment = native::Apartment::new().unwrap();
+        let windows = [Window::new(), Window::new()];
+        let (mut host, controls, packets, connection, attachment, a) = host(&windows[0]);
+        assert_eq!(attachment, 1);
+        let identity = host
+            .state
+            .attachment(connection, attachment)
+            .unwrap()
+            .clone();
+        let family = host.catalog.family(a.id().value()).unwrap();
+        let previous = a.snapshot().unwrap();
+        let stream =
+            WindowStream::new(identity.clone(), &a, &family, host.worker.clone(), false).unwrap();
+        host.active = Some(ActiveAttachment {
+            identity,
+            view: ViewResources::Window(Box::new(WindowView {
+                input: InputController::new(a.clone()).unwrap(),
+                input_epoch_floor: 0,
+                target: a.clone(),
+                previous,
+                family_foreground: false,
+                stream,
+            })),
+        });
+        host.media_routes.bind(attachment, &host.worker).unwrap();
+        host.media_routes
+            .add_test_worker(Rc::new(RefCell::new(MediaProcess::idle_test_worker())));
+        let b = host.tracker.track(windows[1].0.unwrap()).unwrap();
+        host.catalog.authorize(b.clone(), false).unwrap();
+        host.attach_window(connection, RequestId::new(690).unwrap(), b.id().value())
+            .unwrap();
+        assert_ne!(
+            host.catalog.members[&a.id().value()].app_id,
+            host.catalog.members[&b.id().value()].app_id
+        );
+        let starts = host.audio.test_starts();
+        let mut fixture = Self {
+            host,
+            controls,
+            packets,
+            starts,
+            connection,
+            targets: [a, b],
+            windows,
+            _apartment: apartment,
+        };
+        fixture.drain();
+        fixture.pending_observation();
+        fixture
+    }
+
+    fn pending_observation(&mut self) {
+        self.host.observation_recovery = Some(ObservationRecovery::new(Instant::now()));
+        self.host.observed = self.host.tracker.revision().saturating_sub(1);
+    }
+
+    fn recovered(&mut self) {
+        self.host.observation_recovery = None;
+        self.host.observed = self.host.tracker.revision();
+        self.host.advance_audio();
+    }
+
+    fn request(&mut self, id: u64, command: Command) {
+        self.host.message(Message::Control {
+            connection: self.connection,
+            request: ControlRequest {
+                id: RequestId::new(id).unwrap(),
+                command,
+            },
+        });
+    }
+
+    fn start(&mut self, id: u64, attachment: u64) {
+        self.request(
+            id,
+            Command::StartAppAudio {
+                attachment,
+                profile: AudioProfile::Pcm,
+            },
+        );
+    }
+
+    fn drain(&mut self) -> Vec<ServerEvent> {
+        std::iter::from_fn(|| self.controls.try_recv().ok())
+            .map(|event| match event {
+                Outbound::Control(event) | Outbound::Input(event) => event,
+            })
+            .collect()
+    }
+
+    fn assert_no_worker(&self) {
+        assert!(
+            self.starts.try_recv().is_err(),
+            "native capture was constructed"
+        );
+        assert!(self.host.audio.is_empty());
+        assert!(self.packets.is_empty());
+    }
+
+    fn assert_hidden(&self) {
+        assert!(self.host.activation.is_none());
+        for (window, target) in self.windows.iter().zip(&self.targets) {
+            if window.0.is_some() {
+                let current = target.snapshot().unwrap();
+                assert!(!current.visible && !current.foreground);
+            }
+        }
+        if let Some(active) = &self.host.active {
+            let input = active.input_snapshot().unwrap();
+            assert!(
+                !input.keyboard.synchronized
+                    && input.keyboard.pressed.is_empty()
+                    && input.buttons.is_empty()
+            );
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.host.cancel_audio_all();
+        while let Ok(capture) = self.starts.try_recv() {
+            capture.finish();
+        }
+        for handle in self.host.audio.wait_handles().into_iter().skip(1) {
+            // SAFETY: the original slot retains each exact no-device test worker.
+            // Its TestCapture control has been dropped or explicitly finished.
+            assert_eq!(unsafe { WaitForSingleObject(handle, 1000) }, WAIT_OBJECT_0);
+        }
+        self.host.advance_audio();
+        self.host.disconnect(self.connection);
+    }
+}
+
+fn errors(events: &[ServerEvent], id: u64) -> Vec<ErrorCode> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::Error {
+                request_id, error, ..
+            } if request_id.get() == id => Some(error.code),
+            _ => None,
+        })
+        .collect()
+}
+
+fn starts(events: &[ServerEvent]) -> Vec<(u64, u64, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::AppAudioStarted {
+                request_id,
+                attachment,
+                generation,
+                ..
+            } => Some((request_id.get(), *attachment, *generation)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn full_start_waits_for_catalog_then_constructs_and_announces_exactly_one_route() {
+    if isolated("full_start_waits_for_catalog_then_constructs_and_announces_exactly_one_route") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let input_before = fixture
+        .host
+        .active
+        .as_ref()
+        .unwrap()
+        .input_snapshot()
+        .unwrap();
+    fixture.start(700, 1);
+    for _ in 0..3 {
+        fixture.host.advance_audio();
+    }
+    assert_eq!(fixture.host.pending_audio_starts.len(), 1);
+    assert!(fixture.host.observation_recovery.is_some());
+    fixture.assert_no_worker();
+    assert!(fixture.drain().is_empty());
+    fixture.recovered();
+    let capture = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture.request.get(), 700);
+    assert_eq!(
+        (
+            capture.scope.connection,
+            capture.scope.attachment,
+            capture.scope.generation,
+            capture.scope.profile
+        ),
+        (fixture.connection, 1, 1, AudioProfile::Pcm)
+    );
+    assert_eq!(capture.target.id(), fixture.targets[0].id());
+    assert!(fixture.host.pending_audio_starts.is_empty());
+    assert!(
+        fixture.drain().is_empty(),
+        "construction is not native readiness"
+    );
+    capture.ready();
+    capture.publish(1);
+    for _ in 0..3 {
+        fixture.host.advance_audio();
+    }
+    let started = fixture.drain();
+    assert_eq!(starts(&started), [(700, 1, capture.scope.generation)]);
+    assert!(errors(&started, 700).is_empty());
+    assert!(fixture.starts.try_recv().is_err());
+    let delivered = fixture.packets.try_recv().unwrap();
+    assert!(*delivered.allowed.borrow());
+    assert_eq!(
+        fixture
+            .host
+            .active
+            .as_ref()
+            .unwrap()
+            .input_snapshot()
+            .unwrap(),
+        input_before
+    );
+    fixture.request(
+        701,
+        Command::StopAppAudio {
+            attachment: 1,
+            generation: capture.scope.generation,
+        },
+    );
+    assert!(!*delivered.allowed.borrow());
+    fixture.host.advance_audio();
+    assert!(!fixture.host.audio.is_empty());
+    assert!(
+        fixture.drain().is_empty(),
+        "Stop must retain the actual worker"
+    );
+    capture.finish();
+    fixture.host.advance_audio();
+    let ended = fixture.drain();
+    assert!(
+        matches!(ended.as_slice(), [ServerEvent::AppAudioStopped { request_id: Some(id), attachment: 1, generation, reason: None }] if id.get()==701 && *generation==capture.scope.generation)
+    );
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}
+
+#[test]
+fn pending_start_is_cancelled_by_scope_loss_before_any_native_worker() {
+    if isolated("pending_start_is_cancelled_by_scope_loss_before_any_native_worker") {
+        return;
+    }
+    for cause in 0..6 {
+        let mut fixture = Fixture::new();
+        fixture.start(710, 1);
+        assert_eq!(fixture.host.pending_audio_starts.len(), 1);
+        match cause {
+            0 => fixture.windows[0].close(),
+            1 => {
+                fixture
+                    .host
+                    .authority
+                    .revoke(anyremote_session::WindowsSessionReason::ExplicitReturn)
+                    .unwrap();
+            }
+            2 => {
+                fixture.host.retire(fixture.connection, 1).unwrap();
+            }
+            3 => fixture.host.message(Message::Disconnect {
+                connection: fixture.connection,
+            }),
+            4 => fixture.host.app_audio = false,
+            5 => {
+                fixture
+                    .host
+                    .catalog
+                    .members
+                    .get_mut(&fixture.targets[0].id().value())
+                    .unwrap()
+                    .target = fixture.targets[1].clone()
+            }
+            _ => unreachable!(),
+        }
+        fixture.host.advance_audio();
+        let rejected = fixture.drain();
+        if cause == 3 {
+            assert!(errors(&rejected, 710).is_empty());
+        } else {
+            assert_eq!(errors(&rejected, 710).len(), 1, "cause {cause}");
+        }
+        assert!(starts(&rejected).is_empty());
+        assert!(fixture.host.pending_audio_starts.is_empty());
+        fixture.recovered();
+        for _ in 0..3 {
+            fixture.host.advance_audio();
+        }
+        let late = fixture.drain();
+        assert!(starts(&late).is_empty() && errors(&late, 710).is_empty());
+        fixture.assert_no_worker();
+    }
+}
+
+#[test]
+fn selected_a_to_b_to_a_never_revives_the_original_pending_audio_request() {
+    if isolated("selected_a_to_b_to_a_never_revives_the_original_pending_audio_request") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.start(720, 1);
+    fixture
+        .host
+        .select_view(fixture.connection, RequestId::new(721).unwrap(), 2)
+        .unwrap();
+    assert!(fixture.host.pending_audio_starts.is_empty());
+    fixture
+        .host
+        .select_view(fixture.connection, RequestId::new(722).unwrap(), 1)
+        .unwrap();
+    fixture.recovered();
+    let events = fixture.drain();
+    assert_eq!(errors(&events, 720), [ErrorCode::StaleAttachment]);
+    assert!(starts(&events).is_empty());
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}
+
+#[test]
+fn selection_waiting_on_text_already_cancels_pending_audio_without_switching_views() {
+    if isolated("selection_waiting_on_text_already_cancels_pending_audio_without_switching_views") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.start(730, 1);
+    fixture
+        .host
+        .text
+        .set_cleanup_observation_for_test(1, crate::text::pending_cleanup());
+    fixture
+        .host
+        .state
+        .claim_control(fixture.connection, 1)
+        .unwrap();
+    fixture
+        .host
+        .select_view(fixture.connection, RequestId::new(731).unwrap(), 2)
+        .unwrap();
+    assert!(fixture.host.pending_audio_starts.is_empty());
+    assert!(fixture.host.view_selection_deadline().is_some());
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    fixture.recovered();
+    assert_eq!(errors(&fixture.drain(), 730), [ErrorCode::StaleAttachment]);
+    fixture.assert_no_worker();
+    fixture
+        .host
+        .text
+        .set_cleanup_observation_for_test(1, CleanupResult::Complete);
+    fixture.host.advance_view_selection();
+    fixture.host.advance_audio();
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 2);
+    assert!(starts(&fixture.drain()).is_empty());
+    fixture.assert_hidden();
+}
+
+#[test]
+fn pending_deadline_and_duplicates_finish_requests_without_replacing_the_original_scope() {
+    if isolated(
+        "pending_deadline_and_duplicates_finish_requests_without_replacing_the_original_scope",
+    ) {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.start(740, 1);
+    let deadline = fixture.host.audio_start_deadline();
+    fixture.start(741, 1);
+    fixture.start(742, 2);
+    assert_eq!(fixture.host.audio_start_deadline(), deadline);
+    assert_eq!(fixture.host.pending_audio_starts.len(), 1);
+    let duplicates = fixture.drain();
+    assert_eq!(errors(&duplicates, 741), [ErrorCode::Busy]);
+    assert_eq!(errors(&duplicates, 742), [ErrorCode::Busy]);
+    assert!(errors(&duplicates, 740).is_empty());
+    fixture.host.expire_audio_start_for_test(fixture.connection);
+    for _ in 0..3 {
+        fixture.host.advance_audio();
+    }
+    assert_eq!(errors(&fixture.drain(), 740), [ErrorCode::StaleGeometry]);
+    fixture.recovered();
+    assert!(fixture.drain().is_empty());
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}
+
+#[test]
+fn explicitly_requested_passive_neighbor_keeps_its_own_scope_and_cannot_be_stolen() {
+    if isolated("explicitly_requested_passive_neighbor_keeps_its_own_scope_and_cannot_be_stolen") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.start(750, 2);
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    fixture.recovered();
+    let capture = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture.scope.attachment, 2);
+    assert_eq!(capture.target.id(), fixture.targets[1].id());
+    assert_ne!(capture.target.id(), fixture.targets[0].id());
+    fixture.start(751, 1);
+    let duplicate = fixture.drain();
+    assert_eq!(errors(&duplicate, 751).len(), 1);
+    assert!(fixture.starts.try_recv().is_err());
+    capture.ready();
+    fixture.host.advance_audio();
+    assert_eq!(
+        starts(&fixture.drain()),
+        [(750, 2, capture.scope.generation)]
+    );
+    fixture.host.cancel_audio_connection(fixture.connection);
+    capture.finish();
+    fixture.host.advance_audio();
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}

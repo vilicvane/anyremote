@@ -113,6 +113,8 @@ pub(crate) struct Audio {
     slots: HashMap<u64, Slot>,
     next: u64,
     wake: Arc<OwnedHandle>,
+    #[cfg(test)]
+    test_starts: Option<std::sync::mpsc::SyncSender<tests::TestCapture>>,
 }
 
 impl Audio {
@@ -125,6 +127,8 @@ impl Audio {
             slots: HashMap::new(),
             next: 1,
             wake,
+            #[cfg(test)]
+            test_starts: None,
         })
     }
 
@@ -140,14 +144,7 @@ impl Audio {
             .collect()
     }
 
-    pub(crate) fn start(
-        &mut self,
-        connection: u64,
-        request: RequestId,
-        attachment: u64,
-        target: TrackedWindow,
-        profile: AudioProfile,
-    ) -> Result<u64> {
+    pub(crate) fn check_start(&self, connection: u64) -> Result<()> {
         ensure!(
             self.slots.len() < MAX_CAPTURES,
             "APP audio capture limit reached"
@@ -159,6 +156,18 @@ impl Audio {
                 .any(|s| s.scope.connection == connection),
             "previous APP audio has not stopped"
         );
+        Ok(())
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        target: TrackedWindow,
+        profile: AudioProfile,
+    ) -> Result<u64> {
+        self.check_start(connection)?;
         target.validate()?;
         let generation = self.next;
         self.next = self
@@ -181,23 +190,42 @@ impl Audio {
         let worker_mailbox = mailbox.clone();
         let wake = self.wake.clone();
         let worker_grant = grant.clone();
-        let thread = std::thread::Builder::new()
-            .name("app-audio".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    capture(
-                        scope,
-                        &worker_target,
-                        &worker_cancelled,
-                        &worker_cancellation,
-                        &worker_mailbox,
-                        &wake,
-                    )
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("APP audio capture thread panicked")));
-                worker_grant.send_replace(false);
-                result
-            })?;
+        let spawn_native = move || {
+            std::thread::Builder::new()
+                .name("app-audio".into())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        capture(
+                            scope,
+                            &worker_target,
+                            &worker_cancelled,
+                            &worker_cancellation,
+                            &worker_mailbox,
+                            &wake,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("APP audio capture thread panicked")));
+                    worker_grant.send_replace(false);
+                    result
+                })
+        };
+        #[cfg(not(test))]
+        let thread = spawn_native()?;
+        #[cfg(test)]
+        let thread = if let Some(starts) = &self.test_starts {
+            tests::Spawn {
+                scope,
+                request,
+                target: target.clone(),
+                cancelled: cancelled.clone(),
+                mailbox: mailbox.clone(),
+                grant: grant.clone(),
+                wake: self.wake.clone(),
+            }
+            .start(starts)?
+        } else {
+            spawn_native()?
+        };
         self.slots.insert(
             generation,
             Slot {
@@ -347,7 +375,7 @@ fn capture(
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
-    let pid = target.snapshot()?.pid;
+    let pid = native::process_id(target)?;
     let process = crate::native::ProcessLease::open(pid)?;
     native::same_logon(process.handle())?;
     target.validate()?;
@@ -422,3 +450,5 @@ fn capture(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::TestCapture;

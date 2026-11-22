@@ -42,12 +42,20 @@ fn frame(sequence: u64) -> PcmFrame {
 /// retained worker handle, but never activates WASAPI or captures any process.
 pub(crate) struct TestCapture {
     pub(crate) scope: Scope,
+    pub(crate) request: RequestId,
+    pub(crate) target: TrackedWindow,
     mailbox: Arc<Mutex<Mailbox>>,
     cancelled: Arc<AtomicBool>,
+    wake: Arc<OwnedHandle>,
     release: mpsc::SyncSender<()>,
     thread: HANDLE,
 }
 impl TestCapture {
+    pub(crate) fn ready(&self) {
+        self.mailbox.lock().unwrap().started = true;
+        wake(&self.wake);
+    }
+
     pub(crate) fn publish(&self, sequence: u64) {
         let mut packet = frame(sequence);
         packet.header.attachment = self.scope.attachment;
@@ -72,6 +80,15 @@ impl Drop for TestCapture {
     }
 }
 impl Audio {
+    /// Replace only the native capture worker. `Audio::start` still performs
+    /// admission, allocates generation/grant, and installs its ordinary slot.
+    pub(crate) fn test_starts(&mut self) -> mpsc::Receiver<TestCapture> {
+        assert!(self.slots.is_empty() && self.test_starts.is_none());
+        let (sender, receiver) = mpsc::sync_channel(MAX_CAPTURES);
+        self.test_starts = Some(sender);
+        receiver
+    }
+
     pub(crate) fn test_capture(
         &mut self,
         connection: u64,
@@ -106,7 +123,7 @@ impl Audio {
             generation,
             Slot {
                 scope,
-                target,
+                target: target.clone(),
                 start_request: RequestId::new(71),
                 stop_request: None,
                 cancelled: cancelled.clone(),
@@ -118,11 +135,54 @@ impl Audio {
         );
         TestCapture {
             scope,
+            request: RequestId::new(71).unwrap(),
+            target,
             mailbox,
             cancelled,
+            wake: self.wake.clone(),
             release,
             thread: native_thread,
         }
+    }
+}
+
+pub(super) struct Spawn {
+    pub(super) scope: Scope,
+    pub(super) request: RequestId,
+    pub(super) target: TrackedWindow,
+    pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) mailbox: Arc<Mutex<Mailbox>>,
+    pub(super) grant: tokio::sync::watch::Sender<bool>,
+    pub(super) wake: Arc<OwnedHandle>,
+}
+
+impl Spawn {
+    pub(super) fn start(
+        self,
+        starts: &mpsc::SyncSender<TestCapture>,
+    ) -> Result<JoinHandle<Result<()>>> {
+        let (release, waiting) = mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            let result = waiting.recv_timeout(Duration::from_secs(10));
+            self.grant.send_replace(false);
+            result.context("test capture release")
+        });
+        let capture = TestCapture {
+            scope: self.scope,
+            request: self.request,
+            target: self.target,
+            mailbox: self.mailbox,
+            cancelled: self.cancelled,
+            wake: self.wake,
+            release,
+            thread: HANDLE(thread.as_raw_handle()),
+        };
+        // Never block the input actor even in this test substitute. A failed
+        // send drops the capture control and releases only its bounded worker.
+        starts
+            .try_send(capture)
+            .map_err(|_| anyhow::anyhow!("test capture receiver unavailable"))?;
+        Ok(thread)
     }
 }
 

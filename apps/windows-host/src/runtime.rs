@@ -215,6 +215,7 @@ struct Runtime {
     clipboard_exchange: exchange::Exchanges,
     app_audio: bool,
     audio: crate::audio::Audio,
+    pending_audio_starts: HashMap<u64, audio::PendingStart>,
     microphone: crate::microphone::Microphone,
     microphone_endpoint: Option<String>,
     display_targets: Vec<TrackedDisplay>,
@@ -374,6 +375,7 @@ pub(crate) fn run(
             clipboard_exchange: exchange::Exchanges::new(settings.clipboard_exchange),
             app_audio: settings.app_audio,
             audio: crate::audio::Audio::new()?,
+            pending_audio_starts: HashMap::new(),
             microphone: crate::microphone::Microphone::new()?,
             microphone_endpoint: settings.microphone_endpoint,
             display_targets: Vec::new(),
@@ -565,6 +567,7 @@ impl Runtime {
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.view_selection_deadline())
+            .chain(self.audio_start_deadline())
             .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
             .chain(self.media_routes.deadline())
             .chain(
@@ -1670,9 +1673,9 @@ impl Runtime {
 
 fn control_error_attachment(command: &Command) -> Option<u64> {
     match command {
-        Command::SelectView { attachment } | Command::SetWindowMode { attachment, .. } => {
-            Some(*attachment)
-        }
+        Command::SelectView { attachment }
+        | Command::StartAppAudio { attachment, .. }
+        | Command::SetWindowMode { attachment, .. } => Some(*attachment),
         _ => None,
     }
 }
