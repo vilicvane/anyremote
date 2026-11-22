@@ -10,7 +10,6 @@ pub use policy::{Consent, OriginRule, Policy};
 pub use request::{OperationKind, Prepared, Request, Summary};
 pub use response::{capability_response, failure_response};
 
-pub const CHANNEL: &str = "Microsoft::Windows::RDP.Webauthn";
 pub const MAX_PACKET: usize = 128 * 1024;
 pub const MAX_CLIENT_DATA: usize = 64 * 1024;
 pub const MAX_TIMEOUT_MS: u32 = 300_000;

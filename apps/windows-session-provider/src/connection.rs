@@ -32,6 +32,8 @@ use windows::{
 
 use super::control::{Control, Handle as Event};
 use crate::model::Signal;
+#[path = "channel_observation.rs"]
+mod channel_observation;
 static ATTEMPT_CLAIMED: AtomicBool = AtomicBool::new(false);
 
 // StartListen admits connections. A hot-loaded manager need not receive the
@@ -908,9 +910,36 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         log_event("Connection.SetErrorInfo", self.id, None, Some(e as i64));
         Ok(())
     }
-    fn CreateVirtualChannel(&self, _: &PCSTR, _: BOOL, _: u32) -> Result<usize> {
-        // Media/input and optional future redirection are independent of the provider.
-        missing()
+    fn CreateVirtualChannel(&self, endpoint: &PCSTR, is_static: BOOL, _: u32) -> Result<usize> {
+        // Observation only: never creates a channel, changes connection state,
+        // queries WTS/tokens, or reads any channel payload. Windows documents a
+        // valid NUL-terminated input string for the duration of this callback.
+        // SAFETY: the COM caller supplies that string; null is handled before
+        // reading, and matching stops at the first differing byte (at most 17).
+        unsafe {
+            channel_observation::reject(
+                *endpoint,
+                is_static,
+                || {
+                    channel_observation::Snapshot::read(
+                        &self.logon,
+                        &self.closed,
+                        &self.control.revoke,
+                        &self.control.controller,
+                        &self.session_id,
+                        self.control.config.target_session_id,
+                    )
+                },
+                |snapshot| {
+                    log_event(
+                        channel_observation::CALLBACK,
+                        self.id,
+                        Some(self.control.config.target_session_id),
+                        Some(i64::from(snapshot.bits())),
+                    )
+                },
+            )
+        }
     }
     fn QueryProperty(
         &self,
