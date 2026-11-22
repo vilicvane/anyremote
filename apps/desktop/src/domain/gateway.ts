@@ -3,6 +3,7 @@ import type { DirectorySnapshot, MediaAction, Progress } from './model';
 /** Session data and intent boundary. Native handles and transport details stay in adapters. */
 export interface ClientGateway {
   readonly environment: 'desktop' | 'browser';
+  reconnectRemote?(): Promise<void>;
   snapshot(): Promise<DirectorySnapshot>;
   subscribe(
     listener: (snapshot: DirectorySnapshot) => void,

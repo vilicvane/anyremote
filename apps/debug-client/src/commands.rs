@@ -41,6 +41,11 @@ pub enum Command {
     Resize {
         size: [u32; 2],
     },
+    /// Apply local physical client dimensions and monitor DPI to the attached APP.
+    Viewport {
+        size: [u32; 2],
+        dpi: u32,
+    },
     Keyframe,
     State,
     Inputreset,

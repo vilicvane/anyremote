@@ -187,6 +187,9 @@ fn agent(journal: &Journal) -> AgentConfig {
         controller_pid: journal.controller_pid,
         controller_created_100ns: journal.controller_created_100ns,
         input_backend: journal.input_backend.clone(),
+        // This coordinator creates the sole remote-session IDD, independently
+        // of whether the host is allowed to expose its desktop as an input view.
+        remote_display: Some(crate::control_model::RemoteDisplayAssignment::SingleMonitor),
     }
 }
 

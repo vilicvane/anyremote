@@ -41,10 +41,14 @@ mod app_integration;
 mod cleanup;
 mod desktop_integration;
 mod high_input;
+mod hit_test;
 #[cfg(test)]
 mod recovery_tests;
 mod session_integration;
 mod text_integration;
+mod viewport;
+mod viewport_placement;
+mod viewport_resize;
 use cleanup::CleanupRecovery;
 
 pub(crate) enum Outbound {
@@ -158,13 +162,16 @@ struct Runtime {
     thread_id: u32,
     failed_clients: Vec<u64>,
     activation: Option<Activation>,
+    viewport: viewport::Viewports,
+    hit_tests: hit_test::Worker,
     observation_recovery: Option<ObservationRecovery>,
     catalog_fault: Option<Failure>,
     text: TextHost,
     applications: Applications,
     application_fault: Option<Failure>,
     authority: Authority,
-    displays: Option<DisplayTracker>,
+    displays: DisplayTracker,
+    desktop_authorized: bool,
     display_targets: Vec<TrackedDisplay>,
     announced_displays: Vec<DisplayInfo>,
     display_fault: Option<Failure>,
@@ -284,13 +291,16 @@ pub(crate) fn run(
             thread_id,
             failed_clients: Vec::new(),
             activation: None,
+            viewport: viewport::Viewports::default(),
+            hit_tests: hit_test::Worker::new(thread_id)?,
             observation_recovery: None,
             catalog_fault: None,
             text: TextHost::new(settings.text_service),
             applications,
             application_fault: None,
             authority,
-            displays: settings.desktop.then(DisplayTracker::new).transpose()?,
+            displays: DisplayTracker::new()?,
+            desktop_authorized: settings.desktop,
             display_targets: Vec::new(),
             announced_displays: Vec::new(),
             display_fault: None,
@@ -387,6 +397,8 @@ pub(crate) fn run(
             runtime.poll_cleanup(false);
             runtime.confirm_session_cleanup()?;
             runtime.complete_activation();
+            runtime.complete_hit_test();
+            runtime.advance_viewport();
             runtime.video();
             for connection in std::mem::take(&mut runtime.failed_clients) {
                 runtime.disconnect(connection);
@@ -453,6 +465,7 @@ impl Runtime {
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.display_recovery.as_ref().map(|r| r.next))
+            .chain(self.viewport.deadline())
             .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
             .chain(self.worker.borrow().deadline())
             .chain(
@@ -651,7 +664,11 @@ impl Runtime {
         }
         if matches!(
             request.command,
-            Command::Attach { .. } | Command::Activate { .. } | Command::Resize { .. }
+            Command::Attach { .. }
+                | Command::Activate { .. }
+                | Command::Resize { .. }
+                | Command::SetWindowViewport { .. }
+                | Command::WindowHitTest { .. }
         ) {
             // These operations consume the APP catalog. Keyframe requests use
             // an already admitted view and remain available during catalog recovery.
@@ -807,6 +824,10 @@ impl Runtime {
             }
             Command::Resize { attachment, size } => {
                 self.state.attachment(connection, attachment)?;
+                ensure!(!self.viewport.busy(), "viewport change in progress");
+                if self.viewport.manages_placement() {
+                    return self.begin_viewport(connection, request.id, attachment, size, None);
+                }
                 let target = self
                     .active
                     .as_ref()
@@ -820,7 +841,7 @@ impl Runtime {
                     matches!(cleanup, CleanupResult::Complete),
                     "native input cleanup remains pending: {cleanup:?}"
                 );
-                native::resize(&target, size)?;
+                let size = native::resize(&target, size)?;
                 self.control_event(
                     connection,
                     ServerEvent::Resized {
@@ -829,6 +850,23 @@ impl Runtime {
                         size,
                     },
                 );
+            }
+            Command::SetWindowViewport {
+                attachment,
+                size,
+                dpi,
+            } => {
+                self.begin_viewport(connection, request.id, attachment, size, Some(dpi))?;
+            }
+            Command::WindowHitTest {
+                attachment,
+                mapping_id,
+                window_id,
+                point,
+            } => {
+                self.begin_hit_test(
+                    connection, request.id, attachment, mapping_id, window_id, point,
+                )?;
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;
@@ -948,7 +986,11 @@ impl Runtime {
             "attachment is no longer active"
         );
         self.reject_broker_queue(attachment);
-        let text = self.text.revoke(attachment);
+        let mut text = self.text.revoke(attachment);
+        if self.retire_viewport(connection, attachment)? && matches!(text, CleanupResult::Complete)
+        {
+            text = viewport::pending_restore();
+        }
         let result = self
             .active
             .take()
@@ -1033,6 +1075,7 @@ impl Runtime {
                 InputCommand::Release | InputCommand::Button { down: false, .. }
             ) || matches!(&request.command, InputCommand::Keyboard { events, .. } if events.iter().all(|e| matches!(e, anyremote_session::KeyboardEvent::KeyEvent { down: false, .. })));
             if !release_only {
+                ensure!(!self.viewport.busy(), "window viewport is changing");
                 ensure!(
                     self.authority.allowed(),
                     "Windows session authority was revoked"
@@ -1481,6 +1524,14 @@ impl Runtime {
         })();
         match result {
             Ok(Some((connection, mapping, frame))) => {
+                self.confirm_viewport_frame(&frame);
+                if self
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.identity.id != frame.header.attachment)
+                {
+                    return;
+                }
                 self.control_event(connection, mapping);
                 if let Some(client) = self.clients.get(&connection)
                     && client.media.try_send(frame).is_err()

@@ -122,6 +122,8 @@ impl Member {
             role: self.role,
             title: native::title(&self.target)?,
             process_id: self.snapshot.pid,
+            dpi: self.snapshot.dpi,
+            monitor_dpi: native::monitor_dpi(&self.target)?,
             geometry: crate::window_stream::geometry(
                 &self.snapshot,
                 [self.snapshot.window.left, self.snapshot.window.top],

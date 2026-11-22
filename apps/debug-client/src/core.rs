@@ -36,6 +36,7 @@ pub(crate) enum Effect {
     SelectWindow(u64),
     SelectDisplay(u64),
     WindowsChanged,
+    SelectionResult(u64, Result<(), String>),
     Log(Value),
 }
 
@@ -71,7 +72,8 @@ struct TextObservation {
 
 pub(crate) struct ClientCore {
     pub connection: Connection,
-    session: Option<u64>,
+    pub session: Option<u64>,
+    pub connection_id: Option<u64>,
     pub attachment: Option<Attachment>,
     pub switching: AttachmentSwitch,
     remembered: Option<SelectionTarget>,
@@ -98,6 +100,7 @@ impl ClientCore {
         Self {
             connection: Connection::Disconnected,
             session: None,
+            connection_id: None,
             attachment: None,
             switching: AttachmentSwitch::default(),
             remembered: remembered.map(SelectionTarget::Window),
@@ -162,6 +165,10 @@ impl ClientCore {
         self.effects.push(Effect::Log(value));
     }
     fn error(&mut self, id: u64, code: &str, message: impl std::fmt::Display) {
+        if id != 0 {
+            self.effects
+                .push(Effect::SelectionResult(id, Err(message.to_string())));
+        }
         self.log(json!({"event":"error","id":id,"code":code,"message":message.to_string()}));
     }
     pub fn duplicate(&self, id: u64) -> bool {
@@ -227,6 +234,8 @@ impl ClientCore {
                 | Command::AttachDesktop { .. }
                 | Command::Activate { .. }
                 | Command::Resize { .. }
+                | Command::SetWindowViewport { .. }
+                | Command::WindowHitTest { .. }
                 | Command::LaunchApp { .. }
                 | Command::CloseApp { .. }
         ) {
@@ -271,6 +280,9 @@ impl ClientCore {
     /// Explicit debug text requests have their own terminal replies. They do
     /// not create keyboard transitions, infer composition IDs, or replay text.
     pub fn text(&mut self, id: u64, command: TextCommand, now: Instant) -> Result<()> {
+        self.text_request(id, command, now).map(|_| ())
+    }
+    pub fn text_request(&mut self, id: u64, command: TextCommand, now: Instant) -> Result<u64> {
         command.validate()?;
         ensure!(self.input.epoch() != 0, "text requires an input epoch");
         ensure!(
@@ -284,7 +296,8 @@ impl ClientCore {
                 command,
             },
             now,
-        )
+        )?;
+        Ok(self.wire)
     }
     pub fn invalidate(&mut self) -> Result<anyremote_input::KeyboardEvent> {
         self.resume_after_cleanup = None;
@@ -566,6 +579,8 @@ impl ClientCore {
                     self.select_effect(target);
                 }
                 if selection.id != 0 {
+                    self.effects
+                        .push(Effect::SelectionResult(selection.id, Ok(())));
                     // Local no-op is a local result, never a forged protocol reply with id=0.
                     let message = completion
                         .map(|e| serde_json::to_value(e).expect("protocol serialization"))
@@ -627,6 +642,7 @@ impl ClientCore {
         }
     }
     pub fn on_disconnected(&mut self, reason: &str) -> Result<()> {
+        self.connection_id = None;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
         self.text_observation = None;
@@ -705,7 +721,7 @@ impl ClientCore {
         }
         Ok(())
     }
-    fn update_window(&mut self, window: &WindowInfo) {
+    pub(crate) fn update_window(&mut self, window: &WindowInfo) {
         if let Some(old) = self
             .windows
             .iter_mut()
@@ -805,7 +821,12 @@ impl ClientCore {
             _ => false,
         };
         match &event {
-            ServerEvent::Welcome { session_id, .. } => {
+            ServerEvent::Welcome {
+                session_id,
+                connection_id,
+                ..
+            } => {
+                self.connection_id = Some(*connection_id);
                 if self.session.is_some_and(|old| old != *session_id) {
                     self.remembered = None;
                     self.authority = authority::Authority::default();
@@ -945,6 +966,8 @@ impl ClientCore {
                         if error.code == anyremote_session::ErrorCode::TextCleanupInProgress);
                     self.switching.wait_cleanup(*attachment, now, text_pending);
                     if let Some(selection) = self.switching.complete_detach_intent() {
+                        self.effects
+                            .push(Effect::SelectionResult(selection.id, Ok(())));
                         self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event.diagnostic()}));
                     }
                     self.resume_switch_after_cleanup(now)?;
@@ -1173,9 +1196,15 @@ impl ClientCore {
                     self.clear_attachment(true)?;
                 }
             }
-            ServerEvent::Error { request_id, .. } => {
+            ServerEvent::Error {
+                request_id, error, ..
+            } => {
                 if self.switching.failed(request_id.get()) {
                     if let Some(selection) = self.switching.cancel() {
+                        self.effects.push(Effect::SelectionResult(
+                            selection.id,
+                            Err(error.message.clone()),
+                        ));
                         self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event}));
                     }
                     if let Some(attachment) = self.attachment.clone() {

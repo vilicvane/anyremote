@@ -593,7 +593,7 @@ impl InputState {
     }
 }
 
-fn same_mapping(before: &ViewMapping, after: &ViewMapping) -> bool {
+pub(crate) fn same_mapping(before: &ViewMapping, after: &ViewMapping) -> bool {
     match (before, after) {
         (
             ViewMapping::Window {

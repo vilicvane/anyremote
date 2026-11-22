@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "viewport_acceptance.rs"]
+mod viewport_acceptance;
+
 fn pending() -> CleanupResult {
     CleanupResult::Pending {
         error: Runtime::failure(ErrorCode::CleanupPending, "capture remains active"),
@@ -272,13 +275,16 @@ fn broker_runtime_with_supervisor(
         thread_id: 0,
         failed_clients: Vec::new(),
         activation: None,
+        viewport: Default::default(),
+        hit_tests: hit_test::Worker::new(0).unwrap(),
         observation_recovery: None,
         catalog_fault: None,
         text: TextHost::new(None),
         applications: Applications::new(None, 0, WAKE).unwrap(),
         application_fault: None,
         authority: crate::windows_session::tests::local_granted(),
-        displays: None,
+        displays: DisplayTracker::new().unwrap(),
+        desktop_authorized: live,
         display_targets: Vec::new(),
         announced_displays: Vec::new(),
         display_fault: None,
@@ -291,14 +297,13 @@ fn broker_runtime_with_supervisor(
         broker_attach_wait: None,
     };
     let display = if live {
-        let mut displays = DisplayTracker::new().unwrap();
-        let target = displays
+        let target = runtime
+            .displays
             .refresh()
             .unwrap()
             .into_iter()
             .next()
             .expect("test display");
-        runtime.displays = Some(displays);
         Some(target)
     } else {
         None
@@ -355,6 +360,39 @@ fn broker_runtime_with_supervisor(
     assert_eq!(recovery.next(), None);
     runtime.cleanup_recovery = Some(recovery);
     (runtime, peer, received, identity.id)
+}
+
+#[test]
+fn observing_display_scale_for_apps_preserves_the_desktop_grant_boundary() {
+    let _apartment = native::Apartment::new().unwrap();
+    let _dpi = native::PhysicalPixels::new().unwrap();
+    let (mut runtime, _peer, mut received, _) = broker_runtime(false, false);
+    let connection = *runtime.clients.keys().next().unwrap();
+    let id = RequestId::new(1).unwrap();
+    runtime
+        .desktop_control(
+            connection,
+            &ControlRequest {
+                id,
+                command: Command::ListDisplays,
+            },
+        )
+        .unwrap();
+    assert!(matches!(received.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Displays { displays, .. }) if displays.is_empty()));
+    let result = runtime.desktop_control(
+        connection,
+        &ControlRequest {
+            id,
+            command: Command::AttachDesktop { display_id: 1 },
+        },
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("not authorized locally")
+    );
 }
 
 #[test]

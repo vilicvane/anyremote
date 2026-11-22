@@ -55,6 +55,7 @@ impl WindowStream {
         let scene = SceneSpec {
             identity: identity.clone(),
             revision: 1,
+            capture_epoch: 0,
             source: SceneSource::WindowFamily {
                 surfaces: members
                     .iter()
@@ -122,6 +123,20 @@ impl WindowStream {
 
     pub fn last_mapping_id(&self) -> u64 {
         self.next_mapping - 1
+    }
+
+    /// Called after the source has settled on its actual DPI and client size.
+    /// Earlier geometry, encodes and cached capture pixels all retire together.
+    /// Only frames from fresh capture sessions can receive the returned ID or higher.
+    pub fn viewport_barrier(&mut self) -> Result<u64> {
+        self.mappings.clear();
+        self.scene.capture_epoch = self
+            .scene
+            .capture_epoch
+            .checked_add(1)
+            .context("viewport capture identity exhausted")?;
+        self.refresh()?;
+        Ok(self.next_mapping)
     }
 
     pub fn sent(&mut self, delivered: bool) {

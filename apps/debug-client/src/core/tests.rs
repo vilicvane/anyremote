@@ -253,7 +253,13 @@ fn first_idr_before_attached_survives_clear_effect_before_presentation() {
     core.select(1, Some(20), Instant::now()).unwrap();
     let wire = core.wire;
     // Apply effects from the selection before the network has sent first media.
-    core.take_effects();
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::SelectionResult(1, _))),
+        "opening a mapping waits for the host attach reply"
+    );
     let mut frames = FrameQueue::new();
     frames.push(VideoFrame {
         header: header(1, 1),
@@ -277,7 +283,13 @@ fn first_idr_before_attached_survives_clear_effect_before_presentation() {
     )
     .unwrap();
     let mut cleared = false;
-    for effect in core.take_effects() {
+    let effects = core.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SelectionResult(1, Ok(()))))
+    );
+    for effect in effects {
         match effect {
             Effect::ClearVideo { queue } => {
                 assert!(!queue);

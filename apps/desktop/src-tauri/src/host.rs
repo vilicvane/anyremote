@@ -4,16 +4,89 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 
 pub struct Host {
     directory: Mutex<Directory>,
+    #[cfg(windows)]
+    remote: std::sync::OnceLock<crate::remote::RemoteSession>,
+    #[cfg(windows)]
+    preview_refresh_pending: std::sync::atomic::AtomicBool,
     // Serializes native window creation and commands across all renderer processes.
     operations: tokio::sync::Mutex<()>,
 }
 
 impl Host {
-    pub fn new() -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            directory: Mutex::new(Directory::demo()?),
+    pub fn new(directory: Directory) -> Self {
+        Self {
+            directory: Mutex::new(directory),
+            #[cfg(windows)]
+            remote: Default::default(),
+            #[cfg(windows)]
+            preview_refresh_pending: Default::default(),
             operations: tokio::sync::Mutex::new(()),
-        })
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn connect(
+        &self,
+        app: &AppHandle,
+        config: crate::remote::RemoteConfig,
+    ) -> Result<(), String> {
+        let handle = app.clone();
+        let session = crate::remote::RemoteSession::new(config, move |directory| {
+            let host = handle.state::<Host>();
+            if let Err(error) = host.publish_remote(&handle, directory) {
+                eprintln!("Cannot publish remote directory: {error}");
+            }
+        });
+        self.remote
+            .set(session.clone())
+            .map_err(|_| "客户端已连接。".to_string())?;
+        session.start();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn publish_remote(&self, app: &AppHandle, mut directory: Directory) -> Result<(), String> {
+        {
+            let mut current = self.directory.lock().map_err(|_| "工作区状态不可用。")?;
+            // Remote geometry/focus can change continuously during a drag.
+            // Only publish changes visible to the launcher.
+            directory.revision = current.revision;
+            if *current == directory {
+                return Ok(());
+            }
+            directory.revision += 1;
+            *current = directory;
+            app.emit("directory-changed", &*current)
+                .map_err(|e| e.to_string())?;
+        }
+        // The Shell consumes the latest directory on its owning thread. At most
+        // one wakeup is queued even if several catalog events arrive together.
+        use std::sync::atomic::Ordering;
+        if !self.preview_refresh_pending.swap(true, Ordering::AcqRel) {
+            let handle = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                handle
+                    .state::<Host>()
+                    .preview_refresh_pending
+                    .store(false, Ordering::Release);
+                if let Some(window) = handle.get_webview_window("main")
+                    && let Err(error) = crate::shell::refresh_library(&window)
+                {
+                    eprintln!("Cannot refresh launcher taskbar previews: {error}");
+                }
+            }) {
+                self.preview_refresh_pending.store(false, Ordering::Release);
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn shutdown(&self) {
+        if let Some(remote) = self.remote.get() {
+            remote.shutdown();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Result<Directory, String> {
@@ -93,6 +166,15 @@ pub(crate) async fn open_taskbar_window(
 async fn open_window(app: AppHandle, host: &Host, window_id: String) -> Result<(), String> {
     let snapshot = host.snapshot()?;
     let remote = snapshot.validate_open(&window_id)?;
+    #[cfg(windows)]
+    if snapshot.mode == "remote" {
+        return host
+            .remote
+            .get()
+            .ok_or("连接正在启动。")?
+            .open(&window_id)
+            .await;
+    }
     let application = snapshot
         .applications
         .iter()
@@ -170,6 +252,10 @@ pub async fn close_mapped_window(
 ) -> Result<(), String> {
     authorize(&view, Some(&window_id))?;
     let _operation = host.operations.lock().await;
+    #[cfg(windows)]
+    if let Some(remote) = host.remote.get() {
+        return remote.close(&window_id).await;
+    }
     if let Some(window) = app.get_webview_window(&format!("mapped-{window_id}")) {
         window.destroy().map_err(|error| error.to_string())?;
     }
@@ -238,6 +324,20 @@ pub async fn set_window_progress(
 pub async fn show_library(app: AppHandle, host: tauri::State<'_, Host>) -> Result<(), String> {
     let _operation = host.operations.lock().await;
     crate::launcher::show(&app)
+}
+
+#[tauri::command]
+pub async fn reconnect_remote(
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    #[cfg(windows)]
+    if let Some(remote) = host.remote.get() {
+        let _operation = host.operations.lock().await;
+        return remote.reconnect().await;
+    }
+    Err("未配置 Windows Remote 连接。".into())
 }
 
 #[tauri::command]

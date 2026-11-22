@@ -80,6 +80,16 @@ export function Launcher({
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [targetId, setTargetId] = useState<string | null>(null);
+  const remote = snapshot.mode === 'remote' ? snapshot.backends[0] : undefined;
+  const reconnect =
+    remote?.status === 'offline'
+      ? gateway.reconnectRemote?.bind(gateway)
+      : undefined;
+  const connectionMessage =
+    remote && remote.status !== 'online' ? remote.description : undefined;
+  const showPreview =
+    snapshot.mode === 'demo' ||
+    snapshot.windows.some((window) => window.thumbnail);
   const entries = windowEntries(snapshot).filter(
     (entry) => entry.backend.status === 'online',
   );
@@ -262,6 +272,10 @@ export function Launcher({
       }
     } else if (event.key === 'Enter' && event.target === queryRef.current) {
       event.preventDefault();
+      if (reconnect) {
+        run('reconnect', reconnect);
+        return;
+      }
       execute(selected);
     }
   }
@@ -321,7 +335,11 @@ export function Launcher({
           </button>
         )}
       </div>
-      <div className="launcher-content" data-actions-open={!!target}>
+      <div
+        className="launcher-content"
+        data-actions-open={!!target}
+        data-list-only={!target && !showPreview}
+      >
         <div ref={resultsRef} className="launcher-main" inert={!!target}>
           <div className="launcher-section-label" data-tauri-drag-region>
             <span>{query ? '搜索结果' : '可用窗口'}</span>
@@ -404,7 +422,10 @@ export function Launcher({
             {!visible.length && (
               <div className="launcher-empty">
                 <Search aria-hidden="true" />
-                <span>{query ? '没有找到窗口' : '暂无可用窗口'}</span>
+                <span role="status">
+                  {connectionMessage ||
+                    (query ? '没有找到窗口' : '暂无可用窗口')}
+                </span>
               </div>
             )}
           </div>
@@ -420,12 +441,11 @@ export function Launcher({
               <button
                 type="button"
                 className="launcher-back"
-                aria-label="返回预览"
                 data-action-tabstop
                 onClick={() => setTargetId(null)}
               >
                 <ArrowLeft aria-hidden="true" />
-                <span>返回预览</span>
+                <span>{showPreview ? '返回预览' : '返回列表'}</span>
                 <kbd aria-hidden="true">Esc</kbd>
               </button>
             </div>
@@ -478,24 +498,26 @@ export function Launcher({
             </div>
           </section>
         ) : (
-          <section className="launcher-preview" aria-label="窗口预览">
-            {selected ? (
-              <>
-                <div className="launcher-preview-heading">
-                  <span>窗口预览</span>
-                  <span>示例</span>
-                </div>
-                <div className="launcher-preview-image">
-                  <WindowThumbnail
-                    key={`${selected.window.id}:${selected.window.thumbnail?.url ?? ''}`}
-                    entry={selected}
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="launcher-preview-empty">暂无窗口预览</div>
-            )}
-          </section>
+          showPreview && (
+            <section className="launcher-preview" aria-label="窗口预览">
+              {selected ? (
+                <>
+                  <div className="launcher-preview-heading">
+                    <span>窗口预览</span>
+                    {snapshot.mode === 'demo' && <span>示例</span>}
+                  </div>
+                  <div className="launcher-preview-image">
+                    <WindowThumbnail
+                      key={`${selected.window.id}:${selected.window.thumbnail?.url ?? ''}`}
+                      entry={selected}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="launcher-preview-empty">暂无窗口预览</div>
+              )}
+            </section>
+          )
         )}
       </div>
       <footer className="launcher-footer">
@@ -507,10 +529,16 @@ export function Launcher({
           <button
             type="button"
             className="launcher-footer-button launcher-primary"
-            disabled={!selected || !!target || pending.has(selected.window.id)}
-            onClick={() => execute(selected)}
+            disabled={
+              reconnect
+                ? pending.has('reconnect')
+                : !selected || !!target || pending.has(selected.window.id)
+            }
+            onClick={() =>
+              reconnect ? run('reconnect', reconnect) : execute(selected)
+            }
           >
-            <span>{primaryLabel(selected)}</span>
+            <span>{reconnect ? '重新连接' : primaryLabel(selected)}</span>
             <kbd aria-hidden="true">↵</kbd>
           </button>
           {(hasActions || target) && (

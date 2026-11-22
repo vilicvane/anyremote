@@ -1,6 +1,6 @@
 # Windows 客户端接入契约
 
-本文沿用 `5b3e028` 的线上协议，应用入口包含当前候选改动，验收记录截至 2026-10-30；不新增协议或公共 API。现有后端足够让客户端并行实现认证、APP 目录、单视图画面、键鼠、APP 文本和状态恢复；完整 Windows 后端仍有下述独立缺口。产品 `apps/desktop` 当前使用示例目录，尚未接入这些实时能力。
+当前内部协议为 v2，Host 与客户端需成对更新。在原有认证、目录、画面、键鼠与 APP 文本基础上，v2 传递目标窗口的实际 DPI，支持绑定已呈现画面的原生非客户区命中查询。公共 crates 的 API 保持既有版本。产品桌面入口已接入认证、实时窗口目录与单个 APP 映射。可操作的启动方式见[桌面客户端说明](../apps/desktop/README.md#连接-windows-remote)。
 
 线上类型以 [protocol.rs](../crates/anyremote-session/src/protocol.rs)、[validation.rs](../crates/anyremote-session/src/protocol/validation.rs)、[media.rs](../crates/anyremote-session/src/media.rs) 和 [transport.rs](../crates/anyremote-session/src/transport.rs) 为准。`anyremote-session` 是 `publish = false` 的内部协议包；[公共 crates](crates.md) 提供原生能力和状态模型，不等于 host 已接入其全部能力。
 
@@ -62,10 +62,10 @@ High 配置按 [助手构建／安装／启动](windows-input-broker.md) 执行�
 
 Rust 客户端可直接使用 `Identity::load`、`connect`、`Link`、`read_message`、`write_message`、`MediaReceiver`。读写任务需要调用方的 Tokio runtime。实现其它语言适配器时遵循同一现有字节格式：
 
-1. QUIC 双向 TLS，ALPN 为 `anyremote-session-1`，校验服务名 `anyremote-session`、CA 及证书用途；双方持不同私钥。`Link.peer_id` 是证书 SHA-256 指纹，不是 Windows 登录身份。
+1. QUIC 双向 TLS，ALPN 为 `anyremote-session-2`，校验服务名 `anyremote-session`、CA 及证书用途；双方持不同私钥。`Link.peer_id` 是证书 SHA-256 指纹，不是 Windows 登录身份。
 2. 客户端打开两条可靠双向流，各自先写四字节标签：control 为 `41 52 01 00`，input 为 `41 52 01 01`。服务端拒绝重复标签及错误版本；不为每个 APP 建新连接。
 3. 两条流后续都是大端 `u32` JSON 字节长度＋UTF-8 JSON，长度上限 128 KiB。没有换行分隔，也没有 debug-client 的 `event/reply/wire_id` 外壳。保持每条流的长期 reader；取消部分读写后必须退休连接，不能用新 read 继续解释残帧。
-4. 接收 `ServerEvent::Welcome { version: 1, session_id, connection_id }`。查询 `WindowsSessionStatus`，确认 `RemoteAllowed` 后才允许启动 APP、附着、激活或输入。目录与只读 Status 可在撤权后继续查询。
+4. 接收 `ServerEvent::Welcome { version: 2, session_id, connection_id }`。查询 `WindowsSessionStatus`，确认 `RemoteAllowed` 后才允许启动 APP、附着、激活或输入。目录与只读 Status 可在撤权后继续查询。
 5. 分别持续接收 control、input 和视频；控制／输入是独立流，跨流不保证先后顺序。入站事件使用 `validate()` 后再更新状态；出站请求也应验证。
 
 ControlRequest 的实际 JSON 示例：
@@ -90,6 +90,8 @@ ControlRequest 的实际 JSON 示例：
 | LaunchApp／CloseApp | AppLaunched／AppCloseRequested；窗口可晚于启动出现，只有 AppExited 表示受管理 Job 已空 |
 | Attach／AttachDesktop | Attached，含本轮 attachment 与 ViewInfo；不代表已获得输入权 |
 | Activate／Resize／RequestKeyframe | Activation／Resized／KeyframeRequested；Activate 可能 NotForeground，不能伪报成功 |
+| SetWindowViewport | WindowViewport 回报源客户区实测尺寸、窗口和显示器 DPI、显示适配结果以及可接受的新画面起始 ID |
+| WindowHitTest | WindowHitTest；按请求 ID、attachment、画面映射、窗口和位置匹配原生结果 |
 | Detach | Detached，逻辑视图已退休，但 cleanup 可能 Pending |
 | Status | Status，含整个 host 会话的 attachments 与全局租约；按每项 attachment.connection_id 与 Welcome.connection_id 判断归属。用于核对当前事实，不是清理重试命令 |
 | ReturnLocal | LocalReturnRequested，仅确认接受请求；WindowsSessionChanged 发布后续授权／清理状态 |
@@ -97,6 +99,18 @@ ControlRequest 的实际 JSON 示例：
 | Text InputRequest | TextResult；不能把它当成键盘批次 ACK |
 
 失败判断依据 `Failure.code`、InputOutcome、CleanupResult 与相应身份，诊断 `message` 只用于展示。跨流通知可能先于其请求回复到达；即使旧视图已移除，也要保留其已知清理事务，直到得到匹配终态。
+
+入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。当前目录只发布窗口元数据，未附着窗口的图像、应用图标与任务栏进度仍待源端接入。
+
+### APP 映射窗口的尺寸与手势
+
+打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
+
+`WindowViewport.mode` 为 `Adapted` 时，受控远程显示器已采用请求的缩放，支持逐显示器 DPI 的源应用可以按该密度重排和绘制。`Adjusted` 表示源端采用相邻的显示缩放档位，`Preserved` 表示保留源显示配置。这两种情况下，Host 按实际源显示器 DPI 与客户端 DPI 之比换算客户区尺寸，客户端保持自己的 DPI。三种结果均回报源 HWND 的 `window_dpi`、所在显示器的 `monitor_dpi` 和实测的源客户区 `size`。应用可以限制窗口大小，DPI-unaware 窗口可以始终报告 96。[Windows 窗口 DPI 语义](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
+
+等到新画面已经呈现、attachment 和根窗口均匹配且 `mapping_id >= min_mapping_id`，才恢复远端输入及候选框定位。只变 DPI、物理客户区不变时也要经过这一步。调试客户端可以在同一 attachment 上依次发送 `{"id":20,"cmd":"viewport","size":[800,500],"dpi":144}` 等请求，验证不同密度。源端 PMv2 窗口的真实 DPI 通知、字体和捕获像素可独立核验。[预研验收方法](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)
+
+`WindowHitTest` 的请求和回复都携带 attachment、mapping_id、window_id 与图像像素坐标。仅附着的独立根窗口可以回答。Host 在窗口线程之外执行有超时的原生命中查询，答复前重验授权和画面绑定。只有同一次真实左键按下仍有效时，客户端才可将 Caption 或已确认的边角交给本机系统移动／缩放。客户区标签、按钮等继续走远端输入。同一窗口内部自行调用 `SetWindowPos` 或从 HTCLIENT 事后进入系统移动，目前沿原始输入处理。
 
 ## 视频与输入建立
 

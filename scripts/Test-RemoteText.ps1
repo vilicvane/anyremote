@@ -9,7 +9,7 @@ param(
 # Run after installing this build's TIP in the dedicated VM. The fixture is an
 # independent native observer; a successful protocol reply alone never proves an edit.
 $ErrorActionPreference = 'Stop'
-if ($env:COMPUTERNAME -cne 'ANYREMOTE-LAB') { throw 'Dedicated ANYREMOTE-LAB only.' }
+if ([Environment]::MachineName -notin 'ANYREMOTE-LAB','ANYREMOTE-A9457') { throw 'Dedicated AnyRemote text lab VM required.' }
 if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { throw 'Interactive session required.' }
 $BinaryDirectory = (Resolve-Path -LiteralPath $BinaryDirectory).Path
 $TipDll = (Resolve-Path -LiteralPath $TipDll).Path

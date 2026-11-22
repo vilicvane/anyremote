@@ -65,6 +65,9 @@ impl SurfaceSpec {
 pub(crate) struct SceneSpec {
     pub identity: Attachment,
     pub revision: u64,
+    /// Carries the most recent explicit pixel invalidation through coalesced
+    /// scene updates. Other metadata changes can retain a static WGC surface.
+    pub capture_epoch: u64,
     pub source: SceneSource,
 }
 

@@ -246,6 +246,7 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
             },
         },
         revision: 5,
+        capture_epoch: 2,
         source: SceneSource::WindowFamily {
             surfaces: vec![SurfaceSpec {
                 window_id: 4,
@@ -321,6 +322,7 @@ fn monitor_scene_and_pixels_keep_display_identity_without_window_fields() {
             target: ViewTarget::Desktop { display_id: 19 },
         },
         revision: 5,
+        capture_epoch: 0,
         source: SceneSource::Monitor { spec: monitor() },
     };
     let mut command = Vec::new();

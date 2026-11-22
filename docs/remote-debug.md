@@ -4,7 +4,7 @@
 
 `crates/anyremote-session` 是内部包（`publish = false`），管理协议、连接身份、附着与控制租约，以及相互认证的 QUIC。Windows host 在原生线程上管理窗口、显示器身份和输入；受监督的媒体子进程持有捕获、GPU 合成和有界编码线程。三个包均不依赖预研目录或 `apps/desktop`。
 
-产品客户端可从 [Windows 客户端接入契约](windows-client-integration.md) 开始实现。该契约区分现有 wire 类型与调试 JSONL 命令，列出可运行的 host 配置、输入／清理屏障以及尚未接入的能力。
+产品桌面客户端复用此处的认证、视频和输入实现。产品入口见[桌面客户端](../apps/desktop/README.md#连接-windows-remote)，线上消息与调试 JSONL 命令的对应关系见 [Windows 客户端接入契约](windows-client-integration.md)。
 
 2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换及普通桌面 OLE 捕获／安全取消检查点。最终同一 host/client 快照在 `ANYREMOTE-LAB` 通过 `run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查，以及 `regression-11` 全部 36 项原有回归，共 84 项。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查的收尾未发现剩余阻断缺陷，两项文档／测试建议已采纳。后续独立快照又完成协调器桌面接管／归还，以及 standalone High 助手的本机 UAC 启动、High／Medium 输入和持键断连清理，分别见 [Windows 会话](windows-session.md) 与 [High 输入](windows-input-broker.md)。这些验收仍限定实验 VM、真实 QUIC 回环和软件媒体路径；High 协调器接入、UAC 安全桌面的远端画面／控制、APP scope OLE 等待分别完成，不代表完整 Windows 后端已完成。
 
@@ -73,7 +73,9 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 
 桌面 reset-only 批次只要求原活动桌面和显示身份有效，不要求前台 APP 有焦点，因此可随后用真实点击建立焦点。桌面菜单/下拉框保持捕获时，输入仍核验原桌面、强窗口身份、捕获 owner 和外来持键冲突，不因 owner 隐藏或最小化就拒绝已授权的捕获路由；前台原生菜单模式下另核验菜单 owner 关系。已归本控制器所有的键 UP 在桌面模式仅要求原活动桌面可释放，菜单在 DOWN 后结束不会把其 UP 变成新的焦点授权。APP 控制器保留原目标检查。
 
-画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际捕获图像。每帧和 `Mapping` 使用类型化 `mapping`：`Window` 包含 `window_id`、`geometry` 和按前到后排列的 `surfaces`；`Desktop` 包含 `display_id`、拓扑 `revision`、物理 `bounds` 和 DPI。窗口映射用于选择实际输入目标，阻止点击穿过禁用 owner 或遮挡层；桌面映射使用显示器的物理屏幕坐标，允许标题栏等非客户区交互及普通权限 APP 间切换。`Attached` 的 `attachment.target` 与 `view` 同样使用 `Window` / `Desktop` 变体。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。窗口缩放由本地交换链处理。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。
+在同一个 APP attachment 上可用 `{"id":25,"cmd":"viewport","size":[800,500],"dpi":144}` 复测产品发出的请求。保持客户区尺寸相同，依次使用 96、144、192、96 DPI，每次等待 `viewport_presented` 后再发下一条。核对 `viewport_applied` 中的实测源客户区、`window_dpi`、`monitor_dpi` 和 `mode`。源显示器采用请求的 DPI 时返回 `Adapted`，采用相邻档位时返回 `Adjusted`，保留原缩放时返回 `Preserved`。源 APP 的 DPI 感知模式决定其窗口报告值。当前 attachment 的实际呈现达到 `min_mapping_id` 后才开放新布局输入；等待状态可见 `state.viewport_pending`。[APP 映射窗口协议](windows-client-integration.md#app-映射窗口的尺寸与手势)
+
+画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际捕获图像。每帧和 `Mapping` 使用类型化 `mapping`：`Window` 包含 `window_id`、`geometry` 和按前到后排列的 `surfaces`；`Desktop` 包含 `display_id`、拓扑 `revision`、物理 `bounds` 和 DPI。窗口映射用于选择实际输入目标，阻止点击穿过禁用 owner 或遮挡层；桌面映射使用显示器的物理屏幕坐标，允许标题栏等非客户区交互及普通权限 APP 间切换。`Attached` 的 `attachment.target` 与 `view` 同样使用 `Window` / `Desktop` 变体。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。独立调试窗口的本地显示尺寸由交换链处理。产品映射窗口打开、调整大小或跨到另一缩放比例的显示器时，会另外向源端发送客户区物理尺寸与 DPI。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。
 
 窗口视图点击远端客户区时，首次点击会等待远端激活、reset ACK 和更新后的图像映射；输入状态栏显示等待、就绪或暂停。等待中的手势有界，五秒内未就绪、失焦、分离、断连或画面布局改变会取消。窗口视图包含的远端标题栏与边框不属于客户区，原生悬停和按下在本地过滤；桌面视图允许这些非客户区操作。已按下按钮在画面外松开时仍发送释放。
 
@@ -324,5 +326,4 @@ host 最终 38 项单测、严格 Clippy、Rust 1.88 和格式检查通过；本
 一次性 Unicode 提交、几何绑定和异步清理结果。键盘 ACK 与文本结果独立，
 切换窗口会等待键鼠及文本的联合清理；默认诊断不输出正文。
 
-客户端本机输入法和候选界面仍留给后续平台适配。部署、可操作验收入口、原生
-终态语义及本轮证据边界统一见 [Windows 远端文本](remote-text.md)。
+Windows 桌面映射现通过本机输入法接入这套 APP 文本协议。TIP 部署、调试验收入口、原生终态语义及分阶段验证记录见 [Windows 远端文本](remote-text.md)。

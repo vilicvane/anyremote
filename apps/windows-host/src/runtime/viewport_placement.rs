@@ -1,0 +1,1570 @@
+//! Placement ownership across a viewport/display transaction.
+//!
+//! Freeze BEFORE restoring the display. Poll AFTER the original display state
+//! is confirmed. No Drop implementation writes to a window. The authority
+//! callback must validate the SAME admitted Windows logon, not a new grant.
+//! An asynchronous SetWindowPos is issued at most once; polling never retries it.
+
+use anyhow::{Context, Result, bail, ensure};
+use anyremote_windows_control::{Error as ControlError, Rect, TrackedWindow, WindowSnapshot};
+use windows::Win32::{
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
+    UI::{HiDpi::*, WindowsAndMessaging::*},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementGeometry {
+    pub window: Rect,
+    pub client: Rect,
+    /// HWND DPI, which can remain 96 for an unaware application. Monitor DPI is
+    /// observed separately and is never inferred from this field.
+    pub dpi: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingReason {
+    Display,
+    Authority,
+    Observation,
+    NativeWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreStatus {
+    /// Frozen; the caller can now restore the display configuration.
+    Ready,
+    Pending(PendingReason),
+    Restored,
+    /// Originally maximized and still maximized. No placement write was issued;
+    /// Windows retains its own maximized geometry for the restored display.
+    PreservedMaximized,
+    /// External movement/state change relinquished placement ownership.
+    PreservedExternal,
+    AuthorityLost,
+    /// Only the tracker's StaleTarget proves normal window lifetime termination.
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Display {
+    device: [u16; 32],
+    dpi: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Observation {
+    geometry: PlacementGeometry,
+    display: Display,
+    visible: bool,
+    enabled: bool,
+    minimized: bool,
+    maximized: bool,
+    position_revision: u64,
+    layout_revision: u64,
+    input_revision: u64,
+}
+
+impl Observation {
+    fn normal(self) -> bool {
+        self.visible && !self.minimized
+    }
+
+    fn same_state(self, other: Self) -> bool {
+        self.visible == other.visible
+            && self.minimized == other.minimized
+            && self.maximized == other.maximized
+    }
+
+    fn placement_matches(self, other: Self) -> bool {
+        self.geometry == other.geometry && self.display == other.display && self.same_state(other)
+    }
+
+    fn ownership_matches(self, other: Self) -> bool {
+        self.placement_matches(other)
+            && self.position_revision == other.position_revision
+            && self.layout_revision == other.layout_revision
+    }
+
+    fn same_anchor(self, other: Self) -> bool {
+        self.geometry.window.left == other.geometry.window.left
+            && self.geometry.window.top == other.geometry.window.top
+    }
+
+    fn position_matches_dpi_transition(self, before: Self) -> bool {
+        // The tracker counts client-origin changes as position changes too.
+        // A DPI transition may change the non-client inset once without moving
+        // the outer anchor. More observed changes are not explained by these
+        // two snapshots, including an observed move away and back.
+        let inset_changed = (self.geometry.client.left, self.geometry.client.top)
+            != (before.geometry.client.left, before.geometry.client.top);
+        self.same_anchor(before)
+            && before
+                .position_revision
+                .checked_add(u64::from(inset_changed))
+                == Some(self.position_revision)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResizeCompletion {
+    Pending,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingResize {
+    before: Observation,
+    size: [u32; 2],
+    completion: ResizeCompletion,
+    measured: Option<PlacementGeometry>,
+}
+
+impl PendingResize {
+    fn matches(self, current: Observation) -> bool {
+        current.normal()
+            && current.same_anchor(self.before)
+            && current.same_state(self.before)
+            && current.display == self.before.display
+            && current.geometry.dpi == self.before.geometry.dpi
+            && self.measured.map_or_else(
+                || {
+                    [
+                        current.geometry.client.width(),
+                        current.geometry.client.height(),
+                    ] == self.size
+                },
+                |measured| measured == current.geometry,
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingScale {
+    before: Observation,
+    dpi: u32,
+}
+
+impl PendingScale {
+    fn matches(self, current: Observation) -> bool {
+        current.normal()
+            && current.same_anchor(self.before)
+            && current.same_state(self.before)
+            && current.display.device == self.before.display.device
+            && current.display.dpi == self.dpi
+    }
+
+    fn can_recover_previous(self, current: Observation, original: Observation) -> bool {
+        // An unconfirmed hint owns no new geometry. It may only defer the
+        // decision until the original display returns, preserving the last
+        // already-managed placement on that display as an exact readback gate.
+        self.before.display == original.display
+            && self.before.geometry.dpi == original.geometry.dpi
+            && self.before.same_anchor(original)
+            && self.before.same_state(original)
+            && current.normal()
+            && !current.maximized
+            && current.same_state(self.before)
+            && current.position_matches_dpi_transition(self.before)
+            && current.display.device == self.before.display.device
+            && current.display.dpi != self.before.display.dpi
+            && current.display.dpi != self.dpi
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Managed,
+    Frozen(Observation),
+    /// The failed scale was never adopted. Only an exact return to this
+    /// pre-hint managed placement permits restoring the earlier original.
+    ScaleRollback {
+        before: Observation,
+        scaled: Observation,
+    },
+    Waiting,
+    Finished(RestoreStatus),
+}
+
+#[derive(Debug)]
+struct PlacementModel {
+    original: Observation,
+    managed: Observation,
+    preserve_external: bool,
+    phase: Phase,
+    resize: Option<PendingResize>,
+    scale: Option<PendingScale>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    Status(RestoreStatus),
+    Write { rectangle: Rect, keep_anchor: bool },
+}
+
+impl PlacementModel {
+    fn new(original: Observation) -> Result<Self> {
+        ensure!(
+            original.normal(),
+            "viewport placement requires a visible non-minimized window"
+        );
+        Ok(Self {
+            original,
+            managed: original,
+            preserve_external: false,
+            phase: Phase::Managed,
+            resize: None,
+            scale: None,
+        })
+    }
+
+    fn begin_update(&mut self, current: Observation) -> Result<()> {
+        ensure!(
+            matches!(self.phase, Phase::Managed),
+            "placement restoration already began"
+        );
+        ensure!(
+            self.resize.is_none(),
+            "native resize is still being observed"
+        );
+        if !current.ownership_matches(self.managed) {
+            if current.display == self.original.display && !self.preserve_external {
+                // A new viewport operation cannot undo an intervening user move.
+                self.original = current;
+            } else {
+                // The display is already adapted. There is no sound original-
+                // display interpretation of an externally chosen new placement.
+                self.preserve_external = true;
+            }
+            self.managed = current;
+        }
+        ensure!(
+            current.normal(),
+            "viewport window is no longer visible and non-minimized"
+        );
+        Ok(())
+    }
+
+    fn begin_scale(&mut self, current: Observation, dpi: u32) -> Result<()> {
+        ensure!(
+            matches!(self.phase, Phase::Managed),
+            "placement restoration already began"
+        );
+        ensure!(
+            self.resize.is_none() && self.scale.is_none(),
+            "previous placement write is still being observed"
+        );
+        ensure!(
+            dpi > 0 && current.normal(),
+            "invalid source scale preparation"
+        );
+        ensure!(
+            current.ownership_matches(self.managed),
+            "source placement changed before scale submission"
+        );
+        self.scale = Some(PendingScale {
+            before: current,
+            dpi,
+        });
+        Ok(())
+    }
+
+    fn prepare_resize(&mut self, current: Observation, size: [u32; 2]) -> Result<()> {
+        ensure!(
+            matches!(self.phase, Phase::Managed),
+            "placement restoration already began"
+        );
+        ensure!(
+            self.resize.is_none(),
+            "previous native resize is still being observed"
+        );
+        ensure!(
+            size.iter().all(|axis| (64..=8192).contains(axis)),
+            "invalid physical client extent"
+        );
+        // A scale can settle before the requested client resize. Adopt only the
+        // exact target display/DPI and unchanged anchor/state, keeping original.
+        if self.scale.is_some_and(|scale| scale.matches(current)) {
+            self.managed = current;
+            self.scale = None;
+        }
+        ensure!(
+            current.normal() && current.ownership_matches(self.managed),
+            "source placement changed before resize submission"
+        );
+        self.resize = Some(PendingResize {
+            before: current,
+            size,
+            completion: ResizeCompletion::Pending,
+            measured: None,
+        });
+        Ok(())
+    }
+
+    fn resize_completed(
+        &mut self,
+        completion: ResizeCompletion,
+        measured: Option<PlacementGeometry>,
+    ) {
+        if let Some(resize) = &mut self.resize {
+            resize.completion = completion;
+            resize.measured = measured;
+        }
+    }
+
+    fn record_applied(&mut self, current: Observation) -> Result<()> {
+        ensure!(
+            matches!(self.phase, Phase::Managed),
+            "placement restoration already began"
+        );
+        if let Some(resize) = self.resize {
+            ensure!(
+                matches!(resize.completion, ResizeCompletion::Succeeded),
+                "native resize completion was not successful"
+            );
+            // An APP may clamp its size, but native completion never authorizes
+            // adopting a concurrent move, display change or window state change.
+            ensure!(
+                current.normal()
+                    && current.same_anchor(resize.before)
+                    && current.same_state(resize.before)
+                    && current.display == resize.before.display
+                    && current.geometry.dpi == resize.before.geometry.dpi,
+                "source placement changed during resize"
+            );
+            ensure!(
+                resize
+                    .measured
+                    .is_none_or(|measured| measured == current.geometry),
+                "source placement changed after measured resize"
+            );
+        }
+        if let Some(scale) = self.scale {
+            ensure!(
+                scale.matches(current),
+                "source placement changed during scale adaptation"
+            );
+        }
+        // Store actual geometry, including APP minimum-size clamping, never the
+        // requested geometry. Caller must first begin_update on every new request.
+        self.managed = current;
+        self.resize = None;
+        self.scale = None;
+        Ok(())
+    }
+
+    fn finish(&mut self, status: RestoreStatus) -> RestoreStatus {
+        self.phase = Phase::Finished(status);
+        status
+    }
+
+    fn authority(&mut self, result: Result<bool>) -> Option<RestoreStatus> {
+        if let Phase::Finished(status) = self.phase {
+            return Some(status);
+        }
+        match result {
+            Ok(true) => None,
+            Ok(false) => Some(self.finish(RestoreStatus::AuthorityLost)),
+            Err(_) => Some(RestoreStatus::Pending(PendingReason::Authority)),
+        }
+    }
+
+    fn freeze(&mut self, current: Observation) -> RestoreStatus {
+        match self.phase {
+            Phase::Finished(status) => status,
+            Phase::Frozen(_) | Phase::ScaleRollback { .. } => RestoreStatus::Ready,
+            Phase::Waiting => RestoreStatus::Pending(PendingReason::NativeWrite),
+            Phase::Managed => {
+                if let Some(resize) = self.resize {
+                    match resize.completion {
+                        ResizeCompletion::Pending => {
+                            return RestoreStatus::Pending(PendingReason::NativeWrite);
+                        }
+                        ResizeCompletion::Succeeded if resize.matches(current) => {
+                            // The write returned successfully but its first
+                            // snapshot may have failed with StateChanged. A
+                            // later exact native read retains the old baseline.
+                            self.managed = current;
+                        }
+                        ResizeCompletion::Succeeded | ResizeCompletion::Failed => {
+                            // A returned failure is no future write. Unchanged
+                            // placement can use the prior managed state; unknown
+                            // movement is preserved, never inferred as our write.
+                            if !current.ownership_matches(resize.before) {
+                                return self.finish(RestoreStatus::PreservedExternal);
+                            }
+                        }
+                    }
+                    self.resize = None;
+                }
+                if let Some(scale) = self.scale.take() {
+                    if scale.matches(current) {
+                        // WM_DPICHANGED may have completed before record_applied.
+                        // This only owns the same anchor on the exact target display
+                        // at the requested DPI; it never adopts an external move.
+                        self.managed = current;
+                    } else if !self.preserve_external
+                        && scale.before.ownership_matches(self.managed)
+                        && scale.can_recover_previous(current, self.original)
+                    {
+                        self.phase = Phase::ScaleRollback {
+                            before: scale.before,
+                            scaled: current,
+                        };
+                        return RestoreStatus::Ready;
+                    }
+                }
+                // Geometric revisions reject an observed A->B->A change. Input
+                // revisions also cover focus and delayed same-shape WinEvents;
+                // those do not relinquish placement ownership.
+                if self.preserve_external
+                    || !current.ownership_matches(self.managed)
+                    || !current.normal()
+                {
+                    return self.finish(RestoreStatus::PreservedExternal);
+                }
+                self.phase = Phase::Frozen(current);
+                RestoreStatus::Ready
+            }
+        }
+    }
+
+    fn decide(&mut self, current: Observation) -> Result<Decision> {
+        if let Phase::Finished(status) = self.phase {
+            return Ok(Decision::Status(status));
+        }
+        ensure!(
+            !matches!(self.phase, Phase::Managed),
+            "freeze placement before restoring the display"
+        );
+        if current.display.device != self.original.display.device {
+            return Ok(Decision::Status(
+                self.finish(RestoreStatus::PreservedExternal),
+            ));
+        }
+        if let Phase::ScaleRollback { before, scaled } = self.phase
+            && (!current.same_state(before) || !current.position_matches_dpi_transition(scaled))
+        {
+            return Ok(Decision::Status(
+                self.finish(RestoreStatus::PreservedExternal),
+            ));
+        }
+        if current.display.dpi != self.original.display.dpi
+            || current.geometry.dpi != self.original.geometry.dpi
+        {
+            return Ok(Decision::Status(RestoreStatus::Pending(
+                PendingReason::Display,
+            )));
+        }
+        if let Phase::ScaleRollback { before, .. } = self.phase {
+            // Restoring the display is not permission to guess how the window
+            // should look. Require both outer/client rectangles and HWND DPI to
+            // equal the pre-hint managed snapshot; layout revisions can change
+            // during the DPI round trip. Position changes were separately
+            // limited to the one observed client-inset transition per leg.
+            if !current.placement_matches(before) {
+                return Ok(Decision::Status(
+                    self.finish(RestoreStatus::PreservedExternal),
+                ));
+            }
+            self.phase = Phase::Frozen(current);
+        }
+        if current.placement_matches(self.original) {
+            return Ok(Decision::Status(self.finish(RestoreStatus::Restored)));
+        }
+        if self.original.maximized || current.maximized {
+            let status = if self.original.maximized && current.same_state(self.original) {
+                RestoreStatus::PreservedMaximized
+            } else {
+                RestoreStatus::PreservedExternal
+            };
+            return Ok(Decision::Status(self.finish(status)));
+        }
+        if matches!(self.phase, Phase::Waiting) {
+            return Ok(Decision::Status(RestoreStatus::Pending(
+                PendingReason::NativeWrite,
+            )));
+        }
+        let Phase::Frozen(frozen) = self.phase else {
+            unreachable!()
+        };
+        let same_anchor = current.geometry.window.left == frozen.geometry.window.left
+            && current.geometry.window.top == frozen.geometry.window.top;
+        let dpi_transition = frozen.display.device == current.display.device
+            && frozen.display.dpi != current.display.dpi
+            && current.geometry.dpi == self.original.geometry.dpi
+            && same_anchor;
+        // A genuine DPI transition may change size/insets non-proportionally
+        // (WM_GETDPISCALEDSIZE); permit it only while preserving the outer anchor.
+        // Snapshots cannot distinguish a concurrent same-anchor manual resize.
+        let allowed = current.same_state(frozen)
+            && current.normal()
+            && (current.geometry == frozen.geometry || dpi_transition);
+        if !allowed {
+            return Ok(Decision::Status(
+                self.finish(RestoreStatus::PreservedExternal),
+            ));
+        }
+        let keep_anchor = dpi_transition;
+        if keep_anchor
+            && (current.geometry.window.left != self.original.geometry.window.left
+                || current.geometry.window.top != self.original.geometry.window.top)
+        {
+            // Automatic DPI resizing is not authority to move a window back to
+            // another anchor. Display restoration is still the caller's duty.
+            return Ok(Decision::Status(
+                self.finish(RestoreStatus::PreservedExternal),
+            ));
+        }
+        Ok(Decision::Write {
+            rectangle: self.original.geometry.window,
+            keep_anchor,
+        })
+    }
+}
+
+pub(crate) struct PlacementLease {
+    target: TrackedWindow,
+    model: PlacementModel,
+    #[cfg(test)]
+    last_restore_observation: Option<String>,
+}
+
+impl PlacementLease {
+    pub(crate) fn capture(target: &TrackedWindow) -> Result<Self> {
+        Ok(Self {
+            target: target.clone(),
+            model: PlacementModel::new(observe(target)?)?,
+            #[cfg(test)]
+            last_restore_observation: None,
+        })
+    }
+
+    /// Call before EACH viewport operation, before modifying either display or
+    /// window. An external change while the original display is still active
+    /// becomes the new baseline; after adaptation it relinquishes restoration.
+    pub(crate) fn begin_update(&mut self) -> Result<()> {
+        self.model.begin_update(observe(&self.target)?)
+    }
+
+    /// Before submitting a scale hint, retain its original anchor and exact
+    /// display identity. An uncertain setter failure must keep this marker and
+    /// the caller's display-restoration obligation. This is not a DPI success.
+    pub(crate) fn begin_scale(&mut self, expected_dpi: u32) -> Result<()> {
+        self.model.begin_scale(observe(&self.target)?, expected_dpi)
+    }
+
+    /// Only for proof that the scale hint was never submitted.
+    pub(crate) fn cancel_scale(&mut self) {
+        self.model.scale = None;
+    }
+
+    /// Observe before queuing the worker. Until a completion/cancellation is
+    /// reported, cleanup cannot restore placement ahead of the pending write.
+    pub(crate) fn prepare_resize(&mut self, size: [u32; 2]) -> Result<()> {
+        self.model.prepare_resize(observe(&self.target)?, size)
+    }
+
+    /// Only after successful return from the synchronous native write; not on
+    /// queue acceptance or a timeout. An optional immediate worker measurement
+    /// can identify native clamping, but cleanup must still read back that exact
+    /// geometry and independently validate anchor, window state and display.
+    pub(crate) fn resize_completed(&mut self, measured: Option<PlacementGeometry>) {
+        self.model
+            .resize_completed(ResizeCompletion::Succeeded, measured);
+    }
+
+    /// Native execution has returned with an error, so no future write remains.
+    /// This cannot authorize adopting changed geometry as our successful write.
+    pub(crate) fn resize_failed(&mut self) {
+        self.model.resize_completed(ResizeCompletion::Failed, None);
+    }
+
+    /// Only for submit failure or a worker acknowledgement proving no write.
+    pub(crate) fn cancel_resize(&mut self) {
+        self.model.resize = None;
+    }
+
+    /// Read actual placement once the operation has settled, including clamping.
+    pub(crate) fn record_applied(&mut self) -> Result<()> {
+        self.model.record_applied(observe(&self.target)?)
+    }
+
+    pub(crate) fn freeze_restore(
+        &mut self,
+        mut same_login_authorized: impl FnMut() -> Result<bool>,
+    ) -> Result<RestoreStatus> {
+        if let Some(status) = self.model.authority(same_login_authorized()) {
+            return Ok(status);
+        }
+        if let Phase::Finished(status) = self.model.phase {
+            return Ok(status);
+        }
+        match self.read()? {
+            Ok(current) => Ok(self.model.freeze(current)),
+            Err(status) => Ok(status),
+        }
+    }
+
+    /// Call only after observing the exact original display configuration,
+    /// including fallback resolution, not merely setter success. Pending(Display)
+    /// waits for native monitor/HWND DPI; Pending(Observation) retries a read only;
+    /// Pending(NativeWrite) waits for the single posted write. Application clamping
+    /// remains Pending and never silently discards restoration ownership.
+    pub(crate) fn restore_after_display(
+        &mut self,
+        mut same_login_authorized: impl FnMut() -> Result<bool>,
+    ) -> Result<RestoreStatus> {
+        if let Some(status) = self.model.authority(same_login_authorized()) {
+            return Ok(status);
+        }
+        if let Phase::Finished(status) = self.model.phase {
+            return Ok(status);
+        }
+        let current = match self.read()? {
+            Ok(value) => value,
+            Err(status) => return Ok(status),
+        };
+        match self.model.decide(current)? {
+            Decision::Status(status) => Ok(status),
+            Decision::Write {
+                rectangle,
+                keep_anchor,
+            } => {
+                let width = i32::try_from(rectangle.width()).context("original window width")?;
+                let height = i32::try_from(rectangle.height()).context("original window height")?;
+                ensure!(width > 0 && height > 0, "original window is empty");
+                let _pixels = PhysicalPixels::new()?;
+                // Recheck after deciding; no stale observation can authorize an
+                // intervening lifetime/placement change.
+                let latest = match self.read()? {
+                    Ok(value) => value,
+                    Err(status) => return Ok(status),
+                };
+                if !latest.ownership_matches(current) {
+                    return Ok(RestoreStatus::Pending(PendingReason::Observation));
+                }
+                if let Some(status) = self.model.authority(same_login_authorized()) {
+                    return Ok(status);
+                }
+                self.target.validate()?;
+                // Set this before dispatch, including the error path. Native
+                // failure never opens an implicit second-write budget.
+                self.model.phase = Phase::Waiting;
+                let mut flags =
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                if keep_anchor {
+                    flags |= SWP_NOMOVE;
+                }
+                // SAFETY: exact retained target, physical coordinates, fresh
+                // same-logon authority; ASYNC avoids waiting on another input
+                // queue's window procedure. This host never attaches queues.
+                unsafe {
+                    SetWindowPos(
+                        self.target.hwnd(),
+                        None,
+                        rectangle.left,
+                        rectangle.top,
+                        width,
+                        height,
+                        flags,
+                    )
+                }
+                .context("queue original window placement")?;
+                Ok(RestoreStatus::Pending(PendingReason::NativeWrite))
+            }
+        }
+    }
+
+    fn read(&mut self) -> Result<std::result::Result<Observation, RestoreStatus>> {
+        let observed = observe(&self.target);
+        #[cfg(test)]
+        {
+            // The native rollback oracles must report which retained write or
+            // observation is pending. Use this existing read only; another
+            // diagnostic snapshot must not change the observation sequence.
+            let diagnostic = format!("model={:?}; observed={observed:?}", self.model);
+            if self.last_restore_observation.as_ref() != Some(&diagnostic) {
+                eprintln!("viewport placement restore observation: {diagnostic}");
+                self.last_restore_observation = Some(diagnostic);
+            }
+        }
+        match observed {
+            Ok(value) => Ok(Ok(value)),
+            Err(error) => match error.downcast_ref::<ControlError>() {
+                Some(ControlError::StaleTarget) => {
+                    Ok(Err(self.model.finish(RestoreStatus::Closed)))
+                }
+                Some(ControlError::StateChanged) => {
+                    Ok(Err(RestoreStatus::Pending(PendingReason::Observation)))
+                }
+                _ => Err(error),
+            },
+        }
+    }
+}
+
+struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+impl PhysicalPixels {
+    fn new() -> Result<Self> {
+        // SAFETY: scoped change to the calling thread only.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        ensure!(
+            !previous.0.is_null(),
+            "enable physical placement coordinates"
+        );
+        Ok(Self(previous))
+    }
+}
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        // SAFETY: restore the previous context on the same thread.
+        unsafe {
+            SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+fn observe(target: &TrackedWindow) -> Result<Observation> {
+    let _pixels = PhysicalPixels::new()?;
+    let before = target.snapshot()?;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: borrowed monitor and correctly sized writable native structures.
+    unsafe {
+        let monitor = MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info.monitorInfo).ok()?;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)?;
+    }
+    ensure!(x > 0 && x == y, "invalid monitor DPI for placement");
+    let after = target.snapshot()?;
+    if before != after {
+        bail!(ControlError::StateChanged);
+    }
+    Ok(from_snapshot(
+        &after,
+        Display {
+            device: info.szDevice,
+            dpi: x,
+        },
+    ))
+}
+
+fn from_snapshot(value: &WindowSnapshot, display: Display) -> Observation {
+    Observation {
+        geometry: PlacementGeometry {
+            window: value.window,
+            client: value.client,
+            dpi: value.dpi,
+        },
+        display,
+        visible: value.visible,
+        enabled: value.enabled,
+        minimized: value.minimized,
+        maximized: value.maximized,
+        position_revision: value.position_revision,
+        layout_revision: value.layout_revision,
+        input_revision: value.input_revision,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn original() -> Observation {
+        Observation {
+            geometry: PlacementGeometry {
+                window: Rect {
+                    left: -1200,
+                    top: 100,
+                    right: -400,
+                    bottom: 700,
+                },
+                client: Rect {
+                    left: -1192,
+                    top: 131,
+                    right: -408,
+                    bottom: 692,
+                },
+                dpi: 96,
+            },
+            display: Display {
+                device: [7; 32],
+                dpi: 96,
+            },
+            visible: true,
+            enabled: true,
+            minimized: false,
+            maximized: false,
+            position_revision: 1,
+            layout_revision: 1,
+            input_revision: 1,
+        }
+    }
+
+    fn adapted() -> Observation {
+        let mut value = original();
+        value.geometry.window.right = 0;
+        value.geometry.client.right = -8;
+        value.geometry.dpi = 144;
+        value.display.dpi = 144;
+        value.layout_revision += 1;
+        value.input_revision += 1;
+        value
+    }
+
+    fn frozen() -> PlacementModel {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.record_applied(adapted()).unwrap();
+        assert_eq!(model.freeze(adapted()), RestoreStatus::Ready);
+        model
+    }
+
+    fn resized(mut before: Observation, extra: i32) -> Observation {
+        before.geometry.window.right += extra;
+        before.geometry.client.right += extra;
+        before.layout_revision += 1;
+        before.input_revision += 1;
+        before
+    }
+
+    fn client_size(value: Observation) -> [u32; 2] {
+        [
+            value.geometry.client.width(),
+            value.geometry.client.height(),
+        ]
+    }
+
+    fn assert_normal_restore(model: &mut PlacementModel, applied: Observation) {
+        assert_eq!(model.freeze(applied), RestoreStatus::Ready);
+        assert_eq!(
+            model.decide(applied).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: false,
+            }
+        );
+        model.phase = Phase::Waiting;
+        assert_eq!(
+            model.decide(original()).unwrap(),
+            Decision::Status(RestoreStatus::Restored)
+        );
+    }
+
+    #[test]
+    fn completed_resize_with_unavailable_postwrite_snapshot_retains_original_restore() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let applied = resized(original(), 200);
+        model
+            .prepare_resize(original(), client_size(applied))
+            .unwrap();
+        model.resize_completed(ResizeCompletion::Succeeded, None);
+        // The first native post-write observation failed, so record_applied was
+        // never called. The later exact read still belongs to this completed write.
+        assert_normal_restore(&mut model, applied);
+        assert_eq!(model.original, original());
+    }
+
+    #[test]
+    fn queued_resize_never_adopts_an_external_matching_size_and_cancel_removes_intent() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let applied = resized(original(), 200);
+        model
+            .prepare_resize(original(), client_size(applied))
+            .unwrap();
+        assert_eq!(
+            model.freeze(applied),
+            RestoreStatus::Pending(PendingReason::NativeWrite)
+        );
+        assert!(model.record_applied(applied).is_err());
+        assert!(model.resize.is_some());
+        // Mirrors cancel_resize after a proof that native execution never began.
+        model.resize = None;
+        assert_eq!(model.freeze(applied), RestoreStatus::PreservedExternal);
+    }
+
+    #[test]
+    fn returned_failure_is_not_future_work_or_proof_of_a_matching_resize() {
+        let applied = resized(original(), 200);
+        for changed in [false, true] {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model
+                .prepare_resize(original(), client_size(applied))
+                .unwrap();
+            model.resize_completed(ResizeCompletion::Failed, None);
+            assert_eq!(
+                model.freeze(if changed { applied } else { original() }),
+                if changed {
+                    RestoreStatus::PreservedExternal
+                } else {
+                    RestoreStatus::Ready
+                }
+            );
+            assert_eq!(
+                model.decide(original()).unwrap(),
+                Decision::Status(if changed {
+                    RestoreStatus::PreservedExternal
+                } else {
+                    RestoreStatus::Restored
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn successful_unrecorded_resize_rejects_other_anchor_state_display_dpi_or_size() {
+        let applied = resized(original(), 200);
+        for change in 0..6 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model
+                .prepare_resize(original(), client_size(applied))
+                .unwrap();
+            model.resize_completed(ResizeCompletion::Succeeded, None);
+            let mut outside = applied;
+            match change {
+                0 => outside.geometry.window.left += 1,
+                1 => outside.maximized = true,
+                2 => outside.display.device[0] += 1,
+                3 => outside.display.dpi = 144,
+                4 => outside.geometry.dpi = 144,
+                _ => outside.geometry.client.right -= 1,
+            }
+            assert_eq!(model.freeze(outside), RestoreStatus::PreservedExternal);
+            assert_eq!(
+                model.decide(original()).unwrap(),
+                Decision::Status(RestoreStatus::PreservedExternal)
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_success_can_accept_native_clamping_without_reusing_the_pending_target() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model
+            .prepare_resize(original(), client_size(resized(original(), 300)))
+            .unwrap();
+        model.resize_completed(ResizeCompletion::Succeeded, None);
+        let clamped = resized(original(), 100);
+        model.record_applied(clamped).unwrap();
+        assert!(model.resize.is_none() && model.scale.is_none());
+        assert_normal_restore(&mut model, clamped);
+    }
+
+    #[test]
+    fn successful_unrecorded_resize_accepts_exact_worker_measured_clamping() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model
+            .prepare_resize(original(), client_size(resized(original(), 300)))
+            .unwrap();
+        let clamped = resized(original(), 60);
+        model.resize_completed(ResizeCompletion::Succeeded, Some(clamped.geometry));
+        assert_normal_restore(&mut model, clamped);
+        assert_eq!(model.original, original());
+        assert!(model.resize.is_none());
+    }
+
+    #[test]
+    fn unmeasured_clamped_resize_never_infers_success_from_a_different_extent() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model
+            .prepare_resize(original(), client_size(resized(original(), 300)))
+            .unwrap();
+        model.resize_completed(ResizeCompletion::Succeeded, None);
+        assert_eq!(
+            model.freeze(resized(original(), 60)),
+            RestoreStatus::PreservedExternal
+        );
+    }
+
+    #[test]
+    fn measured_clamp_cannot_adopt_a_later_external_resize_to_the_requested_extent() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let requested = resized(original(), 300);
+        model
+            .prepare_resize(original(), client_size(requested))
+            .unwrap();
+        let measured = resized(original(), 60);
+        model.resize_completed(ResizeCompletion::Succeeded, Some(measured.geometry));
+        // All anchor/state/display checks still match. Known native clamping
+        // rules out the request size as evidence for this completed write.
+        assert!(model.record_applied(requested).is_err());
+        assert_eq!(model.managed, original());
+        assert!(
+            model.resize.is_some(),
+            "keep completion evidence for retirement"
+        );
+        assert_eq!(model.freeze(requested), RestoreStatus::PreservedExternal);
+    }
+
+    #[test]
+    fn measured_resize_can_record_only_the_exact_native_readback() {
+        let measured = resized(original(), 60);
+        let mut model = PlacementModel::new(original()).unwrap();
+        model
+            .prepare_resize(original(), client_size(resized(original(), 300)))
+            .unwrap();
+        model.resize_completed(ResizeCompletion::Succeeded, Some(measured.geometry));
+        model.record_applied(measured).unwrap();
+        assert!(model.resize.is_none());
+        assert_normal_restore(&mut model, measured);
+    }
+
+    #[test]
+    fn measured_resize_still_requires_exact_geometry_anchor_state_and_display() {
+        let measured = resized(original(), 60);
+        for change in 0..9 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model
+                .prepare_resize(original(), client_size(resized(original(), 300)))
+                .unwrap();
+            model.resize_completed(ResizeCompletion::Succeeded, Some(measured.geometry));
+            let mut outside = measured;
+            match change {
+                0 => outside.geometry.window.right += 1,
+                1 => outside.geometry.client.right += 1,
+                2 => outside.geometry.client.left += 1,
+                3 => outside.geometry.window.left += 1,
+                4 => outside.geometry.dpi = 120,
+                5 => outside.display.dpi = 120,
+                6 => outside.display.device[0] += 1,
+                7 => outside.maximized = true,
+                _ => outside.visible = false,
+            }
+            assert!(model.record_applied(outside).is_err());
+            assert!(model.resize.is_some());
+            assert_eq!(model.freeze(outside), RestoreStatus::PreservedExternal);
+            assert_eq!(
+                model.decide(measured).unwrap(),
+                Decision::Status(RestoreStatus::PreservedExternal)
+            );
+        }
+    }
+
+    #[test]
+    fn a_measurement_never_substitutes_for_successful_native_completion() {
+        let measured = resized(original(), 60);
+        for completion in [ResizeCompletion::Pending, ResizeCompletion::Failed] {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model
+                .prepare_resize(original(), client_size(resized(original(), 300)))
+                .unwrap();
+            model.resize_completed(completion, Some(measured.geometry));
+            assert_eq!(
+                model.freeze(measured),
+                match completion {
+                    ResizeCompletion::Pending => RestoreStatus::Pending(PendingReason::NativeWrite),
+                    ResizeCompletion::Failed => RestoreStatus::PreservedExternal,
+                    ResizeCompletion::Succeeded => unreachable!(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unrecorded_exact_scale_transition_can_restore_same_anchor_after_display_rollback() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.begin_scale(original(), 144).unwrap();
+        assert_eq!(model.freeze(adapted()), RestoreStatus::Ready);
+        let restored_display = resized(original(), 40);
+        assert_eq!(
+            model.decide(restored_display).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: true,
+            }
+        );
+        model.phase = Phase::Waiting;
+        assert_eq!(
+            model.decide(original()).unwrap(),
+            Decision::Status(RestoreStatus::Restored)
+        );
+    }
+
+    #[test]
+    fn unrecorded_scale_does_not_adopt_other_display_anchor_or_window_state() {
+        for change in 0..3 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model.begin_scale(original(), 144).unwrap();
+            let mut outside = adapted();
+            match change {
+                0 => outside.display.device[0] += 1,
+                1 => outside.geometry.window.top += 1,
+                _ => outside.minimized = true,
+            }
+            assert!(model.record_applied(outside).is_err());
+            assert!(
+                model.scale.is_some(),
+                "failed observation keeps the pending scale marker"
+            );
+            assert_eq!(model.freeze(outside), RestoreStatus::PreservedExternal);
+        }
+    }
+
+    fn failed_scale_after_resize() -> (PlacementModel, Observation, Observation) {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let before_hint = resized(original(), -80);
+        model.record_applied(before_hint).unwrap();
+        model.begin_scale(before_hint, 128).unwrap();
+        let mut unconfirmed = resized(before_hint, 200);
+        unconfirmed.display.dpi = 120;
+        unconfirmed.geometry.dpi = 120;
+        (model, before_hint, unconfirmed)
+    }
+
+    #[test]
+    fn failed_scale_exact_round_trip_restores_the_earlier_confirmed_resize() {
+        let (mut model, before_hint, unconfirmed) = failed_scale_after_resize();
+        assert!(model.record_applied(unconfirmed).is_err());
+        assert_eq!(model.freeze(unconfirmed), RestoreStatus::Ready);
+        assert_eq!(model.original, original());
+        assert_eq!(model.managed, before_hint, "never adopt unconfirmed scale");
+        assert_eq!(
+            model.decide(unconfirmed).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+        );
+        let mut returned = before_hint;
+        returned.layout_revision += 2;
+        returned.input_revision += 8;
+        assert_eq!(
+            model.decide(returned).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: false,
+            }
+        );
+        model.phase = Phase::Waiting;
+        assert_eq!(
+            model.decide(returned).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::NativeWrite))
+        );
+        assert_eq!(
+            model.decide(original()).unwrap(),
+            Decision::Status(RestoreStatus::Restored)
+        );
+    }
+
+    #[test]
+    fn managed07_observed_inset_transition_keeps_the_original_placement_recoverable() {
+        // These first three geometries/revisions are the actual managed-07
+        // WindowOpened/WindowChanged records. The rollback snapshot below is
+        // the exact readback required by this model, not a claimed native pass.
+        let mut initial = original();
+        initial.geometry.window = Rect {
+            left: 120,
+            top: 100,
+            right: 1020,
+            bottom: 820,
+        };
+        initial.geometry.client = Rect {
+            left: 128,
+            top: 131,
+            right: 1012,
+            bottom: 812,
+        };
+        initial.input_revision = 42;
+        let mut before_hint = initial;
+        before_hint.geometry.window = Rect {
+            left: 120,
+            top: 100,
+            right: 936,
+            bottom: 699,
+        };
+        before_hint.geometry.client = Rect {
+            left: 128,
+            top: 131,
+            right: 928,
+            bottom: 691,
+        };
+        before_hint.layout_revision = 2;
+        before_hint.input_revision = 55;
+        let mut scaled = before_hint;
+        scaled.geometry.window = Rect {
+            left: 120,
+            top: 100,
+            right: 1140,
+            bottom: 849,
+        };
+        scaled.geometry.client = Rect {
+            left: 129,
+            top: 138,
+            right: 1131,
+            bottom: 840,
+        };
+        scaled.geometry.dpi = 120;
+        scaled.display.dpi = 120;
+        scaled.position_revision = 2;
+        scaled.layout_revision = 3;
+        scaled.input_revision = 139;
+        for extra_position_change in 0..3 {
+            let mut model = PlacementModel::new(initial).unwrap();
+            model.record_applied(before_hint).unwrap();
+            model.begin_scale(before_hint, 128).unwrap();
+            let mut observed_scale = scaled;
+            if extra_position_change == 1 {
+                observed_scale.position_revision += 1;
+                assert_eq!(
+                    model.freeze(observed_scale),
+                    RestoreStatus::PreservedExternal
+                );
+                continue;
+            }
+            assert_eq!(model.freeze(observed_scale), RestoreStatus::Ready);
+            assert_eq!(
+                model.decide(observed_scale).unwrap(),
+                Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+            );
+            let mut returned = before_hint;
+            returned.position_revision = 3 + u64::from(extra_position_change == 2);
+            returned.layout_revision = 4;
+            returned.input_revision = 160;
+            if extra_position_change == 2 {
+                assert_eq!(
+                    model.decide(returned).unwrap(),
+                    Decision::Status(RestoreStatus::PreservedExternal)
+                );
+                continue;
+            }
+            assert_eq!(
+                model.decide(returned).unwrap(),
+                Decision::Write {
+                    rectangle: initial.geometry.window,
+                    keep_anchor: false
+                }
+            );
+            model.phase = Phase::Waiting;
+            let mut restored = initial;
+            restored.position_revision = returned.position_revision;
+            restored.layout_revision = returned.layout_revision + 1;
+            assert_eq!(
+                model.decide(restored).unwrap(),
+                Decision::Status(RestoreStatus::Restored)
+            );
+            assert_eq!(
+                [
+                    restored.geometry.client.width(),
+                    restored.geometry.client.height()
+                ],
+                [884, 681]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_scale_freeze_rejects_external_movement_state_or_display_evidence() {
+        for change in 0..8 {
+            let (mut model, _, mut unconfirmed) = failed_scale_after_resize();
+            match change {
+                0 => unconfirmed.geometry.window.left += 1,
+                1 => unconfirmed.position_revision += 1, // observed move and return
+                2 => unconfirmed.display.device[0] += 1,
+                3 => unconfirmed.minimized = true,
+                4 => unconfirmed.maximized = true,
+                5 => unconfirmed.visible = false,
+                6 => model.preserve_external = true,
+                _ => unconfirmed.display.dpi = original().display.dpi,
+            }
+            assert_eq!(model.freeze(unconfirmed), RestoreStatus::PreservedExternal);
+            assert_eq!(
+                model.decide(original()).unwrap(),
+                Decision::Status(RestoreStatus::PreservedExternal)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_scale_requires_the_pre_hint_managed_state_to_be_on_original_display() {
+        for change in 0..3 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            let mut before_hint = resized(original(), -80);
+            match change {
+                0 => before_hint.display.dpi = 144,
+                1 => before_hint.geometry.dpi = 144,
+                _ => before_hint.display.device[0] += 1,
+            }
+            model.record_applied(before_hint).unwrap();
+            model.begin_scale(before_hint, 128).unwrap();
+            let mut unconfirmed = resized(before_hint, 200);
+            unconfirmed.display.dpi = 120;
+            unconfirmed.geometry.dpi = 120;
+            assert_eq!(model.freeze(unconfirmed), RestoreStatus::PreservedExternal);
+        }
+    }
+
+    #[test]
+    fn failed_scale_rollback_rejects_any_nonexact_managed_geometry_or_movement() {
+        for change in 0..8 {
+            let (mut model, mut returned, unconfirmed) = failed_scale_after_resize();
+            assert_eq!(model.freeze(unconfirmed), RestoreStatus::Ready);
+            match change {
+                0 => returned.geometry.window.right += 1,
+                1 => returned.geometry.client.right += 1,
+                2 => returned.geometry.client.left += 1,
+                3 => returned.geometry.window.top += 1,
+                4 => returned.position_revision += 1,
+                5 => returned.maximized = true,
+                6 => returned.display.device[0] += 1,
+                _ => returned = original(), // not the pre-hint managed rectangle
+            }
+            assert_eq!(
+                model.decide(returned).unwrap(),
+                Decision::Status(RestoreStatus::PreservedExternal)
+            );
+            assert_eq!(
+                model.decide(original()).unwrap(),
+                Decision::Status(RestoreStatus::PreservedExternal),
+                "a later matching observation cannot renew the write budget"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_scale_preparation_cannot_adopt_a_later_external_dpi_change() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.begin_scale(original(), 144).unwrap();
+        // Mirrors cancel_scale, only after proof that no hint was submitted.
+        model.scale = None;
+        assert_eq!(model.freeze(adapted()), RestoreStatus::PreservedExternal);
+        assert_eq!(
+            model.decide(original()).unwrap(),
+            Decision::Status(RestoreStatus::PreservedExternal)
+        );
+    }
+
+    #[test]
+    fn resize_after_observed_scale_keeps_the_pre_adaptation_restore_baseline() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.begin_scale(original(), 144).unwrap();
+        let applied = resized(adapted(), 100);
+        model
+            .prepare_resize(adapted(), client_size(applied))
+            .unwrap();
+        assert!(model.scale.is_none());
+        assert_eq!(model.original, original());
+        model.resize_completed(ResizeCompletion::Succeeded, None);
+        assert_eq!(model.freeze(applied), RestoreStatus::Ready);
+        let restored_display = resized(original(), 20);
+        assert_eq!(
+            model.decide(restored_display).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: true,
+            }
+        );
+        model.phase = Phase::Waiting;
+        assert_eq!(
+            model.decide(original()).unwrap(),
+            Decision::Status(RestoreStatus::Restored)
+        );
+    }
+
+    #[test]
+    fn freeze_before_display_change_rejects_external_move_size_and_event() {
+        for change in 0..4 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model.record_applied(adapted()).unwrap();
+            let mut outside = adapted();
+            match change {
+                0 => outside.geometry.window.left += 1,
+                1 => outside.geometry.window.right += 1,
+                2 => outside.layout_revision += 1,
+                _ => outside.minimized = true,
+            }
+            assert_eq!(model.freeze(outside), RestoreStatus::PreservedExternal);
+        }
+    }
+
+    #[test]
+    fn monitor_and_late_hwnd_dpi_must_both_reach_the_original_value() {
+        let mut model = frozen();
+        assert_eq!(
+            model.decide(adapted()).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+        );
+        let mut late = adapted();
+        late.display = original().display;
+        assert_eq!(
+            model.decide(late).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+        );
+    }
+
+    #[test]
+    fn os_dpi_resize_can_restore_size_without_moving_anchor() {
+        let mut model = frozen();
+        let mut changed = original();
+        changed.geometry.window.right += 30;
+        changed.geometry.client.right += 23;
+        changed.layout_revision += 2;
+        changed.input_revision += 2;
+        assert_eq!(
+            model.decide(changed).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: true
+            }
+        );
+        model.phase = Phase::Waiting;
+        assert_eq!(
+            model.decide(changed).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::NativeWrite))
+        );
+        assert_eq!(
+            model.decide(original()).unwrap(),
+            Decision::Status(RestoreStatus::Restored)
+        );
+    }
+
+    #[test]
+    fn dpi_transition_does_not_authorize_unknown_position_or_state_changes() {
+        for change in 0..3 {
+            let mut model = frozen();
+            let mut changed = original();
+            match change {
+                0 => changed.geometry.window.left += 1,
+                1 => changed.visible = false,
+                _ => changed.maximized = true,
+            }
+            assert_eq!(
+                model.decide(changed).unwrap(),
+                Decision::Status(RestoreStatus::PreservedExternal)
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_only_restore_does_not_guess_the_reason_for_a_changed_anchor() {
+        let mut applied = original();
+        applied.geometry.window.right += 200;
+        applied.geometry.client.right += 200;
+        let mut shifted = applied;
+        shifted.geometry.window.left += 20;
+        shifted.geometry.client.left += 20;
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.record_applied(applied).unwrap();
+        model.freeze(applied);
+        assert_eq!(
+            model.decide(applied).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: false
+            }
+        );
+        assert_eq!(
+            model.decide(shifted).unwrap(),
+            Decision::Status(RestoreStatus::PreservedExternal)
+        );
+    }
+
+    #[test]
+    fn actual_clamped_managed_geometry_is_the_freeze_baseline() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let mut clamped = adapted();
+        clamped.geometry.window.right -= 100;
+        model.record_applied(clamped).unwrap();
+        assert_eq!(model.freeze(clamped), RestoreStatus::Ready);
+    }
+
+    #[test]
+    fn focus_enable_and_same_shape_events_do_not_rebaseline_or_prevent_restore() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.record_applied(adapted()).unwrap();
+        let mut focused = adapted();
+        focused.input_revision += 4;
+        focused.enabled = false;
+        model.begin_update(focused).unwrap();
+        assert_eq!(model.original, original());
+        assert!(!model.preserve_external);
+        assert_eq!(model.freeze(focused), RestoreStatus::Ready);
+        let mut returned = original();
+        returned.enabled = false;
+        returned.input_revision += 8;
+        assert_eq!(
+            model.decide(returned).unwrap(),
+            Decision::Status(RestoreStatus::Restored)
+        );
+    }
+
+    #[test]
+    fn maximized_windows_remain_read_only_across_display_changes() {
+        let mut before = original();
+        before.maximized = true;
+        let mut model = PlacementModel::new(before).unwrap();
+        let mut scaled = adapted();
+        scaled.maximized = true;
+        model.record_applied(scaled).unwrap();
+        assert_eq!(model.freeze(scaled), RestoreStatus::Ready);
+        let mut returned = before;
+        returned.geometry.window.right += 1;
+        assert_eq!(
+            model.decide(returned).unwrap(),
+            Decision::Status(RestoreStatus::PreservedMaximized)
+        );
+    }
+
+    #[test]
+    fn temporary_authority_observation_error_does_not_revoke_original_grant() {
+        let mut model = frozen();
+        assert_eq!(
+            model.authority(Err(anyhow::anyhow!("observation unavailable"))),
+            Some(RestoreStatus::Pending(PendingReason::Authority))
+        );
+        assert!(matches!(model.phase, Phase::Frozen(_)));
+        assert_eq!(model.authority(Ok(true)), None);
+        assert_eq!(
+            model.authority(Ok(false)),
+            Some(RestoreStatus::AuthorityLost)
+        );
+        assert_eq!(
+            model.authority(Ok(true)),
+            Some(RestoreStatus::AuthorityLost)
+        );
+    }
+
+    #[test]
+    fn new_request_rebaselines_external_move_only_on_original_display() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let mut moved = original();
+        moved.geometry.window.left += 100;
+        moved.geometry.window.right += 100;
+        moved.geometry.client.left += 100;
+        moved.geometry.client.right += 100;
+        moved.position_revision += 1;
+        model.begin_update(moved).unwrap();
+        assert_eq!(model.original, moved);
+        model.record_applied(adapted()).unwrap();
+        let mut moved_adapted = adapted();
+        moved_adapted.geometry.window.left += 10;
+        model.begin_update(moved_adapted).unwrap();
+        model.record_applied(adapted()).unwrap();
+        assert_eq!(model.freeze(adapted()), RestoreStatus::PreservedExternal);
+    }
+
+    #[test]
+    fn finished_or_waiting_state_never_reopens_a_native_write_budget() {
+        for terminal in [
+            RestoreStatus::AuthorityLost,
+            RestoreStatus::Closed,
+            RestoreStatus::PreservedExternal,
+        ] {
+            let mut model = frozen();
+            model.finish(terminal);
+            assert_eq!(
+                model.decide(original()).unwrap(),
+                Decision::Status(terminal)
+            );
+            assert!(model.record_applied(original()).is_err());
+            assert!(model.begin_update(original()).is_err());
+        }
+        let mut model = frozen();
+        model.phase = Phase::Waiting;
+        let mut clamped = original();
+        clamped.geometry.window.right += 10;
+        assert_eq!(
+            model.decide(clamped).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::NativeWrite))
+        );
+    }
+}

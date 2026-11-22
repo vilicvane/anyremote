@@ -10,14 +10,22 @@ const backendSchema = z.object({
   name: z.string(),
   hostname: z.string(),
   description: z.string(),
-  status: z.enum(['online', 'offline']),
+  status: z.enum(['connecting', 'online', 'restricted', 'offline']),
   latencyMs: z.number().nonnegative().nullable(),
 });
 const applicationSchema = z.object({
   id,
   backendId: id,
   name: z.string(),
-  kind: z.enum(['editor', 'browser', 'terminal', 'music', 'files', 'design']),
+  kind: z.enum([
+    'generic',
+    'editor',
+    'browser',
+    'terminal',
+    'music',
+    'files',
+    'design',
+  ]),
   iconUrl: z.string().min(1).nullable(),
   capabilities: z.object({
     media: z.boolean(),
@@ -59,7 +67,7 @@ const mediaSchema = z
   );
 export const snapshotSchema = z.object({
   revision: z.number().int().nonnegative(),
-  mode: z.literal('demo'),
+  mode: z.enum(['demo', 'remote']),
   backends: z.array(backendSchema),
   applications: z.array(applicationSchema),
   windows: z.array(windowSchema),

@@ -26,6 +26,9 @@ mod control_model;
 use control_model::{AgentConfig, AgentSignal};
 mod startup;
 pub(crate) use startup::StartupControl;
+mod display;
+use display::PlacementGrant;
+pub(crate) use display::{DisplayEpochEnded, DisplayGrant};
 
 struct Handle(HANDLE);
 // SAFETY: Only process/event handles are wrapped here. Windows synchronizes
@@ -141,6 +144,8 @@ pub(crate) struct Authority {
     console: bool,
     cleaned: bool,
     admitted_connect_time_100ns: Option<i64>,
+    display_grant: Option<DisplayGrant>,
+    placement_grant: Option<PlacementGrant>,
 }
 impl Authority {
     pub fn new(config_path: Option<&Path>) -> Result<Self> {
@@ -194,6 +199,22 @@ impl Authority {
             cleanup: CleanupResult::Complete,
         };
         Ok(Self {
+            placement_grant: (allowed && snapshot.console_session_id.is_some()).then(|| {
+                PlacementGrant {
+                    session: session.identity().clone(),
+                    connect_time_100ns: snapshot.connect_time_100ns,
+                    console: snapshot.is_console(),
+                    retired: false,
+                }
+            }),
+            display_grant: config.as_ref().and_then(|config| {
+                config.remote_display.map(|_| DisplayGrant {
+                    run_id: config.run_id.clone(),
+                    generation: config.generation,
+                    session: config.session.clone(),
+                    connect_time_100ns: snapshot.connect_time_100ns,
+                })
+            }),
             observer: Some(observer),
             control: config.as_ref().map(Control::new).transpose()?,
             status,
@@ -254,6 +275,11 @@ impl Authority {
     pub fn stop_handle(&self) -> Option<HANDLE> {
         self.control.as_ref().map(|control| control.stop.0)
     }
+    /// The observer's coalesced change event only, for cleanup after input
+    /// authority has retired. Poll authority before rechecking display cleanup.
+    pub(crate) fn observation_event(&self) -> Option<HANDLE> {
+        self.observer.as_ref().map(SessionObserver::event)
+    }
     fn revise(&mut self) -> Result<()> {
         self.status.revision = self
             .status
@@ -306,6 +332,16 @@ impl Authority {
         if let Some(observer) = &mut self.observer {
             match observer.try_recv() {
                 Ok(Some(change)) => {
+                    if let Some(grant) = &mut self.placement_grant
+                        && (change.causes.local_takeover
+                            || change.causes.logoff
+                            || change.causes.lock
+                            || change.causes.remote_disconnect
+                            || display::same_placement_epoch(grant, &change.snapshot)
+                                .is_ok_and(|same| !same))
+                    {
+                        grant.retired = true;
+                    }
                     self.console = change.snapshot.is_console();
                     if change.causes.local_takeover {
                         reason = Some(Reason::LocalTakeover);

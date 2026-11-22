@@ -1,25 +1,30 @@
+use crate::{EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent, embedded::Startup};
 use crate::{
     attachment_switch::SelectionTarget,
     commands::{self, Command, Request},
     core::{ClientCore, Effect},
     frame_queue::FrameQueue,
-    input_gate::in_view,
+    hit_test::{HitTest, Input as PhysicalInput},
+    input_gate::{hit_surface, in_view},
     input_state::{Pointer, PointerEffect},
-    mapping::image_point,
     network::{self, Events, Incoming, Outgoing},
     video_view::VideoView,
     viewer::{self, Viewer},
+    viewport::LocalViewport,
+    viewport_state::{self, ViewportState},
 };
 use anyhow::{Context, Result, bail, ensure};
-use anyremote_input::RawKey;
-use anyremote_session::Command as Control;
+use anyremote_input::{Button, RawKey};
+use anyremote_session::{Command as Control, ServerEvent, WindowHit, media::VideoHeader};
 use anyremote_windows_graphics::{Device, DevicePolicy};
 use anyremote_windows_video::{DecoderBackend, DecoderOptions};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     io::{BufRead, Read, Write},
     net::SocketAddr,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -27,7 +32,7 @@ use tokio::sync::mpsc;
 use windows::Win32::{
     Foundation::WAIT_FAILED,
     System::{
-        Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
         Threading::GetCurrentThreadId,
     },
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
@@ -110,6 +115,7 @@ impl Drop for Apartment {
 
 struct Client {
     core: ClientCore,
+    ime: crate::ime::Ime,
     video: VideoView,
     network: mpsc::Sender<Outgoing>,
     frames: Arc<Mutex<FrameQueue>>,
@@ -118,9 +124,283 @@ struct Client {
     running: bool,
     // GPU resources and sample capture are dropped before their target HWND.
     viewer: Viewer,
+    observer: Option<Rc<dyn Fn(EmbeddedEvent)>>,
+    directory_dirty: bool,
+    last_directory: Option<DirectoryState>,
+    shown: Option<u64>,
+    reported_attachment: Option<u64>,
+    hit_test: Option<HitTest>,
+    viewport: ViewportState,
+    restoration: Option<viewport_state::Restoration>,
+    drag: crate::drag::Drag,
+    recovering_picture: bool,
+    ime_unavailable: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DirectoryState {
+    session: Option<u64>,
+    connection: Option<u64>,
+    connected: bool,
+    allowed: bool,
+    mapped: Option<u64>,
 }
 
 impl Client {
+    fn sync_ime(&mut self) -> Result<()> {
+        if self.observer.is_none() {
+            return Ok(());
+        }
+        let authority = self
+            .core
+            .attached()
+            .ok()
+            .filter(|_| self.core.remote_allowed())
+            .map(|attachment| (attachment, self.core.input.epoch()));
+        let frame = self.video.header();
+        let target = authority.and_then(|(attachment, keyboard_epoch)| {
+            let frame = frame?;
+            if !self.core.input.focused()
+                || !self.core.input.synchronized()
+                || self.core.input.arming()
+                || self.hit_test.is_some()
+                || !self.input_geometry_ready()
+                || frame.attachment != attachment
+            {
+                return None;
+            }
+            let window = frame
+                .mapping
+                .surfaces()
+                .iter()
+                .find(|surface| {
+                    surface.foreground
+                        && surface.enabled
+                        && self.core.windows.iter().any(|w| {
+                            w.window_id == surface.window_id
+                                && w.foreground
+                                && w.enabled
+                                && w.visible
+                                && !w.minimized
+                                && w.role != anyremote_session::WindowRole::Menu
+                                && w.geometry.input_revision == surface.geometry.input_revision
+                        })
+                })?
+                .window_id;
+            Some(crate::ime::Target {
+                attachment,
+                keyboard_epoch,
+                window,
+            })
+        });
+        if let Some(command) = self.ime.next(target, authority) {
+            match self.core.text_request(0, command.clone(), Instant::now()) {
+                Ok(wire) => self.ime.sent(wire, &command),
+                Err(error) => {
+                    self.ime.send_failed();
+                    self.error(0, "remote_text", error)?;
+                }
+            }
+        }
+        let caret = frame.and_then(|header| {
+            self.viewer
+                .image_rect_to_surface(header, self.ime.caret_in_image(header)?)
+        });
+        crate::native_ime::sync(
+            self.viewer.surface_hwnd(),
+            self.ime.editor(),
+            self.ime.context(),
+            caret,
+        );
+        if self.ime_unavailable && self.ime.editor().is_some() {
+            self.ime_unavailable = false;
+            self.refresh_mapping_title()?;
+        }
+        Ok(())
+    }
+    fn emit(&self, value: Value) -> Result<()> {
+        if self.observer.is_none() {
+            emit(value)?;
+        } else if value["event"] == "error" {
+            eprintln!("Mapped viewer {}: {}", value["code"], value["message"]);
+        }
+        Ok(())
+    }
+
+    fn update_desktop(&mut self, refocus: bool) -> Result<()> {
+        let Some(observer) = self.observer.clone() else {
+            return Ok(());
+        };
+        let allowed = self.core.remote_allowed();
+        let current = self
+            .core
+            .attachment
+            .as_ref()
+            .filter(|_| allowed && !self.core.switching.busy())
+            .and_then(|a| a.target.window_id());
+        let state = DirectoryState {
+            session: self.core.connection_id.and(self.core.session),
+            connection: self.core.connection_id,
+            connected: self.core.connected(),
+            allowed,
+            mapped: current,
+        };
+        if self.shown != current {
+            self.cancel_pointer_gesture();
+            self.restoration = None;
+        }
+        if self.shown != current || refocus || self.directory_dirty {
+            if let Some(window) = current
+                .and_then(|id| self.core.windows.iter().find(|w| w.window_id == id))
+                .cloned()
+            {
+                if self.shown != current {
+                    self.recovering_picture = false;
+                    self.ime_unavailable = false;
+                }
+                if let Some(target) = self.viewport_target() {
+                    match viewport_state::open_step(
+                        &window,
+                        self.shown != current,
+                        refocus,
+                        self.restoration.as_ref(),
+                    ) {
+                        viewport_state::OpenStep::Restore => {
+                            // Restore the minimized source without arming keyboard input.
+                            self.cancel_pointer_gesture();
+                            if self.shown == current {
+                                self.core.release(Instant::now())?;
+                            }
+                            let wire = self.core.control(
+                                0,
+                                Control::Activate {
+                                    attachment: target.attachment,
+                                },
+                                Instant::now(),
+                            )?;
+                            self.restoration = Some(viewport_state::Restoration {
+                                target,
+                                wire: Some(wire),
+                                failed: false,
+                            });
+                        }
+                        viewport_state::OpenStep::Configure => {
+                            self.restoration = None;
+                            self.viewer.configure_mapping(target.attachment, &window)?;
+                        }
+                        viewport_state::OpenStep::Wait => {
+                            if refocus && self.restoration.is_none() && self.viewport.failed() {
+                                self.viewer.retry_viewport(target.attachment);
+                            }
+                        }
+                    }
+                }
+                self.update_mapping_title(&window)?;
+                if self.shown != current || refocus {
+                    observer(EmbeddedEvent::Presenting {
+                        app_id: window.app_id,
+                        hwnd: self.viewer.hwnd().0 as isize,
+                    });
+                    self.viewer.show_mapping();
+                }
+            } else if self.shown.is_some() {
+                self.viewer.hide_mapping();
+            }
+            self.shown = current;
+        }
+        if self.last_directory != Some(state) || self.directory_dirty {
+            observer(EmbeddedEvent::Directory(EmbeddedDirectory {
+                session_id: state.session,
+                connection_id: state.connection,
+                connected: state.connected,
+                remote_allowed: allowed,
+                apps: self.core.apps.clone(),
+                windows: self.core.windows.clone(),
+                mapped_window: current,
+            }));
+            self.last_directory = Some(state);
+            self.directory_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn update_mapping_title(&self, window: &anyremote_session::WindowInfo) -> Result<()> {
+        if let Some(restore) = &self.restoration {
+            let status = if restore.failed {
+                "远端窗口未还原"
+            } else {
+                "正在等待远端窗口还原"
+            };
+            return self.viewer.title(&format!("{} · {status}", window.title));
+        }
+        if self.viewport.failed() {
+            return self
+                .viewer
+                .title(&format!("{} · 远端布局未确认", window.title));
+        }
+        let attachment = self.core.attachment.as_ref().map(|a| a.id);
+        if self.recovering_picture {
+            self.viewer
+                .title(&format!("{} · 画面中断，等待恢复", window.title))
+        } else if self.reported_attachment != attachment || !self.input_geometry_ready() {
+            self.viewer
+                .title(&format!("{} · 正在等待画面", window.title))
+        } else if self.ime_unavailable {
+            self.viewer
+                .title(&format!("{} · 此处暂不能使用输入法", window.title))
+        } else {
+            self.viewer.title(&window.title)
+        }
+    }
+
+    fn refresh_mapping_title(&self) -> Result<()> {
+        if let Some(window) = self
+            .shown
+            .and_then(|id| self.core.windows.iter().find(|w| w.window_id == id))
+        {
+            self.update_mapping_title(window)?;
+        }
+        Ok(())
+    }
+
+    fn picture_error(&mut self) -> Result<()> {
+        if self.shown.is_some() && !self.recovering_picture {
+            self.recovering_picture = true;
+            self.refresh_mapping_title()?;
+        }
+        Ok(())
+    }
+
+    fn select_mapping(&mut self, id: u64, connection: u64, intent: EmbeddedIntent) -> Result<()> {
+        ensure!(
+            self.core.connected() && self.core.connection_id == Some(connection),
+            "remote connection changed"
+        );
+        let window = match intent {
+            EmbeddedIntent::Open(window) => {
+                ensure!(
+                    self.core.windows.iter().any(|w| w.window_id == window
+                        && w.role == anyremote_session::WindowRole::Independent
+                        && (w.visible || w.minimized)),
+                    "remote window is no longer available"
+                );
+                Some(window)
+            }
+            EmbeddedIntent::Close(window) => {
+                ensure!(
+                    self.core
+                        .attachment
+                        .as_ref()
+                        .and_then(|a| a.target.window_id())
+                        == Some(window)
+                        && !self.core.switching.busy(),
+                    "mapping has changed"
+                );
+                None
+            }
+        };
+        self.core.select(id, window, Instant::now())
+    }
     fn send(&mut self, outgoing: Outgoing) -> Result<()> {
         if let Err(error) = self.network.try_send(outgoing) {
             self.running = false;
@@ -128,17 +408,30 @@ impl Client {
         }
         Ok(())
     }
-    fn error(id: u64, code: &str, error: impl std::fmt::Display) -> Result<()> {
-        emit(json!({"event":"error","id":id,"code":code,"message":error.to_string()}))
+    fn error(&self, id: u64, code: &str, error: impl std::fmt::Display) -> Result<()> {
+        self.emit(json!({"event":"error","id":id,"code":code,"message":error.to_string()}))
     }
     fn apply_effects(&mut self) -> Result<()> {
-        for effect in self.core.take_effects() {
+        let effects = self.core.take_effects();
+        if self.observer.is_some() {
+            self.directory_dirty |= effects.iter().any(|e| matches!(e, Effect::WindowsChanged));
+            self.update_desktop(effects.iter().any(|e| matches!(e, Effect::SelectWindow(_))))?;
+        }
+        for effect in effects {
             match effect {
+                Effect::SelectionResult(id, result) => {
+                    if id != 0
+                        && let Some(observer) = self.observer.clone()
+                    {
+                        observer(EmbeddedEvent::Reply { id, result });
+                    }
+                }
                 Effect::Control(request) => self.send(Outgoing::Control(request))?,
                 Effect::Input(request) => self.send(Outgoing::Input(request))?,
                 Effect::Connect(id) => self.send(Outgoing::Connect(id))?,
                 Effect::Disconnect(id) => self.send(Outgoing::Disconnect(id))?,
                 Effect::ClearVideo { queue } => {
+                    self.viewport = ViewportState::default();
                     self.video.clear(queue)?;
                     self.viewer.clear_surface();
                 }
@@ -148,6 +441,7 @@ impl Client {
                 Effect::SelectDisplay(display) => {
                     self.viewer.select_view(SelectionTarget::Desktop(display))
                 }
+                Effect::WindowsChanged if self.observer.is_some() => {}
                 Effect::WindowsChanged => self.viewer.set_views(
                     crate::window_catalog::rows(&self.core.windows)
                         .into_iter()
@@ -165,18 +459,37 @@ impl Client {
                         }))
                         .collect(),
                 ),
-                Effect::Log(value) => emit(value)?,
+                Effect::Log(value) => self.emit(value)?,
             }
         }
         let update = self.video.take_update();
         self.apply_video(update)
     }
     fn apply_video(&mut self, update: crate::video_view::VideoUpdate) -> Result<()> {
+        if update.decode_failed {
+            self.picture_error()?;
+        }
         for event in update.events {
-            emit(event)?;
+            self.emit(event)?;
         }
         if update.presented {
             self.viewer.surface_presented();
+            self.resume_viewport()?;
+            if self.observer.is_some()
+                && let Some(header) = self.video.header()
+                && self.reported_attachment != Some(header.attachment)
+            {
+                eprintln!(
+                    "Mapped viewer presented attachment {}: {}x{} (mapping {})",
+                    header.attachment, header.size[0], header.size[1], header.mapping_id
+                );
+                self.reported_attachment = Some(header.attachment);
+                self.refresh_mapping_title()?;
+            }
+            if self.recovering_picture {
+                self.recovering_picture = false;
+                self.refresh_mapping_title()?;
+            }
         }
         if update.keyframe
             && !self.core.switching.busy()
@@ -193,6 +506,10 @@ impl Client {
         Ok(())
     }
     fn activate(&mut self, id: u64) -> Result<()> {
+        if !self.input_geometry_ready() {
+            ensure!(id == 0, "waiting for the new viewport to be presented");
+            return Ok(());
+        }
         if self.core.is_desktop() {
             let header = self
                 .video
@@ -206,12 +523,165 @@ impl Client {
             Instant::now(),
         )
     }
+    fn input_geometry_ready(&self) -> bool {
+        self.restoration.is_none()
+            && self
+                .viewport
+                .permits(self.video.header(), self.observer.is_some())
+    }
+
+    fn viewport_target(&self) -> Option<viewport_state::Target> {
+        let attachment = self.core.attachment.as_ref()?;
+        (self.core.remote_allowed() && !self.core.switching.busy()).then_some(
+            viewport_state::Target {
+                attachment: attachment.id,
+                root: attachment.target.window_id()?,
+            },
+        )
+    }
+
+    fn restore_reply(&mut self, event: &ServerEvent) {
+        let Some(restore) = self.restoration.as_mut() else {
+            return;
+        };
+        if restore.wire.is_none() || event.request_id().map(|id| id.get()) != restore.wire {
+            return;
+        }
+        restore.wire = None;
+        match event {
+            ServerEvent::Activation {
+                attachment, window, ..
+            } if *attachment == restore.target.attachment
+                && window.window_id == restore.target.root =>
+            {
+                self.core.update_window(window);
+            }
+            _ => {
+                restore.failed = true;
+                self.directory_dirty = true;
+            }
+        }
+    }
+
+    fn set_viewport(&mut self, id: u64, local: LocalViewport) -> Result<()> {
+        ensure!(
+            local.dpi != 0 && u16::try_from(local.dpi).is_ok(),
+            "invalid viewport DPI"
+        );
+        let target = self
+            .viewport_target()
+            .context("viewport requires an authorized window attachment")?;
+        let size = local.size.map(|v| v.clamp(64, 8192));
+        let command = Control::SetWindowViewport {
+            attachment: target.attachment,
+            size,
+            dpi: local.dpi,
+        };
+        if self.viewport.pending.is_some() {
+            ensure!(id == 0, "another viewport command is in flight");
+            self.viewport.queue(local);
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.viewport.blocked() {
+            self.cancel_pointer_gesture();
+            if self.observer.is_some() {
+                crate::native_ime::sync(self.viewer.surface_hwnd(), None, None, None);
+            }
+            self.core.release(now)?;
+        }
+        let wire = self.core.control(id, command, now)?;
+        self.viewport.sent(viewport_state::Pending {
+            wire,
+            target,
+            viewport: local,
+        });
+        self.refresh_mapping_title()?;
+        Ok(())
+    }
+
+    fn viewport_reply(&mut self, event: &ServerEvent) -> Result<()> {
+        let Some(wire) = event.request_id() else {
+            return Ok(());
+        };
+        let Some((request, follow)) = self.viewport.replied(wire.get()) else {
+            return Ok(());
+        };
+        if self.viewport_target() != Some(request.target) {
+            self.viewport = ViewportState::default();
+            return Ok(());
+        }
+        if let ServerEvent::WindowViewport {
+            attachment,
+            size,
+            monitor_dpi,
+            window_dpi,
+            mode,
+            min_mapping_id,
+            ..
+        } = event
+            && *attachment == request.target.attachment
+        {
+            self.viewport.wait_for(viewport_state::FrameFloor {
+                target: request.target,
+                mapping: *min_mapping_id,
+            });
+            // Adjusted and Preserved return pixels at the source monitor's
+            // scale. Keep the local viewport and map input through its crop.
+            if follow.is_none()
+                && self.observer.is_some()
+                && *mode == anyremote_session::WindowViewportMode::Adapted
+            {
+                self.viewer
+                    .accept_native_size(*attachment, request.viewport, *size)?;
+            }
+            if self.observer.is_some() {
+                eprintln!(
+                    "Mapped viewport {attachment}: requested {}x{} @ {} DPI, applied {}x{}, APP {window_dpi} DPI, monitor {monitor_dpi} DPI ({mode:?}), first mapping {min_mapping_id}",
+                    request.viewport.size[0],
+                    request.viewport.size[1],
+                    request.viewport.dpi,
+                    size[0],
+                    size[1]
+                );
+            }
+            self.emit(json!({"event":"viewport_applied","attachment":attachment,"size":size,"requested_size":request.viewport.size,"requested_dpi":request.viewport.dpi,"window_dpi":window_dpi,"monitor_dpi":monitor_dpi,"mode":mode,"min_mapping_id":min_mapping_id}))?;
+        } else {
+            self.viewport.rejected();
+            self.refresh_mapping_title()?;
+        }
+        if let Some(latest) = follow {
+            return self.set_viewport(0, latest);
+        }
+        // A fresh picture can arrive on the media channel before the control ACK.
+        self.resume_viewport()
+    }
+
+    fn resume_viewport(&mut self) -> Result<()> {
+        let Some(header) = self.video.header() else {
+            return Ok(());
+        };
+        if !self.viewport.presented(header) {
+            return Ok(());
+        }
+        self.emit(json!({"event":"viewport_presented","attachment":header.attachment,"mapping_id":header.mapping_id,"size":header.size}))?;
+        self.refresh_mapping_title()?;
+        if self.observer.is_some() && self.viewer.has_input_focus() && self.core.input.focused() {
+            self.activate(0)?;
+        }
+        Ok(())
+    }
+
     fn begin_click(
         &mut self,
         id: u64,
         point: [i32; 2],
         button: anyremote_input::Button,
     ) -> Result<()> {
+        ensure!(
+            self.input_geometry_ready(),
+            "waiting for the new viewport to be presented"
+        );
         self.core.attached()?;
         let header = self.video.header().context("no displayed frame mapping")?;
         ensure!(
@@ -224,6 +694,7 @@ impl Client {
     }
     fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<()> {
         let forwarding = forwarding
+            && self.input_geometry_ready()
             && self.core.remote_allowed()
             && self.core.attachment.is_some()
             && !self.core.switching.busy()
@@ -232,7 +703,7 @@ impl Client {
             Ok(true) => self.core.flush_keys(Instant::now()),
             Ok(false) => {
                 if id != 0 {
-                    emit(
+                    self.emit(
                         json!({"event":"input_ignored","id":id,"synchronized":self.core.input.synchronized(),"epoch":self.core.input.epoch()}),
                     )?;
                 }
@@ -245,6 +716,10 @@ impl Client {
         }
     }
     fn pointer_context(&self, point: [i32; 2], release: bool) -> Result<u64> {
+        ensure!(
+            self.input_geometry_ready(),
+            "waiting for the new viewport to be presented"
+        );
         let attachment = self.core.attached()?;
         ensure!(
             self.core.input.synchronized(),
@@ -274,7 +749,7 @@ impl Client {
         if let Some(command) = self.core.input.pointer(mapping, pointer) {
             self.core.send_input(vec![id], command, Instant::now())?;
         } else if id != 0 {
-            emit(json!({"event":"input_ignored","id":id,"epoch":self.core.input.epoch()}))?;
+            self.emit(json!({"event":"input_ignored","id":id,"epoch":self.core.input.epoch()}))?;
         }
         Ok(())
     }
@@ -285,6 +760,18 @@ impl Client {
             !self.core.duplicate(id) && (id == 0 || self.video.sample_id() != Some(id)),
             "duplicate pending command id"
         );
+        if matches!(
+            command,
+            Command::Inputreset
+                | Command::TextOpen { .. }
+                | Command::TextApply { .. }
+                | Command::Resize { .. }
+        ) {
+            ensure!(
+                self.input_geometry_ready(),
+                "waiting for the new viewport to be presented"
+            );
+        }
         let now = Instant::now();
         match command {
             Command::Launchers => {
@@ -317,6 +804,13 @@ impl Client {
             Command::Attach { window_id } => self.core.select(id, Some(window_id), now)?,
             Command::Detach => self.core.select(id, None, now)?,
             Command::Focus => self.activate(id)?,
+            Command::Viewport { size, dpi } => {
+                ensure!(
+                    size.into_iter().all(|x| (64..=8192).contains(&x)),
+                    "invalid physical viewport size"
+                );
+                self.set_viewport(id, LocalViewport { size, dpi })?;
+            }
             Command::BeginClick { point, button } => self.begin_click(id, point, button.into())?,
             Command::Resize { size } => {
                 ensure!(
@@ -343,10 +837,10 @@ impl Client {
             }
             Command::State => {
                 let queue = self.frames.lock().expect("frame queue poisoned");
-                emit(
+                self.emit(
                     json!({"event":"state","id":id,"connected":self.core.connected(),"attachment":self.core.attachment,
                     "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.target),
-                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"arming":self.core.input.arming(),"frame":self.video.header(),"windows":self.core.windows,
+                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"arming":self.core.input.arming(),"viewport_pending":!self.input_geometry_ready(),"frame":self.video.header(),"windows":self.core.windows,
                     "displays":self.core.displays,"apps":self.core.apps,"launchers":self.core.launchers,"windows_session":self.core.windows_session(),"remote_allowed":self.core.remote_allowed(),
                     "queued":queue.len(),"dropped":queue.dropped(),"pending":self.core.pending_count(),"focused":self.core.input.focused()}),
                 )?;
@@ -391,7 +885,7 @@ impl Client {
             Command::Disconnect => self.core.disconnect(id)?,
             Command::Reconnect => self.core.connect(id)?,
             Command::Quit => {
-                emit(json!({"event":"quit","id":id}))?;
+                self.emit(json!({"event":"quit","id":id}))?;
                 self.running = false;
             }
             Command::Key {
@@ -430,7 +924,7 @@ impl Client {
             )?,
             Command::View { size } => {
                 self.viewer.resize(size)?;
-                emit(json!({"event":"view","id":id,"size":self.viewer.size()?}))?;
+                self.emit(json!({"event":"view","id":id,"size":self.viewer.size()?}))?;
             }
             Command::Sample { points } => self.video.sample_decoded(id, &points)?,
             Command::SamplePresented { points } => {
@@ -442,37 +936,108 @@ impl Client {
     }
     fn incoming(&mut self, incoming: Incoming) -> Result<()> {
         match incoming {
+            Incoming::Select {
+                id,
+                connection_id,
+                intent,
+            } => {
+                if let Err(error) = self.select_mapping(id, connection_id, intent)
+                    && let Some(observer) = self.observer.clone()
+                {
+                    observer(EmbeddedEvent::Reply {
+                        id,
+                        result: Err(error.to_string()),
+                    });
+                }
+            }
             Incoming::Command(request) => {
                 let id = request.id;
                 if let Err(error) = self.command(request) {
-                    Self::error(id, "command", format!("{error:#}"))?;
+                    self.error(id, "command", format!("{error:#}"))?;
                 }
             }
-            Incoming::CommandError(error) => Self::error(0, "invalid_json", error)?,
+            Incoming::CommandError(error) => self.error(0, "invalid_json", error)?,
             Incoming::Connected { id, peer } => {
                 self.core.on_connected();
-                emit(json!({"event":"connected","id":id,"peer":peer}))?;
+                self.emit(json!({"event":"connected","id":id,"peer":peer}))?;
             }
             Incoming::Disconnected { id, reason } => {
+                self.ime = crate::ime::Ime::default();
                 self.core.on_disconnected(&reason)?;
-                emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
+                self.emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
+                if let Some(observer) = self.observer.clone() {
+                    self.apply_effects()?;
+                    observer(EmbeddedEvent::Disconnected(reason));
+                    return Ok(());
+                }
             }
-            Incoming::Server(event) => self.core.server(*event, Instant::now())?,
-            Incoming::MediaError(error) => Self::error(0, "media", error)?,
+            Incoming::Server(event) => {
+                use anyremote_session::ServerEvent::*;
+                if self.viewport.pending.is_some() {
+                    event.validate()?;
+                    self.viewport_reply(&event)?;
+                }
+                if self.observer.is_some() {
+                    event.validate()?;
+                    self.restore_reply(&event);
+                    self.hit_reply(&event)?;
+                    if self.ime.rejected_write(&event) {
+                        self.ime_unavailable = true;
+                        self.refresh_mapping_title()?;
+                    }
+                    self.ime.server(&event);
+                }
+                if let Fault {
+                    attachment: Some(id),
+                    error,
+                } = &*event
+                    && self.core.attachment.as_ref().is_some_and(|a| a.id == *id)
+                    && matches!(
+                        error.code,
+                        anyremote_session::ErrorCode::Codec
+                            | anyremote_session::ErrorCode::Platform
+                    )
+                {
+                    self.picture_error()?;
+                    self.error(0, "remote_media", &error.message)?;
+                }
+                self.directory_dirty |= matches!(
+                    &*event,
+                    Apps { .. }
+                        | AppLaunched { .. }
+                        | AppCloseRequested { .. }
+                        | AppChanged { .. }
+                        | AppExited { .. }
+                );
+                self.core.server(*event, Instant::now())?;
+            }
+            Incoming::MediaError(error) => {
+                self.picture_error()?;
+                self.error(0, "media", error)?;
+            }
             Incoming::EndOfInput => self.running = false,
         }
         self.apply_effects()
     }
     fn native(&mut self, event: viewer::Event) -> Result<()> {
         match event {
+            viewer::Event::ImeUnavailable => {
+                self.ime_unavailable = true;
+                self.refresh_mapping_title()?;
+            }
+            viewer::Event::Ime(editor, edit) => {
+                if self.input_geometry_ready() {
+                    self.ime.enqueue(editor, edit);
+                }
+            }
             viewer::Event::Command(line) => match commands::parse(line.trim()) {
                 Ok(request) => {
                     let id = request.id;
                     if let Err(error) = self.command(request) {
-                        Self::error(id, "command", format!("{error:#}"))?;
+                        self.error(id, "command", format!("{error:#}"))?;
                     }
                 }
-                Err(error) => Self::error(0, "invalid_json", error)?,
+                Err(error) => self.error(0, "invalid_json", error)?,
             },
             viewer::Event::Action(action) => {
                 use viewer::Action;
@@ -499,11 +1064,7 @@ impl Client {
                     self.command(Request { id: 0, command })?;
                 }
             }
-            viewer::Event::Key(raw) => self.key(
-                0,
-                raw,
-                self.core.input.focused() && !self.core.input.arming() && self.core.foreground(),
-            )?,
+            viewer::Event::Key(raw) => self.physical_input(PhysicalInput::Key(raw))?,
             viewer::Event::Focus(focused) => {
                 self.core.input.focus(focused);
                 if focused {
@@ -524,19 +1085,39 @@ impl Client {
                         self.activate(0)?;
                     }
                 } else {
+                    self.cancel_pointer_gesture();
                     self.core.release(Instant::now())?;
                 }
-                emit(json!({"event":"focus","focused":focused,"epoch":self.core.input.epoch()}))?;
+                self.emit(
+                    json!({"event":"focus","focused":focused,"epoch":self.core.input.epoch()}),
+                )?;
+            }
+            viewer::Event::FrameGesture(press, outcome) => {
+                self.native_frame_result(press, outcome)?
+            }
+            viewer::Event::Viewport {
+                attachment,
+                current,
+            } => {
+                if self.restoration.is_none()
+                    && self
+                        .viewport_target()
+                        .is_some_and(|t| t.attachment == attachment)
+                {
+                    self.set_viewport(0, current)?;
+                }
             }
             viewer::Event::Overflow => {
+                self.cancel_pointer_gesture();
                 self.core.release(Instant::now())?;
-                Self::error(
+                self.error(
                     0,
                     "native_queue",
                     "native event queue overflow; input released",
                 )?;
             }
             viewer::Event::CaptureLost => {
+                self.cancel_pointer_gesture();
                 if self.core.attachment.is_some()
                     && self.core.input.focused()
                     && !self.core.switching.busy()
@@ -544,16 +1125,22 @@ impl Client {
                     self.core.release(Instant::now())?;
                 }
             }
+            viewer::Event::Close if self.observer.is_some() => {
+                self.core.select(0, None, Instant::now())?;
+            }
             viewer::Event::Close => self.running = false,
             event => self.native_pointer(event)?,
         }
         self.apply_effects()
     }
     fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
+        if !self.input_geometry_ready() {
+            return Ok(());
+        }
         if !self.core.remote_allowed() || !self.core.input.focused() || self.core.switching.busy() {
             return Ok(());
         }
-        let Some(header) = self.video.header().cloned() else {
+        let Some(header) = self.video.header() else {
             return Ok(());
         };
         let local = match event {
@@ -562,27 +1149,233 @@ impl Client {
             }
             _ => unreachable!(),
         };
-        let point = image_point(local, self.viewer.size()?, header.size);
-        let release = matches!(event, viewer::Event::Button(_, _, false));
-        // APP views exclude nonclient pixels; an owned UP may be outside either view.
-        if !release && point.is_none_or(|p| !in_view(p, header.size, &header.mapping)) {
-            return Ok(());
-        }
-        let point = point.unwrap_or([0, 0]);
+        let visible = local
+            .in_frame(header)
+            .filter(|p| in_view(*p, header.size, &header.mapping));
+        let signed = local.signed_in_frame(header);
+        let mut final_move = None;
         let pointer = match event {
-            viewer::Event::Move(_) => Pointer::Move(point),
-            viewer::Event::Button(_, button, down) => Pointer::Button {
-                point,
-                button,
-                down,
-            },
-            viewer::Event::Wheel(_, delta, horizontal) => Pointer::Wheel {
-                point,
-                delta,
-                horizontal,
-            },
+            viewer::Event::Move(_) => {
+                let point = if self.drag.held() {
+                    signed.and_then(|p| self.drag.motion(header, p))
+                } else {
+                    visible
+                };
+                let Some(point) = point else { return Ok(()) };
+                Pointer::Move(point)
+            }
+            viewer::Event::Button(_, button, true) => {
+                let Some(point) = visible.filter(|p| self.drag.down(header, *p, button)) else {
+                    return Ok(());
+                };
+                Pointer::Button {
+                    point,
+                    button,
+                    down: true,
+                }
+            }
+            viewer::Event::Button(_, button, false) => {
+                if self.drag.owns(button) {
+                    final_move = signed.and_then(|p| self.drag.motion(header, p));
+                }
+                let Some(point) = self.drag.up(button).or(visible) else {
+                    if self.core.input.owns_button(button) {
+                        self.core.release(Instant::now())?;
+                    }
+                    return Ok(());
+                };
+                Pointer::Button {
+                    point,
+                    button,
+                    down: false,
+                }
+            }
+            viewer::Event::Wheel(_, delta, horizontal) => {
+                let Some(point) = visible else { return Ok(()) };
+                Pointer::Wheel {
+                    point,
+                    delta,
+                    horizontal,
+                }
+            }
             _ => unreachable!(),
         };
+        if let Some(p) = final_move {
+            self.physical_input(PhysicalInput::Pointer(Pointer::Move(p), local.press))?;
+        }
+        self.physical_input(PhysicalInput::Pointer(pointer, local.press))
+    }
+
+    fn physical_input(&mut self, input: PhysicalInput) -> Result<()> {
+        if let Some(test) = self.hit_test.as_mut() {
+            if !test.push(input) {
+                self.cancel_pointer_gesture();
+                self.core.release(Instant::now())?;
+            }
+            return Ok(());
+        }
+        let (pointer, press) = match input {
+            PhysicalInput::Key(raw) => {
+                return self.key(
+                    0,
+                    raw,
+                    self.core.input.focused()
+                        && !self.core.input.arming()
+                        && self.core.foreground(),
+                );
+            }
+            PhysicalInput::Pointer(pointer, press) => (pointer, press),
+        };
+        let Some(header) = self.video.header().cloned() else {
+            return Ok(());
+        };
+        if self.observer.is_some()
+            && press != 0
+            && let Pointer::Button {
+                point,
+                button: Button::Left,
+                down: true,
+            } = pointer
+            && let Some((root, _, surfaces)) = header.mapping.window()
+            && hit_surface(point, header.size, surfaces)
+                .is_some_and(|s| s.window_id == root && s.enabled)
+        {
+            let now = Instant::now();
+            let request = self.core.control(
+                0,
+                Control::WindowHitTest {
+                    attachment: header.attachment,
+                    mapping_id: header.mapping_id,
+                    window_id: root,
+                    point,
+                },
+                now,
+            )?;
+            self.hit_test = Some(HitTest::new(request, root, point, press, &header, now));
+            return Ok(());
+        }
+        self.forward_pointer(&header, pointer)
+    }
+
+    fn cancel_pointer_gesture(&mut self) {
+        self.hit_test = None;
+        self.drag = Default::default();
+        self.viewer.cancel_frame_gesture();
+    }
+
+    fn hit_frame(&self, test: &HitTest) -> Option<VideoHeader> {
+        let header = self.video.header()?;
+        if !self.input_geometry_ready()
+            || !self.core.remote_allowed()
+            || !self.core.input.focused()
+            || !self.viewer.has_input_focus()
+            || self.core.switching.busy()
+            || !test.current(header, Instant::now())
+            || !self
+                .core
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.id == header.attachment)
+        {
+            return None;
+        }
+        let (_, geometry, _) = header.mapping.window()?;
+        self.core
+            .windows
+            .iter()
+            .any(|w| {
+                w.window_id == test.window
+                    && w.visible
+                    && w.enabled
+                    && !w.minimized
+                    && w.geometry.layout_revision == geometry.layout_revision
+                    && w.geometry.window == geometry.window
+                    && w.geometry.client == geometry.client
+            })
+            .then(|| header.clone())
+    }
+
+    fn hit_reply(&mut self, event: &ServerEvent) -> Result<()> {
+        if !self.hit_test.as_ref().is_some_and(|test| {
+            !test.waiting_native
+                && event
+                    .request_id()
+                    .is_some_and(|id| id.get() == test.request)
+        }) {
+            return Ok(());
+        }
+        let mut test = self.hit_test.take().expect("matched pending hit test");
+        let Some((header, hit)) = self.hit_frame(&test).zip(test.result(event)) else {
+            self.cancel_pointer_gesture();
+            if let ServerEvent::Error { error, .. } = event {
+                self.error(0, "window_hit", &error.message)?;
+            }
+            self.core.release(Instant::now())?;
+            return Ok(());
+        };
+        if test.chord || matches!(hit, WindowHit::Client | WindowHit::Other) {
+            return self.finish_hit(test, &header, true);
+        }
+        if test.released {
+            return self.finish_hit(test, &header, false);
+        }
+        // A queued mouse/key message can turn this solo press into a chord
+        // before User32 takes capture. Hold its input until WndProc rechecks.
+        self.viewer
+            .frame_gesture(test.press, header.attachment, hit, test.deadline)?;
+        test.waiting_native = true;
+        self.hit_test = Some(test);
+        Ok(())
+    }
+
+    fn finish_hit(&mut self, mut test: HitTest, header: &VideoHeader, remote: bool) -> Result<()> {
+        if remote {
+            self.forward_pointer(
+                header,
+                Pointer::Button {
+                    point: test.point,
+                    button: Button::Left,
+                    down: true,
+                },
+            )?;
+        } else {
+            test.consume_local_press();
+            self.core.release(Instant::now())?;
+        }
+        for input in test.following {
+            self.physical_input(input)?;
+        }
+        Ok(())
+    }
+
+    fn native_frame_result(
+        &mut self,
+        press: u64,
+        outcome: crate::hit_test::GestureOutcome,
+    ) -> Result<()> {
+        if !self
+            .hit_test
+            .as_ref()
+            .is_some_and(|t| t.waiting_native && t.press == press)
+        {
+            return Ok(());
+        }
+        let test = self
+            .hit_test
+            .take()
+            .expect("native gesture matches the pending press");
+        if let Some(remote) = outcome.remote(test.chord)
+            && let Some(header) = self.hit_frame(&test)
+        {
+            self.finish_hit(test, &header, remote)
+        } else {
+            self.cancel_pointer_gesture();
+            self.core.release(Instant::now())
+        }
+    }
+
+    fn forward_pointer(&mut self, header: &VideoHeader, pointer: Pointer) -> Result<()> {
+        let release = matches!(pointer, Pointer::Button { down: false, .. });
         if !release
             && !self.core.input.arming()
             && self.core.input.synchronized()
@@ -599,7 +1392,7 @@ impl Client {
                 self.activate(0)?;
             }
             if self.core.input.arming()
-                && let Err(error) = self.core.input.queue_pointer(&header, pointer)
+                && let Err(error) = self.core.input.queue_pointer(header, pointer)
             {
                 self.core.release(Instant::now())?;
                 return Err(error);
@@ -609,7 +1402,19 @@ impl Client {
         self.pointer(0, pointer)
     }
     fn flush_pointer(&mut self) -> Result<()> {
-        if !self.core.remote_allowed() {
+        if self.hit_test.as_ref().is_some_and(|test| {
+            !self.core.remote_allowed()
+                || !self.core.input.focused()
+                || self.core.switching.busy()
+                || self
+                    .video
+                    .header()
+                    .is_none_or(|h| !test.current(h, Instant::now()))
+        }) {
+            self.cancel_pointer_gesture();
+            self.core.release(Instant::now())?;
+        }
+        if !self.core.remote_allowed() || !self.input_geometry_ready() {
             return self.apply_effects();
         }
         self.core
@@ -630,13 +1435,16 @@ impl Client {
                 }
                 PointerEffect::Release(reason) => {
                     self.core.release(Instant::now())?;
-                    Self::error(0, reason, "input handshake cancelled; held input released")?;
+                    self.error(0, reason, "input handshake cancelled; held input released")?;
                 }
             }
         }
         self.apply_effects()
     }
     fn refresh_status(&mut self) {
+        if self.observer.is_some() {
+            return;
+        }
         let input = if !self.core.connected() {
             "Disconnected - Connect to retry"
         } else if !self.core.remote_allowed() {
@@ -721,12 +1529,48 @@ pub fn run() -> Result<()> {
     let Some(arguments) = arguments()? else {
         return Ok(());
     };
-    // SAFETY: the main thread owns decoder, capture and window lifetimes until teardown.
+    run_viewer(arguments, None, None)
+}
+
+pub(crate) fn embedded(
+    address: SocketAddr,
+    identity: PathBuf,
+    software: bool,
+    startup: Startup,
+    observer: Rc<dyn Fn(EmbeddedEvent)>,
+) -> Result<()> {
+    run_viewer(
+        Arguments {
+            address,
+            identity,
+            software,
+            no_activate: false,
+            stdio: false,
+            attach: None,
+        },
+        Some(startup),
+        Some(observer),
+    )
+}
+
+fn run_viewer(
+    arguments: Arguments,
+    startup: Option<Startup>,
+    observer: Option<Rc<dyn Fn(EmbeddedEvent)>>,
+) -> Result<()> {
+    // TSF and Shell belong to the interactive mapped window's STA. Debug
+    // capture keeps its established MTA. The decoder has its own MTA in both.
+    let apartment = if observer.is_some() {
+        COINIT_APARTMENTTHREADED
+    } else {
+        COINIT_MULTITHREADED
+    };
+    // SAFETY: this GUI thread balances initialization after window teardown.
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        CoInitializeEx(None, apartment).ok()?;
     }
     let _apartment = Apartment;
-    let viewer = Viewer::new(arguments.no_activate)?;
+    let viewer = Viewer::new(arguments.no_activate, observer.is_some())?;
     let device = Device::new(if arguments.software {
         DevicePolicy::Warp
     } else {
@@ -742,12 +1586,14 @@ pub fn run() -> Result<()> {
     };
     // SAFETY: query the owning GUI thread after CreateWindow established its message queue.
     let thread_id = unsafe { GetCurrentThreadId() };
-    let (event_sender, mut event_receiver) = mpsc::channel(128);
+    let (event_sender, event_receiver) = mpsc::channel(128);
+    let window = viewer.hwnd().0 as isize;
     let events = Events {
         sender: event_sender,
-        wake: Arc::new(move || viewer::wake(thread_id)),
+        wake: Arc::new(move || viewer::wake_window(window, thread_id)),
     };
     let frames = Arc::new(Mutex::new(FrameQueue::new()));
+    let video = VideoView::new(device, decoder_options, frames.clone(), events.wake.clone())?;
     let (network, worker) = network::start(
         arguments.address,
         arguments.identity,
@@ -755,89 +1601,87 @@ pub fn run() -> Result<()> {
         frames.clone(),
     )?;
     if arguments.stdio {
-        stdin(events)?;
+        stdin(events.clone())?;
     }
     let mut client = Client {
         core: ClientCore::new(arguments.attach),
-        video: VideoView::new(device, decoder_options, frames.clone())?,
+        ime: crate::ime::Ime::default(),
+        video,
         network,
         frames,
         thread_id,
         last_status: String::new(),
         running: true,
         viewer,
+        observer,
+        shown: None,
+        reported_attachment: None,
+        hit_test: None,
+        viewport: ViewportState::default(),
+        restoration: None,
+        drag: Default::default(),
+        recovering_picture: false,
+        ime_unavailable: false,
+        directory_dirty: true,
+        last_directory: None,
     };
-    emit(
+    client.emit(
         json!({"event":"ready","viewer_hwnd":format!("0x{:X}",client.viewer.hwnd().0 as usize),"surface_hwnd":format!("0x{:X}",client.viewer.surface_hwnd().0 as usize),"backend":if arguments.software{"software"}else{"d3d11"}}),
     )?;
     client.core.connect(0)?;
     client.apply_effects()?;
+    let stop = if let Some(startup) = startup {
+        startup
+            .ready
+            .send(events.clone())
+            .map_err(|_| anyhow::anyhow!("launcher cancelled startup"))?;
+        Some(startup.stop)
+    } else {
+        None
+    };
+    let pump = Rc::new(RefCell::new(ViewerPump {
+        client,
+        events: event_receiver,
+        stop,
+        failure: None,
+    }));
+    let modal = pump.clone();
+    let handler = viewer::ModalService::install(move || modal.try_borrow_mut().ok()?.service());
     let result = (|| -> Result<()> {
-        while client.running {
+        loop {
             let mut message = MSG::default();
-            // SAFETY: dispatch only this owning thread's native messages, with no pointer rewriting.
+            // SAFETY: dispatch only this thread's messages. Release the state
+            // borrow before DispatchMessage can enter the system move/size loop.
             unsafe {
                 while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                     if message.message == WM_QUIT {
-                        client.running = false;
+                        pump.borrow_mut().client.running = false;
                         break;
                     }
-                    if client.viewer.local_message(&message) {
-                        continue;
+                    let ime_surface = {
+                        let p = pump.borrow();
+                        if p.client.viewer.local_message(&message) {
+                            continue;
+                        }
+                        p.client.observer.is_some()
+                            && message.hwnd == p.client.viewer.surface_hwnd()
+                    };
+                    if ime_surface {
+                        crate::native_ime::dispatch(&message);
+                    } else {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
                     }
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
                 }
             }
-            for event in viewer::drain() {
-                if let Err(error) = client.native(event) {
-                    Client::error(0, "native_input", format!("{error:#}"))?;
-                }
-                // A failed adapter operation can still queue required cleanup.
-                client.apply_effects()?;
-            }
-            for _ in 0..128 {
-                match event_receiver.try_recv() {
-                    Ok(event) => client.incoming(event)?,
-                    Err(_) => break,
-                }
-            }
-            let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
-                .then_some(client.core.attachment.as_ref())
-                .flatten();
-            let update = client.video.tick(attachment, &client.viewer)?;
-            client.apply_video(update)?;
-            client.flush_pointer()?;
-            client.refresh_status();
-            if !client.running {
+            let Some(timeout) = pump.borrow_mut().service() else {
                 break;
-            }
-            client.core.timeout(Instant::now())?;
-            client.apply_effects()?;
-            let deadline = [
-                client.core.deadline(),
-                client.video.deadline(),
-                client.core.input.deadline(),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            if (!client.video.has_sample()
-                && client.core.attachment.is_some()
-                && !client.core.switching.busy()
-                && client.frames.lock().expect("frame queue poisoned").len() > 0)
-                || !event_receiver.is_empty()
-            {
+            };
+            if timeout == 0 {
                 continue;
             }
-            let timeout = deadline.map_or(u32::MAX, |deadline| {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u128::from(u32::MAX - 1)) as u32
-            });
             ensure!(
-                // SAFETY: no handle array; posted notifications wake this owning thread.
+                // SAFETY: no handle array; posted messages wake the GUI thread.
                 unsafe {
                     MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
                 } != WAIT_FAILED,
@@ -846,12 +1690,107 @@ pub fn run() -> Result<()> {
         }
         Ok(())
     })();
-    // Drop the bounded sender on failure as well, so host disconnect cleanup always runs.
-    let _ = client.network.try_send(Outgoing::Quit);
-    drop(client);
-    drop(event_receiver);
+    drop(handler);
+    let mut state = pump.borrow_mut();
+    let _ = state.client.network.try_send(Outgoing::Quit);
+    let failure = state.failure.take();
+    drop(state);
+    drop(pump);
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("network worker panicked"))?;
-    result
+    result.and_then(|()| failure.map_or(Ok(()), Err))
+}
+
+struct ViewerPump {
+    client: Client,
+    events: mpsc::Receiver<Incoming>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    failure: Option<anyhow::Error>,
+}
+
+impl ViewerPump {
+    fn service(&mut self) -> Option<u32> {
+        if !self.client.running
+            || self.failure.is_some()
+            || self
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return None;
+        }
+        match self.poll() {
+            Ok(wait) if self.client.running => Some(wait),
+            Ok(_) => None,
+            Err(error) => {
+                self.failure = Some(error);
+                None
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Result<u32> {
+        let client = &mut self.client;
+        for event in viewer::drain() {
+            if let Err(error) = client.native(event) {
+                client.error(0, "native_input", format!("{error:#}"))?;
+            }
+            // A failed adapter operation can still queue required cleanup.
+            client.apply_effects()?;
+        }
+        for _ in 0..128 {
+            match self.events.try_recv() {
+                Ok(event) => client.incoming(event)?,
+                Err(_) => break,
+            }
+        }
+        let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
+            .then_some(client.core.attachment.as_ref())
+            .flatten();
+        let presentation = if client.observer.is_some() {
+            client
+                .viewport
+                .mapped_presentation(client.restoration.is_some())
+        } else {
+            viewport_state::Presentation::Unrestricted
+        };
+        let update = client
+            .video
+            .tick(attachment, &client.viewer, presentation)?;
+        client.apply_video(update)?;
+        client.flush_pointer()?;
+        client.sync_ime()?;
+        client.refresh_status();
+        if !client.running {
+            return Ok(u32::MAX);
+        }
+        client.core.timeout(Instant::now())?;
+        client.apply_effects()?;
+        let deadline = [
+            client.core.deadline(),
+            client.video.deadline(),
+            client.core.input.deadline(),
+            client.hit_test.as_ref().map(|test| test.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if (client.video.can_submit()
+            && client.core.remote_allowed()
+            && client.core.attachment.is_some()
+            && !client.core.switching.busy()
+            && client.frames.lock().expect("frame queue poisoned").len() > 0)
+            || !self.events.is_empty()
+        {
+            return Ok(0);
+        }
+        let timeout = deadline.map_or(u32::MAX, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX - 1)) as u32
+        });
+        Ok(timeout)
+    }
 }

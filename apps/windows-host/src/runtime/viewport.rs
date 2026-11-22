@@ -1,0 +1,644 @@
+//! A viewport owns the source placement until detach. Keep cleanup, the OS's
+//! asynchronous display change, and the first new capture on the native actor.
+use super::{
+    viewport_placement::{PlacementLease, RestoreStatus},
+    *,
+};
+use crate::remote_display::{Controller, EpochEnded};
+use anyremote_session::{WindowViewportMode, media::ViewMapping};
+
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Cleanup,
+    // None preserves the source monitor. Some is the exact native DPI whose
+    // observation is required, including when it differs from the client DPI.
+    Display(Option<u32>),
+    Resizing(Option<u32>, u32),
+    Settle(Option<u32>, u32),
+    Frame {
+        target_dpi: Option<u32>,
+        floor: u64,
+        monitor_dpi: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    connection: u64,
+    id: RequestId,
+    attachment: u64,
+    size: [u32; 2],
+    /// None is the existing Resize command, whose extent is in source pixels.
+    dpi: Option<u32>,
+    deadline: Instant,
+    observed_dpi: Option<u32>,
+    stage: Stage,
+}
+
+struct Source {
+    target: TrackedWindow,
+    display: Option<Controller>,
+    placement: PlacementLease,
+    resize: viewport_resize::Worker,
+    retiring: bool,
+    frozen: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Viewports {
+    request: Option<Request>,
+    source: Option<Source>,
+    retry: Option<(Instant, u64)>,
+}
+
+impl Viewports {
+    #[cfg(test)]
+    pub(super) fn frame_waiting(&self) -> bool {
+        self.request
+            .is_some_and(|r| matches!(r.stage, Stage::Frame { .. }))
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.request.is_some() || self.restoring()
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.request.map(|r| {
+            self.retry
+                .map_or(r.deadline, |(next, _)| next.min(r.deadline))
+        })
+    }
+
+    pub(super) fn restoring(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.retiring)
+    }
+
+    pub(super) fn resize_completed(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.resize.completed())
+    }
+
+    pub(super) fn manages_placement(&self) -> bool {
+        self.source.is_some()
+    }
+}
+
+pub(super) fn pending_restore() -> CleanupResult {
+    CleanupResult::Pending {
+        error: Runtime::failure(ErrorCode::CleanupPending, "restoring the source viewport"),
+    }
+}
+
+fn physical_extent(size: [u32; 2], monitor: u32, client: u32) -> [u32; 2] {
+    size.map(|axis| {
+        let scaled =
+            (u64::from(axis) * u64::from(monitor) + u64::from(client / 2)) / u64::from(client);
+        scaled.clamp(64, 8192) as u32
+    })
+}
+
+/// Only called after the frame and source have both reached the selected DPI.
+fn viewport_mode(target_dpi: Option<u32>, client_dpi: u32) -> WindowViewportMode {
+    match target_dpi {
+        None => WindowViewportMode::Preserved,
+        Some(dpi) if dpi == client_dpi => WindowViewportMode::Adapted,
+        Some(_) => WindowViewportMode::Adjusted,
+    }
+}
+
+/// PM-aware roots must themselves observe the new display DPI. Legacy windows
+/// can continue rendering at their application DPI on the newly scaled desktop.
+fn window_layout_ready(
+    target: &TrackedWindow,
+    snapshot: &WindowSnapshot,
+    dpi: u32,
+) -> Result<bool> {
+    use windows::Win32::UI::HiDpi::*;
+    target.validate()?;
+    // SAFETY: observe only the retained root's awareness context.
+    let awareness =
+        unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(target.hwnd())) };
+    target.validate()?;
+    ensure!(
+        awareness != DPI_AWARENESS_INVALID,
+        "unknown window DPI awareness"
+    );
+    Ok(awareness != DPI_AWARENESS_PER_MONITOR_AWARE || snapshot.dpi == dpi)
+}
+
+impl Runtime {
+    pub(super) fn begin_viewport(
+        &mut self,
+        connection: u64,
+        id: RequestId,
+        attachment: u64,
+        size: [u32; 2],
+        dpi: Option<u32>,
+    ) -> Result<()> {
+        self.state.attachment(connection, attachment)?;
+        ensure!(
+            !self.viewport.busy(),
+            "another viewport operation is pending"
+        );
+        let active = self.active.as_ref().context("attachment retired")?;
+        let target = &active.view.window()?.target;
+        let snapshot = target.snapshot()?;
+        ensure!(
+            snapshot.visible && !snapshot.minimized,
+            "source window is not visible"
+        );
+        self.release_view();
+        self.viewport.retry = None;
+        self.viewport.request = Some(Request {
+            connection,
+            id,
+            attachment,
+            size,
+            dpi,
+            deadline: Instant::now() + CHANGE_TIMEOUT,
+            observed_dpi: None,
+            stage: Stage::Cleanup,
+        });
+        self.advance_viewport();
+        Ok(())
+    }
+
+    pub(super) fn advance_viewport(&mut self) {
+        let Some(request) = self.viewport.request else {
+            return;
+        };
+        if self.viewport.retry.is_some_and(|(time, revision)| {
+            Instant::now() < time
+                && Instant::now() < request.deadline
+                && revision == self.tracker.revision()
+        }) {
+            return;
+        }
+        self.viewport.retry = None;
+        if let Err(error) = self.apply_viewport(request) {
+            if transient_observation(&error) && Instant::now() < request.deadline {
+                // WinEvents normally wake the actor. Cover a concurrent
+                // snapshot invalidation whose notification was already consumed.
+                self.viewport.retry = Some((
+                    Instant::now() + Duration::from_millis(10),
+                    self.tracker.revision(),
+                ));
+            } else {
+                let stage = self.viewport.request.map(|r| r.stage);
+                self.fail_viewport(request, error.context(format!("window viewport {stage:?}")));
+            }
+        }
+    }
+
+    fn apply_viewport(&mut self, request: Request) -> Result<()> {
+        ensure!(
+            Instant::now() < request.deadline,
+            "viewport observation timed out at {:?} (requested DPI {:?}, last observed monitor DPI {:?})",
+            request.stage,
+            request.dpi,
+            request.observed_dpi
+        );
+        ensure!(
+            self.authority.allowed(),
+            "Windows session authority retired"
+        );
+        self.state
+            .attachment(request.connection, request.attachment)?;
+        match request.stage {
+            Stage::Cleanup => self.configure_viewport_display(request),
+            Stage::Display(target) => self.size_viewport(request, target),
+            Stage::Resizing(target, dpi) => self.finish_viewport_resize(request, target, dpi),
+            Stage::Settle(target, dpi) => self.settle_viewport(request, target, dpi),
+            Stage::Frame { .. } => Ok(()),
+        }
+    }
+
+    fn finish_viewport_resize(
+        &mut self,
+        request: Request,
+        target_dpi: Option<u32>,
+        dpi: u32,
+    ) -> Result<()> {
+        let source = self
+            .viewport
+            .source
+            .as_mut()
+            .context("viewport source retired")?;
+        match source.take_resize_completion() {
+            None => return Ok(()),
+            Some(viewport_resize::Completion::Cancelled) => {
+                anyhow::bail!("viewport resize cancelled")
+            }
+            Some(viewport_resize::Completion::Finished(Err(error))) => {
+                // The setter can report a tracker race only before it calls
+                // SetWindowPos. Refresh the target before attempting admission again.
+                self.viewport.request.as_mut().expect("live request").stage =
+                    Stage::Display(target_dpi);
+                return Err(error);
+            }
+            Some(viewport_resize::Completion::Finished(Ok(_))) => {}
+        }
+        self.viewport.request.as_mut().expect("live request").stage =
+            Stage::Settle(target_dpi, dpi);
+        self.observed = 0;
+        self.settle_viewport(request, target_dpi, dpi)
+    }
+
+    fn configure_viewport_display(&mut self, request: Request) -> Result<()> {
+        if !matches!(self.poll_cleanup(false), CleanupResult::Complete) {
+            return Ok(());
+        }
+        self.require_observed()?;
+        let active = self.active.as_ref().context("attachment retired")?;
+        let target = &active.view.window()?.target;
+        if self.viewport.source.is_none() {
+            self.viewport.source = Some(Source {
+                target: target.clone(),
+                display: Controller::open(&self.authority, target)?,
+                placement: PlacementLease::capture(target)?,
+                resize: viewport_resize::Worker::new(self.thread_id),
+                retiring: false,
+                frozen: false,
+            });
+        }
+        let source = self.viewport.source.as_mut().expect("retained source");
+        source.placement.begin_update()?;
+        let target_dpi =
+            if let (Some(display), Some(requested)) = (&mut source.display, request.dpi) {
+                let current = display.observe(&self.authority, Some(target))?;
+                let selected = display.select_dpi(requested, current);
+                if let Some(dpi) = selected.filter(|dpi| *dpi != current) {
+                    source.placement.begin_scale(dpi)?;
+                    if let Err(error) = display.request_dpi(&self.authority, dpi) {
+                        // A tracker race can only originate in the pre-IOCTL
+                        // sample. Preserve the intent on uncertain device errors.
+                        if transient_observation(&error) {
+                            source.placement.cancel_scale();
+                        }
+                        return Err(error);
+                    }
+                }
+                selected
+            } else {
+                None
+            };
+        self.viewport
+            .request
+            .as_mut()
+            .context("viewport retired during display configuration")?
+            .stage = Stage::Display(target_dpi);
+        self.size_viewport(request, target_dpi)
+    }
+
+    fn size_viewport(&mut self, request: Request, target_dpi: Option<u32>) -> Result<()> {
+        if self.observation_recovery.is_some() {
+            return Ok(());
+        }
+        self.require_observed()?;
+        self.state
+            .attachment(request.connection, request.attachment)?;
+        let source = self
+            .viewport
+            .source
+            .as_mut()
+            .context("viewport source retired")?;
+        let monitor_dpi = match &mut source.display {
+            Some(display) => display.observe(&self.authority, Some(&source.target))?,
+            None => native::monitor_dpi(&source.target)?,
+        };
+        self.viewport
+            .request
+            .as_mut()
+            .context("viewport retired during scale observation")?
+            .observed_dpi = Some(monitor_dpi);
+        let snapshot = source.target.snapshot()?;
+        if let Some(target_dpi) = target_dpi
+            && (monitor_dpi != target_dpi
+                || !window_layout_ready(&source.target, &snapshot, monitor_dpi)?)
+        {
+            return Ok(());
+        }
+        ensure!(
+            snapshot.visible && !snapshot.minimized,
+            "source window is not visible"
+        );
+        let size = request.dpi.map_or(request.size, |dpi| {
+            physical_extent(request.size, monitor_dpi, dpi)
+        });
+        // A maximized source keeps its native work-area placement. Resizing it
+        // while maximized can corrupt the application's normal restore bounds.
+        if !snapshot.maximized && size != [snapshot.client.width(), snapshot.client.height()] {
+            source.placement.prepare_resize(size)?;
+            if let Err(error) = source.resize.submit(&source.target, size) {
+                source.placement.cancel_resize();
+                return Err(error);
+            }
+            self.viewport.request.as_mut().expect("live request").stage =
+                Stage::Resizing(target_dpi, monitor_dpi);
+            return Ok(());
+        }
+        // Advance before the first post-write read. A transient snapshot
+        // invalidation can only repeat observation, never the native write.
+        self.viewport
+            .request
+            .as_mut()
+            .context("viewport retired during resize")?
+            .stage = Stage::Settle(target_dpi, monitor_dpi);
+        self.observed = 0;
+        self.settle_viewport(request, target_dpi, monitor_dpi)
+    }
+
+    fn settle_viewport(
+        &mut self,
+        request: Request,
+        target_dpi: Option<u32>,
+        monitor_dpi: u32,
+    ) -> Result<()> {
+        self.require_observed()?;
+        self.state
+            .attachment(request.connection, request.attachment)?;
+        let source = self
+            .viewport
+            .source
+            .as_mut()
+            .context("viewport source retired")?;
+        source.placement.record_applied()?;
+        // Refresh even for pure DPI changes with identical client bounds.
+        let view = self
+            .active
+            .as_mut()
+            .context("viewport attachment retired")?
+            .view
+            .window_mut()?;
+        let floor = view.stream.viewport_barrier()?;
+        self.viewport
+            .request
+            .as_mut()
+            .context("viewport retired during observation")?
+            .stage = Stage::Frame {
+            target_dpi,
+            monitor_dpi,
+            floor,
+        };
+        Ok(())
+    }
+
+    pub(super) fn confirm_viewport_frame(&mut self, frame: &VideoFrame) {
+        let Some(request) = self.viewport.request else {
+            return;
+        };
+        let Stage::Frame {
+            target_dpi,
+            floor,
+            monitor_dpi,
+        } = request.stage
+        else {
+            return;
+        };
+        if frame.header.attachment != request.attachment || frame.header.mapping_id < floor {
+            return;
+        }
+        let result = (|| -> Result<ServerEvent> {
+            ensure!(
+                Instant::now() < request.deadline,
+                "viewport capture timed out"
+            );
+            self.state
+                .attachment(request.connection, request.attachment)?;
+            ensure!(self.authority.allowed(), "viewport authority retired");
+            let source = self
+                .viewport
+                .source
+                .as_mut()
+                .context("viewport source retired")?;
+            let ViewMapping::Window {
+                window_id,
+                geometry,
+                ..
+            } = &frame.header.mapping
+            else {
+                anyhow::bail!("expected an APP frame");
+            };
+            let snapshot = source.target.snapshot()?;
+            let actual = native::monitor_dpi(&source.target)?;
+            let observed = crate::window_stream::geometry(&snapshot, geometry.capture_origin);
+            ensure!(
+                *window_id == source.target.id().value(),
+                "viewport root changed"
+            );
+            if *geometry != observed {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            ensure!(
+                actual == monitor_dpi
+                    && (target_dpi.is_none()
+                        || window_layout_ready(&source.target, &snapshot, actual)?),
+                "source viewport changed during capture"
+            );
+            let size = [snapshot.client.width(), snapshot.client.height()];
+            let reply = if let Some(client_dpi) = request.dpi {
+                ServerEvent::WindowViewport {
+                    request_id: request.id,
+                    attachment: request.attachment,
+                    size,
+                    window_dpi: snapshot.dpi,
+                    monitor_dpi: actual,
+                    mode: viewport_mode(target_dpi, client_dpi),
+                    min_mapping_id: frame.header.mapping_id,
+                }
+            } else {
+                ServerEvent::Resized {
+                    request_id: request.id,
+                    attachment: request.attachment,
+                    size,
+                }
+            };
+            reply.validate()?;
+            if target_dpi.is_some() {
+                source
+                    .display
+                    .as_mut()
+                    .context("remote display assignment retired")?
+                    .confirm_dpi(&self.authority, &source.target, actual)?;
+            }
+            Ok(reply)
+        })();
+        match result {
+            Ok(event) => {
+                self.viewport.request = None;
+                self.control_event(request.connection, event);
+            }
+            Err(error) if transient_observation(&error) && Instant::now() < request.deadline => {
+                if let Some(active) = &mut self.active {
+                    active.view.request_keyframe();
+                }
+            }
+            Err(error) => self.fail_viewport(request, error.context("confirm captured viewport")),
+        }
+    }
+
+    fn fail_viewport(&mut self, request: Request, error: anyhow::Error) {
+        // Observation can itself retire a source and settle this request.
+        if self.viewport.request.take().is_none() {
+            return;
+        }
+        let failure = Self::failure(ErrorCode::Platform, format!("{error:#}"));
+        self.control_event(
+            request.connection,
+            ServerEvent::Error {
+                request_id: request.id,
+                attachment: Some(request.attachment),
+                error: failure.clone(),
+            },
+        );
+        if self.viewport.source.is_some() {
+            self.retire_unsolicited(RetirementReason::Failure(failure));
+        }
+    }
+
+    pub(super) fn retire_viewport(&mut self, connection: u64, attachment: u64) -> Result<bool> {
+        if let Some(request) = self.viewport.request.take() {
+            self.control_event(
+                connection,
+                ServerEvent::Error {
+                    request_id: request.id,
+                    attachment: Some(attachment),
+                    error: Self::failure(ErrorCode::SourceClosed, "viewport attachment retired"),
+                },
+            );
+        }
+        let Some(source) = &mut self.viewport.source else {
+            return Ok(false);
+        };
+        if self.state.snapshot().lease == LeaseState::Available {
+            self.state.claim_control(connection, attachment)?;
+        }
+        source.retiring = true;
+        source.resize.cancel();
+        Ok(true)
+    }
+
+    pub(super) fn restore_viewport(&mut self) -> CleanupResult {
+        let Some(source) = self.viewport.source.as_mut() else {
+            return CleanupResult::Complete;
+        };
+        match source.restore(&self.authority) {
+            Ok(
+                outcome @ (RestoreStatus::Restored
+                | RestoreStatus::PreservedExternal
+                | RestoreStatus::PreservedMaximized
+                | RestoreStatus::AuthorityLost
+                | RestoreStatus::Closed),
+            ) => {
+                eprintln!("viewport retirement: {outcome:?}");
+                self.viewport.source = None;
+                CleanupResult::Complete
+            }
+            Ok(_) => pending_restore(),
+            Err(error) => CleanupResult::Pending {
+                error: Self::failure(
+                    ErrorCode::CleanupPending,
+                    format!("restore viewport: {error:#}"),
+                ),
+            },
+        }
+    }
+}
+
+fn transient_observation(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<anyremote_windows_control::Error>(),
+        Some(anyremote_windows_control::Error::StateChanged)
+    )
+}
+
+impl Source {
+    fn take_resize_completion(&mut self) -> Option<viewport_resize::Completion> {
+        use viewport_resize::Completion;
+        let completion = self.resize.try_complete()?;
+        match &completion {
+            Completion::Finished(Ok(measured)) => self.placement.resize_completed(*measured),
+            Completion::Cancelled => self.placement.cancel_resize(),
+            Completion::Finished(Err(error)) if transient_observation(error) => {
+                self.placement.cancel_resize()
+            }
+            Completion::Finished(Err(_)) => self.placement.resize_failed(),
+        }
+        Some(completion)
+    }
+
+    fn restore(&mut self, authority: &Authority) -> Result<RestoreStatus> {
+        // A queued resize may have entered the target window procedure when
+        // the attachment retired. It can still change the window on return.
+        if self.resize.busy() && self.take_resize_completion().is_none() {
+            return Ok(RestoreStatus::Pending(
+                viewport_placement::PendingReason::NativeWrite,
+            ));
+        }
+        // An ended epoch can make the old window tracker unreadable. Establish
+        // permission before consulting window geometry from that desktop.
+        if !placement_permission(&mut self.display, authority)? {
+            return Ok(RestoreStatus::AuthorityLost);
+        }
+        // Capture the last managed geometry before Windows returns the display
+        // to its original scale. This step only observes the window.
+        if !self.frozen {
+            let frozen = self
+                .placement
+                .freeze_restore(|| placement_permission(&mut self.display, authority))?;
+            if matches!(frozen, RestoreStatus::Pending(_)) {
+                return Ok(frozen);
+            }
+            self.frozen = true;
+        }
+        if let Some(display) = &mut self.display
+            && let Err(error) = display.restore(authority)
+        {
+            if error.is::<EpochEnded>() {
+                // The dedicated display grant is gone. A window that
+                // followed the user back to the console belongs to them.
+                return Ok(RestoreStatus::AuthorityLost);
+            }
+            return Err(error);
+        }
+        self.placement
+            .restore_after_display(|| placement_permission(&mut self.display, authority))
+    }
+}
+
+fn placement_permission(display: &mut Option<Controller>, authority: &Authority) -> Result<bool> {
+    if !authority.check_placement_cleanup()? {
+        return Ok(false);
+    }
+    let Some(display) = display else {
+        return Ok(true);
+    };
+    match display.check_restore_authority(authority) {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<EpochEnded>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_window_extent_uses_actual_monitor_dpi_and_rounds_once() {
+        assert_eq!(physical_extent([1200, 900], 144, 144), [1200, 900]);
+        assert_eq!(physical_extent([1001, 601], 144, 192), [751, 451]);
+        assert_eq!(physical_extent([64, 8192], 480, 96), [320, 8192]);
+    }
+
+    #[test]
+    fn nonstandard_client_dpi_uses_negotiated_density_for_native_source_pixels() {
+        assert_eq!(viewport_mode(Some(120), 128), WindowViewportMode::Adjusted);
+        assert_eq!(physical_extent([840, 580], 120, 128), [788, 544]);
+        assert_eq!(viewport_mode(Some(128), 128), WindowViewportMode::Adapted);
+        assert_eq!(viewport_mode(None, 128), WindowViewportMode::Preserved);
+    }
+}

@@ -1,17 +1,16 @@
 //! GUI-thread video resources. No session mutation or network writes occur here.
 use crate::{
+    decode_worker::{DecodeWorker, Decoded},
     frame_queue::FrameQueue,
     presenter::Presenter,
     viewer::{self, Viewer},
+    viewport_state::Presentation,
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::media::VideoHeader;
 use anyremote_windows_capture::{Capture, Options as CaptureOptions, Target};
 use anyremote_windows_graphics::{Device, Image};
-use anyremote_windows_video::{
-    AlphaPlane, Cancellation, Decoder, DecoderOptions, EncodedFrame, FrameTiming,
-    StreamDescription, Wait,
-};
+use anyremote_windows_video::DecoderOptions;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -23,6 +22,7 @@ pub(crate) struct VideoUpdate {
     pub events: Vec<Value>,
     pub keyframe: bool,
     pub presented: bool,
+    pub decode_failed: bool,
 }
 struct Sample {
     id: u64,
@@ -32,9 +32,8 @@ struct Sample {
     deadline: Instant,
 }
 pub(crate) struct VideoView {
-    decoder: Decoder,
-    decoder_options: DecoderOptions,
-    cancellation: Cancellation,
+    decoder: DecodeWorker,
+    latest: Option<Decoded>,
     presenter: Option<Presenter>,
     image: Option<Image>,
     header: Option<VideoHeader>,
@@ -50,11 +49,11 @@ impl VideoView {
         device: Arc<Device>,
         decoder_options: DecoderOptions,
         frames: Arc<Mutex<FrameQueue>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         Ok(Self {
-            decoder: Decoder::new(device.clone(), decoder_options.clone())?,
-            decoder_options,
-            cancellation: Cancellation::new()?,
+            decoder: DecodeWorker::new(device.clone(), decoder_options, wake)?,
+            latest: None,
             presenter: None,
             image: None,
             header: None,
@@ -78,8 +77,8 @@ impl VideoView {
     pub fn deadline(&self) -> Option<Instant> {
         self.sample.as_ref().map(|s| s.deadline)
     }
-    pub fn has_sample(&self) -> bool {
-        self.sample.is_some()
+    pub fn can_submit(&self) -> bool {
+        self.sample.is_none() && self.decoder.available()
     }
     pub fn take_update(&mut self) -> VideoUpdate {
         std::mem::take(&mut self.update)
@@ -105,8 +104,9 @@ impl VideoView {
         );
         self.header = None;
         self.image = None;
+        self.latest = None;
         self.presenter = None;
-        self.decoder = Decoder::new(self.device.clone(), self.decoder_options.clone())?;
+        self.decoder.clear()?;
         self.recovery_requested = None;
         if clear_queue {
             self.frames.lock().expect("frame queue poisoned").clear();
@@ -117,9 +117,10 @@ impl VideoView {
         &mut self,
         attachment: Option<&anyremote_session::Attachment>,
         viewer: &Viewer,
+        presentation: Presentation,
     ) -> Result<VideoUpdate> {
         if let Some(attachment) = attachment {
-            self.frame(attachment, viewer)?;
+            self.frame(attachment, viewer, presentation)?;
         }
         let sample_id = self.sample_id();
         if let Err(error) = self.poll_sample(viewer) {
@@ -150,7 +151,12 @@ impl VideoView {
         Ok(())
     }
 
-    fn frame(&mut self, attachment: &anyremote_session::Attachment, viewer: &Viewer) -> Result<()> {
+    fn frame(
+        &mut self,
+        attachment: &anyremote_session::Attachment,
+        viewer: &Viewer,
+        presentation: Presentation,
+    ) -> Result<()> {
         // Keep the displayed image stable until its compositor sample is captured.
         // Also retain initial media until the independently delivered attach reply.
         if self.sample.is_some() {
@@ -165,67 +171,65 @@ impl VideoView {
                 self.request_recovery(revision)?;
             }
         }
-        let queued = self.frames.lock().expect("frame queue poisoned").pop();
-        let Some(queued) = queued else {
-            return Ok(());
-        };
-        let frame = queued.frame;
-        if frame.header.attachment != attachment.id
-            || !frame.header.mapping.matches_target(attachment.target)
-        {
-            return Ok(());
-        }
-        let header = frame.header;
-        let h264_bytes = frame.h264.len();
-        let alpha_bytes = frame.alpha.as_ref().map_or(0, Vec::len);
-        let packet = EncodedFrame::from_parts(
-            StreamDescription {
-                stream_id: header.stream_id,
-                generation: header.generation,
-                size: header.size,
-            },
-            header.sequence,
-            FrameTiming {
-                timestamp_100ns: header.timestamp_100ns,
-                duration_100ns: header.duration_100ns,
-            },
-            header.frame_rate,
-            frame.h264,
-            frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
-        )?;
-        if queued.reset_decoder {
-            self.decoder.reset();
-        }
-        let start = Instant::now();
-        let decoded = match self.decoder.decode(
-            &packet,
-            Wait {
-                deadline: Instant::now() + Duration::from_secs(2),
-                cancellation: &self.cancellation,
-            },
-        ) {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                self.record_error(0, "decode", error);
-                self.recover()?;
-                return Ok(());
+        if let Some(result) = self.decoder.take()? {
+            match result {
+                Ok(decoded)
+                    if decoded.header.attachment == attachment.id
+                        && decoded.header.mapping.matches_target(attachment.target) =>
+                {
+                    self.latest = Some(decoded);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.update.decode_failed = true;
+                    self.record_error(0, "decode", error);
+                    self.recover()?;
+                }
             }
-        };
-        let decode_us = start.elapsed().as_micros();
+        }
+        if let Some(decoded) = presentation.take_ready(&mut self.latest, |frame| &frame.header) {
+            self.present(decoded, viewer)?;
+        }
+        if self.decoder.available() {
+            let queued = self.frames.lock().expect("frame queue poisoned").pop();
+            if let Some(queued) = queued
+                && queued.frame.header.attachment == attachment.id
+                && queued
+                    .frame
+                    .header
+                    .mapping
+                    .matches_target(attachment.target)
+            {
+                self.decoder.submit(queued)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn present(&mut self, decoded: Decoded, viewer: &Viewer) -> Result<()> {
+        let Decoded {
+            header,
+            image,
+            decode_us,
+            h264_bytes,
+            alpha_bytes,
+        } = decoded;
         let present_start = Instant::now();
+        let crop = viewer.source_crop(&header);
         if self.presenter.is_none() {
             self.presenter = Some(Presenter::new(
                 self.device.clone(),
                 viewer.surface_hwnd(),
-                header.size,
+                crop.size,
             )?);
         }
         self.presenter
             .as_mut()
             .expect("presenter initialized")
-            .present(decoded.image())?;
+            .present(&image, crop)?;
+        viewer.set_picture(&header, crop);
         self.update.presented = true;
-        self.image = Some(decoded.image().clone());
+        self.image = Some(image);
         self.header = Some(header.clone());
         self.rendered += 1;
         if header.keyframe {
@@ -338,12 +342,6 @@ impl VideoView {
         Ok(())
     }
 }
-impl Drop for VideoView {
-    fn drop(&mut self) {
-        let _ = self.cancellation.cancel();
-    }
-}
-
 fn sample_pixels(pixels: &[u8], size: [u32; 2], points: &[[u32; 2]]) -> Result<Vec<Value>> {
     ensure!(
         !points.is_empty() && points.len() <= 64,

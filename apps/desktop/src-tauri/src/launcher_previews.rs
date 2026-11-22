@@ -1,8 +1,10 @@
 //! One taskbar launch entry per discovered top-level window. These hidden HWNDs
 //! never become mapped windows and never represent the target's internal tabs.
+use super::windows::Icon;
 use crate::{host::Host, icons, model::Directory, preview_bitmap::Bitmap};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{
         Arc,
@@ -25,17 +27,16 @@ use windows::{
         },
         UI::{
             Shell::{
-                DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass,
-                TaskbarList,
+                DefSubclassProc, GetWindowSubclass, ITaskbarList3, RemoveWindowSubclass,
+                SetWindowSubclass, TaskbarList,
             },
             WindowsAndMessaging::{
-                CREATESTRUCTW, CS_NOCLOSE, CreateIcon, CreateWindowExW, DefWindowProcW,
-                DestroyIcon, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HICON,
-                ICON_BIG, ICON_SMALL, IsWindowVisible, RegisterClassW, RegisterWindowMessageW,
-                SC_CLOSE, SendMessageW, SetWindowLongPtrW, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCCREATE,
-                WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_POPUP,
+                CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsWindowVisible, RegisterClassW,
+                RegisterWindowMessageW, SC_CLOSE, SetWindowLongPtrW, SetWindowTextW, WA_INACTIVE,
+                WM_ACTIVATE, WM_CLOSE, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+                WM_DWMSENDICONICTHUMBNAIL, WM_NCCREATE, WM_NCDESTROY, WM_SYSCOMMAND, WNDCLASSW,
+                WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -43,9 +44,11 @@ use windows::{
 };
 
 const SUBCLASS_ID: usize = 0x4154;
+const SHELL_WATCH_ID: usize = 0x4155;
 const CLASS_NAME: PCWSTR = w!("AnyRemote.LauncherPreview");
 type Activate = Rc<dyn Fn(String, Arc<AtomicBool>)>;
 
+#[derive(Clone, PartialEq, Eq)]
 struct Entry {
     window_id: String,
     title: String,
@@ -53,15 +56,23 @@ struct Entry {
 }
 
 fn entries(directory: &Directory) -> Vec<Entry> {
+    let online: HashSet<_> = directory
+        .backends
+        .iter()
+        .filter(|backend| backend.status == "online")
+        .map(|backend| backend.id.as_str())
+        .collect();
+    let apps: HashMap<_, _> = directory
+        .applications
+        .iter()
+        .filter(|app| online.contains(app.backend_id.as_str()))
+        .map(|app| (app.id.as_str(), app))
+        .collect();
     directory
         .windows
         .iter()
         .filter_map(|window| {
-            directory.validate_open(&window.id).ok()?;
-            let app = directory
-                .applications
-                .iter()
-                .find(|app| app.id == window.application_id)?;
+            let app = apps.get(window.application_id.as_str())?;
             Some(Entry {
                 window_id: window.id.clone(),
                 title: format!("{} · {}", app.name, window.title),
@@ -69,49 +80,6 @@ fn entries(directory: &Directory) -> Vec<Entry> {
             })
         })
         .collect()
-}
-
-struct Icon(HICON);
-
-impl Icon {
-    fn from_image(image: &tauri::image::Image<'_>) -> Result<Self> {
-        let width = image.width() as usize;
-        let height = image.height() as usize;
-        let mut bgra = Vec::with_capacity(image.rgba().len());
-        for p in image.rgba().as_chunks::<4>().0 {
-            let premultiply = |c: u8| ((u16::from(c) * u16::from(p[3]) + 127) / 255) as u8;
-            bgra.extend_from_slice(&[
-                premultiply(p[2]),
-                premultiply(p[1]),
-                premultiply(p[0]),
-                p[3],
-            ]);
-        }
-        let mask = vec![0u8; width.div_ceil(16) * 2 * height];
-        // SAFETY: embedded RGBA icons have validated dimensions; both buffers
-        // cover every pixel and are copied by CreateIcon.
-        unsafe {
-            CreateIcon(
-                None,
-                width as i32,
-                height as i32,
-                1,
-                32,
-                mask.as_ptr(),
-                bgra.as_ptr(),
-            )
-            .map(Self)
-        }
-    }
-}
-
-impl Drop for Icon {
-    fn drop(&mut self) {
-        // SAFETY: this icon is exclusively owned, and outlives its proxy HWND.
-        unsafe {
-            let _ = DestroyIcon(self.0);
-        }
-    }
 }
 
 struct Target {
@@ -140,14 +108,46 @@ impl Drop for Proxy {
 }
 
 struct Group {
+    entries: RefCell<Vec<Entry>>,
     parent: HWND,
     taskbar: ITaskbarList3,
-    created_message: u32,
     proxies: Vec<Proxy>,
     alive: Arc<AtomicBool>,
 }
 
 impl Group {
+    /// Preserve the tab HWND and pending clicks when a source document or its
+    /// app label changes. Only membership/order changes need new proxies.
+    fn refresh_titles(&self, entries: &[Entry]) -> Result<bool> {
+        {
+            let current = self.entries.borrow();
+            if current.len() != entries.len()
+                || !current.iter().zip(entries).all(|(a, b)| {
+                    a.window_id == b.window_id && a.application_id == b.application_id
+                })
+            {
+                return Ok(false);
+            }
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            if !self.alive.load(Ordering::Acquire) {
+                break;
+            }
+            if self.entries.borrow()[index].title != entry.title {
+                let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
+                // SAFETY: this UI-thread group owns the HWND. The UTF-16 slice
+                // covers the synchronous call and no RefCell borrow spans it.
+                unsafe {
+                    SetWindowTextW(self.proxies[index].hwnd.get(), PCWSTR(title.as_ptr()))?;
+                }
+                self.entries.borrow_mut()[index]
+                    .title
+                    .clone_from(&entry.title);
+            }
+        }
+        Ok(true)
+    }
+
     fn can_register(&self) -> bool {
         // SAFETY: a live group owns its parent until WM_NCDESTROY; a hidden
         // launcher has no taskbar button even if an old notification is queued.
@@ -227,29 +227,133 @@ impl Drop for Group {
     }
 }
 
-pub(super) fn install(window: &WebviewWindow) -> std::result::Result<(), String> {
+struct ShellWatch {
+    created_message: u32,
+    ready: Cell<bool>,
+    refreshing: Cell<bool>,
+    project: Box<dyn Fn(HWND, bool) -> std::result::Result<(), String>>,
+}
+
+impl ShellWatch {
+    fn update(&self, parent: HWND, button_created: bool) {
+        if (!button_created && !self.ready.get()) || self.refreshing.replace(true) {
+            return;
+        }
+        let result = (self.project)(parent, button_created);
+        self.refreshing.set(false);
+        self.ready.set(result.is_ok());
+        if let Err(error) = result {
+            eprintln!("Launcher taskbar previews unavailable: {error}");
+        }
+    }
+}
+
+/// The launcher is initially hidden. Only TaskbarButtonCreated establishes
+/// that this HWND actually has an Explorer button on its desktop.
+pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
     let app = window.app_handle().clone();
-    let directory = app.state::<Host>().snapshot()?;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let activation_app = app.clone();
     let activate: Activate = Rc::new(move |window_id, alive| {
-        let app = app.clone();
+        let app = activation_app.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = crate::host::open_taskbar_window(app, window_id, &alive).await {
                 eprintln!("Cannot open taskbar target: {error}");
             }
         });
     });
-    install_group(
-        window.hwnd().map_err(|e| e.to_string())?,
-        entries(&directory),
-        activate,
-    )
-    .map_err(|e| format!("无法创建任务栏窗口预览：{e}"))
+    // SAFETY: setup runs on the launcher's owning thread, before it is shown.
+    unsafe {
+        if GetWindowSubclass(hwnd, Some(shell_proc), SHELL_WATCH_ID, None).as_bool() {
+            return Ok(());
+        }
+        let created_message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+        if created_message == 0 {
+            return Err(Error::from_thread().to_string());
+        }
+        let watch = Rc::new(ShellWatch {
+            created_message,
+            ready: Cell::new(false),
+            refreshing: Cell::new(false),
+            project: Box::new(move |parent, replay| {
+                let directory = app.state::<Host>().snapshot()?;
+                install_group(parent, entries(&directory), activate.clone(), replay)
+                    .map_err(|e| e.to_string())
+            }),
+        });
+        let data = Rc::into_raw(watch);
+        if !SetWindowSubclass(hwnd, Some(shell_proc), SHELL_WATCH_ID, data as usize).as_bool() {
+            drop(Rc::from_raw(data));
+            return Err("Cannot monitor the launcher taskbar button".into());
+        }
+        Ok(())
+    }
 }
 
-fn install_group(parent: HWND, entries: Vec<Entry>, activate: Activate) -> Result<()> {
+pub(super) fn refresh(window: &WebviewWindow) -> std::result::Result<(), String> {
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let mut data = 0;
+    // SAFETY: the subclass owns a strong count. Retain another across COM calls
+    // that can synchronously reenter User32 and destroy the parent window.
+    unsafe {
+        if GetWindowSubclass(hwnd, Some(shell_proc), SHELL_WATCH_ID, Some(&mut data)).as_bool() {
+            let ptr = data as *const ShellWatch;
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr).update(hwnd, false);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn shell_proc(
+    hwnd: HWND,
+    message: u32,
+    word: WPARAM,
+    long: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    // SAFETY: watch installs one strong count on this HWND. Borrow a separate
+    // count while updating, since the Shell can pump messages during COM calls.
+    unsafe {
+        let ptr = data as *const ShellWatch;
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(shell_proc), id);
+            drop(Rc::from_raw(ptr));
+        } else if message == (*ptr).created_message {
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr).update(hwnd, true);
+        }
+        DefSubclassProc(hwnd, message, word, long)
+    }
+}
+
+fn install_group(
+    parent: HWND,
+    entries: Vec<Entry>,
+    activate: Activate,
+    replay: bool,
+) -> Result<()> {
     // SAFETY: this function runs on the parent HWND's COM/UI thread. Every raw
     // reference is owned by its HWND/subclass and removed at WM_NCDESTROY.
     unsafe {
+        // Compare the current projection on the owning UI thread. Lifetime
+        // tokens cancel pending clicks before retiring the previous proxies.
+        let mut data = 0;
+        if GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data)).as_bool() {
+            let old = Rc::clone(&*(data as *const Rc<Group>));
+            if old.refresh_titles(&entries)? {
+                if replay {
+                    old.register()?;
+                }
+                return Ok(());
+            }
+            if !RemoveWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID).as_bool() {
+                return Err(Error::new(E_FAIL, "Cannot replace launcher previews"));
+            }
+            let old = Box::from_raw(data as *mut Rc<Group>);
+            old.stop();
+        }
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
             style: CS_NOCLOSE,
@@ -263,15 +367,11 @@ fn install_group(parent: HWND, entries: Vec<Entry>, activate: Activate) -> Resul
         }
         let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
         taskbar.HrInit()?;
-        let created_message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
-        if created_message == 0 {
-            return Err(Error::from_thread());
-        }
         let alive = Arc::new(AtomicBool::new(true));
         let mut group = Group {
+            entries: RefCell::new(entries.clone()),
             parent,
             taskbar,
-            created_message,
             proxies: Vec::new(),
             alive: alive.clone(),
         };
@@ -307,14 +407,7 @@ fn install_group(parent: HWND, entries: Vec<Entry>, activate: Activate) -> Resul
             // RegisterTab relates HWNDs, but every window in an explicitly
             // identified application must also carry that application's AppID.
             super::windows::install(hwnd, super::LIBRARY_ID, false)?;
-            for size in [ICON_SMALL, ICON_BIG] {
-                SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(size as usize)),
-                    Some(LPARAM(target.icon.0.0 as isize)),
-                );
-            }
+            target.icon.set_on(hwnd);
             let yes = BOOL(1);
             for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
                 DwmSetWindowAttribute(
@@ -325,7 +418,8 @@ fn install_group(parent: HWND, entries: Vec<Entry>, activate: Activate) -> Resul
                 )?;
             }
         }
-        let data = Box::into_raw(Box::new(Rc::new(group)));
+        let group = Rc::new(group);
+        let data = Box::into_raw(Box::new(group.clone()));
         if !SetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, data as usize).as_bool() {
             drop(Box::from_raw(data));
             return Err(Error::new(
@@ -333,7 +427,8 @@ fn install_group(parent: HWND, entries: Vec<Entry>, activate: Activate) -> Resul
                 "Cannot install launcher taskbar previews",
             ));
         }
-        Ok(())
+        // The taskbar button may already exist when discovery changes.
+        group.register()
     }
 }
 
@@ -348,11 +443,6 @@ unsafe extern "system" fn parent_proc(
     // SAFETY: this subclass owns the Rc until WM_NCDESTROY. Clone to survive
     // synchronous reentry while registering or unregistering taskbar entries.
     let group = unsafe { Rc::clone(&*(data as *const Rc<Group>)) };
-    if message == group.created_message
-        && let Err(error) = group.register()
-    {
-        eprintln!("Cannot register launcher previews: {error}");
-    }
     if message == WM_NCDESTROY {
         group.stop();
         // SAFETY: remove the exact subclass before releasing its owning Rc.

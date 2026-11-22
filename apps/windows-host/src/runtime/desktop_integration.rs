@@ -37,7 +37,7 @@ impl Runtime {
             }
             Command::AttachDesktop { display_id } => {
                 ensure!(
-                    self.displays.is_some(),
+                    self.desktop_authorized,
                     "desktop access was not authorized locally; start the host with --desktop"
                 );
                 self.observe_displays(true);
@@ -98,10 +98,18 @@ impl Runtime {
     }
 
     pub(super) fn observe_displays(&mut self, force: bool) {
-        let Some(tracker) = &mut self.displays else {
+        let changed = self.displays.take_changed();
+        if changed {
+            // A legacy HWND can keep its application DPI and client geometry
+            // through a display scale change. Republish its monitor DPI too.
+            self.observed = 0;
+            if self.viewport.restoring() {
+                self.poll_cleanup(true);
+            }
+        }
+        if !self.desktop_authorized {
             return;
-        };
-        let changed = tracker.take_changed();
+        }
         let now = Instant::now();
         let retry_due = self
             .display_recovery
@@ -111,7 +119,7 @@ impl Runtime {
             return;
         }
         let observation = (|| -> Result<_> {
-            let targets = tracker.refresh()?;
+            let targets = self.displays.refresh()?;
             let displays = targets
                 .iter()
                 .map(|target| target.snapshot().map(|snapshot| info(&snapshot)))

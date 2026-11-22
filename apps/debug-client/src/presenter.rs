@@ -1,3 +1,4 @@
+use crate::viewport::Crop;
 use anyhow::{Result, ensure};
 use anyremote_windows_graphics::{Device, Image, PixelFormat};
 use std::sync::Arc;
@@ -52,25 +53,28 @@ impl Presenter {
         Ok(Self { device, swap, size })
     }
 
-    pub fn present(&mut self, image: &Image) -> Result<()> {
+    pub fn present(&mut self, image: &Image, crop: Crop) -> Result<()> {
         ensure!(
             image.format() == PixelFormat::Bgra8 && image.device().raw() == self.device.raw(),
             "presenter device/format mismatch"
         );
         // SAFETY: no buffer reference escapes this method; resize occurs before GetBuffer.
         unsafe {
-            if self.size != image.size() {
+            if self.size != crop.size {
                 self.swap.ResizeBuffers(
                     0,
-                    image.size()[0],
-                    image.size()[1],
+                    crop.size[0],
+                    crop.size[1],
                     DXGI_FORMAT_UNKNOWN,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
-                self.size = image.size();
+                self.size = crop.size;
             }
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let origin = image.origin();
+            let origin = [
+                image.origin()[0] + crop.origin[0],
+                image.origin()[1] + crop.origin[1],
+            ];
             let region = D3D11_BOX {
                 left: origin[0],
                 top: origin[1],

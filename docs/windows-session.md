@@ -4,7 +4,7 @@
 
 2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换与普通桌面 OLE 捕获／安全取消检查点：`run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查及 `regression-11` 的 36 项回归，共 84 项使用同一冻结 host/client 二进制通过。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查收尾无剩余阻断发现，详见 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续协调器桌面检查点又通过启动失败的正式 Recover，以及 `-Desktop` 接管、持键归还和 Stop 后原 APP 保留，见下文。
 
-另一个独立阶段已完成 standalone High 助手的真实 UAC 启动、High／Medium 输入和持键断连清理，见 [High 输入助手](windows-input-broker.md)。它尚未接入本节协调器：host 明确拒绝同时使用 `--input-broker` 与 `--session-control`，不能将两阶段各自通过视为联合归还／恢复已通过。APP scope OLE、High OLE、桌面 TSF、UAC 安全桌面的远端画面／控制及并行视图仍有独立缺口。产品客户端可按 [当前接入契约](windows-client-integration.md) 并行实现基础功能；`apps/desktop` 尚未接入实时会话。
+协调器从受保护的本机配置启动 High 输入助手。同一构建的 Medium03 和 High03 已在 VM 中验证 APP 与桌面切换、持键归还、正式 Stop 和原 APP 保留。High03 的目标 APP 为普通权限，High／Medium 目标的原生输入另有 standalone 验收。产品桌面客户端已接入认证会话、窗口目录、APP 映射及输入。APP 范围和 High 的 OLE、桌面 TSF、UAC 安全桌面和并行视图另行验收。[High 输入助手](windows-input-broker.md) · [客户端接入契约](windows-client-integration.md)
 
 ## 状态归属
 
@@ -17,6 +17,22 @@
 | `apps/windows-host` | APP 的 Windows Job、强进程/窗口身份、附着与输入/文本清理 | 在目标用户下运行；保留既有媒体子进程隔离 |
 
 Windows 会话 ID、线上 session/connection ID、APP ID、attachment ID、键盘 epoch 和文本 generation 各自管理不同生命周期，不能互换。会话协议只公开原生身份的 SHA-256 摘要，不发送 SID、认证 LUID 或密码。
+
+### APP 视图与源显示器 DPI
+
+协调器为新 run 分配一台专用远端 IDD 显示器。Host 在目标用户会话内核对本次授权、连接时刻、设备实例及目标窗口所在的显示路径。客户端通过 `SetWindowViewport` 提交本地客户区物理尺寸和显示 DPI。坐标和输入先失效，待实际显示 DPI、窗口布局和新采集画面匹配后，Host 回报实测结果。逐显示器 DPI 感知应用可以重新排版，旧式应用仍可能以 96 DPI 绘制。普通 standalone Host 保留原显示缩放，按两端显示器 DPI 换算源客户区。
+
+分离、断连或本机归还时，Host 先收束输入和文本，再核对原显示缩放和受管窗口位置。观察到外部移动时保留本机选择的摆放。已结束的远程登录不能重新取得原设备的控制权。显示恢复未能确认时，清理保持 Pending。单屏上的其他窗口也受该显示器缩放影响。预研用独立显示路径验证的多 APP 同时采用不同 DPI，仍需产品级分屏分配。[客户端接入](windows-client-integration.md) · [Windows 预研索引](research-reference.md)
+
+2026-11-22，`ANYREMOTE-A9457` 上的 `managed-06` 在同一个原生编辑器窗口、同一 attachment 上完成 96→144→192→96→192 DPI。中间的 144 和 192 DPI 两步均为 840×580 物理客户区，编辑器测得字体高度分别为 18 和 24 像素，解码画面与同轮源字形的相关系数均超过 0.999。五次回复各有新的画面映射。从最后的 192 DPI 分离后，同一 PID/HWND 恢复到原 96 DPI、884×681 客户区及 12 像素字体，租约从 Releasing 转为 Available。本轮通过调试客户端发出指定 DPI，保留了预研的同窗口、原生重绘和恢复检查方式。两台物理显示器间拖动产品客户端仍需单独验证。
+
+本机原始证据在忽略目录 `artifacts/desktop-dpi-20261122/managed-06/`。早期 `managed-03/04` 暴露了写入后的短暂窗口观察竞争，`managed-05` 发现 Shell 报告的缩放档位可落后于实际显示 DPI。后端现在按原生有效 DPI、该次配置请求和变更后的新捕获确认结果。
+
+自定义 DPI 会遇到系统取整。`managed-07` 请求 128 DPI，驱动提交 133% 提示，A9457 实际采用 120 DPI，旧实现因等待 128 而超时。当前 Host 优先使用源端已经生效的精确 DPI；需要调整且原档可恢复时选择最接近的标准远端档位。物理客户区按所选源 DPI 与客户端 DPI 的比例换算。源显示、逐显示器感知的窗口和新画面均确认后，精确匹配回报 `Adapted`，邻近档回报 `Adjusted`。无法安全更改显示时沿用 `Preserved`。[微软对远程 IDD 缩放提示的说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_displayconfigpath)
+
+同机 `managed-09` 在同一 HWND 和 attachment 上依次请求 96、128、144、192、128、192 DPI。两次 128 都得到 `Adjusted`，源屏和窗口实际为 120 DPI，本地 840×580 对应源客户区 788×544。远端编辑框在点击后取得焦点，收到数字和退格，文本长度依次为 0、1、0。最后从 192 DPI 分离，源窗恢复到最初的 96 DPI、884×681 和 12 像素字体，租约回到 Available。每步的原生数据、源字形与解码图像保存在 `artifacts/desktop-dpi-20261122/managed-09/`。
+
+两项单独的原生负例使用无视频帧的媒体测试进程，分别在请求超时和等待新画面时分离。普通交互桌面上，冻结包 `CB6C42` 两次都在观察原始窗口恢复时超时，日志缺少当时的等待原因。加入阶段核对和原生观察日志的 `76CF98` 两项均观测到原外框、客户区与 DPI 恢复，租约从 Releasing 转为 Available。在非输入桌面的两代重跑都提前返回 WrongDesktop。旧包两次超时的具体原因仍未查明。原始日志在 `artifacts/desktop-remote-20261122/run-f8a65e6199dc4b9c927151b9dd596d8b/`。
 
 协调器启动交互 host 时显式要求 `TokenPolicy::RequireNonElevated`：令牌不能已提权，完整性不能高于 Medium。WTS 返回的令牌在创建前与进程挂起期间分别检查；不满足时拒绝启动，不自动切换 linked token 或声称已降权。该约束不把低完整性进程变成沙箱。
 

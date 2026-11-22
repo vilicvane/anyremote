@@ -1,7 +1,8 @@
 # Windows 远端文本能力
 
-本轮实现远端编辑上下文、原生组词和一次性 Unicode 提交。客户端输入法、候选栏
-和本机定位适配不在本轮范围内；调试客户端只提供协议调用与无正文的诊断信息。
+Windows 客户端的独立映射窗口使用本机输入法和候选栏。获得键盘控制权的
+普通 APP 可通过远端 TIP 接收原生组词，支持一次性插入的编辑框可接收已提交
+的 Unicode 文本。调试客户端的 JSONL 入口可独立测试协议与故障处理。
 
 ## 包与状态归属
 
@@ -76,8 +77,17 @@ transaction ID 和 UTF-16 text。它与 composition 共用单调 ID 域，不能
 选区或插入点。窗口级几何仍属于已授权画面的信息。默认日志只保留文本长度
 等元数据，不记录周边正文或提交文本。
 插入点使用远端物理屏幕坐标。异步操作前后几何不一致时不发布旧插入点；host
-再校验位置、布局与输入版本。`TextGeometry` 不伪造捕获原点，未来客户端将它
-与匹配的 surface mapping 关联。普通 `TextResult` 不提供未绑定几何的 caret。
+再校验位置、布局与输入版本。客户端将 `TextGeometry`
+与实际呈现的同窗口、同位置、布局及输入版本的 surface mapping 关联。映射
+窗口按视频裁剪及客户区缩放转换插入点，布局不匹配时恢复系统候选位置。
+
+映射窗口在本机 IMM 消息中读取 RESULTSTR、预编辑、UTF-16 光标和显示属性。
+每次只有一个文本请求在途，尚未发出的相邻预编辑可以合并，提交和取消保持
+顺序。键盘路由在 TranslateMessage 前确定，并沿用到对应按键释放。远端支持
+原生组词时由目标 APP 绘制预编辑。仅支持插入时使用本机组合界面并发送一次
+提交。输入法尝试在缺少文本能力的区域启动时，映射窗口的标题会显示提示。
+输入提示和文档上下文来自当前编辑字段的缓存。切窗、断连或失焦会撤销本机
+组词并清除缓存。任意选区的再转换需要文档版本协议，目前未开放。
 
 ## 部署与验收
 
@@ -86,12 +96,13 @@ transaction ID 和 UTF-16 text。它与 composition 共用单调 ID 域，不能
 安装器的命令与卸载边界见部署包 README。host 通过显式
 `--text-service ABSOLUTE_TIP_DLL_PATH` 启用能力，未配置时返回 Unavailable。
 
-安装工具当前限定 `ANYREMOTE-LAB`。先以管理员执行 `install --dll ... --record ...`，
+安装工具通过 Windows 的实际计算机名限定在 `ANYREMOTE-LAB` 和 `ANYREMOTE-A9457`。
+先以管理员执行 `install --dll ... --record ...`，
 再以目标交互用户执行 `enable --record ...`；运行时只检查启用状态，不替用户启用
 profile。结束后先停本轮测试进程，目标用户执行 `disable`，管理员执行 `uninstall`。
 完整命令见 [部署包 README](../apps/windows-text-service/README.md)。
 
-`anyremote-windows-host --text-fixture` 仅在 ANYREMOTE-LAB 创建自己的 RichEdit、
+`anyremote-windows-host --text-fixture` 仅在 ANYREMOTE-LAB 或 ANYREMOTE-A9457 创建自己的 RichEdit、
 EDIT 和焦点控件。验收依据控件原生正文、选区、TSF composition 观察和键鼠
 回执，不能只凭协议 Accepted 判定编辑已完成。
 
@@ -99,11 +110,33 @@ EDIT 和焦点控件。验收依据控件原生正文、选区、TSF composition
 ./scripts/Test-RemoteText.ps1 -BinaryDirectory C:/AnyRemoteLab/text/binaries -TipDll C:/AnyRemoteLab/text/binaries/anyremote_windows_text_tip.dll -EvidenceDirectory C:/AnyRemoteLab/text/evidence-new
 ```
 
+映射窗口专项使用同一版的 Host、debug-client 和 `cargo test --release -p
+anyremote-debug-client --lib --no-run` 生成的测试 EXE。在已启用该版 TIP 的
+实验 VM 内，以普通交互用户运行。脚本创建本轮专用身份，源编辑器保留在
+控制台，映射窗口在同一会话的独立桌面上运行。
+
+```powershell
+./scripts/Test-MappedRemoteText.ps1 -BinaryDirectory C:/AnyRemoteLab/text/binaries -ViewerTestExe C:/AnyRemoteLab/text/viewer-test.exe -TipDll 'C:/Program Files/AnyRemoteText/anyremote_windows_text_tip.dll' -EvidenceDirectory C:/AnyRemoteLab/text/mapped-new
+```
+
+在 ANYREMOTE-A9457 上，源 RichEdit 独立观察到种子文本 `S|` 后的 `ni` 组词、
+提交“你”及第二次组词的取消；普通 EDIT 收到一次 UTF-16 代理对 😀。
+这项验证经由实际的 EmbeddedClient、QUIC、Host 和 TIP，组词输入由测试驱动。
+
+本机系统输入法另用已安装 Microsoft Pinyin 和简体中文 Basic 输入组件的实验
+VM 验收。将实验控制台切到 Microsoft Pinyin 后，设置
+`$env:ANYREMOTE_VERIFY_PINYIN='1'`，运行上述测试 EXE 的
+`--ignored --nocapture microsoft_pinyin_selects_a_candidate_on_the_mapped_surface`。
+测试向自己的前台映射窗口发送真实键盘事件。实测 `nihao` 的逐段预编辑、
+候选通知、空格选中“你好”一次以及下一次 Escape 取消均符合预期；两次组词
+均无 raw 键泄漏。这项测试观察客户端消息，候选位置另由 Win32 IMM 的
+设置／读取回归验证。未对候选窗截图做像素比对。
+
 Windows TSF 的异步锁与原生组词机制依据微软文档：
 [RequestEditSession](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-requesteditsession)、
 [Compositions](https://learn.microsoft.com/en-us/windows/win32/tsf/compositions)。
-本轮普通权限、同架构 APP 的结果不推广为管理员 APP、安全桌面、全部第三方
-编辑器、客户端真实候选栏或物理跨屏的验收。
+以上测试覆盖普通权限、同架构的指定编辑控件。管理员 APP、安全桌面和候选窗
+跨物理显示器移动仍需专项验收。
 
 ## 本轮验证记录（2026-10-23）
 

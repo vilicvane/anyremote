@@ -11,6 +11,10 @@ import {
 export class DesktopGateway implements ClientGateway {
   readonly environment = 'desktop' as const;
 
+  async reconnectRemote() {
+    await invoke('reconnect_remote');
+  }
+
   async snapshot() {
     return snapshotSchema.parse(await invoke('directory_snapshot'));
   }

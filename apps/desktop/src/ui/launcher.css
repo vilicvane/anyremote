@@ -59,6 +59,11 @@
   scrollbar-color: var(--launcher-line) transparent;
 }
 
+.launcher-content[data-list-only='true'] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
 .launcher-searchbar {
   display: flex;
   flex: 0 0 64px;

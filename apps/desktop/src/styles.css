@@ -169,6 +169,12 @@ h1 {
   height: 36px;
   object-fit: contain;
 }
+.app-icon-fallback {
+  padding: 6px;
+  color: var(--launcher-muted, var(--muted));
+  background: var(--launcher-footer, light-dark(#f4f4f4, #262626));
+  border-radius: 7px;
+}
 .window-info {
   display: flex;
   flex-direction: column;

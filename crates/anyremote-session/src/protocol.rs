@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 mod conversions;
 mod validation;
@@ -65,6 +65,11 @@ pub struct WindowInfo {
     pub parent_window_id: Option<u64>,
     pub title: String,
     pub process_id: u32,
+    /// Effective DPI reported for this particular source window.
+    pub dpi: u32,
+    /// Scale of the display containing this HWND. Captured client rectangles
+    /// are in physical pixels, including Windows scaling of legacy windows.
+    pub monitor_dpi: u32,
     pub geometry: Geometry,
     pub visible: bool,
     pub enabled: bool,
@@ -78,6 +83,36 @@ pub enum WindowRole {
     Independent,
     Owned,
     Menu,
+}
+
+/// How the source display served a client's requested viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowViewportMode {
+    /// An authorized remote display is rendering at the requested monitor DPI.
+    /// Legacy applications may still report a different window DPI.
+    Adapted,
+    /// The source kept its display scale and converted the requested client extent.
+    Preserved,
+    /// The remote display uses a neighboring scale. Source sizes are physical
+    /// pixels at the reported monitor DPI; the local viewport keeps its own DPI.
+    Adjusted,
+}
+
+/// Native hit at a physical pixel of the presented root window. Only Caption
+/// and the eight resize borders authorize a local frame gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowHit {
+    Client,
+    Caption,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Other,
 }
 
 /// Locally authorized source of a view. IDs never expose native handles.
@@ -241,6 +276,19 @@ pub enum Command {
     Resize {
         attachment: u64,
         size: [u32; 2],
+    },
+    /// Local physical client extent and effective DPI of the client's display.
+    SetWindowViewport {
+        attachment: u64,
+        size: [u32; 2],
+        dpi: u32,
+    },
+    /// Read-only hit test at the physical image pixel of an authorized mapping.
+    WindowHitTest {
+        attachment: u64,
+        mapping_id: u64,
+        window_id: u64,
+        point: [i32; 2],
     },
     RequestKeyframe {
         attachment: u64,
@@ -594,6 +642,26 @@ pub enum ServerEvent {
         attachment: u64,
         size: [u32; 2],
     },
+    /// Measured source client extent and scale after a viewport request.
+    /// Only presented frames at or above the mapping floor in this attachment
+    /// carry the resulting geometry. A control reply alone cannot resume input.
+    WindowViewport {
+        request_id: RequestId,
+        attachment: u64,
+        size: [u32; 2],
+        window_dpi: u32,
+        monitor_dpi: u32,
+        mode: WindowViewportMode,
+        min_mapping_id: u64,
+    },
+    WindowHitTest {
+        request_id: RequestId,
+        attachment: u64,
+        mapping_id: u64,
+        window_id: u64,
+        point: [i32; 2],
+        hit: WindowHit,
+    },
     KeyframeRequested {
         request_id: RequestId,
         attachment: u64,
@@ -680,6 +748,8 @@ impl ServerEvent {
             | Self::Detached { request_id, .. }
             | Self::Activation { request_id, .. }
             | Self::Resized { request_id, .. }
+            | Self::WindowViewport { request_id, .. }
+            | Self::WindowHitTest { request_id, .. }
             | Self::KeyframeRequested { request_id, .. }
             | Self::Status { request_id, .. }
             | Self::InputResult { request_id, .. }

@@ -1,7 +1,33 @@
 # AnyRemote protocol debug client
 
-This private Windows application exercises the session protocol and native
-viewer. It is separate from the product launcher and `apps/desktop`.
+The Windows debug executable exercises the session protocol and native viewer.
+The desktop launcher embeds the same Rust client through `EmbeddedClient`.
+Its STA viewer thread owns the mapped HWND, native input, session state and
+video presentation. Separate workers handle QUIC and Media Foundation decoding,
+so a pending decode leaves the viewer's input method and window message pump responsive.
+The launcher receives catalog updates and mapping confirmations through typed
+callbacks. Opening a window shows its video surface in a native window. Closing
+that window detaches the view and keeps the catalog connection open.
+The mapped window draws its root client area under local DWM chrome and keeps
+owned surfaces in the picture. Initial sizing uses the physical source client
+extent and the effective monitor scales on both ends. A DPI-unaware APP can
+still report 96 DPI on a 150% source monitor. On attachment, resize, or a change
+of local monitor DPI, the client sends the physical viewport and its DPI. An
+authorized remote display can adopt the requested scale. Other displays preserve
+their scale and the host converts the source client dimensions. Held input and
+IME composition are released at the transition. Input resumes after the host's
+measured result and a matching frame have both arrived. Pointer and IME
+coordinates use the same crop as the presented pixels. Opening a minimized APP
+first requests restoration and waits for its observed, visible client rectangle.
+Reopening a mapping after a viewport error retries its current size and DPI.
+For a press on root content, the host's native hit result decides whether to
+enter a local caption move or border resize. Modified clicks and button
+chords stay on the remote input path.
+While dragging a selection or slider, captured motion outside the viewer
+reaches the original remote client's nearest visible edge. An overlay or
+changed layout stops motion into that area. The final legal move precedes
+the owned button release. The APP protocol currently requires each move to
+hit its published client area, including while the source holds capture.
 The [client integration contract](../../docs/windows-client-integration.md)
 describes the current wire protocol, supported host configurations and acceptance
 boundaries for connecting a product client. JSONL commands below are this debug
@@ -40,7 +66,9 @@ VM's desktop. The viewer still presents real pixels. The video child accepts
 keyboard, pointer buttons and wheel messages, preserves raw key metadata, and
 stretches its image to the current video surface size. The local controls and
 JSON editor keep their own keyboard input; Tab on the video surface remains a
-remote raw key. Resizing the local viewer does not resize the remote window.
+remote raw key. Resizing this standalone diagnostic window changes its local
+presentation. Use `viewport` to exercise the source sizing and DPI request that
+the desktop client's mapped window sends automatically.
 
 Click an APP row in the remote views list to display that window, then click its remote
 client area in the video to send input. Attach / switch also displays the selected
@@ -144,6 +172,7 @@ also include their internal `wire_id`.
 | `{"id":15,"cmd":"release"}` | Release owned input and invalidate the epoch while retaining the attachment; wait for the actual server result and any asynchronous cleanup. |
 | `{"id":13,"cmd":"begin-click","point":[60,100],"button":"left"}` | APP view only: send a real initial DOWN, including when programmatic foreground activation was denied; send the matching ordinary button UP afterward. |
 | `{"id":5,"cmd":"resize","size":[803,451]}` | Request remote physical client size. |
+| `{"id":25,"cmd":"viewport","size":[800,500],"dpi":144}` | Request the same physical viewport and scale as a mapped GUI. `viewport_applied` reports the actual size, APP and monitor DPI, display mode and mapping floor. `viewport_presented` confirms the first qualifying local picture. |
 | `{"id":6,"cmd":"keyframe"}` | Request an IDR with recovery parameters. |
 | `{"id":7,"cmd":"state"}` | Emit local queue/input/display state and request server state. |
 | `{"id":8,"cmd":"view","size":[960,540]}` | Resize only the local viewer client. |
@@ -307,8 +336,13 @@ results rather than duplicated in the UI. `VideoView` owns decoding, presentatio
 the displayed image/mapping pair, recovery and pixel samples. These are private
 application modules, keeping the reusable public crates independent of this UI.
 
-The native thread owns the decoder, swapchain and Win32 pump; a separate Tokio
-worker owns QUIC and receives an injected wake callback. Commands and events each have 128 queue slots, requests and
+The GUI thread owns the swapchain and Win32 pump. The embedded window uses STA
+for native input methods. The standalone debug UI uses MTA for its capture
+probes. In both modes a dedicated MTA worker decodes
+one frame at a time and wakes the GUI with a same-device owned GPU image. Clearing
+the mapping cancels in-flight decoding and discards completions from the old
+attachment. A separate Tokio worker owns QUIC. Commands and events each have
+128 queue slots, requests and
 keyboard intent are capped at 256, and encoded video has three slots. Video
 overflow discards its prediction chain and requests IDR; it never resumes a P
 picture after dropping its reference. Input queue failure retires the

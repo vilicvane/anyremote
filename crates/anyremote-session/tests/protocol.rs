@@ -58,6 +58,8 @@ fn window(foreground: bool) -> WindowInfo {
         parent_window_id: None,
         title: "source".into(),
         process_id: 20,
+        dpi: 144,
+        monitor_dpi: 192,
         geometry: Geometry {
             position_revision: 2,
             layout_revision: 4,
@@ -79,6 +81,89 @@ fn roundtrip(event: &ServerEvent) -> anyhow::Result<ServerEvent> {
     decoded.validate()?;
     assert_eq!(&decoded, event);
     Ok(decoded)
+}
+
+#[test]
+fn viewport_distinguishes_requested_display_scale_from_observed_legacy_window_dpi() {
+    use anyremote_session::{Command, WindowViewportMode};
+    let set = |attachment, size, dpi| ControlRequest {
+        id: request(),
+        command: Command::SetWindowViewport {
+            attachment,
+            size,
+            dpi,
+        },
+    };
+    set(7, [800, 500], 192).validate().unwrap();
+    assert!(set(0, [800, 500], 96).validate().is_err());
+    assert!(set(7, [63, 500], 96).validate().is_err());
+    assert!(set(7, [800, 8193], 96).validate().is_err());
+    assert!(set(7, [800, 500], 0).validate().is_err());
+    assert!(set(7, [800, 500], 65536).validate().is_err());
+    let reply = |mode, window_dpi, monitor_dpi, min_mapping_id| ServerEvent::WindowViewport {
+        request_id: request(),
+        attachment: 7,
+        size: [760, 500], // source application constrained the requested width
+        mode,
+        window_dpi,
+        monitor_dpi,
+        min_mapping_id,
+    };
+    for mode in [
+        WindowViewportMode::Adapted,
+        WindowViewportMode::Preserved,
+        WindowViewportMode::Adjusted,
+    ] {
+        let result = roundtrip(&reply(mode, 96, 192, 4)).unwrap();
+        assert_eq!(result.request_id(), Some(request()));
+    }
+    assert!(
+        reply(WindowViewportMode::Adapted, 96, 192, 0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        reply(WindowViewportMode::Preserved, 0, 192, 4)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        reply(WindowViewportMode::Preserved, 96, 0, 4)
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates() {
+    use anyremote_session::{Command, WindowHit};
+    let lookup = |point| ControlRequest {
+        id: request(),
+        command: Command::WindowHitTest {
+            attachment: 9,
+            mapping_id: 4,
+            window_id: 8,
+            point,
+        },
+    };
+    lookup([0, 16383]).validate().unwrap();
+    assert!(lookup([-1, 10]).validate().is_err());
+    assert!(lookup([16384, 0]).validate().is_err());
+    let reply = ServerEvent::WindowHitTest {
+        request_id: request(),
+        attachment: 9,
+        mapping_id: 4,
+        window_id: 8,
+        point: [25, 30],
+        hit: WindowHit::Caption,
+    };
+    assert_eq!(roundtrip(&reply).unwrap().request_id(), Some(request()));
+    let mut source = window(true);
+    source.dpi = 0;
+    assert!(source.validate().is_err());
+    source.dpi = 96;
+    source.monitor_dpi = 0;
+    assert!(source.validate().is_err());
 }
 
 #[test]

@@ -1,5 +1,8 @@
-//! Captured demonstration application icons share PNG sources with the frontend.
-//! A connected backend will supply icon pixels instead of this fixture lookup.
+//! Captured demo icons and the native Lucide fallback for unlabeled imagery.
+pub fn fallback() -> tauri::image::Image<'static> {
+    tauri::include_image!("icons/remote-window.png")
+}
+
 pub fn application(id: &str) -> tauri::image::Image<'static> {
     match id {
         "code" => tauri::include_image!("../public/app-icons/code.png"),
@@ -8,6 +11,6 @@ pub fn application(id: &str) -> tauri::image::Image<'static> {
         "terminal" => tauri::include_image!("../public/app-icons/terminal.png"),
         "files" => tauri::include_image!("../public/app-icons/files.png"),
         "design" => tauri::include_image!("../public/app-icons/design.png"),
-        _ => tauri::include_image!("icons/128x128.png"),
+        _ => fallback(),
     }
 }

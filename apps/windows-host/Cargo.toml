@@ -32,6 +32,7 @@ anyremote-windows-capture = { path = "../../crates/anyremote-windows-capture" }
 anyremote-windows-graphics = { path = "../../crates/anyremote-windows-graphics" }
 anyremote-windows-video = { path = "../../crates/anyremote-windows-video" }
 windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",

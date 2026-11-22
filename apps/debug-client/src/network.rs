@@ -20,10 +20,21 @@ pub enum Outgoing {
 }
 
 pub enum Incoming {
+    Select {
+        id: u64,
+        connection_id: u64,
+        intent: crate::EmbeddedIntent,
+    },
     Command(Request),
     CommandError(String),
-    Connected { id: u64, peer: String },
-    Disconnected { id: u64, reason: String },
+    Connected {
+        id: u64,
+        peer: String,
+    },
+    Disconnected {
+        id: u64,
+        reason: String,
+    },
     Server(Box<ServerEvent>),
     MediaError(String),
     EndOfInput,
@@ -75,11 +86,13 @@ pub fn start(
                     while let Some(command) = receiver.recv().await {
                         match command {
                             Outgoing::Connect(id) => {
-                                let connection = tokio::time::timeout(
-                                    Duration::from_secs(10),
-                                    anyremote_session::connect(address, &identity),
-                                )
-                                .await;
+                                let connection = tokio::select! {
+                                    _ = events.sender.closed() => break,
+                                    result = tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        anyremote_session::connect(address, &identity),
+                                    ) => result,
+                                };
                                 let link = match connection {
                                     Ok(Ok(link)) => link,
                                     Ok(Err(error)) => {
@@ -107,7 +120,10 @@ pub fn start(
                                         peer: link.peer_id.clone(),
                                     })
                                     .await?;
-                                let result = connected(link, &mut receiver, &events, &frames).await;
+                                let result = tokio::select! {
+                                    _ = events.sender.closed() => break,
+                                    result = connected(link, &mut receiver, &events, &frames) => result,
+                                };
                                 frames.lock().expect("frame queue poisoned").clear();
                                 match result {
                                     Ok((true, _)) => break,

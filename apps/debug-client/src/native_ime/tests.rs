@@ -1,0 +1,149 @@
+use super::*;
+use crate::ime::{Ime, Target};
+use anyremote_session::{RequestId, ServerEvent};
+use anyremote_text::Reply;
+use windows::core::w;
+
+#[path = "../../../windows-lab/computer.rs"]
+mod computer;
+#[path = "mapped_lab.rs"]
+mod mapped_lab;
+#[path = "pinyin_lab.rs"]
+mod pinyin_lab;
+
+fn editor() -> Editor {
+    let mut ime = Ime::default();
+    let cmd = ime
+        .next(
+            Some(Target {
+                attachment: 1,
+                keyboard_epoch: 1,
+                window: 2,
+            }),
+            Some((1, 1)),
+        )
+        .unwrap();
+    ime.sent(15, &cmd);
+    ime.server(&ServerEvent::TextResult {
+        request_id: RequestId::new(15).unwrap(),
+        attachment: 1,
+        generation: Some(2),
+        outcome: Ok(Reply::accepted(Context {
+            hwnd: 8,
+            epoch: 3,
+            supported: true,
+            ..Default::default()
+        })),
+        cleanup: None,
+    });
+    ime.editor().unwrap()
+}
+
+#[test]
+fn result_echoes_and_surrogates_are_delivered_exactly_once() {
+    let editor = editor();
+    LOCAL.with_borrow_mut(|s| {
+        s.echo = VecDeque::from([0x4f60]);
+        s.char_echo = s.echo.clone();
+        s.local_key = true;
+    });
+    character(editor, 0x4f60, true);
+    character(editor, 0x4f60, false);
+    character(editor, 0xd83d, true);
+    character(editor, 0xde00, true);
+    character(editor, 0xd83d, false);
+    character(editor, 0xde00, false);
+    let events = viewer::drain();
+    assert!(
+        matches!(events.as_slice(),[Event::Ime(_,Edit::Result(units))] if units==&[0xd83d,0xde00])
+    );
+}
+
+#[test]
+fn document_feed_checks_capacity_and_utf16_offsets() {
+    LOCAL.with_borrow_mut(|s| {
+        s.feed = Some(Surrounding {
+            text: "A😀B".encode_utf16().collect(),
+            selection: [3, 0],
+            composition: Some([1, 2]),
+        })
+    });
+    let mut storage = [0u32; 12];
+    let pointer = storage.as_mut_ptr() as isize;
+    // SAFETY: storage is aligned, writable and the declared capacities below
+    // do not exceed the real buffer. The null call queries the required size.
+    unsafe {
+        let bytes = request(HWND::default(), IMR_DOCUMENTFEED as usize, 0).0 as u32;
+        assert_eq!(bytes, 40);
+        storage[0] = 4;
+        assert_eq!(
+            request(HWND::default(), IMR_DOCUMENTFEED as usize, pointer).0,
+            0
+        );
+        assert!(storage[1..].iter().all(|v| *v == 0));
+        storage[0] = bytes;
+        assert_eq!(
+            request(HWND::default(), IMR_DOCUMENTFEED as usize, pointer).0,
+            pointer
+        );
+        assert_eq!(&storage[..8], &[bytes, 0, 4, 32, 2, 2, 2, 2]);
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows interactive session with an IMM context"]
+fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    struct Native(HWND);
+    impl Drop for Native {
+        fn drop(&mut self) {
+            // SAFETY: the test owns its invisible window and the STA initialization.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+                CoUninitialize();
+            }
+        }
+    }
+    // SAFETY: initialize the same apartment as the native viewer and create
+    // an invisible private window. No focus or desktop input is requested.
+    let window = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        Native(
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+    };
+    let hwnd = window.0;
+    let input = InputContext::get(hwnd).expect("interactive Windows IMM context");
+    set_position(hwnd, Some([5, 4, 6, 15]), 1);
+    let mut c = CANDIDATEFORM::default();
+    // SAFETY: input belongs to this HWND, and the output is a sized Win32 form.
+    assert!(unsafe { ImmGetCandidateWindow(input.1, 0, &mut c) }.as_bool());
+    assert_eq!(c.dwStyle, CFS_EXCLUDE);
+    assert_eq!(
+        [c.rcArea.left, c.rcArea.top, c.rcArea.right, c.rcArea.bottom],
+        [5, 4, 6, 15]
+    );
+    let flags = 0x1c0001;
+    assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
+    assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // VK changed after selection.
+    assert!(!key_route(hwnd, WM_KEYDOWN, 0x1b, flags)); // Escape outside composition.
+    LOCAL.with_borrow_mut(|s| s.composing = true);
+    assert!(!key_route(hwnd, WM_KEYUP, 0x1b, flags)); // Remote Escape still receives UP.
+    assert!(key_route(hwnd, WM_KEYDOWN, 0x0d, flags));
+    LOCAL.with_borrow_mut(|s| s.composing = false);
+    assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // Candidate Enter stays local.
+}

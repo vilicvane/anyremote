@@ -20,6 +20,8 @@ use windows::{
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_LANGUAGES: usize = 1024;
 
+#[path = "../../windows-lab/computer.rs"]
+mod computer;
 mod preferences;
 
 fn wide(value: &str) -> Vec<u16> {
@@ -556,10 +558,7 @@ fn uninstall(record_path: PathBuf) -> Result<()> {
 }
 
 pub(crate) fn run() -> Result<()> {
-    ensure!(
-        std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
-        "deployment tool is restricted to ANYREMOTE-LAB; machine registration requires administrator"
-    );
+    computer::require_text_lab()?;
     let mut args = std::env::args().skip(1);
     let command = args.next().context(
         "use install --dll ABS --record NEW_JSON; enable/disable/uninstall --record JSON",

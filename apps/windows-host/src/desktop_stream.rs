@@ -45,6 +45,7 @@ impl DesktopStream {
         let scene = SceneSpec {
             identity: identity.clone(),
             revision: 1,
+            capture_epoch: 0,
             source: SceneSource::Monitor { spec },
         };
         media.borrow_mut().set_scene(Some(scene.clone()))?;

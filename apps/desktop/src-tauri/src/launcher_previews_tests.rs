@@ -9,7 +9,7 @@ use windows::Win32::{
             PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
         },
         WindowsAndMessaging::{
-            IsWindow, IsWindowVisible, WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE,
+            IsWindow, IsWindowVisible, SendMessageW, WA_ACTIVE, WA_CLICKACTIVE, WINDOW_EX_STYLE,
             WS_OVERLAPPEDWINDOW,
         },
     },
@@ -121,6 +121,36 @@ fn discovery_keeps_distinct_windows_of_one_app_and_omits_offline_targets() {
 }
 
 #[test]
+fn taskbar_projection_waits_for_explorer_and_retries_only_on_button_creation() {
+    let attempts = Rc::new(RefCell::new(Vec::new()));
+    let observed = attempts.clone();
+    let watch = ShellWatch {
+        created_message: 1,
+        ready: Cell::new(false),
+        refreshing: Cell::new(false),
+        project: Box::new(move |_, replay| {
+            let mut seen = observed.borrow_mut();
+            seen.push(replay);
+            if seen.len() == 1 {
+                Err("E_NOTIMPL".into())
+            } else {
+                Ok(())
+            }
+        }),
+    };
+    let hwnd = HWND::default();
+    watch.update(hwnd, false);
+    assert!(attempts.borrow().is_empty());
+    watch.update(hwnd, true);
+    watch.update(hwnd, false);
+    watch.update(hwnd, false);
+    assert_eq!(*attempts.borrow(), [true]);
+    watch.update(hwnd, true);
+    watch.update(hwnd, false);
+    assert_eq!(*attempts.borrow(), [true, true, false]);
+}
+
+#[test]
 fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     let _apartment = Apartment::new();
     let mut parent = HiddenWindow::new();
@@ -145,6 +175,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
             },
         ],
         callback,
+        false,
     )
     .unwrap();
 
@@ -220,6 +251,25 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     }
     assert_eq!(activated.borrow().len(), 2);
     assert!(group.alive.load(Ordering::Acquire));
+
+    let entries = group.entries.borrow().clone();
+    install_group(parent.handle(), entries.clone(), Rc::new(|_, _| {}), false).unwrap();
+    assert!(group.alive.load(Ordering::Acquire));
+    let mut updated = entries;
+    updated[0].title = "Renamed editor".into();
+    install_group(parent.handle(), updated.clone(), Rc::new(|_, _| {}), false).unwrap();
+    assert!(group.alive.load(Ordering::Acquire));
+    let mut title = [0; 40];
+    // SAFETY: the original hidden proxy remains live on this test thread.
+    let len =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(proxies[0], &mut title) };
+    assert_eq!(
+        String::from_utf16(&title[..len as usize]).unwrap(),
+        "Renamed editor"
+    );
+    updated.pop();
+    install_group(parent.handle(), updated, Rc::new(|_, _| {}), false).unwrap();
+    assert!(!group.alive.load(Ordering::Acquire));
 
     parent.destroy();
 

@@ -1,6 +1,26 @@
 import * as Tooltip from '@radix-ui/react-tooltip';
+import {
+  AppWindow,
+  Compass,
+  Folder,
+  Music2,
+  Palette,
+  SquareCode,
+  Terminal,
+  type LucideIcon,
+} from 'lucide-react';
 import { useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import type { RemoteApplication } from '../domain/model';
+
+const applicationIcons = {
+  generic: AppWindow,
+  browser: Compass,
+  editor: SquareCode,
+  files: Folder,
+  music: Music2,
+  design: Palette,
+  terminal: Terminal,
+} satisfies Record<RemoteApplication['kind'], LucideIcon>;
 
 export function AppIcon({ application }: { application: RemoteApplication }) {
   return (
@@ -15,15 +35,26 @@ function ApplicationIcon({ application }: { application: RemoteApplication }) {
   const [failed, setFailed] = useState(false);
   const source = failed ? null : application.iconUrl;
 
+  if (!source) {
+    const Icon = applicationIcons[application.kind];
+    return (
+      <Icon
+        className="app-icon app-icon-fallback"
+        aria-hidden="true"
+        focusable="false"
+      />
+    );
+  }
+
   return (
     <img
       className="app-icon"
-      src={source ?? `/app-icons/${application.kind}.svg`}
+      src={source}
       alt=""
       width={36}
       height={36}
       draggable={false}
-      onError={source ? () => setFailed(true) : undefined}
+      onError={() => setFailed(true)}
     />
   );
 }

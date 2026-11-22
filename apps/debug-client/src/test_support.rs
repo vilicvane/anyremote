@@ -49,6 +49,8 @@ pub fn window(foreground: bool, revision: u64) -> WindowInfo {
         parent_window_id: None,
         title: "fixture".into(),
         process_id: 1,
+        dpi: 96,
+        monitor_dpi: 96,
         geometry: header(1, revision).mapping.window().unwrap().1.clone(),
         visible: true,
         enabled: true,

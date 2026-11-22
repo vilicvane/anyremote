@@ -14,6 +14,7 @@ fn activity_event_is_scoped_to_run_and_authorization_generation() {
         controller_pid: 80,
         controller_created_100ns: 1000,
         input_backend: InputBackend::MediumOnly,
+        remote_display: None,
     };
     let original = config.input_activity_event_name();
     assert_eq!(
@@ -45,8 +46,24 @@ fn input_scope_is_required_and_high_paths_are_explicit() {
         controller_pid: 80,
         controller_created_100ns: 1000,
         input_backend: InputBackend::MediumOnly,
+        remote_display: None,
     };
     config.validate().unwrap();
+    let mut missing_display = serde_json::to_value(&config).unwrap();
+    missing_display
+        .as_object_mut()
+        .unwrap()
+        .remove("remote_display");
+    let preserved: AgentConfig = serde_json::from_value(missing_display).unwrap();
+    assert!(preserved.remote_display.is_none());
+    let mut assigned = config.clone();
+    assigned.remote_display = Some(RemoteDisplayAssignment::SingleMonitor);
+    let assigned: AgentConfig =
+        serde_json::from_value(serde_json::to_value(assigned).unwrap()).unwrap();
+    assert_eq!(
+        assigned.remote_display,
+        Some(RemoteDisplayAssignment::SingleMonitor)
+    );
     let mut json = serde_json::to_value(&config).unwrap();
     json.as_object_mut().unwrap().remove("input_backend");
     assert!(serde_json::from_value::<AgentConfig>(json).is_err());

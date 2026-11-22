@@ -1065,6 +1065,7 @@ mod tests {
                 },
             },
             revision,
+            capture_epoch: 0,
             source: crate::media_ipc::SceneSource::WindowFamily {
                 surfaces: Vec::new(),
             },

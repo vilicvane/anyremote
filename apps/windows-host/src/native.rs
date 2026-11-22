@@ -130,6 +130,23 @@ pub(crate) fn title(target: &TrackedWindow) -> Result<String> {
     Ok(String::from_utf16_lossy(&text[..count.max(0) as usize]))
 }
 
+pub(crate) fn monitor_dpi(target: &TrackedWindow) -> Result<u32> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    // This code runs on the host's per-monitor-aware physical geometry thread,
+    // using the same effective-DPI query as the display catalog. A minimized
+    // window is assigned to the monitor of its restored position by User32.
+    target.validate()?;
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: the monitor is borrowed, and the DPI outputs are local storage.
+    unsafe {
+        let monitor = MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)?;
+    }
+    target.validate()?;
+    ensure!(x != 0 && x == y, "invalid effective monitor DPI");
+    Ok(x)
+}
+
 pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64) -> Result<()> {
     target.validate()?;
     let started = Instant::now();
@@ -190,29 +207,29 @@ pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64)
     Ok(())
 }
 
-pub(crate) fn resize(target: &TrackedWindow, size: [u32; 2]) -> Result<()> {
+pub(crate) fn resize(target: &TrackedWindow, size: [u32; 2]) -> Result<[u32; 2]> {
+    set_client_extent(target, size)?;
+    let actual = target.snapshot()?.client;
+    Ok([actual.width(), actual.height()])
+}
+
+pub(crate) fn set_client_extent(target: &TrackedWindow, size: [u32; 2]) -> Result<()> {
     ensure!(
         size.iter().all(|n| (64..=8192).contains(n)),
         "client size must be 64..=8192 physical pixels"
     );
     let snapshot = target.snapshot()?;
     let hwnd = target.hwnd();
-    // SAFETY: read only the current validated window's style and menu.
-    let (style, ex_style, menu) = unsafe {
-        (
-            WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32),
-            WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32),
-            !GetMenu(hwnd).is_invalid(),
-        )
+    let extent = |requested: u32, outer: u32, client: u32| {
+        i32::try_from(i64::from(requested) + i64::from(outer) - i64::from(client))
+            .ok()
+            .filter(|n| *n > 0)
+            .context("invalid observed window frame extent")
     };
-    let mut rect = RECT {
-        right: size[0] as i32,
-        bottom: size[1] as i32,
-        ..Default::default()
-    };
-    // SAFETY: initialized rectangle and styles; this computes an outer extent without changing a window.
-    unsafe { AdjustWindowRectExForDpi(&mut rect, style, menu, ex_style, snapshot.dpi) }
-        .context("compute outer size for physical client extent")?;
+    // Custom WM_NCCALCSIZE chrome can have the same style as a standard
+    // caption. Measure the active HWND at its current DPI before resizing.
+    let width = extent(size[0], snapshot.window.width(), snapshot.client.width())?;
+    let height = extent(size[1], snapshot.window.height(), snapshot.client.height())?;
     target.validate()?;
     // SAFETY: only the explicitly attached target is resized; source position and z-order are preserved.
     unsafe {
@@ -221,8 +238,8 @@ pub(crate) fn resize(target: &TrackedWindow, size: [u32; 2]) -> Result<()> {
             None,
             0,
             0,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            width,
+            height,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
     }
@@ -255,5 +272,130 @@ pub(crate) fn wake_thread(thread_id: u32, message: u32) {
     // SAFETY: a pointer-free wake message is posted only after the runtime creates its queue.
     unsafe {
         let _ = PostThreadMessageW(thread_id, message, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_windows_control::WindowTracker;
+    use windows::{
+        Win32::Foundation::{HWND, LRESULT},
+        core::w,
+    };
+
+    /// Simulates an app that paints its entire caption and caps its client width.
+    unsafe extern "system" fn custom_frame(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCCALCSIZE => LRESULT(0),
+            WM_WINDOWPOSCHANGING => {
+                // SAFETY: User32 supplies a mutable WINDOWPOS for this message.
+                let position = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                position.cx = position.cx.min(420);
+                LRESULT(0)
+            }
+            // SAFETY: forward the unchanged native message for this test HWND.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    #[test]
+    fn unaware_source_reports_its_display_scale_independently() {
+        let _dpi = PhysicalPixels::new().unwrap();
+        let hidden = || {
+            // SAFETY: create an invisible top-level HWND on this thread at the
+            // primary monitor's origin. The system owns the STATIC class.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    30,
+                    30,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let aware = hidden();
+        // SAFETY: scope the awareness change to creating the legacy test HWND.
+        let context = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        assert!(!context.0.is_null());
+        let legacy = hidden();
+        // SAFETY: restore the host's measurement context before any reads.
+        unsafe { SetThreadDpiAwarenessContext(context) };
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(legacy).unwrap();
+        let window_dpi = target.snapshot().unwrap().dpi;
+        let display_dpi = monitor_dpi(&target).unwrap();
+        // SAFETY: the per-monitor-aware reference HWND is on the same monitor.
+        let reference_dpi = unsafe { GetDpiForWindow(aware) };
+        assert_eq!(window_dpi, 96);
+        assert_eq!(display_dpi, reference_dpi);
+        eprintln!("legacy HWND DPI {window_dpi}, display DPI {display_dpi}");
+        // Use whole DIPs at both scales so the OS has no fractional legacy
+        // pixels to round during cross-awareness SetWindowPos.
+        let requested = [display_dpi * 2, display_dpi * 3];
+        assert_eq!(resize(&target, requested).unwrap(), requested);
+        drop(target);
+        drop(tracker);
+        // SAFETY: both hidden HWNDs are owned by this test thread.
+        unsafe {
+            DestroyWindow(legacy).unwrap();
+            DestroyWindow(aware).unwrap();
+        }
+    }
+
+    #[test]
+    fn custom_frame_resize_measures_real_client_and_reports_application_constraints() {
+        let _dpi = PhysicalPixels::new().unwrap();
+        let class = w!("AnyRemoteHostCustomFrameResizeTest");
+        let window_class = WNDCLASSW {
+            lpszClassName: class,
+            lpfnWndProc: Some(custom_frame),
+            ..Default::default()
+        };
+        // SAFETY: the static class and procedure remain live until destruction.
+        // No visible style or activation is requested on the test desktop.
+        let hwnd = unsafe {
+            assert_ne!(RegisterClassW(&window_class), 0);
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class,
+                None,
+                WS_OVERLAPPEDWINDOW,
+                40,
+                40,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(hwnd).unwrap();
+        assert_eq!(resize(&target, [360, 230]).unwrap(), [360, 230]);
+        assert_eq!(resize(&target, [560, 280]).unwrap(), [420, 280]);
+        drop(target);
+        drop(tracker);
+        // SAFETY: the test owns this hidden HWND and its class on this thread.
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(class, None).unwrap();
+        }
     }
 }

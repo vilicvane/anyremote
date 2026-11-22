@@ -17,6 +17,15 @@ pub struct AgentConfig {
     pub controller_pid: u32,
     pub controller_created_100ns: u64,
     pub input_backend: InputBackend,
+    /// An absent assignment preserves display configuration, including for a
+    /// coordinated host. This is never inferred from desktop/input permission.
+    pub remote_display: Option<RemoteDisplayAssignment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteDisplayAssignment {
+    /// The coordinator allocates its sole remote IDD monitor to this host.
+    SingleMonitor,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

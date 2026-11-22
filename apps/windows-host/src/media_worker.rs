@@ -240,6 +240,11 @@ impl Worker {
                 invalidated: false,
             },
         };
+        if configured.spec.capture_epoch != spec.capture_epoch
+            && let Some(WorkerStream::Window(stream)) = &mut configured.stream
+        {
+            stream.invalidate_pixels();
+        }
         configured.spec = spec;
         configured.invalidated = false;
         self.configured = Some(configured);

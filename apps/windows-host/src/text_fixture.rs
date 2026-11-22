@@ -1,5 +1,7 @@
 //! VM-only native text oracle. It observes its own controls and TSF context;
 //! neither text operations nor their acknowledgements come from the host bridge.
+#[path = "../../windows-lab/computer.rs"]
+mod computer;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,7 +15,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{COLOR_WINDOW, ClientToScreen, DEFAULT_GUI_FONT, GetStockObject, HBRUSH},
+        Graphics::Gdi::{
+            COLOR_WINDOW, ClientToScreen, CreateFontIndirectW, DeleteObject, GetObjectW, HBRUSH,
+            HFONT, HGDIOBJ, LOGFONTW,
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -317,6 +322,8 @@ struct Fixture {
     revision: Cell<u64>,
     native_changes: Cell<u64>,
     ime_messages: Cell<u64>,
+    dpi_changes: Cell<u64>,
+    font: Cell<HFONT>,
     f23_down: Cell<u64>,
     f23_up: Cell<u64>,
     f23_held: Cell<bool>,
@@ -325,6 +332,41 @@ struct Fixture {
     ready: Cell<bool>,
 }
 impl Fixture {
+    fn update_font(&self) -> Result<()> {
+        let root = self.root.get();
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: each child borrows the font until the next synchronous WM_SETFONT
+        // or destruction. The fixture owns all three controls on this thread.
+        unsafe {
+            windows::Win32::UI::HiDpi::SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                metrics.cbSize,
+                Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
+                0,
+                GetDpiForWindow(root),
+            )?;
+            let font = CreateFontIndirectW(&metrics.lfMessageFont);
+            ensure!(!font.0.is_null(), "create DPI-scaled fixture font");
+            for hwnd in [self.rich.get(), self.edit.get(), self.button.get()] {
+                if !hwnd.0.is_null() {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETFONT,
+                        Some(WPARAM(font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+            }
+            let previous = self.font.replace(font);
+            if !previous.0.is_null() {
+                let _ = DeleteObject(previous.into());
+            }
+        }
+        Ok(())
+    }
     fn control(&self, target: Control) -> HWND {
         match target {
             Control::Rich => self.rich.get(),
@@ -371,8 +413,10 @@ impl Fixture {
             );
             Some([top.x, top.y, bottom.x, bottom.y])
         };
+        let mut client = RECT::default();
         // SAFETY: owned window and same-thread focus queries; physical DPI is enabled.
         let (dpi, focus, foreground) = unsafe {
+            GetClientRect(self.root.get(), &mut client)?;
             (
                 GetDpiForWindow(self.root.get()),
                 GetFocus(),
@@ -381,6 +425,7 @@ impl Fixture {
         };
         Ok(json!({
             "pid":std::process::id(),"hwnd":self.root.get().0 as usize,"dpi":dpi,
+            "dpi_changes":self.dpi_changes.get(),"client_size":[client.right,client.bottom],
             "focus_hwnd":focus.0 as usize,"foreground_hwnd":foreground.0 as usize,
             "rich":control_snapshot(self.rich.get())?,"edit":control_snapshot(self.edit.get())?,
             "button_hwnd":self.button.get().0 as usize,"caret":caret,"tsf":tsf,
@@ -569,11 +614,21 @@ fn control_snapshot(hwnd: HWND) -> Result<Value> {
         let mut bounds = RECT::default();
         GetWindowRect(hwnd, &mut bounds)?;
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let font = SendMessageW(hwnd, WM_GETFONT, None, None);
+        let mut actual = LOGFONTW::default();
+        let bytes = size_of::<LOGFONTW>() as i32;
+        let font_height = (font.0 != 0
+            && GetObjectW(
+                HGDIOBJ(font.0 as *mut _),
+                bytes,
+                Some((&mut actual as *mut LOGFONTW).cast()),
+            ) == bytes)
+            .then_some(actual.lfHeight);
         Ok(
             // WM_CHAR may expose a transient high surrogate before its matching
             // low surrogate. Preserve exact units; only the display is lossy.
             json!({"hwnd":hwnd.0 as usize,"text":String::from_utf16_lossy(&text),"utf16":text,
-            "selection":[start,end],"rect":[bounds.left,bounds.top,bounds.right,bounds.bottom],
+            "selection":[start,end],"rect":[bounds.left,bounds.top,bounds.right,bounds.bottom],"font_height":font_height,
             "read_only":style & ES_READONLY as u32 != 0,"password":style & ES_PASSWORD as u32 != 0}),
         )
     }
@@ -667,6 +722,7 @@ unsafe extern "system" fn procedure(
                 fixture.layout()
             }
             WM_DPICHANGED if lparam.0 != 0 => {
+                fixture.dpi_changes.set(fixture.dpi_changes.get() + 1);
                 // SAFETY: Windows provides a valid proposed RECT for this message.
                 let rect = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: applies the proposed bounds only to the fixture's own window.
@@ -682,7 +738,9 @@ unsafe extern "system" fn procedure(
                     )
                 };
                 fixture.notices.changed();
-                result.map_err(Into::into)
+                result
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| fixture.update_font())
             }
             WM_CLOSE => {
                 // SAFETY: this window belongs to the current UI thread.
@@ -730,15 +788,16 @@ impl Drop for OwnedWindow<'_> {
             if !root.0.is_null() && IsWindow(Some(root)).as_bool() {
                 let _ = DestroyWindow(root);
             }
+            let font = self.0.font.take();
+            if !font.0.is_null() {
+                let _ = DeleteObject(font.into());
+            }
         }
     }
 }
 
 pub(crate) fn run() -> Result<()> {
-    ensure!(
-        std::env::var("COMPUTERNAME").as_deref() == Ok("ANYREMOTE-LAB"),
-        "text fixture is restricted to ANYREMOTE-LAB"
-    );
+    computer::require_text_lab()?;
     // SAFETY: this standalone entry owns COM initialization on its UI thread.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }?;
     let _apartment = Apartment;
@@ -754,6 +813,8 @@ pub(crate) fn run() -> Result<()> {
         revision: Cell::new(0),
         native_changes: Cell::new(0),
         ime_messages: Cell::new(0),
+        dpi_changes: Cell::new(0),
+        font: Cell::default(),
         f23_down: Cell::new(0),
         f23_up: Cell::new(0),
         f23_held: Cell::new(false),
@@ -834,12 +895,6 @@ pub(crate) fn run() -> Result<()> {
                 SendMessageW(control, 1228, Some(WPARAM(0x10000)), Some(LPARAM(0x10000)));
                 SendMessageW(control, WM_USER + 69, Some(WPARAM(0)), Some(LPARAM(1)));
             }
-            SendMessageW(
-                control,
-                WM_SETFONT,
-                Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
-                Some(LPARAM(1)),
-            );
             ensure!(
                 SetWindowSubclass(
                     control,
@@ -851,6 +906,7 @@ pub(crate) fn run() -> Result<()> {
                 "observe native fixture control"
             );
         }
+        fixture.update_font()?;
         fixture.layout()?;
         fixture.ready.set(true);
         let _ = ShowWindow(root, SW_SHOWNORMAL);

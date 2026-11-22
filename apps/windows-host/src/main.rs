@@ -54,6 +54,8 @@ mod native;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
+mod remote_display;
+#[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
 mod startup;

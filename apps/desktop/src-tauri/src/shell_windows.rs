@@ -10,13 +10,74 @@ use windows::{
                 PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
                 RemoveWindowSubclass, SetWindowSubclass,
             },
-            WindowsAndMessaging::WM_NCDESTROY,
+            WindowsAndMessaging::{
+                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SendMessageW, WM_NCDESTROY,
+                WM_SETICON,
+            },
         },
     },
     core::{Error, Result},
 };
 
 const SUBCLASS_ID: usize = 0x4152;
+
+pub(super) struct Icon(HICON);
+
+impl Icon {
+    // The HWND borrows both icons until it is destroyed.
+    pub(super) fn set_on(&self, hwnd: HWND) {
+        for size in [ICON_SMALL, ICON_BIG] {
+            // SAFETY: caller owns a live HWND on this thread and retains self.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(size as usize)),
+                    Some(LPARAM(self.0.0 as isize)),
+                );
+            }
+        }
+    }
+
+    pub(super) fn from_image(image: &tauri::image::Image<'_>) -> Result<Self> {
+        let width = image.width() as usize;
+        let height = image.height() as usize;
+        let mut bgra = Vec::with_capacity(image.rgba().len());
+        for p in image.rgba().as_chunks::<4>().0 {
+            let premultiply = |c: u8| ((u16::from(c) * u16::from(p[3]) + 127) / 255) as u8;
+            bgra.extend_from_slice(&[
+                premultiply(p[2]),
+                premultiply(p[1]),
+                premultiply(p[0]),
+                p[3],
+            ]);
+        }
+        let mask = vec![0u8; width.div_ceil(16) * 2 * height];
+        // SAFETY: embedded RGBA icons have validated dimensions; both buffers
+        // cover every pixel and are copied by CreateIcon.
+        unsafe {
+            CreateIcon(
+                None,
+                width as i32,
+                height as i32,
+                1,
+                32,
+                mask.as_ptr(),
+                bgra.as_ptr(),
+            )
+            .map(Self)
+        }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        // SAFETY: this icon is exclusively owned, and outlives its proxy HWND.
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
 
 pub(super) fn application_id(backend: &str, application: &str) -> String {
     // Length prefixes avoid ambiguous concatenation; hashing bounds arbitrary

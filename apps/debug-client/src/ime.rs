@@ -1,0 +1,375 @@
+//! A local composition belongs to one acknowledged input lease and editor.
+//! Only one text request is in flight. An unknown write is never retried.
+#![cfg_attr(all(test, not(windows)), allow(dead_code))]
+use anyremote_session::{
+    CleanupResult, ServerEvent, TextCommand, TextGeometry, media::VideoHeader,
+};
+use anyremote_text::{Context, Operation, Preedit};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub attachment: u64,
+    pub keyboard_epoch: u64,
+    pub window: u64,
+}
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Editor {
+    target: Target,
+    generation: u64,
+    epoch: u64,
+    input_lifetime: u64,
+    pub native_composition: bool,
+}
+
+pub(crate) enum Edit {
+    Start,
+    Update(Preedit),
+    Result(Vec<u16>),
+    End,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Open,
+    Apply,
+    Close,
+}
+
+#[derive(Default)]
+pub(crate) struct Ime {
+    target: Option<Target>,
+    generation: Option<u64>,
+    context: Option<Context>,
+    geometry: Option<TextGeometry>,
+    pending: Option<(u64, Request)>,
+    edits: VecDeque<Edit>,
+    last_id: u64,
+    composition: Option<(u64, u64)>,
+    blocked: bool,
+    retiring: bool,
+    close_failed: bool,
+    input_lifetime: u64,
+}
+
+impl Ime {
+    pub fn editor(&self) -> Option<Editor> {
+        let context = self.context.as_ref()?;
+        if self.blocked || self.retiring || !(context.can_insert || context.supported) {
+            return None;
+        }
+        Some(Editor {
+            target: self.target?,
+            generation: self.generation?,
+            epoch: context.epoch,
+            input_lifetime: self.input_lifetime,
+            native_composition: context.supported,
+        })
+    }
+
+    pub fn context(&self) -> Option<&Context> {
+        self.editor()?;
+        self.context.as_ref()
+    }
+
+    pub fn caret_in_image(&self, frame: &VideoHeader) -> Option<[i32; 4]> {
+        let editor = self.editor()?;
+        let context = self.context.as_ref()?;
+        let observed = self.geometry.as_ref()?;
+        let surface = frame
+            .mapping
+            .surfaces()
+            .iter()
+            .find(|s| s.window_id == editor.target.window && s.enabled && s.foreground)?;
+        let g = &surface.geometry;
+        let caret = context.caret?;
+        if frame.attachment != editor.target.attachment
+            || context.clipped
+            || g.position_revision != observed.position_revision
+            || g.layout_revision != observed.layout_revision
+            || g.input_revision != observed.input_revision
+            || g.window != observed.window
+            || g.client != observed.client
+            || caret[0] < g.client[0]
+            || caret[1] < g.client[1]
+            || caret[2] > g.client[2]
+            || caret[3] > g.client[3]
+            || caret[3] <= caret[1]
+        {
+            return None;
+        }
+        let [x, y] = frame.mapping.origin();
+        Some([
+            caret[0].checked_sub(x)?,
+            caret[1].checked_sub(y)?,
+            caret[2].checked_sub(x)?,
+            caret[3].checked_sub(y)?,
+        ])
+    }
+
+    pub fn enqueue(&mut self, editor: Editor, edit: Edit) {
+        if self.editor() != Some(editor) {
+            return;
+        }
+        if matches!(edit, Edit::Update(_)) && matches!(self.edits.back(), Some(Edit::Update(_))) {
+            self.edits.pop_back();
+        }
+        if self.edits.len() >= 32 {
+            self.stop_editing();
+        } else {
+            self.edits.push_back(edit);
+        }
+    }
+
+    fn stop_editing(&mut self) {
+        self.edits.clear();
+        self.composition = None;
+        self.blocked = true;
+        // Close releases even a composition whose preceding ACK was unknown.
+        self.retiring = self.generation.is_some();
+    }
+
+    fn closed(&mut self) {
+        let failed_target = self.blocked.then_some(self.target).flatten();
+        *self = Self {
+            target: failed_target,
+            blocked: failed_target.is_some(),
+            ..Default::default()
+        };
+    }
+
+    fn operation(&mut self) -> Option<Operation> {
+        let editor = self.editor()?;
+        while let Some(edit) = self.edits.pop_front() {
+            match edit {
+                Edit::Start if editor.native_composition && self.composition.is_none() => {
+                    self.last_id += 1;
+                    self.composition = Some((self.last_id, 0));
+                    return Some(Operation::Begin {
+                        context: editor.epoch,
+                        composition: self.last_id,
+                    });
+                }
+                // Some IMEs commit a segment and immediately start a new preedit.
+                Edit::Update(preedit) if editor.native_composition => {
+                    if let Some((composition, serial)) = &mut self.composition {
+                        *serial += 1;
+                        return Some(Operation::Update {
+                            composition: *composition,
+                            serial: *serial,
+                            preedit,
+                        });
+                    }
+                    self.edits.push_front(Edit::Update(preedit));
+                    self.edits.push_front(Edit::Start);
+                }
+                Edit::Result(text) if !text.is_empty() => {
+                    if let Some((composition, serial)) = self.composition.take() {
+                        return Some(Operation::Commit {
+                            composition,
+                            serial: serial + 1,
+                            text,
+                        });
+                    }
+                    if editor.native_composition {
+                        self.edits.push_front(Edit::Result(text));
+                        self.edits.push_front(Edit::Start);
+                    } else {
+                        self.last_id += 1;
+                        return Some(Operation::Insert {
+                            context: editor.epoch,
+                            transaction: self.last_id,
+                            text,
+                        });
+                    }
+                }
+                Edit::End | Edit::Result(_) => {
+                    if let Some((composition, serial)) = self.composition.take() {
+                        return Some(Operation::Cancel {
+                            composition,
+                            serial: serial + 1,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The host revokes text on attachment/keyboard lease loss. Within the
+    /// same lease wait for exact-generation Close before targeting another HWND.
+    pub fn next(
+        &mut self,
+        desired: Option<Target>,
+        authority: Option<(u64, u64)>,
+    ) -> Option<TextCommand> {
+        if let Some(old) = self.target
+            && self.target != desired
+        {
+            if Some((old.attachment, old.keyboard_epoch)) != authority
+                || (self.generation.is_none() && self.pending.is_none())
+            {
+                *self = Self::default();
+            } else {
+                self.retiring = true;
+                self.edits.clear();
+            }
+        }
+        if self.pending.is_some() {
+            return None;
+        }
+        if self.retiring {
+            return (!self.close_failed).then_some(TextCommand::Close {
+                generation: self.generation?,
+            });
+        }
+        if self.target.is_none() {
+            let target = desired?;
+            self.target = Some(target);
+            return Some(TextCommand::Open {
+                window_id: target.window,
+            });
+        }
+        Some(TextCommand::Apply {
+            generation: self.generation?,
+            operation: self.operation()?,
+        })
+    }
+
+    pub fn sent(&mut self, wire: u64, command: &TextCommand) {
+        let request = match command {
+            TextCommand::Open { .. } => Request::Open,
+            TextCommand::Close { .. } => Request::Close,
+            _ => Request::Apply,
+        };
+        self.pending = Some((wire, request));
+    }
+
+    pub fn send_failed(&mut self) {
+        self.stop_editing();
+        self.close_failed = true;
+    }
+
+    pub fn rejected_write(&self, event: &ServerEvent) -> bool {
+        matches!(event, ServerEvent::TextResult{request_id,outcome,..}
+            if self.pending==Some((request_id.get(),Request::Apply)) && !outcome.as_ref().is_ok_and(|reply|reply.accepted))
+    }
+
+    pub fn server(&mut self, event: &ServerEvent) {
+        let Some(target) = self.target else { return };
+        match event {
+            ServerEvent::TextResult {
+                request_id,
+                attachment,
+                generation,
+                outcome,
+                cleanup,
+            } if *attachment == target.attachment
+                && self.pending.is_some_and(|(id, _)| id == request_id.get()) =>
+            {
+                let request = self.pending.take().expect("matched pending request").1;
+                if request == Request::Close {
+                    if matches!(cleanup, Some(CleanupResult::Complete)) {
+                        self.closed();
+                    } else {
+                        self.close_failed = true;
+                    }
+                    return;
+                }
+                if request == Request::Open && outcome.as_ref().is_ok_and(|r| r.accepted) {
+                    self.generation = *generation;
+                }
+                if request == Request::Apply && self.generation != *generation
+                    || !outcome.as_ref().is_ok_and(|reply| reply.accepted)
+                    || cleanup.is_some()
+                {
+                    self.stop_editing();
+                    return;
+                }
+                if let Ok(reply) = outcome {
+                    self.observe(&reply.context, None);
+                }
+            }
+            ServerEvent::TextContext {
+                attachment,
+                generation,
+                window_id,
+                geometry,
+                context,
+            } if *attachment == target.attachment
+                && self.generation == Some(*generation)
+                && *window_id == target.window =>
+            {
+                self.observe(context, Some(geometry));
+            }
+            ServerEvent::TextState {
+                attachment,
+                generation,
+                cleanup,
+            } if *attachment == target.attachment && self.generation == Some(*generation) => {
+                if matches!(cleanup, CleanupResult::Complete) {
+                    // Spontaneous retirement waits for a new keyboard lease. A
+                    // client-requested close may reopen on the newly focused surface.
+                    if !self.retiring {
+                        self.blocked = true;
+                    }
+                    self.closed();
+                } else {
+                    if !self.retiring {
+                        self.stop_editing();
+                    }
+                    self.close_failed = true;
+                }
+            }
+            ServerEvent::Error { request_id, .. }
+                if self.pending.is_some_and(|(id, _)| id == request_id.get()) =>
+            {
+                self.pending = None;
+                self.stop_editing();
+            }
+            _ => {}
+        }
+    }
+
+    fn observe(&mut self, context: &Context, geometry: Option<&TextGeometry>) {
+        if self.retiring || self.blocked {
+            return;
+        }
+        if let Some(previous) = &self.context {
+            if (context.epoch, context.revision) < (previous.epoch, previous.revision) {
+                return;
+            }
+            let context_changed = context.epoch != previous.epoch
+                || context.can_insert != previous.can_insert
+                || context.supported != previous.supported;
+            let ended = self.composition.is_some_and(|(id, _)| {
+                context
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.composition == id)
+            });
+            if context_changed || ended {
+                self.input_lifetime += 1;
+                self.edits.clear();
+                if self.composition.take().is_some() && context.composition.is_some() {
+                    // Native cleanup owns any surviving range. A late commit must never
+                    // become an insert into a different field or an app-ended range.
+                    self.stop_editing();
+                    return;
+                }
+            }
+            if geometry.is_none()
+                && (context.epoch, context.revision) == (previous.epoch, previous.revision)
+            {
+                return; // A request reply has no bound caret.
+            }
+        }
+        self.context = Some(context.clone());
+        self.geometry = geometry.cloned();
+    }
+}

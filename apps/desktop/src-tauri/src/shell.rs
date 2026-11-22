@@ -11,10 +11,46 @@ pub fn initialize_library(window: &WebviewWindow) -> Result<(), String> {
     windows::install(window.hwnd().map_err(|e| e.to_string())?, LIBRARY_ID, false)
         .map_err(|e| format!("无法设置窗口任务栏身份：{e}"))?;
     #[cfg(windows)]
-    launcher::install(window)?;
+    watch_library(window);
     #[cfg(not(windows))]
     let _ = window;
     Ok(())
+}
+
+#[cfg(windows)]
+fn watch_library(window: &WebviewWindow) {
+    if let Err(error) = launcher::watch(window) {
+        eprintln!("Launcher taskbar previews unavailable: {error}");
+    }
+}
+
+#[cfg(windows)]
+pub fn refresh_library(window: &WebviewWindow) -> Result<(), String> {
+    launcher::refresh(window)
+}
+
+/// Called on the native viewer thread before the borrowed HWND is shown.
+#[cfg(windows)]
+pub fn identify_remote_viewer(
+    hwnd: isize,
+    backend_id: &str,
+    application_id: &str,
+) -> Result<(), String> {
+    thread_local! {
+        // One native viewer per thread. The thread exits after destroying its
+        // HWND, so both WM_SETICON slots retain a live icon until destruction.
+        static FALLBACK: ::windows::core::Result<windows::Icon> =
+            windows::Icon::from_image(&crate::icons::fallback());
+    }
+    let hwnd = ::windows::Win32::Foundation::HWND(hwnd as _);
+    let identity = windows::application_id(backend_id, application_id);
+    windows::install(hwnd, &identity, true)
+        .map_err(|e| format!("无法设置远端窗口任务栏身份：{e}"))?;
+    FALLBACK.with(|icon| {
+        icon.as_ref()
+            .map(|icon| icon.set_on(hwnd))
+            .map_err(|e| format!("无法设置远端窗口图标：{e}"))
+    })
 }
 
 /// Installs identity before the hidden window is shown. COM values and subclass
@@ -53,7 +89,7 @@ pub async fn prepare(
                             )
                             .map_err(|e| format!("无法创建任务栏媒体按钮：{e}"))?;
                         } else {
-                            launcher::install(&owned_window)?;
+                            watch_library(&owned_window);
                         }
                         Ok(())
                     });

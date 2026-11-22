@@ -135,14 +135,59 @@ impl ControlRequest {
                 attachment != 0 && size.iter().all(|n| *n > 0 && *n <= 16384),
                 "invalid resize extent or attachment"
             ),
+            Command::SetWindowViewport {
+                attachment,
+                size,
+                dpi,
+            } => {
+                anyhow::ensure!(
+                    attachment != 0 && size.iter().all(|n| (64..=8192).contains(n)),
+                    "invalid viewport extent or attachment"
+                );
+                validate_viewport_dpi(dpi)?;
+            }
+            Command::WindowHitTest {
+                attachment,
+                mapping_id,
+                window_id,
+                point,
+            } => validate_hit_test(attachment, mapping_id, window_id, point)?,
             _ => (),
         }
         Ok(())
     }
 }
 
+// WM_DPICHANGED represents each axis in a nonzero WORD. A deployment can
+// preserve its scale when the requested DPI lies outside its driver's range.
+fn validate_viewport_dpi(dpi: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        dpi != 0 && u16::try_from(dpi).is_ok(),
+        "invalid viewport DPI"
+    );
+    Ok(())
+}
+
+fn validate_hit_test(
+    attachment: u64,
+    mapping_id: u64,
+    window_id: u64,
+    point: [i32; 2],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        attachment != 0 && mapping_id != 0 && window_id != 0,
+        "invalid hit-test target"
+    );
+    anyhow::ensure!(
+        point.into_iter().all(|v| (0..16384).contains(&v)),
+        "hit outside maximum image extent"
+    );
+    Ok(())
+}
+
 impl WindowInfo {
     pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.dpi != 0 && self.monitor_dpi != 0, "missing source DPI");
         anyhow::ensure!(
             self.window_id != 0 && self.app_id != 0,
             "window and APP identities must be nonzero"
@@ -276,6 +321,41 @@ impl ServerEvent {
     /// that a wire result does not contradict its own observed state.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
+            Self::Welcome {
+                version,
+                session_id,
+                connection_id,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *version == super::PROTOCOL_VERSION && *session_id != 0 && *connection_id != 0,
+                    "invalid session welcome or protocol version"
+                );
+            }
+            Self::WindowViewport {
+                attachment,
+                size,
+                window_dpi,
+                monitor_dpi,
+                min_mapping_id,
+                ..
+            } => {
+                anyhow::ensure!(
+                    *attachment != 0
+                        && *min_mapping_id != 0
+                        && size.iter().all(|n| (1..=16384).contains(n)),
+                    "invalid measured viewport or mapping floor"
+                );
+                validate_viewport_dpi(*window_dpi)?;
+                validate_viewport_dpi(*monitor_dpi)?;
+            }
+            Self::WindowHitTest {
+                attachment,
+                mapping_id,
+                window_id,
+                point,
+                ..
+            } => validate_hit_test(*attachment, *mapping_id, *window_id, *point)?,
             Self::Launchers { launchers, .. } => {
                 anyhow::ensure!(launchers.len() <= 64, "launcher count exceeds limit");
                 for (index, launcher) in launchers.iter().enumerate() {

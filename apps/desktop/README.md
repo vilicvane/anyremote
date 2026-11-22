@@ -1,6 +1,6 @@
 # AnyRemote Desktop
 
-Tauri 2 + React + TypeScript 的 Windows 客户端架子。入口采用 Carbon 配色的键盘优先搜索弹层，Windows 使用 Rust 原生窗口与快捷键适配。当前使用确定性示例数据和虚拟机内真实应用的静态截屏，尚未接入远端会话、实时画面传输或音频播放。
+Windows 客户端以 Carbon 风格的搜索弹层列出授权窗口。入口使用 Tauri 2、React 和 TypeScript，映射窗口由 Rust 原生线程接收 Windows Host 的 QUIC 会话、解码 H.264 并呈现。浏览器与未配置连接的桌面客户端使用独立的示例目录。
 
 ## 运行
 
@@ -21,7 +21,27 @@ pnpm tauri build
 # 另生成 NSIS 安装包；尚未配置产品签名与自动更新。
 ```
 
-## 验收入口
+## 连接 Windows Remote
+
+先在目标 Windows 登录中启动正式 `anyremote-windows-host`，明确授权测试窗口或应用。客户端使用为该 Host 签发的 `client.json`。Host 的授权配置与身份生成步骤见[客户端接入契约](../../docs/windows-client-integration.md)。
+
+在 `apps/desktop` 运行 `pnpm desktop:build` 后，从仓库根目录启动。在有其他客户端实例时先从托盘退出，以便切换连接配置。
+
+```powershell
+./scripts/Start-DesktopRemote.ps1 -Endpoint '192.0.2.1:47990' -ClientIdentity 'C:\AnyRemote\client.json'
+```
+
+将示例地址和文件路径换成本次部署值。默认使用硬件解码，使用软件路径联调时加 `-Software`。开发版本也可以设置 `ANYREMOTE_REMOTE_ADDRESS`、`ANYREMOTE_REMOTE_IDENTITY` 和可选的 `ANYREMOTE_REMOTE_SOFTWARE=1` 后运行 `pnpm desktop`。启动脚本只给子进程设置这些变量。
+
+- 用 Win+R 唤起入口，搜索窗口名或应用名，按 Enter 打开。再次选择同一项会聚焦已有映射。Host 同时提供一个活动视图，选择另一项会在同一连接上分离旧目标并附着新目标。
+- 标题和窗口增减随目录事件更新。只列出独立且可见或已最小化的窗口。选中已最小化的目标时，客户端先请求远端还原，取得可见客户区的实际尺寸后再配置映射。菜单和有 owner 的弹层随所属窗口呈现。Host 只授权一个 HWND 时可能没有应用名称，此时用该窗口的进程号作为名称。
+- 关闭映射窗口或在入口使用“关闭映射”会分离画面，远端应用继续运行。断线时清空旧窗口及映射，按 Enter 或点“重新连接”重新认证、获取目录。入口会显示连接失败原因。
+- 当前目录协议没有应用图标、未附着窗口的缩略图或任务栏进度。入口在这种情况下使用整栏列表和 Lucide 的 AppWindow 图标。实时画面在映射后呈现。
+- 映射随本地窗口的 DPI 和物理客户区变化。可调整的 Windows 远程显示器按客户端缩放，让支持逐显示器 DPI 的源应用原生重绘。保留源显示设置的部署按两端缩放换算客户区。等新画面呈现后才恢复输入。协议及验证条件见[客户端接入契约](../../docs/windows-client-integration.md#app-映射窗口的尺寸与手势)。
+- 标准系统标题栏由本地 Windows 绘制。点击远端自绘区域时，Host 查询目标窗口的原生命中结果，确认是标题栏或边角才进入本地系统拖动。标签和内容点击继续送入应用。
+- 中文输入使用本机输入法。源端需要为目标登录启用正式 TIP 并以 `--text-service` 启动 Host。候选框位置取自当前已呈现画面对应的远端插入符。安装条件与验证范围见 [Windows 远端文本](../../docs/remote-text.md)。
+
+## 示例模式验收
 
 启动后显示 800 × 508 逻辑像素的无标题栏搜索弹层，跟随系统浅／深主题；搜索栏空白、分组标签及品牌区域可拖动。当前为滚动验收暂提供 24 个示例窗口（6 个应用各 4 个窗口），左侧显示窗口名、应用名、映射状态，以及应用支持的进度。弹窗高度固定，标准宽度下左侧滚动区域为 398 像素高；“可用窗口”及数量随候选列表一起滚动，搜索栏、底栏与预览区保持固定。已映射状态不使用勾。右侧固定展示高亮窗口的缩略图，不接收点击或键盘焦点，不遮挡候选列表；真实容器宽度不足 700 像素时改为底部预览条。之前的网格和单列搜索样机保留在 `docs/design/`，不随当前实现改动。
 
@@ -56,6 +76,8 @@ Windows 客户端运行时接管不带额外 Ctrl／Alt／Shift 的 **Win+R**，
 | `src/ui/`                                      | 窗口列表、被动缩略图、映射视图和进度演示                        |
 | `src/ui/launcher.tsx` / `launcher.css`         | Carbon 搜索弹层、候选窗口及操作面板、键盘与输入法交互           |
 | `src-tauri/src/host.rs`                        | 权威状态、动作验证、窗口创建/复用/销毁、跨窗口权限              |
+| `src-tauri/src/remote.rs`                      | 连接配置、实时目录、会话身份和映射确认                          |
+| `../debug-client/src/embedded.rs`              | 原生映射线程、认证连接、视频和输入                              |
 | `src-tauri/src/launcher.rs`                    | 入口显示／隐藏、托盘退出、主题与原生窗口生命周期                |
 | `src-tauri/src/launcher_hotkey.rs`             | 独立消息线程中的 Win+R 接管、重复抑制与退出释放                 |
 | `src-tauri/src/shell.rs`                       | 原生 Shell 适配入口，在 UI 线程执行 Windows 操作                |
@@ -63,7 +85,7 @@ Windows 客户端运行时接管不带额外 Ctrl／Alt／Shift 的 **Win+R**，
 | `src-tauri/src/taskbar.rs`                     | Windows 缩略图媒体按钮、原生消息回调、进度及资源生命周期        |
 | `src-tauri/src/launcher_previews.rs`           | 入口任务栏目标预览、原生代理 HWND、点击映射及生命周期           |
 | `src-tauri/src/preview_bitmap.rs`              | 按 DWM 请求尺寸生成有界、透明度正确的图标占位位图               |
-| `public/app-icons/` / `src-tauri/src/icons.rs` | 真实应用 PNG 图标、缺图时的分类 SVG 与原生图标绑定              |
+| `public/app-icons/` / `src-tauri/src/icons.rs` | 真实应用 PNG、Lucide 缺图回退与原生图标绑定                     |
 | `public/demo-thumbnails/`                      | 真实应用窗口的静态截屏，不作为实时捕获实现                      |
 
 Rust 宿主维护单一权威状态，递增 revision 的事件同步各窗口；前端忽略迟到快照。动作使用已知标识，映射窗口只能操作自己的窗口和应用媒体会话。没有周期轮询、无界队列、模拟网络等待或自动推进的假进度。
@@ -92,10 +114,9 @@ Windows 机制参考：[AppUserModelID](https://learn.microsoft.com/en-us/window
 
 目标是同步或转发远端窗口的系统能力，不局限于在客户端里重画控件。各平台通过 Shell 适配消费同一语义，能力逐项接入，不承诺任意 Windows API 均可透明代理。
 
-- 接入后端的窗口发现、能力协商、状态增量与动作转发；替换演示数据和图标。
+- 根据远端发布的能力接入应用图标、未附着窗口缩略图与任务栏状态。
 - 通用缩略图工具栏命令、SMTC、覆盖图标及持久重新启动目标。目前媒体工具栏仅实现上述三个标准动作。Jump List 解析暂不在当前范围内，远端弹出层映射留待后续接入。
-- GPU 视频和原始输入由独立原生渲染模块承载；当前 WebView 占位不是已经完成的 D3D11 媒体路径。
-- APP/完整桌面切换、UAC 临时视图、输入/IME、音视频、拖放、WebAuthn 与配对认证。
+- APP／完整桌面切换、UAC 临时视图、音频、跨机文件拖放、WebAuthn 与产品配对。
 - 其他操作系统的原生 Shell 适配；目前只有 Windows 完成分组、媒体工具栏和进度接口。
 
 ## 检查
@@ -109,9 +130,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
-测试覆盖快照到达顺序、订阅失败/清理、动作目标校验、媒体回绕、映射流程、操作焦点与目标锁定、异步唤起保护、缩略图切换及失败恢复，以及真实隐藏 HWND 的分组属性和销毁清理。Windows CI 执行检查并构建 release EXE。真实后端和音视频没有验收；Shell 调用成功不等于已经验证所有任务栏设置、DPI 和 Explorer 恢复场景。
+测试覆盖快照到达顺序、订阅失败/清理、动作目标校验、媒体回绕、映射流程、操作焦点与目标锁定、异步唤起保护、缩略图切换及失败恢复，以及真实隐藏 HWND 的分组属性和销毁清理。Windows CI 执行检查并构建 release EXE。Shell 调用成功不等于已经验证所有任务栏设置、DPI 和 Explorer 恢复场景。
 
-本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/` 和 `artifacts/desktop-20261013/`，不作为运行依赖。原生示例图标直接编译包含 `public/app-icons/<application-id>.png`，替换后需重建客户端；前端分类 SVG 仅作为缺图回退，不再另生成一份原生 PNG。
+本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/` 和 `artifacts/desktop-20261013/`，不作为运行依赖。原生示例图标直接编译包含 `public/app-icons/<application-id>.png`，替换后需重建客户端；缺图时前端直接绘制 Lucide 分类图标，原生任务栏和映射窗口使用同一 AppWindow 字形的 PNG。
 
 2026-10-13 缩略图调整：移除当前实现的最近文件链路并采用双栏入口。29 项前端测试、15 项 Rust 测试、严格检查及 release 构建通过。浏览器实看浅／深色、800／650／320 宽度、竖图、空结果、慢图和失败占位；验证不抢焦点、操作目标锁定、Tab／Esc、媒体及关闭映射。12 组真实 release WebView2 检查覆盖六张图片加载、快照和 IPC 清理、映射复用、跨窗媒体／进度同步、权限拒绝及重新唤起；另实际查看桌面外框与预览。检查时发现并修正键盘切换后旧鼠标行残留 hover 底色的问题，候选高亮只由选择状态决定。证据在 `artifacts/desktop-20261013/preview-*` 与 `client-thumbnail-*`。以下为历史验收，当时的最近文件行为已由本次调整移除。
 

@@ -2,9 +2,27 @@ name: Desktop client
 
 on:
   push:
-    paths: ['apps/desktop/**', '.github/workflows/desktop.yml']
+    paths:
+      - 'apps/desktop/**'
+      - 'apps/debug-client/**'
+      - 'apps/windows-lab/**'
+      - 'crates/anyremote-session/**'
+      - 'crates/anyremote-input/**'
+      - 'crates/anyremote-text/**'
+      - 'crates/anyremote-windows-*/**'
+      - 'Cargo.toml'
+      - '.github/workflows/desktop.yml'
   pull_request:
-    paths: ['apps/desktop/**', '.github/workflows/desktop.yml']
+    paths:
+      - 'apps/desktop/**'
+      - 'apps/debug-client/**'
+      - 'apps/windows-lab/**'
+      - 'crates/anyremote-session/**'
+      - 'crates/anyremote-input/**'
+      - 'crates/anyremote-text/**'
+      - 'crates/anyremote-windows-*/**'
+      - 'Cargo.toml'
+      - '.github/workflows/desktop.yml'
 
 permissions:
   contents: read

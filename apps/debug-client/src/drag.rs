@@ -1,0 +1,148 @@
+//! A local capture may leave the video HWND. APP-view motion is still
+//! confined to the original authorized remote client and its visible pixels.
+use crate::input_gate::{hit_surface, in_view};
+use anyremote_input::Button;
+use anyremote_session::media::{VideoHeader, ViewMapping};
+
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    attachment: u64,
+    window: Option<u64>,
+    /// Half-open client rectangle in the presented canvas.
+    bounds: [i32; 4],
+    layout: u64,
+}
+
+impl Target {
+    fn from_frame(frame: &VideoHeader, window: Option<u64>) -> Option<Self> {
+        let (bounds, layout) = match (&frame.mapping, window) {
+            (ViewMapping::Window { surfaces, .. }, Some(id)) => {
+                let surface = surfaces.iter().find(|s| s.window_id == id && s.enabled)?;
+                let geometry = &surface.geometry;
+                let bounds = std::array::from_fn(|i| {
+                    let axis = i % 2;
+                    (i64::from(geometry.client[i]) - i64::from(geometry.capture_origin[axis]))
+                        .clamp(0, i64::from(frame.size[axis])) as i32
+                });
+                (bounds, geometry.layout_revision)
+            }
+            (ViewMapping::Desktop { revision, .. }, None) => (
+                [0, 0, frame.size[0] as i32, frame.size[1] as i32],
+                *revision,
+            ),
+            _ => return None,
+        };
+        (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(Self {
+            attachment: frame.attachment,
+            window,
+            bounds,
+            layout,
+        })
+    }
+
+    fn nearest(&self, frame: &VideoHeader, point: [i32; 2]) -> Option<[i32; 2]> {
+        if Self::from_frame(frame, self.window).as_ref() != Some(self) {
+            return None;
+        }
+        let p = [
+            point[0].clamp(self.bounds[0], self.bounds[2] - 1),
+            point[1].clamp(self.bounds[1], self.bounds[3] - 1),
+        ];
+        let surface = hit_surface(p, frame.size, frame.mapping.surfaces()).map(|s| s.window_id);
+        (surface == self.window && in_view(p, frame.size, &frame.mapping)).then_some(p)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Drag {
+    target: Option<Target>,
+    last: [i32; 2],
+    buttons: Vec<Button>,
+}
+
+impl Drag {
+    pub fn down(&mut self, frame: &VideoHeader, point: [i32; 2], button: Button) -> bool {
+        if !in_view(point, frame.size, &frame.mapping) {
+            return false;
+        }
+        let window = hit_surface(point, frame.size, frame.mapping.surfaces()).map(|s| s.window_id);
+        let Some(target) = Target::from_frame(frame, window) else {
+            return false;
+        };
+        if self.target.as_ref().is_some_and(|old| old != &target) {
+            return false;
+        }
+        self.target = Some(target);
+        self.last = point;
+        if !self.buttons.contains(&button) {
+            self.buttons.push(button);
+        }
+        true
+    }
+
+    /// Signed outside motion saturates at the original target's client edge.
+    /// A popup covering that edge freezes motion until a legal pixel returns.
+    pub fn motion(&mut self, frame: &VideoHeader, point: [i32; 2]) -> Option<[i32; 2]> {
+        let p = self.target.as_ref()?.nearest(frame, point)?;
+        if p == self.last {
+            return None;
+        }
+        self.last = p;
+        Some(p)
+    }
+    pub fn owns(&self, button: Button) -> bool {
+        self.buttons.contains(&button)
+    }
+    pub fn held(&self) -> bool {
+        self.target.is_some()
+    }
+    /// The host releases the button in place. Keep the actual last legal
+    /// coordinate on the wire and never invent a move on a stale route.
+    pub fn up(&mut self, button: Button) -> Option<[i32; 2]> {
+        if !self.buttons.contains(&button) {
+            return None;
+        }
+        self.buttons.retain(|b| *b != button);
+        if self.buttons.is_empty() {
+            self.target = None;
+        }
+        Some(self.last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{header, surfaces};
+
+    #[test]
+    fn held_motion_reaches_the_last_legal_pixel_and_up_releases_there() {
+        let frame = header(1, 1);
+        let mut drag = Drag::default();
+        assert!(drag.down(&frame, [20, 30], Button::Left));
+        assert_eq!(drag.motion(&frame, [600, -200]), Some([99, 0]));
+        assert_eq!(drag.motion(&frame, [800, -300]), None);
+        assert_eq!(drag.up(Button::Left), Some([99, 0]));
+        assert!(!drag.held());
+        assert_eq!(drag.motion(&frame, [800, 90]), None);
+        assert_eq!(drag.up(Button::Left), None);
+    }
+    #[test]
+    fn occlusion_or_replacement_cannot_redirect_captured_motion() {
+        let mut frame = header(1, 1);
+        let mut drag = Drag::default();
+        assert!(drag.down(&frame, [20, 20], Button::Left));
+        assert!(drag.down(&frame, [20, 20], Button::Right));
+        let mut cover = surfaces(&mut frame)[0].clone();
+        cover.window_id += 1;
+        cover.geometry.window = [70, 0, 100, 100];
+        surfaces(&mut frame).insert(0, cover);
+        assert_eq!(drag.motion(&frame, [180, 50]), None);
+        assert_eq!(drag.motion(&frame, [66, 50]), Some([66, 50]));
+        assert_eq!(drag.up(Button::Right), Some([66, 50]));
+        assert!(drag.owns(Button::Left));
+        frame.attachment += 1;
+        assert_eq!(drag.motion(&frame, [-2, 59]), None);
+        assert_eq!(drag.up(Button::Left), Some([66, 50]));
+    }
+}

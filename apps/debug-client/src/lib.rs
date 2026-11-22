@@ -7,19 +7,38 @@ mod attachment_switch;
 
 #[cfg(windows)]
 mod client;
+#[cfg(windows)]
+mod decode_worker;
+#[cfg(any(windows, test))]
+mod drag;
 #[cfg(any(windows, test))]
 mod frame_queue;
 #[cfg(any(windows, test))]
+mod hit_test;
+#[cfg(any(windows, test))]
+mod ime;
+#[cfg(any(windows, test))]
 mod input_gate;
+#[cfg(windows)]
+mod native_ime;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
 mod presenter;
 #[cfg(windows)]
 mod viewer;
+#[cfg(any(windows, test))]
+mod viewport;
+#[cfg(any(windows, test))]
+mod viewport_state;
 
 #[cfg(windows)]
 pub use client::run;
+
+#[cfg(windows)]
+mod embedded;
+#[cfg(windows)]
+pub use embedded::{EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent};
 
 #[cfg(any(windows, test))]
 mod core;

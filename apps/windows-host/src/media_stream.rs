@@ -237,6 +237,14 @@ impl MediaStream {
         }
         Ok(())
     }
+    pub fn invalidate_pixels(&mut self) {
+        // Reopen WGC after a viewport transition. A new encoder keyframe alone
+        // can contain the old, cached root or popup at exactly the same size.
+        // Keep the encoder and its outstanding credit/sequence progression.
+        self.surfaces.clear();
+        self.delivery.request_keyframe();
+    }
+
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
     }

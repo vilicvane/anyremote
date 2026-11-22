@@ -97,10 +97,18 @@ impl Runtime {
                 broker_notice,
             ));
         }
+        let resize_completed = self.viewport.restoring() && self.viewport.resize_completed();
         let recovery = self.cleanup_recovery.as_mut().expect("cleanup scheduled");
-        if !recovery.due(now, observed, text_complete, broker_notice, requested) {
+        if !recovery.due(
+            now,
+            observed,
+            text_complete,
+            broker_notice,
+            requested || resize_completed,
+        ) {
             return recovery.result.clone();
         }
+        let retiring_viewport = self.viewport.restoring();
         let live = self
             .active
             .as_mut()
@@ -118,14 +126,22 @@ impl Runtime {
             .unwrap_or(CleanupResult::Complete);
         let cleanup = match live {
             Some(active) => active.release(&mut self.state, text),
-            None => recover_lease(&mut self.state, attachment, text, || {
-                InputController::recover_pending()?;
-                ensure!(
-                    matches!(broker_cleanup, CleanupResult::Complete),
-                    "{broker_cleanup:?}"
-                );
-                Ok(())
-            }),
+            None => {
+                let native = (|| -> Result<()> {
+                    InputController::recover_pending()?;
+                    ensure!(
+                        matches!(broker_cleanup, CleanupResult::Complete),
+                        "{broker_cleanup:?}"
+                    );
+                    Ok(())
+                })();
+                let cleanup = if native.is_ok() && text_complete && retiring_viewport {
+                    self.restore_viewport()
+                } else {
+                    text
+                };
+                recover_lease(&mut self.state, attachment, cleanup, || native)
+            }
         };
         if matches!(cleanup, CleanupResult::Complete) {
             self.cleanup_recovery = None;
@@ -153,7 +169,7 @@ impl Runtime {
             self.text.revoke(owner.id);
         }
         let deadline = Instant::now()
-            + if text.is_some() {
+            + if text.is_some() || self.viewport.restoring() {
                 Duration::from_secs(8)
             } else if self.input_broker.is_some() {
                 Duration::from_secs(5)
@@ -170,9 +186,28 @@ impl Runtime {
         loop {
             self.poll_broker();
             self.poll_text();
+            let wts_changed = self.viewport.restoring()
+                && self.authority.observation_event().is_some_and(|event| {
+                    // SAFETY: Authority retains this observer through the wait.
+                    (unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 0) })
+                        == windows::Win32::Foundation::WAIT_OBJECT_0
+                });
+            if wts_changed {
+                // A real console takeover ends this display's epoch. Consume
+                // the WTS change even after the network actor has retired.
+                self.authority.poll()?;
+            }
             // Even an expired fallback budget gets one final native observation.
             // Further attempts remain event/deadline driven and do not restart it.
-            let cleanup = self.poll_terminal_cleanup(std::mem::take(&mut first));
+            let display_changed = self.viewport.restoring() && self.displays.take_changed();
+            let cleanup = self.poll_terminal_cleanup(
+                std::mem::take(&mut first)
+                    || wts_changed
+                    || display_changed
+                    || (self.viewport.restoring()
+                        && Instant::now() >= deadline
+                        && !budget_reported),
+            );
             self.confirm_session_cleanup_with(cleanup.clone())?;
             let complete = matches!(cleanup, CleanupResult::Complete);
             if stop.is_none() && complete {
@@ -217,6 +252,9 @@ impl Runtime {
             // Revoke and S death may remain signaled forever. The retired actor
             // needs only Stop; adding those handles would cause an unbounded spin.
             events.extend(stop);
+            if self.viewport.restoring() {
+                events.extend(self.authority.observation_event());
+            }
             events.extend(
                 self.input_broker
                     .as_ref()

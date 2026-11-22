@@ -15,7 +15,9 @@ import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
 
 async function setup(mappedWindows: string[] = []) {
-  const gateway = new BrowserGateway();
+  const gateway = Object.assign(new BrowserGateway(), {
+    reconnectRemote: vi.fn(async () => {}),
+  });
   for (const windowId of mappedWindows) await gateway.openWindow(windowId);
   const initial = await gateway.snapshot();
   const dismiss = vi.fn(async () => {});
@@ -73,6 +75,102 @@ function query() {
 function preview() {
   return screen.getByRole('region', { name: '窗口预览' });
 }
+
+const remoteDirectory: DirectorySnapshot = {
+  revision: 1,
+  mode: 'remote',
+  backends: [
+    {
+      id: 'remote-1',
+      name: 'Windows Remote',
+      hostname: '127.0.0.1',
+      description: '',
+      status: 'online',
+      latencyMs: null,
+    },
+  ],
+  applications: [
+    {
+      id: 'app-1-2',
+      backendId: 'remote-1',
+      name: 'Windows 进程 42',
+      kind: 'generic',
+      iconUrl: null,
+      capabilities: { media: false, progress: false },
+    },
+  ],
+  windows: [
+    {
+      id: 'w-1-3-4',
+      applicationId: 'app-1-2',
+      title: '会议记录',
+      subtitle: '',
+      thumbnail: null,
+      progress: null,
+    },
+  ],
+  mappings: [{ windowId: 'w-1-3-4' }],
+  mediaSessions: [],
+};
+
+describe('Windows Remote launcher', () => {
+  it('uses the full list width without thumbnails and restores it after window actions', async () => {
+    const { user, replace } = await setup();
+    replace(remoteDirectory);
+    const option = screen.getByRole('option', { name: /会议记录.*已映射/ });
+    const content = option.closest('[data-list-only]');
+    expect(content).toHaveAttribute('data-list-only', 'true');
+    expect(screen.queryByRole('region', { name: '窗口预览' })).toBeNull();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    await user.keyboard('{Control>}k{/Control}');
+    const panel = screen.getByRole('dialog', { name: '窗口操作' });
+    expect(
+      within(panel).getByRole('button', { name: '关闭映射' }),
+    ).toHaveFocus();
+    await user.click(within(panel).getByRole('button', { name: '返回列表' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(content).toHaveAttribute('data-list-only', 'true');
+    expect(option).toHaveAttribute('aria-selected', 'true');
+    expect(query()).toHaveFocus();
+
+    replace({
+      ...remoteDirectory,
+      windows: remoteDirectory.windows.map((window) => ({
+        ...window,
+        thumbnail: { url: '/remote/thumbnail.png', width: 800, height: 600 },
+      })),
+    });
+    expect(content).toHaveAttribute('data-list-only', 'false');
+    expect(within(preview()).getByAltText('会议记录的缩略图')).toHaveAttribute(
+      'src',
+      '/remote/thumbnail.png',
+    );
+    expect(screen.queryByText('示例')).toBeNull();
+  });
+
+  it('reconnects the offline backend from the focused search field', async () => {
+    const { user, gateway, replace, dismiss } = await setup();
+    replace({
+      ...remoteDirectory,
+      backends: remoteDirectory.backends.map((backend) => ({
+        ...backend,
+        status: 'offline',
+        description: '与远端的连接已断开。',
+      })),
+      applications: [],
+      windows: [],
+      mappings: [],
+    });
+    expect(
+      within(screen.getByRole('listbox')).getByRole('status'),
+    ).toHaveTextContent('与远端的连接已断开。');
+    expect(screen.getByRole('button', { name: /重新连接/ })).toBeEnabled();
+    expect(query()).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(gateway.reconnectRemote).toHaveBeenCalledOnce();
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+});
 
 describe('Carbon launcher', () => {
   it('keeps previews passive while arrows select windows and Enter opens them', async () => {

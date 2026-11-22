@@ -82,6 +82,7 @@ impl Journal {
             controller_pid: self.controller_pid,
             controller_created_100ns: self.controller_created_100ns,
             input_backend: self.input_backend.clone(),
+            remote_display: None,
         }
         .validate()
         .map_err(anyhow::Error::msg)?;
