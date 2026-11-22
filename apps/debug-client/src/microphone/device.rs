@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+const MAX_IN_FLIGHT: usize = 4;
+
 pub(super) enum Status {
     Opening,
     Ready,
@@ -64,17 +66,35 @@ impl Uplink {
     pub(crate) async fn send(mut self, sender: AudioSender) {
         *self.permission.bound.lock().unwrap() = true;
         self.permission.changed.notify_all();
+        // One acknowledgement can take longer than a capture period. Bound
+        // in-flight packets to the link's independent PCM stream credit.
+        let mut writes = tokio::task::JoinSet::new();
         while *self.live.borrow() {
-            let packet =
-                tokio::select! {biased; _=self.live.changed()=>break, p=self.packets.recv()=>p};
-            let Some((deadline, frame)) = packet else {
-                break;
-            };
-            if deadline <= Instant::now() {
-                continue;
+            tokio::select! {
+                biased;
+                _ = self.live.changed() => break,
+                _ = writes.join_next(), if !writes.is_empty() => {}
+                packet = self.packets.recv(), if writes.len() < MAX_IN_FLIGHT => {
+                    let Some((deadline, frame)) = packet else { break };
+                    if deadline <= Instant::now() {
+                        continue;
+                    }
+                    let sender = sender.clone();
+                    let mut permission = self.live.clone();
+                    writes.spawn(async move {
+                        if !*permission.borrow() {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = permission.changed() => {}
+                            _ = sender.send(&frame, deadline) => {}
+                        }
+                    });
+                }
             }
-            tokio::select! {biased; _=self.live.changed()=>break, _=sender.send(&frame,deadline)=>{} }
         }
+        writes.shutdown().await;
     }
 }
 impl Device {
