@@ -12,7 +12,8 @@ interface Request {
 export class VisibleWindowAssets {
   private requests = new Map<string, Request>();
   private readonly listeners = new Set<() => void>();
-  private active = 0;
+  private thumbnailActive = false;
+  private metadataReads = 0;
   private version = 0;
   private selected: string | undefined;
   private visible: readonly string[] = [];
@@ -80,16 +81,22 @@ export class VisibleWindowAssets {
   private pump() {
     if (!this.source) return;
     for (const [key, request] of this.requests) {
-      if (this.active >= 3) break;
       if (request.state !== 'queued') continue;
+      // Windows captures one catalog thumbnail at a time. Leave subsequent
+      // highlights here until that slot is free so arrowing past a window
+      // never queues its obsolete capture ahead of the final selection.
+      const thumbnail = request.kind === 'Thumbnail';
+      if (thumbnail ? this.thumbnailActive : this.metadataReads >= 2) continue;
+      if (thumbnail) this.thumbnailActive = true;
+      else ++this.metadataReads;
       request.state = 'reading';
-      ++this.active;
       // A result queued before a selection change or invalidation cannot replace its successor.
       void this.source
         .read(request.id, request.kind)
         .catch((): Artwork => ({ kind: 'unavailable' }))
         .then((value) => {
-          --this.active;
+          if (thumbnail) this.thumbnailActive = false;
+          else --this.metadataReads;
           if (this.requests.get(key) === request) {
             if (request.state === 'invalidated') {
               request.state = 'queued';

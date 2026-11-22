@@ -81,3 +81,33 @@ it('keeps visible progress steady and coalesces changes during a read', async ()
   store.show([]);
   expect(read()).toBeUndefined();
 });
+
+it('skips intermediate keyboard selections during a capture and leaves room for row metadata', async () => {
+  const pending: {
+    id: string;
+    kind: AssetKind;
+    finish: (asset: Artwork) => void;
+  }[] = [];
+  const store = new VisibleWindowAssets({
+    subscribe: async () => () => {},
+    read: (id, kind) =>
+      new Promise((finish) => pending.push({ id, kind, finish })),
+  });
+  store.show(['one', 'two', 'three']);
+  store.highlight('one');
+  store.highlight('two');
+  store.highlight('three');
+  const thumbnails = () => pending.filter((r) => r.kind === 'Thumbnail');
+  expect(pending).toHaveLength(3);
+  expect(thumbnails().map((r) => r.id)).toEqual(['one']);
+  for (const r of pending.filter((r) => r.kind !== 'Thumbnail'))
+    r.finish({ kind: 'unavailable' });
+  await vi.waitFor(() => expect(pending).toHaveLength(5));
+  expect(thumbnails().map((r) => r.id)).toEqual(['one']);
+  thumbnails()[0]!.finish({ kind: 'unavailable' });
+  await vi.waitFor(() =>
+    expect(thumbnails().map((r) => r.id)).toEqual(['one', 'three']),
+  );
+  expect(store.get('one', 'Thumbnail')).toBeUndefined();
+  expect(store.get('two', 'Thumbnail')).toBeUndefined();
+});
