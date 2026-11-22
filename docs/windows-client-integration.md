@@ -110,6 +110,8 @@ Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制�
 
 用户操作当前选中的映射时，客户端可发送 `SetWindowMode { attachment, generation, action }`，同一个映射的 `generation` 从正整数开始，逐次递增。`Restore` 遵循 Windows 记住的还原状态，例如最大化后再最小化的窗口可以回到最大化。`ShowNormal` 明确要求回到普通窗口。Host 在原生操作返回并复核源窗口状态后发送 `WindowModeResult`，携带原请求、映射、代次和实测状态。最小化可以在没有新画面时完成。窗口重新可见后，客户端按下文的尺寸流程等待新画面，再接收用户输入。
 
+UI2 的 Carbon `516daca` 与 VIEW2 的 Host `4729393` 已对同一窗口实测双向状态变化。点击本地标题栏最大化、最小化，再执行 Windows 的系统还原命令，两端均回到最大化。再点击还原，两端各自回到原先的普通窗口位置。源端主动最大化时，本机的其他前台应用保留焦点，再次选择该映射才显示最大化。两段后台观察分别持续 13.7 秒和 32.1 秒，本机映射获得前台的 WinEvent 计数均为零。两次恢复后点击画面首行，源窗口分别收到一对按下和松开。记录见 `artifacts/desktop-mode-20261122/show-mode-c774-uia2.json`。
+
 `WindowInfo.frame` 是 v4 的可选字段。无法判断外框或使用旧 Host 时字段可以缺省，客户端应将其视为未知。对可辨识的独立窗口，`system_caption` 表示源窗口使用系统标题栏，`can_minimize`、`can_maximize` 和 `can_resize` 分别报告原生样式是否提供相应能力。自绘标题栏可能保留 `WS_CAPTION` 样式，Host 会同时测量实际客户区。已打开的映射也需处理 `WindowChanged`，例如源 APP 可以在尺寸不变时去掉最大化按钮。Windows 支持用 `SWP_FRAMECHANGED` 应用这样的样式修改。[Windows 外框变更](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos)
 
 在 VIEW2 与 UI2 的双机验收中，同一映射经历标准标题栏、自绘可调窗口、自绘固定窗口再回到标准标题栏。每一步的源客户区、本地客户区和视频区域实测一致。四次点击画面的最上方都在源窗口的第 0 行各产生一次按下和抬起，后台窗口保留原前台。客户端为 `53894c3`，记录在本机 `artifacts/desktop-mode-20261122/dynamic-frame-53894c3-pass.json`。
@@ -126,7 +128,7 @@ v4 按每次命中协商此行为。独立、已激活的根窗口直接返回 `
 
 等到新画面已经呈现、attachment 和根窗口均匹配且 `mapping_id >= min_mapping_id`，才恢复远端输入及候选框定位。只变 DPI、物理客户区不变时也要经过这一步。调试客户端可以在同一 attachment 上依次发送 `{"id":20,"cmd":"viewport","size":[800,500],"dpi":144}` 等请求，验证不同密度。源端 PMv2 窗口的真实 DPI 通知、字体和捕获像素可独立核验。[预研验收方法](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)
 
-`WindowHitTest` 的请求和回复都携带 attachment、mapping_id、window_id 与图像像素坐标。仅附着的独立根窗口可以回答。Host 在窗口线程之外执行有超时的原生命中查询，答复前重验授权和画面绑定。只有同一次真实左键按下仍有效时，客户端才可将 Caption 或已确认的边角交给本机系统移动／缩放。客户区标签、按钮等继续走远端输入。同一窗口内部自行调用 `SetWindowPos` 或从 HTCLIENT 事后进入系统移动，目前沿原始输入处理。
+`WindowHitTest` 的请求和回复都携带 attachment、mapping_id、window_id 与图像像素坐标。仅附着的独立根窗口可以回答。Host 在窗口线程之外执行有超时的原生命中查询，答复前重验授权和画面绑定。只有同一次真实左键按下仍有效时，客户端才可将 Caption 或已确认的边角交给本机系统移动／缩放。客户区标签、按钮等继续走远端输入。源 APP 从 HTCLIENT 进入系统移动后，已协商根窗口拖动的客户端可以按上文规则跟随。单独调用 `SetWindowPos` 不足以启动跟随。
 
 ## 独立 APP 窗口
 
