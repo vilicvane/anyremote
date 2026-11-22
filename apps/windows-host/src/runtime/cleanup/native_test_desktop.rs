@@ -71,11 +71,15 @@ impl Drop for TestDesktop {
 
 pub(in crate::runtime) fn isolated(exact: &str) -> bool {
     const CHILD: &str = "ANYREMOTE_NATIVE_DESKTOP_TEST_CHILD";
+    // module_path! includes the binary crate; libtest's --exact names omit it.
+    let exact = exact
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap_or(exact);
     if std::env::var(CHILD).as_deref() == Ok(exact) {
         return false;
     }
     let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
-        .args(["--exact", exact, "--nocapture"])
+        .args(["--exact", exact, "--include-ignored", "--nocapture"])
         .env(CHILD, exact)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -91,10 +95,11 @@ pub(in crate::runtime) fn isolated(exact: &str) -> bool {
         panic!("isolated catalog actor test did not finish: {exact}");
     }
     let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
+        output.status.success() && stdout.contains("1 passed;"),
         "{exact}:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
+        stdout,
         String::from_utf8_lossy(&output.stderr)
     );
     true
