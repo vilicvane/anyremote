@@ -10,6 +10,7 @@ pub(crate) struct DisplayGrant {
     pub(super) connect_time_100ns: i64,
 }
 
+#[derive(Clone)]
 pub(super) struct PlacementGrant {
     pub(super) session: SessionIdentity,
     pub(super) connect_time_100ns: i64,

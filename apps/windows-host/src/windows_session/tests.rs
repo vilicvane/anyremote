@@ -7,6 +7,7 @@ fn granted() -> Authority {
     Authority {
         observer: None,
         control: None,
+        mode_epoch: Arc::new(()),
         status: WindowsSessionInfo {
             windows_session_id: 2,
             session_identity: "a".repeat(64),
@@ -64,7 +65,7 @@ pub(crate) fn coordinated() -> (Authority, TestControl) {
         }
     };
     let mut authority = granted();
-    authority.control = Some(Control {
+    authority.control = Some(Arc::new(Control {
         // SAFETY: retain read/wait access to the current test process.
         owner: Handle(unsafe {
             OpenProcess(
@@ -80,7 +81,7 @@ pub(crate) fn coordinated() -> (Authority, TestControl) {
         ready: event(),
         cleaned: duplicate(&control.cleaned, EVENT_MODIFY_STATE.0),
         input_activity: event(),
-    });
+    }));
     (authority, control)
 }
 
@@ -184,7 +185,7 @@ fn failed_claim_does_not_consume_the_actual_grant() {
 }
 fn with_activity(input_activity: Handle) -> Authority {
     let mut authority = granted();
-    authority.control = Some(Control {
+    authority.control = Some(Arc::new(Control {
         owner: event(),
         revoke: event(),
         stop: event(),
@@ -192,7 +193,7 @@ fn with_activity(input_activity: Handle) -> Authority {
         ready: event(),
         cleaned: event(),
         input_activity,
-    });
+    }));
     authority
 }
 

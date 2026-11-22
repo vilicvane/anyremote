@@ -135,6 +135,13 @@ impl Member {
             visible: self.snapshot.visible,
             enabled: self.snapshot.enabled,
             minimized: self.snapshot.minimized,
+            mode: (self.role == WindowRole::Independent).then_some(if self.snapshot.minimized {
+                anyremote_session::WindowMode::Minimized
+            } else if self.snapshot.maximized {
+                anyremote_session::WindowMode::Maximized
+            } else {
+                anyremote_session::WindowMode::Normal
+            }),
             foreground: self.snapshot.foreground,
         })
     }

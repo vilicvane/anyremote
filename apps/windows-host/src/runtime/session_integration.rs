@@ -78,7 +78,7 @@ impl Runtime {
                     connection,
                     ServerEvent::Error {
                         request_id: request.id,
-                        attachment: None,
+                        attachment: window_mode::attachment(&request.command),
                         error: Self::failure(
                             ErrorCode::SessionUnavailable,
                             "Windows session authority was revoked; a new local grant is required",

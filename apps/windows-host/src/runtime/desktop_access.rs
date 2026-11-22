@@ -29,6 +29,7 @@ impl Runtime {
             return Ok(());
         };
         self.desktop_ready_revision = None;
+        self.authority.invalidate_mode_permits();
         self.broadcast(ServerEvent::InputDesktopChanged {
             revision: snapshot.revision,
             state: snapshot.state,
@@ -116,7 +117,7 @@ impl Runtime {
             connection,
             ServerEvent::Error {
                 request_id: request.id,
-                attachment: None,
+                attachment: window_mode::attachment(&request.command),
                 error: Self::failure(
                     ErrorCode::SessionUnavailable,
                     "the ordinary Windows input desktop is unavailable",

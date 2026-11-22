@@ -325,7 +325,7 @@ fn classify(station: &str, actor: &str, input: &str) -> State {
     }
 }
 
-fn observe_native(expected_session: u32) -> Result<State> {
+pub(crate) fn observe_native(expected_session: u32) -> Result<State> {
     ensure!(
         process_session()? == expected_session,
         "desktop observer session changed"

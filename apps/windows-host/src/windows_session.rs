@@ -8,7 +8,7 @@ use anyremote_windows_session::{
     ConnectionState, LockState, Session, SessionIdentity, SessionObserver,
 };
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -27,8 +27,10 @@ use control_model::{AgentConfig, AgentSignal};
 mod startup;
 pub(crate) use startup::StartupControl;
 mod display;
+mod mode;
 use display::PlacementGrant;
 pub(crate) use display::{DisplayEpochEnded, DisplayGrant};
+pub(crate) use mode::ModePermit;
 
 struct Handle(HANDLE);
 // SAFETY: Only process/event handles are wrapped here. Windows synchronizes
@@ -139,7 +141,8 @@ fn load_config(path: &Path, identity: &SessionIdentity) -> Result<AgentConfig> {
 
 pub(crate) struct Authority {
     observer: Option<SessionObserver>,
-    control: Option<Control>,
+    control: Option<Arc<Control>>,
+    mode_epoch: Arc<()>,
     status: WindowsSessionInfo,
     console: bool,
     cleaned: bool,
@@ -216,7 +219,8 @@ impl Authority {
                 })
             }),
             observer: Some(observer),
-            control: config.as_ref().map(Control::new).transpose()?,
+            control: config.as_ref().map(Control::new).transpose()?.map(Arc::new),
+            mode_epoch: Arc::new(()),
             status,
             console: snapshot.is_console(),
             cleaned: false,
@@ -281,6 +285,7 @@ impl Authority {
         self.observer.as_ref().map(SessionObserver::event)
     }
     fn revise(&mut self) -> Result<()> {
+        self.invalidate_mode_permits();
         self.status.revision = self
             .status
             .revision
@@ -341,6 +346,7 @@ impl Authority {
                                 .is_ok_and(|same| !same))
                     {
                         grant.retired = true;
+                        self.mode_epoch = Arc::new(());
                     }
                     self.console = change.snapshot.is_console();
                     if change.causes.local_takeover {

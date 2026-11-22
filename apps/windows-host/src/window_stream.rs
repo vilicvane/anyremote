@@ -125,6 +125,12 @@ impl WindowStream {
         self.next_mapping - 1
     }
 
+    /// A mode or viewport barrier retires keyboard admission along with the old
+    /// pointer mappings. The client also waits until it presents the new frame.
+    pub fn capture_ready(&self) -> bool {
+        self.scene.capture_epoch == 0 || !self.mappings.is_empty()
+    }
+
     /// Called after the source has settled on its actual DPI and client size.
     /// Earlier geometry, encodes and cached capture pixels all retire together.
     /// Only frames from fresh capture sessions can receive the returned ID or higher.

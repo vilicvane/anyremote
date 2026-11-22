@@ -3,6 +3,9 @@
 use super::*;
 use windows::{Win32::Foundation::HWND, core::w};
 
+#[path = "window_mode_tests.rs"]
+mod window_mode_tests;
+
 struct OwnedWindow(HWND);
 
 impl OwnedWindow {
@@ -268,7 +271,7 @@ fn require_native_lab() {
     }
     let name = String::from_utf16(&name[..length as usize]).unwrap();
     assert!(
-        ["ANYREMOTE-LAB", "ANYREMOTE-A9457"]
+        ["ANYREMOTE-LAB", "ANYREMOTE-A9457", "ANYREMOTE-ID4"]
             .iter()
             .any(|expected| name.eq_ignore_ascii_case(expected)),
         "visible viewport oracle requires the dedicated lab VM"

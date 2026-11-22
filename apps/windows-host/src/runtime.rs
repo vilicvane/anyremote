@@ -44,13 +44,14 @@ mod catalog_assets;
 mod cleanup;
 mod desktop_access;
 mod desktop_integration;
-mod desktop_state;
+pub(crate) mod desktop_state;
 mod exchange;
 mod high_input;
 mod hit_test;
 mod media_routes;
 mod microphone;
 mod parallel_views;
+mod window_mode;
 pub(crate) use exchange::Permit as ExchangePermit;
 #[cfg(test)]
 mod recovery_tests;
@@ -490,6 +491,7 @@ pub(crate) fn run(
             runtime.advance_microphone();
             runtime.confirm_input_desktop();
             runtime.announce_asset_changes();
+            runtime.advance_window_mode();
             runtime.advance_viewport();
             runtime.video();
             for connection in std::mem::take(&mut runtime.failed_clients) {
@@ -680,6 +682,7 @@ impl Runtime {
                             version: anyremote_session::PROTOCOL_VERSION,
                             session_id: self.state.session_id(),
                             connection_id: connection,
+                            window_mode_control: self.authority.allowed(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -716,7 +719,7 @@ impl Runtime {
                         connection,
                         ServerEvent::Error {
                             request_id: request.id,
-                            attachment: None,
+                            attachment: window_mode::attachment(&request.command),
                             error: Self::failure(control_error_code(&error), error),
                         },
                     );
@@ -881,6 +884,10 @@ impl Runtime {
                 self.lease_changed();
             }
             Command::Activate { attachment } => {
+                ensure!(
+                    self.viewport.mode_request.is_none(),
+                    "window mode change in progress"
+                );
                 self.require_selected(connection, attachment)?;
                 let active = self
                     .active
@@ -947,6 +954,13 @@ impl Runtime {
                         size,
                     },
                 );
+            }
+            Command::SetWindowMode {
+                attachment,
+                generation,
+                action,
+            } => {
+                self.begin_window_mode(connection, request.id, attachment, generation, action)?;
             }
             Command::SetWindowViewport {
                 attachment,
@@ -1218,6 +1232,14 @@ impl Runtime {
                     );
                 } else {
                     self.require_observed()?;
+                    if let Some(active) = &self.active
+                        && let ViewResources::Window(view) = &active.view
+                    {
+                        ensure!(
+                            view.stream.capture_ready(),
+                            "waiting for the resized window's first frame"
+                        );
+                    }
                 }
             }
             self.state.attachment(connection, request.attachment)?;
