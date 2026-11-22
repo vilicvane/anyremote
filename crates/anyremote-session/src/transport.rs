@@ -28,7 +28,9 @@ pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(2u32.into())
+        // Control and input remain open. One disposable lower-priority
+        // bidirectional stream per explicit clipboard/file operation.
+        .max_concurrent_bidi_streams(3u32.into())
         .max_concurrent_uni_streams(2u32.into())
         .send_window(16 * 1024 * 1024)
         .stream_receive_window((8u32 * 1024 * 1024).into())

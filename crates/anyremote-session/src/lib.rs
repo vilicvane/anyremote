@@ -1,6 +1,7 @@
 //! Internal session protocol, ownership state and authenticated QUIC channels.
 #![forbid(unsafe_code)]
 
+pub mod exchange;
 pub mod media;
 pub mod protocol;
 pub mod state;
