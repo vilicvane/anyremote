@@ -73,6 +73,8 @@ host 按启动授权动态发现窗口，客户端不能传任意 HWND。`-Windo
 
 桌面 reset-only 批次只要求原活动桌面和显示身份有效，不要求前台 APP 有焦点，因此可随后用真实点击建立焦点。桌面菜单/下拉框保持捕获时，输入仍核验原桌面、强窗口身份、捕获 owner 和外来持键冲突，不因 owner 隐藏或最小化就拒绝已授权的捕获路由；前台原生菜单模式下另核验菜单 owner 关系。已归本控制器所有的键 UP 在桌面模式仅要求原活动桌面可释放，菜单在 DOWN 后结束不会把其 UP 变成新的焦点授权。APP 控制器保留原目标检查。
 
+同一条连接的多窗口验证使用 `open-view`、`select-view` 和 `close-view`。从 `Welcome.connection_id` 读取 `connection`。用 `{"id":20,"cmd":"open-view","connection":1,"window_id":42}` 保留一个 APP，从 `Attached.attachment.id` 读取其 `attachment`。继续打开另一个 APP 后，用 `{"id":22,"cmd":"select-view","connection":1,"attachment":2}` 选择要观察的画面；用 `close-view` 和同样的两个身份字段分离指定窗口。调试窗口呈现选中的一路，Carbon 客户端可同时呈现各路。
+
 在同一个 APP attachment 上可用 `{"id":25,"cmd":"viewport","size":[800,500],"dpi":144}` 复测产品发出的请求。保持客户区尺寸相同，依次使用 96、144、192、96 DPI，每次等待 `viewport_presented` 后再发下一条。核对 `viewport_applied` 中的实测源客户区、`window_dpi`、`monitor_dpi` 和 `mode`。源显示器采用请求的 DPI 时返回 `Adapted`，采用相邻档位时返回 `Adjusted`，保留原缩放时返回 `Preserved`。源 APP 的 DPI 感知模式决定其窗口报告值。当前 attachment 的实际呈现达到 `min_mapping_id` 后才开放新布局输入；等待状态可见 `state.viewport_pending`。[APP 映射窗口协议](windows-client-integration.md#app-映射窗口的尺寸与手势)
 
 画面子窗口转发原始 WM_KEY/WM_SYSKEY 信息、鼠标按钮、移动与滚轮；显示客户区坐标按像素中心映射到实际捕获图像。每帧和 `Mapping` 使用类型化 `mapping`：`Window` 包含 `window_id`、`geometry` 和按前到后排列的 `surfaces`；`Desktop` 包含 `display_id`、拓扑 `revision`、物理 `bounds` 和 DPI。窗口映射用于选择实际输入目标，阻止点击穿过禁用 owner 或遮挡层；桌面映射使用显示器的物理屏幕坐标，允许标题栏等非客户区交互及普通权限 APP 间切换。`Attached` 的 `attachment.target` 与 `view` 同样使用 `Window` / `Desktop` 变体。JSON 编辑器、日志及本地控件的键盘事件留在本地，画面内的 Tab 仍按原始按键转发。独立调试窗口的本地显示尺寸由交换链处理。产品映射窗口打开、调整大小或跨到另一缩放比例的显示器时，会另外向源端发送客户区物理尺寸与 DPI。纯协议输入也可通过以下命令发送；`point` 是当前显示图像中的物理像素，并非客户区或屏幕坐标。

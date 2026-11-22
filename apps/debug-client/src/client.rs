@@ -1009,6 +1009,33 @@ impl Client {
             }
             Command::Desktop { display_id } => self.core.select_desktop(id, display_id, now)?,
             Command::Attach { window_id } => self.core.select(id, Some(window_id), now)?,
+            Command::OpenView {
+                connection,
+                window_id,
+            } => self.core.request_view(
+                id,
+                connection,
+                crate::core::ViewAction::OpenWindow(window_id),
+                now,
+            )?,
+            Command::SelectView {
+                connection,
+                attachment,
+            } => self.core.request_view(
+                id,
+                connection,
+                crate::core::ViewAction::Select(attachment),
+                now,
+            )?,
+            Command::CloseView {
+                connection,
+                attachment,
+            } => self.core.request_view(
+                id,
+                connection,
+                crate::core::ViewAction::Close(attachment),
+                now,
+            )?,
             Command::Detach => self.core.select(id, None, now)?,
             Command::Focus => self.activate(id)?,
             Command::Viewport { size, dpi } => {

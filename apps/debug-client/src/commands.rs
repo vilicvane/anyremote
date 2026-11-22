@@ -35,6 +35,22 @@ pub enum Command {
     Attach {
         window_id: u64,
     },
+    /// Retain an APP alongside the other live APP views on this connection.
+    #[serde(rename = "open-view")]
+    OpenView {
+        connection: u64,
+        window_id: u64,
+    },
+    #[serde(rename = "select-view")]
+    SelectView {
+        connection: u64,
+        attachment: u64,
+    },
+    #[serde(rename = "close-view")]
+    CloseView {
+        connection: u64,
+        attachment: u64,
+    },
     #[serde(rename = "list-displays")]
     Displays,
     Desktop {
