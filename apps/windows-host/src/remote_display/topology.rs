@@ -31,18 +31,44 @@ impl Layout {
             .context("source root is outside the assigned IDD")
     }
 
-    fn request(&self, count: usize, added_dpi: u32) -> Result<[u32; MAX_PATHS + 2]> {
-        ensure!((1..=MAX_PATHS).contains(&count), "invalid IDD path count");
-        let mut request = [0; MAX_PATHS + 2];
-        request[0] = 1;
-        request[1] = count as u32;
-        for (index, slot) in request[2..2 + count].iter_mut().enumerate() {
-            let dpi = self.0.get(index).map_or(added_dpi, |p| p.scale().dpi);
-            *slot =
-                reversible_percent(dpi).context("existing display scale is not reproducible")?;
-        }
-        Ok(request)
+    fn request(
+        &self,
+        count: usize,
+        added_dpi: u32,
+        restorations: &[Restoration; MAX_PATHS],
+    ) -> Result<Option<[u32; MAX_PATHS + 2]>> {
+        topology_request(
+            count,
+            added_dpi,
+            self.0.iter().map(|path| path.scale().dpi),
+            restorations,
+        )
     }
+}
+
+fn topology_request(
+    count: usize,
+    added_dpi: u32,
+    observed: impl Iterator<Item = u32>,
+    restorations: &[Restoration; MAX_PATHS],
+) -> Result<Option<[u32; MAX_PATHS + 2]>> {
+    ensure!((1..=MAX_PATHS).contains(&count), "invalid IDD path count");
+    // 0x810 replaces every driver hint, unlike 0x811. Native readback may still
+    // contain the old DPI after another path's restoration was accepted. Only
+    // the existing controller's frame/restore proof may retire that intent.
+    if restorations.iter().any(Restoration::unconfirmed) {
+        return Ok(None);
+    }
+    let mut request = [0; MAX_PATHS + 2];
+    request[0] = 1;
+    request[1] = count as u32;
+    for (slot, dpi) in request[2..2 + count]
+        .iter_mut()
+        .zip(observed.chain(std::iter::repeat(added_dpi)))
+    {
+        *slot = reversible_percent(dpi).context("existing display scale is not reproducible")?;
+    }
+    Ok(Some(request))
 }
 
 fn window_monitor(window: &TrackedWindow, session: u32) -> Result<HMONITOR> {
@@ -126,9 +152,38 @@ struct Group {
     original: Vec<MonitorIdentity>,
     known: Vec<MonitorIdentity>,
     desired_count: usize,
-    holders: [bool; MAX_PATHS],
+    leases: Reservations,
     transition: TopologyTransition,
 }
+
+#[derive(Default)]
+struct Reservations {
+    holders: [bool; MAX_PATHS],
+    // Shared with each controller through its lease, including after logical
+    // detach. Do not keep a second pending flag with an independent lifetime.
+    restorations: [Restoration; MAX_PATHS],
+}
+
+impl Reservations {
+    fn reserve(&mut self, connector: usize) -> Result<()> {
+        ensure!(!self.holders[connector], "display path is already leased");
+        self.restorations[connector] = Restoration::default();
+        self.holders[connector] = true;
+        Ok(())
+    }
+
+    fn release(&mut self, connector: usize) -> Result<()> {
+        if self.restorations[connector].dirty || self.restorations[connector].unconfirmed() {
+            return Err(RestorePending.into());
+        }
+        self.holders[connector] = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "topology_tests.rs"]
+mod scale_tests;
 
 /// Driver receipt and observed monitor count are independent. In particular
 /// closing during growth must never issue a shrink against a stale baseline.
@@ -206,7 +261,7 @@ impl DisplayPool {
                 known: original.clone(),
                 desired_count: original.len(),
                 original,
-                holders: [false; MAX_PATHS],
+                leases: Reservations::default(),
                 transition: TopologyTransition::Idle,
             }));
             self.0 = Rc::downgrade(&group);
@@ -224,7 +279,7 @@ impl DisplayPool {
         let source = layout
             .window(target, group.adapter.grant.session.session_id)?
             .clone();
-        let mut unavailable = group.holders;
+        let mut unavailable = group.leases.holders;
         if unavailable[source.connector] {
             // A previous session may have preserved an output occupied by an
             // unrelated window. A free lease slot is not proof of a free screen.
@@ -248,7 +303,7 @@ impl DisplayPool {
         {
             return Ok(None);
         }
-        group.holders[connector] = true;
+        group.leases.reserve(connector)?;
         drop(group);
         Ok(Some(PathLease {
             domain,
@@ -295,6 +350,12 @@ impl PathLease {
         &self.source
     }
 
+    pub(super) fn restoration(&self) -> RefMut<'_, Restoration> {
+        RefMut::map(self.domain.borrow_mut(), |group| {
+            &mut group.leases.restorations[self.connector]
+        })
+    }
+
     pub(crate) fn prepare(&self, authority: &Authority) -> Result<Option<Path>> {
         let mut group = self.domain.borrow_mut();
         let layout = group.layout(authority, false)?;
@@ -306,7 +367,14 @@ impl PathLease {
                 self.connector == layout.0.len(),
                 "new connector is not contiguous"
             );
-            let request = layout.request(self.connector + 1, self.source.scale().dpi)?;
+            let Some(request) = layout.request(
+                self.connector + 1,
+                self.source.scale().dpi,
+                &group.leases.restorations,
+            )?
+            else {
+                return Ok(None);
+            };
             // Set intent before the call so even an uncertain failure is
             // countermanded by the final retiring owner.
             group.desired_count = self.connector + 1;
@@ -330,7 +398,10 @@ impl PathLease {
         cleanup: bool,
     ) -> Result<Path> {
         let mut group = self.domain.borrow_mut();
-        ensure!(group.holders[self.connector], "display path lease retired");
+        ensure!(
+            group.leases.holders[self.connector],
+            "display path lease retired"
+        );
         let layout = group.layout(authority, cleanup)?;
         let path = layout
             .0
@@ -387,7 +458,10 @@ impl PathLease {
         cleanup: bool,
     ) -> Result<()> {
         let group = self.domain.borrow();
-        ensure!(group.holders[self.connector], "display path lease retired");
+        ensure!(
+            group.leases.holders[self.connector],
+            "display path lease retired"
+        );
         group.adapter.submit(
             authority,
             SET_SCALE,
@@ -400,7 +474,8 @@ impl PathLease {
     pub(crate) fn release(&self, authority: &Authority) -> Result<()> {
         let mut group = self.domain.borrow_mut();
         let original_count = group.original.len();
-        if group.holders.iter().filter(|v| **v).count() == 1 && group.desired_count > original_count
+        if group.leases.holders.iter().filter(|v| **v).count() == 1
+            && group.desired_count > original_count
         {
             let layout = group.layout(authority, true)?;
             match group
@@ -414,10 +489,13 @@ impl PathLease {
                         crate::diagnostic!(
                             "preserved occupied remote IDD topology after last APP detach"
                         );
-                        group.holders[self.connector] = false;
-                        return Ok(());
+                        return group.leases.release(self.connector);
                     }
-                    let request = layout.request(original_count, 96)?;
+                    let Some(request) =
+                        layout.request(original_count, 96, &group.leases.restorations)?
+                    else {
+                        return Err(RestorePending.into());
+                    };
                     group
                         .adapter
                         .submit(authority, SET_TOPOLOGY, &request, true)?;
@@ -427,8 +505,7 @@ impl PathLease {
                 }
             }
         }
-        group.holders[self.connector] = false;
-        Ok(())
+        group.leases.release(self.connector)
     }
 }
 

@@ -7,7 +7,7 @@ pub(crate) type EpochEnded = crate::windows_session::DisplayEpochEnded;
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_windows_control::{DisplaySnapshot, DisplayTracker, TrackedWindow};
 use std::{
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     rc::{Rc, Weak},
 };
 mod topology;
@@ -188,7 +188,6 @@ pub(crate) struct Controller {
     monitor: MonitorIdentity,
     original: Scale,
     original_hint_percent: Option<u32>,
-    restoration: Restoration,
 }
 impl Controller {
     pub(crate) fn new(route: PathLease, path: &Path) -> Self {
@@ -198,7 +197,6 @@ impl Controller {
             monitor: path.identity.clone(),
             original,
             original_hint_percent: reversible_percent(original.dpi),
-            restoration: Restoration::default(),
         }
     }
 
@@ -231,7 +229,7 @@ impl Controller {
     /// Submit one display-scale hint. No synchronous application/DPI guarantee.
     pub(crate) fn request_dpi(&mut self, authority: &Authority, dpi: u32) -> Result<()> {
         let current = self.sample(authority, None, false)?;
-        if !self.restoration.dirty && current.dpi == dpi {
+        if !self.route.restoration().dirty && current.dpi == dpi {
             return Ok(());
         }
         ensure!(
@@ -241,11 +239,11 @@ impl Controller {
         let percent =
             reversible_percent(dpi).context("target DPI is not a selected standard scale")?;
         self.route.verify(authority, false)?;
-        let sequence = self.restoration.requested(dpi)?;
+        let sequence = self.route.restoration().requested(dpi)?;
         // Dirty precedes the call: an uncertain native failure cannot erase an
         // already admitted or partially processed configuration request.
         self.write_scale(authority, percent, false)?;
-        self.restoration.accepted(sequence);
+        self.route.restoration().accepted(sequence);
         Ok(())
     }
 
@@ -265,7 +263,7 @@ impl Controller {
             current.dpi,
             self.original_dpi()
         );
-        self.restoration.confirm(self.original.dpi, current)
+        self.route.restoration().confirm(self.original.dpi, current)
     }
 
     /// Cleanup-only: allowed after Return revocation while the same coordinator
@@ -276,7 +274,9 @@ impl Controller {
     pub(crate) fn restore(&mut self, authority: &Authority) -> Result<()> {
         let current = self.sample(authority, None, true)?;
         self.route.verify(authority, true)?;
-        match self.restoration.restore(self.original, current)? {
+        // Release the shared state borrow before a write borrows the adapter.
+        let action = self.route.restoration().restore(self.original, current)?;
+        match action {
             RestoreAction::Complete => Ok(()),
             RestoreAction::Submit(sequence) => {
                 self.write_scale(
@@ -285,7 +285,7 @@ impl Controller {
                         .context("original effective DPI cannot be restored")?,
                     true,
                 )?;
-                self.restoration.accepted(sequence);
+                self.route.restoration().accepted(sequence);
                 Err(RestorePending.into())
             }
             RestoreAction::Pending => Err(RestorePending.into()),
@@ -329,6 +329,10 @@ enum RestoreAction {
     Pending,
 }
 impl Restoration {
+    fn unconfirmed(&self) -> bool {
+        self.latest.is_some_and(|hint| !hint.confirmed)
+    }
+
     fn requested(&mut self, dpi: u32) -> Result<u64> {
         ensure!(
             self.submitted_revision.is_none(),
