@@ -57,3 +57,47 @@ fn deadline_rejects_ready_work_and_bounds_unsignaled_wait() {
         Some(&Failure::Deadline)
     );
 }
+
+#[test]
+fn tracked_release_is_armed_lazily_and_waits_for_every_native_reference() {
+    let _runtime = super::super::media::Runtime::new().unwrap();
+    // SAFETY: MF is initialized on this test's owning MTA thread.
+    let sample: IMFSample = unsafe { MFCreateTrackedSample().unwrap() }.cast().unwrap();
+    let retained = sample.clone();
+    let released = SampleRelease::new(sample).unwrap();
+    let cancellation = Cancellation::new().unwrap();
+    // The callback cannot run while another owner retains the same sample.
+    let bounded = Wait {
+        deadline: Instant::now() + Duration::from_millis(2),
+        cancellation: &cancellation,
+    };
+    assert_eq!(
+        released
+            .wait(&bounded)
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(&Failure::Deadline)
+    );
+    drop(retained);
+    released
+        .wait(&Wait {
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancellation: &cancellation,
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_already_released_native_input_can_be_armed_after_output_reports_pending() {
+    let _runtime = super::super::media::Runtime::new().unwrap();
+    // SAFETY: MF is initialized and this caller is the final sample owner.
+    let sample: IMFSample = unsafe { MFCreateTrackedSample().unwrap() }.cast().unwrap();
+    let released = SampleRelease::new(sample).unwrap();
+    let cancellation = Cancellation::new().unwrap();
+    released
+        .wait(&Wait {
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancellation: &cancellation,
+        })
+        .unwrap();
+}

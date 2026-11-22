@@ -103,6 +103,7 @@ pub(super) fn input_sample(
     time: i64,
     duration: i64,
     limit: usize,
+    tracked: bool,
 ) -> Result<IMFSample> {
     let mut info = MFT_INPUT_STREAM_INFO::default();
     // SAFETY: The input stream is negotiated and info is writable.
@@ -125,7 +126,11 @@ pub(super) fn input_sample(
             ptr::copy_nonoverlapping(data.as_ptr(), lock.pointer, data.len());
         }
         buffer.SetCurrentLength(length)?;
-        let sample = MFCreateSample()?;
+        let sample = if tracked {
+            MFCreateTrackedSample()?.cast::<IMFSample>()?
+        } else {
+            MFCreateSample()?
+        };
         sample.AddBuffer(&buffer)?;
         sample.SetSampleTime(time)?;
         sample.SetSampleDuration(duration)?;

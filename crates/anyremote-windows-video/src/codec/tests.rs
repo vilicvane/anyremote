@@ -1,6 +1,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+#[path = "contention_tests.rs"]
+mod contention;
+
 fn config() -> Config {
     Config {
         coded_size: [64, 64],
@@ -40,7 +43,7 @@ fn compressed_input_reserves_the_native_minimum_and_keeps_the_payload_length() {
     // SAFETY: The live decoder owns the negotiated input stream.
     unsafe { transform.GetInputStreamInfo(id, &mut info).unwrap() };
     let capacity = (info.cbSize as usize).max(data.len());
-    let input = input_sample(transform, id, &data, 0, 166_667, capacity).unwrap();
+    let input = input_sample(transform, id, &data, 0, 166_667, capacity, false).unwrap();
     // SAFETY: The sample retains its one input buffer during the size queries.
     unsafe {
         let buffer = input.GetBufferByIndex(0).unwrap();
@@ -49,7 +52,7 @@ fn compressed_input_reserves_the_native_minimum_and_keeps_the_payload_length() {
     }
     assert_eq!(bytes(&input, data.len()).unwrap(), data);
     assert_eq!(
-        input_sample(transform, id, &data, 0, 166_667, capacity - 1)
+        input_sample(transform, id, &data, 0, 166_667, capacity - 1, false)
             .unwrap_err()
             .downcast_ref::<Failure>(),
         Some(&Failure::Protocol("input sample exceeds allocation limit")),
@@ -214,4 +217,58 @@ fn missing_output_is_a_protocol_failure_without_hiding_the_native_cause() {
         crate::Error::from(unrelated).hresult(),
         Some(windows::Win32::Foundation::E_FAIL.0)
     );
+}
+
+#[test]
+fn pending_input_release_preserves_cancellation_deadline_and_original_hresult() {
+    let _runtime = Runtime::new().unwrap();
+    for cancelled in [false, true] {
+        // SAFETY: This thread owns the MF runtime and both sample references.
+        let sample: IMFSample = unsafe { MFCreateTrackedSample().unwrap() }.cast().unwrap();
+        let retained = sample.clone();
+        let cancellation = Cancellation::new().unwrap();
+        let worker_cancel = cancellation.clone();
+        let worker = std::thread::spawn(move || {
+            if cancelled {
+                worker_cancel.cancel().unwrap();
+            }
+        });
+        let deadline = Instant::now()
+            + if cancelled {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(2)
+            };
+        let error = wait_input_release(
+            sample,
+            &Wait {
+                deadline,
+                cancellation: &cancellation,
+            },
+            windows::core::Error::from_hresult(MF_E_TRANSFORM_NEED_MORE_INPUT).into(),
+        )
+        .unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(
+            error.downcast_ref::<Failure>(),
+            Some(&if cancelled {
+                Failure::Cancelled
+            } else {
+                Failure::Deadline
+            })
+        );
+        let public = crate::Error::from(error);
+        assert_eq!(
+            public.kind(),
+            if cancelled {
+                crate::ErrorKind::Cancelled
+            } else {
+                crate::ErrorKind::Deadline
+            }
+        );
+        assert_eq!(public.hresult(), Some(MF_E_TRANSFORM_NEED_MORE_INPUT.0));
+        // A callback after the wait has retired retains only its event. Release
+        // it while MF is still initialized; it never accesses a dropped codec.
+        drop(retained);
+    }
 }

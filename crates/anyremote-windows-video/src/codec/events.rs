@@ -63,6 +63,41 @@ pub(crate) struct Wait<'a> {
     pub deadline: Instant,
     pub cancellation: &'a Cancellation,
 }
+
+#[implement(IMFAsyncCallback)]
+struct SampleReleased(Arc<Event>);
+impl IMFAsyncCallback_Impl for SampleReleased_Impl {
+    fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+    fn Invoke(&self, _: Ref<IMFAsyncResult>) -> windows::core::Result<()> {
+        // A late callback owns only its kernel event, never the transform or MF
+        // runtime. Cancellation may already have retired the waiting decoder.
+        self.0.signal()
+    }
+}
+
+/// One ownership notification, armed only after a synchronous decoder reports
+/// NEED_MORE_INPUT. Release is a reason to inspect output again, not proof that
+/// an output exists. It never permits another input or an unbounded retry.
+pub(super) struct SampleRelease(Arc<Event>);
+impl SampleRelease {
+    pub(super) fn new(input: IMFSample) -> Result<Self> {
+        let event = Arc::new(Event::new(false)?);
+        let callback: IMFAsyncCallback = SampleReleased(event.clone()).into();
+        let tracked: IMFTrackedSample = input.cast()?;
+        // SAFETY: Only this decoder arms this fresh sample, exactly once. The
+        // tracked sample retains the callback until all other sample refs drop.
+        unsafe { tracked.SetAllocator(&callback, None)? };
+        drop(tracked);
+        drop(input);
+        Ok(Self(event))
+    }
+    pub(super) fn wait(&self, wait: &Wait<'_>) -> Result<()> {
+        wait.ready(&self.0)
+    }
+}
+
 impl Wait<'_> {
     pub(crate) fn check(&self) -> Result<()> {
         if self.cancellation.is_cancelled() {

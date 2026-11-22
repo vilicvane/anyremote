@@ -449,6 +449,7 @@ impl Encoder {
                     time,
                     duration,
                     self.config.max_sample_bytes,
+                    false,
                 )?
             }
         };
@@ -669,6 +670,10 @@ impl Decoder {
                 Failure::Protocol("new decoder requires an Annex B IDR with SPS/PPS")
             );
         }
+        // The synchronous software MFT can release a retained compressed sample
+        // after its first ProcessOutput returned NEED_MORE_INPUT. Async codecs
+        // already signal output readiness; GPU decoding keeps its existing path.
+        let track_release = self.core.events.is_none() && self.core.device.is_none();
         let input = input_sample(
             &self.core.transform,
             self.core.input,
@@ -676,17 +681,40 @@ impl Decoder {
             time,
             duration,
             self.max_sample_bytes,
+            track_release,
         )?;
         self.core
             .input(&input, wait)
             .context("H.264 decoder input/event")?;
+        let mut input = Some(input);
+        let mut metadata = None;
         for output_attempt in 0..4 {
             wait.check()?;
-            match output_sample(
+            let mut outcome = output_sample(
                 &self.core.transform,
                 self.core.output,
                 self.max_sample_bytes,
-            ) {
+            );
+            if track_release
+                && input.is_some()
+                && outcome.as_ref().err().is_some_and(|error| {
+                    error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|error| error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT)
+                })
+            {
+                let input = input.take().unwrap();
+                metadata = Some(input_metadata(&input));
+                // One ownership wake permits one new output observation. It
+                // consumes neither another input nor a format-change retry.
+                wait_input_release(input, wait, outcome.unwrap_err())?;
+                outcome = output_sample(
+                    &self.core.transform,
+                    self.core.output,
+                    self.max_sample_bytes,
+                );
+            }
+            match outcome {
                 Ok(Some(output)) => {
                     // SAFETY: Output/type are retained during scalar metadata queries.
                     unsafe {
@@ -723,20 +751,14 @@ impl Decoder {
                     select_nv12(&self.core.transform, self.core.output, self.size)?
                 }
                 Err(error) => {
-                    // SAFETY: Input remains retained; these read-only scalar
-                    // queries diagnose the failed call without submitting work.
-                    let (clean_point, discontinuity) = unsafe {
-                        (
-                            input.GetUINT32(&MFSampleExtension_CleanPoint),
-                            input.GetUINT32(&MFSampleExtension_Discontinuity),
-                        )
-                    };
+                    let metadata = metadata.get_or_insert_with(|| {
+                        input_metadata(input.as_ref().expect("input metadata before release"))
+                    });
                     return Err(decoder_output_error(error)).with_context(|| {
                         format!(
                             "low-latency decoder must produce one frame per input: \
                              output_attempt={output_attempt} first_input={} time={time} \
-                             duration={duration} clean_point={clean_point:?} \
-                             discontinuity={discontinuity:?}",
+                             duration={duration} {metadata}",
                             self.time.is_none(),
                         )
                     });
@@ -796,6 +818,31 @@ impl Decoder {
         Ok(packed)
     }
 }
+fn input_metadata(input: &IMFSample) -> String {
+    // SAFETY: The retained input's scalar attributes are captured only on an
+    // error, before releasing its final caller reference.
+    unsafe {
+        format!(
+            "clean_point={:?} discontinuity={:?}",
+            input.GetUINT32(&MFSampleExtension_CleanPoint),
+            input.GetUINT32(&MFSampleExtension_Discontinuity),
+        )
+    }
+}
+
+fn wait_input_release(input: IMFSample, wait: &Wait<'_>, original: anyhow::Error) -> Result<()> {
+    let result = events::SampleRelease::new(input).and_then(|released| released.wait(wait));
+    result.map_err(|error| {
+        // Keep both the original native cause and the typed cancellation/deadline.
+        // A notification failure never turns into a successful decode or replay.
+        if let Some(failure) = error.downcast_ref::<Failure>() {
+            original.context(*failure)
+        } else {
+            original.context(format!("wait for compressed input release: {error:#}"))
+        }
+    })
+}
+
 fn decoder_output_error(error: anyhow::Error) -> anyhow::Error {
     if error
         .downcast_ref::<windows::core::Error>()
