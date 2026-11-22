@@ -315,6 +315,7 @@ impl Client {
                 // A user can leave and reenter the same HWND before the next
                 // catalog drain. The new focus must earn its own baseline.
                 self.views.follow = ForegroundFollow::default();
+                self.view.modes.lost_focus();
             }
             if self.view.capture_selection_press(&event, false) {
                 return Ok(());
@@ -341,9 +342,20 @@ impl Client {
             return Ok(());
         }
         match event {
+            viewer::Event::WindowMode {
+                attachment,
+                previous,
+                current,
+            } if self.core.window_mode_control && id == attachment => {
+                view.modes.local(previous, current);
+                if view.viewer.has_input_focus() && !selecting {
+                    self.views.focus_request = Some(id);
+                }
+            }
             viewer::Event::Focus(true) if view.viewer.has_input_focus() => {
                 self.views.focus_request = Some(id)
             }
+            viewer::Event::Focus(false) => view.modes.lost_focus(),
             viewer::Event::Close => {
                 self.views.close_requests.insert(id);
             }

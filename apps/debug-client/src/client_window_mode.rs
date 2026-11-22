@@ -1,12 +1,13 @@
 //! Synchronize the OS show state separately from the drawable viewport. Only
 //! native user transitions enqueue commands. A directory update never does.
 use super::*;
-use anyremote_session::{WindowMode, WindowModeAction};
+use anyremote_session::{ActivationOutcome, WindowMode, WindowModeAction};
 
 #[derive(Clone, Copy)]
 struct LocalChange {
     previous: WindowMode,
     current: WindowMode,
+    requested_foreground: bool,
 }
 
 impl LocalChange {
@@ -33,6 +34,8 @@ pub(in crate::client) struct Modes {
     local: Option<LocalChange>,
     generation: u64,
     wire: Option<u64>,
+    /// Wire ID and source root for the user's explicit foreground request.
+    activation: Option<(u64, u64)>,
     needs_viewport: bool,
 }
 
@@ -54,7 +57,11 @@ impl Modes {
     }
 
     pub(in crate::client) fn local(&mut self, previous: WindowMode, current: WindowMode) {
-        self.local = Some(LocalChange { previous, current });
+        self.local = Some(LocalChange {
+            previous,
+            current,
+            requested_foreground: false,
+        });
         self.reflect = None;
         self.needs_viewport = true;
     }
@@ -62,11 +69,37 @@ impl Modes {
     pub(in crate::client) fn blocks_input(&self) -> bool {
         self.local.is_some()
             || self.wire.is_some()
+            || self.activation.is_some()
             || self.needs_viewport
             || self.actual == Some(WindowMode::Minimized)
     }
 
     fn reply(&mut self, event: &ServerEvent, attachment: u64) -> Result<()> {
+        if let Some((wire, root)) = self.activation
+            && event.request_id().is_some_and(|id| id.get() == wire)
+        {
+            let granted = match event {
+                ServerEvent::Activation {
+                    attachment: id,
+                    window,
+                    outcome,
+                    ..
+                } if *id == attachment && window.window_id == root => {
+                    *outcome == ActivationOutcome::Foreground && window.foreground
+                }
+                ServerEvent::Error { attachment: id, .. }
+                    if id.is_none_or(|id| id == attachment) =>
+                {
+                    false
+                }
+                _ => bail!("unexpected reply to window mode activation"),
+            };
+            self.activation = None;
+            if !granted && self.local.is_some_and(|change| change.requested_foreground) {
+                self.discard_local();
+            }
+            return Ok(());
+        }
         let Some(wire) = self.wire else { return Ok(()) };
         if event.request_id().is_none_or(|id| id.get() != wire) {
             return Ok(());
@@ -95,6 +128,21 @@ impl Modes {
             self.reflect = None;
         }
     }
+
+    fn discard_local(&mut self) {
+        if self.local.take().is_some() && self.wire.is_none() {
+            self.reflect = self.actual;
+        }
+    }
+
+    pub(super) fn lost_focus(&mut self) {
+        if self
+            .local
+            .is_some_and(|change| change.action(self.actual) == WindowModeAction::Maximize)
+        {
+            self.discard_local();
+        }
+    }
 }
 
 impl Client {
@@ -112,24 +160,60 @@ impl Client {
         {
             return Ok(());
         }
-        for slot in self.views.parked.values_mut() {
-            // Selection may have changed while a user command was pending.
-            // Drop any unsent intent for the old target. Its receipt still
-            // updates that same HWND when it arrives.
-            if slot.modes.local.take().is_some() && slot.modes.wire.is_none() {
-                slot.modes.reflect = slot.modes.actual;
+        for (id, slot) in &mut self.views.parked {
+            // A title-bar click can deliver WM_SIZE before SelectView returns.
+            // Keep it only while that exact HWND owns the pending selection.
+            if slot.modes.local.is_some()
+                && !((self.views.native_selection == Some(*id)
+                    || self.views.focus_request == Some(*id))
+                    && slot.viewer.has_input_focus())
+            {
+                slot.modes.discard_local();
             }
             slot.modes.reflect(&slot.viewer);
         }
         let Some(target) = self.viewport_target() else {
             return Ok(());
         };
-        if self.view.attachment != Some(target.attachment) || self.restoration.is_some() {
+        if self.view.attachment != Some(target.attachment)
+            || self.restoration.is_some()
+            || self.core.input_view_changing()
+        {
             return Ok(());
         }
         let modes = &mut self.view.modes;
-        if modes.wire.is_some() || self.viewport.pending.is_some() {
+        if modes.wire.is_some() || modes.activation.is_some() || self.viewport.pending.is_some() {
             return Ok(());
+        }
+        if let Some(change) = modes.local
+            && Some(change.current) != modes.actual
+            && change.action(modes.actual) == WindowModeAction::Maximize
+        {
+            if !self.view.viewer.has_input_focus() {
+                modes.discard_local();
+            } else if !change.requested_foreground
+                && !self
+                    .core
+                    .windows
+                    .iter()
+                    .any(|w| w.window_id == target.root && w.foreground)
+            {
+                // Maximizing activates a native window. Give Windows one
+                // ordinary activation request before asking to maximize it.
+                let wire = self.core.control(
+                    0,
+                    Control::Activate {
+                        attachment: target.attachment,
+                    },
+                    Instant::now(),
+                )?;
+                modes.activation = Some((wire, target.root));
+                modes.local = Some(LocalChange {
+                    requested_foreground: true,
+                    ..change
+                });
+                return Ok(());
+            }
         }
         if let Some(change) = modes.local.take()
             && Some(change.current) != modes.actual
@@ -195,6 +279,51 @@ mod tests {
         modes.observe(Some(WindowMode::Maximized), false);
         assert_eq!(modes.actual, Some(WindowMode::Minimized));
         assert!(modes.blocks_input());
+    }
+
+    #[test]
+    fn only_the_confirmed_foreground_request_can_resume_the_title_bar_action() {
+        let init = || {
+            let mut modes = Modes::default();
+            modes.observe(Some(WindowMode::Normal), false);
+            modes.local(WindowMode::Normal, WindowMode::Maximized);
+            modes.local.as_mut().unwrap().requested_foreground = true;
+            modes.activation = Some((15, 20));
+            modes
+        };
+        let reply = |id, outcome, foreground| ServerEvent::Activation {
+            request_id: RequestId::new(id).unwrap(),
+            attachment: 7,
+            outcome,
+            window: crate::test_support::window(foreground, 1),
+        };
+        let granted = reply(15, ActivationOutcome::Foreground, true);
+        let denied = reply(15, ActivationOutcome::NotForeground, false);
+        let mut modes = init();
+        modes
+            .reply(&reply(14, ActivationOutcome::Foreground, true), 7)
+            .unwrap();
+        assert_eq!(modes.activation, Some((15, 20)));
+        assert!(modes.reply(&granted, 8).is_err());
+        modes.reply(&granted, 7).unwrap();
+        assert!(modes.activation.is_none());
+        assert!(modes.local.unwrap().requested_foreground);
+
+        let mut modes = init();
+        modes.reply(&denied, 7).unwrap();
+        assert!(modes.local.is_none());
+        assert_eq!(modes.reflect, Some(WindowMode::Normal));
+        let mut modes = init();
+        modes.lost_focus();
+        modes.reply(&granted, 7).unwrap();
+        assert!(modes.local.is_none());
+        let mut modes = init();
+        modes.local(WindowMode::Maximized, WindowMode::Minimized);
+        modes.reply(&denied, 7).unwrap();
+        assert_eq!(
+            modes.local.unwrap().action(modes.actual),
+            WindowModeAction::Minimize
+        );
     }
 
     #[test]
