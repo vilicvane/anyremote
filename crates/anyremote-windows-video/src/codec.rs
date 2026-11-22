@@ -731,7 +731,7 @@ impl Decoder {
                             input.GetUINT32(&MFSampleExtension_Discontinuity),
                         )
                     };
-                    return Err(error).with_context(|| {
+                    return Err(decoder_output_error(error)).with_context(|| {
                         format!(
                             "low-latency decoder must produce one frame per input: \
                              output_attempt={output_attempt} first_input={} time={time} \
@@ -794,6 +794,21 @@ impl Decoder {
             packed.extend_from_slice(&data[row * stride..row * stride + width]);
         }
         Ok(packed)
+    }
+}
+fn decoder_output_error(error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|error| error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT)
+    {
+        // This decoder requires one output for each complete access unit. An
+        // MFT may report this instead of a format change for mismatched input,
+        // but the HRESULT alone does not prove a particular bitstream defect.
+        error.context(Failure::Protocol(
+            "decoder needs more input after a complete access unit",
+        ))
+    } else {
+        error
     }
 }
 fn check_time(previous: Option<i64>, time: i64, duration: i64) -> Result<()> {

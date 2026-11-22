@@ -160,3 +160,32 @@ fn malformed_samples_and_mismatched_sps_poison_reference_chains() {
         Some(&Failure::Poisoned)
     );
 }
+
+#[test]
+fn missing_output_is_a_protocol_failure_without_hiding_the_native_cause() {
+    let error = decoder_output_error(
+        windows::core::Error::from_hresult(MF_E_TRANSFORM_NEED_MORE_INPUT).into(),
+    );
+    assert_eq!(
+        error.downcast_ref::<Failure>(),
+        Some(&Failure::Protocol(
+            "decoder needs more input after a complete access unit"
+        ))
+    );
+    assert_eq!(
+        error.downcast_ref::<windows::core::Error>().unwrap().code(),
+        MF_E_TRANSFORM_NEED_MORE_INPUT
+    );
+    let public = crate::Error::from(error);
+    assert_eq!(public.kind(), crate::ErrorKind::Platform);
+    assert_eq!(public.hresult(), Some(MF_E_TRANSFORM_NEED_MORE_INPUT.0));
+
+    let unrelated = decoder_output_error(
+        windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL).into(),
+    );
+    assert!(unrelated.downcast_ref::<Failure>().is_none());
+    assert_eq!(
+        crate::Error::from(unrelated).hresult(),
+        Some(windows::Win32::Foundation::E_FAIL.0)
+    );
+}
