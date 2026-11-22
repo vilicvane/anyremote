@@ -42,7 +42,7 @@ fn editor() -> Editor {
 #[test]
 fn result_echoes_and_surrogates_are_delivered_exactly_once() {
     let editor = editor();
-    LOCAL.with_borrow_mut(|s| {
+    write_local(|s| {
         s.echo = VecDeque::from([0x4f60]);
         s.char_echo = s.echo.clone();
         s.local_key = true;
@@ -61,7 +61,7 @@ fn result_echoes_and_surrogates_are_delivered_exactly_once() {
 
 #[test]
 fn document_feed_checks_capacity_and_utf16_offsets() {
-    LOCAL.with_borrow_mut(|s| {
+    write_local(|s| {
         s.feed = Some(Surrounding {
             text: "A😀B".encode_utf16().collect(),
             selection: [3, 0],
@@ -141,9 +141,16 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
     assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // VK changed after selection.
     assert!(!key_route(hwnd, WM_KEYDOWN, 0x1b, flags)); // Escape outside composition.
-    LOCAL.with_borrow_mut(|s| s.composing = true);
+    write_local(|s| s.composing = true);
     assert!(!key_route(hwnd, WM_KEYUP, 0x1b, flags)); // Remote Escape still receives UP.
     assert!(key_route(hwnd, WM_KEYDOWN, 0x0d, flags));
-    LOCAL.with_borrow_mut(|s| s.composing = false);
+    write_local(|s| s.composing = false);
     assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // Candidate Enter stays local.
+    let original = input.1;
+    drop(input);
+    desktop_mode(hwnd, true);
+    assert!(InputContext::get(hwnd).is_none());
+    desktop_mode(hwnd, true);
+    desktop_mode(hwnd, false);
+    assert_eq!(InputContext::get(hwnd).unwrap().1, original);
 }

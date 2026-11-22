@@ -3,6 +3,10 @@
 use crate::mapping::image_point;
 use anyremote_session::{WindowInfo, media::VideoHeader};
 
+#[path = "popup_layout.rs"]
+mod popup;
+pub(crate) use popup::Popup;
+
 /// Client area in local physical pixels and its containing monitor's DPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LocalViewport {
@@ -22,30 +26,26 @@ impl Crop {
             origin: [0; 2],
             size: header.size,
         };
-        let Some((root, geometry, surfaces)) = header.mapping.window().filter(|_| mapped) else {
+        let Some((_, geometry, _)) = header.mapping.window().filter(|_| mapped) else {
             return full;
         };
-        // The host includes captured nonclient pixels. The local DWM supplies
-        // the root's caption and frame; keep custom client chrome and dialogs.
-        let mut bounds = geometry.client;
-        for surface in surfaces.iter().filter(|s| s.window_id != root) {
-            for axis in 0..2 {
-                bounds[axis] = bounds[axis].min(surface.geometry.window[axis]);
-                bounds[axis + 2] = bounds[axis + 2].max(surface.geometry.window[axis + 2]);
-            }
-        }
+        // The native frame belongs to the local DWM. Menus and owned windows
+        // can extend past it without changing the scale of its client pixels.
+        Self::clipped(geometry.client, geometry.capture_origin, header.size).unwrap_or(full)
+    }
+
+    fn clipped(bounds: [i32; 4], source: [i32; 2], image: [u32; 2]) -> Option<Self> {
         let relative = |index: usize| {
             let axis = index % 2;
-            (i64::from(bounds[index]) - i64::from(geometry.capture_origin[axis]))
-                .clamp(0, i64::from(header.size[axis])) as u32
+            (i64::from(bounds[index]) - i64::from(source[axis])).clamp(0, i64::from(image[axis]))
+                as u32
         };
         let origin = [relative(0), relative(1)];
-        let size = [relative(2) - origin[0], relative(3) - origin[1]];
-        if size.contains(&0) {
-            full
-        } else {
-            Self { origin, size }
-        }
+        let size = [
+            relative(2).checked_sub(origin[0])?,
+            relative(3).checked_sub(origin[1])?,
+        ];
+        (!size.contains(&0)).then_some(Self { origin, size })
     }
 
     pub fn point(self, local: [i32; 2], surface: [u32; 2]) -> Option<[i32; 2]> {
@@ -156,11 +156,35 @@ mod tests {
         assert_eq!(
             Crop::for_frame(&frame, true),
             Crop {
-                origin: [0, 0],
-                size: [400, 272]
+                origin: [4, 34],
+                size: [396, 238]
             }
         );
         assert_eq!(Crop::for_frame(&frame, false).size, frame.size);
+        let crop = Crop::for_frame(&frame, true);
+        let popup = Popup::for_frame(&frame, crop).unwrap();
+        assert_eq!(popup.bounds(crop, [594, 357]), [-6, -51, 174, 69]);
+        // At 150% the top and left fragments meet at a rounded shared edge.
+        assert_eq!(
+            popup.region(crop, [594, 357]).collect::<Vec<_>>(),
+            [[0, 0, 180, 51], [0, 51, 6, 120]]
+        );
+        assert_eq!(popup.point([-5, -50], crop, [594, 357]), Some([1, 1]));
+        assert_eq!(popup.point([1, 1], crop, [594, 357]), None);
+        assert_eq!(popup.caret([-1, 70, -1, 79], crop, [594, 357]), None);
+    }
+
+    #[test]
+    fn contained_or_uncaptured_menus_need_no_extra_surface() {
+        let mut frame = header(1, 1);
+        let root = Crop::for_frame(&frame, true);
+        let mut menu = surfaces(&mut frame)[0].clone();
+        menu.window_id = 2;
+        menu.geometry.window = [20, 20, 48, 52];
+        surfaces(&mut frame).push(menu);
+        assert!(Popup::for_frame(&frame, root).is_none());
+        surfaces(&mut frame)[1].geometry.window = [101, 0, 110, 110];
+        assert!(Popup::for_frame(&frame, root).is_none());
     }
 
     #[test]

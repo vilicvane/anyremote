@@ -39,9 +39,47 @@ struct Local {
     // TranslateMessage opened/closed the IME or changed VK_PROCESSKEY to a VK.
     held: std::collections::HashMap<u32, bool>,
 }
-thread_local! {
-    static LOCAL: RefCell<Local> = RefCell::new(Local::default());
-    static DISPATCH: Cell<Option<(u32,usize,isize,bool)>> = const { Cell::new(None) };
+#[derive(Default)]
+pub(crate) struct SurfaceState {
+    local: RefCell<Local>,
+    dispatch: Cell<Option<(u32, usize, isize, bool)>>,
+    desktop_context: Cell<Option<HIMC>>,
+}
+
+fn read_local<T>(f: impl FnOnce(&Local) -> T) -> T {
+    f(&viewer::surface_context().ime.local.borrow())
+}
+fn write_local<T>(f: impl FnOnce(&mut Local) -> T) -> T {
+    f(&mut viewer::surface_context().ime.local.borrow_mut())
+}
+
+/// Desktop attachments forward physical keys to the selected display. Keep
+/// local IME composition exclusive to APP mappings with a remote text target.
+pub(crate) fn desktop_mode(hwnd: HWND, desktop: bool) {
+    let _scope = viewer::enter_window(hwnd);
+    if desktop
+        == viewer::surface_context()
+            .ime
+            .desktop_context
+            .get()
+            .is_some()
+    {
+        return;
+    }
+    if desktop {
+        sync(hwnd, None, None, None);
+        write_local(|state| state.held.clear());
+        // SAFETY: the viewer owns this HWND on the current GUI thread. Save
+        // its exact prior association; the borrowed HIMC is never destroyed.
+        let previous = unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
+        viewer::surface_context()
+            .ime
+            .desktop_context
+            .set(Some(previous));
+    } else if let Some(previous) = viewer::surface_context().ime.desktop_context.take() {
+        // SAFETY: restore the original association to the same live surface.
+        unsafe { ImmAssociateContext(hwnd, previous) };
+    }
 }
 
 struct InputContext(HWND, HIMC);
@@ -167,7 +205,8 @@ fn cancel(hwnd: HWND) {
 /// A moved top-level HWND can keep exactly the same client-relative caret.
 /// Reapply it so the input method updates an already visible candidate popup.
 pub(crate) fn reposition(hwnd: HWND) {
-    if let Some(caret) = LOCAL.with_borrow(|s| s.caret) {
+    let _scope = viewer::enter_window(hwnd);
+    if let Some(caret) = read_local(|s| s.caret) {
         set_position(hwnd, Some(caret), 0xf);
     }
 }
@@ -178,6 +217,7 @@ pub(crate) fn sync(
     context: Option<&Context>,
     caret: Option<[i32; 4]>,
 ) {
+    let _scope = viewer::enter_window(hwnd);
     // Native focus notifications can be in flight while the protocol queue
     // drains. Never repopulate an unfocused window's local document cache.
     // SAFETY: this queries the focus of the surface's owning thread.
@@ -186,7 +226,7 @@ pub(crate) fn sync(
     } else {
         (None, None, None)
     };
-    let (cancel_old, place, scopes) = LOCAL.with_borrow_mut(|state| {
+    let (cancel_old, place, scopes) = write_local(|state| {
         let old = state.editor;
         let changed = old != editor;
         let cancel_old = changed && state.composing;
@@ -216,9 +256,9 @@ pub(crate) fn sync(
     });
     if cancel_old {
         // Hide the new editor from cancellation messages belonging to the old one.
-        LOCAL.with_borrow_mut(|s| s.editor = None);
+        write_local(|s| s.editor = None);
         cancel(hwnd);
-        LOCAL.with_borrow_mut(|s| s.editor = editor);
+        write_local(|s| s.editor = editor);
     }
     if place {
         set_position(hwnd, caret, 0xf);
@@ -239,12 +279,12 @@ fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
         scan
     };
     let local = matches!(vk,0x15..=0x1a|0x1c..=0x1f|0xe5|0xe7|0xf0..=0xf5)
-        || LOCAL.with_borrow(|s| s.composing)
+        || read_local(|s| s.composing)
         || InputContext::get(hwnd).is_some_and(|input| {
             // SAFETY: queries the length of this surface's local preedit.
             unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
         });
-    LOCAL.with_borrow_mut(|state| {
+    write_local(|state| {
         if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
             return state.held.remove(&tag).unwrap_or(local);
         }
@@ -263,6 +303,18 @@ fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
 
 /// Preserve the routing decision across TranslateMessage's synchronous callbacks.
 pub(crate) fn dispatch(message: &MSG) {
+    let _scope = viewer::enter_window(message.hwnd);
+    if viewer::surface_context()
+        .ime
+        .desktop_context
+        .get()
+        .is_some()
+    {
+        // SAFETY: the caller removed this surface's own message. Remote keys
+        // must not be translated into a second, local character stream.
+        unsafe { DispatchMessageW(message) };
+        return;
+    }
     let key = is_key(message.message);
     let local = key
         && key_route(
@@ -276,19 +328,17 @@ pub(crate) fn dispatch(message: &MSG) {
         if !key || local {
             let _ = TranslateMessage(message);
         }
-        let previous = DISPATCH.replace(key.then_some((
-            message.message,
-            message.wParam.0,
-            message.lParam.0,
-            local,
-        )));
+        let previous = viewer::surface_context()
+            .ime
+            .dispatch
+            .replace(key.then_some((message.message, message.wParam.0, message.lParam.0, local)));
         DispatchMessageW(message);
-        DISPATCH.set(previous);
+        viewer::surface_context().ime.dispatch.set(previous);
     }
 }
 
 fn character(editor: Editor, unit: u16, ime_char: bool) {
-    let result = LOCAL.with_borrow_mut(|s| {
+    let result = write_local(|s| {
         let echo = if ime_char {
             &mut s.echo
         } else {
@@ -327,9 +377,19 @@ fn character(editor: Editor, unit: u16, ime_char: bool) {
 /// # Safety
 /// Arguments must come directly from the owning mapped surface's WndProc.
 pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    if viewer::surface_context()
+        .ime
+        .desktop_context
+        .get()
+        .is_some()
+    {
+        return None;
+    }
     let done = Some(LRESULT(0));
     if is_key(msg) {
-        let local = DISPATCH
+        let local = viewer::surface_context()
+            .ime
+            .dispatch
             .get()
             .filter(|(m, v, f, _)| (*m, *v, *f) == (msg, w.0, l.0))
             .map(|(_, _, _, local)| local)
@@ -337,14 +397,14 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         // SAFETY: forward local IME keys to Windows with the original arguments.
         return local.then(|| unsafe { DefWindowProcW(hwnd, msg, w, l) });
     }
-    let editor = LOCAL.with_borrow(|s| s.editor);
+    let editor = read_local(|s| s.editor);
     match msg {
         WM_WINDOWPOSCHANGED => {
             reposition(hwnd);
             None
         }
         WM_KILLFOCUS => {
-            LOCAL.with_borrow_mut(|s| s.held.clear());
+            write_local(|s| s.held.clear());
             sync(hwnd, None, None, None);
             None
         }
@@ -370,7 +430,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                 cancel(hwnd);
                 return done;
             };
-            LOCAL.with_borrow_mut(|s| {
+            write_local(|s| {
                 s.composing = true;
                 s.local_key = true;
                 s.cursor = 0;
@@ -380,7 +440,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             editor.native_composition.then_some(LRESULT(0))
         }
         WM_IME_COMPOSITION => {
-            let Some(editor) = editor.filter(|_| LOCAL.with_borrow(|s| s.composing)) else {
+            let Some(editor) = editor.filter(|_| read_local(|s| s.composing)) else {
                 return done;
             };
             let Some(input) = InputContext::get(hwnd) else {
@@ -388,7 +448,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             };
             let flags = l.0 as u32;
             let invalid = || {
-                LOCAL.with_borrow_mut(|s| s.composing = false);
+                write_local(|s| s.composing = false);
                 viewer::enqueue(Event::Ime(editor, Edit::End));
                 cancel(hwnd);
             };
@@ -397,7 +457,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                     invalid();
                     return done;
                 };
-                LOCAL.with_borrow_mut(|s| {
+                write_local(|s| {
                     s.echo = text.iter().copied().collect();
                     s.char_echo = s.echo.clone();
                 });
@@ -414,7 +474,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                     invalid();
                     return done;
                 };
-                LOCAL.with_borrow_mut(|s| s.cursor = edit.cursor);
+                write_local(|s| s.cursor = edit.cursor);
                 viewer::enqueue(Event::Ime(editor, Edit::Update(edit)));
                 if !editor.native_composition {
                     // SAFETY: EDIT fallback uses local inline UI. Only preedit flags reach
@@ -426,12 +486,12 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             if flags == 0 {
                 viewer::enqueue(Event::Ime(editor, Edit::End));
-                LOCAL.with_borrow_mut(|s| s.composing = false);
+                write_local(|s| s.composing = false);
             }
             done
         }
         WM_IME_ENDCOMPOSITION => {
-            let active = LOCAL.with_borrow_mut(|s| std::mem::take(&mut s.composing));
+            let active = write_local(|s| std::mem::take(&mut s.composing));
             if active && let Some(editor) = editor {
                 viewer::enqueue(Event::Ime(editor, Edit::End));
             }
@@ -448,7 +508,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         }
         WM_SYSCHAR => done,
         WM_IME_NOTIFY if w.0 == IMN_OPENCANDIDATE as usize => {
-            let caret = LOCAL.with_borrow(|s| s.caret);
+            let caret = read_local(|s| s.caret);
             set_position(hwnd, caret, l.0 as u32);
             None
         }
@@ -462,7 +522,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
 
 unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
     if kind == IMR_DOCUMENTFEED as usize {
-        return LOCAL.with_borrow(|s| {
+        return read_local(|s| {
             let Some(feed) = s.feed.as_ref() else {
                 return LRESULT(0);
             };
@@ -507,7 +567,7 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
         }
         // SAFETY: the input length now covers the aligned Win32 ABI structure.
         let query = unsafe { &mut *ptr };
-        let (caret, cursor) = LOCAL.with_borrow(|s| {
+        let (caret, cursor) = read_local(|s| {
             let confirmed = if !s.composing {
                 Some(0)
             } else {

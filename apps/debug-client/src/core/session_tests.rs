@@ -1,6 +1,7 @@
 use super::*;
 use anyremote_session::{
-    ActivationOutcome, AppState, InputSnapshot, KeyboardState, WindowsSessionState,
+    ActivationOutcome, AppState, ErrorCode, Failure, InputSnapshot, KeyboardState,
+    WindowsSessionState,
 };
 
 pub(super) fn allowed(generation: u64, revision: u64) -> WindowsSessionInfo {
@@ -23,6 +24,62 @@ fn changed(core: &mut ClientCore, status: WindowsSessionInfo) {
     .unwrap();
 }
 
+#[test]
+fn ordinary_desktop_resume_requires_the_original_grant_retirement_and_ready_revision() {
+    use crate::desktop_resume::DesktopResume;
+    use anyremote_session::{InputDesktopState, RetirementReason};
+    for change_grant in [false, true] {
+        let mut core = tests::active();
+        let original = core.attachment.clone().unwrap();
+        core.retained.insert(original.id, original.clone());
+        let mut resume = DesktopResume::default();
+        let mut deliver = |core: &mut ClientCore, event: ServerEvent| {
+            resume.observe(core, &event, |_| None);
+            core.server(event, Instant::now()).unwrap();
+            resume.advance(core).unwrap();
+            core.take_effects()
+        };
+        let has_attach = |effects: &[Effect]| {
+            effects.iter().any(|e| matches!(e, Effect::Control(request) if matches!(request.command, Command::Attach {..})))
+        };
+        let suspended = ServerEvent::InputDesktopChanged {
+            revision: 2,
+            state: InputDesktopState::WinlogonDesktop,
+        };
+        assert!(!has_attach(&deliver(&mut core, suspended)));
+        let retired = ServerEvent::AttachmentRetired {
+            attachment: original.id,
+            reason: RetirementReason::Failure(Failure {
+                code: ErrorCode::SessionUnavailable,
+                message: "input desktop changed".into(),
+            }),
+            cleanup: CleanupResult::Complete,
+        };
+        assert!(!has_attach(&deliver(&mut core, retired)));
+        if change_grant {
+            assert!(!has_attach(&deliver(
+                &mut core,
+                ServerEvent::WindowsSessionChanged {
+                    status: allowed(2, 2)
+                }
+            )));
+        }
+        assert!(!has_attach(&deliver(
+            &mut core,
+            ServerEvent::InputDesktopChanged {
+                revision: 3,
+                state: InputDesktopState::DefaultActive
+            }
+        )));
+        assert!(!has_attach(&deliver(
+            &mut core,
+            ServerEvent::InputDesktopReady { revision: 2 }
+        )));
+        let effects = deliver(&mut core, ServerEvent::InputDesktopReady { revision: 3 });
+        assert_eq!(has_attach(&effects), !change_grant);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Input(_))));
+    }
+}
 
 #[test]
 fn takeover_blocks_late_activation_and_reset_ack_and_clears_pending_gesture() {
@@ -98,11 +155,26 @@ fn authority_is_confirmed_on_reconnect_and_old_generation_never_reclaims() {
     assert!(!core.remote_allowed());
     changed(&mut core, allowed(2, 4));
     assert!(!core.remote_allowed());
-    core.server(ServerEvent::InputDesktopChanged {revision:1,state:anyremote_session::InputDesktopState::DefaultActive},Instant::now()).unwrap();
+    core.server(
+        ServerEvent::InputDesktopChanged {
+            revision: 1,
+            state: anyremote_session::InputDesktopState::DefaultActive,
+        },
+        Instant::now(),
+    )
+    .unwrap();
     assert!(!core.remote_allowed());
-    core.server(ServerEvent::InputDesktopReady {revision:2},Instant::now()).unwrap();
+    core.server(
+        ServerEvent::InputDesktopReady { revision: 2 },
+        Instant::now(),
+    )
+    .unwrap();
     assert!(!core.remote_allowed());
-    core.server(ServerEvent::InputDesktopReady {revision:1},Instant::now()).unwrap();
+    core.server(
+        ServerEvent::InputDesktopReady { revision: 1 },
+        Instant::now(),
+    )
+    .unwrap();
     assert!(core.remote_allowed());
     assert!(!core.input.synchronized());
     assert!(!core.input.arming());
@@ -111,9 +183,20 @@ fn authority_is_confirmed_on_reconnect_and_old_generation_never_reclaims() {
     core.connection = Connection::Connected;
     assert!(!core.remote_allowed());
     changed(&mut core, allowed(2, 4));
-    core.server(ServerEvent::InputDesktopChanged {revision:1,state:anyremote_session::InputDesktopState::DefaultActive},Instant::now()).unwrap();
+    core.server(
+        ServerEvent::InputDesktopChanged {
+            revision: 1,
+            state: anyremote_session::InputDesktopState::DefaultActive,
+        },
+        Instant::now(),
+    )
+    .unwrap();
     assert!(!core.remote_allowed());
-    core.server(ServerEvent::InputDesktopReady {revision:1},Instant::now()).unwrap();
+    core.server(
+        ServerEvent::InputDesktopReady { revision: 1 },
+        Instant::now(),
+    )
+    .unwrap();
     assert!(core.remote_allowed());
 }
 

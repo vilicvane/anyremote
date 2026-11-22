@@ -9,6 +9,13 @@ pub(crate) enum SelectionTarget {
 }
 
 impl SelectionTarget {
+    pub fn display(self) -> Option<u64> {
+        match self {
+            Self::Desktop(id) => Some(id),
+            Self::Window(_) => None,
+        }
+    }
+
     pub fn window(self) -> Option<u64> {
         match self {
             Self::Window(id) => Some(id),

@@ -5,6 +5,53 @@ use std::collections::VecDeque;
 
 const CAPACITY: usize = 3;
 
+/// Routes media only to locally authorized, live attachments. Control and media
+/// can race at open; a newly bound decoder explicitly requests its first IDR.
+#[derive(Clone, Default)]
+pub(crate) struct FrameRoutes(
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Route>>>,
+);
+struct Route {
+    target: anyremote_session::ViewTarget,
+    frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
+}
+impl FrameRoutes {
+    pub fn bind(
+        &self,
+        id: u64,
+        target: anyremote_session::ViewTarget,
+        frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
+    ) {
+        frames.lock().expect("frame queue poisoned").recover();
+        self.0
+            .lock()
+            .expect("frame routes poisoned")
+            .insert(id, Route { target, frames });
+    }
+
+    pub fn retain(&self, mut live: impl FnMut(u64) -> bool) {
+        self.0
+            .lock()
+            .expect("frame routes poisoned")
+            .retain(|id, _| live(*id));
+    }
+
+    pub fn push(&self, frame: VideoFrame) -> bool {
+        let frames = self
+            .0
+            .lock()
+            .expect("frame routes poisoned")
+            .get(&frame.header.attachment)
+            .filter(|route| frame.header.mapping.matches_target(route.target))
+            .map(|route| route.frames.clone());
+        if let Some(frames) = frames {
+            frames.lock().expect("frame queue poisoned").push(frame);
+            return true;
+        }
+        false
+    }
+}
+
 pub struct QueuedFrame {
     pub frame: VideoFrame,
     pub reset_decoder: bool,
@@ -167,5 +214,45 @@ mod tests {
         assert_eq!(queue.notice(), Some((5, true, 2)));
         queue.push(frame(6, false));
         assert_eq!(queue.notice(), Some((6, true, 2)));
+    }
+
+    #[test]
+    fn prediction_loss_and_retirement_are_confined_to_their_window() {
+        use std::sync::{Arc, Mutex};
+        let routes = FrameRoutes::default();
+        let first = Arc::new(Mutex::new(FrameQueue::new()));
+        let second = Arc::new(Mutex::new(FrameQueue::new()));
+        let target = anyremote_session::ViewTarget::Window {
+            app_id: 9,
+            window_id: 1,
+        };
+        routes.bind(1, target, first.clone());
+        routes.bind(2, target, second.clone());
+        let for_view = |id, seq, key| {
+            let mut packet = frame(seq, key);
+            packet.header.attachment = id;
+            packet
+        };
+        assert!(routes.push(for_view(1, 1, true)));
+        assert!(routes.push(for_view(2, 1, true)));
+        for seq in 2..6 {
+            routes.push(for_view(1, seq, false));
+        }
+        assert!(first.lock().unwrap().pop().is_none());
+        assert_eq!(
+            second
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .frame
+                .header
+                .attachment,
+            2
+        );
+        routes.retain(|id| id == 2);
+        assert!(!routes.push(for_view(1, 6, true)));
+        assert!(routes.push(for_view(2, 2, false)));
+        assert!(!second.lock().unwrap().pop().unwrap().reset_decoder);
     }
 }

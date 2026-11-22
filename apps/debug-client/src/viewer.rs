@@ -1,12 +1,13 @@
 use crate::attachment_switch::SelectionTarget;
 use crate::hit_test::GestureOutcome;
-use crate::viewport::{self, Crop, LocalViewport};
+use crate::viewport::{self, Crop, LocalViewport, Popup};
 use anyhow::{Result, ensure};
 use anyremote_input::{Button, RawKey};
-use anyremote_session::{WindowHit, WindowInfo, media::VideoHeader};
+use anyremote_session::{DisplayInfo, WindowHit, WindowInfo, media::VideoHeader};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    rc::Rc,
 };
 use windows::{
     Win32::{
@@ -20,6 +21,8 @@ use windows::{
     core::w,
 };
 
+#[path = "viewer_popup.rs"]
+mod popup;
 #[path = "viewer_ui.rs"]
 mod ui;
 pub use ui::Action;
@@ -58,21 +61,16 @@ pub enum Event {
     Action(Action),
 }
 
+#[path = "viewer_state.rs"]
+mod state;
+use state::{NativeState, current};
+pub(crate) use state::{current as surface_context, enter_window};
+
 thread_local! {
-    static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
-    static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
-    static EXACT_VIDEO_RESIZE: Cell<bool> = const { Cell::new(false) };
-    static SURFACE_EMPTY: Cell<bool> = const { Cell::new(true) };
-    static MAPPED_ONLY: Cell<bool> = const { Cell::new(false) };
-    static PRESENTED: Cell<Option<Picture>> = const { Cell::new(None) };
-    static MODAL_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static MAPPED_VIEW: Cell<Option<MappedView>> = const { Cell::new(None) };
+    static EVENTS: RefCell<VecDeque<(u64, Event)>> = const { RefCell::new(VecDeque::new()) };
     static MODAL_SERVICE: RefCell<Option<Service>> = const { RefCell::new(None) };
     static SERVICING_MODAL: Cell<bool> = const { Cell::new(false) };
-    static CHORDED_PRESS: Cell<bool> = const { Cell::new(false) };
-    static NEXT_PRESS: Cell<u64> = const { Cell::new(0) };
-    static LEFT_PRESS: Cell<Option<(u64, [i32;2])>> = const { Cell::new(None) };
-    static FRAME_GESTURE: Cell<Option<FrameGesture>> = const { Cell::new(None) };
+    static MODAL_WINDOW: Cell<HWND> = Cell::new(HWND::default());
 }
 
 /// During SC_MOVE / SC_SIZE User32 runs its own event loop. Network and
@@ -109,7 +107,7 @@ fn service_modal(hwnd: HWND) {
                 let _ = PostMessageW(Some(hwnd), WAKE, WPARAM(0), LPARAM(0));
             }
             Some(u32::MAX) => {}
-            Some(delay) if MODAL_DEPTH.get() != 0 => {
+            Some(delay) if current().modal_depth.get() != 0 => {
                 SetTimer(Some(hwnd), MODAL_DEADLINE, delay, None);
             }
             Some(_) => {}
@@ -141,13 +139,19 @@ pub(crate) struct SurfacePoint {
 
 impl SurfacePoint {
     fn capture(hwnd: HWND, local: [i32; 2]) -> Self {
-        let picture = PRESENTED.get();
+        let picture = current().presented.get();
         let extent = client_extent(hwnd).ok();
+        let point = picture.and_then(|p| {
+            let size = extent?;
+            p.crop
+                .point(local, size)
+                .or_else(|| popup::image_point(local, p.crop, size))
+        });
         Self {
-            press: LEFT_PRESS.get().map_or(0, |(press, _)| press),
+            press: current().left_press.get().map_or(0, |(press, _)| press),
             route: picture.map(|p| (p.attachment, p.mapping)),
-            point: picture.and_then(|p| p.crop.point(local, extent?)),
-            signed: picture.and_then(|p| p.crop.signed_point(local, extent?)),
+            point,
+            signed: point.or_else(|| picture.and_then(|p| p.crop.signed_point(local, extent?))),
         }
     }
     pub fn in_frame(self, frame: &VideoHeader) -> Option<[i32; 2]> {
@@ -176,7 +180,8 @@ fn layout_picture(hwnd: HWND) {
         if let Ok(surface) = GetWindow(hwnd, GW_CHILD)
             && let Ok(client) = client_extent(hwnd)
         {
-            let size = PRESENTED
+            let size = current()
+                .presented
                 .get()
                 .map_or(client, |picture| viewport::fit(picture.crop.size, client));
             let _ = MoveWindow(
@@ -192,10 +197,10 @@ fn layout_picture(hwnd: HWND) {
 }
 
 fn viewport_changed(hwnd: HWND) {
-    if EXACT_VIDEO_RESIZE.get() || MODAL_DEPTH.get() != 0 {
+    if current().exact_video_resize.get() || current().modal_depth.get() != 0 {
         return;
     }
-    let Some(mut view) = MAPPED_VIEW.get() else {
+    let Some(mut view) = current().mapped_view.get() else {
         return;
     };
     let Ok(size) = client_extent(hwnd) else {
@@ -210,7 +215,7 @@ fn viewport_changed(hwnd: HWND) {
     };
     if view.last_viewport != Some(current) {
         view.last_viewport = Some(current);
-        MAPPED_VIEW.set(Some(view));
+        state::current().mapped_view.set(Some(view));
         enqueue(Event::Viewport {
             attachment: view.attachment,
             current,
@@ -219,34 +224,49 @@ fn viewport_changed(hwnd: HWND) {
 }
 
 pub(crate) fn enqueue(event: Event) {
+    let owner = current().id;
     EVENTS.with_borrow_mut(|events| {
         if let Event::Viewport {
             attachment,
             current,
             ..
         } = &event
-            && let Some(Event::Viewport {
-                attachment: last,
-                current: latest,
-                ..
-            }) = events.back_mut()
+            && let Some((
+                last_owner,
+                Event::Viewport {
+                    attachment: last,
+                    current: latest,
+                    ..
+                },
+            )) = events.back_mut()
+            && *last_owner == owner
             && last == attachment
         {
             *latest = *current;
             return;
         }
-        if matches!(event, Event::Move(_)) && matches!(events.back(), Some(Event::Move(_))) {
+        if matches!(event, Event::Move(_))
+            && matches!(events.back(), Some((id, Event::Move(_))) if *id == owner)
+        {
             events.pop_back();
         }
         if events.len() >= MAX_EVENTS {
-            events.clear();
-            events.push_back(Event::Overflow);
+            // A dropped key-up must release held input on its owning view.
+            let mut owners: Vec<_> = events.drain(..).map(|(id, _)| id).collect();
+            owners.sort_unstable();
+            owners.dedup();
+            events.extend(owners.into_iter().map(|id| (id, Event::Overflow)));
         }
-        events.push_back(event);
+        events.push_back((owner, event));
     });
 }
 
+#[cfg(test)]
 pub fn drain() -> Vec<Event> {
+    drain_routed().into_iter().map(|(_, event)| event).collect()
+}
+
+pub fn drain_routed() -> Vec<(u64, Event)> {
     EVENTS.with_borrow_mut(|events| events.drain(..).collect())
 }
 
@@ -260,11 +280,16 @@ unsafe extern "system" fn surface_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if MAPPED_ONLY.get() {
+    let _scope = state::dispatch_scope(hwnd, message);
+
+    if let Some(result) = popup::message(hwnd, message, wparam, lparam) {
+        return result;
+    }
+    if current().mapped_only.get() {
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
             && crate::hit_test::modifier(wparam.0 as u16)
         {
-            CHORDED_PRESS.set(true);
+            current().chorded_press.set(true);
         }
         // SAFETY: these are the unmodified arguments of this surface's window procedure.
         if let Some(result) = unsafe { crate::native_ime::message(hwnd, message, wparam, lparam) } {
@@ -305,12 +330,12 @@ unsafe extern "system" fn surface_proc(
                                 .any(|key| GetKeyState(i32::from(key.0)) < 0),
                         )
                     {
-                        CHORDED_PRESS.set(false);
+                        current().chorded_press.set(false);
                         let [x, y] = point(lparam);
                         let mut screen = POINT { x, y };
-                        let press = NEXT_PRESS.get().wrapping_add(1).max(1);
-                        NEXT_PRESS.set(press);
-                        LEFT_PRESS.set(
+                        let press = current().next_press.get().wrapping_add(1).max(1);
+                        current().next_press.set(press);
+                        current().left_press.set(
                             ClientToScreen(hwnd, &mut screen)
                                 .as_bool()
                                 .then_some((press, [screen.x, screen.y])),
@@ -318,14 +343,14 @@ unsafe extern "system" fn surface_proc(
                     } else {
                         // Chords stay on the input path and cannot initiate a native window drag.
                         if button == Button::Left {
-                            LEFT_PRESS.set(None);
+                            current().left_press.set(None);
                         }
-                        CHORDED_PRESS.set(true);
+                        current().chorded_press.set(true);
                     }
                 } else if wparam.0 & 0x73 == 0 && GetCapture() == hwnd {
-                    RELEASING_CAPTURE.set(true);
+                    current().releasing_capture.set(true);
                     let _ = ReleaseCapture();
-                    RELEASING_CAPTURE.set(false);
+                    current().releasing_capture.set(false);
                 }
             }
             enqueue(Event::Button(
@@ -334,7 +359,7 @@ unsafe extern "system" fn surface_proc(
                 down,
             ));
             if !down && button == Button::Left {
-                LEFT_PRESS.set(None);
+                current().left_press.set(None);
             }
             return LRESULT(1);
         }
@@ -352,11 +377,11 @@ unsafe extern "system" fn surface_proc(
         }
         WM_SETFOCUS => enqueue(Event::Focus(true)),
         WM_KILLFOCUS => {
-            LEFT_PRESS.set(None);
+            current().left_press.set(None);
             enqueue(Event::Focus(false));
         }
-        WM_CANCELMODE | WM_CAPTURECHANGED if !RELEASING_CAPTURE.get() => {
-            LEFT_PRESS.set(None);
+        WM_CANCELMODE | WM_CAPTURECHANGED if !current().releasing_capture.get() => {
+            current().left_press.set(None);
             enqueue(Event::CaptureLost);
         }
         WM_CLOSE => {
@@ -370,7 +395,7 @@ unsafe extern "system" fn surface_proc(
             unsafe {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
-                if SURFACE_EMPTY.get() {
+                if current().surface_empty.get() {
                     FillRect(dc, &paint.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
                 }
                 let _ = EndPaint(hwnd, &paint);
@@ -389,20 +414,29 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if MAPPED_ONLY.get() && message == WM_MOVE {
+    let _scope = state::dispatch_scope(hwnd, message);
+
+    if current().mapped_only.get() && message == WM_MOVE {
         // SAFETY: the sole child of the mapped window is its owned video HWND.
         if let Ok(surface) = unsafe { GetWindow(hwnd, GW_CHILD) } {
             crate::native_ime::reposition(surface);
         }
     }
     match message {
+        WM_WINDOWPOSCHANGED if current().mapped_only.get() => {
+            // SAFETY: let Windows deliver the implied move/size messages first
+            // so the child letterbox and owner visibility have already settled.
+            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            let _ = popup::reposition(hwnd);
+            return result;
+        }
         START_FRAME_GESTURE => {
             let Some(FrameGesture {
                 press,
                 attachment,
                 hit,
                 deadline,
-            }) = FRAME_GESTURE.take()
+            }) = current().frame_gesture.take()
             else {
                 return LRESULT(0);
             };
@@ -411,7 +445,8 @@ unsafe extern "system" fn window_proc(
             // A changed focus/attachment is never translated back into a remote DOWN.
             unsafe {
                 if std::time::Instant::now() < deadline
-                    && MAPPED_VIEW
+                    && current()
+                        .mapped_view
                         .get()
                         .is_some_and(|v| v.attachment == attachment)
                     && let Ok(surface) = GetWindow(hwnd, GW_CHILD)
@@ -419,12 +454,12 @@ unsafe extern "system" fn window_proc(
                     && GetForegroundWindow() == hwnd
                 {
                     outcome = GestureOutcome::Released;
-                    if let Some((held, screen)) = LEFT_PRESS.get()
+                    if let Some((held, screen)) = current().left_press.get()
                         && held == press
                         && GetCapture() == surface
                         && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
                     {
-                        let chord = CHORDED_PRESS.get()
+                        let chord = current().chorded_press.get()
                             || [
                                 VK_RBUTTON,
                                 VK_MBUTTON,
@@ -446,10 +481,10 @@ unsafe extern "system" fn window_proc(
                             i16::try_from(screen[1]),
                         ) {
                             enqueue(Event::FrameGesture(press, GestureOutcome::Started));
-                            LEFT_PRESS.set(None);
-                            RELEASING_CAPTURE.set(true);
+                            current().left_press.set(None);
+                            current().releasing_capture.set(true);
                             let _ = ReleaseCapture();
-                            RELEASING_CAPTURE.set(false);
+                            current().releasing_capture.set(false);
                             let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
                             return DefWindowProcW(
                                 hwnd,
@@ -464,35 +499,39 @@ unsafe extern "system" fn window_proc(
             enqueue(Event::FrameGesture(press, outcome));
             return LRESULT(0);
         }
-        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP if MAPPED_ONLY.get() => {
-            let depth = MODAL_DEPTH.get();
-            MODAL_DEPTH.set(depth + 1);
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP if current().mapped_only.get() => {
+            let depth = current().modal_depth.get();
+            current().modal_depth.set(depth + 1);
             if depth == 0 {
+                MODAL_WINDOW.set(hwnd);
                 enqueue(Event::Focus(false));
                 service_modal(hwnd);
             }
             return LRESULT(0);
         }
-        WAKE if MODAL_DEPTH.get() != 0 => {
+        WAKE if !MODAL_WINDOW.get().0.is_null() => {
+            let modal = MODAL_WINDOW.get();
+            let _scope = enter_window(modal);
+            service_modal(modal);
+            return LRESULT(0);
+        }
+        WM_TIMER if current().modal_depth.get() != 0 && wparam.0 == MODAL_DEADLINE => {
             service_modal(hwnd);
             return LRESULT(0);
         }
-        WM_TIMER if MODAL_DEPTH.get() != 0 && wparam.0 == MODAL_DEADLINE => {
-            service_modal(hwnd);
-            return LRESULT(0);
-        }
-        WM_EXITSIZEMOVE | WM_EXITMENULOOP if MAPPED_ONLY.get() => {
-            let depth = MODAL_DEPTH.get().saturating_sub(1);
-            MODAL_DEPTH.set(depth);
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP if current().mapped_only.get() => {
+            let depth = current().modal_depth.get().saturating_sub(1);
+            current().modal_depth.set(depth);
             if depth != 0 {
                 return LRESULT(0);
             }
+            MODAL_WINDOW.set(HWND::default());
             viewport_changed(hwnd);
             // SAFETY: release this window's private deadline timer. Resume
             // native input only if the video child still owns keyboard focus.
             unsafe {
                 let _ = KillTimer(Some(hwnd), MODAL_DEADLINE);
-                if MAPPED_VIEW.get().is_some()
+                if current().mapped_view.get().is_some()
                     && GetWindow(hwnd, GW_CHILD).is_ok_and(|w| GetFocus() == w)
                 {
                     enqueue(Event::Focus(true));
@@ -500,7 +539,7 @@ unsafe extern "system" fn window_proc(
             }
             return LRESULT(0);
         }
-        WM_SETFOCUS if MAPPED_ONLY.get() => {
+        WM_SETFOCUS if current().mapped_only.get() => {
             // SAFETY: the video child is the mapped window's sole content.
             unsafe {
                 if let Ok(surface) = GetWindow(hwnd, GW_CHILD) {
@@ -508,14 +547,14 @@ unsafe extern "system" fn window_proc(
                 }
             }
         }
-        WM_SIZE if MAPPED_ONLY.get() => {
+        WM_SIZE if current().mapped_only.get() => {
             layout_picture(hwnd);
-            if wparam.0 != SIZE_MINIMIZED as usize && MODAL_DEPTH.get() == 0 {
+            if wparam.0 != SIZE_MINIMIZED as usize && current().modal_depth.get() == 0 {
                 viewport_changed(hwnd);
             }
         }
         WM_SIZE => ui::layout(hwnd),
-        WM_GETMINMAXINFO if !MAPPED_ONLY.get() && !EXACT_VIDEO_RESIZE.get() => {
+        WM_GETMINMAXINFO if !current().mapped_only.get() && !current().exact_video_resize.get() => {
             if let Ok(work) = work_area(hwnd) {
                 // SAFETY: this message supplies a writable MINMAXINFO for this callback.
                 let minimum = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
@@ -531,7 +570,7 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             // SAFETY: WM_DPICHANGED provides a live RECT for the duration of this callback.
             let suggested = unsafe { *(lparam.0 as *const RECT) };
-            let previous = EXACT_VIDEO_RESIZE.replace(true);
+            let previous = current().exact_video_resize.replace(true);
             // SAFETY: resize only this owned top-level window to the system's suggested bounds.
             unsafe {
                 let _ = SetWindowPos(
@@ -544,11 +583,11 @@ unsafe extern "system" fn window_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            EXACT_VIDEO_RESIZE.set(previous);
-            if MAPPED_ONLY.get() {
-                if let Some(mut view) = MAPPED_VIEW.get() {
+            current().exact_video_resize.set(previous);
+            if current().mapped_only.get() {
+                if let Some(mut view) = current().mapped_view.get() {
                     view.dpi = u32::from(wparam.0 as u16).max(1);
-                    MAPPED_VIEW.set(Some(view));
+                    current().mapped_view.set(Some(view));
                 }
                 layout_picture(hwnd);
                 viewport_changed(hwnd);
@@ -557,7 +596,7 @@ unsafe extern "system" fn window_proc(
                 ui::layout(hwnd);
             }
         }
-        WM_COMMAND if !MAPPED_ONLY.get() => {
+        WM_COMMAND if !current().mapped_only.get() => {
             ui::command(wparam);
             return LRESULT(0);
         }
@@ -587,7 +626,7 @@ fn native_hit(hit: WindowHit) -> Option<u32> {
     })
 }
 
-fn work_area(hwnd: HWND) -> Result<RECT> {
+fn monitor_info(hwnd: HWND) -> Result<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -600,7 +639,11 @@ fn work_area(hwnd: HWND) -> Result<RECT> {
             "cannot query monitor work area"
         );
     }
-    Ok(info.rcWork)
+    Ok(info)
+}
+
+fn work_area(hwnd: HWND) -> Result<RECT> {
+    Ok(monitor_info(hwnd)?.rcWork)
 }
 
 fn outer_for_client(work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> {
@@ -633,19 +676,25 @@ fn outer_for_client(work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> 
 pub struct Viewer {
     hwnd: HWND,
     surface: HWND,
-    previous_dpi: DPI_AWARENESS_CONTEXT,
+    state: Rc<NativeState>,
+    last_title: RefCell<String>,
+    _classes: state::Classes,
+    _dpi: Rc<state::Dpi>,
 }
 
 impl Viewer {
     pub fn new(no_activate: bool, mapped_only: bool) -> Result<Self> {
-        MAPPED_ONLY.set(mapped_only);
-        // SAFETY: this thread's DPI context is changed before creating its own window.
-        let previous_dpi =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        ensure!(
-            !previous_dpi.0.is_null(),
-            "cannot enable physical-pixel DPI context"
-        );
+        Self::create(no_activate, mapped_only, None)
+    }
+
+    fn create(
+        no_activate: bool,
+        mapped_only: bool,
+        position: Option<crate::desktop_resume::WindowPosition>,
+    ) -> Result<Self> {
+        let dpi = state::Dpi::acquire()?;
+        let state = NativeState::new(mapped_only);
+        let _scope = state.enter();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             lpszClassName: w!("AnyRemoteDebugViewer"),
@@ -659,11 +708,6 @@ impl Viewer {
             },
             ..Default::default()
         };
-        ensure!(
-            // SAFETY: the static class/procedure remain live through all owned windows.
-            unsafe { RegisterClassW(&class) } != 0,
-            "cannot register viewer class"
-        );
         let surface_class = WNDCLASSW {
             lpfnWndProc: Some(surface_proc),
             lpszClassName: w!("AnyRemoteDebugVideoSurface"),
@@ -672,11 +716,17 @@ impl Viewer {
             hbrBackground: unsafe { HBRUSH(GetStockObject(BLACK_BRUSH).0) },
             ..Default::default()
         };
-        ensure!(
-            // SAFETY: the surface class/procedure remain live until all owned windows close.
-            unsafe { RegisterClassW(&surface_class) } != 0,
-            "cannot register video surface class"
-        );
+        let classes = state::Classes::acquire(&class, &surface_class)?;
+        let [left, top, width, height] =
+            position.map_or([CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820], |p| {
+                let [left, top, right, bottom] = p.bounds;
+                [left, top, right - left, bottom - top]
+            });
+        let mut style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        if position.is_some_and(|p| p.maximized) {
+            style |= WS_MAXIMIZE;
+        }
+
         // SAFETY: create one owned window; no raw user data or callbacks escape the thread.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -687,11 +737,11 @@ impl Viewer {
                 },
                 class.lpszClassName,
                 w!("AnyRemote protocol debug viewer"),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                1280,
-                820,
+                style,
+                left,
+                top,
+                width,
+                height,
                 None,
                 None,
                 None,
@@ -701,24 +751,29 @@ impl Viewer {
         let mut viewer = Self {
             hwnd,
             surface: HWND::default(),
-            previous_dpi,
+            state,
+            last_title: RefCell::new("AnyRemote protocol debug viewer".into()),
+            _classes: classes,
+            _dpi: dpi,
         };
-        let work = work_area(hwnd)?;
-        // SAFETY: the native window now has its actual monitor DPI, before being shown.
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
-        let width = ((1100 * u64::from(dpi) / 96) as i32).min(work.right - work.left);
-        let height = ((760 * u64::from(dpi) / 96) as i32).min(work.bottom - work.top);
-        // SAFETY: size/center only the new owned window, fitting the current work area.
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                work.left + (work.right - work.left - width) / 2,
-                work.top + (work.bottom - work.top - height) / 2,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
+        if position.is_none() {
+            let work = work_area(hwnd)?;
+            // SAFETY: the native window now has its actual monitor DPI, before being shown.
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let width = ((1100 * u64::from(dpi) / 96) as i32).min(work.right - work.left);
+            let height = ((760 * u64::from(dpi) / 96) as i32).min(work.bottom - work.top);
+            // SAFETY: size/center only the new owned window, fitting the current work area.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    work.left + (work.right - work.left - width) / 2,
+                    work.top + (work.bottom - work.top - height) / 2,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
         }
         // SAFETY: this video child belongs to our top-level window and owning thread.
         viewer.surface = unsafe {
@@ -761,42 +816,94 @@ impl Viewer {
         Ok(viewer)
     }
 
+    pub(crate) fn id(&self) -> u64 {
+        self.state.id
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
 
     pub fn source_crop(&self, header: &VideoHeader) -> Crop {
-        Crop::for_frame(header, MAPPED_ONLY.get())
+        Crop::for_frame(header, self.state.mapped_only.get())
     }
 
     pub fn image_rect_to_surface(&self, header: &VideoHeader, rect: [i32; 4]) -> Option<[i32; 4]> {
-        self.source_crop(header).local_rect(rect, self.size().ok()?)
+        let _scope = self.state.enter();
+        let root = self.source_crop(header);
+        let extent = self.size().ok()?;
+        root.local_rect(rect, extent)
+            .or_else(|| popup::caret(rect, root, extent))
     }
 
-    pub fn set_picture(&self, header: &VideoHeader, crop: Crop) {
-        let old = PRESENTED.replace(Some(Picture {
+    pub fn popup_window(&self, header: &VideoHeader, crop: Crop) -> Result<Option<(HWND, Popup)>> {
+        let _scope = self.state.enter();
+        let Some(layer) = self
+            .state
+            .mapped_only
+            .get()
+            .then(|| Popup::for_frame(header, crop))
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        Ok(Some((popup::window(self.hwnd)?, layer)))
+    }
+
+    pub fn set_picture(
+        &self,
+        header: &VideoHeader,
+        crop: Crop,
+        popup: Option<Popup>,
+    ) -> Result<()> {
+        let _scope = self.state.enter();
+        let old = self.state.presented.replace(Some(Picture {
             attachment: header.attachment,
             mapping: header.mapping_id,
             crop,
         }));
-        if MAPPED_ONLY.get() && old.map(|p| p.crop.size) != Some(crop.size) {
+        if self.state.mapped_only.get() && old.map(|p| p.crop.size) != Some(crop.size) {
             layout_picture(self.hwnd);
         }
+        popup::update(self.hwnd, self.surface, crop, popup)
     }
 
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
         // SAFETY: top-level HWND belongs to this viewer thread and is PMv2.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let extent = viewport::local_client_extent(window, dpi);
+        self.configure_extent(
+            extent,
+            dpi,
+            Some(MappedView {
+                attachment,
+                dpi,
+                last_viewport: None,
+            }),
+        )
+    }
+
+    pub fn configure_desktop(&self, display: &DisplayInfo) -> Result<()> {
+        // SAFETY: this PMv2 top-level HWND belongs to the viewer thread.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
+        let [left, top, right, bottom] = display.bounds;
+        let size = [right.abs_diff(left), bottom.abs_diff(top)];
+        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None)
+    }
+
+    fn configure_extent(
+        &self,
+        extent: [u32; 2],
+        dpi: u32,
+        mapping: Option<MappedView>,
+    ) -> Result<()> {
+        let _scope = self.state.enter();
+        popup::clear();
         let work = work_area(self.hwnd)?;
         let [w, h] = outer_for_client(work, dpi, extent)?;
-        MAPPED_VIEW.set(Some(MappedView {
-            attachment,
-            dpi,
-            last_viewport: None,
-        }));
-        PRESENTED.set(None);
-        EXACT_VIDEO_RESIZE.set(true);
+        self.state.mapped_view.set(mapping);
+        self.state.presented.set(None);
+        self.state.exact_video_resize.set(true);
         let result = (|| -> Result<()> {
             // SAFETY: position only the new mapping within its chosen monitor's work area.
             unsafe {
@@ -812,8 +919,8 @@ impl Viewer {
             }
             Ok(())
         })();
-        EXACT_VIDEO_RESIZE.set(false);
-        if result.is_ok() {
+        self.state.exact_video_resize.set(false);
+        if result.is_ok() && mapping.is_some() {
             viewport_changed(self.hwnd);
         }
         result
@@ -822,9 +929,15 @@ impl Viewer {
     /// Reopening a failed mapping retries its current viewport at the same
     /// screen location. Ordinary refocus leaves the source untouched.
     pub fn retry_viewport(&self, attachment: u64) {
-        if let Some(mut view) = MAPPED_VIEW.get().filter(|v| v.attachment == attachment) {
+        let _scope = self.state.enter();
+        if let Some(mut view) = self
+            .state
+            .mapped_view
+            .get()
+            .filter(|v| v.attachment == attachment)
+        {
             view.last_viewport = None;
-            MAPPED_VIEW.set(Some(view));
+            self.state.mapped_view.set(Some(view));
             viewport_changed(self.hwnd);
         }
     }
@@ -837,13 +950,15 @@ impl Viewer {
         requested: LocalViewport,
         actual: [u32; 2],
     ) -> Result<()> {
-        let Some(mut view) = MAPPED_VIEW
+        let Some(mut view) = self
+            .state
+            .mapped_view
             .get()
             .filter(|v| v.attachment == attachment && v.last_viewport == Some(requested))
         else {
             return Ok(());
         };
-        if actual == requested.size || actual.contains(&0) || MODAL_DEPTH.get() != 0 {
+        if actual == requested.size || actual.contains(&0) || self.state.modal_depth.get() != 0 {
             return Ok(());
         }
         // SAFETY: the current monitor and native frame belong to our own HWND.
@@ -853,7 +968,7 @@ impl Viewer {
             }
             let work = work_area(self.hwnd)?;
             let [w, h] = outer_for_client(work, view.dpi, actual)?;
-            let previous = EXACT_VIDEO_RESIZE.replace(true);
+            let previous = self.state.exact_video_resize.replace(true);
             let result = SetWindowPos(
                 self.hwnd,
                 None,
@@ -863,24 +978,102 @@ impl Viewer {
                 h,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            EXACT_VIDEO_RESIZE.set(previous);
+            self.state.exact_video_resize.set(previous);
             result?;
             view.last_viewport = Some(LocalViewport {
                 dpi: view.dpi,
                 size: client_extent(self.hwnd)?,
             });
-            MAPPED_VIEW.set(Some(view));
+            self.state.mapped_view.set(Some(view));
         }
         Ok(())
     }
 
     pub fn title(&self, value: &str) -> Result<()> {
+        if self.last_title.borrow().as_str() == value {
+            return Ok(());
+        }
         let text: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
         // SAFETY: SetWindowText copies this string during the synchronous call.
         unsafe {
             SetWindowTextW(self.hwnd, windows::core::PCWSTR(text.as_ptr()))?;
         }
+        self.last_title.replace(value.to_owned());
         Ok(())
+    }
+
+    pub(crate) fn position(&self) -> Option<crate::desktop_resume::WindowPosition> {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let monitor = monitor_info(self.hwnd).ok()?;
+        // SAFETY: User32 supplies the normal (unmaximized) bounds in workspace
+        // coordinates even while this window is maximized or minimized.
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement).ok()? };
+        let rect = placement.rcNormalPosition;
+        let dx = monitor.rcWork.left - monitor.rcMonitor.left;
+        let dy = monitor.rcWork.top - monitor.rcMonitor.top;
+        Some(crate::desktop_resume::WindowPosition {
+            bounds: [
+                rect.left + dx,
+                rect.top + dy,
+                rect.right + dx,
+                rect.bottom + dy,
+            ],
+            maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                || placement.flags.contains(WPF_RESTORETOMAXIMIZED),
+            minimized: placement.showCmd == SW_SHOWMINIMIZED.0 as u32,
+        })
+    }
+
+    pub(crate) fn for_mapping(
+        saved: Option<crate::desktop_resume::WindowPosition>,
+        app: Option<u64>,
+    ) -> Result<(Self, bool)> {
+        let saved = saved.filter(|p| {
+            let [left, top, right, bottom] = p.bounds;
+            let rect = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            // SAFETY: monitor lookup only, on the viewer's PMv2 thread.
+            right > left
+                && bottom > top
+                && !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }
+                    .0
+                    .is_null()
+        });
+        let viewer = Self::create(false, true, saved)?;
+        if let Some(position) = saved {
+            // SAFETY: use the DPI of the newly created HWND on its actual monitor.
+            let dpi = unsafe { GetDpiForWindow(viewer.hwnd) }.max(1);
+            viewer
+                .state
+                .mapped_view
+                .set(app.map(|attachment| MappedView {
+                    attachment,
+                    dpi,
+                    last_viewport: None,
+                }));
+            viewer.state.resume_minimized.set(position.minimized);
+        }
+        Ok((viewer, saved.is_some()))
+    }
+
+    pub(crate) fn show_background(&self) {
+        // SAFETY: showing the existing placement must not restore a maximized
+        // window or transfer focus to a view reopened after an interruption.
+        unsafe {
+            let command = if self.state.resume_minimized.replace(false) {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_SHOWNA
+            };
+            let _ = ShowWindow(self.hwnd, command);
+        }
     }
 
     pub fn show_mapping(&self) {
@@ -901,13 +1094,15 @@ impl Viewer {
     }
 
     pub fn hide_mapping(&self) {
-        LEFT_PRESS.set(None);
-        FRAME_GESTURE.set(None);
-        MAPPED_VIEW.set(None);
-        PRESENTED.set(None);
+        let _scope = self.state.enter();
+        popup::clear();
+        self.state.left_press.set(None);
+        self.state.frame_gesture.set(None);
+        self.state.mapped_view.set(None);
+        self.state.presented.set(None);
         // SAFETY: the viewer owns its top-level window on this GUI thread.
         unsafe {
-            if MODAL_DEPTH.get() != 0 {
+            if self.state.modal_depth.get() != 0 {
                 let _ = PostMessageW(Some(self.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
             }
             if GetCapture() == self.surface {
@@ -927,15 +1122,15 @@ impl Viewer {
     }
 
     pub fn cancel_frame_gesture(&self) {
-        FRAME_GESTURE.set(None);
-        LEFT_PRESS.set(None);
+        self.state.frame_gesture.set(None);
+        self.state.left_press.set(None);
         // SAFETY: release only capture held by our own video surface. This is
         // an intentional cancellation, including at a viewport transition.
         unsafe {
             if GetCapture() == self.surface {
-                let previous = RELEASING_CAPTURE.replace(true);
+                let previous = self.state.releasing_capture.replace(true);
                 let _ = ReleaseCapture();
-                RELEASING_CAPTURE.set(previous);
+                self.state.releasing_capture.set(previous);
             }
         }
     }
@@ -947,7 +1142,7 @@ impl Viewer {
         hit: WindowHit,
         deadline: std::time::Instant,
     ) -> Result<()> {
-        FRAME_GESTURE.set(Some(FrameGesture {
+        self.state.frame_gesture.set(Some(FrameGesture {
             press,
             attachment,
             hit,
@@ -962,8 +1157,10 @@ impl Viewer {
     }
 
     pub fn clear_surface(&self) {
-        PRESENTED.set(None);
-        SURFACE_EMPTY.set(true);
+        let _scope = self.state.enter();
+        popup::clear();
+        self.state.presented.set(None);
+        self.state.surface_empty.set(true);
         // SAFETY: the old swapchain has been dropped; redraw only our child window.
         unsafe {
             let _ = InvalidateRect(Some(self.surface), None, false);
@@ -972,7 +1169,7 @@ impl Viewer {
     }
 
     pub fn surface_presented(&self) {
-        SURFACE_EMPTY.set(false);
+        self.state.surface_empty.set(false);
     }
 
     pub fn set_views(&self, windows: Vec<(SelectionTarget, String)>) {
@@ -1005,7 +1202,7 @@ impl Viewer {
 
     /// Handle Tab navigation only in local controls. The video surface keeps raw Tab.
     pub fn local_message(&self, message: &MSG) -> bool {
-        if MAPPED_ONLY.get() {
+        if self.state.mapped_only.get() {
             return false;
         }
         // SAFETY: inspect focus and let Windows navigate only our local child controls.
@@ -1036,7 +1233,7 @@ impl Viewer {
         );
         // SAFETY: query DPI of our live top-level window.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        let client = if MAPPED_ONLY.get() {
+        let client = if self.state.mapped_only.get() {
             size.map(|value| value as i32)
         } else {
             ui::client_extent_for_video(size, dpi)
@@ -1055,7 +1252,7 @@ impl Viewer {
                 WINDOW_EX_STYLE::default(),
                 dpi,
             )?;
-            EXACT_VIDEO_RESIZE.set(true);
+            self.state.exact_video_resize.set(true);
             let result = SetWindowPos(
                 self.hwnd,
                 None,
@@ -1065,7 +1262,7 @@ impl Viewer {
                 rect.bottom - rect.top,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            EXACT_VIDEO_RESIZE.set(false);
+            self.state.exact_video_resize.set(false);
             result?;
         }
         Ok(())
@@ -1093,13 +1290,15 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        let _scope = self.state.enter();
+        popup::destroy();
         // SAFETY: the owner thread destroys only its window and restores its prior DPI context.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
-            ui::destroy();
-            let _ = UnregisterClassW(w!("AnyRemoteDebugVideoSurface"), None);
-            let _ = UnregisterClassW(w!("AnyRemoteDebugViewer"), None);
-            SetThreadDpiAwarenessContext(self.previous_dpi);
+            if !self.state.mapped_only.get() {
+                ui::destroy();
+            }
+            EVENTS.with_borrow_mut(|events| events.retain(|(id, _)| *id != self.state.id));
         }
     }
 }
@@ -1128,13 +1327,108 @@ pub fn wake_window(window: isize, owner_thread: u32) {
 }
 
 #[cfg(test)]
+static VIEWER_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+#[path = "viewer_popup_test.rs"]
+mod popup_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support;
     use std::rc::Rc;
 
     #[test]
+    fn two_hwnds_keep_input_geometry_and_close_events_separate() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let first = Viewer::new(true, true).unwrap();
+        let second = Viewer::new(true, true).unwrap();
+        let first_id = first.id();
+        let second_id = second.id();
+        assert_ne!(first.hwnd(), second.hwnd());
+        first
+            .configure_mapping(10, &test_support::window(false, 1))
+            .unwrap();
+        second
+            .configure_mapping(20, &test_support::window(false, 1))
+            .unwrap();
+        drain_routed();
+        // SAFETY: both messages go only to this test's own hidden window.
+        unsafe {
+            SendMessageW(first.hwnd(), WM_CLOSE, None, None);
+            SendMessageW(second.surface_hwnd(), WM_MOUSEMOVE, None, Some(LPARAM(1)));
+        }
+        let routed = drain_routed();
+        assert!(
+            routed
+                .iter()
+                .any(|(id, e)| *id == first_id && matches!(e, Event::Close))
+        );
+        assert!(
+            routed
+                .iter()
+                .any(|(id, e)| *id == second_id && matches!(e, Event::Move(_)))
+        );
+        drop(first);
+        second.retry_viewport(20);
+        assert!(
+            drain_routed()
+                .iter()
+                .any(|(id, e)| *id == second_id
+                    && matches!(e, Event::Viewport { attachment: 20, .. }))
+        );
+    }
+
+    #[test]
+    fn hidden_monitor_switch_sizes_each_display_without_sending_an_app_viewport() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        // SAFETY: query only the hidden test window owned by this thread.
+        let dpi = unsafe { GetDpiForWindow(viewer.hwnd) };
+        for (id, bounds, expected) in [
+            (20, [-320, 0, 0, 200], [320, 200]),
+            (21, [0, -256, 144, 0], [144, 256]),
+        ] {
+            let display = DisplayInfo {
+                display_id: id,
+                name: format!("monitor {id}"),
+                revision: 1,
+                bounds,
+                dpi,
+                primary: false,
+            };
+            viewer.configure_desktop(&display).unwrap();
+            // A narrow portrait display can be smaller than the minimum
+            // caption width Windows enforces. Verify the actual video child.
+            let client = client_extent(viewer.hwnd).unwrap();
+            let mut frame = test_support::header(1, 1);
+            frame.size = expected;
+            frame.mapping = anyremote_session::media::ViewMapping::Desktop {
+                display_id: id,
+                revision: display.revision,
+                bounds,
+                dpi,
+            };
+            viewer
+                .set_picture(&frame, viewer.source_crop(&frame), None)
+                .unwrap();
+            assert_eq!(viewer.size().unwrap(), viewport::fit(expected, client));
+            viewer.retry_viewport(10);
+            assert!(!drain().iter().any(|e| matches!(e, Event::Viewport { .. })));
+        }
+        let mut app = test_support::window(true, 1);
+        app.geometry.client = [10, 20, 510, 180];
+        app.monitor_dpi = dpi;
+        viewer.configure_mapping(12, &app).unwrap();
+        assert_eq!(client_extent(viewer.hwnd).unwrap(), [500, 160]);
+        assert!(drain().iter().any(|e| matches!(e, Event::Viewport { attachment:12, current } if current.size == [500, 160])));
+        viewer.hide_mapping();
+    }
+
+    #[test]
     fn hidden_mapped_window_services_move_loop_and_commits_one_resize() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
         let viewer = Viewer::new(true, true).unwrap();
         let mut source = test_support::window(true, 1);
         source.geometry.client = [11, 43, 511, 343];

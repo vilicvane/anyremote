@@ -41,6 +41,17 @@ pub enum Command {
         display_id: u64,
     },
     Detach,
+    Microphone {
+        enabled: bool,
+    },
+    #[serde(rename = "push-clipboard")]
+    PushClipboard,
+    #[serde(rename = "pull-clipboard")]
+    PullClipboard,
+    #[serde(rename = "cancel-exchange")]
+    CancelExchange {
+        operation: u64,
+    },
     Focus,
     Resize {
         size: [u32; 2],

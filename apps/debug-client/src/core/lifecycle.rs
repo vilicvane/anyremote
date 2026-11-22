@@ -1,0 +1,71 @@
+use super::*;
+
+/// User-initiated operations on an authorized host catalog or current grant.
+#[derive(Clone, Debug)]
+pub enum DesktopAction {
+    Launch(String),
+    CloseApp(u64),
+    ReturnLocal(u64),
+}
+
+impl DesktopAction {
+    pub(super) fn result(&self, event: &ServerEvent) -> Result<(), String> {
+        let acknowledged = match (self, event) {
+            (Self::Launch(expected), ServerEvent::AppLaunched { app, .. }) => {
+                app.launcher_id.as_ref() == Some(expected)
+            }
+            (Self::CloseApp(id), ServerEvent::AppCloseRequested { app, .. }) => id == &app.app_id,
+            (Self::ReturnLocal(_), ServerEvent::LocalReturnRequested { .. }) => true,
+            (_, ServerEvent::Error { error, .. }) => return Err(error.message.clone()),
+            _ => false,
+        };
+        acknowledged
+            .then_some(())
+            .ok_or_else(|| "Remote action acknowledgment did not match its request".into())
+    }
+}
+
+impl ClientCore {
+    pub(crate) fn desktop_action(
+        &mut self,
+        id: u64,
+        connection: u64,
+        action: DesktopAction,
+        now: Instant,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && !self.duplicate(id) && self.connection_id == Some(connection),
+            "remote session or operation changed"
+        );
+        let wire = match &action {
+            DesktopAction::Launch(launcher) => {
+                ensure!(
+                    self.launchers.iter().any(|l| l.id == *launcher),
+                    "remote launcher is unavailable"
+                );
+                self.control(
+                    id,
+                    Command::LaunchApp {
+                        launcher_id: launcher.clone(),
+                    },
+                    now,
+                )?
+            }
+            DesktopAction::CloseApp(app_id) => {
+                ensure!(
+                    self.apps.iter().any(|a| a.app_id == *app_id
+                        && a.launcher_id.is_some()
+                        && a.state != anyremote_session::AppState::CloseRequested),
+                    "managed application is no longer available"
+                );
+                self.control(id, Command::CloseApp { app_id: *app_id }, now)?
+            }
+            DesktopAction::ReturnLocal(revision) => self.return_local(id, *revision, now)?,
+        };
+        self.pending
+            .get_mut(&wire)
+            .expect("new control request")
+            .action = Some(action);
+        Ok(())
+    }
+}

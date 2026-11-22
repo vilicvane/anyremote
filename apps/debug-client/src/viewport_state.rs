@@ -148,7 +148,21 @@ impl ViewportState {
         self.pending.is_some() || self.waiting_frame || self.failed
     }
 
-    pub fn mapped_presentation(&self, restoring: bool) -> Presentation {
+    pub fn presentation_for(
+        &self,
+        target: Option<anyremote_session::ViewTarget>,
+        restoring: bool,
+    ) -> Presentation {
+        match target {
+            Some(anyremote_session::ViewTarget::Desktop { .. }) => Presentation::Unrestricted,
+            Some(anyremote_session::ViewTarget::Window { .. }) => {
+                self.mapped_presentation(restoring)
+            }
+            None => Presentation::Wait,
+        }
+    }
+
+    fn mapped_presentation(&self, restoring: bool) -> Presentation {
         match self.floor {
             Some(floor) if !restoring && self.pending.is_none() && !self.failed => {
                 Presentation::From(floor)

@@ -1,17 +1,20 @@
-use crate::{commands::Request, frame_queue::FrameQueue};
+use crate::{commands::Request, frame_queue::FrameRoutes};
 use anyhow::{Context, Result};
 use anyremote_session::{
     ControlRequest, Identity, InputRequest, ServerEvent, read_message, write_message,
 };
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet};
 
 pub enum Outgoing {
+    Microphone(crate::microphone::Uplink),
+    Exchange {
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+        action: crate::EmbeddedExchange,
+        scope: anyremote_windows_exchange::Scope,
+    },
     Connect(u64),
     Disconnect(u64),
     Control(ControlRequest),
@@ -20,7 +23,39 @@ pub enum Outgoing {
 }
 
 pub enum Incoming {
-    View { id: u64, connection_id: u64, action: crate::core::ViewAction },
+    DesktopAction {
+        id: u64,
+        connection_id: u64,
+        action: crate::DesktopAction,
+    },
+    Microphone {
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+        enabled: bool,
+    },
+    View {
+        id: u64,
+        connection_id: u64,
+        action: crate::core::ViewAction,
+    },
+    Exchange {
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+        action: crate::EmbeddedExchange,
+    },
+    CancelExchange {
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+    },
+    ExchangeFinished {
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+        result: Result<(), String>,
+    },
     ReadAsset {
         id: u64,
         connection_id: u64,
@@ -76,7 +111,8 @@ pub fn start(
     address: SocketAddr,
     identity_path: PathBuf,
     events: Events,
-    frames: Arc<Mutex<FrameQueue>>,
+    frames: FrameRoutes,
+    audio: crate::playback::Receiver,
 ) -> Result<(mpsc::Sender<Outgoing>, std::thread::JoinHandle<()>)> {
     // Parse once on startup. Do not log this file's contents or private key.
     let identity = Identity::load(&identity_path)?;
@@ -90,6 +126,7 @@ pub fn start(
                     .enable_all()
                     .build()?;
                 runtime.block_on(async {
+                    let clipboard=anyremote_windows_exchange::Exchange::default();
                     while let Some(command) = receiver.recv().await {
                         match command {
                             Outgoing::Connect(id) => {
@@ -129,9 +166,9 @@ pub fn start(
                                     .await?;
                                 let result = tokio::select! {
                                     _ = events.sender.closed() => break,
-                                    result = connected(link, &mut receiver, &events, &frames) => result,
+                                    result = connected(link, &mut receiver, &events, &frames, &clipboard, &audio) => result,
                                 };
-                                frames.lock().expect("frame queue poisoned").clear();
+                                frames.retain(|_| false);
                                 match result {
                                     Ok((true, _)) => break,
                                     Ok((false, id)) => {
@@ -161,7 +198,7 @@ pub fn start(
                                     })
                                     .await?
                             }
-                            Outgoing::Control(_) | Outgoing::Input(_) => {}
+                            Outgoing::Control(_) | Outgoing::Input(_) | Outgoing::Exchange{..} | Outgoing::Microphone(_) => {}
                         }
                     }
                     Ok(())
@@ -181,16 +218,24 @@ async fn connected(
     mut link: anyremote_session::Link,
     commands: &mut mpsc::Receiver<Outgoing>,
     events: &Events,
-    frames: &Arc<Mutex<FrameQueue>>,
+    frames: &FrameRoutes,
+    clipboard: &anyremote_windows_exchange::Exchange,
+    audio: &crate::playback::Receiver,
 ) -> Result<(bool, u64)> {
     let connection = link.connection.clone();
     let mut media = link.media_receiver();
+    let microphone_sender = link.audio_sender();
+    let connection_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let received_epoch = Arc::clone(&connection_epoch);
     let mut readers = JoinSet::<Result<()>>::new();
     let control_events = events.clone();
     readers.spawn(async move {
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.control.recv).await?;
             event.validate()?;
+            if let ServerEvent::Welcome { connection_id, .. } = &event {
+                received_epoch.store(*connection_id, std::sync::atomic::Ordering::Release);
+            }
             control_events
                 .send(Incoming::Server(Box::new(event)))
                 .await?;
@@ -206,18 +251,19 @@ async fn connected(
     });
     let media_events = events.clone();
     let media_frames = frames.clone();
+    let media_audio = audio.clone();
     readers.spawn(async move {
         loop {
-            match media.recv().await {
-                Ok(frame) => {
-                    media_frames
-                        .lock()
-                        .expect("frame queue poisoned")
-                        .push(frame);
-                    (media_events.wake)();
+            match media.recv_packet().await {
+                Ok(anyremote_session::MediaPacket::Audio(frame)) => media_audio.packet(frame),
+                Ok(anyremote_session::MediaPacket::Video(frame)) => {
+                    if media_frames.push(frame) {
+                        (media_events.wake)();
+                    }
                 }
                 Err(error) => {
-                    media_frames.lock().expect("frame queue poisoned").recover();
+                    // A malformed stream may not identify a window. Each decoder
+                    // recovers its own prediction chain on the next discontinuity.
                     media_events
                         .send(Incoming::MediaError(format!("{error:#}")))
                         .await?;
@@ -229,12 +275,33 @@ async fn connected(
             }
         }
     });
+    let mut exchanges = JoinSet::new();
+    let mut microphones = JoinSet::new();
     let outcome = loop {
         tokio::select! {
+            Some(_) = microphones.join_next(), if !microphones.is_empty() => {}
+            Some(done) = exchanges.join_next(), if !exchanges.is_empty() => events.send(done?).await?,
             result = readers.join_next() => {
                 break Err(anyhow::anyhow!("connection reader stopped: {result:?}"));
             }
             command = commands.recv() => match command {
+                Some(Outgoing::Microphone(uplink)) => {
+                    if uplink.connection_id == connection_epoch.load(std::sync::atomic::Ordering::Acquire) {
+                        microphones.spawn(uplink.send(microphone_sender.clone()));
+                    }
+                }
+                Some(Outgoing::Exchange{id,connection_id,attachment,action,scope}) => {
+                    if exchanges.is_empty() {
+                        let conn=link.connection.clone();
+                        let native=clipboard.clone();
+                        exchanges.spawn(async move {
+                            let result=anyremote_windows_exchange::client(conn,native,scope,attachment,id,action).await.map_err(|e|e.to_string());
+                            Incoming::ExchangeFinished{id,connection_id,attachment,result}
+                        });
+                    } else {
+                        events.send(Incoming::ExchangeFinished{id,connection_id,attachment,result:Err("previous clipboard exchange still finishing".into())}).await?;
+                    }
+                }
                 Some(Outgoing::Control(request)) => {
                     if let Err(error) = tokio::time::timeout(Duration::from_secs(5), write_message(&mut link.control.send, &request)).await.context("control write deadline").and_then(|r|r) { break Err(error); }
                 }
@@ -249,6 +316,8 @@ async fn connected(
             }
         }
     };
+    audio.clear();
+    microphones.shutdown().await;
     link.connection
         .close(0_u32.into(), b"debug client disconnected");
     readers.abort_all();

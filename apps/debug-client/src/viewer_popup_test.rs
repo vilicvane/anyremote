@@ -1,0 +1,268 @@
+use super::*;
+use crate::{presenter::Presenters, test_support};
+use anyremote_windows_graphics::{Device, DevicePolicy, PixelFormat};
+use windows::{Win32::System::StationsAndDesktops::*, core::PCWSTR};
+
+#[test]
+fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
+    use std::{
+        os::windows::{io::AsRawHandle, process::CommandExt},
+        process::Command,
+    };
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::WaitForSingleObject,
+    };
+    const CASE: &str =
+        "viewer::popup_test::owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop";
+    const PARENT: &str = "ANYREMOTE_POPUP_TEST_OWNER_PID";
+    let owner = std::env::var(PARENT)
+        .ok()
+        .map(|id| id.parse::<u32>().unwrap());
+    let name: Vec<_> = format!("AnyRemotePopup-{}", owner.unwrap_or_else(std::process::id))
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    if owner.is_some() {
+        // SAFETY: open only the parent's named non-input desktop. WARP and
+        // IMM can keep process-wide UI threads alive after all HWNDs drop.
+        // This exact test child releases its reference at process exit.
+        unsafe {
+            let desktop = OpenDesktopW(
+                PCWSTR(name.as_ptr()),
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                0x1000_0000,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+        }
+        restored_window_placement();
+        exercise();
+        return;
+    }
+    let private = std::thread::spawn(move || {
+        // SAFETY: only this short-lived thread may be assigned by CreateDesktop.
+        unsafe {
+            CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                0x1000_0000,
+                None,
+            )
+            .unwrap()
+            .0 as usize
+        }
+    })
+    .join()
+    .unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", CASE, "--nocapture"])
+        .env(PARENT, std::process::id().to_string())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .unwrap();
+    // SAFETY: the child process owns every native UI and WARP worker on the
+    // test desktop. Wait for their teardown before closing the parent's handle.
+    let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 45_000) };
+    if waited != WAIT_OBJECT_0 {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    // SAFETY: no thread in the parent is attached to the test desktop.
+    unsafe { CloseDesktop(HDESK(private as *mut _)).unwrap() };
+    assert_eq!(waited, WAIT_OBJECT_0, "private desktop child timed out");
+    assert!(status.success(), "private desktop child failed ({status})");
+}
+
+fn restored_window_placement() {
+    for minimized in [false, true] {
+        let original = Viewer::new(false, true).unwrap();
+        // SAFETY: these HWNDs belong to this worker on a private non-input desktop.
+        unsafe {
+            SetWindowPos(
+                original.hwnd(),
+                None,
+                60,
+                75,
+                540,
+                330,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let _ = ShowWindow(original.hwnd(), SW_SHOWMAXIMIZED);
+            if minimized {
+                let _ = ShowWindow(original.hwnd(), SW_SHOWMINNOACTIVE);
+            }
+        }
+        let saved = original.position().unwrap();
+        assert_eq!(saved.bounds, [60, 75, 600, 405]);
+        assert_eq!(saved.minimized, minimized);
+        assert!(saved.maximized);
+        drop(original);
+        // SAFETY: this is a read-only comparison before and after a background show.
+        let foreground = unsafe { GetForegroundWindow() };
+        let (restored, configured) = Viewer::for_mapping(Some(saved), Some(1)).unwrap();
+        assert!(configured);
+        restored.show_background();
+        // SAFETY: inspect only the test window, plus the foreground identity.
+        unsafe {
+            assert_eq!(GetForegroundWindow(), foreground);
+            assert_eq!(IsIconic(restored.hwnd()).as_bool(), minimized);
+            if minimized {
+                let _ = ShowWindow(restored.hwnd(), SW_RESTORE);
+            }
+            assert!(IsZoomed(restored.hwnd()).as_bool());
+            let _ = ShowWindow(restored.hwnd(), SW_RESTORE);
+            let mut rect = RECT::default();
+            GetWindowRect(restored.hwnd(), &mut rect).unwrap();
+            assert_eq!([rect.left, rect.top, rect.right, rect.bottom], saved.bounds);
+        }
+    }
+}
+
+fn exercise() {
+    let viewer = Viewer::new(true, true).unwrap();
+    let mut frame = test_support::header(1, 1);
+    frame.size = [560, 380];
+    let client = [40, 20, 440, 300];
+    test_support::geometry(&mut frame).client = client;
+    let surfaces = test_support::surfaces(&mut frame);
+    surfaces[0].geometry.client = client;
+    surfaces[0].geometry.window = [32, 0, 448, 308];
+    let root = surfaces[0].clone();
+    for (id, rect) in [(31, [400, 35, 525, 100]), (32, [10, 285, 100, 345])] {
+        let mut member = root.clone();
+        member.window_id = id;
+        member.geometry.client = rect;
+        member.geometry.window = rect;
+        surfaces.insert(0, member);
+    }
+    viewer.resize([400, 280]).unwrap();
+    // SAFETY: show solely on the private non-input desktop, without activation.
+    unsafe {
+        let _ = ShowWindow(viewer.hwnd, SW_SHOWNOACTIVATE);
+    }
+    let device = Device::new(DevicePolicy::Warp).unwrap();
+    let pixels = vec![127; 560 * 380 * 4];
+    let image = device
+        .upload(PixelFormat::Bgra8, frame.size, &pixels, 560 * 4)
+        .unwrap();
+    let mut output = Presenters::default();
+    output.present(&viewer, &frame, &image).unwrap();
+    let hwnd = popup::window(viewer.hwnd).unwrap();
+    let mut rect = RECT::default();
+    let mut root_origin = POINT::default();
+    // SAFETY: inspect only the test's own HWNDs, region and foreground state.
+    unsafe {
+        assert_eq!(GetWindow(hwnd, GW_OWNER).unwrap(), viewer.hwnd);
+        assert!(IsWindowVisible(hwnd).as_bool());
+        assert_eq!(
+            SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0,
+            MA_NOACTIVATE as isize
+        );
+        assert!(ClientToScreen(viewer.surface, &mut root_origin).as_bool());
+        GetWindowRect(hwnd, &mut rect).unwrap();
+        assert_eq!(
+            [
+                rect.left - root_origin.x,
+                rect.top - root_origin.y,
+                rect.right - root_origin.x,
+                rect.bottom - root_origin.y
+            ],
+            [-30, 15, 485, 325]
+        );
+        assert_eq!(viewer.size().unwrap(), [400, 280]);
+        let region = CreateRectRgn(0, 0, 0, 0);
+        assert_eq!(GetWindowRgn(hwnd, region), COMPLEXREGION);
+        assert!(PtInRegion(region, 470, 20).as_bool());
+        assert!(PtInRegion(region, 20, 280).as_bool());
+        assert!(!PtInRegion(region, 100, 60).as_bool());
+        assert!(DeleteObject(region.into()).as_bool());
+        drain();
+        SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(LPARAM(470 | (20 << 16))));
+        let point = drain()
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Move(p) => p.in_frame(&frame),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(point, [480, 55]);
+        assert!(crate::input_gate::in_view(
+            point,
+            frame.size,
+            &frame.mapping
+        ));
+        assert_eq!(
+            viewer.image_rect_to_surface(&frame, [480, 52, 480, 63]),
+            Some([440, 32, 440, 43])
+        );
+        SendMessageW(
+            hwnd,
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(LPARAM(470 | (20 << 16))),
+        );
+        assert_eq!(GetCapture(), viewer.surface);
+        // Holding a menu item and releasing back inside the owner uses the
+        // same primary capture and frame identity as a root-originated drag.
+        SendMessageW(
+            viewer.surface,
+            WM_LBUTTONUP,
+            None,
+            Some(LPARAM(60 | (30 << 16))),
+        );
+        assert_ne!(GetCapture(), viewer.surface);
+        let buttons = drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Button(p, Button::Left, down) => Some((down, p.in_frame(&frame))),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(buttons, [(true, Some([480, 55])), (false, Some([100, 50]))]);
+
+        let mut parent = RECT::default();
+        GetWindowRect(viewer.hwnd, &mut parent).unwrap();
+        SetWindowPos(
+            viewer.hwnd,
+            None,
+            parent.left + 13,
+            parent.top + 23,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+        let mut moved = RECT::default();
+        GetWindowRect(hwnd, &mut moved).unwrap();
+        assert_eq!([moved.left - rect.left, moved.top - rect.top], [13, 23]);
+        let _ = ShowWindow(viewer.hwnd, SW_MINIMIZE);
+        assert!(!IsWindowVisible(hwnd).as_bool());
+        let _ = ShowWindow(viewer.hwnd, SW_RESTORE);
+        assert!(IsWindowVisible(hwnd).as_bool());
+    }
+    let open = frame.clone();
+    test_support::surfaces(&mut frame).retain(|s| s.window_id == root.window_id);
+    frame.mapping_id += 1;
+    output.present(&viewer, &frame, &image).unwrap();
+    // SAFETY: the same reusable popup belongs to this hidden desktop.
+    unsafe {
+        assert!(!IsWindowVisible(hwnd).as_bool());
+    }
+    assert_eq!(viewer.size().unwrap(), [400, 280]);
+    output.present(&viewer, &open, &image).unwrap();
+    viewer.clear_surface();
+    // SAFETY: clearing a mapping must also revoke and hide its popup.
+    unsafe {
+        assert!(!IsWindowVisible(hwnd).as_bool());
+    }
+    assert!(
+        viewer
+            .image_rect_to_surface(&open, [480, 52, 480, 63])
+            .is_none()
+    );
+}

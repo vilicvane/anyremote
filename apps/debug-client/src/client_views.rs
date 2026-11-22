@@ -1,0 +1,310 @@
+//! A selected window owns input authority. Every retained window keeps its own
+//! HWND, decoder, compressed picture queue, popup and native taskbar identity.
+use super::*;
+use crate::{core::ViewAction, frame_queue::FrameRoutes, viewport_state::Presentation};
+use anyremote_session::Attachment;
+use std::collections::BTreeMap;
+use windows::Win32::Foundation::HWND;
+
+pub(super) struct ViewSlot {
+    pub video: VideoView,
+    pub frames: Arc<Mutex<FrameQueue>>,
+    // Drop GPU presenters before destroying their HWND.
+    pub viewer: Viewer,
+    pub attachment: Option<u64>,
+    pub configured: bool,
+    pub background_once: bool,
+}
+
+pub(super) struct Views {
+    parked: BTreeMap<u64, ViewSlot>,
+    // The original hidden HWND remains the network/decoder wake target even
+    // if the user closes the first mapped window during a native resize loop.
+    idle: Option<ViewSlot>,
+    close_requests: std::collections::BTreeSet<u64>,
+    focus_request: Option<u64>,
+    native_selection: Option<u64>,
+    pub routes: FrameRoutes,
+    pub resume: crate::desktop_resume::DesktopResume,
+    device: Arc<Device>,
+    decoder: DecoderOptions,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Views {
+    pub fn new(
+        device: Arc<Device>,
+        decoder: DecoderOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            parked: BTreeMap::new(),
+            idle: None,
+            close_requests: Default::default(),
+            focus_request: None,
+            native_selection: None,
+            resume: Default::default(),
+            routes: FrameRoutes::default(),
+            device,
+            decoder,
+            wake,
+        }
+    }
+
+    pub fn is_surface(&self, hwnd: HWND) -> bool {
+        self.parked
+            .values()
+            .any(|view| view.viewer.surface_hwnd() == hwnd)
+    }
+
+    fn create(&self, attachment: &Attachment) -> Result<ViewSlot> {
+        let (viewer, configured) = Viewer::for_mapping(
+            self.resume.placement(attachment.target),
+            attachment.target.window_id().map(|_| attachment.id),
+        )?;
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let video = VideoView::new(
+            self.device.clone(),
+            self.decoder.clone(),
+            frames.clone(),
+            self.wake.clone(),
+        )?;
+        self.routes
+            .bind(attachment.id, attachment.target, frames.clone());
+        Ok(ViewSlot {
+            video,
+            frames,
+            viewer,
+            attachment: Some(attachment.id),
+            configured,
+            background_once: false,
+        })
+    }
+}
+
+impl Client {
+    pub(super) fn observe_interruption(&mut self, event: &ServerEvent) {
+        let parked = &self.views.parked;
+        self.views.resume.observe(&self.core, event, |id| {
+            let slot = if self.view.attachment == Some(id) {
+                Some(&self.view)
+            } else {
+                parked.get(&id)
+            };
+            slot.and_then(|s| s.viewer.position())
+        });
+    }
+
+    pub(super) fn show_selected(&mut self) {
+        if std::mem::take(&mut self.view.background_once)
+            || self
+                .views
+                .native_selection
+                .is_some_and(|id| Some(id) == self.view.attachment)
+        {
+            self.view.viewer.show_background();
+        } else {
+            self.view.viewer.show_mapping();
+        }
+    }
+
+    pub(super) fn reconcile_views(&mut self, catalog_changed: bool) -> Result<bool> {
+        let allowed = self.core.remote_allowed();
+        let selected = self
+            .core
+            .attachment
+            .as_ref()
+            .filter(|a| allowed && self.core.retained.contains_key(&a.id));
+        let next = selected.map(|a| a.id);
+        let changed = self.view.attachment != next;
+        if self.observer.is_none() {
+            if changed {
+                self.views.routes.retain(|_| false);
+                self.view
+                    .frames
+                    .lock()
+                    .expect("frame queue poisoned")
+                    .clear();
+                if let Some(a) = selected {
+                    self.views
+                        .routes
+                        .bind(a.id, a.target, self.view.frames.clone());
+                }
+                self.view.attachment = next;
+            }
+            return Ok(changed);
+        }
+
+        if !changed && !catalog_changed {
+            return Ok(false);
+        }
+        let live = |id: u64| allowed && self.core.retained.contains_key(&id);
+        self.views.routes.retain(live);
+        self.views.parked.retain(|id, _| live(*id));
+        for attachment in self.core.retained.values().filter(|a| live(a.id)) {
+            if self.view.attachment == Some(attachment.id) {
+                continue;
+            }
+            if let Some(view) = self.views.parked.get(&attachment.id) {
+                if let Some(window) = self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|window| Some(window.window_id) == attachment.target.window_id())
+                {
+                    view.viewer.title(&window.title)?;
+                }
+                continue;
+            }
+            let mut view = self.views.create(attachment)?;
+            view.background_once = self.views.resume.is_reopening(attachment.target);
+            if Some(attachment.id) != next
+                && let Some(window) = self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|w| Some(w.window_id) == attachment.target.window_id())
+            {
+                if !view.configured {
+                    view.viewer.configure_mapping(attachment.id, window)?;
+                    view.configured = true;
+                }
+                view.viewer.title(&window.title)?;
+                if let Some(observer) = &self.observer {
+                    observer(EmbeddedEvent::Presenting {
+                        app_id: window.app_id,
+                        window_id: window.window_id,
+                        hwnd: view.viewer.hwnd().0 as isize,
+                    });
+                }
+                // Selection is confirmed separately. Showing a second window
+                // must never start sending it input before the selection ACK.
+                view.viewer.show_background();
+                view.background_once = false;
+            }
+            self.views.parked.insert(attachment.id, view);
+        }
+        if !changed {
+            return Ok(false);
+        }
+
+        self.cancel_pointer_gesture();
+        crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
+        let next_view = match next {
+            Some(id) => self
+                .views
+                .parked
+                .remove(&id)
+                .context("selected view is missing")?,
+            None => self.views.idle.take().context("idle viewer is missing")?,
+        };
+        let previous = std::mem::replace(&mut self.view, next_view);
+        match previous.attachment {
+            Some(id) if allowed && self.core.retained.contains_key(&id) => {
+                self.views.parked.insert(id, previous);
+            }
+            Some(_) => {}
+            None => self.views.idle = Some(previous),
+        }
+        self.ime = Default::default();
+        self.shown = None;
+        self.reported_attachment = None;
+        self.viewport = Default::default();
+        self.restoration = None;
+        self.desktop_picture = None;
+        self.core.input.focus(self.view.viewer.has_input_focus());
+        Ok(true)
+    }
+
+    pub(super) fn native_for_view(&mut self, owner: u64, event: viewer::Event) -> Result<()> {
+        if owner == self.view.viewer.id() {
+            if self.observer.is_some() && matches!(event, viewer::Event::Close) {
+                if let Some(id) = self.view.attachment {
+                    self.views.close_requests.insert(id);
+                }
+                return Ok(());
+            }
+            return self.native(event);
+        }
+        let Some((&id, view)) = self
+            .views
+            .parked
+            .iter()
+            .find(|(_, v)| v.viewer.id() == owner)
+        else {
+            return Ok(());
+        };
+        match event {
+            viewer::Event::Focus(true) if view.viewer.has_input_focus() => {
+                self.views.focus_request = Some(id)
+            }
+            viewer::Event::Close => {
+                self.views.close_requests.insert(id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_view_requests(&mut self) -> Result<()> {
+        if !self.core.remote_allowed() {
+            self.views.close_requests.clear();
+            self.views.focus_request = None;
+            self.views.native_selection = None;
+            return Ok(());
+        }
+        if self.core.view_transition() || self.core.switching.busy() {
+            return Ok(());
+        }
+        self.views.native_selection = None;
+        self.views
+            .close_requests
+            .retain(|id| self.core.retained.contains_key(id));
+        let action = if let Some(id) = self.views.close_requests.pop_first() {
+            ViewAction::Close(id)
+        } else if let Some(id) = self.views.focus_request.take().filter(|id| {
+            self.views
+                .parked
+                .get(id)
+                .is_some_and(|v| v.viewer.has_input_focus())
+        }) {
+            self.views.native_selection = Some(id);
+            ViewAction::Select(id)
+        } else {
+            return Ok(());
+        };
+        self.views.resume = Default::default();
+        self.core.request_native_view(action, Instant::now())
+    }
+
+    pub(super) fn tick_parked(&mut self) -> Result<bool> {
+        let mut ready = false;
+        for (id, view) in &mut self.views.parked {
+            let Some(attachment) = self
+                .core
+                .retained
+                .get(id)
+                .filter(|_| self.core.remote_allowed())
+            else {
+                continue;
+            };
+            let update =
+                view.video
+                    .tick(Some(attachment), &view.viewer, Presentation::Unrestricted)?;
+            if update.presented
+                && view
+                    .video
+                    .header()
+                    .is_some_and(|h| self.core.accepts_view_frame(h))
+            {
+                view.viewer.surface_presented();
+            }
+            if update.keyframe {
+                self.core.request_view_keyframe(*id, Instant::now())?;
+            }
+            ready |= view.video.can_submit()
+                && view.frames.lock().expect("frame queue poisoned").len() != 0;
+        }
+        Ok(ready)
+    }
+}

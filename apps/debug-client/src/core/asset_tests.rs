@@ -30,6 +30,52 @@ fn reply(request_id: RequestId, window_id: u64) -> ServerEvent {
     }
 }
 
+#[test]
+fn attention_only_reaches_an_existing_authorized_mapping_once() {
+    let mut core = catalog();
+    let window = Attachment {
+        id: 7,
+        connection_id: 1,
+        target: ViewTarget::Window {
+            app_id: 1,
+            window_id: 20,
+        },
+    };
+    let flash = |core: &mut ClientCore| {
+        core.server(
+            ServerEvent::WindowAttention { window_id: 20 },
+            Instant::now(),
+        )
+        .unwrap();
+        core.take_effects()
+            .into_iter()
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    Effect::WindowAttention {
+                        connection_id: 1,
+                        window_id: 20
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(flash(&mut core), 0);
+    core.retained.insert(7, window.clone());
+    assert_eq!(flash(&mut core), 1);
+    core.input_desktop = None;
+    assert_eq!(flash(&mut core), 0);
+    core.input_desktop = Some((2, anyremote_session::InputDesktopState::DefaultActive));
+    core.retained.insert(
+        7,
+        Attachment {
+            connection_id: 2,
+            ..window
+        },
+    );
+    assert_eq!(flash(&mut core), 0);
+    assert!(core.take_effects().is_empty());
+}
 
 #[test]
 fn directory_read_without_attachment_requires_matching_window_and_kind() {

@@ -30,6 +30,10 @@ pub(crate) enum Connection {
 }
 
 pub(crate) enum Effect {
+    WindowAttention {
+        connection_id: u64,
+        window_id: u64,
+    },
     WindowAsset {
         id: u64,
         connection_id: u64,
@@ -55,8 +59,12 @@ pub(crate) enum Effect {
     Log(Value),
 }
 
+mod lifecycle;
+pub use lifecycle::DesktopAction;
 
 struct Pending {
+    action: Option<DesktopAction>,
+    local_audio: bool,
     view: Option<parallel::ViewRequest>,
     asset: Option<(u64, anyremote_session::WindowAssetKind)>,
     ids: Vec<u64>,
@@ -94,6 +102,9 @@ pub(crate) struct ClientCore {
     pub connection_id: Option<u64>,
     pub input_desktop: Option<(u64, anyremote_session::InputDesktopState)>,
     pub desktop_ready_revision: Option<u64>,
+    clipboard_exchange: bool,
+    pub app_audio: bool,
+    pub microphone: bool,
     pub attachment: Option<Attachment>,
     pub retained: std::collections::BTreeMap<u64, Attachment>,
     pub switching: AttachmentSwitch,
@@ -147,6 +158,9 @@ impl ClientCore {
             connection_id: None,
             input_desktop: None,
             desktop_ready_revision: None,
+            clipboard_exchange: false,
+            app_audio: false,
+            microphone: false,
             attachment: None,
             retained: Default::default(),
             switching: AttachmentSwitch::default(),
@@ -171,9 +185,12 @@ impl ClientCore {
         self.connection == Connection::Connected
     }
     pub fn remote_allowed(&self) -> bool {
-        self.connected() && self.authority.allowed() && self.input_desktop.is_some_and(|(revision,state)| {
-            state == anyremote_session::InputDesktopState::DefaultActive && self.desktop_ready_revision == Some(revision)
-        })
+        self.connected()
+            && self.authority.allowed()
+            && self.input_desktop.is_some_and(|(revision, state)| {
+                state == anyremote_session::InputDesktopState::DefaultActive
+                    && self.desktop_ready_revision == Some(revision)
+            })
     }
     fn reopen_remembered(&mut self, now: Instant) -> Result<()> {
         if self.attachment.is_none()
@@ -184,6 +201,14 @@ impl ClientCore {
             self.select_target(0, Some(target), now)?;
         }
         Ok(())
+    }
+    pub fn exchange_attachment(&self) -> Option<u64> {
+        let binding = self.attachment.as_ref()?;
+        (self.clipboard_exchange
+            && self.remote_allowed()
+            && !self.switching.busy()
+            && self.connection_id == Some(binding.connection_id))
+        .then_some(binding.id)
     }
     pub fn windows_session(&self) -> Option<&WindowsSessionInfo> {
         self.authority.status.as_ref()
@@ -205,8 +230,11 @@ impl ClientCore {
         self.effects.push(Effect::ClearVideo { queue: true });
         Ok(())
     }
-    pub fn return_local(&mut self, id: u64, expected_revision: u64, now: Instant) -> Result<()> {
-        ensure!(self.connected() && self.authority.allowed(), "Windows session has no remote grant to return");
+    pub fn return_local(&mut self, id: u64, expected_revision: u64, now: Instant) -> Result<u64> {
+        ensure!(
+            self.connected() && self.authority.allowed(),
+            "Windows session has no remote grant to return"
+        );
         ensure!(
             self.windows_session()
                 .is_some_and(|s| s.revision == expected_revision),
@@ -215,7 +243,7 @@ impl ClientCore {
         self.revoke_intent()?;
         let wire = self.control(id, Command::ReturnLocal { expected_revision }, now)?;
         self.authority.requested_return(wire);
-        Ok(())
+        Ok(wire)
     }
     pub fn pending_count(&self) -> usize {
         self.pending.len()
@@ -275,8 +303,10 @@ impl ClientCore {
         self.pending.insert(
             self.wire,
             Pending {
+                local_audio: false,
                 view: None,
                 asset: None,
+                action: None,
                 ids,
                 epoch,
                 release: false,
@@ -322,6 +352,13 @@ impl ClientCore {
         let wire = self.next_id(vec![id], None, now)?;
         let pending = self.pending.get_mut(&wire.get()).expect("inserted request");
         pending.asset = asset;
+        pending.local_audio = matches!(
+            command,
+            Command::StartAppAudio { .. }
+                | Command::StopAppAudio { .. }
+                | Command::RequestMicrophone { .. }
+                | Command::StopMicrophone { .. }
+        );
         self.log(json!({"event":"send_control","id":id,"wire_id":wire,"command":command}));
         self.effects
             .push(Effect::Control(ControlRequest { id: wire, command }));
@@ -336,7 +373,10 @@ impl ClientCore {
                     ..
                 }
         ) {
-            ensure!(!self.input_view_changing(), "view selection is awaiting native cleanup");
+            ensure!(
+                !self.input_view_changing(),
+                "view selection is awaiting native cleanup"
+            );
             self.require_remote()?;
         }
         let attachment = self.attached()?;
@@ -606,7 +646,10 @@ impl ClientCore {
         now: Instant,
     ) -> Result<()> {
         ensure!(self.connected(), "not connected");
-        ensure!(!self.view_transition() && self.retained.len() <= 1, "close other APP views before a single-view switch");
+        ensure!(
+            !self.view_transition() && self.retained.len() <= 1,
+            "close other APP views before a single-view switch"
+        );
         if target.is_some() {
             self.require_remote()?;
         }
@@ -715,6 +758,7 @@ impl ClientCore {
         self.invalidate()?;
         self.authority.disconnected();
         self.connection = Connection::Disconnecting;
+        self.effects.push(Effect::WindowsChanged);
         self.effects.push(Effect::Disconnect(id));
         Ok(())
     }
@@ -727,7 +771,11 @@ impl ClientCore {
         self.input_desktop = None;
         self.desktop_ready_revision = None;
         self.retained.clear();
+        self.effects.push(Effect::WindowsChanged);
         self.connection_id = None;
+        self.clipboard_exchange = false;
+        self.app_audio = false;
+        self.microphone = false;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
         self.text_observation = None;
@@ -788,9 +836,16 @@ impl ClientCore {
         // Its absence must not disconnect an otherwise healthy mapped APP.
         let expired: Vec<_> = self
             .pending
-            .extract_if(|_, p| p.asset.is_some() && now >= p.started + Duration::from_secs(10))
+            .extract_if(|_, p| {
+                (p.asset.is_some() || p.local_audio) && now >= p.started + Duration::from_secs(10)
+            })
             .collect();
         for (_, pending) in expired {
+            // Audio consent and native teardown have their own state machines.
+            // Device deadlines must not close an active video/input connection.
+            if pending.local_audio {
+                continue;
+            }
             for id in pending.ids {
                 self.error(id, "asset_timeout", "window asset read timed out");
             }
@@ -921,7 +976,9 @@ impl ClientCore {
             return Ok(());
         }
         let pending = wire.and_then(|id| self.pending.remove(&id));
-        if let Some(p) = &pending && let Some(view) = p.view {
+        if let Some(p) = &pending
+            && let Some(view) = p.view
+        {
             self.finish_view(p.ids[0], view, &event)?;
             return Ok(());
         }
@@ -957,6 +1014,19 @@ impl ClientCore {
             self.effects.push(effect);
             return Ok(());
         }
+        if let ServerEvent::WindowAttention { window_id } = &event
+            && let Some(connection_id) = self.connection_id
+            && self.remote_allowed()
+            && Self::has_asset_window(&self.windows, *window_id)
+            && self.retained.values().any(|a| {
+                a.connection_id == connection_id && a.target.window_id() == Some(*window_id)
+            })
+        {
+            self.effects.push(Effect::WindowAttention {
+                connection_id,
+                window_id: *window_id,
+            });
+        }
         if let ServerEvent::WindowAssetChanged { window_id, kind } = &event
             && self.remote_allowed()
             && Self::has_asset_window(&self.windows, *window_id)
@@ -980,8 +1050,14 @@ impl ClientCore {
             ServerEvent::Welcome {
                 session_id,
                 connection_id,
+                clipboard_exchange,
+                app_audio,
+                microphone,
                 ..
             } => {
+                self.clipboard_exchange = *clipboard_exchange;
+                self.app_audio = *app_audio;
+                self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
                 if self.session.is_some_and(|old| old != *session_id) {
                     self.remembered = None;
@@ -1010,12 +1086,19 @@ impl ClientCore {
             }
             ServerEvent::InputDesktopChanged { revision, state } => {
                 let previous = self.input_desktop;
-                if previous.is_some_and(|(r, _)| *revision < r) { return Ok(()); }
-                ensure!(!previous.is_some_and(|(r,s)| r == *revision && s != *state), "desktop state changed without a new revision");
-                if previous != Some((*revision,*state)) {
+                if previous.is_some_and(|(r, _)| *revision < r) {
+                    return Ok(());
+                }
+                ensure!(
+                    !previous.is_some_and(|(r, s)| r == *revision && s != *state),
+                    "desktop state changed without a new revision"
+                );
+                if previous != Some((*revision, *state)) {
                     self.desktop_ready_revision = None;
                     self.input_desktop = Some((*revision, *state));
-                    if previous.is_some() || *state != anyremote_session::InputDesktopState::DefaultActive {
+                    if previous.is_some()
+                        || *state != anyremote_session::InputDesktopState::DefaultActive
+                    {
                         self.revoke_intent()?;
                         self.attachment = None;
                         self.observed_mapping = 0;
@@ -1025,7 +1108,11 @@ impl ClientCore {
                 }
             }
             ServerEvent::InputDesktopReady { revision } => {
-                if self.input_desktop == Some((*revision, anyremote_session::InputDesktopState::DefaultActive))
+                if self.input_desktop
+                    == Some((
+                        *revision,
+                        anyremote_session::InputDesktopState::DefaultActive,
+                    ))
                     && self.desktop_ready_revision != Some(*revision)
                 {
                     self.desktop_ready_revision = Some(*revision);
@@ -1088,8 +1175,10 @@ impl ClientCore {
             }
             ServerEvent::Displays { displays, .. } | ServerEvent::DisplaysChanged { displays } => {
                 self.retained.retain(|_, view| match view.target {
-                    ViewTarget::Desktop {display_id} => displays.iter().any(|display| display.display_id == display_id),
-                    ViewTarget::Window {..} => true,
+                    ViewTarget::Desktop { display_id } => displays
+                        .iter()
+                        .any(|display| display.display_id == display_id),
+                    ViewTarget::Window { .. } => true,
                 });
                 self.displays.clone_from(displays);
                 self.effects.push(Effect::WindowsChanged);
@@ -1190,17 +1279,17 @@ impl ClientCore {
                 self.observe_text(*attachment, *generation, Some(cleanup));
                 self.resume_switch_after_cleanup(now)?;
             }
-            ServerEvent::ViewSelectionChanged { selected_attachment } => {
-                match selected_attachment {
-                    Some(id) if self.retained.contains_key(id) => self.select_retained(*id)?,
-                    _ => {
-                        self.clear_attachment(false)?;
-                        self.text_observation = None;
-                        self.remembered = None;
-                        self.effects.push(Effect::WindowsChanged);
-                    }
+            ServerEvent::ViewSelectionChanged {
+                selected_attachment,
+            } => match selected_attachment {
+                Some(id) if self.retained.contains_key(id) => self.select_retained(*id)?,
+                _ => {
+                    self.clear_attachment(false)?;
+                    self.text_observation = None;
+                    self.remembered = None;
+                    self.effects.push(Effect::WindowsChanged);
                 }
-            }
+            },
             ServerEvent::Lease { lease } => {
                 self.lease = lease.clone();
                 self.resume_switch_after_cleanup(now)?;
@@ -1210,7 +1299,10 @@ impl ClientCore {
                 self.forget_view(*attachment);
                 if selected {
                     self.remembered = None;
-                    self.cancel_selection("attachment_retired", "current attachment was retired by the host");
+                    self.cancel_selection(
+                        "attachment_retired",
+                        "current attachment was retired by the host",
+                    );
                     self.clear_attachment(true)?;
                 }
             }
@@ -1339,7 +1431,8 @@ impl ClientCore {
                 if self.remembered == Some(SelectionTarget::Window(*window_id)) {
                     self.remembered = None;
                 }
-                self.retained.retain(|_, view| view.target.window_id() != Some(*window_id));
+                self.retained
+                    .retain(|_, view| view.target.window_id() != Some(*window_id));
                 self.windows.retain(|w| w.window_id != *window_id);
                 self.retire_asset_reads(false);
                 self.effects.push(Effect::WindowsChanged);
@@ -1381,7 +1474,8 @@ impl ClientCore {
                     .attachment
                     .as_ref()
                     .is_some_and(|a| a.target.app_id() == Some(*app_id));
-                self.retained.retain(|_, view| view.target.app_id() != Some(*app_id));
+                self.retained
+                    .retain(|_, view| view.target.app_id() != Some(*app_id));
                 self.windows.retain(|w| w.app_id != *app_id);
                 self.retire_asset_reads(false);
                 self.effects.push(Effect::WindowsChanged);
@@ -1427,6 +1521,14 @@ impl ClientCore {
             _ => {}
         }
         self.authority.completed(wire);
+        if let Some(pending) = &pending
+            && let Some(action) = &pending.action
+        {
+            self.effects.push(Effect::SelectionResult(
+                pending.ids[0],
+                action.result(&event),
+            ));
+        }
         let diagnostic = event.diagnostic();
         if let Some(pending) = pending {
             for id in pending.ids {

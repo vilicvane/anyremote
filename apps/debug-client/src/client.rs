@@ -44,6 +44,7 @@ struct Arguments {
     software: bool,
     no_activate: bool,
     stdio: bool,
+    audio: bool,
     attach: Option<u64>,
 }
 
@@ -75,7 +76,7 @@ fn arguments() -> Result<Option<Arguments>> {
     }
     let mut all = std::iter::once(first).chain(args);
     let (mut address, mut identity, mut software, mut no_activate) = (None, None, false, false);
-    let (mut stdio, mut attach) = (false, None);
+    let (mut stdio, mut attach, mut audio) = (false, None, false);
     while let Some(argument) = all.next() {
         match argument.as_str() {
             "--connect" => {
@@ -89,6 +90,7 @@ fn arguments() -> Result<Option<Arguments>> {
             "--software" => software = true,
             "--no-activate" => no_activate = true,
             "--stdio" => stdio = true,
+            "--audio" => audio = true,
             "--attach" => attach = Some(all.next().context("missing --attach window ID")?.parse()?),
             _ => bail!("unknown argument {argument}"),
         }
@@ -99,6 +101,7 @@ fn arguments() -> Result<Option<Arguments>> {
         software,
         no_activate,
         stdio,
+        audio,
         attach,
     }))
 }
@@ -114,20 +117,24 @@ impl Drop for Apartment {
 }
 
 struct Client {
+    exchange: Option<exchange::Operation>,
     core: ClientCore,
     ime: crate::ime::Ime,
-    video: VideoView,
+    view: ViewSlot,
+    views: Views,
+    audio: crate::playback::Output,
+    microphone: crate::microphone::Microphone,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    audio_enabled: bool,
     network: mpsc::Sender<Outgoing>,
-    frames: Arc<Mutex<FrameQueue>>,
     thread_id: u32,
     last_status: String,
     running: bool,
-    // GPU resources and sample capture are dropped before their target HWND.
-    viewer: Viewer,
     observer: Option<Rc<dyn Fn(EmbeddedEvent)>>,
     directory_dirty: bool,
     last_directory: Option<DirectoryState>,
-    shown: Option<u64>,
+    shown: Option<SelectionTarget>,
+    desktop_picture: Option<(u64, u64)>,
     reported_attachment: Option<u64>,
     hit_test: Option<HitTest>,
     viewport: ViewportState,
@@ -139,12 +146,22 @@ struct Client {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct DirectoryState {
+    microphone_attachment: Option<u64>,
+    microphone_enabled: bool,
+    exchange_attachment: Option<u64>,
     session: Option<u64>,
     connection: Option<u64>,
     connected: bool,
     allowed: bool,
-    mapped: Option<u64>,
+    mapped: Option<SelectionTarget>,
 }
+
+#[path = "client_views.rs"]
+mod views;
+use views::{ViewSlot, Views};
+
+#[path = "client_exchange.rs"]
+mod exchange;
 
 impl Client {
     fn sync_ime(&mut self) -> Result<()> {
@@ -155,9 +172,9 @@ impl Client {
             .core
             .attached()
             .ok()
-            .filter(|_| self.core.remote_allowed())
+            .filter(|_| self.core.remote_allowed() && !self.core.is_desktop())
             .map(|attachment| (attachment, self.core.input.epoch()));
-        let frame = self.video.header();
+        let frame = self.view.video.header();
         let target = authority.and_then(|(attachment, keyboard_epoch)| {
             let frame = frame?;
             if !self.core.input.focused()
@@ -203,11 +220,12 @@ impl Client {
             }
         }
         let caret = frame.and_then(|header| {
-            self.viewer
+            self.view
+                .viewer
                 .image_rect_to_surface(header, self.ime.caret_in_image(header)?)
         });
         crate::native_ime::sync(
-            self.viewer.surface_hwnd(),
+            self.view.viewer.surface_hwnd(),
             self.ime.editor(),
             self.ime.context(),
             caret,
@@ -241,9 +259,14 @@ impl Client {
             .core
             .attachment
             .as_ref()
-            .filter(|_| allowed && !self.core.switching.busy())
-            .and_then(|a| a.target.window_id());
+            .filter(|a| {
+                allowed && self.view.attachment == Some(a.id) && !self.core.switching.busy()
+            })
+            .map(|a| SelectionTarget::from(a.target));
         let state = DirectoryState {
+            microphone_attachment: crate::microphone::Microphone::attachment(&self.core),
+            microphone_enabled: self.microphone.enabled(),
+            exchange_attachment: self.core.exchange_attachment(),
             session: self.core.connection_id.and(self.core.session),
             connection: self.core.connection_id,
             connected: self.core.connected(),
@@ -253,16 +276,20 @@ impl Client {
         if self.shown != current {
             self.cancel_pointer_gesture();
             self.restoration = None;
+            self.recovering_picture = false;
+            self.ime_unavailable = false;
+            self.desktop_picture = None;
+            crate::native_ime::desktop_mode(
+                self.view.viewer.surface_hwnd(),
+                matches!(current, Some(SelectionTarget::Desktop(_))),
+            );
         }
         if self.shown != current || refocus || self.directory_dirty {
             if let Some(window) = current
+                .and_then(SelectionTarget::window)
                 .and_then(|id| self.core.windows.iter().find(|w| w.window_id == id))
                 .cloned()
             {
-                if self.shown != current {
-                    self.recovering_picture = false;
-                    self.ime_unavailable = false;
-                }
                 if let Some(target) = self.viewport_target() {
                     match viewport_state::open_step(
                         &window,
@@ -291,11 +318,18 @@ impl Client {
                         }
                         viewport_state::OpenStep::Configure => {
                             self.restoration = None;
-                            self.viewer.configure_mapping(target.attachment, &window)?;
+                            if self.view.configured {
+                                self.view.viewer.retry_viewport(target.attachment);
+                            } else {
+                                self.view
+                                    .viewer
+                                    .configure_mapping(target.attachment, &window)?;
+                                self.view.configured = true;
+                            }
                         }
                         viewport_state::OpenStep::Wait => {
                             if refocus && self.restoration.is_none() && self.viewport.failed() {
-                                self.viewer.retry_viewport(target.attachment);
+                                self.view.viewer.retry_viewport(target.attachment);
                             }
                         }
                     }
@@ -304,19 +338,38 @@ impl Client {
                 if self.shown != current || refocus {
                     observer(EmbeddedEvent::Presenting {
                         app_id: window.app_id,
-                        hwnd: self.viewer.hwnd().0 as isize,
+                        window_id: window.window_id,
+                        hwnd: self.view.viewer.hwnd().0 as isize,
                     });
-                    self.viewer.show_mapping();
+                    self.show_selected();
+                }
+            } else if let Some(display) = current
+                .and_then(SelectionTarget::display)
+                .and_then(|id| self.core.displays.iter().find(|d| d.display_id == id))
+            {
+                if self.shown != current && !self.view.configured {
+                    self.view.viewer.configure_desktop(display)?;
+                    self.view.configured = true;
+                }
+                self.picture_title(&format!("远程桌面 · {}", display.name))?;
+                if self.shown != current || refocus {
+                    observer(EmbeddedEvent::PresentingDisplay {
+                        display_id: display.display_id,
+                        hwnd: self.view.viewer.hwnd().0 as isize,
+                    });
+                    self.show_selected();
                 }
             } else if self.shown.is_some() {
-                self.viewer.hide_mapping();
+                self.view.viewer.hide_mapping();
             }
             self.shown = current;
         }
         if self.last_directory != Some(state) || self.directory_dirty {
-            observer(EmbeddedEvent::Directory(EmbeddedDirectory {
+            observer(EmbeddedEvent::Directory(Box::new(EmbeddedDirectory {
                 input_desktop: self.core.input_desktop,
                 desktop_ready_revision: self.core.desktop_ready_revision,
+                launchers: self.core.launchers.clone(),
+                windows_session: self.core.windows_session().cloned(),
                 attachments: self.core.retained.values().cloned().collect(),
                 selected_attachment: self
                     .core
@@ -330,8 +383,13 @@ impl Client {
                 remote_allowed: allowed,
                 apps: self.core.apps.clone(),
                 windows: self.core.windows.clone(),
-                mapped_window: current,
-            }));
+                displays: self.core.displays.clone(),
+                mapped_window: current.and_then(SelectionTarget::window),
+                mapped_display: current.and_then(SelectionTarget::display),
+                exchange_attachment: state.exchange_attachment,
+                microphone_attachment: state.microphone_attachment,
+                microphone_enabled: state.microphone_enabled,
+            })));
             self.last_directory = Some(state);
             self.directory_dirty = false;
         }
@@ -345,34 +403,50 @@ impl Client {
             } else {
                 "正在等待远端窗口还原"
             };
-            return self.viewer.title(&format!("{} · {status}", window.title));
+            return self
+                .view
+                .viewer
+                .title(&format!("{} · {status}", window.title));
         }
         if self.viewport.failed() {
             return self
+                .view
                 .viewer
                 .title(&format!("{} · 远端布局未确认", window.title));
         }
+        self.picture_title(&window.title)
+    }
+
+    fn picture_title(&self, title: &str) -> Result<()> {
         let attachment = self.core.attachment.as_ref().map(|a| a.id);
         if self.recovering_picture {
-            self.viewer
-                .title(&format!("{} · 画面中断，等待恢复", window.title))
+            self.view
+                .viewer
+                .title(&format!("{title} · 画面中断，等待恢复"))
         } else if self.reported_attachment != attachment || !self.input_geometry_ready() {
-            self.viewer
-                .title(&format!("{} · 正在等待画面", window.title))
+            self.view.viewer.title(&format!("{title} · 正在等待画面"))
         } else if self.ime_unavailable {
-            self.viewer
-                .title(&format!("{} · 此处暂不能使用输入法", window.title))
+            self.view
+                .viewer
+                .title(&format!("{title} · 此处暂不能使用输入法"))
         } else {
-            self.viewer.title(&window.title)
+            self.view.viewer.title(title)
         }
     }
 
     fn refresh_mapping_title(&self) -> Result<()> {
         if let Some(window) = self
             .shown
+            .and_then(SelectionTarget::window)
             .and_then(|id| self.core.windows.iter().find(|w| w.window_id == id))
         {
             self.update_mapping_title(window)?;
+        } else if let Some(display) = self
+            .shown
+            .and_then(SelectionTarget::display)
+            .and_then(|id| self.core.displays.iter().find(|d| d.display_id == id))
+        {
+            self.picture_title(&format!("远程桌面 · {}", display.name))?;
         }
         Ok(())
     }
@@ -390,30 +464,13 @@ impl Client {
             self.core.connected() && self.core.connection_id == Some(connection),
             "remote connection changed"
         );
-        let window = match intent {
-            EmbeddedIntent::Open(window) => {
-                ensure!(
-                    self.core.windows.iter().any(|w| w.window_id == window
-                        && w.role == anyremote_session::WindowRole::Independent
-                        && (w.visible || w.minimized)),
-                    "remote window is no longer available"
-                );
-                Some(window)
-            }
-            EmbeddedIntent::Close(window) => {
-                ensure!(
-                    self.core
-                        .attachment
-                        .as_ref()
-                        .and_then(|a| a.target.window_id())
-                        == Some(window)
-                        && !self.core.switching.busy(),
-                    "mapping has changed"
-                );
-                None
-            }
-        };
-        self.core.select(id, window, Instant::now())
+        let target = intent.resolve(
+            self.core.attachment.as_ref().map(|a| a.target.into()),
+            self.core.switching.busy(),
+            &self.core.windows,
+            &self.core.displays,
+        )?;
+        self.core.select_target(id, target, Instant::now())
     }
     fn send(&mut self, outgoing: Outgoing) -> Result<()> {
         if let Err(error) = self.network.try_send(outgoing) {
@@ -426,13 +483,42 @@ impl Client {
         self.emit(json!({"event":"error","id":id,"code":code,"message":error.to_string()}))
     }
     fn apply_effects(&mut self) -> Result<()> {
+        self.microphone
+            .tick(&mut self.core, &self.network, &self.wake)?;
+        for (id, result) in self.microphone.replies() {
+            self.microphone_reply(id, result)?;
+        }
+        if self.audio_enabled {
+            self.audio.sync(&mut self.core)?;
+        }
+        self.reconcile_exchange()?;
         let effects = self.core.take_effects();
+        let catalog_changed = effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::WindowsChanged));
+        let selected_changed = self.reconcile_views(catalog_changed)?;
         if self.observer.is_some() {
-            self.directory_dirty |= effects.iter().any(|e| matches!(e, Effect::WindowsChanged));
-            self.update_desktop(effects.iter().any(|e| matches!(e, Effect::SelectWindow(_))))?;
+            self.directory_dirty |= catalog_changed;
+            self.update_desktop(
+                selected_changed
+                    || effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::SelectWindow(_) | Effect::SelectDisplay(_))),
+            )?;
         }
         for effect in effects {
             match effect {
+                Effect::WindowAttention {
+                    connection_id,
+                    window_id,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::WindowAttention {
+                            connection_id,
+                            window_id,
+                        });
+                    }
+                }
                 Effect::WindowAsset {
                     id,
                     connection_id,
@@ -472,19 +558,22 @@ impl Client {
                 Effect::Input(request) => self.send(Outgoing::Input(request))?,
                 Effect::Connect(id) => self.send(Outgoing::Connect(id))?,
                 Effect::Disconnect(id) => self.send(Outgoing::Disconnect(id))?,
+                Effect::ClearVideo { .. } if self.observer.is_some() => {}
                 Effect::ClearVideo { queue } => {
                     self.viewport = ViewportState::default();
-                    self.video.clear(queue)?;
-                    self.viewer.clear_surface();
+                    self.view.video.clear(queue && !selected_changed)?;
+                    self.view.viewer.clear_surface();
                 }
-                Effect::SelectWindow(window) => {
-                    self.viewer.select_view(SelectionTarget::Window(window))
-                }
-                Effect::SelectDisplay(display) => {
-                    self.viewer.select_view(SelectionTarget::Desktop(display))
-                }
+                Effect::SelectWindow(window) => self
+                    .view
+                    .viewer
+                    .select_view(SelectionTarget::Window(window)),
+                Effect::SelectDisplay(display) => self
+                    .view
+                    .viewer
+                    .select_view(SelectionTarget::Desktop(display)),
                 Effect::WindowsChanged if self.observer.is_some() => {}
-                Effect::WindowsChanged => self.viewer.set_views(
+                Effect::WindowsChanged => self.view.viewer.set_views(
                     crate::window_catalog::rows(&self.core.windows)
                         .into_iter()
                         .map(|(id, label)| (SelectionTarget::Window(id), label))
@@ -504,7 +593,7 @@ impl Client {
                 Effect::Log(value) => self.emit(value)?,
             }
         }
-        let update = self.video.take_update();
+        let update = self.view.video.take_update();
         self.apply_video(update)
     }
     fn apply_video(&mut self, update: crate::video_view::VideoUpdate) -> Result<()> {
@@ -515,10 +604,10 @@ impl Client {
             self.emit(event)?;
         }
         if update.presented {
-            self.viewer.surface_presented();
+            self.view.viewer.surface_presented();
             self.resume_viewport()?;
             if self.observer.is_some()
-                && let Some(header) = self.video.header()
+                && let Some(header) = self.view.video.header()
                 && self.reported_attachment != Some(header.attachment)
             {
                 let _ = writeln!(
@@ -558,6 +647,7 @@ impl Client {
         }
         if self.core.is_desktop() {
             let header = self
+                .view
                 .video
                 .header()
                 .context("desktop focus requires a presented frame")?;
@@ -565,15 +655,29 @@ impl Client {
         }
         self.core.activate(
             id,
-            self.video.header().map_or(0, |h| h.mapping_id),
+            self.view.video.header().map_or(0, |h| h.mapping_id),
             Instant::now(),
         )
     }
     fn input_geometry_ready(&self) -> bool {
+        if self.core.input_view_changing() {
+            return false;
+        }
+        if self.core.is_desktop() {
+            return self.current_desktop_picture().is_some();
+        }
         self.restoration.is_none()
             && self
                 .viewport
-                .permits(self.video.header(), self.observer.is_some())
+                .permits(self.view.video.header(), self.observer.is_some())
+    }
+
+    fn current_desktop_picture(&self) -> Option<(u64, u64)> {
+        crate::embedded::desktop_picture(
+            self.core.attachment.as_ref()?,
+            self.view.video.header(),
+            &self.core.displays,
+        )
     }
 
     fn viewport_target(&self) -> Option<viewport_state::Target> {
@@ -632,7 +736,7 @@ impl Client {
         if !self.viewport.blocked() {
             self.cancel_pointer_gesture();
             if self.observer.is_some() {
-                crate::native_ime::sync(self.viewer.surface_hwnd(), None, None, None);
+                crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
             }
             self.core.release(now)?;
         }
@@ -678,7 +782,8 @@ impl Client {
                 && self.observer.is_some()
                 && *mode == anyremote_session::WindowViewportMode::Adapted
             {
-                self.viewer
+                self.view
+                    .viewer
                     .accept_native_size(*attachment, request.viewport, *size)?;
             }
             if self.observer.is_some() {
@@ -705,7 +810,7 @@ impl Client {
     }
 
     fn resume_viewport(&mut self) -> Result<()> {
-        let Some(header) = self.video.header() else {
+        let Some(header) = self.view.video.header() else {
             return Ok(());
         };
         if !self.viewport.presented(header) {
@@ -713,7 +818,10 @@ impl Client {
         }
         self.emit(json!({"event":"viewport_presented","attachment":header.attachment,"mapping_id":header.mapping_id,"size":header.size}))?;
         self.refresh_mapping_title()?;
-        if self.observer.is_some() && self.viewer.has_input_focus() && self.core.input.focused() {
+        if self.observer.is_some()
+            && self.view.viewer.has_input_focus()
+            && self.core.input.focused()
+        {
             self.activate(0)?;
         }
         Ok(())
@@ -730,7 +838,11 @@ impl Client {
             "waiting for the new viewport to be presented"
         );
         self.core.attached()?;
-        let header = self.video.header().context("no displayed frame mapping")?;
+        let header = self
+            .view
+            .video
+            .header()
+            .context("no displayed frame mapping")?;
         ensure!(
             in_view(point, header.size, &header.mapping),
             "click outside the remote input region"
@@ -776,7 +888,11 @@ impl Client {
             release || !self.core.input.arming(),
             "input is waiting for a fresh presented mapping"
         );
-        let header = self.video.header().context("no displayed frame mapping")?;
+        let header = self
+            .view
+            .video
+            .header()
+            .context("no displayed frame mapping")?;
         ensure!(
             header.attachment == attachment,
             "displayed frame belongs to another attachment"
@@ -804,7 +920,10 @@ impl Client {
     /// deliberately a separate native intent; Focus requests remote activation.
     fn command(&mut self, Request { id, command }: Request) -> Result<()> {
         ensure!(
-            !self.core.duplicate(id) && (id == 0 || self.video.sample_id() != Some(id)),
+            !self.core.duplicate(id)
+                && (id == 0 || self.view.video.sample_id() != Some(id))
+                && !self.exchange.as_ref().is_some_and(|e| e.id == id)
+                && !self.microphone.pending(id),
             "duplicate pending command id"
         );
         if matches!(
@@ -821,6 +940,43 @@ impl Client {
         }
         let now = Instant::now();
         match command {
+            Command::Microphone { enabled } => {
+                let connection = self.core.connection_id.context("disconnected")?;
+                let attachment = crate::microphone::Microphone::attachment(&self.core)
+                    .context("microphone is unavailable")?;
+                self.microphone
+                    .set(&mut self.core, id, connection, attachment, enabled)?;
+            }
+            Command::PushClipboard | Command::PullClipboard => {
+                let connection = self.core.connection_id.context("disconnected")?;
+                let attachment = self
+                    .core
+                    .exchange_attachment()
+                    .context("clipboard exchange is not authorized")?;
+                let action = if matches!(command, Command::PushClipboard) {
+                    crate::EmbeddedExchange::PushClipboard
+                } else {
+                    crate::EmbeddedExchange::PullClipboard
+                };
+                self.start_exchange(id, connection, attachment, action)?;
+            }
+            Command::CancelExchange { operation } => {
+                let connection = self.core.connection_id.context("disconnected")?;
+                let attachment = self
+                    .core
+                    .exchange_attachment()
+                    .context("clipboard exchange is not authorized")?;
+                ensure!(
+                    self.exchange
+                        .as_ref()
+                        .is_some_and(|e| e.matches(operation, connection, attachment)),
+                    "exchange is no longer active"
+                );
+                self.cancel_exchange(operation, connection, attachment);
+                self.emit(
+                    json!({"event":"exchange_cancel_requested","id":id,"operation":operation}),
+                )?;
+            }
             Command::Launchers => {
                 self.core.control(id, Control::ListLaunchers, now)?;
             }
@@ -838,7 +994,7 @@ impl Client {
                 self.core.control(id, Control::WindowsSessionStatus, now)?;
             }
             Command::ReturnLocal { expected_revision } => {
-                self.core.return_local(id, expected_revision, now)?
+                self.core.return_local(id, expected_revision, now)?;
             }
             Command::List => {
                 self.core.control(id, Control::ListWindows, now)?;
@@ -887,12 +1043,13 @@ impl Client {
                 )?;
             }
             Command::State => {
-                let queue = self.frames.lock().expect("frame queue poisoned");
+                let queue = self.view.frames.lock().expect("frame queue poisoned");
                 self.emit(
                     json!({"event":"state","id":id,"connected":self.core.connected(),"attachment":self.core.attachment,
                     "switching":self.core.switching.busy(),"switching_to":self.core.switching.desired().and_then(|s|s.target),
-                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"arming":self.core.input.arming(),"viewport_pending":!self.input_geometry_ready(),"frame":self.video.header(),"windows":self.core.windows,
-                    "displays":self.core.displays,"apps":self.core.apps,"launchers":self.core.launchers,"windows_session":self.core.windows_session(),"remote_allowed":self.core.remote_allowed(),
+                    "epoch":self.core.input.epoch(),"synchronized":self.core.input.synchronized(),"arming":self.core.input.arming(),"viewport_pending":!self.input_geometry_ready(),"frame":self.view.video.header(),"windows":self.core.windows,
+                    "displays":self.core.displays,"apps":self.core.apps,"launchers":self.core.launchers,"windows_session":self.core.windows_session(),"remote_allowed":self.core.remote_allowed(),"audio":self.audio.diagnostic(),
+                    "microphone_attachment":crate::microphone::Microphone::attachment(&self.core),"microphone_enabled":self.microphone.enabled(),
                     "queued":queue.len(),"dropped":queue.dropped(),"pending":self.core.pending_count(),"focused":self.core.input.focused()}),
                 )?;
                 drop(queue);
@@ -974,19 +1131,79 @@ impl Client {
                 },
             )?,
             Command::View { size } => {
-                self.viewer.resize(size)?;
-                self.emit(json!({"event":"view","id":id,"size":self.viewer.size()?}))?;
+                self.view.viewer.resize(size)?;
+                self.emit(json!({"event":"view","id":id,"size":self.view.viewer.size()?}))?;
             }
-            Command::Sample { points } => self.video.sample_decoded(id, &points)?,
+            Command::Sample { points } => self.view.video.sample_decoded(id, &points)?,
             Command::SamplePresented { points } => {
-                self.video
-                    .start_sample(id, points, &self.viewer, self.thread_id)?
+                self.view
+                    .video
+                    .start_sample(id, points, &self.view.viewer, self.thread_id)?
             }
         }
         Ok(())
     }
+    fn microphone_reply(&self, id: u64, result: Result<(), String>) -> Result<()> {
+        if let Some(observer) = &self.observer {
+            observer(EmbeddedEvent::Reply { id, result });
+            return Ok(());
+        }
+        match result {
+            Ok(()) => self.emit(json!({"event":"microphone_done","id":id})),
+            Err(error) => self.error(id, "microphone", error),
+        }
+    }
     fn incoming(&mut self, incoming: Incoming) -> Result<()> {
+        if matches!(
+            &incoming,
+            Incoming::View { .. } | Incoming::Select { .. } | Incoming::DesktopAction { .. }
+        ) {
+            self.views.resume = Default::default();
+        }
         match incoming {
+            Incoming::Microphone {
+                id,
+                connection_id,
+                attachment,
+                enabled,
+            } => {
+                if let Err(error) =
+                    self.microphone
+                        .set(&mut self.core, id, connection_id, attachment, enabled)
+                {
+                    self.microphone_reply(id, Err(error.to_string()))?;
+                }
+            }
+            Incoming::Exchange {
+                id,
+                connection_id,
+                attachment,
+                action,
+            } => {
+                if let Err(error) = self.start_exchange(id, connection_id, attachment, action) {
+                    self.exchange_reply(id, Err(error.to_string()))?;
+                }
+            }
+            Incoming::CancelExchange {
+                id,
+                connection_id,
+                attachment,
+            } => self.cancel_exchange(id, connection_id, attachment),
+            Incoming::ExchangeFinished {
+                id,
+                connection_id,
+                attachment,
+                result,
+            } => {
+                if self
+                    .exchange
+                    .as_ref()
+                    .is_some_and(|e| e.matches(id, connection_id, attachment))
+                {
+                    self.exchange.take();
+                    self.exchange_reply(id, result)?;
+                }
+            }
             Incoming::View {
                 id,
                 connection_id,
@@ -995,6 +1212,22 @@ impl Client {
                 if let Err(error) =
                     self.core
                         .request_view(id, connection_id, action, Instant::now())
+                    && let Some(observer) = &self.observer
+                {
+                    observer(EmbeddedEvent::Reply {
+                        id,
+                        result: Err(error.to_string()),
+                    });
+                }
+            }
+            Incoming::DesktopAction {
+                id,
+                connection_id,
+                action,
+            } => {
+                if let Err(error) =
+                    self.core
+                        .desktop_action(id, connection_id, action, Instant::now())
                     && let Some(observer) = &self.observer
                 {
                     observer(EmbeddedEvent::Reply {
@@ -1055,6 +1288,7 @@ impl Client {
                 self.emit(json!({"event":"connected","id":id,"peer":peer}))?;
             }
             Incoming::Disconnected { id, reason } => {
+                self.views.resume = Default::default();
                 self.ime = crate::ime::Ime::default();
                 self.core.on_disconnected(&reason)?;
                 self.emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
@@ -1065,7 +1299,13 @@ impl Client {
                 }
             }
             Incoming::Server(event) => {
+                if self.observer.is_some() {
+                    event.validate()?;
+                    self.observe_interruption(&event);
+                }
                 use anyremote_session::ServerEvent::*;
+                self.audio.server(&event);
+                self.microphone.server(&event);
                 if self.viewport.pending.is_some() {
                     event.validate()?;
                     self.viewport_reply(&event)?;
@@ -1097,6 +1337,10 @@ impl Client {
                 self.directory_dirty |= matches!(
                     &*event,
                     Apps { .. }
+                        | Launchers { .. }
+                        | WindowsSessionStatus { .. }
+                        | WindowsSessionChanged { .. }
+                        | LocalReturnRequested { .. }
                         | AppLaunched { .. }
                         | AppCloseRequested { .. }
                         | AppChanged { .. }
@@ -1105,7 +1349,7 @@ impl Client {
                 self.core.server(*event, Instant::now())?;
             }
             Incoming::MediaError(error) => {
-                self.picture_error()?;
+                // An unidentifiable stream error cannot be attributed to the selected window.
                 self.error(0, "media", error)?;
             }
             Incoming::EndOfInput => self.running = false,
@@ -1115,11 +1359,13 @@ impl Client {
     fn native(&mut self, event: viewer::Event) -> Result<()> {
         match event {
             viewer::Event::ImeUnavailable => {
-                self.ime_unavailable = true;
-                self.refresh_mapping_title()?;
+                if !self.core.is_desktop() {
+                    self.ime_unavailable = true;
+                    self.refresh_mapping_title()?;
+                }
             }
             viewer::Event::Ime(editor, edit) => {
-                if self.input_geometry_ready() {
+                if !self.core.is_desktop() && self.input_geometry_ready() {
                     self.ime.enqueue(editor, edit);
                 }
             }
@@ -1138,7 +1384,8 @@ impl Client {
                     Action::List => Some(Command::List),
                     Action::SelectView(target) => Some(selection_command(target)),
                     Action::Attach => Some(selection_command(
-                        self.viewer
+                        self.view
+                            .viewer
                             .selected_view()
                             .context("select an APP or desktop first")?,
                     )),
@@ -1148,7 +1395,7 @@ impl Client {
                     Action::Connect => Some(Command::Reconnect),
                     Action::Disconnect => Some(Command::Disconnect),
                     Action::Focus => {
-                        self.viewer.focus_surface()?;
+                        self.view.viewer.focus_surface()?;
                         None
                     }
                     Action::ClearLog => None,
@@ -1218,9 +1465,6 @@ impl Client {
                     self.core.release(Instant::now())?;
                 }
             }
-            viewer::Event::Close if self.observer.is_some() => {
-                self.core.select(0, None, Instant::now())?;
-            }
             viewer::Event::Close => self.running = false,
             event => self.native_pointer(event)?,
         }
@@ -1233,7 +1477,7 @@ impl Client {
         if !self.core.remote_allowed() || !self.core.input.focused() || self.core.switching.busy() {
             return Ok(());
         }
-        let Some(header) = self.video.header() else {
+        let Some(header) = self.view.video.header() else {
             return Ok(());
         };
         let local = match event {
@@ -1319,7 +1563,7 @@ impl Client {
             }
             PhysicalInput::Pointer(pointer, press) => (pointer, press),
         };
-        let Some(header) = self.video.header().cloned() else {
+        let Some(header) = self.view.video.header().cloned() else {
             return Ok(());
         };
         if self.observer.is_some()
@@ -1353,15 +1597,15 @@ impl Client {
     fn cancel_pointer_gesture(&mut self) {
         self.hit_test = None;
         self.drag = Default::default();
-        self.viewer.cancel_frame_gesture();
+        self.view.viewer.cancel_frame_gesture();
     }
 
     fn hit_frame(&self, test: &HitTest) -> Option<VideoHeader> {
-        let header = self.video.header()?;
+        let header = self.view.video.header()?;
         if !self.input_geometry_ready()
             || !self.core.remote_allowed()
             || !self.core.input.focused()
-            || !self.viewer.has_input_focus()
+            || !self.view.viewer.has_input_focus()
             || self.core.switching.busy()
             || !test.current(header, Instant::now())
             || !self
@@ -1414,7 +1658,8 @@ impl Client {
         }
         // A queued mouse/key message can turn this solo press into a chord
         // before User32 takes capture. Hold its input until WndProc rechecks.
-        self.viewer
+        self.view
+            .viewer
             .frame_gesture(test.press, header.attachment, hit, test.deadline)?;
         test.waiting_native = true;
         self.hit_test = Some(test);
@@ -1500,6 +1745,7 @@ impl Client {
                 || !self.core.input.focused()
                 || self.core.switching.busy()
                 || self
+                    .view
                     .video
                     .header()
                     .is_none_or(|h| !test.current(h, Instant::now()))
@@ -1511,9 +1757,23 @@ impl Client {
             return self.apply_effects();
         }
         self.core
-            .resume_input(self.video.header(), Instant::now())?;
+            .resume_input(self.view.video.header(), Instant::now())?;
+        if self.observer.is_some()
+            && let Some(picture) = self.current_desktop_picture()
+            && self.desktop_picture != Some(picture)
+        {
+            self.desktop_picture = Some(picture);
+            self.refresh_mapping_title()?;
+            if self.view.viewer.has_input_focus()
+                && self.core.input.focused()
+                && !self.core.input.arming()
+                && !self.core.switching.busy()
+            {
+                self.activate(0)?;
+            }
+        }
         let effects = self.core.input.poll(
-            self.video.header(),
+            self.view.video.header(),
             self.core.foreground(),
             &self.core.windows,
             Instant::now(),
@@ -1563,11 +1823,11 @@ impl Client {
             self.core.switching.desired().and_then(|s| s.target),
             self.core.attachment.as_ref().map_or(0, |a| a.id),
             self.core.input.epoch(),
-            self.video.rendered(),
+            self.view.video.rendered(),
             self.core.pending_count()
         );
         if status != self.last_status {
-            self.viewer.set_status(&status);
+            self.view.viewer.set_status(&status);
             self.last_status = status;
         }
     }
@@ -1639,6 +1899,7 @@ pub(crate) fn embedded(
             software,
             no_activate: false,
             stdio: false,
+            audio: true,
             attach: None,
         },
         Some(startup),
@@ -1686,28 +1947,43 @@ fn run_viewer(
         wake: Arc::new(move || viewer::wake_window(window, thread_id)),
     };
     let frames = Arc::new(Mutex::new(FrameQueue::new()));
+    let views = Views::new(device.clone(), decoder_options.clone(), events.wake.clone());
     let video = VideoView::new(device, decoder_options, frames.clone(), events.wake.clone())?;
+    let audio = crate::playback::Output::new(events.wake.clone());
     let (network, worker) = network::start(
         arguments.address,
         arguments.identity,
         events.clone(),
-        frames.clone(),
+        views.routes.clone(),
+        audio.receiver(),
     )?;
     if arguments.stdio {
         stdin(events.clone())?;
     }
     let mut client = Client {
         core: ClientCore::new(arguments.attach),
+        exchange: None,
         ime: crate::ime::Ime::default(),
-        video,
+        view: ViewSlot {
+            video,
+            viewer,
+            frames,
+            attachment: None,
+            configured: false,
+            background_once: false,
+        },
+        views,
+        audio,
+        microphone: Default::default(),
+        wake: events.wake.clone(),
+        audio_enabled: arguments.audio,
         network,
-        frames,
         thread_id,
         last_status: String::new(),
         running: true,
-        viewer,
         observer,
         shown: None,
+        desktop_picture: None,
         reported_attachment: None,
         hit_test: None,
         viewport: ViewportState::default(),
@@ -1719,7 +1995,7 @@ fn run_viewer(
         last_directory: None,
     };
     client.emit(
-        json!({"event":"ready","viewer_hwnd":format!("0x{:X}",client.viewer.hwnd().0 as usize),"surface_hwnd":format!("0x{:X}",client.viewer.surface_hwnd().0 as usize),"backend":if arguments.software{"software"}else{"d3d11"}}),
+        json!({"event":"ready","viewer_hwnd":format!("0x{:X}",client.view.viewer.hwnd().0 as usize),"surface_hwnd":format!("0x{:X}",client.view.viewer.surface_hwnd().0 as usize),"backend":if arguments.software{"software"}else{"d3d11"}}),
     )?;
     client.core.connect(0)?;
     client.apply_effects()?;
@@ -1753,11 +2029,12 @@ fn run_viewer(
                     }
                     let ime_surface = {
                         let p = pump.borrow();
-                        if p.client.viewer.local_message(&message) {
+                        if p.client.view.viewer.local_message(&message) {
                             continue;
                         }
                         p.client.observer.is_some()
-                            && message.hwnd == p.client.viewer.surface_hwnd()
+                            && (message.hwnd == p.client.view.viewer.surface_hwnd()
+                                || p.client.views.is_surface(message.hwnd))
                     };
                     if ime_surface {
                         crate::native_ime::dispatch(&message);
@@ -1825,8 +2102,8 @@ impl ViewerPump {
 
     fn poll(&mut self) -> Result<u32> {
         let client = &mut self.client;
-        for event in viewer::drain() {
-            if let Err(error) = client.native(event) {
+        for (owner, event) in viewer::drain_routed() {
+            if let Err(error) = client.native_for_view(owner, event) {
                 client.error(0, "native_input", format!("{error:#}"))?;
             }
             // A failed adapter operation can still queue required cleanup.
@@ -1838,42 +2115,57 @@ impl ViewerPump {
                 Err(_) => break,
             }
         }
+        client.flush_view_requests()?;
+        client.apply_effects()?;
         let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
             .then_some(client.core.attachment.as_ref())
             .flatten();
         let presentation = if client.observer.is_some() {
             client
                 .viewport
-                .mapped_presentation(client.restoration.is_some())
+                .presentation_for(attachment.map(|a| a.target), client.restoration.is_some())
         } else {
             viewport_state::Presentation::Unrestricted
         };
         let update = client
+            .view
             .video
-            .tick(attachment, &client.viewer, presentation)?;
+            .tick(attachment, &client.view.viewer, presentation)?;
         client.apply_video(update)?;
+        let parked_ready = client.tick_parked()?;
         client.flush_pointer()?;
         client.sync_ime()?;
         client.refresh_status();
         if !client.running {
             return Ok(u32::MAX);
         }
+        if client.observer.is_some() {
+            client.views.resume.advance(&mut client.core)?;
+        }
         client.core.timeout(Instant::now())?;
         client.apply_effects()?;
         let deadline = [
             client.core.deadline(),
-            client.video.deadline(),
+            client.microphone.deadline(),
+            client.view.video.deadline(),
             client.core.input.deadline(),
             client.hit_test.as_ref().map(|test| test.deadline),
         ]
         .into_iter()
         .flatten()
         .min();
-        if (client.video.can_submit()
+        if (client.view.video.can_submit()
             && client.core.remote_allowed()
             && client.core.attachment.is_some()
             && !client.core.switching.busy()
-            && client.frames.lock().expect("frame queue poisoned").len() > 0)
+            && client
+                .view
+                .frames
+                .lock()
+                .expect("frame queue poisoned")
+                .len()
+                > 0)
+            || parked_ready
             || !self.events.is_empty()
         {
             return Ok(0);

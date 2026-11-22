@@ -1,5 +1,6 @@
-use crate::viewport::Crop;
+use crate::{viewer::Viewer, viewport::Crop};
 use anyhow::{Result, ensure};
+use anyremote_session::media::VideoHeader;
 use anyremote_windows_graphics::{Device, Image, PixelFormat};
 use std::sync::Arc;
 use windows::{
@@ -13,15 +14,41 @@ use windows::{
     core::Interface,
 };
 
-/// Minimal demo presentation: one owned BGRA image copied to one HWND swapchain.
-pub struct Presenter {
+#[derive(Default)]
+pub(crate) struct Presenters {
+    root: Option<Presenter>,
+    popup: Option<Presenter>,
+}
+
+impl Presenters {
+    pub fn present(&mut self, viewer: &Viewer, header: &VideoHeader, image: &Image) -> Result<()> {
+        let root = viewer.source_crop(header);
+        let popup = viewer.popup_window(header, root)?;
+        if let Some((hwnd, layout)) = &popup {
+            Presenter::draw(&mut self.popup, *hwnd, image, layout.crop)?;
+        }
+        Presenter::draw(&mut self.root, viewer.surface_hwnd(), image, root)?;
+        viewer.set_picture(header, root, popup.map(|(_, layout)| layout))
+    }
+}
+
+/// A view of one decoded BGRA image on its original device.
+struct Presenter {
     device: Arc<Device>,
     swap: IDXGISwapChain1,
     size: [u32; 2],
 }
 
 impl Presenter {
-    pub fn new(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
+    fn draw(slot: &mut Option<Self>, hwnd: HWND, image: &Image, crop: Crop) -> Result<()> {
+        let output = match slot {
+            Some(existing) => existing,
+            None => slot.insert(Self::new(image.device().clone(), hwnd, crop.size)?),
+        };
+        output.present(image, crop)
+    }
+
+    fn new(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
         let dxgi: IDXGIDevice = device.raw().cast()?;
         // SAFETY: the device and live demo HWND outlive this swapchain.
         let swap = unsafe {
@@ -53,7 +80,7 @@ impl Presenter {
         Ok(Self { device, swap, size })
     }
 
-    pub fn present(&mut self, image: &Image, crop: Crop) -> Result<()> {
+    fn present(&mut self, image: &Image, crop: Crop) -> Result<()> {
         ensure!(
             image.format() == PixelFormat::Bgra8 && image.device().raw() == self.device.raw(),
             "presenter device/format mismatch"

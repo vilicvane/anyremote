@@ -10,6 +10,8 @@ mod client;
 #[cfg(windows)]
 mod decode_worker;
 #[cfg(any(windows, test))]
+mod desktop_resume;
+#[cfg(any(windows, test))]
 mod drag;
 #[cfg(any(windows, test))]
 mod frame_queue;
@@ -20,9 +22,15 @@ mod ime;
 #[cfg(any(windows, test))]
 mod input_gate;
 #[cfg(windows)]
+mod microphone;
+#[cfg(windows)]
 mod native_ime;
 #[cfg(windows)]
 mod network;
+#[cfg(windows)]
+pub mod passkey;
+#[cfg(windows)]
+mod playback;
 #[cfg(windows)]
 mod presenter;
 #[cfg(windows)]
@@ -33,7 +41,11 @@ mod viewport;
 mod viewport_state;
 
 #[cfg(windows)]
+pub use anyremote_windows_exchange::Action as EmbeddedExchange;
+#[cfg(windows)]
 pub use client::run;
+#[cfg(windows)]
+pub use core::DesktopAction;
 
 #[cfg(windows)]
 mod embedded;

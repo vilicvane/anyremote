@@ -103,7 +103,7 @@ unsafe extern "system" fn observe_candidates(
 #[test]
 #[ignore = "takes the dedicated lab VM foreground and types with installed Microsoft Pinyin"]
 fn microsoft_pinyin_selects_a_candidate_on_the_mapped_surface() -> Result<()> {
-    computer::require_text_lab()?;
+    computer::require_text_lab(&[])?;
     ensure!(
         std::env::var("ANYREMOTE_VERIFY_PINYIN").as_deref() == Ok("1"),
         "requires explicit lab foreground reservation"
@@ -119,6 +119,7 @@ fn microsoft_pinyin_selects_a_candidate_on_the_mapped_surface() -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _apartment = Apartment;
     let viewer = viewer::Viewer::new(false, true)?;
+    let _scope = viewer::enter_window(viewer.hwnd());
     viewer.title("AnyRemote · Microsoft Pinyin input acceptance")?;
     viewer.show_mapping();
     viewer.focus_surface()?;

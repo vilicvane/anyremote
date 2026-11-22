@@ -35,8 +35,106 @@ pub(super) fn active() -> ClientCore {
     core
 }
 
+#[test]
+fn microphone_cancel_before_authorization_never_opens_capture_and_releases_the_late_generation() {
+    use crate::microphone::Microphone;
+    use std::sync::Arc;
+    let mut core = active();
+    let mut mic = Microphone::default();
+    let (send, mut receiver) = tokio::sync::mpsc::channel(1);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    assert!(mic.set(&mut core, 40, 1, 10, true).is_err());
+    core.microphone = true;
+    assert!(mic.set(&mut core, 40, 2, 10, true).is_err());
+    mic.set(&mut core, 40, 1, 10, true).unwrap();
+    let start = RequestId::new(core.wire).unwrap();
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(!mic.enabled());
+    assert!(receiver.try_recv().is_err());
+    mic.set(&mut core, 41, 1, 10, false).unwrap();
+    assert!(matches!(mic.replies().as_slice(), [(40, Err(_))]));
+    // A different attachment cannot complete this request, even with the same wire ID.
+    mic.server(&ServerEvent::MicrophoneStarted {
+        request_id: start,
+        attachment: 11,
+        generation: 42,
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert_eq!(core.wire, start.get());
+    mic.server(&ServerEvent::MicrophoneStarted {
+        request_id: start,
+        attachment: 10,
+        generation: 42,
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    let stop = RequestId::new(core.wire).unwrap();
+    assert_ne!(stop, start);
+    assert!(core.take_effects().iter().any(|e|matches!(e,Effect::Control(c) if c.command==Command::StopMicrophone{attachment:10,generation:42} && c.id==stop)));
+    assert!(receiver.try_recv().is_err());
+    mic.server(&ServerEvent::MicrophoneStopped {
+        request_id: Some(stop),
+        attachment: 10,
+        generation: 41,
+        reason: None,
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(mic.replies().is_empty());
+    mic.server(&ServerEvent::MicrophoneStopped {
+        request_id: Some(stop),
+        attachment: 10,
+        generation: 42,
+        reason: None,
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert_eq!(mic.replies(), [(41, Ok(()))]);
+    assert!(!mic.enabled());
+}
 
+#[test]
+fn optional_audio_deadlines_keep_the_video_connection_and_foreground_loss_retires_microphone() {
+    use crate::microphone::Microphone;
+    let mut core = active();
+    core.microphone = true;
+    let mut mic = Microphone::default();
+    mic.set(&mut core, 1, 1, 10, true).unwrap();
+    let start = RequestId::new(core.wire).unwrap();
+    core.windows[0].foreground = false;
+    let (send, mut receiver) = tokio::sync::mpsc::channel(1);
+    let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+    mic.server(&ServerEvent::MicrophoneStarted {
+        request_id: start,
+        attachment: 10,
+        generation: 1,
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(receiver.try_recv().is_err());
+    assert!(Microphone::attachment(&core).is_none());
+    core.timeout(Instant::now() + Duration::from_secs(11))
+        .unwrap();
+    assert!(core.connected());
+    assert_eq!(core.pending_count(), 0);
+    core.on_disconnected("test").unwrap();
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(matches!(mic.replies().as_slice(), [(1, Err(_))]));
+}
 
+#[test]
+fn clipboard_requires_an_authorized_stable_attachment_and_survives_viewer_blur() {
+    let mut core = active();
+    core.connection_id = Some(1);
+    assert_eq!(core.exchange_attachment(), None);
+    core.clipboard_exchange = true;
+    assert_eq!(core.lease, LeaseState::Available);
+    assert!(!core.input.focused());
+    assert_eq!(core.exchange_attachment(), Some(10));
+    core.connection_id = Some(2);
+    assert_eq!(core.exchange_attachment(), None);
+    core.connection_id = Some(1);
+    core.authority.disconnected();
+    assert_eq!(core.exchange_attachment(), None);
+    core.on_disconnected("fixture disconnect").unwrap();
+    assert!(!core.clipboard_exchange);
+}
 fn state(epoch: u64, synchronized: bool) -> InputSnapshot {
     InputSnapshot {
         keyboard: KeyboardState {

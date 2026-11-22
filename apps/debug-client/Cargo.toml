@@ -15,12 +15,18 @@ anyremote-text = { path = "../../crates/anyremote-text" }
 
 [target.'cfg(windows)'.dependencies]
 anyremote-session = { path = "../../crates/anyremote-session" }
+anyremote-windows-exchange = { path = "../windows-exchange" }
+anyremote-windows-passkey = { path = "../windows-passkey" }
+anyremote-windows-webauthn = { path = "../../crates/anyremote-windows-webauthn" }
 anyremote-windows-graphics = { path = "../../crates/anyremote-windows-graphics" }
 anyremote-windows-video = { path = "../../crates/anyremote-windows-video" }
 anyremote-windows-capture = { path = "../../crates/anyremote-windows-capture" }
+anyremote-windows-audio-render = { path = "../windows-audio-render" }
+anyremote-windows-audio = { path = "../../crates/anyremote-windows-audio" }
 tokio.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
@@ -37,7 +43,7 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_TextServices", "Win32_System_SystemInformation"] }
+windows = { workspace = true, features = ["Win32_Security", "Win32_System_StationsAndDesktops", "Win32_UI_Shell", "Win32_UI_TextServices", "Win32_System_SystemInformation"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 anyremote-session = { path = "../../crates/anyremote-session" }

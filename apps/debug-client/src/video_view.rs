@@ -2,7 +2,7 @@
 use crate::{
     decode_worker::{DecodeWorker, Decoded},
     frame_queue::FrameQueue,
-    presenter::Presenter,
+    presenter::Presenters,
     viewer::{self, Viewer},
     viewport_state::Presentation,
 };
@@ -34,7 +34,7 @@ struct Sample {
 pub(crate) struct VideoView {
     decoder: DecodeWorker,
     latest: Option<Decoded>,
-    presenter: Option<Presenter>,
+    presenters: Presenters,
     image: Option<Image>,
     header: Option<VideoHeader>,
     sample: Option<Sample>,
@@ -54,7 +54,7 @@ impl VideoView {
         Ok(Self {
             decoder: DecodeWorker::new(device.clone(), decoder_options, wake)?,
             latest: None,
-            presenter: None,
+            presenters: Presenters::default(),
             image: None,
             header: None,
             sample: None,
@@ -105,7 +105,7 @@ impl VideoView {
         self.header = None;
         self.image = None;
         self.latest = None;
-        self.presenter = None;
+        self.presenters = Presenters::default();
         self.decoder.clear()?;
         self.recovery_requested = None;
         if clear_queue {
@@ -215,19 +215,7 @@ impl VideoView {
             alpha_bytes,
         } = decoded;
         let present_start = Instant::now();
-        let crop = viewer.source_crop(&header);
-        if self.presenter.is_none() {
-            self.presenter = Some(Presenter::new(
-                self.device.clone(),
-                viewer.surface_hwnd(),
-                crop.size,
-            )?);
-        }
-        self.presenter
-            .as_mut()
-            .expect("presenter initialized")
-            .present(&image, crop)?;
-        viewer.set_picture(&header, crop);
+        self.presenters.present(viewer, &header, &image)?;
         self.update.presented = true;
         self.image = Some(image);
         self.header = Some(header.clone());

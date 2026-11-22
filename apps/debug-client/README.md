@@ -2,14 +2,20 @@
 
 The Windows debug executable exercises the session protocol and native viewer.
 The desktop launcher embeds the same Rust client through `EmbeddedClient`.
+The local JSONL commands `push-clipboard`, `pull-clipboard` and
+`cancel-exchange` exercise the selected attachment's explicit clipboard and
+file exchange when the source grants it. See [Windows exchange](../windows-exchange/README.md).
 Its STA viewer thread owns the mapped HWND, native input, session state and
 video presentation. Separate workers handle QUIC and Media Foundation decoding,
 so a pending decode leaves the viewer's input method and window message pump responsive.
 The launcher receives catalog updates and mapping confirmations through typed
 callbacks. Opening a window shows its video surface in a native window. Closing
 that window detaches the view and keeps the catalog connection open.
-The mapped window draws its root client area under local DWM chrome and keeps
-owned surfaces in the picture. Initial sizing uses the physical source client
+The mapped window draws its root client area under local DWM chrome. Menus
+and dialogs that extend beyond the client appear at their mapped screen
+positions in an owned popup. Its region follows the visible window rectangles
+and leaves gaps between them interactive for other local windows. Opening a
+menu preserves the root picture's size and keyboard focus. Initial sizing uses the physical source client
 extent and the effective monitor scales on both ends. A DPI-unaware APP can
 still report 96 DPI on a 150% source monitor. On attachment, resize, or a change
 of local monitor DPI, the client sends the physical viewport and its DPI. An
@@ -52,6 +58,15 @@ The default GUI does not read stdin and remains open without a terminal input
 pipe. `--stdio` explicitly enables the machine command stream; closing that
 stream also closes the client. Both modes retain the same native viewer and
 protocol log. Toolbar actions use the same requests as the JSON editor.
+
+Add `--audio` for the debug client to play the selected APP's process-tree
+audio when the host grants `--allow-app-audio`. The desktop launcher uses this
+capability automatically. With a foreground APP selected and a host-configured
+virtual microphone, `{"id":24,"cmd":"microphone","enabled":true}` explicitly opens
+the local default communications microphone after the host accepts the request.
+Send the same command with `"enabled":false` and a fresh ID to stop.
+`state` reports `microphone_attachment`, `microphone_enabled` and the current
+output generation's WASAPI frame count. A reconnect requires new microphone consent.
 
 Identity generation creates a new directory containing mutually authenticated
 server/client identities. Give the host `server.json` and the client

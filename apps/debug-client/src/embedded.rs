@@ -1,11 +1,15 @@
 //! In-process desktop adapter to the Windows session client. A dedicated GUI thread owns input and
 //! presentation. The Media Foundation decoder runs on a separate MTA worker.
 use crate::{
+    attachment_switch::SelectionTarget,
     client,
     network::{Events, Incoming},
 };
 use anyhow::{Result, anyhow, ensure};
-use anyremote_session::{AppInfo, Attachment, WindowInfo};
+use anyremote_session::{
+    AppInfo, Attachment, DisplayInfo, WindowInfo, WindowRole,
+    media::{VideoHeader, ViewMapping},
+};
 use std::{
     net::SocketAddr,
     path::PathBuf,
@@ -22,6 +26,8 @@ pub struct EmbeddedDirectory {
     pub input_desktop: Option<(u64, anyremote_session::InputDesktopState)>,
     /// Host confirmation that the preceding desktop's native resources have retired.
     pub desktop_ready_revision: Option<u64>,
+    pub launchers: Vec<anyremote_session::LauncherInfo>,
+    pub windows_session: Option<anyremote_session::WindowsSessionInfo>,
     pub attachments: Vec<Attachment>,
     pub selected_attachment: Option<u64>,
     pub session_id: Option<u64>,
@@ -30,14 +36,27 @@ pub struct EmbeddedDirectory {
     pub remote_allowed: bool,
     pub apps: Vec<AppInfo>,
     pub windows: Vec<WindowInfo>,
+    pub displays: Vec<DisplayInfo>,
     pub mapped_window: Option<u64>,
+    pub mapped_display: Option<u64>,
+    /// Stable current attachment for an explicitly authorized clipboard exchange.
+    pub exchange_attachment: Option<u64>,
+    /// Currently eligible input owner. A new capture always requires explicit consent.
+    pub microphone_attachment: Option<u64>,
+    /// Both the remote endpoint and the local communications microphone are ready.
+    pub microphone_enabled: bool,
 }
 
 /// Callbacks run synchronously on the viewer thread. Return promptly, and
 /// never wait for a request or destroy the client from inside a callback.
 #[derive(Debug)]
 pub enum EmbeddedEvent {
-    Directory(EmbeddedDirectory),
+    /// A source Shell attention request observed during this connection.
+    WindowAttention {
+        connection_id: u64,
+        window_id: u64,
+    },
+    Directory(Box<EmbeddedDirectory>),
     WindowAsset {
         id: u64,
         connection_id: u64,
@@ -56,6 +75,12 @@ pub enum EmbeddedEvent {
     /// Borrowed HWND, valid only during this callback, before showing its APP.
     Presenting {
         app_id: u64,
+        window_id: u64,
+        hwnd: isize,
+    },
+    /// Borrowed HWND on its owner thread, just before showing the selected monitor.
+    PresentingDisplay {
+        display_id: u64,
         hwnd: isize,
     },
     Disconnected(String),
@@ -66,6 +91,67 @@ pub enum EmbeddedEvent {
 pub enum EmbeddedIntent {
     Open(u64),
     Close(u64),
+    OpenDisplay(u64),
+    CloseDisplay(u64),
+}
+
+impl EmbeddedIntent {
+    pub(crate) fn resolve(
+        self,
+        current: Option<SelectionTarget>,
+        switching: bool,
+        windows: &[WindowInfo],
+        displays: &[DisplayInfo],
+    ) -> Result<Option<SelectionTarget>> {
+        let (target, open) = match self {
+            Self::Open(id) => (SelectionTarget::Window(id), true),
+            Self::Close(id) => (SelectionTarget::Window(id), false),
+            Self::OpenDisplay(id) => (SelectionTarget::Desktop(id), true),
+            Self::CloseDisplay(id) => (SelectionTarget::Desktop(id), false),
+        };
+        if !open {
+            ensure!(current == Some(target) && !switching, "mapping has changed");
+            return Ok(None);
+        }
+        match target {
+            SelectionTarget::Window(id) => ensure!(
+                windows.iter().any(|w| w.window_id == id
+                    && w.role == WindowRole::Independent
+                    && (w.visible || w.minimized)),
+                "remote window is no longer available"
+            ),
+            SelectionTarget::Desktop(id) => ensure!(
+                displays.iter().any(|d| d.display_id == id),
+                "remote display is no longer available"
+            ),
+        }
+        Ok(Some(target))
+    }
+}
+
+/// Desktop coordinates may start outside the primary screen. Accept input only
+/// once the selected display's current geometry has actually been presented.
+pub(crate) fn desktop_picture(
+    attachment: &Attachment,
+    header: Option<&VideoHeader>,
+    displays: &[DisplayInfo],
+) -> Option<(u64, u64)> {
+    let header = header?;
+    let ViewMapping::Desktop {
+        display_id,
+        revision,
+        bounds,
+        dpi,
+    } = &header.mapping
+    else {
+        return None;
+    };
+    (header.attachment == attachment.id
+        && header.mapping.matches_target(attachment.target)
+        && displays.iter().any(|d| {
+            (d.display_id, d.revision, d.bounds, d.dpi) == (*display_id, *revision, *bounds, *dpi)
+        }))
+    .then_some((attachment.id, *revision))
 }
 
 pub(crate) struct Startup {
@@ -80,6 +166,54 @@ pub struct EmbeddedClient {
 }
 
 impl EmbeddedClient {
+    /// Explicitly start or stop microphone capture for the current input owner.
+    /// The terminal reply covers native readiness or completion of teardown.
+    pub fn set_microphone(
+        &self,
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+        enabled: bool,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && connection_id != 0 && attachment != 0,
+            "invalid microphone request identity"
+        );
+        self.events
+            .sender
+            .try_send(Incoming::Microphone {
+                id,
+                connection_id,
+                attachment,
+                enabled,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+    /// Run one catalog operation under the current Windows session grant.
+    pub fn desktop_action(
+        &self,
+        id: u64,
+        connection_id: u64,
+        action: crate::DesktopAction,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && connection_id != 0,
+            "invalid remote action identity"
+        );
+        self.events
+            .sender
+            .try_send(Incoming::DesktopAction {
+                id,
+                connection_id,
+                action,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
     /// Open another real APP stream without changing an existing input selection.
     pub fn open_window_view(&self, id: u64, connection_id: u64, window_id: u64) -> Result<()> {
         self.request_view(
@@ -120,6 +254,43 @@ impl EmbeddedClient {
                 id,
                 connection_id,
                 action,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+    pub fn exchange(
+        &self,
+        id: u64,
+        connection_id: u64,
+        attachment: u64,
+        action: crate::EmbeddedExchange,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && connection_id != 0 && attachment != 0,
+            "invalid clipboard exchange identity"
+        );
+        self.events
+            .sender
+            .try_send(Incoming::Exchange {
+                id,
+                connection_id,
+                attachment,
+                action,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+    /// Cancel the original operation ID. A publication already committed at
+    /// the recipient keeps its ordinary clipboard semantics.
+    pub fn cancel_exchange(&self, id: u64, connection_id: u64, attachment: u64) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::CancelExchange {
+                id,
+                connection_id,
+                attachment,
             })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();
@@ -213,5 +384,122 @@ impl Drop for EmbeddedClient {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{header, window};
+    use crate::viewport_state::ViewportState;
+    use anyremote_session::ViewTarget;
+
+    fn monitor(id: u64) -> DisplayInfo {
+        DisplayInfo {
+            display_id: id,
+            name: format!("Display {id}"),
+            revision: 3,
+            bounds: [-100, 0, 0, 100],
+            dpi: 144,
+            primary: false,
+        }
+    }
+
+    #[test]
+    fn choose_and_close_only_the_authorized_kind_and_lifetime() {
+        let windows = [window(true, 1)];
+        let displays = [monitor(20), monitor(21)];
+        let app = Some(SelectionTarget::Window(20));
+        let desktop = Some(SelectionTarget::Desktop(20));
+        let resolve = |intent: EmbeddedIntent, current, busy| {
+            intent.resolve(current, busy, &windows, &displays)
+        };
+        assert_eq!(
+            resolve(EmbeddedIntent::OpenDisplay(20), app, false).unwrap(),
+            desktop
+        );
+        assert_eq!(
+            resolve(EmbeddedIntent::Open(20), desktop, false).unwrap(),
+            app
+        );
+        assert_eq!(
+            resolve(EmbeddedIntent::OpenDisplay(21), desktop, false).unwrap(),
+            Some(SelectionTarget::Desktop(21))
+        );
+        assert!(resolve(EmbeddedIntent::OpenDisplay(22), app, false).is_err());
+        assert!(
+            EmbeddedIntent::OpenDisplay(20)
+                .resolve(app, false, &windows, &[])
+                .is_err()
+        );
+        assert!(resolve(EmbeddedIntent::CloseDisplay(20), app, false).is_err());
+        assert!(resolve(EmbeddedIntent::Close(20), desktop, false).is_err());
+        assert!(resolve(EmbeddedIntent::CloseDisplay(20), desktop, true).is_err());
+        assert_eq!(
+            resolve(EmbeddedIntent::CloseDisplay(20), desktop, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_first_frame_needs_no_app_viewport_and_input_requires_current_monitor_geometry() {
+        let d = monitor(20);
+        let displays = [d.clone()];
+        let target = ViewTarget::Desktop {
+            display_id: d.display_id,
+        };
+        let attachment = Attachment {
+            id: 10,
+            connection_id: 1,
+            target,
+        };
+        let mut image = header(1, 1);
+        assert!(desktop_picture(&attachment, Some(&image), &displays).is_none());
+        image.mapping = ViewMapping::Desktop {
+            display_id: d.display_id,
+            revision: d.revision,
+            bounds: d.bounds,
+            dpi: d.dpi,
+        };
+        let mut decoded = Some(image);
+        let presented = ViewportState::default()
+            .presentation_for(Some(target), false)
+            .take_ready(&mut decoded, |frame| frame)
+            .unwrap();
+        assert_eq!(
+            desktop_picture(&attachment, Some(&presented), &displays),
+            Some((10, 3))
+        );
+        assert!(desktop_picture(&attachment, None, &displays).is_none());
+        assert!(desktop_picture(&attachment, Some(&presented), &[monitor(21)]).is_none());
+        assert!(
+            desktop_picture(
+                &attachment,
+                Some(&presented),
+                &[DisplayInfo { revision: 4, ..d }]
+            )
+            .is_none()
+        );
+        assert!(
+            desktop_picture(
+                &Attachment {
+                    id: 11,
+                    ..attachment
+                },
+                Some(&presented),
+                &displays
+            )
+            .is_none()
+        );
+        let app = ViewTarget::Window {
+            window_id: 20,
+            app_id: 1,
+        };
+        assert!(
+            ViewportState::default()
+                .presentation_for(Some(app), false)
+                .take_ready(&mut Some(presented), |frame| frame)
+                .is_none()
+        );
     }
 }

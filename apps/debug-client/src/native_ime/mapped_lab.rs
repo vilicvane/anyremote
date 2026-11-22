@@ -28,8 +28,9 @@ unsafe extern "system" fn probe(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    let _scope = viewer::enter_window(hwnd);
     match msg {
-        PROBE => LOCAL.with_borrow(|s| {
+        PROBE => read_local(|s| {
             LRESULT(match s.editor {
                 Some(e)
                     if e.native_composition
@@ -50,7 +51,7 @@ unsafe extern "system" fn probe(
             LRESULT(1)
         }
         UPDATE => {
-            let Some(editor) = LOCAL.with_borrow(|s| s.editor) else {
+            let Some(editor) = read_local(|s| s.editor) else {
                 return LRESULT(0);
             };
             // Drive the same local adapter input as an IMM preedit snapshot;
@@ -131,7 +132,7 @@ fn fixture(work: &Path, command: Value) -> Result<()> {
 #[test]
 #[ignore = "dedicated Windows text lab with an interactive fixture and a separate viewer desktop"]
 fn mapped_viewer_edits_real_tsf_fixture() -> Result<()> {
-    computer::require_text_lab()?;
+    computer::require_text_lab(&[])?;
     let dir = PathBuf::from(
         std::env::var_os("ANYREMOTE_MAPPED_IME_LAB")
             .context("missing dedicated lab run directory")?,
