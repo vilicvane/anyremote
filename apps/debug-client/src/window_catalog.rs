@@ -19,6 +19,23 @@ pub(crate) fn root(windows: &[WindowInfo], window: u64) -> Option<u64> {
     None
 }
 
+/// During a foreground transition the directory can briefly contain both
+/// families or neither. Only an unambiguous live family can move local focus.
+pub(crate) fn foreground_root(windows: &[WindowInfo]) -> Option<u64> {
+    let mut family = None;
+    for w in windows
+        .iter()
+        .filter(|w| w.foreground && w.visible && !w.minimized)
+    {
+        let id = root(windows, w.window_id)?;
+        if family.is_some_and(|previous| previous != id) {
+            return None;
+        }
+        family = Some(id);
+    }
+    family
+}
+
 pub(crate) fn rows(windows: &[WindowInfo]) -> Vec<(u64, String)> {
     let mut ordered: Vec<_> = windows
         .iter()
@@ -69,6 +86,32 @@ pub(crate) fn rows(windows: &[WindowInfo]) -> Vec<(u64, String)> {
 mod tests {
     use super::*;
     use crate::test_support::window;
+
+    #[test]
+    fn foreground_changes_must_resolve_to_one_live_window_family() {
+        let mut root = window(true, 1);
+        let mut other = root.clone();
+        other.window_id = 25;
+        let mut dialog = other.clone();
+        dialog.window_id = 26;
+        dialog.role = WindowRole::Owned;
+        dialog.parent_window_id = Some(25);
+        assert_eq!(
+            foreground_root(&[root.clone(), other.clone(), dialog.clone()]),
+            None
+        );
+        root.foreground = false;
+        assert_eq!(
+            foreground_root(&[root.clone(), other.clone(), dialog.clone()]),
+            Some(25)
+        );
+        other.foreground = false;
+        assert_eq!(
+            foreground_root(&[root.clone(), other, dialog.clone()]),
+            Some(25)
+        );
+        assert_eq!(foreground_root(&[root, dialog]), None);
+    }
 
     #[test]
     fn owner_family_does_not_absorb_an_independent_window_in_the_same_app() {

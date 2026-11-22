@@ -1357,6 +1357,7 @@ impl Client {
                 if self.observer.is_some() {
                     event.validate()?;
                     self.observe_interruption(&event);
+                    self.observe_foreground(&event);
                 }
                 use anyremote_session::ServerEvent::*;
                 self.audio.server(&event);

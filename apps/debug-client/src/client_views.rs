@@ -26,6 +26,9 @@ pub(super) struct Views {
     close_requests: std::collections::BTreeSet<u64>,
     focus_request: Option<u64>,
     native_selection: Option<u64>,
+    // A native foreground edge on the source, observed while this exact
+    // mapped viewer owned local focus. Consume once after draining the catalog.
+    foreground_from: Option<u64>,
     pub routes: FrameRoutes,
     pub resume: crate::desktop_resume::DesktopResume,
     device: Arc<Device>,
@@ -45,6 +48,7 @@ impl Views {
             close_requests: Default::default(),
             focus_request: None,
             native_selection: None,
+            foreground_from: None,
             resume: Default::default(),
             routes: FrameRoutes::default(),
             device,
@@ -87,6 +91,57 @@ impl Views {
 }
 
 impl Client {
+    pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
+        let window = match event {
+            ServerEvent::WindowChanged { window } | ServerEvent::WindowOpened { window } => window,
+            _ => return,
+        };
+        let previous = self
+            .core
+            .windows
+            .iter()
+            .find(|w| w.window_id == window.window_id);
+        if previous.is_some_and(|w| w.foreground) != window.foreground
+            && self.can_follow_foreground()
+        {
+            self.views.foreground_from = self.view.attachment;
+        }
+    }
+
+    fn can_follow_foreground(&self) -> bool {
+        self.core.remote_allowed()
+            && !self.core.is_desktop()
+            && !self.core.view_transition()
+            && !self.core.switching.busy()
+            && self.views.focus_request.is_none()
+            && self.views.native_selection.is_none()
+            && self.views.close_requests.is_empty()
+            && self.core.input.focused()
+            && self.core.input.synchronized()
+            && !self.core.input.arming()
+            && self.view.viewer.has_input_focus()
+    }
+
+    fn follow_foreground(&mut self) {
+        let Some(from) = self.views.foreground_from.take() else {
+            return;
+        };
+        if self.view.attachment != Some(from) || !self.can_follow_foreground() {
+            return;
+        }
+        let Some(root) = crate::window_catalog::foreground_root(&self.core.windows) else {
+            return;
+        };
+        let target = self.core.retained.values().find(|a| {
+            Some(a.connection_id) == self.core.connection_id && a.target.window_id() == Some(root)
+        });
+        if let Some(view) = target.and_then(|a| self.views.parked.get(&a.id)) {
+            // User32 decides activation. Only actual WM_SETFOCUS on the new
+            // surface can trigger the normal SelectView and input handshake.
+            view.viewer.show_mapping();
+        }
+    }
+
     pub(super) fn observe_interruption(&mut self, event: &ServerEvent) {
         let parked = &self.views.parked;
         self.views.resume.observe(&self.core, event, |id| {
@@ -303,6 +358,7 @@ impl Client {
     }
 
     pub(super) fn flush_view_requests(&mut self) -> Result<()> {
+        self.follow_foreground();
         if !self.core.remote_allowed() {
             self.forget_selection_presses();
             self.views.close_requests.clear();
