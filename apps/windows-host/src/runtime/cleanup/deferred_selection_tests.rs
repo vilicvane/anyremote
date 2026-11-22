@@ -6,11 +6,13 @@ use super::*;
 mod lifetime;
 
 fn isolated(name: &str) -> bool {
-    // InputController requires Default. Keep the exact subprocess isolation and
-    // never show/activate either self-owned fixture window; no private desktop.
-    native_test_desktop::isolated(&format!(
-        "runtime::cleanup::tests::parallel_view_tests::deferred_selection_tests::{name}"
-    ))
+    // These fixtures need a coherent catalog of the active Default desktop for
+    // the real input controller. Another selection fixture creating/destroying
+    // windows on that desktop can invalidate it even across child processes.
+    // Hold the parent-side guard until its child exits with both windows closed.
+    static SELECTION_DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _desktop = SELECTION_DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    native_test_desktop::isolated(&format!("{}::{name}", module_path!()))
 }
 
 struct Fixture {
@@ -25,6 +27,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // The selected and parked windows must both belong to a coherent
+        // Default desktop catalog. Other native tests can keep it changing
+        // for several seconds at startup. Bound both observations together,
+        // before starting any request or its production cleanup deadline.
+        let setup_deadline = Instant::now() + Duration::from_secs(15);
         let apartment = native::Apartment::new().unwrap();
         let windows = [Window::new(), Window::new()];
         let (mut host, peer, mut events, _) = broker_runtime(false, false);
@@ -43,7 +50,7 @@ impl Fixture {
         for target in &targets {
             host.catalog.authorize(target.clone(), false).unwrap();
         }
-        settle(&mut host, &mut events);
+        settle(&mut host, &mut events, setup_deadline);
         for (index, target) in targets.iter().enumerate() {
             host.attach_window(
                 connection,
@@ -67,7 +74,7 @@ impl Fixture {
             _windows: windows,
             _apartment: apartment,
         };
-        settle(&mut fixture.host, &mut fixture.events);
+        settle(&mut fixture.host, &mut fixture.events, setup_deadline);
         assert!(fixture.host.ordinary_desktop_ready());
         fixture.drain();
         fixture
@@ -130,8 +137,7 @@ impl Drop for Fixture {
     }
 }
 
-fn settle(host: &mut Runtime, events: &mut mpsc::Receiver<Outbound>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn settle(host: &mut Runtime, events: &mut mpsc::Receiver<Outbound>, deadline: Instant) {
     loop {
         // SAFETY: dispatch only messages for this exact test thread. Its two
         // own windows stay hidden; there is no input injection or activation.

@@ -5,10 +5,7 @@ use super::*;
 
 #[test]
 fn disconnect_cancels_selection_before_late_text_completion() {
-    if native_test_desktop::isolated(concat!(
-        module_path!(),
-        "::disconnect_cancels_selection_before_late_text_completion"
-    )) {
+    if isolated("lifetime::disconnect_cancels_selection_before_late_text_completion") {
         return;
     }
     let mut fixture = Fixture::new();
@@ -58,10 +55,7 @@ fn disconnect_cancels_selection_before_late_text_completion() {
 
 #[test]
 fn authority_revocation_fails_selection_once_and_never_replays_it() {
-    if native_test_desktop::isolated(concat!(
-        module_path!(),
-        "::authority_revocation_fails_selection_once_and_never_replays_it"
-    )) {
+    if isolated("lifetime::authority_revocation_fails_selection_once_and_never_replays_it") {
         return;
     }
     let mut fixture = Fixture::new();
@@ -104,10 +98,7 @@ fn authority_revocation_fails_selection_once_and_never_replays_it() {
 
 #[test]
 fn new_ready_desktop_revision_cannot_resume_the_old_selection() {
-    if native_test_desktop::isolated(concat!(
-        module_path!(),
-        "::new_ready_desktop_revision_cannot_resume_the_old_selection"
-    )) {
+    if isolated("lifetime::new_ready_desktop_revision_cannot_resume_the_old_selection") {
         return;
     }
     let mut fixture = Fixture::new();
@@ -151,10 +142,8 @@ fn new_ready_desktop_revision_cannot_resume_the_old_selection() {
 
 #[test]
 fn old_view_mode_and_activation_are_rejected_without_superseding_selection() {
-    if native_test_desktop::isolated(concat!(
-        module_path!(),
-        "::old_view_mode_and_activation_are_rejected_without_superseding_selection"
-    )) {
+    if isolated("lifetime::old_view_mode_and_activation_are_rejected_without_superseding_selection")
+    {
         return;
     }
     let mut fixture = Fixture::new();
