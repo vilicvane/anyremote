@@ -34,6 +34,12 @@ Windows 会话 ID、线上 session/connection ID、APP ID、attachment ID、键�
 
 ID4 的 `stage-dual-oracle` 在一个 QUIC 连接上保留两个窗口。A 在 `DISPLAY1`、B 在 `DISPLAY3` 时，实际 DPI 依次为 A96/B144、A192/B144、A192/B120。原生 EDIT 字体高度对应为 12/18、24/18、24/15 像素。每次更改均收到新的 `viewport_presented`，并从相关的解码帧取样 36 个像素。逐窗分离后，两个原 HWND 及各自文本保留，均回到 `DISPLAY1`、96 DPI、原外框和 884×681 客户区。另一轮 `stage-active-one` 中，B 首次从 96 升到 144 DPI 时，请求 816×552，实际为 810×535。两个回执均保存在 `artifacts/desktop-multi-dpi-20261122/native-proof/`。这些结果覆盖该 VM 内的软件回环和原生编辑器。
 
+在 ID4 的下一次正式 run 中，`79abb65` 包含首次跨 DPI 的非客户区校正，并在判断扩展屏是否空闲时识别 Explorer 自己创建的隐藏输入窗口。两次打开 B 均实际取得 816×552、144 DPI。逐窗关闭仍暴露了另一项问题：A 先恢复到 884×681，关闭 B 后显示器减少为一条，A 又变为 784×496；下一轮 B 扩屏时，后台的 A 回到 884×681。A 始终是同一 HWND、96 DPI，客户端未在这两次拓扑变化时重配 A。复验需在最后一条显示路径完成变化后重新测量所有窗口。原始失败回执在 `artifacts/windows-id4-20261122/connector-regression-01/native-attempt-01/`。
+
+独立对照的第一阶段将一个普通窗口留在主屏、96 DPI。该窗口全程未进入 Host 的授权目录。实验分别在单屏和双屏布局中把它设为 500×360 和 680×480。仅开关 A、B 的映射，该窗口便随拓扑收缩和增长分别恢复了之前的两种尺寸。随后五轮开关均从一屏扩至两屏、再回到一屏；五轮中后台 A 的尺寸都发生了变化，第三轮的 B 也未回到起始几何。另将普通未授权窗口移到扩展屏后关闭所有映射，系统保留了两屏及该窗口的位置和尺寸。旧预研使用固定槽位，直到整个会话结束才归还布局；逐窗开关的行为需单独验证。实测记录在 `artifacts/windows-id4-20261122/connector-control-02/export/control02-export/evidence/report.json`。[预研的多 DPI 与会话交接](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)
+
+在同一 run 中正常关闭占用扩展屏的对照窗口后，两条路径自然保留。用新连接在这两条既有路径上开关 A、B 两轮，A 为 96 DPI，客户区分别为 752×464、768×512；B 为 144 DPI，分别为 832×568、848×584。四次均取得新画面，各轮打开或关闭 B 后 A 保持原位，全部关闭后两个窗口均回到各自的起始尺寸。这项对照覆盖会话内的固定两屏；新会话启动分配和最终归还本机仍需另验。原始记录在 `artifacts/windows-id4-20261122/connector-fixed-03/export/fixed03-export/evidence/report.json`。
+
 A9457 的 v2 会话通过正式 Return、Stop 和 provider 清理后，在同一 Windows 登录启动 `e8befa5` 的 v4 Host。原有两个测试 APP 保留进程和已加载的旧文本模块。新 Host 沿用本机 QUIC 配对，通过独立 launcher 启动新的普通权限 APP，并为该用户启用了 ABI 2 文本服务。主机 Carbon 的 Win+R 入口已通过原 UDP 转发连接，在新窗口上请求并取得 1768×1362、192 DPI，客户端实际呈现含非客户区的 1772×1422 画面。源端交接回执在 `artifacts/windows-a9457-upgrade-v4-20261122/ready-handoff.json`，客户端回执在 `artifacts/client-complete-20261122/host-carbon-v4-live.json`。
 
 自定义 DPI 会遇到系统取整。`managed-07` 请求 128 DPI，驱动提交 133% 提示，A9457 实际采用 120 DPI，旧实现因等待 128 而超时。当前 Host 优先使用源端已经生效的精确 DPI；需要调整且原档可恢复时选择最接近的标准远端档位。物理客户区按所选源 DPI 与客户端 DPI 的比例换算。源显示、逐显示器感知的窗口和新画面均确认后，精确匹配回报 `Adapted`，邻近档回报 `Adjusted`。无法安全更改显示时沿用 `Preserved`。[微软对远程 IDD 缩放提示的说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_displayconfigpath)
