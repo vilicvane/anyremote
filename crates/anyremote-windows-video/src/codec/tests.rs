@@ -30,6 +30,19 @@ fn wait(cancellation: &Cancellation) -> Wait<'_> {
     }
 }
 
+// This failure diagnostic is exclusive to the generated 64x64 test below,
+// never production/native capture. Oversized packets are explicitly omitted.
+fn synthetic_replay(packet: &[u8]) -> String {
+    if packet.len() > 4096 {
+        return format!(
+            "synthetic_packet_hex=omitted bytes={} limit=4096",
+            packet.len()
+        );
+    }
+    let hex: String = packet.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("synthetic_packet_hex={hex}")
+}
+
 #[test]
 fn software_frames_preserve_order_and_every_idr_restarts_a_decoder() {
     let config = config();
@@ -46,7 +59,20 @@ fn software_frames_preserve_order_and_every_idr_restarts_a_decoder() {
         let packet = encoder
             .encode_nv12(&input, time, 166_667, index == 4, &wait)
             .unwrap();
-        let output = decoder.decode_nv12(&packet, time, 166_667, &wait).unwrap();
+        let context = format!(
+            "frame={index} force_idr={} time={time} duration=166667 bytes={} nals={:?}",
+            index == 0 || index == 4,
+            packet.len(),
+            nal_types(&packet),
+        );
+        let output = decoder
+            .decode_nv12(&packet, time, 166_667, &wait)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "continued decoder: {context}: {error:#}; {}",
+                    synthetic_replay(&packet)
+                )
+            });
         assert_eq!(output.len(), input.len());
         assert!(
             output[..64 * 64]
@@ -64,8 +90,16 @@ fn software_frames_preserve_order_and_every_idr_restarts_a_decoder() {
             }
             let mut fresh = self::decoder(config.coded_size);
             assert_eq!(
-                fresh.decode_nv12(&packet, time, 166_667, &wait).unwrap(),
-                output
+                fresh
+                    .decode_nv12(&packet, time, 166_667, &wait)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "fresh decoder: {context}: {error:#}; {}",
+                            synthetic_replay(&packet)
+                        )
+                    }),
+                output,
+                "fresh decoder pixels: {context}"
             );
         }
     }

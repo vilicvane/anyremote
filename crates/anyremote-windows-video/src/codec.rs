@@ -680,7 +680,7 @@ impl Decoder {
         self.core
             .input(&input, wait)
             .context("H.264 decoder input/event")?;
-        for _ in 0..4 {
+        for output_attempt in 0..4 {
             wait.check()?;
             match output_sample(
                 &self.core.transform,
@@ -723,8 +723,23 @@ impl Decoder {
                     select_nv12(&self.core.transform, self.core.output, self.size)?
                 }
                 Err(error) => {
-                    return Err(error)
-                        .context("low-latency decoder must produce one frame per input");
+                    // SAFETY: Input remains retained; these read-only scalar
+                    // queries diagnose the failed call without submitting work.
+                    let (clean_point, discontinuity) = unsafe {
+                        (
+                            input.GetUINT32(&MFSampleExtension_CleanPoint),
+                            input.GetUINT32(&MFSampleExtension_Discontinuity),
+                        )
+                    };
+                    return Err(error).with_context(|| {
+                        format!(
+                            "low-latency decoder must produce one frame per input: \
+                             output_attempt={output_attempt} first_input={} time={time} \
+                             duration={duration} clean_point={clean_point:?} \
+                             discontinuity={discontinuity:?}",
+                            self.time.is_none(),
+                        )
+                    });
                 }
                 Ok(None) => bail!(Failure::Protocol("decoder produced no frame for its input")),
             }
