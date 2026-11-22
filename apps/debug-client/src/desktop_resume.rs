@@ -13,6 +13,7 @@ use std::{collections::VecDeque, time::Instant};
 #[derive(Clone, Copy)]
 pub(crate) struct WindowPosition {
     pub bounds: [i32; 4],
+    pub frame: Option<anyremote_session::WindowFrame>,
     pub maximized: bool,
     pub minimized: bool,
 }

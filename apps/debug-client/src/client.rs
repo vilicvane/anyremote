@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_input::{Button, RawKey};
-use anyremote_session::{Command as Control, ServerEvent, WindowHit, media::VideoHeader};
+use anyremote_session::{Command as Control, ServerEvent, media::VideoHeader};
 use anyremote_windows_graphics::{Device, DevicePolicy};
 use anyremote_windows_video::{DecoderBackend, DecoderOptions};
 use serde_json::{Value, json};
@@ -294,6 +294,7 @@ impl Client {
                 .and_then(|id| self.core.windows.iter().find(|w| w.window_id == id))
                 .cloned()
             {
+                self.view.viewer.update_frame(window.frame)?;
                 if let Some(target) = self.viewport_target() {
                     match viewport_state::open_step(
                         &window,
@@ -1707,7 +1708,7 @@ impl Client {
             self.core.release(Instant::now())?;
             return Ok(());
         };
-        if test.chord || matches!(hit, WindowHit::Client | WindowHit::Other) {
+        if test.chord || !self.view.viewer.handles_hit(hit) {
             return self.finish_hit(test, &header, true);
         }
         if test.released {

@@ -93,6 +93,7 @@ fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source
         let mut deliver = |core: &mut ClientCore, event: ServerEvent| {
             resume.observe(core, &event, |_| {
                 Some(WindowPosition {
+                    frame: None,
                     bounds: [-700, 37, -60, 400],
                     maximized: true,
                     minimized: false,

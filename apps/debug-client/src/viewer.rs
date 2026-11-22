@@ -21,6 +21,8 @@ use windows::{
     core::w,
 };
 
+#[path = "viewer_frame.rs"]
+mod frame;
 #[path = "viewer_popup.rs"]
 mod popup;
 #[path = "viewer_selection_press.rs"]
@@ -430,6 +432,15 @@ unsafe extern "system" fn window_proc(
         }
     }
     match message {
+        WM_NCCALCSIZE if frame::hidden_caption() => {
+            // SAFETY: these are the original arguments supplied by User32.
+            return unsafe { frame::nonclient(hwnd, wparam, lparam) };
+        }
+        WM_NCHITTEST if frame::hidden_caption() => {
+            if let Some(hit) = frame::hit_test(hwnd, point(lparam)) {
+                return hit;
+            }
+        }
         WM_WINDOWPOSCHANGED if current().mapped_only.get() => {
             // SAFETY: let Windows deliver the implied move/size messages first
             // so the child letterbox and owner visibility have already settled.
@@ -480,8 +491,8 @@ unsafe extern "system" fn window_proc(
                             ]
                             .iter()
                             .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0);
-                        if chord {
-                            outcome = GestureOutcome::Chord;
+                        if chord || !frame::can_handle(hit, current().frame.get()) {
+                            outcome = GestureOutcome::Forward;
                         } else if let (Some(ht), Ok(x), Ok(y)) = (
                             native_hit(hit),
                             i16::try_from(screen[0]),
@@ -653,18 +664,9 @@ fn work_area(hwnd: HWND) -> Result<RECT> {
     Ok(monitor_info(hwnd)?.rcWork)
 }
 
-fn outer_for_client(work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> {
+fn outer_for_client(hwnd: HWND, work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> {
     let mut frame = RECT::default();
-    // SAFETY: use this owned window's actual style to obtain the space for local DWM chrome.
-    unsafe {
-        AdjustWindowRectExForDpi(
-            &mut frame,
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            false,
-            WINDOW_EX_STYLE::default(),
-            dpi,
-        )?;
-    }
+    frame::outer_rect(hwnd, &mut frame, dpi)?;
     let usable = [
         (work.right - work.left - (frame.right - frame.left)).max(1) as u32,
         (work.bottom - work.top - (frame.bottom - frame.top)).max(1) as u32,
@@ -730,6 +732,10 @@ impl Viewer {
                 [left, top, right - left, bottom - top]
             });
         let mut style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        if let Some(saved) = position.and_then(|p| p.frame) {
+            state.frame.set(Some(saved));
+            style = frame::style_for(style, saved);
+        }
         if position.is_some_and(|p| p.maximized) {
             style |= WS_MAXIMIZE;
         }
@@ -886,6 +892,7 @@ impl Viewer {
     }
 
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
+        self.update_frame(window.frame)?;
         // SAFETY: top-level HWND belongs to this viewer thread and is PMv2.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let extent = viewport::local_client_extent(window, dpi);
@@ -901,6 +908,7 @@ impl Viewer {
     }
 
     pub fn configure_desktop(&self, display: &DisplayInfo) -> Result<()> {
+        self.update_frame(Some(frame::STANDARD))?;
         // SAFETY: this PMv2 top-level HWND belongs to the viewer thread.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let [left, top, right, bottom] = display.bounds;
@@ -917,7 +925,7 @@ impl Viewer {
         let _scope = self.state.enter();
         popup::clear();
         let work = work_area(self.hwnd)?;
-        let [w, h] = outer_for_client(work, dpi, extent)?;
+        let [w, h] = outer_for_client(self.hwnd, work, dpi, extent)?;
         self.state.mapped_view.set(mapping);
         self.state.presented.set(None);
         self.state.exact_video_resize.set(true);
@@ -985,6 +993,7 @@ impl Viewer {
         requested: LocalViewport,
         actual: [u32; 2],
     ) -> Result<()> {
+        let _scope = self.state.enter();
         let Some(mut view) = self
             .state
             .mapped_view
@@ -1002,7 +1011,7 @@ impl Viewer {
                 return Ok(());
             }
             let work = work_area(self.hwnd)?;
-            let [w, h] = outer_for_client(work, view.dpi, actual)?;
+            let [w, h] = outer_for_client(self.hwnd, work, view.dpi, actual)?;
             let previous = self.state.exact_video_resize.replace(true);
             let result = SetWindowPos(
                 self.hwnd,
@@ -1050,6 +1059,7 @@ impl Viewer {
         let dx = monitor.rcWork.left - monitor.rcMonitor.left;
         let dy = monitor.rcWork.top - monitor.rcMonitor.top;
         Some(crate::desktop_resume::WindowPosition {
+            frame: self.state.frame.get(),
             bounds: [
                 rect.left + dx,
                 rect.top + dy,
@@ -1262,6 +1272,7 @@ impl Viewer {
     }
 
     pub fn resize(&self, size: [u32; 2]) -> Result<()> {
+        let _scope = self.state.enter();
         ensure!(
             size.into_iter().all(|n| n > 0 && n <= 16384),
             "invalid viewer size"
@@ -1280,13 +1291,7 @@ impl Viewer {
         };
         // SAFETY: calculate the current DPI non-client inset and resize only our window.
         unsafe {
-            AdjustWindowRectExForDpi(
-                &mut rect,
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                false,
-                WINDOW_EX_STYLE::default(),
-                dpi,
-            )?;
+            frame::outer_rect(self.hwnd, &mut rect, dpi)?;
             self.state.exact_video_resize.set(true);
             let result = SetWindowPos(
                 self.hwnd,

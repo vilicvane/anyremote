@@ -211,6 +211,7 @@ impl Client {
                     .iter()
                     .find(|window| Some(window.window_id) == attachment.target.window_id())
                 {
+                    view.viewer.update_frame(window.frame)?;
                     view.viewer.title(&window.title)?;
                 }
                 continue;

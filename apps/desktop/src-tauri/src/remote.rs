@@ -659,6 +659,7 @@ mod tests {
             process_id: 42,
             dpi: 96,
             monitor_dpi: 144,
+            frame: None,
             geometry: Geometry {
                 position_revision: 1,
                 layout_revision: 1,

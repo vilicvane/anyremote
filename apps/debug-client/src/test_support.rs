@@ -51,6 +51,7 @@ pub fn window(foreground: bool, revision: u64) -> WindowInfo {
         process_id: 1,
         dpi: 96,
         monitor_dpi: 96,
+        frame: None,
         geometry: header(1, revision).mapping.window().unwrap().1.clone(),
         visible: true,
         enabled: true,

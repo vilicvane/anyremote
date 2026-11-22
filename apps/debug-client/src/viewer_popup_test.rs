@@ -80,6 +80,12 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
 fn restored_window_placement() {
     for minimized in [false, true] {
         let original = Viewer::new(false, true).unwrap();
+        original
+            .update_frame(Some(anyremote_session::WindowFrame {
+                system_caption: false,
+                ..frame::STANDARD
+            }))
+            .unwrap();
         // SAFETY: these HWNDs belong to this worker on a private non-input desktop.
         unsafe {
             SetWindowPos(
@@ -106,6 +112,7 @@ fn restored_window_placement() {
         let foreground = unsafe { GetForegroundWindow() };
         let (restored, configured) = Viewer::for_mapping(Some(saved), Some(1)).unwrap();
         assert!(configured);
+        assert_eq!(restored.state.frame.get(), saved.frame);
         restored.show_background();
         // SAFETY: inspect only the test window, plus the foreground identity.
         unsafe {
@@ -115,10 +122,16 @@ fn restored_window_placement() {
                 let _ = ShowWindow(restored.hwnd(), SW_RESTORE);
             }
             assert!(IsZoomed(restored.hwnd()).as_bool());
+            let mut origin = POINT::default();
+            ClientToScreen(restored.hwnd(), &mut origin).ok().unwrap();
+            let work = work_area(restored.hwnd()).unwrap();
+            assert_eq!([origin.x, origin.y], [work.left, work.top]);
             let _ = ShowWindow(restored.hwnd(), SW_RESTORE);
             let mut rect = RECT::default();
             GetWindowRect(restored.hwnd(), &mut rect).unwrap();
             assert_eq!([rect.left, rect.top, rect.right, rect.bottom], saved.bounds);
+            ClientToScreen(restored.hwnd(), &mut origin).ok().unwrap();
+            assert_eq!(origin.y, rect.top + 1);
         }
     }
 }

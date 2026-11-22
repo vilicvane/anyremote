@@ -19,20 +19,20 @@ pub(crate) enum Input {
 #[derive(Clone, Copy)]
 pub(crate) enum GestureOutcome {
     Started,
-    Chord,
+    Forward,
     Released,
     Cancelled,
 }
 
 impl GestureOutcome {
-    /// The native handoff can replay DOWN only for an observed combination.
+    /// A chord or a border the local window cannot resize stays with the APP.
     /// A changed focus/attachment invalidates the whole buffered sequence.
     pub fn remote(self, chord_before_release: bool) -> Option<bool> {
         match self {
             Self::Cancelled => None,
             Self::Started => Some(false),
             Self::Released => Some(chord_before_release),
-            Self::Chord => Some(true),
+            Self::Forward => Some(true),
         }
     }
 }
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(GestureOutcome::Cancelled.remote(true), None);
         assert_eq!(GestureOutcome::Released.remote(false), Some(false));
         assert_eq!(GestureOutcome::Started.remote(false), Some(false));
-        assert_eq!(GestureOutcome::Chord.remote(false), Some(true));
+        assert_eq!(GestureOutcome::Forward.remote(false), Some(true));
         assert_eq!(GestureOutcome::Released.remote(true), Some(true));
     }
 }
