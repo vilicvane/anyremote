@@ -17,6 +17,7 @@ import {
   Mic,
   MicOff,
   Monitor,
+  MonitorUp,
   PanelsTopLeft,
   Search,
   X,
@@ -37,7 +38,8 @@ import './launcher.css';
 
 interface LauncherAction {
   id:
-    | 'remoteCommand'
+    | 'closeApp'
+    | 'returnControl'
     | 'close'
     | ExchangeAction
     | 'cancelExchange'
@@ -64,7 +66,8 @@ interface LauncherItem {
   mapped: boolean;
   window?: WindowEntry;
   launch?: boolean;
-  command?: { token: string; label: string };
+  closeApp?: string;
+  returnControl?: string;
 }
 
 function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
@@ -77,6 +80,10 @@ function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
         backend.id === display.backendId && backend.status === 'online',
     ),
   );
+  // APP-only sessions still need a way to hand control back. Use the
+  // existing actions panel, including when only a launcher is available.
+  const returnControl = snapshot.commands.returnControl ?? undefined;
+  const appSessionReturn = displays.length ? undefined : returnControl;
   return [
     ...windows.map((entry) => {
       const token = snapshot.commands.closeApps[entry.application.id];
@@ -86,7 +93,8 @@ function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
         subtitle: entry.application.name,
         mapped: entry.mapped,
         window: entry,
-        command: token ? { token, label: '请求关闭远端应用' } : undefined,
+        closeApp: token,
+        returnControl: appSessionReturn,
       };
     }),
     ...displays.map((display) => ({
@@ -94,12 +102,7 @@ function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
       title: displays.length > 1 ? `远端桌面 · ${display.name}` : '远端桌面',
       subtitle: `${display.primary ? '主显示器' : '显示器'} · ${display.width} × ${display.height}`,
       mapped: display.mapped,
-      command: snapshot.commands.returnControl
-        ? {
-            token: snapshot.commands.returnControl,
-            label: '将会话控制权交还远端电脑',
-          }
-        : undefined,
+      returnControl,
     })),
     ...snapshot.commands.launchers.map(({ token, label }) => ({
       id: token,
@@ -107,6 +110,7 @@ function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
       subtitle: '启动远端应用',
       mapped: false,
       launch: true,
+      returnControl: appSessionReturn,
     })),
   ];
 }
@@ -146,6 +150,10 @@ function primaryLabel(entry: LauncherItem | undefined) {
   if (entry?.launch) return '启动应用';
   if (entry && !entry.window) return entry.mapped ? '聚焦桌面' : '打开桌面';
   return entry?.mapped ? '聚焦窗口' : '映射窗口';
+}
+
+function hasWindowActions(entry?: LauncherItem) {
+  return !!(entry?.mapped || entry?.closeApp || entry?.returnControl);
 }
 
 function windowActions(
@@ -195,12 +203,19 @@ function windowActions(
       group: '音频',
     });
   }
-  if (entry.command)
+  if (entry.closeApp)
     actions.push({
-      id: 'remoteCommand',
-      label: entry.command.label,
-      group: entry.window ? '远端应用' : 'Windows 会话',
+      id: 'closeApp',
+      label: '请求关闭远端应用',
+      group: '远端应用',
       icon: LogOut,
+    });
+  if (entry.returnControl)
+    actions.push({
+      id: 'returnControl',
+      label: '将会话控制权交还远端电脑',
+      group: 'Windows 会话',
+      icon: MonitorUp,
     });
   return actions;
 }
@@ -291,7 +306,7 @@ export function Launcher({
   const actions = target
     ? windowActions(target, !!exchange, transferring, microphone)
     : [];
-  const hasActions = !!(selected?.mapped || selected?.command);
+  const hasActions = hasWindowActions(selected);
   const firstActionId = actions[0]?.id;
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
@@ -330,7 +345,7 @@ export function Launcher({
   }, [targetId, firstActionId, snapshot.revision, transferring]);
 
   function openActions(entry = selected) {
-    if (!entry || (!entry.mapped && !entry.command)) return;
+    if (!entry || !hasWindowActions(entry)) return;
     setNotice(null);
     setSelectedId(entry.id);
     setTargetId(entry.id);
@@ -341,15 +356,23 @@ export function Launcher({
     if (pending.has(entry.id)) return;
     const activation = activationCounter;
 
-    if (action?.id === 'remoteCommand' || entry.launch) {
-      const token = entry.launch ? entry.id : entry.command?.token;
+    if (
+      action?.id === 'closeApp' ||
+      action?.id === 'returnControl' ||
+      (!action && entry.launch)
+    ) {
+      const token = !action
+        ? entry.id
+        : action.id === 'closeApp'
+          ? entry.closeApp
+          : entry.returnControl;
       const send = gateway.runRemoteCommand?.bind(gateway);
-      if (!send || !token) return;
-      run(entry.id, async () => {
+      if (!send || !token || pending.has(token)) return;
+      run(token, async () => {
         await send(token);
         if (activation !== currentActivation.current) return;
-        setTargetId(null);
-        if (entry.launch) setQuery('');
+        setTargetId((current) => (current === entry.id ? null : current));
+        if (!action && entry.launch) setQuery('');
       });
       return;
     }
@@ -687,12 +710,13 @@ export function Launcher({
                   {connectionMessage ||
                     (query ? '没有找到窗口' : '暂无可用窗口')}
                 </span>
-                {connectionMessage &&
+                {!entries.length &&
                   snapshot.commands.returnControl &&
                   gateway.runRemoteCommand && (
                     <button
                       type="button"
                       className="launcher-return"
+                      disabled={pending.has(snapshot.commands.returnControl)}
                       onClick={() => {
                         const token = snapshot.commands.returnControl;
                         if (token && !pending.has(token))
@@ -745,7 +769,14 @@ export function Launcher({
                   action.id === 'microphone' &&
                   !!microphone &&
                   pending.has(microphone.token);
-                const busy = pending.has(target.id) || micBusy;
+                const commandToken =
+                  action.id === 'returnControl' || action.id === 'closeApp'
+                    ? target[action.id]
+                    : undefined;
+                const busy =
+                  pending.has(target.id) ||
+                  micBusy ||
+                  (!!commandToken && pending.has(commandToken));
                 return (
                   <Fragment key={action.id}>
                     {action.group !== actions[index - 1]?.group && (

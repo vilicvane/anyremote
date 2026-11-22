@@ -163,6 +163,87 @@ describe('Windows Remote launcher', () => {
     );
     expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('return-1-3-4');
   });
+  it('keeps detach, APP close, and session return distinct without desktop access', async () => {
+    const { user, replace, gateway } = await setup();
+    replace({
+      ...remoteDirectory,
+      commands: {
+        launchers: [],
+        closeApps: { 'app-1-2': 'close-app' },
+        returnControl: 'return-session',
+      },
+    });
+    const detach = vi
+      .spyOn(gateway, 'closeWindow')
+      .mockResolvedValue(undefined);
+    for (const label of [
+      '关闭映射',
+      '请求关闭远端应用',
+      '将会话控制权交还远端电脑',
+    ]) {
+      await user.keyboard('{Control>}k{/Control}');
+      await user.click(screen.getByRole('button', { name: label }));
+    }
+    expect(detach).toHaveBeenCalledExactlyOnceWith(
+      remoteDirectory.windows[0]!.id,
+    );
+    expect(gateway.runRemoteCommand.mock.calls).toEqual([
+      ['close-app'],
+      ['return-session'],
+    ]);
+  });
+
+  it('can return control from a launcher before an APP starts using the current grant', async () => {
+    const { user, replace, gateway } = await setup();
+    const directory = {
+      ...remoteDirectory,
+      windows: [],
+      mappings: [],
+      commands: {
+        launchers: [{ token: 'launch-editor', label: '远端编辑器' }],
+        closeApps: {},
+        returnControl: 'previous-session',
+      },
+    };
+    replace(directory);
+    await user.keyboard('{Control>}k{/Control}');
+    replace({
+      ...directory,
+      revision: 2,
+      commands: { ...directory.commands, returnControl: 'current-session' },
+    });
+    expect(
+      screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
+    ).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
+      'current-session',
+    );
+  });
+
+  it('offers session return in an empty online directory until the grant is withdrawn', async () => {
+    const { user, replace, gateway } = await setup();
+    const empty = { ...remoteDirectory, windows: [], mappings: [] };
+    replace({
+      ...empty,
+      commands: { ...empty.commands, returnControl: 'return-empty' },
+    });
+    const button = { name: '将会话控制权交还远端电脑' };
+    await user.click(screen.getByRole('button', button));
+    expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
+      'return-empty',
+    );
+    replace({ ...empty, revision: 2 });
+    expect(screen.queryByRole('button', button)).toBeNull();
+    replace({
+      ...remoteDirectory,
+      revision: 3,
+      commands: { ...empty.commands, returnControl: 'return-full' },
+    });
+    await user.type(query(), 'not-in-directory');
+    expect(screen.queryByRole('button', button)).toBeNull();
+  });
+
   it('sends microphone changes only on request for the selected authorized attachment', async () => {
     let finish!: () => void;
     const setMic = vi.fn<(token: string, enabled: boolean) => Promise<void>>(
