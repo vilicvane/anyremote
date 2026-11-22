@@ -1,9 +1,11 @@
 //! Private non-input desktop and exact-child test isolation. Never switches
 //! the input desktop, shows windows, or grants native input authority. Construct
 //! before any UI, and drop after every fixture, tracker and COM apartment.
+use anyremote_windows_control::{TrackedWindow, WindowTracker};
 use std::{
     os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Command as ProcessCommand, Stdio},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -15,6 +17,10 @@ use windows::{
                 HDESK, SetThreadDesktop,
             },
             Threading::{GetCurrentThreadId, WaitForSingleObject},
+        },
+        UI::{
+            Accessibility::NotifyWinEvent,
+            WindowsAndMessaging::{EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW},
         },
     },
     core::PCWSTR,
@@ -29,7 +35,7 @@ pub(in crate::runtime) struct TestDesktop {
 /// thread-local GUI resources after application HWND destruction, so this path
 /// does not assume that such a thread can migrate back with SetThreadDesktop.
 /// Actual thread exit, followed by CloseDesktop, is the cleanup boundary.
-pub(in crate::runtime) fn run(body: impl FnOnce() + Send + 'static) {
+pub(crate) fn run(body: impl FnOnce() + Send + 'static) {
     let name: Vec<_> = format!(
         "AnyRemote-Native-Thread-{}-{}",
         std::process::id(),
@@ -126,7 +132,7 @@ impl Drop for TestDesktop {
     }
 }
 
-pub(in crate::runtime) fn isolated(exact: &str) -> bool {
+pub(crate) fn isolated(exact: &str) -> bool {
     const CHILD: &str = "ANYREMOTE_NATIVE_DESKTOP_TEST_CHILD";
     // module_path! includes the binary crate; libtest's --exact names omit it.
     let exact = exact
@@ -160,4 +166,34 @@ pub(in crate::runtime) fn isolated(exact: &str) -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     true
+}
+
+/// Observe the actual delivery of a separate, unchanged own-window marker.
+/// The fixture emits it on the same source thread as preceding location events.
+pub(crate) fn location_marker(tracker: &WindowTracker, marker: &TrackedWindow) {
+    let prior = marker.snapshot().unwrap().input_revision;
+    // SAFETY: notify only the fixture's hidden marker HWND. The same source
+    // thread and LOCATIONCHANGE hook preserve queued WinEvent order, so seeing
+    // this marker proves the preceding own resize notification was delivered.
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook
+    unsafe {
+        NotifyWinEvent(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            marker.hwnd(),
+            OBJID_WINDOW.0,
+            0,
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let observed = tracker.revision();
+        match marker.snapshot() {
+            Ok(current) if current.input_revision > prior => return,
+            Ok(_) | Err(anyremote_windows_control::Error::StateChanged) => {}
+            Err(error) => panic!("marker identity lost: {error:?}"),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "own WinEvent marker was not observed");
+        tracker.wait_for_change(observed, Some(remaining)).unwrap();
+    }
 }

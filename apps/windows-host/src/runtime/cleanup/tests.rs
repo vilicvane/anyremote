@@ -10,7 +10,7 @@ mod audio_authority_tests;
 mod desktop_access_tests;
 
 #[path = "native_test_desktop.rs"]
-pub(in super::super) mod native_test_desktop;
+pub(crate) mod native_test_desktop;
 
 #[path = "parallel_view_tests.rs"]
 mod parallel_view_tests;

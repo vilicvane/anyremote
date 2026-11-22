@@ -42,6 +42,8 @@ mod audio;
 mod catalog_asset_changes;
 mod catalog_assets;
 mod cleanup;
+#[cfg(test)]
+pub(crate) use cleanup::tests::native_test_desktop;
 mod desktop_access;
 mod desktop_integration;
 pub(crate) mod desktop_state;

@@ -292,11 +292,17 @@ pub(crate) fn wake_thread(thread_id: u32, message: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::native_test_desktop;
     use anyremote_windows_control::WindowTracker;
+    use std::cell::Cell;
     use windows::{
         Win32::Foundation::{HWND, LRESULT},
         core::w,
     };
+
+    thread_local! {
+        static CUSTOM_RESIZE_WRITES: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// Simulates an app that paints its entire caption and caps its client width.
     unsafe extern "system" fn custom_frame(
@@ -310,6 +316,9 @@ mod tests {
             WM_WINDOWPOSCHANGING => {
                 // SAFETY: User32 supplies a mutable WINDOWPOS for this message.
                 let position = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                if !position.flags.contains(SWP_NOSIZE) {
+                    CUSTOM_RESIZE_WRITES.with(|writes| writes.set(writes.get() + 1));
+                }
                 position.cx = position.cx.min(420);
                 LRESULT(0)
             }
@@ -373,6 +382,16 @@ mod tests {
 
     #[test]
     fn custom_frame_resize_measures_real_client_and_reports_application_constraints() {
+        if native_test_desktop::isolated(concat!(
+            module_path!(),
+            "::custom_frame_resize_measures_real_client_and_reports_application_constraints"
+        )) {
+            return;
+        }
+        native_test_desktop::run(custom_frame_resize);
+    }
+
+    fn custom_frame_resize() {
         let _dpi = PhysicalPixels::new().unwrap();
         let class = w!("AnyRemoteHostCustomFrameResizeTest");
         let window_class = WNDCLASSW {
@@ -400,15 +419,49 @@ mod tests {
             )
             .unwrap()
         };
+        // SAFETY: an independent hidden own HWND is only a location-event
+        // marker; no visibility, activation, or mutation of another app occurs.
+        let marker = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
         let tracker = WindowTracker::new().unwrap();
         let target = tracker.track(hwnd).unwrap();
+        let marker_target = tracker.track(marker).unwrap();
+        native_test_desktop::location_marker(&tracker, &marker_target);
+        CUSTOM_RESIZE_WRITES.with(|writes| writes.set(0));
         assert_eq!(resize(&target, [360, 230]).unwrap(), [360, 230]);
+        assert_eq!(CUSTOM_RESIZE_WRITES.with(Cell::get), 1);
+        // The first resize's asynchronous WinEvent must be observed before the
+        // next operation's pre-write snapshot. Never repeat either native write.
+        native_test_desktop::location_marker(&tracker, &marker_target);
         assert_eq!(resize(&target, [560, 280]).unwrap(), [420, 280]);
+        assert_eq!(CUSTOM_RESIZE_WRITES.with(Cell::get), 2);
+        native_test_desktop::location_marker(&tracker, &marker_target);
+        let actual = target.snapshot().unwrap();
+        assert_eq!([actual.client.width(), actual.client.height()], [420, 280]);
+        assert_eq!([actual.window.left, actual.window.top], [40, 40]);
+        assert!(!actual.visible && !actual.foreground);
         drop(target);
+        drop(marker_target);
         drop(tracker);
         // SAFETY: the test owns this hidden HWND and its class on this thread.
         unsafe {
             DestroyWindow(hwnd).unwrap();
+            DestroyWindow(marker).unwrap();
             UnregisterClassW(class, None).unwrap();
         }
     }

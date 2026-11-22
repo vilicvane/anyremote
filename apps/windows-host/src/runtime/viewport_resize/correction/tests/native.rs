@@ -3,10 +3,8 @@
 use super::*;
 use crate::runtime::cleanup::tests::native_test_desktop;
 use anyremote_windows_control::WindowTracker;
-use std::{
-    cell::Cell,
-    time::{Duration, Instant},
-};
+use native_test_desktop::location_marker as delivered;
+use std::cell::Cell;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -75,34 +73,6 @@ impl Drop for Fixture {
         unsafe {
             DestroyWindow(self.0).unwrap();
         }
-    }
-}
-
-fn delivered(tracker: &WindowTracker, marker: &TrackedWindow) {
-    let prior = marker.snapshot().unwrap().input_revision;
-    // SAFETY: notify only this fixture's hidden marker HWND. The same source
-    // thread and LOCATIONCHANGE hook preserve queued WinEvent order, so seeing
-    // this marker proves the preceding own resize notification was delivered.
-    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook
-    unsafe {
-        NotifyWinEvent(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            marker.hwnd(),
-            OBJID_WINDOW.0,
-            0,
-        )
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let observed = tracker.revision();
-        match marker.snapshot() {
-            Ok(current) if current.input_revision > prior => return,
-            Ok(_) | Err(anyremote_windows_control::Error::StateChanged) => {}
-            Err(error) => panic!("marker identity lost: {error:?}"),
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "own WinEvent marker was not observed");
-        tracker.wait_for_change(observed, Some(remaining)).unwrap();
     }
 }
 
