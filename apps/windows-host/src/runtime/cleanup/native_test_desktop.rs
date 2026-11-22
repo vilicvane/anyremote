@@ -1,0 +1,101 @@
+//! Private non-input desktop and exact-child test isolation. Never switches
+//! the input desktop, shows windows, or grants native input authority. Construct
+//! before any UI, and drop after every fixture, tracker and COM apartment.
+use std::{
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    process::{Command as ProcessCommand, Stdio},
+};
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::{
+            StationsAndDesktops::{
+                CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW,
+                DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetThreadDesktop,
+                HDESK, SetThreadDesktop,
+            },
+            Threading::{GetCurrentThreadId, WaitForSingleObject},
+        },
+    },
+    core::PCWSTR,
+};
+
+pub(in crate::runtime) struct TestDesktop {
+    original: HDESK,
+    owned: HDESK,
+}
+impl TestDesktop {
+    pub(in crate::runtime) fn new() -> Self {
+        // SAFETY: this exact isolated test child has not created any UI yet.
+        let original = unsafe { GetThreadDesktop(GetCurrentThreadId()).unwrap() };
+        let name: Vec<_> = format!("AnyRemote-Native-Test-{}", std::process::id())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: creates only a private desktop object. No SwitchDesktop,
+        // visibility/activation or input call is made anywhere in this fixture.
+        let owned = unsafe {
+            CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                DESKTOP_READOBJECTS.0
+                    | DESKTOP_WRITEOBJECTS.0
+                    | DESKTOP_CREATEWINDOW.0
+                    | DESKTOP_HOOKCONTROL.0,
+                None,
+            )
+            .unwrap()
+        };
+        // SAFETY: only this fresh fixture thread is attached; its subsequent
+        // WindowTracker opens the same private desktop, not the user's Default.
+        if let Err(error) = unsafe { SetThreadDesktop(owned) } {
+            // SAFETY: assignment failed, so no thread selected the owned handle.
+            unsafe { CloseDesktop(owned).unwrap() };
+            panic!("attach private catalog fixture desktop: {error}");
+        }
+        Self { original, owned }
+    }
+}
+impl Drop for TestDesktop {
+    fn drop(&mut self) {
+        // SAFETY: declared before the fixture/Runtime, hence all test windows,
+        // trackers and COM objects have been destroyed before this restoration.
+        unsafe {
+            SetThreadDesktop(self.original).unwrap();
+            CloseDesktop(self.owned).unwrap();
+        }
+    }
+}
+
+pub(in crate::runtime) fn isolated(exact: &str) -> bool {
+    const CHILD: &str = "ANYREMOTE_NATIVE_DESKTOP_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(exact) {
+        return false;
+    }
+    let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
+        .args(["--exact", exact, "--nocapture"])
+        .env(CHILD, exact)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .unwrap();
+    // SAFETY: wait only on this test's retained child handle, with a total limit.
+    let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 30_000) };
+    if waited != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("isolated catalog actor test did not finish: {exact}");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{exact}:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}

@@ -107,7 +107,19 @@ impl Runtime {
     }
 
     fn retire_session(&mut self) {
+        self.cancel_microphone_all();
+        self.cancel_audio_all();
         self.clipboard_exchange.cancel();
+        self.assets.cancel(None, None);
+        self.clear_asset_changes();
+        self.clear_attention();
+        self.retire_parallel(
+            None,
+            RetirementReason::Failure(Self::failure(
+                ErrorCode::SessionUnavailable,
+                "Windows session authority was revoked",
+            )),
+        );
         // Retire before dispatching another network request. A queued reset or
         // activation can never restore this generation's local authority.
         self.activation = None;
@@ -132,6 +144,8 @@ impl Runtime {
     /// Every runtime exit retires the grant before reporting terminal cleanup,
     /// including startup/listener errors that did not receive a local Return.
     pub(super) fn retire_for_shutdown(&mut self) -> Result<()> {
+        self.cancel_microphone_all();
+        self.cancel_audio_all();
         let was_allowed = self.authority.allowed();
         let revoked = self.authority.revoke(WindowsSessionReason::Unavailable);
         if was_allowed && !self.authority.allowed() {

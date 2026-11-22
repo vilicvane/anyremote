@@ -207,6 +207,8 @@ dependencies = [
  "anyremote-input",
  "anyremote-session",
  "anyremote-text",
+ "anyremote-windows-audio",
+ "anyremote-windows-audio-render",
  "anyremote-windows-capture",
  "anyremote-windows-control",
  "anyremote-windows-exchange",

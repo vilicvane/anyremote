@@ -8,6 +8,12 @@ are separate explicit operations; the coordinator does not restart TermService.
 Pass `start --allow-clipboard-exchange` to grant the selected remote attachment
 explicit clipboard and file exchange for this run. See [Windows exchange](../windows-exchange/README.md).
 
+`start --allow-app-audio` grants app process-tree audio to the interactive
+host for this run. `--virtual-microphone-endpoint ENDPOINT_ID` selects the
+exact local render endpoint that can receive a separately authorized client
+microphone. The PowerShell entry point exposes `-AllowAppAudio`,
+`-AllowClipboardExchange` and `-VirtualMicrophoneEndpoint`.
+
 `list` prints current native identities and WTS facts locally. `start` selects the
 explicit session ID, verifies its account SID and original logon/lock state, and
 retains that full identity throughout the run. The initial state must be Active

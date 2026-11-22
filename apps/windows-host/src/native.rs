@@ -209,7 +209,13 @@ pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64)
 
 pub(crate) fn resize(target: &TrackedWindow, size: [u32; 2]) -> Result<[u32; 2]> {
     set_client_extent(target, size)?;
-    let actual = target.snapshot()?.client;
+    // Our SetWindowPos can deliver its own WinEvent in the middle of the
+    // immediate readback. Reobserve once without issuing a second resize.
+    let actual = match target.snapshot() {
+        Err(anyremote_windows_control::Error::StateChanged) => target.snapshot(),
+        snapshot => snapshot,
+    }?
+    .client;
     Ok([actual.width(), actual.height()])
 }
 

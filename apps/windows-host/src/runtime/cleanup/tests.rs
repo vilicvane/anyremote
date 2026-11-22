@@ -1,5 +1,20 @@
 use super::*;
 
+#[path = "catalog_asset_tests.rs"]
+mod catalog_asset_tests;
+
+#[path = "audio_authority_tests.rs"]
+mod audio_authority_tests;
+
+#[path = "desktop_access_tests.rs"]
+mod desktop_access_tests;
+
+#[path = "native_test_desktop.rs"]
+pub(in super::super) mod native_test_desktop;
+
+#[path = "parallel_view_tests.rs"]
+mod parallel_view_tests;
+
 #[path = "closed_stderr.rs"]
 mod closed_stderr;
 
@@ -164,6 +179,7 @@ fn rejected_reclaims_and_disconnect_preserve_cleanup_owner_and_expired_budget() 
         recover_lease(&mut state, attachment, CleanupResult::Complete, || Ok(())),
         CleanupResult::Complete
     ));
+    state.select(next_connection, next_attachment).unwrap();
     state
         .claim_control(next_connection, next_attachment)
         .unwrap();
@@ -227,7 +243,7 @@ fn stale_cleanup_cannot_confirm_another_lease_or_complete_twice() {
     ));
 }
 
-fn broker_runtime(
+pub(in super::super) fn broker_runtime(
     live: bool,
     release: bool,
 ) -> (
@@ -257,6 +273,7 @@ fn broker_runtime_with_supervisor(
     let (media, _media_receiver) = mpsc::channel(1);
     let mut state = SessionState::new(1).unwrap();
     let connection = state.connect("broker cleanup test".into()).unwrap();
+    let worker = Rc::new(RefCell::new(MediaProcess::idle_test_worker()));
     let mut runtime = Runtime {
         tracker: WindowTracker::new().unwrap(),
         catalog: Catalog::default(),
@@ -267,12 +284,16 @@ fn broker_runtime_with_supervisor(
             Client {
                 events,
                 media,
+                audio: mpsc::channel(4).0,
+                microphone: tokio::sync::watch::channel(None).0,
                 cancellation: Cancellation::new().unwrap(),
             },
         )]),
         state,
         active: None,
-        worker: Rc::new(RefCell::new(MediaProcess::idle_test_worker())),
+        parallel: Default::default(),
+        media_routes: media_routes::Routes::new(worker.clone(), true, false, 0),
+        worker,
         worker_error: None,
         diagnostics: false,
         thread_id: 0,
@@ -280,6 +301,13 @@ fn broker_runtime_with_supervisor(
         activation: None,
         viewport: Default::default(),
         hit_tests: hit_test::Worker::new(0).unwrap(),
+        assets: catalog_assets::Assets::new(true).unwrap(),
+        asset_changes: None,
+        attention: None,
+        audio: crate::audio::Audio::new().unwrap(),
+        app_audio: false,
+        microphone_endpoint: None,
+        microphone: crate::microphone::Microphone::new().unwrap(),
         clipboard_exchange: super::super::exchange::Exchanges::new(false),
         observation_recovery: None,
         catalog_fault: None,
@@ -287,6 +315,8 @@ fn broker_runtime_with_supervisor(
         applications: Applications::new(None, 0, WAKE).unwrap(),
         application_fault: None,
         authority: crate::windows_session::tests::local_granted(),
+        input_desktop: super::super::desktop_state::Observer::test_default(),
+        desktop_ready_revision: Some(1),
         displays: DisplayTracker::new().unwrap(),
         desktop_authorized: live,
         display_targets: Vec::new(),
@@ -402,6 +432,14 @@ fn observing_display_scale_for_apps_preserves_the_desktop_grant_boundary() {
 #[test]
 fn runtime_late_broker_release_and_changed_publish_completed_live_lease() {
     use crate::broker_protocol as wire;
+    if native_test_desktop::isolated(
+        "runtime::cleanup::tests::runtime_late_broker_release_and_changed_publish_completed_live_lease",
+    ) {
+        return;
+    }
+    // Only broker/media test doubles are used. A private non-input desktop
+    // keeps unrelated tests' WinEvents from masking the actual broker wake.
+    let _desktop = native_test_desktop::TestDesktop::new();
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     for asynchronous in [false, true] {

@@ -6,11 +6,13 @@ use super::{
 };
 use crate::remote_display::{Controller, EpochEnded};
 use anyremote_session::{WindowViewportMode, media::ViewMapping};
+mod parked;
 
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
+    Admission,
     Cleanup,
     // None preserves the source monitor. Some is the exact native DPI whose
     // observation is required, including when it differs from the client DPI.
@@ -50,6 +52,7 @@ struct Source {
 pub(super) struct Viewports {
     request: Option<Request>,
     source: Option<Source>,
+    parked: parked::Placements,
     retry: Option<(Instant, u64)>,
 }
 
@@ -65,10 +68,11 @@ impl Viewports {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.request.map(|r| {
+        let request = self.request.map(|r| {
             self.retry
                 .map_or(r.deadline, |(next, _)| next.min(r.deadline))
-        })
+        });
+        request.into_iter().chain(self.parked.deadline()).min()
     }
 
     pub(super) fn restoring(&self) -> bool {
@@ -83,6 +87,11 @@ impl Viewports {
 
     pub(super) fn manages_placement(&self) -> bool {
         self.source.is_some()
+    }
+    pub(super) fn has_display_controller(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.display.is_some())
     }
 }
 
@@ -138,7 +147,7 @@ impl Runtime {
         size: [u32; 2],
         dpi: Option<u32>,
     ) -> Result<()> {
-        self.state.attachment(connection, attachment)?;
+        self.require_selected(connection, attachment)?;
         ensure!(
             !self.viewport.busy(),
             "another viewport operation is pending"
@@ -150,7 +159,6 @@ impl Runtime {
             snapshot.visible && !snapshot.minimized,
             "source window is not visible"
         );
-        self.release_view();
         self.viewport.retry = None;
         self.viewport.request = Some(Request {
             connection,
@@ -160,7 +168,7 @@ impl Runtime {
             dpi,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
-            stage: Stage::Cleanup,
+            stage: Stage::Admission,
         });
         self.advance_viewport();
         Ok(())
@@ -208,6 +216,24 @@ impl Runtime {
         self.state
             .attachment(request.connection, request.attachment)?;
         match request.stage {
+            Stage::Admission => {
+                // Discovery can be invalidated by another window's layout
+                // change. Wait within this request's existing deadline before
+                // releasing input or changing either window's placement.
+                self.require_observed()?;
+                self.require_selected(request.connection, request.attachment)?;
+                ensure!(
+                    self.authority.check_placement_cleanup()?,
+                    "the original Windows placement grant is unavailable"
+                );
+                self.release_view();
+                self.viewport
+                    .request
+                    .as_mut()
+                    .context("viewport retired during admission")?
+                    .stage = Stage::Cleanup;
+                self.configure_viewport_display(request)
+            }
             Stage::Cleanup => self.configure_viewport_display(request),
             Stage::Display(target) => self.size_viewport(request, target),
             Stage::Resizing(target, dpi) => self.finish_viewport_resize(request, target, dpi),
@@ -252,12 +278,14 @@ impl Runtime {
             return Ok(());
         }
         self.require_observed()?;
+        self.require_selected(request.connection, request.attachment)?;
+        let exclusive = self.view_count() == 1 && !self.viewport.parked_cleanup_pending();
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
         if self.viewport.source.is_none() {
             self.viewport.source = Some(Source {
                 target: target.clone(),
-                display: Controller::open(&self.authority, target)?,
+                display: None,
                 placement: PlacementLease::capture(target)?,
                 resize: viewport_resize::Worker::new(self.thread_id),
                 retiring: false,
@@ -265,6 +293,17 @@ impl Runtime {
             });
         }
         let source = self.viewport.source.as_mut().expect("retained source");
+        ensure!(
+            source.target.id() == target.id(),
+            "viewport source differs from the selected root"
+        );
+        if exclusive && source.display.is_none() {
+            source.display = Controller::open(&self.authority, target)?;
+        }
+        ensure!(
+            exclusive || source.display.is_none(),
+            "shared display still owns an exclusive DPI assignment"
+        );
         source.placement.begin_update()?;
         let target_dpi =
             if let (Some(display), Some(requested)) = (&mut source.display, request.dpi) {
@@ -482,9 +521,9 @@ impl Runtime {
 
     fn fail_viewport(&mut self, request: Request, error: anyhow::Error) {
         // Observation can itself retire a source and settle this request.
-        if self.viewport.request.take().is_none() {
+        let Some(current) = self.viewport.request.take() else {
             return;
-        }
+        };
         let failure = Self::failure(ErrorCode::Platform, format!("{error:#}"));
         self.control_event(
             request.connection,
@@ -494,7 +533,7 @@ impl Runtime {
                 error: failure.clone(),
             },
         );
-        if self.viewport.source.is_some() {
+        if !matches!(current.stage, Stage::Admission) && self.viewport.source.is_some() {
             self.retire_unsolicited(RetirementReason::Failure(failure));
         }
     }
@@ -521,11 +560,45 @@ impl Runtime {
         Ok(true)
     }
 
+    pub(super) fn restore_viewport_for_parallel(&mut self) -> Result<()> {
+        if !self.viewport.restoring() {
+            ensure!(
+                !self.viewport.busy(),
+                "finish the viewport operation before adding another view"
+            );
+            if !matches!(self.request_input_release(), CleanupResult::Complete) {
+                return Err(parallel_views::CleanupPending.into());
+            }
+            let view = self
+                .active
+                .as_ref()
+                .context("managed viewport owner retired")?;
+            let (connection, attachment) = (view.identity.connection_id, view.identity.id);
+            if self.retire_viewport(connection, attachment)? {
+                self.state.begin_release(attachment)?;
+            }
+        }
+        if !matches!(self.poll_cleanup(true), CleanupResult::Complete) {
+            return Err(parallel_views::CleanupPending.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_viewport(&mut self) -> CleanupResult {
         let Some(source) = self.viewport.source.as_mut() else {
             return CleanupResult::Complete;
         };
-        match source.restore(&self.authority) {
+        let result = source.cleanup(&self.authority);
+        if result == CleanupResult::Complete {
+            self.viewport.source = None;
+        }
+        result
+    }
+}
+
+impl Source {
+    fn cleanup(&mut self, authority: &Authority) -> CleanupResult {
+        match self.restore(authority) {
             Ok(
                 outcome @ (RestoreStatus::Restored
                 | RestoreStatus::PreservedExternal
@@ -534,12 +607,11 @@ impl Runtime {
                 | RestoreStatus::Closed),
             ) => {
                 crate::diagnostic!("viewport retirement: {outcome:?}");
-                self.viewport.source = None;
                 CleanupResult::Complete
             }
             Ok(_) => pending_restore(),
             Err(error) => CleanupResult::Pending {
-                error: Self::failure(
+                error: Runtime::failure(
                     ErrorCode::CleanupPending,
                     format!("restore viewport: {error:#}"),
                 ),
@@ -609,7 +681,20 @@ impl Source {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Private non-input-desktop tests explicitly supply the same-epoch grant.
+    // Native target identity, placement writes and readback remain unmodified.
+    static TEST_PLACEMENT_PERMISSION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn placement_permission(display: &mut Option<Controller>, authority: &Authority) -> Result<bool> {
+    #[cfg(test)]
+    if display.is_none()
+        && let Some(allowed) = TEST_PLACEMENT_PERMISSION.get()
+    {
+        return Ok(allowed);
+    }
     if !authority.check_placement_cleanup()? {
         return Ok(false);
     }

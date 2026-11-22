@@ -23,6 +23,8 @@ serde_json.workspace = true
 windows-core.workspace = true
 anyremote-session = { path = "../../crates/anyremote-session" }
 anyremote-windows-exchange = { path = "../windows-exchange" }
+anyremote-windows-audio = { path = "../../crates/anyremote-windows-audio" }
+anyremote-windows-audio-render = { path = "../windows-audio-render" }
 anyremote-input = { path = "../../crates/anyremote-input" }
 anyremote-text = { path = "../../crates/anyremote-text" }
 anyremote-windows-text = { path = "../../crates/anyremote-windows-text" }
@@ -57,6 +59,7 @@ windows = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_TextServices",

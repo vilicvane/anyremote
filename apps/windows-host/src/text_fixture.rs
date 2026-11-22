@@ -85,7 +85,19 @@ enum Command {
     Move {
         origin: [i32; 2],
     },
+    /// Explicit opt-in, only on this VM fixture. Decimal strings preserve the
+    /// complete native u64 API arguments in JSON command senders.
+    TaskbarProgress {
+        state: crate::window_progress::State,
+        value: Option<ProgressValue>,
+    },
     Close,
+}
+
+#[derive(Deserialize)]
+struct ProgressValue {
+    completed: String,
+    total: String,
 }
 
 #[derive(Default)]
@@ -319,6 +331,7 @@ struct Fixture {
     button: Cell<HWND>,
     notices: Rc<Notices>,
     observer: RefCell<Option<Observer>>,
+    progress: RefCell<Option<crate::window_progress::Publisher>>,
     revision: Cell<u64>,
     native_changes: Cell<u64>,
     ime_messages: Cell<u64>,
@@ -423,6 +436,15 @@ impl Fixture {
                 GetForegroundWindow(),
             )
         };
+        let progress = self
+            .progress
+            .borrow()
+            .as_ref()
+            .and_then(|publisher| publisher.snapshot())
+            .map(|snapshot| {
+                json!({"state":snapshot.state,"value":snapshot.value.map(|value|
+                json!({"completed":value.completed.to_string(),"total":value.total.to_string()}))})
+            });
         Ok(json!({
             "pid":std::process::id(),"hwnd":self.root.get().0 as usize,"dpi":dpi,
             "dpi_changes":self.dpi_changes.get(),"client_size":[client.right,client.bottom],
@@ -432,7 +454,8 @@ impl Fixture {
             "native_changes":self.native_changes.get(),"ime_messages":self.ime_messages.get(),
             "f23":{"down":self.f23_down.get(),"up":self.f23_up.get(),"held":self.f23_held.get()},
             "tsf_edit_events":self.notices.edit_events.get(),"tsf_layout_events":self.notices.layout_events.get(),
-            "tsf_focus_events":self.notices.focus_events.get(),"composition_transitions":self.composition_transitions.get()
+            "tsf_focus_events":self.notices.focus_events.get(),"composition_transitions":self.composition_transitions.get(),
+            "taskbar_progress":progress
         }))
     }
     fn publish(&self) -> Result<()> {
@@ -590,6 +613,37 @@ impl Fixture {
                     )
                 }?;
             }
+            Command::TaskbarProgress { state, value } => {
+                let value = value
+                    .map(|value| -> Result<crate::window_progress::Value> {
+                        Ok(crate::window_progress::Value {
+                            completed: value.completed.parse().context("invalid completed u64")?,
+                            total: value.total.parse().context("invalid total u64")?,
+                        })
+                    })
+                    .transpose()?;
+                ensure!(
+                    value.is_none()
+                        || !matches!(
+                            state,
+                            crate::window_progress::State::NoProgress
+                                | crate::window_progress::State::Indeterminate
+                        ),
+                    "NoProgress/Indeterminate cannot carry a determinate value"
+                );
+                if self.progress.borrow().is_none() {
+                    // Initialization stays on the fixture STA; ordinary text
+                    // cases never opt into Shell progress or native publications.
+                    let publisher = crate::window_progress::Publisher::new(self.root.get())?;
+                    self.progress.borrow_mut().replace(publisher);
+                }
+                let progress = self.progress.borrow();
+                let publisher = progress.as_ref().expect("initialized publisher");
+                publisher.set_state(state)?;
+                if let Some(value) = value {
+                    publisher.set_value(value.completed, value.total)?;
+                }
+            }
             Command::Close => return Ok(false),
         }
         self.notices.changed();
@@ -705,6 +759,11 @@ unsafe extern "system" fn procedure(
     if !state.is_null() {
         // SAFETY: fixture storage outlives this window and all message dispatch.
         let fixture = unsafe { &*state };
+        if let Some(publisher) = fixture.progress.borrow().as_ref()
+            && let Some(reply) = publisher.message(message, wparam, lparam)
+        {
+            return reply;
+        }
         let result = match message {
             PUBLISH => {
                 fixture.notices.pending.set(false);
@@ -797,7 +856,7 @@ impl Drop for OwnedWindow<'_> {
 }
 
 pub(crate) fn run() -> Result<()> {
-    computer::require_text_lab()?;
+    computer::require_text_lab(&["ANYREMOTE-VIEW2", "ANYREMOTE-UI2"])?;
     // SAFETY: this standalone entry owns COM initialization on its UI thread.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }?;
     let _apartment = Apartment;
@@ -810,6 +869,7 @@ pub(crate) fn run() -> Result<()> {
         button: Cell::default(),
         notices: notices.clone(),
         observer: RefCell::new(Some(Observer::new(notices.clone())?)),
+        progress: RefCell::new(None),
         revision: Cell::new(0),
         native_changes: Cell::new(0),
         ime_messages: Cell::new(0),

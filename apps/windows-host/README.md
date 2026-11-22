@@ -6,6 +6,14 @@ product frontend. It uses the formal control, capture, graphics and video crates
 Pass `--allow-clipboard-exchange` to grant the selected attachment explicit
 text and ordinary-file exchange for this run. See [Windows exchange](../windows-exchange/README.md).
 
+Use `--allow-app-audio` to grant capture of the process tree rooted at the
+mapped application. The client can request PCM after attaching that source.
+Microphone forwarding requires an explicit local render endpoint supplied as
+`--virtual-microphone-endpoint ENDPOINT_ID` and a separate client action.
+The host waits for the selected ordinary-desktop application to own foreground
+input and for the endpoint to open before accepting microphone samples.
+See the [Windows channel contract](../../docs/windows-client-channels.md).
+
 The ordinary-desktop APP ↔ selected-monitor switching and OLE cancellation
 checkpoint passed 84 VM checks on one frozen host/client build on 2026-10-29.
 A separate coordinator checkpoint verified desktop handoff, held-key return and

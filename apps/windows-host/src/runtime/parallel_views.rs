@@ -1,0 +1,531 @@
+//! Live APP streams share a session but only one selected view can admit input.
+use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct Views {
+    pub(super) parked: BTreeMap<u64, Passive>,
+    sequences: HashMap<u64, u64>,
+}
+
+pub(super) struct Passive {
+    pub(super) identity: anyremote_session::Attachment,
+    target: TrackedWindow,
+    previous: WindowSnapshot,
+    family_foreground: bool,
+    stream: WindowStream,
+    epoch_floor: u64,
+}
+
+impl Passive {
+    fn park(active: ActiveAttachment) -> Self {
+        let ViewResources::Window(window) = active.view else {
+            unreachable!("desktop views cannot coexist with parked APP views")
+        };
+        let WindowView {
+            target,
+            input,
+            input_epoch_floor,
+            previous,
+            family_foreground,
+            stream,
+        } = *window;
+        // Caller observed Complete before this drop. The desktop-unique native
+        // controller does not exist in a passive capture/view resource.
+        let epoch_floor = input.keyboard_state().epoch.max(input_epoch_floor);
+        drop(input);
+        Self {
+            identity: active.identity,
+            target,
+            previous,
+            family_foreground,
+            stream,
+            epoch_floor,
+        }
+    }
+
+    fn activate(self, input: InputController) -> ActiveAttachment {
+        ActiveAttachment {
+            identity: self.identity,
+            view: ViewResources::Window(Box::new(WindowView {
+                target: self.target,
+                input,
+                input_epoch_floor: self.epoch_floor,
+                previous: self.previous,
+                family_foreground: self.family_foreground,
+                stream: self.stream,
+            })),
+        }
+    }
+
+    pub(super) fn retire(self, state: &mut SessionState) -> Result<CleanupResult> {
+        let release = state.detach(self.identity.connection_id, self.identity.id)?;
+        Ok(if release {
+            CleanupResult::Pending {
+                error: Runtime::failure(
+                    ErrorCode::CleanupPending,
+                    "passive view unexpectedly retained an input lease",
+                ),
+            }
+        } else {
+            CleanupResult::Complete
+        })
+    }
+}
+
+pub(super) enum MediaView<'a> {
+    Selected(&'a mut ActiveAttachment),
+    Passive(&'a mut Passive),
+}
+impl MediaView<'_> {
+    pub(super) fn identity(&self) -> &anyremote_session::Attachment {
+        match self {
+            Self::Selected(view) => &view.identity,
+            Self::Passive(view) => &view.identity,
+        }
+    }
+    pub(super) fn is_window(&self) -> bool {
+        match self {
+            Self::Selected(view) => matches!(view.view, ViewResources::Window(_)),
+            Self::Passive(_) => true,
+        }
+    }
+    pub(super) fn sent(&mut self, delivered: bool) {
+        match self {
+            Self::Selected(view) => view.view.sent(delivered),
+            Self::Passive(view) => view.stream.sent(delivered),
+        }
+    }
+    pub(super) fn request_keyframe(&mut self) {
+        match self {
+            Self::Selected(view) => view.view.request_keyframe(),
+            Self::Passive(view) => view.stream.request_keyframe(),
+        }
+    }
+    pub(super) fn complete(
+        &mut self,
+        revision: u64,
+        frame: VideoFrame,
+    ) -> Result<Option<(ServerEvent, VideoFrame)>> {
+        match self {
+            Self::Selected(view) => view.view.complete(revision, frame),
+            Self::Passive(view) => view.stream.complete(revision, frame),
+        }
+    }
+    pub(super) fn invalidated(&mut self, revision: u64) -> Result<bool> {
+        match self {
+            Self::Selected(view) => view.view.invalidated(revision),
+            Self::Passive(view) => view.stream.invalidated(revision).map(|()| false),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct CleanupPending;
+impl std::fmt::Display for CleanupPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("previous input, text, or viewport cleanup is pending; retry after cleanup")
+    }
+}
+impl std::error::Error for CleanupPending {}
+
+impl Runtime {
+    pub(super) fn view_count(&self) -> usize {
+        self.parallel.parked.len() + usize::from(self.active.is_some())
+    }
+
+    pub(super) fn view(&self, attachment: u64) -> Option<&anyremote_session::Attachment> {
+        self.active
+            .as_ref()
+            .filter(|view| view.identity.id == attachment)
+            .map(|view| &view.identity)
+            .or_else(|| {
+                self.parallel
+                    .parked
+                    .get(&attachment)
+                    .map(|view| &view.identity)
+            })
+    }
+
+    pub(super) fn view_mut(&mut self, attachment: u64) -> Option<MediaView<'_>> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|view| view.identity.id == attachment)
+        {
+            self.active.as_mut().map(MediaView::Selected)
+        } else {
+            self.parallel
+                .parked
+                .get_mut(&attachment)
+                .map(MediaView::Passive)
+        }
+    }
+
+    pub(super) fn require_selected(&self, connection: u64, attachment: u64) -> Result<()> {
+        self.state.attachment(connection, attachment)?;
+        ensure!(
+            self.active
+                .as_ref()
+                .is_some_and(|view| view.identity.id == attachment
+                    && view.identity.connection_id == connection),
+            "attachment is not the selected view"
+        );
+        Ok(())
+    }
+
+    pub(super) fn attach_window(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        window_id: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.view_count() < media_routes::MAX_VIEWS,
+            "at most four simultaneous APP views are supported"
+        );
+        ensure!(
+            !self
+                .state
+                .snapshot()
+                .attachments
+                .iter()
+                .any(|view| view.target.window_id() == Some(window_id)),
+            "this window already has a live view"
+        );
+        ensure!(
+            self.active
+                .as_ref()
+                .is_none_or(|view| matches!(view.view, ViewResources::Window(_))),
+            "detach the desktop before adding an APP view"
+        );
+        ensure!(
+            self.broker_work.is_none()
+                && self
+                    .input_broker
+                    .as_ref()
+                    .is_none_or(|broker| broker.borrow().switch_ready()),
+            "previous helper binding has not retired"
+        );
+        if !matches!(
+            self.advance_parked_placements(true),
+            CleanupResult::Complete
+        ) {
+            return Err(CleanupPending.into());
+        }
+        if self.view_count() != 0 && self.viewport.has_display_controller() {
+            // A single display-scale/placement lease must be restored before
+            // another view exists. Keep the original view and its live stream.
+            let selected = self
+                .active
+                .as_ref()
+                .context("viewport owner is not selected")?;
+            ensure!(
+                selected.identity.connection_id == connection,
+                "another connection owns the managed viewport"
+            );
+            self.restore_viewport_for_parallel()?;
+        }
+        if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
+            && !matches!(self.poll_cleanup(true), CleanupResult::Complete)
+        {
+            return Err(CleanupPending.into());
+        }
+        ensure!(!self.viewport.busy(), "viewport change is pending");
+        let target = self
+            .catalog
+            .members
+            .get(&window_id)
+            .context("unknown or retired window ID")?
+            .target
+            .clone();
+        let snapshot = target.snapshot()?;
+        let window = self.info(&target, &snapshot)?;
+        ensure!(
+            window.role == WindowRole::Independent,
+            "attach the independent ancestor of this surface"
+        );
+        let members = self.catalog.family(window_id)?;
+        let input = if self.view_count() == 0 {
+            let mut input = InputController::new(target.clone())?;
+            input.set_targets(
+                &members
+                    .iter()
+                    .map(|member| member.target.clone())
+                    .collect::<Vec<_>>(),
+            )?;
+            Some(input)
+        } else {
+            None
+        };
+        let worker = self.media_routes.acquire()?;
+        let identity = self.state.attach(
+            connection,
+            ViewTarget::Window {
+                app_id: window.app_id,
+                window_id,
+            },
+        )?;
+        let stream = match WindowStream::new(
+            identity.clone(),
+            &target,
+            &members,
+            worker.clone(),
+            self.diagnostics,
+        ) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.state.detach(connection, identity.id)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.media_routes.bind(identity.id, &worker) {
+            self.state.detach(connection, identity.id)?;
+            return Err(error);
+        }
+        let selected = self.state.snapshot().selected_attachment == Some(identity.id);
+        let view = Passive {
+            identity: identity.clone(),
+            target,
+            previous: snapshot,
+            family_foreground: members.iter().any(|member| member.snapshot.foreground),
+            stream,
+            epoch_floor: 0,
+        };
+        if selected {
+            self.worker = worker;
+            self.worker_error = None;
+            self.active =
+                Some(view.activate(input.expect("first view prepared the only input controller")));
+        } else {
+            self.parallel.parked.insert(identity.id, view);
+        }
+        self.control_event(
+            connection,
+            ServerEvent::Attached {
+                request_id: request,
+                attachment: identity,
+                view: ViewInfo::Window(window),
+                selected,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn select_view(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+    ) -> Result<()> {
+        self.state.attachment(connection, attachment)?;
+        ensure!(
+            self.active
+                .as_ref()
+                .is_none_or(|view| view.identity.connection_id == connection),
+            "another connection owns the selected view"
+        );
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|view| view.identity.id == attachment)
+        {
+            self.control_event(
+                connection,
+                ServerEvent::ViewSelected {
+                    request_id: request,
+                    attachment,
+                },
+            );
+            return Ok(());
+        }
+        ensure!(
+            self.parallel.parked.contains_key(&attachment),
+            "view is retired"
+        );
+        ensure!(
+            !self.viewport.busy() && !self.viewport.has_display_controller(),
+            "viewport cleanup or configuration is pending"
+        );
+        ensure!(self.activation.is_none(), "native activation is pending");
+        if !matches!(self.request_input_release(), CleanupResult::Complete) {
+            return Err(CleanupPending.into());
+        }
+        let worker = self
+            .media_routes
+            .worker(attachment)
+            .context("view media worker failed")?;
+        if let Some(previous) = &self.active {
+            self.cancel_microphone_attachment(
+                previous.identity.connection_id,
+                previous.identity.id,
+            );
+            self.clipboard_exchange
+                .retire(previous.identity.connection_id, previous.identity.id);
+        }
+        if let Some(previous) = &self.active {
+            self.viewport.park_placement(&previous.identity)?;
+        }
+        self.state.clear_selection(connection)?;
+        if let Some(previous) = self.active.take() {
+            self.parallel
+                .parked
+                .insert(previous.identity.id, Passive::park(previous));
+        }
+        let prepared = (|| -> Result<_> {
+            let target = self
+                .parallel
+                .parked
+                .get(&attachment)
+                .expect("view checked")
+                .target
+                .clone();
+            let members = self.catalog.family(target.id().value())?;
+            let mut input = InputController::new(target)?;
+            input.set_targets(
+                &members
+                    .iter()
+                    .map(|member| member.target.clone())
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok(input)
+        })();
+        let input = match prepared {
+            Ok(input) => input,
+            Err(error) => {
+                self.control_event(
+                    connection,
+                    ServerEvent::ViewSelectionChanged {
+                        selected_attachment: None,
+                    },
+                );
+                return Err(error);
+            }
+        };
+        self.state.select(connection, attachment)?;
+        self.viewport.select_placement(attachment);
+        let mut next = self
+            .parallel
+            .parked
+            .remove(&attachment)
+            .expect("view checked")
+            .activate(input);
+        // A fresh frame plus the caller's new KeyboardReset/BeginClick is still
+        // required; selection never synthesizes an epoch or native activation.
+        next.view.request_keyframe();
+        self.active = Some(next);
+        self.worker = worker;
+        self.worker_error = None;
+        self.publish_input_cleanup(CleanupResult::Complete);
+        self.control_event(
+            connection,
+            ServerEvent::ViewSelected {
+                request_id: request,
+                attachment,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn refresh_parallel_families(&mut self) -> Result<()> {
+        let mut closed = Vec::new();
+        for (id, view) in &mut self.parallel.parked {
+            let window_id = view.target.id().value();
+            if !self.catalog.members.get(&window_id).is_some_and(|member| {
+                member.role == WindowRole::Independent
+                    && member.app_id == view.identity.target.app_id().unwrap_or(0)
+            }) {
+                closed.push(*id);
+                continue;
+            }
+            let members = self.catalog.family(window_id)?;
+            view.stream.observe(&members)?;
+            view.previous = view.target.snapshot()?;
+            view.family_foreground = members.iter().any(|member| member.snapshot.foreground);
+        }
+        for attachment in closed {
+            self.retire_view_unsolicited(attachment, RetirementReason::SourceClosed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_view_unsolicited(&mut self, attachment: u64, reason: RetirementReason) {
+        let Some(view) = self.view(attachment) else {
+            return;
+        };
+        let connection = view.connection_id;
+        match self.retire(connection, attachment) {
+            Ok(cleanup) => self.control_event(
+                connection,
+                ServerEvent::AttachmentRetired {
+                    attachment,
+                    reason,
+                    cleanup,
+                },
+            ),
+            Err(error) => self.control_event(
+                connection,
+                ServerEvent::Fault {
+                    attachment: Some(attachment),
+                    error: Self::failure(ErrorCode::Platform, error),
+                },
+            ),
+        }
+    }
+
+    pub(super) fn retire_parallel(&mut self, connection: Option<u64>, reason: RetirementReason) {
+        let ids: Vec<_> = self
+            .parallel
+            .parked
+            .values()
+            .filter(|view| connection.is_none_or(|id| id == view.identity.connection_id))
+            .map(|view| view.identity.id)
+            .collect();
+        for id in ids {
+            self.retire_view_unsolicited(id, reason.clone());
+        }
+    }
+
+    pub(super) fn remember_window_input(&mut self, request: &InputRequest) -> Result<()> {
+        let Some(active) = &self.active else {
+            return Ok(());
+        };
+        let ViewResources::Window(window) = &active.view else {
+            return Ok(());
+        };
+        let (sequence, reset_epoch) = match &request.command {
+            InputCommand::Keyboard { sequence, events } => (
+                *sequence,
+                match events.as_slice() {
+                    [anyremote_session::KeyboardEvent::KeyboardReset { epoch, .. }] => Some(*epoch),
+                    _ => None,
+                },
+            ),
+            InputCommand::BeginClick {
+                sequence, epoch, ..
+            } => (*sequence, Some(*epoch)),
+            _ => return Ok(()),
+        };
+        let previous = self
+            .parallel
+            .sequences
+            .get(&request.attachment)
+            .copied()
+            .unwrap_or(0);
+        if let Some(epoch) = reset_epoch {
+            ensure!(
+                sequence > previous && epoch > window.input_epoch_floor,
+                "reset predates this view's retained input epoch or sequence"
+            );
+        }
+        self.parallel
+            .sequences
+            .insert(request.attachment, previous.max(sequence));
+        Ok(())
+    }
+
+    pub(super) fn forget_view_input(&mut self, attachment: u64) {
+        self.parallel.sequences.remove(&attachment);
+    }
+}

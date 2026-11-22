@@ -9,6 +9,9 @@ param(
     [string]$Launchers,
     [switch]$Fixture,
     [switch]$Desktop,
+    [switch]$AllowAppAudio,
+    [switch]$AllowClipboardExchange,
+    [ValidateNotNullOrEmpty()][string]$VirtualMicrophoneEndpoint,
     [switch]$Software,
     [switch]$NoActivate,
     [switch]$Stdio,
@@ -48,6 +51,9 @@ switch ($Mode) {
         if ($Launchers) { $arguments += @('--launchers', [IO.Path]::GetFullPath($Launchers)) }
         if ($Fixture) { $arguments += '--fixture' }
         if ($Desktop) { $arguments += '--desktop' }
+        if ($AllowAppAudio) { $arguments += '--allow-app-audio' }
+        if ($AllowClipboardExchange) { $arguments += '--allow-clipboard-exchange' }
+        if ($VirtualMicrophoneEndpoint) { $arguments += @('--virtual-microphone-endpoint', $VirtualMicrophoneEndpoint) }
         if ($Software) { $arguments += '--software' }
         & $binary @arguments
     }

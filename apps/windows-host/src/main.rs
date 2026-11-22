@@ -5,6 +5,8 @@ mod applications;
 #[cfg(windows)]
 mod attachment;
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../windows-input-broker/src/bootstrap.rs"]
 mod broker_bootstrap;
@@ -38,6 +40,8 @@ mod input_broker;
 #[cfg(windows)]
 mod logging;
 #[cfg(windows)]
+mod microphone;
+#[cfg(windows)]
 pub(crate) use logging::diagnostic;
 #[cfg(windows)]
 mod media_delivery;
@@ -66,7 +70,13 @@ mod text;
 #[cfg(windows)]
 mod text_fixture;
 #[cfg(windows)]
+mod window_icon;
+#[cfg(windows)]
+mod window_progress;
+#[cfg(windows)]
 mod window_stream;
+#[cfg(windows)]
+mod window_thumbnail;
 #[cfg(windows)]
 mod windows_session;
 
@@ -90,6 +100,13 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("--catalog-thumbnail-worker") {
+        ensure!(
+            std::env::args().len() == 2,
+            "thumbnail worker accepts no arguments"
+        );
+        return window_thumbnail::worker_main();
+    }
     if std::env::args().nth(1).as_deref() == Some("--app-fixture") {
         ensure!(
             std::env::args().len() == 2,
@@ -137,6 +154,8 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         software: false,
         desktop: false,
         clipboard_exchange: false,
+        app_audio: false,
+        microphone_endpoint: None,
         text_service: None,
         launchers: None,
         session_control: None,
@@ -168,6 +187,21 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "--software" => settings.software = true,
             "--desktop" => settings.desktop = true,
             "--allow-clipboard-exchange" => settings.clipboard_exchange = true,
+            "--allow-app-audio" => settings.app_audio = true,
+            "--virtual-microphone-endpoint" => {
+                ensure!(
+                    settings.microphone_endpoint.is_none(),
+                    "virtual microphone endpoint already supplied"
+                );
+                let id = args.next().context(
+                    "--virtual-microphone-endpoint needs an explicit local render endpoint ID",
+                )?;
+                ensure!(
+                    !id.is_empty() && id.len() <= 2048 && !id.contains('\0'),
+                    "invalid render endpoint ID"
+                );
+                settings.microphone_endpoint = Some(id);
+            }
             "--input-broker" => {
                 ensure!(
                     input_broker.is_none(),
@@ -216,7 +250,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }

@@ -169,6 +169,7 @@ impl Runtime {
         if let Err(error) = result {
             let failure = Self::failure(ErrorCode::Platform, error);
             if self.application_fault.as_ref() != Some(&failure) {
+                self.retire_parallel(None, RetirementReason::Failure(failure.clone()));
                 self.broadcast(ServerEvent::Fault {
                     attachment: None,
                     error: failure.clone(),

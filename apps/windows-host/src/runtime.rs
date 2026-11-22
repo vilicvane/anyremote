@@ -38,15 +38,24 @@ use windows::Win32::{
 const WAKE: u32 = WM_APP + 41;
 
 mod app_integration;
+mod audio;
+mod catalog_asset_changes;
+mod catalog_assets;
 mod cleanup;
+mod desktop_access;
 mod desktop_integration;
+mod desktop_state;
 mod exchange;
 mod high_input;
 mod hit_test;
+mod media_routes;
+mod microphone;
+mod parallel_views;
 pub(crate) use exchange::Permit as ExchangePermit;
 #[cfg(test)]
 mod recovery_tests;
 mod session_integration;
+mod shell_attention;
 mod text_integration;
 mod viewport;
 mod viewport_placement;
@@ -77,6 +86,8 @@ pub(crate) enum Message {
         peer: String,
         events: mpsc::Sender<Outbound>,
         media: mpsc::Sender<VideoFrame>,
+        audio: mpsc::Sender<crate::audio::Delivery>,
+        microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
         cancellation: Cancellation,
         result: oneshot::Sender<u64>,
     },
@@ -127,6 +138,8 @@ pub(crate) struct Settings {
     pub(crate) software: bool,
     pub(crate) desktop: bool,
     pub(crate) clipboard_exchange: bool,
+    pub(crate) app_audio: bool,
+    pub(crate) microphone_endpoint: Option<String>,
     pub(crate) text_service: Option<std::path::PathBuf>,
     pub(crate) launchers: Option<std::path::PathBuf>,
     pub(crate) session_control: Option<std::path::PathBuf>,
@@ -136,6 +149,8 @@ pub(crate) struct Settings {
 struct Client {
     events: mpsc::Sender<Outbound>,
     media: mpsc::Sender<VideoFrame>,
+    audio: mpsc::Sender<crate::audio::Delivery>,
+    microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
     cancellation: Cancellation,
 }
 struct Activation {
@@ -173,6 +188,8 @@ struct Runtime {
     clients: HashMap<u64, Client>,
     state: SessionState,
     active: Option<ActiveAttachment>,
+    parallel: parallel_views::Views,
+    media_routes: media_routes::Routes,
     worker: Rc<RefCell<MediaProcess>>,
     worker_error: Option<Failure>,
     diagnostics: bool,
@@ -181,15 +198,24 @@ struct Runtime {
     activation: Option<Activation>,
     viewport: viewport::Viewports,
     hit_tests: hit_test::Worker,
+    assets: catalog_assets::Assets,
+    asset_changes: Option<catalog_asset_changes::Changes>,
+    attention: Option<shell_attention::Observer>,
     observation_recovery: Option<ObservationRecovery>,
     catalog_fault: Option<Failure>,
     text: TextHost,
     applications: Applications,
     application_fault: Option<Failure>,
     authority: Authority,
+    input_desktop: desktop_state::Observer,
+    desktop_ready_revision: Option<u64>,
     displays: DisplayTracker,
     desktop_authorized: bool,
     clipboard_exchange: exchange::Exchanges,
+    app_audio: bool,
+    audio: crate::audio::Audio,
+    microphone: crate::microphone::Microphone,
+    microphone_endpoint: Option<String>,
     display_targets: Vec<TrackedDisplay>,
     announced_displays: Vec<DisplayInfo>,
     display_fault: Option<Failure>,
@@ -210,6 +236,11 @@ impl Drop for Runtime {
         }
         for client in self.clients.values() {
             let _ = client.cancellation.cancel();
+        }
+        for (_, view) in std::mem::take(&mut self.parallel.parked) {
+            if let Err(error) = view.retire(&mut self.state) {
+                crate::diagnostic!("parallel view teardown: {error:#}");
+            }
         }
         if let Some(broker) = &self.input_broker {
             broker.borrow_mut().shutdown();
@@ -232,9 +263,7 @@ impl Drop for Runtime {
         if self.diagnostics {
             native::trace("media_shutdown_begin", None);
         }
-        if let Err(error) = self.worker.borrow_mut().shutdown() {
-            crate::diagnostic!("media teardown: {error:#}");
-        }
+        self.media_routes.shutdown();
         if self.diagnostics {
             native::trace("media_shutdown_end", None);
             native::trace("runtime_drop_end", None);
@@ -255,6 +284,7 @@ pub(crate) fn run(
         };
         let fixture = settings.fixture.then(Fixture::new).transpose()?;
         let authority = Authority::new(settings.session_control.as_deref())?;
+        let input_desktop = desktop_state::Observer::new(authority.info().windows_session_id)?;
         ensure!(
             settings
                 .input_broker
@@ -291,6 +321,12 @@ pub(crate) fn run(
         let session_id =
             u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?.max(1);
         let ready_targets=catalog.members.values().map(|member|serde_json::json!({"window_id":member.target.id().value(),"app_id":member.app_id,"hwnd":member.target.hwnd().0 as usize})).collect();
+        let worker = Rc::new(RefCell::new(MediaProcess::new(
+            settings.software,
+            settings.fixture,
+            thread_id,
+            WAKE,
+        )?));
         let mut runtime = Runtime {
             tracker,
             catalog,
@@ -299,12 +335,14 @@ pub(crate) fn run(
             clients: HashMap::new(),
             state: SessionState::new(session_id)?,
             active: None,
-            worker: Rc::new(RefCell::new(MediaProcess::new(
+            parallel: Default::default(),
+            media_routes: media_routes::Routes::new(
+                worker.clone(),
                 settings.software,
                 settings.fixture,
                 thread_id,
-                WAKE,
-            )?)),
+            ),
+            worker,
             worker_error: None,
             diagnostics: settings.fixture,
             thread_id,
@@ -312,16 +350,39 @@ pub(crate) fn run(
             activation: None,
             viewport: viewport::Viewports::default(),
             hit_tests: hit_test::Worker::new(thread_id)?,
+            assets: catalog_assets::Assets::new(settings.software)?,
+            asset_changes: match catalog_asset_changes::Changes::new() {
+                Ok(changes) => Some(changes),
+                Err(error) => {
+                    // Optional metadata hints never prevent input cleanup or
+                    // explicit, strongly validated asset requests.
+                    crate::diagnostic!("catalog asset observer: {error:#}");
+                    None
+                }
+            },
             observation_recovery: None,
             catalog_fault: None,
             text: TextHost::new(settings.text_service),
             applications,
             application_fault: None,
             authority,
+            input_desktop,
+            desktop_ready_revision: None,
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
             clipboard_exchange: exchange::Exchanges::new(settings.clipboard_exchange),
+            app_audio: settings.app_audio,
+            audio: crate::audio::Audio::new()?,
+            microphone: crate::microphone::Microphone::new()?,
+            microphone_endpoint: settings.microphone_endpoint,
             display_targets: Vec::new(),
+            attention: match shell_attention::Observer::new() {
+                Ok(observer) => Some(observer),
+                Err(error) => {
+                    crate::diagnostic!("Shell attention unavailable: {error:#}");
+                    None
+                }
+            },
             announced_displays: Vec::new(),
             display_fault: None,
             display_recovery: None,
@@ -368,6 +429,7 @@ pub(crate) fn run(
         );
         loop {
             runtime.observe_authority()?;
+            runtime.observe_input_desktop(false)?;
             runtime.poll_broker();
             if runtime.authority.stopping() {
                 break;
@@ -382,6 +444,7 @@ pub(crate) fn run(
                     break;
                 }
                 runtime.observe_authority()?;
+                runtime.observe_input_desktop(true)?;
                 if matches!(message, Message::Listening) {
                     runtime.authority.mark_ready()?;
                 }
@@ -411,13 +474,21 @@ pub(crate) fn run(
             }
             runtime.observe_authority()?;
             runtime.observe_apps(false);
+            runtime.observe_input_desktop(true)?;
             runtime.observe_displays(false);
             runtime.observe();
+            runtime.announce_attention();
             runtime.poll_text();
+            runtime.advance_parked_placements(false);
             runtime.poll_cleanup(false);
             runtime.confirm_session_cleanup()?;
             runtime.complete_activation();
             runtime.complete_hit_test();
+            runtime.complete_assets();
+            runtime.advance_audio();
+            runtime.advance_microphone();
+            runtime.confirm_input_desktop();
+            runtime.announce_asset_changes();
             runtime.advance_viewport();
             runtime.video();
             for connection in std::mem::take(&mut runtime.failed_clients) {
@@ -427,6 +498,9 @@ pub(crate) fn run(
                 continue;
             }
             let mut events = vec![runtime.tracker.change_event()];
+            events.push(runtime.assets.event());
+            events.extend(runtime.audio.wait_handles());
+            events.extend(runtime.microphone.wait_handles());
             events.extend(runtime.text.event());
             events.extend(runtime.authority.handles());
             events.extend(
@@ -487,7 +561,7 @@ impl Runtime {
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
-            .chain(self.worker.borrow().deadline())
+            .chain(self.media_routes.deadline())
             .chain(
                 self.input_broker
                     .as_ref()
@@ -514,11 +588,23 @@ impl Runtime {
     }
 
     fn emit(&mut self, connection: u64, event: Outbound) {
-        if let Some(client) = self.clients.get(&connection)
-            && client.events.try_send(event).is_err()
-        {
-            let _ = client.cancellation.cancel();
-            self.failed_clients.push(connection);
+        if let Some(client) = self.clients.get(&connection) {
+            match client.events.try_reserve() {
+                Ok(permit) => {
+                    if let Outbound::Control(ref control) = event
+                        && let Some(observer) = &mut self.attention
+                    {
+                        // The reservation guarantees this directory event is
+                        // queued, before any later attention hint on this stream.
+                        observer.delivered(connection, control);
+                    }
+                    permit.send(event);
+                }
+                Err(_) => {
+                    let _ = client.cancellation.cancel();
+                    self.failed_clients.push(connection);
+                }
+            }
         }
     }
     fn control_event(&mut self, connection: u64, event: ServerEvent) {
@@ -571,6 +657,8 @@ impl Runtime {
                 peer,
                 events,
                 media,
+                audio,
+                microphone,
                 cancellation,
                 result,
             } => match self.state.connect(peer) {
@@ -580,6 +668,8 @@ impl Runtime {
                         Client {
                             events,
                             media,
+                            audio,
+                            microphone,
                             cancellation,
                         },
                     );
@@ -590,8 +680,14 @@ impl Runtime {
                             session_id: self.state.session_id(),
                             connection_id: connection,
                             clipboard_exchange: self.clipboard_exchange.enabled,
+                            app_audio: self.app_audio,
+                            microphone: self.microphone_endpoint.is_some(),
                         },
                     );
+                    self.control_event(connection, self.input_desktop_event());
+                    if let Some(revision) = self.desktop_ready_revision {
+                        self.control_event(connection, ServerEvent::InputDesktopReady { revision });
+                    }
                     if let Some(error) = &self.worker_error {
                         self.control_event(
                             connection,
@@ -634,11 +730,11 @@ impl Runtime {
                 attachment,
                 delivered,
             } => {
-                if let Some(active) = &mut self.active
-                    && active.identity.connection_id == connection
-                    && active.identity.id == attachment
+                if let Some(mut active) = self.view_mut(attachment)
+                    && active.identity().connection_id == connection
+                    && active.identity().id == attachment
                 {
-                    active.view.sent(delivered);
+                    active.sent(delivered);
                 }
             }
             Message::Stop | Message::Listening => {}
@@ -658,12 +754,18 @@ impl Runtime {
     }
 
     fn prepare_attach(&mut self) -> Result<()> {
+        if !matches!(
+            self.advance_parked_placements(true),
+            CleanupResult::Complete
+        ) {
+            return Err(parallel_views::CleanupPending.into());
+        }
         ensure!(
             self.worker_error.is_none(),
             "media worker is unavailable; inspect the reported capture failure"
         );
         ensure!(
-            self.active.is_none(),
+            self.view_count() == 0,
             "detach the current attachment before selecting another view"
         );
         if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
@@ -690,7 +792,13 @@ impl Runtime {
             self.clients.contains_key(&connection),
             "connection is retired"
         );
-        if self.session_control(connection, request)? {
+        if self.desktop_blocks(connection, request) {
+            return Ok(());
+        }
+        if self.microphone_control(connection, request)?
+            || self.audio_control(connection, request)?
+            || self.session_control(connection, request)?
+        {
             return Ok(());
         }
         if self.defer_broker_attach(connection, request)? {
@@ -705,9 +813,9 @@ impl Runtime {
         if matches!(
             request.command,
             Command::Attach { .. }
+                | Command::SelectView { .. }
                 | Command::Activate { .. }
                 | Command::Resize { .. }
-                | Command::SetWindowViewport { .. }
                 | Command::WindowHitTest { .. }
         ) {
             // These operations consume the APP catalog. Keyframe requests use
@@ -719,6 +827,13 @@ impl Runtime {
             "connection is retired"
         );
         match request.command.clone() {
+            Command::StartAppAudio { .. }
+            | Command::StopAppAudio { .. }
+            | Command::RequestMicrophone { .. }
+            | Command::StopMicrophone { .. } => unreachable!("audio handled above"),
+            Command::ReadWindowAsset { window_id, kind } => {
+                self.begin_asset(connection, request.id, window_id, kind)?
+            }
             Command::ListWindows => {
                 let windows = self
                     .catalog
@@ -755,61 +870,10 @@ impl Runtime {
                 unreachable!("desktop commands dispatched above")
             }
             Command::Attach { window_id } => {
-                self.prepare_attach()?;
-                let target = self
-                    .catalog
-                    .members
-                    .get(&window_id)
-                    .context("unknown or retired window ID")?
-                    .target
-                    .clone();
-                let snapshot = target.snapshot()?;
-                let window = self.info(&target, &snapshot)?;
-                ensure!(
-                    window.role == anyremote_session::WindowRole::Independent,
-                    "attach the independent ancestor of this surface"
-                );
-                let members = self.catalog.family(window_id)?;
-                let mut input = InputController::new(target.clone())?;
-                input.set_targets(&members.iter().map(|m| m.target.clone()).collect::<Vec<_>>())?;
-                let identity = self.state.attach(
-                    connection,
-                    ViewTarget::Window {
-                        app_id: window.app_id,
-                        window_id,
-                    },
-                )?;
-                let stream = match WindowStream::new(
-                    identity.clone(),
-                    &target,
-                    &members,
-                    self.worker.clone(),
-                    self.diagnostics,
-                ) {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.state.detach(connection, identity.id)?;
-                        return Err(error);
-                    }
-                };
-                self.active = Some(ActiveAttachment {
-                    identity: identity.clone(),
-                    view: ViewResources::Window(Box::new(WindowView {
-                        target,
-                        input,
-                        previous: snapshot,
-                        family_foreground: members.iter().any(|m| m.snapshot.foreground),
-                        stream,
-                    })),
-                });
-                self.control_event(
-                    connection,
-                    ServerEvent::Attached {
-                        request_id: request.id,
-                        attachment: identity,
-                        view: ViewInfo::Window(window),
-                    },
-                );
+                self.attach_window(connection, request.id, window_id)?;
+            }
+            Command::SelectView { attachment } => {
+                self.select_view(connection, request.id, attachment)?;
             }
             Command::Detach { attachment } => {
                 let cleanup = self.retire(connection, attachment)?;
@@ -824,7 +888,7 @@ impl Runtime {
                 self.lease_changed();
             }
             Command::Activate { attachment } => {
-                self.state.attachment(connection, attachment)?;
+                self.require_selected(connection, attachment)?;
                 let active = self
                     .active
                     .as_ref()
@@ -863,7 +927,7 @@ impl Runtime {
                 });
             }
             Command::Resize { attachment, size } => {
-                self.state.attachment(connection, attachment)?;
+                self.require_selected(connection, attachment)?;
                 ensure!(!self.viewport.busy(), "viewport change in progress");
                 if self.viewport.manages_placement() {
                     return self.begin_viewport(connection, request.id, attachment, size, None);
@@ -910,10 +974,8 @@ impl Runtime {
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;
-                self.active
-                    .as_mut()
+                self.view_mut(attachment)
                     .context("attachment is no longer active")?
-                    .view
                     .request_keyframe();
                 self.control_event(
                     connection,
@@ -930,6 +992,9 @@ impl Runtime {
     /// All non-retiring cleanup (focus loss, resize and explicit release) uses
     /// the same lease transition and publishes its actual post-cleanup state.
     fn release_view(&mut self) -> CleanupResult {
+        if let Some(a) = &self.active {
+            self.cancel_microphone_attachment(a.identity.connection_id, a.identity.id);
+        }
         if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
             // Rejected queued input and repeated focus observations do not
             // revoke text or start another native release outside its scheduler.
@@ -1019,7 +1084,20 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
+        self.forget_view_input(attachment);
+        self.cancel_audio_attachment(connection, attachment);
+        self.cancel_microphone_attachment(connection, attachment);
         self.clipboard_exchange.retire(connection, attachment);
+        if let Some(view) = self.parallel.parked.remove(&attachment) {
+            let result = view.retire(&mut self.state)?;
+            let placement = self.retire_parked_placement(attachment);
+            self.media_routes.retire(attachment);
+            return Ok(if result == CleanupResult::Complete {
+                placement
+            } else {
+                result
+            });
+        }
         ensure!(
             self.active.as_ref().is_some_and(
                 |a| a.identity.id == attachment && a.identity.connection_id == connection
@@ -1037,6 +1115,7 @@ impl Runtime {
             .take()
             .expect("attachment checked")
             .retire(&mut self.state, text);
+        self.media_routes.retire(attachment);
         if self.diagnostics {
             native::trace("attachment_drop_end", Some(attachment));
         }
@@ -1069,10 +1148,23 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        if let Some(observer) = &mut self.attention {
+            observer.disconnect(connection);
+        }
+        self.assets.cancel(Some(connection), None);
+        self.cancel_audio_connection(connection);
+        self.cancel_microphone_connection(connection);
         self.cancel_broker_bind(connection);
         if let Some(client) = self.clients.remove(&connection) {
             let _ = client.cancellation.cancel();
         }
+        self.retire_parallel(
+            Some(connection),
+            RetirementReason::Failure(Self::failure(
+                ErrorCode::StaleAttachment,
+                "connection retired",
+            )),
+        );
         if let Some(active) = &self.active
             && active.identity.connection_id == connection
         {
@@ -1150,6 +1242,7 @@ impl Runtime {
                 ensure!(complete, "native input cleanup remains pending");
                 return Ok(None);
             }
+            self.remember_window_input(request)?;
             let resetting = matches!(&request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
                 || matches!(request.command, InputCommand::BeginClick { .. });
             if resetting {
@@ -1284,6 +1377,17 @@ impl Runtime {
             let revision = desktop.revision;
             let changes = self.catalog.reconcile(desktop)?;
             for window_id in changes.closed {
+                let retired: Vec<_> = self
+                    .parallel
+                    .parked
+                    .values()
+                    .filter(|view| view.identity.target.window_id() == Some(window_id))
+                    .map(|view| view.identity.id)
+                    .collect();
+                for id in retired {
+                    self.retire_view_unsolicited(id, RetirementReason::SourceClosed);
+                }
+                self.assets.cancel(None, Some(window_id));
                 if let Some(active) = self
                     .active
                     .as_ref()
@@ -1324,6 +1428,7 @@ impl Runtime {
                 }
             }
             self.refresh_family()?;
+            self.refresh_parallel_families()?;
             self.observe_text();
             self.observed = revision;
             if self.observation_recovery.is_some()
@@ -1333,9 +1438,13 @@ impl Runtime {
             }
             self.observation_recovery = None;
             self.catalog_fault = None;
+            self.refresh_asset_changes();
+            self.refresh_attention();
             Ok(())
         })();
         if let Err(error) = result {
+            self.clear_asset_changes();
+            self.clear_attention();
             if matches!(
                 error.downcast_ref::<anyremote_windows_control::Error>(),
                 Some(
@@ -1368,6 +1477,7 @@ impl Runtime {
             crate::diagnostic!("window family observation: {error:#}");
             let failure = Self::failure(ErrorCode::Platform, error);
             self.catalog_fault = Some(failure.clone());
+            self.retire_parallel(None, RetirementReason::Failure(failure.clone()));
             self.broadcast(ServerEvent::Fault {
                 attachment: None,
                 error: failure.clone(),
@@ -1506,114 +1616,14 @@ impl Runtime {
     }
 
     fn video(&mut self) {
-        if self.worker_error.is_some() {
-            return;
-        }
-        // Supervision runs even with no attachment or unstable catalog geometry:
-        // those are precisely the times a capture teardown can hang.
-        let completed = self.worker.borrow_mut().take();
-        let completed = match completed {
-            Ok(completed) => completed,
-            Err(error) => {
-                let error = Self::failure(ErrorCode::Codec, error);
-                crate::diagnostic!(
-                    "{}",
-                    serde_json::json!({"event":"media_failed","error":error})
-                );
-                self.worker_error = Some(error.clone());
-                self.broadcast(ServerEvent::Fault {
-                    attachment: None,
-                    error: error.clone(),
-                });
-                self.retire_unsolicited(RetirementReason::Failure(error));
-                return;
-            }
-        };
-        let result = (|| -> Result<Option<(u64, ServerEvent, VideoFrame)>> {
-            let Some(active) = &mut self.active else {
-                return Ok(None);
-            };
-            match completed {
-                Some(Output::Frame { revision, frame }) => {
-                    if matches!(active.view, ViewResources::Window(_))
-                        && (self.observation_recovery.is_some() || self.catalog_fault.is_some())
-                    {
-                        if frame.header.attachment == active.identity.id {
-                            active.view.sent(false);
-                        }
-                        return Ok(None);
-                    }
-                    Ok(active
-                        .view
-                        .complete(revision, *frame)?
-                        .map(|(mapping, frame)| (active.identity.connection_id, mapping, frame)))
-                }
-                Some(Output::Invalidated {
-                    attachment,
-                    revision,
-                }) if attachment == active.identity.id => {
-                    if active.view.invalidated(revision)? {
-                        self.retire_unsolicited(RetirementReason::SourceClosed);
-                        return Ok(None);
-                    }
-                    self.observed = 0;
-                    native::wake_thread(self.thread_id, WAKE);
-                    Ok(None)
-                }
-                _ => Ok(None),
-            }
-        })();
-        match result {
-            Ok(Some((connection, mapping, frame))) => {
-                self.confirm_viewport_frame(&frame);
-                if self
-                    .active
-                    .as_ref()
-                    .is_none_or(|active| active.identity.id != frame.header.attachment)
-                {
-                    return;
-                }
-                self.control_event(connection, mapping);
-                if let Some(client) = self.clients.get(&connection)
-                    && client.media.try_send(frame).is_err()
-                {
-                    let _ = client.cancellation.cancel();
-                    self.failed_clients.push(connection);
-                }
-            }
-            Ok(None) => {}
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<anyremote_windows_control::Error>(),
-                    Some(anyremote_windows_control::Error::StateChanged)
-                ) => {}
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<anyremote_windows_control::Error>(),
-                    Some(
-                        anyremote_windows_control::Error::Closed
-                            | anyremote_windows_control::Error::StaleTarget
-                    )
-                ) =>
-            {
-                if self.active.as_ref().is_some_and(|a| match &a.view {
-                    ViewResources::Window(view) => view.target.validate().is_err(),
-                    ViewResources::Desktop(view) => view.target.validate().is_err(),
-                }) {
-                    self.retire_unsolicited(RetirementReason::SourceClosed);
-                }
-                self.observed = 0;
-                native::wake_thread(self.thread_id, WAKE);
-            }
-            Err(error) => self.retire_unsolicited(RetirementReason::Failure(Self::failure(
-                ErrorCode::Codec,
-                error,
-            ))),
-        }
+        self.video_views();
     }
 }
 
 fn control_error_code(error: &anyhow::Error) -> ErrorCode {
+    if error.is::<parallel_views::CleanupPending>() {
+        return ErrorCode::CleanupPending;
+    }
     use anyremote_windows_control::Error;
     match error.downcast_ref::<Error>() {
         Some(Error::NotForeground) => ErrorCode::NotForeground,

@@ -1,0 +1,383 @@
+//! Icon pixels for an already-authorized native window lifetime.
+//!
+//! Run on the catalog worker, never its actor or the target's UI thread. Message
+//! queries share one budget; file/resource extraction also stays off the actor.
+
+use anyhow::{Context, Result, ensure};
+use anyremote_windows_control::TrackedWindow;
+use std::{
+    mem::size_of,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Graphics::Gdi::*,
+        System::Threading::{
+            GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+        UI::{Shell::SHDefExtractIconW, WindowsAndMessaging::*},
+    },
+    core::{PCWSTR, PWSTR},
+};
+
+const MESSAGE_BUDGET: Duration = Duration::from_millis(150);
+const MAX_EDGE: u32 = 256;
+
+pub(crate) struct Icon {
+    pub width: u32,
+    pub height: u32,
+    /// Straight (not premultiplied), top-down RGBA8 at the requested physical size.
+    pub rgba: Vec<u8>,
+}
+
+pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
+    ensure!(
+        (1..=MAX_EDGE).contains(&edge),
+        "icon edge outside supported range"
+    );
+    target.validate()?;
+    let snapshot = target.snapshot()?;
+    // SendMessageTimeout does not enforce its timeout for the calling queue.
+    // The catalog worker never attaches its input queue to another UI thread.
+    // SAFETY: reads only this worker's native thread ID.
+    let current_thread = unsafe { GetCurrentThreadId() };
+    ensure!(
+        current_thread != snapshot.thread_id,
+        "icon query requires a separate worker thread"
+    );
+    let deadline = Instant::now() + MESSAGE_BUDGET;
+    let mut owned = None;
+    for kind in [ICON_BIG, ICON_SMALL, ICON_SMALL2] {
+        target.validate()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut result = 0;
+        // SAFETY: Strong native lifetime validated above; WM_GETICON has no
+        // borrowed pointer payload. No NOTIMEOUTIFNOTHUNG exemption is used.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                target.hwnd(),
+                WM_GETICON,
+                windows::Win32::Foundation::WPARAM(kind as usize),
+                windows::Win32::Foundation::LPARAM(snapshot.dpi as isize),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT | SMTO_BLOCK,
+                remaining.as_millis().max(1) as u32,
+                Some(&mut result),
+            )
+        };
+        target.validate()?;
+        if sent.0 == 0 {
+            break;
+        }
+        owned = copy_borrowed(result);
+        if owned.is_some() {
+            break;
+        }
+    }
+    if owned.is_none() {
+        for index in [GCLP_HICON, GCLP_HICONSM] {
+            target.validate()?;
+            // SAFETY: These indexes read borrowed icon handles, not APP memory.
+            owned = copy_borrowed(unsafe { GetClassLongPtrW(target.hwnd(), index) });
+            target.validate()?;
+            if owned.is_some() {
+                break;
+            }
+        }
+    }
+    if owned.is_none() {
+        owned = process_icon(target, snapshot.pid, edge)?;
+    }
+    let pixels = owned
+        .map(|icon| rasterize(&icon, edge))
+        .transpose()?
+        .flatten();
+    // A late answer from an old/replaced HWND is never a publishable icon.
+    target.validate()?;
+    Ok(pixels)
+}
+
+fn copy_borrowed(value: usize) -> Option<OwnedIcon> {
+    if value == 0 {
+        return None;
+    }
+    // SAFETY: USER owns the source. CopyIcon either copies its current content
+    // or fails if the APP removed it; only the independent copy is destroyed.
+    unsafe { CopyIcon(HICON(value as *mut _)).ok().map(OwnedIcon) }
+}
+
+fn process_icon(target: &TrackedWindow, pid: u32, edge: u32) -> Result<Option<OwnedIcon>> {
+    target.validate()?;
+    // SAFETY: the target lease retains the original process and rejects PID
+    // reuse; this new handle requests only process query access.
+    let process = Process(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .context("open authorized icon process")?,
+    );
+    target.validate()?;
+    let mut path = vec![0u16; 32768];
+    let mut length = (path.len() - 1) as u32;
+    // SAFETY: process is retained and path/length describe writable storage.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .context("read authorized icon process image")?;
+    target.validate()?;
+    ensure!(
+        length > 0 && (length as usize) < path.len(),
+        "invalid process image path"
+    );
+    path[length as usize] = 0;
+    let mut icon = HICON::default();
+    // SAFETY: default PE/icon extraction receives a terminated path from the
+    // authorized process, without executing the image or a shell extension.
+    let result =
+        unsafe { SHDefExtractIconW(PCWSTR(path.as_ptr()), 0, 0, Some(&mut icon), None, edge) };
+    let owned = (!icon.is_invalid()).then_some(OwnedIcon(icon));
+    target.validate()?;
+    // Missing/unreadable executable resources are an unavailable fallback.
+    Ok(if result.is_ok() { owned } else { None })
+}
+
+struct Process(HANDLE);
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper uniquely owns the handle from OpenProcess.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+struct OwnedIcon(HICON);
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        // SAFETY: only CopyIcon/extraction outputs enter this owned wrapper.
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
+struct Bitmap(HBITMAP);
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        // SAFETY: owned GetIconInfo/DIB bitmap is no longer selected in a DC.
+        unsafe {
+            let _ = DeleteObject(self.0.into());
+        }
+    }
+}
+struct Dc(HDC);
+impl Drop for Dc {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns a private memory DC.
+        unsafe {
+            let _ = DeleteDC(self.0);
+        }
+    }
+}
+
+struct Plane {
+    width: usize,
+    height: usize,
+    bgra: Vec<u8>,
+}
+
+fn plane(bitmap: HBITMAP) -> Result<Plane> {
+    let mut object = BITMAP::default();
+    // SAFETY: GetIconInfo created this owned bitmap. Outputs are sized and the
+    // bitmap is not selected into any DC during GetDIBits.
+    unsafe {
+        ensure!(
+            GetObjectW(
+                bitmap.into(),
+                size_of::<BITMAP>() as _,
+                Some((&mut object as *mut BITMAP).cast())
+            ) > 0,
+            "read icon bitmap geometry"
+        );
+        ensure!(
+            (1..=512).contains(&object.bmWidth) && (1..=1024).contains(&object.bmHeight),
+            "icon bitmap exceeds bounds"
+        );
+        let mut info = bitmap_info(object.bmWidth, object.bmHeight);
+        let mut bgra = vec![0; (object.bmWidth * object.bmHeight * 4) as usize];
+        let dc = Dc(CreateCompatibleDC(None));
+        ensure!(!dc.0.is_invalid(), "create icon bitmap DC");
+        let rows = GetDIBits(
+            dc.0,
+            bitmap,
+            0,
+            object.bmHeight as _,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ensure!(rows == object.bmHeight, "read icon bitmap pixels");
+        Ok(Plane {
+            width: object.bmWidth as usize,
+            height: object.bmHeight as usize,
+            bgra,
+        })
+    }
+}
+
+fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn has_inversion(icon: &OwnedIcon) -> Result<bool> {
+    let mut info = ICONINFO::default();
+    // SAFETY: icon remains owned; ICONINFO receives independent owned bitmaps.
+    unsafe { GetIconInfo(icon.0, &mut info) }.context("inspect icon mask")?;
+    let mask = Bitmap(info.hbmMask);
+    let color = (!info.hbmColor.is_invalid()).then_some(Bitmap(info.hbmColor));
+    let mask = plane(mask.0)?;
+    if let Some(color) = color {
+        let color = plane(color.0)?;
+        ensure!(
+            color.width == mask.width && color.height == mask.height,
+            "inconsistent icon planes"
+        );
+        // Alpha icons use AC_SRC_OVER and ignore their legacy AND mask.
+        if color
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 0)
+        {
+            return Ok(false);
+        }
+        Ok(mask
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(color.bgra.as_chunks::<4>().0.iter())
+            .any(|(and, xor)| and[0] != 0 && xor[..3].iter().any(|&value| value != 0)))
+    } else {
+        ensure!(mask.height % 2 == 0, "invalid monochrome icon planes");
+        let (and, xor) = mask.bgra.split_at(mask.bgra.len() / 2);
+        Ok(and
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(xor.as_chunks::<4>().0.iter())
+            .any(|(and, xor)| and[0] != 0 && xor[0] != 0))
+    }
+}
+
+fn rasterize(icon: &OwnedIcon, edge: u32) -> Result<Option<Icon>> {
+    // AND/XOR inversion depends on the destination and cannot be encoded as
+    // straight RGBA. Reject it before scaling can obscure the original pixels.
+    if has_inversion(icon)? {
+        return Ok(None);
+    }
+    let black = render(icon, edge, 0)?;
+    let white = render(icon, edge, 255)?;
+    let Some(rgba) = straight_rgba(&black, &white) else {
+        return Ok(None);
+    };
+    Ok(Some(Icon {
+        width: edge,
+        height: edge,
+        rgba,
+    }))
+}
+
+fn render(icon: &OwnedIcon, edge: u32, background: u8) -> Result<Vec<u8>> {
+    // SAFETY: This DIB and memory DC are private to the worker. Restore the
+    // previous selected object before either RAII owner is released.
+    unsafe {
+        let info = bitmap_info(edge as i32, edge as i32);
+        let mut bits = std::ptr::null_mut();
+        let bitmap = Bitmap(CreateDIBSection(
+            None,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )?);
+        let dc = Dc(CreateCompatibleDC(None));
+        ensure!(!dc.0.is_invalid(), "create icon render DC");
+        let bytes = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (edge * edge * 4) as usize);
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[background, background, background, 255]);
+        }
+        let old = SelectObject(dc.0, bitmap.0.into());
+        ensure!(
+            !old.is_invalid() && old.0 as isize != -1,
+            "select icon render bitmap"
+        );
+        let drawn = DrawIconEx(
+            dc.0,
+            0,
+            0,
+            icon.0,
+            edge as i32,
+            edge as i32,
+            0,
+            None,
+            DI_NORMAL | DI_NOMIRROR,
+        );
+        let flushed = GdiFlush();
+        SelectObject(dc.0, old);
+        drawn.context("render icon")?;
+        ensure!(flushed.as_bool(), "flush icon render");
+        Ok(bytes.to_vec())
+    }
+}
+
+fn straight_rgba(black: &[u8], white: &[u8]) -> Option<Vec<u8>> {
+    let mut rgba = Vec::with_capacity(black.len());
+    for (black, white) in black
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(white.as_chunks::<4>().0)
+    {
+        let difference = u16::from(white[0].checked_sub(black[0])?);
+        // A source-over icon has the same background contribution in RGB.
+        if (1..3).any(|i| white[i].checked_sub(black[i]).map(u16::from) != Some(difference)) {
+            return None;
+        }
+        let alpha = 255 - difference;
+        for &channel in [black[2], black[1], black[0]].iter() {
+            if u16::from(channel) > alpha {
+                return None;
+            }
+            rgba.push(
+                (u16::from(channel) * 255 + alpha / 2)
+                    .checked_div(alpha)
+                    .unwrap_or(0) as u8,
+            );
+        }
+        rgba.push(alpha as u8);
+    }
+    Some(rgba)
+}
+
+#[cfg(test)]
+#[path = "window_icon_tests.rs"]
+mod tests;

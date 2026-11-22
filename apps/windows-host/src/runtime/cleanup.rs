@@ -125,6 +125,18 @@ impl Runtime {
             })
             .unwrap_or(CleanupResult::Complete);
         let cleanup = match live {
+            Some(active) if retiring_viewport => {
+                // Parallel admission can restore the selected view's placement
+                // while keeping its stream. Keep Releasing until native input,
+                // text and the display/placement restoration all complete.
+                let native = active.view.release_native();
+                let cleanup = if native.is_ok() && text_complete {
+                    self.restore_viewport()
+                } else {
+                    text
+                };
+                recover_lease(&mut self.state, attachment, cleanup, || native)
+            }
             Some(active) => active.release(&mut self.state, text),
             None => {
                 let native = (|| -> Result<()> {
@@ -169,7 +181,14 @@ impl Runtime {
             self.text.revoke(owner.id);
         }
         let deadline = Instant::now()
-            + if text.is_some() || self.viewport.restoring() {
+            + if !self.audio.is_empty() {
+                // WASAPI process-loopback activation has a ten-second native
+                // timeout. Retain its owner until Capture is dropped and joined.
+                Duration::from_secs(12)
+            } else if text.is_some()
+                || self.viewport.restoring()
+                || self.viewport.parked_cleanup_pending()
+            {
                 Duration::from_secs(8)
             } else if self.input_broker.is_some() {
                 Duration::from_secs(5)
@@ -186,7 +205,8 @@ impl Runtime {
         loop {
             self.poll_broker();
             self.poll_text();
-            let wts_changed = self.viewport.restoring()
+            let restoring = self.viewport.restoring() || self.viewport.parked_cleanup_pending();
+            let wts_changed = restoring
                 && self.authority.observation_event().is_some_and(|event| {
                     // SAFETY: Authority retains this observer through the wait.
                     (unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 0) })
@@ -199,14 +219,12 @@ impl Runtime {
             }
             // Even an expired fallback budget gets one final native observation.
             // Further attempts remain event/deadline driven and do not restart it.
-            let display_changed = self.viewport.restoring() && self.displays.take_changed();
+            let display_changed = restoring && self.displays.take_changed();
             let cleanup = self.poll_terminal_cleanup(
                 std::mem::take(&mut first)
                     || wts_changed
                     || display_changed
-                    || (self.viewport.restoring()
-                        && Instant::now() >= deadline
-                        && !budget_reported),
+                    || (restoring && Instant::now() >= deadline && !budget_reported),
             );
             self.confirm_session_cleanup_with(cleanup.clone())?;
             let complete = matches!(cleanup, CleanupResult::Complete);
@@ -236,7 +254,10 @@ impl Runtime {
             let retry = self
                 .cleanup_recovery
                 .as_ref()
-                .and_then(CleanupRecovery::next);
+                .and_then(CleanupRecovery::next)
+                .into_iter()
+                .chain(self.viewport.deadline())
+                .min();
             let next = if budget_reported {
                 retry
             } else {
@@ -248,11 +269,13 @@ impl Runtime {
                     .min(u128::from(u32::MAX - 1)) as u32
             });
             let mut events = vec![self.tracker.change_event()];
+            events.extend(self.audio.wait_handles());
+            events.extend(self.microphone.wait_handles());
             events.extend(self.text.event());
             // Revoke and S death may remain signaled forever. The retired actor
             // needs only Stop; adding those handles would cause an unbounded spin.
             events.extend(stop);
-            if self.viewport.restoring() {
+            if restoring {
                 events.extend(self.authority.observation_event());
             }
             events.extend(
@@ -287,6 +310,7 @@ impl Runtime {
     /// Binding retirement permits another view; session retirement also needs
     /// the owner's authenticated Stopped record and retained process exit.
     pub(super) fn poll_terminal_cleanup(&mut self, requested: bool) -> CleanupResult {
+        let parked = self.advance_parked_placements(requested);
         let local = self.poll_cleanup(requested);
         let broker = self
             .input_broker
@@ -294,7 +318,11 @@ impl Runtime {
             .map_or(CleanupResult::Complete, |broker| {
                 broker.borrow_mut().shutdown_cleanup()
             });
-        combine_terminal_cleanup(local, broker)
+        let captures = combine_terminal_cleanup(self.audio_cleanup(), self.microphone_cleanup());
+        combine_terminal_cleanup(
+            combine_terminal_cleanup(local, broker),
+            combine_terminal_cleanup(captures, parked),
+        )
     }
 }
 
@@ -326,4 +354,4 @@ fn recover_lease(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

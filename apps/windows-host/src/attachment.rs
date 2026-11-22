@@ -15,6 +15,8 @@ use anyremote_windows_control::{
 pub(crate) struct WindowView {
     pub target: TrackedWindow,
     pub input: InputController,
+    /// Ended epoch retained when a passive view receives a fresh native owner.
+    pub input_epoch_floor: u64,
     pub previous: WindowSnapshot,
     pub family_foreground: bool,
     pub stream: WindowStream,
@@ -71,6 +73,9 @@ pub(crate) enum ViewResources {
 }
 
 impl ViewResources {
+    pub(crate) fn release_native(&mut self) -> Result<()> {
+        self.release_all()
+    }
     pub fn window(&self) -> Result<&WindowView> {
         match self {
             Self::Window(window) => Ok(window),
@@ -87,7 +92,14 @@ impl ViewResources {
 
     pub fn keyboard_state(&self) -> anyremote_input::KeyboardState {
         match self {
-            Self::Window(view) => view.input.keyboard_state(),
+            Self::Window(view) => {
+                let mut state = view.input.keyboard_state();
+                if state.epoch < view.input_epoch_floor {
+                    state.epoch = view.input_epoch_floor;
+                    state.synchronized = false;
+                }
+                state
+            }
             Self::Desktop(view) => view.input.keyboard_state(),
         }
     }
@@ -420,6 +432,7 @@ mod tests {
             release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),
             CleanupResult::Complete
         ));
+        state.select(connection, b.id).unwrap();
         state.claim_control(connection, b.id).unwrap();
     }
 
@@ -484,6 +497,7 @@ mod tests {
             release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),
             CleanupResult::Complete
         ));
+        state.select(connection, b.id).unwrap();
         state.claim_control(connection, b.id).unwrap();
     }
 }

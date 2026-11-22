@@ -46,6 +46,7 @@ impl Runtime {
                     "display observation is unavailable"
                 );
                 self.prepare_attach()?;
+                self.worker = self.media_routes.acquire()?;
                 let target = self
                     .display_targets
                     .iter()
@@ -83,12 +84,14 @@ impl Runtime {
                         stream,
                     })),
                 });
+                self.media_routes.bind(identity.id, &self.worker)?;
                 self.control_event(
                     connection,
                     ServerEvent::Attached {
                         request_id: request.id,
                         attachment: identity,
                         view: ViewInfo::Desktop(display),
+                        selected: true,
                     },
                 );
             }

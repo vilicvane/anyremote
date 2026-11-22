@@ -165,6 +165,21 @@ impl Work {
 }
 
 impl Runtime {
+    pub(super) fn cancel_broker_attach_for_desktop(&mut self, error: &Failure) {
+        if let Some(wait) = self.broker_attach_wait.take() {
+            self.control_event(
+                wait.connection,
+                ServerEvent::Error {
+                    request_id: wait.request.id,
+                    attachment: None,
+                    error: error.clone(),
+                },
+            );
+        }
+        if let Some(Work::Bind { cancelled, .. }) = &mut self.broker_work {
+            *cancelled = true;
+        }
+    }
     pub(super) fn defer_broker_attach(
         &mut self,
         connection: u64,
@@ -768,6 +783,7 @@ impl Runtime {
                     stream,
                 })),
             });
+            self.media_routes.bind(identity.id, &self.worker)?;
             Ok(identity)
         })();
         match result {
@@ -777,6 +793,7 @@ impl Runtime {
                     request_id: request,
                     attachment: identity,
                     view: ViewInfo::Desktop(super::desktop_integration::info(&snapshot)),
+                    selected: true,
                 },
             ),
             Err(error) => {

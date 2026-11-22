@@ -67,6 +67,10 @@ pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
 
 async fn client(link: Link, bridge: Bridge) -> Result<()> {
     let connection = link.connection.clone();
+    let audio_sender = link.audio_sender();
+    let (microphone, mut microphone_route) =
+        tokio::sync::watch::channel::<Option<crate::microphone::Route>>(None);
+    let (audio, audio_receiver) = mpsc::channel(4);
     let mut media_sender = link.media_sender();
     let peer = link.peer_id.clone();
     let cancellation = Cancellation::new()?;
@@ -78,6 +82,8 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
             peer,
             events,
             media,
+            audio,
+            microphone,
             cancellation: cancellation.clone(),
             result: reply,
         })
@@ -171,31 +177,98 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     };
     let exchanges = async {
-        use anyremote_session::exchange::{Stream, Status};
+        use anyremote_session::exchange::{Status, Stream};
         loop {
-            let mut stream=Stream::accept(&connection).await?;
-            let Ok(Ok(request))=tokio::time::timeout(Duration::from_secs(5),stream.request()).await else {continue;};
-            let (reply, result)=oneshot::channel();
-            bridge.send(Message::BeginExchange{connection:id,request,reply}).await?;
-            let Some(permit)=result.await? else {
-                if write_message(&mut stream.send,&Status::Refused).await.is_ok() && stream.send.finish().is_ok() {
+            let mut stream = Stream::accept(&connection).await?;
+            let Ok(Ok(request)) =
+                tokio::time::timeout(Duration::from_secs(5), stream.request()).await
+            else {
+                continue;
+            };
+            let (reply, result) = oneshot::channel();
+            bridge
+                .send(Message::BeginExchange {
+                    connection: id,
+                    request,
+                    reply,
+                })
+                .await?;
+            let Some(permit) = result.await? else {
+                if write_message(&mut stream.send, &Status::Refused)
+                    .await
+                    .is_ok()
+                    && stream.send.finish().is_ok()
+                {
                     stream.complete();
                 }
                 continue;
             };
-            let verify=async || -> Result<()> {
-                let (reply,result)=oneshot::channel();
-                bridge.send(Message::CheckExchange{connection:id,request,reply}).await?;
-                anyhow::ensure!(result.await?, "attachment no longer permits clipboard exchange");
+            let verify = async || -> Result<()> {
+                let (reply, result) = oneshot::channel();
+                bridge
+                    .send(Message::CheckExchange {
+                        connection: id,
+                        request,
+                        reply,
+                    })
+                    .await?;
+                anyhow::ensure!(
+                    result.await?,
+                    "attachment no longer permits clipboard exchange"
+                );
                 Ok(())
             };
-            let _=anyremote_windows_exchange::server(stream,request.direction,permit.native,permit.scope,verify).await;
-            bridge.send(Message::EndExchange{connection:id,request}).await?;
+            let _ = anyremote_windows_exchange::server(
+                stream,
+                request.direction,
+                permit.native,
+                permit.scope,
+                verify,
+            )
+            .await;
+            bridge
+                .send(Message::EndExchange {
+                    connection: id,
+                    request,
+                })
+                .await?;
         }
         #[allow(unreachable_code)]
-        Ok::<(),anyhow::Error>(())
+        Ok::<(), anyhow::Error>(())
+    };
+    let microphone_reader = async {
+        loop {
+            let mut stream = connection.accept_uni().await?;
+            let route = microphone_route.borrow_and_update().clone();
+            if let Some(route) = route {
+                // The client may only send ARA1 PCM to the current local grant.
+                // Bound the read and cancel it immediately on selection or device loss.
+                let packet = tokio::select! {
+                    biased;
+                    changed = microphone_route.changed() => {
+                        changed.context("microphone authority ended")?;
+                        None
+                    }
+                    packet = tokio::time::timeout(crate::audio::PACKET_AGE, async {
+                        let frame = anyremote_session::audio::read_frame(&mut stream).await?;
+                        anyhow::ensure!(stream.read(&mut [0;1]).await?.is_none(), "trailing microphone bytes");
+                        Ok::<_,anyhow::Error>(frame)
+                    }) => packet.ok().and_then(Result::ok),
+                };
+                if let Some(packet) = packet
+                    && route.push(packet).is_ok()
+                {
+                    continue;
+                }
+            }
+            let _ = stream.stop(1u32.into());
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
     };
     let outcome = tokio::select! {
+        result=microphone_reader=>result,
+        result=send_audio(audio_sender, audio_receiver)=>result,
         result=exchanges=>result,
         result=control_reader=>result,
         result=input_reader=>result,
@@ -209,4 +282,35 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     connection.close(0_u32.into(), b"session closed");
     bridge.send(Message::Disconnect { connection: id }).await?;
     outcome
+}
+
+async fn send_audio(
+    sender: anyremote_session::AudioSender,
+    mut receiver: mpsc::Receiver<crate::audio::Delivery>,
+) -> Result<()> {
+    let mut writes = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            done = writes.join_next(), if !writes.is_empty() => {
+                done.context("audio writer ended")?.context("audio writer panicked")?;
+            }
+            delivery = receiver.recv(), if writes.len() < 4 => {
+                let Some(mut delivery) = delivery else { return Ok(()) };
+                if Instant::now() >= delivery.expires || !*delivery.allowed.borrow_and_update() {
+                    continue;
+                }
+                let sender = sender.clone();
+                writes.spawn(async move {
+                    // Cancellation drops the writer, resetting this packet's
+                    // stream. Sequence gaps are visible at the receiver.
+                    tokio::select! {
+                        biased;
+                        _ = delivery.allowed.changed() => {}
+                        _ = sender.send(&delivery.frame, delivery.expires) => {}
+                    }
+                });
+            }
+        }
+    }
 }

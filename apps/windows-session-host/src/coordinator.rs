@@ -51,7 +51,10 @@ impl Args {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid flag"))?;
             ensure!(flag.starts_with("--"), "unexpected argument");
-            let value = if matches!(flag.as_str(), "--software" | "--desktop" | "--allow-clipboard-exchange") {
+            let value = if matches!(
+                flag.as_str(),
+                "--software" | "--desktop" | "--allow-clipboard-exchange" | "--allow-app-audio"
+            ) {
                 "true".into()
             } else {
                 all.next().context("flag requires a value")?
@@ -315,6 +318,17 @@ fn start(mut args: Args) -> Result<()> {
     let software = args.0.remove("--software").is_some();
     let desktop = args.0.remove("--desktop").is_some();
     let clipboard_exchange = args.0.remove("--allow-clipboard-exchange").is_some();
+    let app_audio = args.0.remove("--allow-app-audio").is_some();
+    let microphone_endpoint = args.0.remove("--virtual-microphone-endpoint");
+    if let Some(endpoint) = &microphone_endpoint {
+        let id = endpoint
+            .to_str()
+            .context("render endpoint ID must be Unicode")?;
+        ensure!(
+            !id.is_empty() && id.len() <= 2048 && !id.contains('\0'),
+            "invalid render endpoint ID"
+        );
+    }
     let input_backend = match args.0.remove("--input-broker") {
         Some(path) => {
             ensure!(desktop, "--input-broker requires --desktop");
@@ -492,6 +506,14 @@ fn start(mut args: Args) -> Result<()> {
         }
         if clipboard_exchange {
             launch.args.push("--allow-clipboard-exchange".into());
+        }
+        if app_audio {
+            launch.args.push("--allow-app-audio".into());
+        }
+        if let Some(endpoint) = microphone_endpoint {
+            launch
+                .args
+                .extend(["--virtual-microphone-endpoint".into(), endpoint]);
         }
         if let Some(path) = text_service {
             // TIP registration names this exact installed path; never copy or install it here.

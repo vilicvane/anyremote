@@ -558,7 +558,7 @@ fn uninstall(record_path: PathBuf) -> Result<()> {
 }
 
 pub(crate) fn run() -> Result<()> {
-    computer::require_text_lab()?;
+    computer::require_text_lab(&[])?;
     let mut args = std::env::args().skip(1);
     let command = args.next().context(
         "use install --dll ABS --record NEW_JSON; enable/disable/uninstall --record JSON",

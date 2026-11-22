@@ -25,6 +25,9 @@ param(
     [string]$Listen = '0.0.0.0:47990',
     [switch]$Software,
     [switch]$Desktop,
+    [switch]$AllowAppAudio,
+    [switch]$AllowClipboardExchange,
+    [ValidateNotNullOrEmpty()][string]$VirtualMicrophoneEndpoint,
     [switch]$AllowTermServiceRestart
 )
 $ErrorActionPreference = 'Stop'
@@ -76,6 +79,9 @@ try {
         '--credential-file', (Get-SessionInstallerPath $CredentialFile), '--user', $UserName, '--domain', $Domain, '--listen', $Listen)
     if ($Software) { $arguments += '--software' }
     if ($Desktop) { $arguments += '--desktop' }
+    if ($AllowAppAudio) { $arguments += '--allow-app-audio' }
+    if ($AllowClipboardExchange) { $arguments += '--allow-clipboard-exchange' }
+    if ($VirtualMicrophoneEndpoint) { $arguments += @('--virtual-microphone-endpoint', $VirtualMicrophoneEndpoint) }
     if ($TextService) { $arguments += @('--text-service', $TextService) }
     if ($InputBroker) { $arguments += @('--input-broker', $InputBroker) }
     $task = Start-SessionRunnerTask $control $state.coordinator $arguments

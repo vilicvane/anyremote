@@ -1,0 +1,419 @@
+//! Explicit APP process-tree capture, outside the native input actor. A retired
+//! stream keeps its original thread until native capture has actually dropped.
+use anyhow::{Context, Result, ensure};
+use anyremote_session::{RequestId, audio::PcmFrame};
+use anyremote_windows_audio::{Cancellation, Capture, Processing, Source};
+use anyremote_windows_control::TrackedWindow;
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU32,
+    ops::ControlFlow,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::HANDLE,
+    System::Threading::{CreateEventW, SetEvent},
+};
+
+pub(crate) mod native;
+const MAX_CAPTURES: usize = 4;
+const QUEUED_PACKETS: usize = 5;
+pub(crate) const PACKET_AGE: Duration = Duration::from_millis(120);
+
+/// The network must race every in-flight stream against this permanent grant
+/// revocation; checking only while dequeuing leaves bytes writable after Stop.
+pub(crate) struct Delivery {
+    pub frame: PcmFrame,
+    pub expires: Instant,
+    pub allowed: tokio::sync::watch::Receiver<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Scope {
+    pub connection: u64,
+    pub attachment: u64,
+    pub generation: u64,
+}
+
+pub(crate) struct Stamped {
+    pub at: Instant,
+    pub frame: PcmFrame,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    started: bool,
+    frames: VecDeque<Stamped>,
+    gap: bool,
+}
+
+impl Mailbox {
+    fn push(&mut self, mut frame: PcmFrame, now: Instant) {
+        while self
+            .frames
+            .front()
+            .is_some_and(|p| now.duration_since(p.at) >= PACKET_AGE)
+            || self.frames.len() >= QUEUED_PACKETS
+        {
+            self.frames.pop_front();
+            self.gap = true;
+        }
+        if self.gap {
+            if let Some(first) = self.frames.front_mut() {
+                first.frame.header.discontinuity = true;
+            } else {
+                frame.header.discontinuity = true;
+            }
+            self.gap = false;
+        }
+        self.frames.push_back(Stamped { at: now, frame });
+    }
+}
+
+struct Slot {
+    scope: Scope,
+    target: TrackedWindow,
+    start_request: Option<RequestId>,
+    stop_request: Option<RequestId>,
+    cancelled: Arc<AtomicBool>,
+    cancellation: Cancellation,
+    grant: tokio::sync::watch::Sender<bool>,
+    mailbox: Arc<Mutex<Mailbox>>,
+    thread: JoinHandle<Result<()>>,
+}
+
+pub(crate) enum Notice {
+    Started {
+        scope: Scope,
+        request: RequestId,
+    },
+    Frame {
+        scope: Scope,
+        delivery: Delivery,
+    },
+    Stopped {
+        scope: Scope,
+        start_request: Option<RequestId>,
+        stop_request: Option<RequestId>,
+        result: Result<()>,
+    },
+}
+
+pub(crate) struct Audio {
+    slots: HashMap<u64, Slot>,
+    next: u64,
+    wake: Arc<OwnedHandle>,
+}
+
+impl Audio {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: new auto-reset event, owned by the manager and its workers.
+        let raw = unsafe { CreateEventW(None, false, false, None)? };
+        // SAFETY: ownership of the newly allocated event transfers exactly once.
+        let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw.0) });
+        Ok(Self {
+            slots: HashMap::new(),
+            next: 1,
+            wake,
+        })
+    }
+
+    pub(crate) fn wait_handles(&self) -> Vec<HANDLE> {
+        // Thread handles close the final-notification/actual-exit race. A worker
+        // may signal its mailbox before returning, but only thread exit retires it.
+        std::iter::once(HANDLE(self.wake.as_raw_handle()))
+            .chain(
+                self.slots
+                    .values()
+                    .map(|slot| HANDLE(slot.thread.as_raw_handle())),
+            )
+            .collect()
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        target: TrackedWindow,
+    ) -> Result<u64> {
+        ensure!(
+            self.slots.len() < MAX_CAPTURES,
+            "APP audio capture limit reached"
+        );
+        ensure!(
+            !self
+                .slots
+                .values()
+                .any(|s| s.scope.connection == connection),
+            "previous APP audio has not stopped"
+        );
+        target.validate()?;
+        let generation = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .context("audio generation exhausted")?;
+        let scope = Scope {
+            connection,
+            attachment,
+            generation,
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = Cancellation::new()?;
+        let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+        let (grant, _) = tokio::sync::watch::channel(true);
+        let worker_target = target.clone();
+        let worker_cancelled = cancelled.clone();
+        let worker_cancellation = cancellation.clone();
+        let worker_mailbox = mailbox.clone();
+        let wake = self.wake.clone();
+        let worker_grant = grant.clone();
+        let thread = std::thread::Builder::new()
+            .name("app-audio".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture(
+                        scope,
+                        &worker_target,
+                        &worker_cancelled,
+                        &worker_cancellation,
+                        &worker_mailbox,
+                        &wake,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("APP audio capture thread panicked")));
+                worker_grant.send_replace(false);
+                result
+            })?;
+        self.slots.insert(
+            generation,
+            Slot {
+                scope,
+                target,
+                start_request: Some(request),
+                stop_request: None,
+                cancelled,
+                cancellation,
+                grant,
+                mailbox,
+                thread,
+            },
+        );
+        Ok(generation)
+    }
+
+    pub(crate) fn stop(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        generation: u64,
+    ) -> Result<()> {
+        let slot = self
+            .slots
+            .get_mut(&generation)
+            .context("audio generation is retired")?;
+        ensure!(
+            slot.scope.connection == connection && slot.scope.attachment == attachment,
+            "audio belongs to another attachment"
+        );
+        ensure!(slot.stop_request.is_none(), "audio stop is already pending");
+        slot.stop_request = Some(request);
+        Self::cancel(slot);
+        Ok(())
+    }
+
+    fn cancel(slot: &Slot) {
+        slot.grant.send_replace(false);
+        slot.cancelled.store(true, Ordering::Release);
+        let _ = slot.cancellation.cancel();
+        if let Ok(mut mailbox) = slot.mailbox.lock() {
+            mailbox.frames.clear();
+        }
+    }
+
+    pub(crate) fn cancel_matching(&self, connection: Option<u64>, attachment: Option<u64>) {
+        for slot in self.slots.values().filter(|s| {
+            connection.is_none_or(|c| s.scope.connection == c)
+                && attachment.is_none_or(|a| s.scope.attachment == a)
+        }) {
+            Self::cancel(slot);
+        }
+    }
+
+    /// No permission is derived here. The actor checks its current catalog and
+    /// session grant; this independently checks the retained native lifetime.
+    pub(crate) fn scopes(&self) -> Vec<(Scope, TrackedWindow)> {
+        self.slots
+            .values()
+            .map(|s| (s.scope, s.target.clone()))
+            .collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        let mut ended = Vec::new();
+        for (&id, slot) in &mut self.slots {
+            let stopped = slot.cancelled.load(Ordering::Acquire) || !*slot.grant.borrow();
+            if let Ok(mut mailbox) = slot.mailbox.lock() {
+                if mailbox.started
+                    && !stopped
+                    && let Some(request) = slot.start_request.take()
+                {
+                    notices.push(Notice::Started {
+                        scope: slot.scope,
+                        request,
+                    });
+                }
+                let now = Instant::now();
+                for packet in mailbox.frames.drain(..) {
+                    if !stopped
+                        && slot.start_request.is_none()
+                        && now.duration_since(packet.at) < PACKET_AGE
+                    {
+                        notices.push(Notice::Frame {
+                            scope: slot.scope,
+                            delivery: Delivery {
+                                frame: packet.frame,
+                                expires: packet.at + PACKET_AGE,
+                                allowed: slot.grant.subscribe(),
+                            },
+                        });
+                    }
+                }
+            }
+            if slot.thread.is_finished() {
+                ended.push(id);
+            }
+        }
+        for id in ended {
+            let slot = self
+                .slots
+                .remove(&id)
+                .expect("finished audio slot retained");
+            let result = slot
+                .thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("APP audio capture thread panicked")));
+            notices.push(Notice::Stopped {
+                scope: slot.scope,
+                start_request: slot.start_request,
+                stop_request: slot.stop_request,
+                result,
+            });
+        }
+        notices
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        // Last resort cancellation; normal runtime shutdown drains original
+        // thread handles. Drop does not announce stopped or join a native call.
+        self.cancel_matching(None, None);
+    }
+}
+
+fn wake(event: &OwnedHandle) {
+    // SAFETY: caller retains the event; signaling never dispatches native input.
+    let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
+}
+
+fn capture(
+    scope: Scope,
+    target: &TrackedWindow,
+    cancelled: &AtomicBool,
+    cancellation: &Cancellation,
+    mailbox: &Mutex<Mailbox>,
+    event: &OwnedHandle,
+) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let pid = target.snapshot()?.pid;
+    let process = crate::native::ProcessLease::open(pid)?;
+    native::same_logon(process.handle())?;
+    target.validate()?;
+    ensure!(process.alive(), "APP audio process exited before capture");
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut capture = Capture::open(
+        Source::ProcessTree(NonZeroU32::new(pid).context("zero APP process")?),
+        Processing::System,
+    )?;
+    target.validate()?;
+    ensure!(
+        process.alive(),
+        "APP audio process exited during activation"
+    );
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    mailbox
+        .lock()
+        .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?
+        .started = true;
+    wake(event);
+    let mut sequence = 1;
+    let mut packet_error = None;
+    let reason = capture.run(cancellation, |packet| {
+        let produced = Instant::now();
+        if cancelled.load(Ordering::Acquire) {
+            return ControlFlow::Break(());
+        }
+        let result = (|| -> Result<()> {
+            target.validate()?;
+            let frames = anyremote_windows_audio_render::split_capture(
+                scope.attachment,
+                scope.generation,
+                &mut sequence,
+                &packet,
+            )?;
+            let mut mailbox = mailbox
+                .lock()
+                .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
+            if !cancelled.load(Ordering::Acquire) {
+                for frame in frames {
+                    mailbox.push(frame, produced);
+                }
+            }
+            drop(mailbox);
+            wake(event);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            packet_error = Some(error);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    // Capture::run returning alone does not stop WASAPI. Drop it explicitly
+    // before returning; the manager additionally observes this thread's exit.
+    drop(capture);
+    let reason = reason?;
+    crate::diagnostic!(
+        "APP audio capture ended: attachment={} generation={} reason={reason:?}",
+        scope.attachment,
+        scope.generation,
+    );
+    if let Some(error) = packet_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
