@@ -1,10 +1,11 @@
-//! One synchronous native resize, isolated from the runtime actor.
+//! A native resize, with one narrowly evidenced DPI-inset correction, isolated
+//! from the runtime actor. Application size constraints are never retried.
 //!
 //! Cancellation prevents entry into an operation that has not started. Once
 //! native work starts, only its actual completion permits placement restoration
 //! or cleanup acknowledgement. Drop never joins or proves cleanup complete.
 
-use super::viewport_placement::PlacementGeometry;
+use super::viewport_placement::{PlacementGeometry, ResizeDpiTransition};
 use crate::native;
 use anyhow::{Context, Result, anyhow, ensure};
 use anyremote_windows_control::TrackedWindow;
@@ -16,11 +17,15 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
+    time::Instant,
 };
+
+mod correction;
 
 const QUEUED: u8 = 0;
 const RUNNING: u8 = 1;
 const CANCELLED: u8 = 2;
+const CORRECTING: u8 = 3;
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub(super) enum Completion {
@@ -49,15 +54,23 @@ impl Control {
     }
 
     fn cancel(&self) {
-        let _ = self
-            .phase
-            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+        // Running work still owns completion. A cancellation also prevents the
+        // optional second write unless that write already won its own CAS.
+        self.phase.swap(CANCELLED, Ordering::AcqRel);
     }
 
     fn claim(&self) -> bool {
         self.phase
             .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    fn claim_correction(&self, deadline: Instant) -> bool {
+        Instant::now() < deadline
+            && self
+                .phase
+                .compare_exchange(RUNNING, CORRECTING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 }
 
@@ -110,13 +123,21 @@ impl Worker {
 
     /// Caller has already cleaned input and authorized this exact target. The
     /// retained target, rather than a numeric HWND/PID, moves into the worker.
-    pub(super) fn submit(&mut self, target: &TrackedWindow, size: [u32; 2]) -> Result<()> {
+    pub(super) fn submit(
+        &mut self,
+        target: &TrackedWindow,
+        size: [u32; 2],
+        transition: Option<ResizeDpiTransition>,
+        deadline: Instant,
+    ) -> Result<()> {
         ensure!(
             size.iter().all(|n| (64..=8192).contains(n)),
             "client size must be 64..=8192 physical pixels"
         );
-        self.submit_native(target, move |target| {
-            native::set_client_extent(target, size)
+        self.submit_native(target, move |target, control| {
+            correction::resize(target, size, transition, || {
+                control.claim_correction(deadline)
+            })
         })
     }
 
@@ -138,7 +159,7 @@ impl Worker {
             before.layout_revision,
             before.maximized,
         );
-        self.submit_native(target, move |target| {
+        self.submit_native(target, move |target, _control| {
             let observed = target.snapshot()?;
             if observed.window != anchor
                 || observed.dpi != dpi
@@ -150,27 +171,34 @@ impl Worker {
             {
                 anyhow::bail!(anyremote_windows_control::Error::StateChanged);
             }
-            // SAFETY: same pinned root in physical pixels, with its observed
-            // placement still current. Do not activate or reorder any window.
-            unsafe {
-                SetWindowPos(
-                    target.hwnd(),
-                    None,
-                    rect.left,
-                    rect.top,
-                    size[0],
-                    size[1],
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-                )
-            }?;
-            Ok(())
+            write_and_measure(
+                || {
+                    // SAFETY: same pinned root in physical pixels, with its observed
+                    // placement still current. Do not activate or reorder any window.
+                    unsafe {
+                        SetWindowPos(
+                            target.hwnd(),
+                            None,
+                            rect.left,
+                            rect.top,
+                            size[0],
+                            size[1],
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                        )
+                    }?;
+                    Ok(())
+                },
+                || measure(target),
+            )
         })
     }
 
     fn submit_native(
         &mut self,
         target: &TrackedWindow,
-        write: impl FnOnce(&TrackedWindow) -> Result<()> + Send + 'static,
+        write: impl FnOnce(&TrackedWindow, &Control) -> Result<Option<PlacementGeometry>>
+        + Send
+        + 'static,
     ) -> Result<()> {
         let target = target.clone();
         let thread_id = self.thread_id;
@@ -184,19 +212,7 @@ impl Worker {
                         target.validate()?;
                         Ok(pixels)
                     },
-                    |_pixels| {
-                        write_and_measure(
-                            || write(&target),
-                            || {
-                                let snapshot = target.snapshot()?;
-                                Ok(PlacementGeometry {
-                                    window: snapshot.window,
-                                    client: snapshot.client,
-                                    dpi: snapshot.dpi,
-                                })
-                            },
-                        )
-                    },
+                    |_pixels| write(&target, control),
                 )
             },
             move || native::wake_thread(thread_id, super::WAKE),
@@ -310,6 +326,24 @@ fn write_and_measure(
     // snapshot. Retain native success without claiming geometry or retrying
     // either operation. Unknown geometry cannot authorize clamped restoration.
     Ok(measure().ok())
+}
+
+fn measure(target: &TrackedWindow) -> Result<PlacementGeometry> {
+    let snapshot = postwrite_snapshot(target)?;
+    Ok(PlacementGeometry {
+        window: snapshot.window,
+        client: snapshot.client,
+        dpi: snapshot.dpi,
+    })
+}
+
+fn postwrite_snapshot(target: &TrackedWindow) -> Result<anyremote_windows_control::WindowSnapshot> {
+    // A native write may deliver its own WinEvent in the middle of the first
+    // read. Reobserve once, without another write or a new completion budget.
+    Ok(match target.snapshot() {
+        Err(anyremote_windows_control::Error::StateChanged) => target.snapshot(),
+        result => result,
+    }?)
 }
 
 #[cfg(test)]
@@ -569,12 +603,16 @@ mod tests {
 
     mod native_stall {
         use super::*;
+        use crate::runtime::cleanup::tests::native_test_desktop;
         use anyremote_windows_control::WindowTracker;
         use std::{sync::Mutex, time::Instant};
         use windows::{
             Win32::{
                 Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-                System::Threading::GetCurrentThreadId,
+                System::{
+                    StationsAndDesktops::{GetThreadDesktop, HDESK, SetThreadDesktop},
+                    Threading::GetCurrentThreadId,
+                },
                 UI::WindowsAndMessaging::*,
             },
             core::w,
@@ -655,7 +693,15 @@ mod tests {
             let (release, held) = signal();
             let armed = Arc::new(AtomicBool::new(false));
             let work_armed = armed.clone();
+            // SAFETY: borrow this isolated test's desktop, which outlives its
+            // fixture and joined GUI thread. Do not change the input desktop.
+            let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()).unwrap().0 as usize };
             let gui = thread::spawn(move || {
+                // SAFETY: fresh GUI thread has no HWND/hook yet; the test retains
+                // this exact non-input desktop until the thread is joined.
+                unsafe {
+                    SetThreadDesktop(HDESK(desktop as *mut _)).unwrap();
+                }
                 let _pixels = native::PhysicalPixels::new().unwrap();
                 let mut state = Box::new(WindowState {
                     armed: work_armed,
@@ -708,6 +754,13 @@ mod tests {
 
         #[test]
         fn stalled_hidden_hwnd_leaves_actor_responsive_and_posts_real_completion_wake() {
+            if native_test_desktop::isolated(concat!(
+                module_path!(),
+                "::stalled_hidden_hwnd_leaves_actor_responsive_and_posts_real_completion_wake"
+            )) {
+                return;
+            }
+            let _desktop = native_test_desktop::TestDesktop::new();
             let _lane = NATIVE_TEST.lock().unwrap();
             let (mut fixture, armed, running) = fixture(None);
             let tracker = WindowTracker::new().unwrap();
@@ -728,7 +781,14 @@ mod tests {
             };
             let mut worker = Worker::new(actor);
             armed.store(true, Ordering::Release);
-            worker.submit(&target, [360, 240]).unwrap();
+            worker
+                .submit(
+                    &target,
+                    [360, 240],
+                    None,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap();
             receive(&running);
             worker.cancel();
             assert!(worker.busy());
@@ -784,6 +844,13 @@ mod tests {
 
         #[test]
         fn hidden_hwnd_clamp_returns_the_actual_native_completion_geometry() {
+            if native_test_desktop::isolated(concat!(
+                module_path!(),
+                "::hidden_hwnd_clamp_returns_the_actual_native_completion_geometry"
+            )) {
+                return;
+            }
+            let _desktop = native_test_desktop::TestDesktop::new();
             let _lane = NATIVE_TEST.lock().unwrap();
             let outer = [436, 337];
             let requested = [640, 480];
@@ -794,7 +861,14 @@ mod tests {
             assert!(!before.visible);
             let mut worker = Worker::new(0);
             armed.store(true, Ordering::Release);
-            worker.submit(&target, requested).unwrap();
+            worker
+                .submit(
+                    &target,
+                    requested,
+                    None,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap();
             receive(&clamped);
             let deadline = Instant::now() + Duration::from_secs(5);
             let measured = loop {

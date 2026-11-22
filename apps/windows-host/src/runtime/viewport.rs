@@ -370,8 +370,13 @@ impl Runtime {
         // A maximized source keeps its native work-area placement. Resizing it
         // while maximized can corrupt the application's normal restore bounds.
         if !snapshot.maximized && size != [snapshot.client.width(), snapshot.client.height()] {
+            let transition = source.placement.resize_dpi_transition();
             source.placement.prepare_resize(size)?;
-            if let Err(error) = source.resize.submit(&source.target, size) {
+            if let Err(error) =
+                source
+                    .resize
+                    .submit(&source.target, size, transition, request.deadline)
+            {
                 source.placement.cancel_resize();
                 return Err(error);
             }

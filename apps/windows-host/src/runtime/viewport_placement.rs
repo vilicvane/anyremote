@@ -21,6 +21,14 @@ pub(crate) struct PlacementGeometry {
     pub dpi: u32,
 }
 
+/// Evidence from this viewport's own scale intent, not a generic resize retry.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResizeDpiTransition {
+    pub before: PlacementGeometry,
+    pub device: [u16; 32],
+    pub dpi: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingReason {
     Display,
@@ -557,6 +565,23 @@ impl PlacementLease {
     /// Only for proof that the scale hint was never submitted.
     pub(crate) fn cancel_scale(&mut self) {
         self.model.scale = None;
+    }
+
+    /// Capture before prepare_resize consumes a confirmed scale. The worker may
+    /// use this only to identify stale pre-transition non-client measurements.
+    pub(super) fn resize_dpi_transition(&self) -> Option<ResizeDpiTransition> {
+        self.model
+            .scale
+            .filter(|scale| {
+                matches!(self.model.phase, Phase::Managed)
+                    && !self.model.preserve_external
+                    && scale.before.geometry.dpi != scale.dpi
+            })
+            .map(|scale| ResizeDpiTransition {
+                before: scale.before.geometry,
+                device: scale.before.display.device,
+                dpi: scale.dpi,
+            })
     }
 
     /// Observe before queuing the worker. Until a completion/cancellation is
@@ -1358,6 +1383,65 @@ mod tests {
             model.decide(original()).unwrap(),
             Decision::Status(RestoreStatus::Restored)
         );
+    }
+
+    #[test]
+    fn corrected_dpi_resize_restores_original_and_rejects_later_external_geometry() {
+        let original = original();
+        let mut prewrite = original;
+        // HWND/monitor DPI can arrive before the old client insets settle.
+        prewrite.geometry.dpi = 144;
+        prewrite.display.dpi = 144;
+        prewrite.layout_revision += 1;
+        let mut corrected = prewrite;
+        corrected.geometry.window.right = corrected.geometry.window.left + 838;
+        corrected.geometry.window.bottom = corrected.geometry.window.top + 608;
+        corrected.geometry.client = Rect {
+            left: corrected.geometry.window.left + 11,
+            top: corrected.geometry.window.top + 45,
+            right: corrected.geometry.window.right - 11,
+            bottom: corrected.geometry.window.bottom - 11,
+        };
+        corrected.position_revision += 1;
+        corrected.layout_revision += 2;
+        corrected.input_revision += 3;
+        for external in [false, true] {
+            let mut model = PlacementModel::new(original).unwrap();
+            model.begin_scale(original, 144).unwrap();
+            model.prepare_resize(prewrite, [816, 552]).unwrap();
+            model.resize_completed(ResizeCompletion::Succeeded, Some(corrected.geometry));
+            let mut observed = corrected;
+            if external {
+                observed.geometry.window.right += 1;
+                observed.geometry.client.right += 1;
+                observed.layout_revision += 1;
+                assert!(model.record_applied(observed).is_err());
+                assert_eq!(model.freeze(observed), RestoreStatus::PreservedExternal);
+                continue;
+            }
+            model.record_applied(corrected).unwrap();
+            assert_eq!(model.original, original);
+            assert_eq!(model.freeze(corrected), RestoreStatus::Ready);
+            assert_eq!(
+                model.decide(corrected).unwrap(),
+                Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+            );
+            let mut returned = corrected;
+            returned.display.dpi = 96;
+            returned.geometry.dpi = 96;
+            assert_eq!(
+                model.decide(returned).unwrap(),
+                Decision::Write {
+                    rectangle: original.geometry.window,
+                    keep_anchor: true
+                }
+            );
+            model.phase = Phase::Waiting;
+            assert_eq!(
+                model.decide(original).unwrap(),
+                Decision::Status(RestoreStatus::Restored)
+            );
+        }
     }
 
     #[test]

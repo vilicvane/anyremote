@@ -225,7 +225,10 @@ pub(crate) fn set_client_extent(target: &TrackedWindow, size: [u32; 2]) -> Resul
         "client size must be 64..=8192 physical pixels"
     );
     let snapshot = target.snapshot()?;
-    let hwnd = target.hwnd();
+    set_outer_extent(target, client_outer_extent(&snapshot, size)?)
+}
+
+pub(crate) fn client_outer_extent(snapshot: &WindowSnapshot, size: [u32; 2]) -> Result<[i32; 2]> {
     let extent = |requested: u32, outer: u32, client: u32| {
         i32::try_from(i64::from(requested) + i64::from(outer) - i64::from(client))
             .ok()
@@ -236,11 +239,16 @@ pub(crate) fn set_client_extent(target: &TrackedWindow, size: [u32; 2]) -> Resul
     // caption. Measure the active HWND at its current DPI before resizing.
     let width = extent(size[0], snapshot.window.width(), snapshot.client.width())?;
     let height = extent(size[1], snapshot.window.height(), snapshot.client.height())?;
+    Ok([width, height])
+}
+
+pub(crate) fn set_outer_extent(target: &TrackedWindow, [width, height]: [i32; 2]) -> Result<()> {
+    ensure!(width > 0 && height > 0, "invalid outer window extent");
     target.validate()?;
     // SAFETY: only the explicitly attached target is resized; source position and z-order are preserved.
     unsafe {
         SetWindowPos(
-            hwnd,
+            target.hwnd(),
             None,
             0,
             0,
