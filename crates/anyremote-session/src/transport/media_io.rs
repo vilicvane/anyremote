@@ -54,10 +54,10 @@ pub struct AudioSender {
 }
 
 impl AudioSender {
-    /// Eight in-flight packets carry 80 ms of typical 10 ms WASAPI periods
-    /// without waiting a round trip between packets. Every packet retains
-    /// its own absolute expiry and the video stream has separate credit.
-    pub const CAPACITY: usize = 8;
+    /// Twelve typical 10 ms WASAPI packets cover the longest 120 ms audio
+    /// deadline without coupling the capture cadence to transport ACKs.
+    /// Each packet keeps its original expiry and video has separate credit.
+    pub const CAPACITY: usize = 12;
 
     /// Start packets in capture order on the producer task. After the complete
     /// payload is queued, the returned future may await its ACK independently.
