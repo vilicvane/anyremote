@@ -47,7 +47,7 @@ Host 通过本机 `--allow-clipboard-exchange` 授权显式 Push／Pull。每次
 
 可借鉴 [QUIC 交换记录](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/quic-demo.md) 及 `research/src/clipboard_exchange.rs`、`data_transfer.rs`、`exchange_stream.rs`。旧实验是显式触发的文本／普通文件交换，不自动监视剪贴板；有内容校验、半块断线、取消后同流复用和临时目录清理证据。原生剪贴板对照使用隔离窗口站及 VM，没有读取用户主机剪贴板。旧实验中“拖入客户端”是文件传输入口，不证明向任意远端 APP 完成了原生拖放。
 
-客户端可先实现格式选择、传输列表、取消和错误展示；不要提前安装全局剪贴板监听，或把已授权一个 APP 解释为获准读取整个登录会话的剪贴板。
+Carbon 的操作面板和原生映射共用同一传输名额。在 UI2 的 Windows 资源管理器中，将普通文件拖到当前选中的映射后，客户端显示需确认的目标窗口和文件。在对话框点“发送”，VIEW2 从实际 CF_HDROP 读到一份文件，SHA-256 与 UI2 原件一致。再次拖入另一份文件并点“取消”，VIEW2 的剪贴板序号和上一文件的摘要均保持原值。两份原件均仍在 UI2。用例通过时客户端构建为 `a9f9dee`，证据为 `artifacts/desktop-mode-20261122/drag-transfer-proof.json`。文件在剪贴板中供用户粘贴。
 
 ## WebAuthn／Passkey
 
