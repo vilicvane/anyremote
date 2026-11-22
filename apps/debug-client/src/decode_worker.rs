@@ -257,6 +257,29 @@ mod tests {
     use std::sync::mpsc;
     use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
+    // The test holds the device context required for color conversion. Wait
+    // only for the MTA to claim the job, which happens before it uses D3D.
+    fn submit_in_flight(worker: &DecodeWorker, job: QueuedFrame) -> Result<Cancellation> {
+        worker.submit(job)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = worker.shared.state.lock().unwrap();
+            if state.job.is_none() {
+                match &state.result {
+                    Some(Err(error)) => {
+                        anyhow::bail!("decoder failed before retirement: {error:#}")
+                    }
+                    Some(Ok(_)) => anyhow::bail!("decoder finished while the D3D context was held"),
+                    None => {}
+                }
+                return Ok(state.cancellation.clone());
+            }
+            drop(state);
+            ensure!(Instant::now() < deadline, "decoder did not claim job");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn sta_submits_without_waiting_and_never_receives_the_retired_image() -> Result<()> {
         let device = Device::new(DevicePolicy::Warp)?;
@@ -309,15 +332,15 @@ mod tests {
             }
         }
         let _sta = Sta;
-        let (wake, completed) = mpsc::sync_channel(1);
-        let worker = DecodeWorker::new(
+        let (wake, completed) = mpsc::channel();
+        let mut worker = DecodeWorker::new(
             device.clone(),
             DecoderOptions {
                 backend: DecoderBackend::Software,
                 ..Default::default()
             },
             Arc::new(move || {
-                let _ = wake.try_send(());
+                let _ = wake.send(());
             }),
         )?;
         let job = |id| {
@@ -336,17 +359,18 @@ mod tests {
                 },
             }
         };
-        worker.submit(job(1))?;
-        assert!(worker.submit(job(2)).is_err());
-        worker.clear()?;
-        worker.submit(job(2))?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let decoded = loop {
-            if let Some(result) = worker.take()? {
-                break result?;
-            }
-            completed.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        };
+        device.with_context(|_| -> Result<()> {
+            let cancellation = submit_in_flight(&worker, job(1))?;
+            assert!(worker.submit(job(2)).is_err());
+            worker.clear()?;
+            assert!(cancellation.is_cancelled());
+            worker.submit(job(2))?;
+            assert!(worker.take()?.is_none());
+            assert!(!worker.available());
+            Ok(())
+        })?;
+        completed.recv_timeout(Duration::from_secs(10))?;
+        let decoded = worker.take()?.expect("decoder wake without a result")?;
         assert!(worker.available());
         assert_eq!(decoded.header.attachment, 2);
         assert!(Arc::ptr_eq(decoded.image.device(), &device));
@@ -354,6 +378,20 @@ mod tests {
         for (actual, expected) in pixels[..4].iter().zip([32, 64, 96, 255]) {
             assert!(actual.abs_diff(expected) <= 6);
         }
+        // Closing a Carbon mapping drops its worker. Join after releasing
+        // the test's D3D gate so the native decode can finish unwinding.
+        let retiring = worker.worker.take().unwrap();
+        device.with_context(|_| -> Result<()> {
+            let mut next_frame = job(2);
+            next_frame.frame.header.sequence += 1;
+            next_frame.frame.header.timestamp_100ns += next_frame.frame.header.duration_100ns;
+            let cancellation = submit_in_flight(&worker, next_frame)?;
+            drop(worker);
+            assert!(cancellation.is_cancelled());
+            Ok(())
+        })?;
+        retiring.join().expect("decoder thread panicked");
+        assert_eq!(completed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         Ok(())
     }
 }
