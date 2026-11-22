@@ -13,6 +13,7 @@ pub(super) struct ViewSlot {
     pub viewer: Viewer,
     pub attachment: Option<u64>,
     pub layout: Option<viewport_state::ConfirmedLayout>,
+    pub selection_press: Option<viewer::SelectionPress>,
     pub configured: bool,
     pub background_once: bool,
 }
@@ -78,6 +79,7 @@ impl Views {
             viewer,
             attachment: Some(attachment.id),
             layout: None,
+            selection_press: None,
             configured,
             background_once: false,
         })
@@ -220,6 +222,9 @@ impl Client {
 
     pub(super) fn native_for_view(&mut self, owner: u64, event: viewer::Event) -> Result<()> {
         if owner == self.view.viewer.id() {
+            if self.view.capture_selection_press(&event, false) {
+                return Ok(());
+            }
             if self.observer.is_some() && matches!(event, viewer::Event::Close) {
                 if let Some(id) = self.view.attachment {
                     self.views.close_requests.insert(id);
@@ -231,11 +236,16 @@ impl Client {
         let Some((&id, view)) = self
             .views
             .parked
-            .iter()
+            .iter_mut()
             .find(|(_, v)| v.viewer.id() == owner)
         else {
             return Ok(());
         };
+        let selecting =
+            self.views.focus_request == Some(id) || self.views.native_selection == Some(id);
+        if view.capture_selection_press(&event, selecting && self.core.remote_allowed()) {
+            return Ok(());
+        }
         match event {
             viewer::Event::Focus(true) if view.viewer.has_input_focus() => {
                 self.views.focus_request = Some(id)
@@ -248,8 +258,36 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn flush_selection_press(&mut self) -> Result<()> {
+        if !self.input_geometry_ready() {
+            return Ok(());
+        }
+        let Some(press) = self.view.selection_press.take() else {
+            return Ok(());
+        };
+        if self.view.viewer.has_input_focus()
+            && self.core.input.focused()
+            && let Some(frame) = self.view.video.header()
+            && self.core.accepts_view_frame(frame)
+            && let Some(events) = press.events(frame, Instant::now())
+        {
+            for event in events {
+                self.native_pointer(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn forget_selection_presses(&mut self) {
+        self.view.selection_press = None;
+        for view in self.views.parked.values_mut() {
+            view.selection_press = None;
+        }
+    }
+
     pub(super) fn flush_view_requests(&mut self) -> Result<()> {
         if !self.core.remote_allowed() {
+            self.forget_selection_presses();
             self.views.close_requests.clear();
             self.views.focus_request = None;
             self.views.native_selection = None;
@@ -259,6 +297,13 @@ impl Client {
             return Ok(());
         }
         self.views.native_selection = None;
+        // A rejected SelectView leaves this HWND parked. Its original click
+        // may never be delivered on a later independent selection.
+        for (&id, view) in &mut self.views.parked {
+            if self.views.focus_request != Some(id) {
+                view.selection_press = None;
+            }
+        }
         self.views
             .close_requests
             .retain(|id| self.core.retained.contains_key(id));
@@ -308,5 +353,29 @@ impl Client {
                 && view.frames.lock().expect("frame queue poisoned").len() != 0;
         }
         Ok(ready)
+    }
+}
+
+impl ViewSlot {
+    fn capture_selection_press(&mut self, event: &viewer::Event, selecting: bool) -> bool {
+        if let Some(press) = self.selection_press.as_mut() {
+            if self.viewer.has_input_focus()
+                && self
+                    .video
+                    .header()
+                    .is_some_and(|frame| press.observe(event, frame, Instant::now()))
+            {
+                return matches!(event, viewer::Event::Button(..) | viewer::Event::Move(_));
+            }
+            self.selection_press = None;
+        } else if selecting
+            && self.viewer.has_input_focus()
+            && let viewer::Event::Button(point, Button::Left, true) = event
+            && let Some(frame) = self.video.header()
+        {
+            self.selection_press = viewer::SelectionPress::start(*point, frame, Instant::now());
+            return self.selection_press.is_some();
+        }
+        false
     }
 }

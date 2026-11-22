@@ -23,6 +23,9 @@ use windows::{
 
 #[path = "viewer_popup.rs"]
 mod popup;
+#[path = "viewer_selection_press.rs"]
+mod selection_press;
+pub(crate) use selection_press::SelectionPress;
 #[path = "viewer_ui.rs"]
 mod ui;
 pub use ui::Action;

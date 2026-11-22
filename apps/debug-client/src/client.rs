@@ -274,7 +274,11 @@ impl Client {
             mapped: current,
         };
         if self.shown != current {
-            self.cancel_pointer_gesture();
+            // reconcile_views already released the departing HWND. A native
+            // press that selected the incoming HWND still owns its capture.
+            if self.view.selection_press.is_none() {
+                self.cancel_pointer_gesture();
+            }
             self.restoration = None;
             self.recovering_picture = false;
             self.ime_unavailable = false;
@@ -1209,6 +1213,7 @@ impl Client {
             Incoming::View { .. } | Incoming::Select { .. } | Incoming::DesktopAction { .. }
         ) {
             self.views.resume = Default::default();
+            self.forget_selection_presses();
         }
         match incoming {
             Incoming::Microphone {
@@ -1645,6 +1650,7 @@ impl Client {
     }
 
     fn cancel_pointer_gesture(&mut self) {
+        self.view.selection_press = None;
         self.hit_test = None;
         self.drag = Default::default();
         self.view.viewer.cancel_frame_gesture();
@@ -2020,6 +2026,7 @@ fn run_viewer(
             frames,
             attachment: None,
             layout: None,
+            selection_press: None,
             configured: false,
             background_once: false,
         },
@@ -2184,6 +2191,7 @@ impl ViewerPump {
             .tick(attachment, &client.view.viewer, presentation)?;
         client.apply_video(update)?;
         let parked_ready = client.tick_parked()?;
+        client.flush_selection_press()?;
         client.flush_pointer()?;
         client.sync_ime()?;
         client.refresh_status();
