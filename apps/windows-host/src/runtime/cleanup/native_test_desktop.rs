@@ -20,7 +20,9 @@ use windows::{
         },
         UI::{
             Accessibility::NotifyWinEvent,
-            WindowsAndMessaging::{EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW},
+            WindowsAndMessaging::{
+                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE, OBJID_WINDOW,
+            },
         },
     },
     core::PCWSTR,
@@ -171,19 +173,33 @@ pub(crate) fn isolated(exact: &str) -> bool {
 /// Observe the actual delivery of a separate, unchanged own-window marker.
 /// The fixture emits it on the same source thread as preceding location events.
 pub(crate) fn location_marker(tracker: &WindowTracker, marker: &TrackedWindow) {
-    let prior = marker.snapshot().unwrap().input_revision;
-    // SAFETY: notify only the fixture's hidden marker HWND. The same source
-    // thread and LOCATIONCHANGE hook preserve queued WinEvent order, so seeing
-    // this marker proves the preceding own resize notification was delivered.
-    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook
-    unsafe {
-        NotifyWinEvent(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            marker.hwnd(),
-            OBJID_WINDOW.0,
-            0,
-        )
+    event_marker(tracker, marker, Marker::Location);
+}
+
+/// Order the STATECHANGE hook after same-thread operations such as EnableWindow.
+pub(crate) fn state_change_marker(tracker: &WindowTracker, marker: &TrackedWindow) {
+    event_marker(tracker, marker, Marker::State);
+}
+
+#[derive(Debug)]
+enum Marker {
+    Location,
+    State,
+}
+
+fn event_marker(tracker: &WindowTracker, marker: &TrackedWindow, kind: Marker) {
+    let event = match kind {
+        Marker::Location => EVENT_OBJECT_LOCATIONCHANGE,
+        Marker::State => EVENT_OBJECT_STATECHANGE,
     };
+    let prior = marker.snapshot().unwrap().input_revision;
+    // SAFETY: notify only the fixture's unchanged hidden marker HWND. watch.rs
+    // installs one hook per event type, so the marker uses the same source
+    // thread AND event type as the preceding native operation. A successful
+    // source snapshot alone is insufficient: polled fields can also advance
+    // its input revision before the asynchronous hook notification arrives.
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook
+    unsafe { NotifyWinEvent(event, marker.hwnd(), OBJID_WINDOW.0, 0) };
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let observed = tracker.revision();
@@ -193,7 +209,7 @@ pub(crate) fn location_marker(tracker: &WindowTracker, marker: &TrackedWindow) {
             Err(error) => panic!("marker identity lost: {error:?}"),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "own WinEvent marker was not observed");
+        assert!(!remaining.is_zero(), "own {kind:?} marker was not observed");
         tracker.wait_for_change(observed, Some(remaining)).unwrap();
     }
 }

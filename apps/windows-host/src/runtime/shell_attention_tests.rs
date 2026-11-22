@@ -466,24 +466,35 @@ mod actor {
         ) {
             return;
         }
-        let _desktop = native_test_desktop::TestDesktop::new();
+        native_test_desktop::run(redraw_actor);
+    }
+
+    fn redraw_actor() {
         let _apartment = native::Apartment::new().unwrap();
         let _dpi = native::PhysicalPixels::new().unwrap();
         let first = Window::new();
         let second = Window::new();
+        let marker = Window::new();
+        // Create all native UI before the tracker so setup CREATE events cannot
+        // be mistaken for a later marker or cross a root snapshot.
+        let observer = Observer::new().unwrap();
         let (mut runtime, peer, mut received, _) = broker_runtime(false, false);
         runtime.input_broker.take();
         drop(peer);
         runtime.state = SessionState::new(1).unwrap();
         assert_eq!(runtime.state.connect("existing fixture".into()).unwrap(), 1);
-        runtime.attention = Some(Observer::new().unwrap());
+        runtime.attention = Some(observer);
+        let marker_target = runtime.tracker.track(marker.0).unwrap();
         let mut ids = Vec::new();
         for window in [&first, &second] {
             let target = runtime.tracker.track(window.0).unwrap();
             ids.push(target.id().value());
             runtime.catalog.authorize(target, false).unwrap();
         }
-        runtime.refresh_attention();
+        runtime.observed = 0;
+        runtime.require_observed().unwrap();
+        assert!(ids.iter().all(|id| runtime.announced.contains_key(id)));
+        drain(&mut received);
         let (connection2, mut received2) = connect(&mut runtime);
         let (_, mut unlisted) = connect(&mut runtime);
         list(&mut runtime, 1, &mut received);
@@ -511,6 +522,7 @@ mod actor {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(first.0, false);
         }
+        native_test_desktop::state_change_marker(&runtime.tracker, &marker_target);
         let current = target.snapshot().unwrap();
         assert!(!current.enabled);
         assert!(current.input_revision > previous_revision);
