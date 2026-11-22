@@ -49,6 +49,7 @@ thread_local! {
 enum Decision {
     Pass,
     Suppress,
+    Capture,
     Activate,
 }
 
@@ -71,7 +72,7 @@ impl KeyState {
             let captured = self.captured;
             *self = Self::new(false);
             return if captured {
-                Decision::Suppress
+                Decision::Activate
             } else {
                 Decision::Pass
             };
@@ -86,7 +87,7 @@ impl KeyState {
         self.down = true;
         self.captured = plain_win;
         if plain_win {
-            Decision::Activate
+            Decision::Capture
         } else {
             Decision::Pass
         }
@@ -327,19 +328,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
             KEY.set(state);
             match decision {
                 Decision::Suppress => return LRESULT(1),
-                Decision::Activate => {
+                Decision::Capture => {
                     // Never hold a TLS borrow across SendInput: Windows may
                     // reenter this hook for the two tagged mask events.
-                    let masked = mask_start_menu();
-                    // SAFETY: the ID belongs to this hook's live message thread.
-                    let posted = masked
-                        && (POSTED.get()
-                            || unsafe {
-                                PostThreadMessageW(THREAD_ID.get(), ACTIVATE, WPARAM(0), LPARAM(0))
-                                    .is_ok()
-                            });
-                    if posted {
-                        POSTED.set(true);
+                    if mask_start_menu() {
                         return LRESULT(1);
                     }
                     // If injection is denied (e.g. an elevated foreground),
@@ -348,6 +340,21 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                         captured: false,
                         ..KEY.get()
                     });
+                }
+                Decision::Activate => {
+                    // Switching foreground on R-down can make its paired UP
+                    // invisible to this hook. The pair is now consumed and
+                    // state is clear, even when Win was released before R.
+                    if !POSTED.get() {
+                        // SAFETY: the ID belongs to this hook's live message thread.
+                        match unsafe {
+                            PostThreadMessageW(THREAD_ID.get(), ACTIVATE, WPARAM(0), LPARAM(0))
+                        } {
+                            Ok(()) => POSTED.set(true),
+                            Err(error) => diagnostic!("Cannot queue launcher shortcut: {error}"),
+                        }
+                    }
+                    return LRESULT(1);
                 }
                 Decision::Pass => {}
             }
