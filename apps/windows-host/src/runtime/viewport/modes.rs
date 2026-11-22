@@ -461,7 +461,13 @@ impl Source {
             if !matches!(self.modes.cleanup, Cleanup::Finished(_)) {
                 let current = mode_native::inspect(&self.target)?;
                 self.check_mode_original_route(authority)?;
-                if original_matches(self.modes.original, current) {
+                if !current.matches_display_restoration(&self.modes.managed) {
+                    // Display restoration may await native observation. Hidden
+                    // rcNormal/WPF changes during that wait need not advance
+                    // tracker geometry revisions, so never rebase them here.
+                    self.modes.external = true;
+                    self.modes.cleanup = Cleanup::Finished(RestoreStatus::PreservedExternal);
+                } else if original_matches(self.modes.original, current) {
                     self.modes.cleanup = Cleanup::Finished(RestoreStatus::Restored);
                 } else {
                     self.modes.managed = current;
@@ -502,3 +508,7 @@ fn original_matches(original: mode_native::Observation, actual: mode_native::Obs
                 && original.window == actual.window
                 && original.client == actual.client))
 }
+
+#[cfg(test)]
+#[path = "modes_ownership_tests.rs"]
+mod ownership_tests;

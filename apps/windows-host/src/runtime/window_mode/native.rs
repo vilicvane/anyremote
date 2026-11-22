@@ -119,6 +119,51 @@ impl Observation {
         first == *other
     }
 
+    /// Recheck native restore intent after the separate viewport geometry gate.
+    /// A display rollback may change ordinary physical geometry, but does not
+    /// authorize adopting new hidden restore bounds, flags or min/max positions.
+    pub(crate) fn matches_display_restoration(&self, managed: &Self) -> bool {
+        if self.same_placement(managed) {
+            return true;
+        }
+        if self.identity != managed.identity
+            || self.mode != managed.mode
+            || self.device != managed.device
+            || self.visible != managed.visible
+            || self.enabled != managed.enabled
+            || self.dpi == managed.dpi
+            || self.dpi != self.monitor_dpi
+            || managed.dpi != managed.monitor_dpi
+        {
+            return false;
+        }
+        let mut expected = managed.placement;
+        if self.mode == WindowMode::Normal {
+            // For a normal window rcNormal is its observed outer rectangle in
+            // workspace coordinates (screen coordinates for tool windows).
+            // Only allow a change that follows the same observed rectangle,
+            // with every coordinate-space offset unchanged. An unknown work
+            // area conversion is preserved rather than guessed.
+            let offsets = |value: &Self| {
+                let normal = value.placement.normal;
+                let outer = value.window;
+                [
+                    i64::from(normal.left) - i64::from(outer.left),
+                    i64::from(normal.top) - i64::from(outer.top),
+                    i64::from(normal.right) - i64::from(outer.right),
+                    i64::from(normal.bottom) - i64::from(outer.bottom),
+                ]
+            };
+            if offsets(self) != offsets(managed) {
+                return false;
+            }
+            expected.normal = self.placement.normal;
+        }
+        // While minimized/maximized, rcNormal is hidden and cannot be inferred
+        // from the visible rectangle. Require it to remain exactly managed.
+        self.placement == expected
+    }
+
     pub(crate) fn matches_snapshot(&self, snapshot: &WindowSnapshot) -> bool {
         self.identity == identity(snapshot)
             && self.revisions == revisions(snapshot)
@@ -332,3 +377,7 @@ impl Action {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "native/ownership_tests.rs"]
+mod ownership_tests;
