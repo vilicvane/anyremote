@@ -76,6 +76,7 @@ fn explicit_stdio_focus_recovers_once_after_cleanup_and_fresh_presented_mapping(
     let old = header(4, 3);
     core.server(
         ServerEvent::Mapping {
+            root_drag: None,
             attachment: 10,
             mapping_id: 4,
             size: old.size,

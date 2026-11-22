@@ -258,6 +258,7 @@ impl WindowStream {
             self.mappings.pop_front();
         }
         let mapping = ServerEvent::Mapping {
+            root_drag: None,
             attachment: self.identity.id,
             mapping_id,
             mapping: frame.header.mapping.clone(),
@@ -301,6 +302,38 @@ impl WindowStream {
                 [snapshot.client.left, snapshot.client.top],
             )?,
         ))
+    }
+
+    /// A continuing press is bound to a single independent root. Its motion
+    /// is anchored at DOWN and revalidated by the input controller directly
+    /// against the live window. Popup or layout transitions end this route.
+    pub fn drag_scene(
+        &self,
+        mapping_id: u64,
+        now: &WindowSnapshot,
+        in_native_loop: bool,
+    ) -> Result<bool> {
+        let visible = self.visible();
+        let Some(m) = self.mappings.iter().find(|m| m.id == mapping_id) else {
+            return Ok(false);
+        };
+        let [old] = m.snapshots.as_slice() else {
+            return Ok(false);
+        };
+        Ok(visible.len() == 1
+            && visible[0].target.id() == self.root.id()
+            && old.id == self.root.id()
+            && now.id == old.id
+            && old.layout_revision == now.layout_revision
+            && old.foreground
+            && old.enabled
+            && old.visible
+            && !old.minimized
+            && (same_input(old, now)
+                || (in_native_loop
+                    && old.position_revision != now.position_revision
+                    && old.window != now.window))
+            && same_input(now, &self.root.snapshot()?))
     }
 }
 

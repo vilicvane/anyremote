@@ -238,6 +238,23 @@ impl InputRequest {
     /// Bounds raw input without replacing the receiver's epoch/ownership checks.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.attachment != 0, "attachment must be nonzero");
+        if let Some(hit) = self.observe_root_drag {
+            anyhow::ensure!(
+                hit < self.id
+                    && matches!(
+                        self.command,
+                        InputCommand::BeginClick {
+                            button: super::Button::Left,
+                            ..
+                        } | InputCommand::Button {
+                            button: super::Button::Left,
+                            down: true,
+                            ..
+                        } | InputCommand::PointerMove { .. }
+                    ),
+                "observed drag requires the matching earlier hit and pointer motion or left DOWN"
+            );
+        }
         match &self.command {
             InputCommand::Text { epoch, command } => {
                 anyhow::ensure!(*epoch != 0, "text requires a nonzero input epoch");
@@ -425,8 +442,16 @@ impl ServerEvent {
                 mapping_id,
                 window_id,
                 point,
+                supports_root_drag,
+                hit,
                 ..
-            } => validate_hit_test(*attachment, *mapping_id, *window_id, *point)?,
+            } => {
+                validate_hit_test(*attachment, *mapping_id, *window_id, *point)?;
+                anyhow::ensure!(
+                    !*supports_root_drag || *hit == super::WindowHit::Client,
+                    "drag observation requires a client-area hit"
+                );
+            }
             Self::Launchers { launchers, .. } => {
                 anyhow::ensure!(launchers.len() <= 64, "launcher count exceeds limit");
                 for (index, launcher) in launchers.iter().enumerate() {
@@ -577,6 +602,7 @@ impl ServerEvent {
                 mapping_id,
                 mapping,
                 size,
+                root_drag,
             } => {
                 anyhow::ensure!(
                     *attachment != 0
@@ -585,6 +611,9 @@ impl ServerEvent {
                     "invalid mapping identity or extent"
                 );
                 mapping.validate(*size)?;
+                if root_drag.is_some() {
+                    anyhow::ensure!(mapping.window().is_some_and(|(root,_,surfaces)|matches!(surfaces,[s] if s.window_id==root && s.enabled && s.foreground)), "observed drag requires a single active root");
+                }
             }
             Self::Activation {
                 attachment,

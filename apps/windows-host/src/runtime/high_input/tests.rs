@@ -4,6 +4,7 @@ fn route(id: u64, attachment: u64) -> Request {
     Request {
         connection: 17,
         request: InputRequest {
+            observe_root_drag: None,
             id: RequestId::new(id).unwrap(),
             attachment,
             command: InputCommand::Button {

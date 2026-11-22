@@ -296,6 +296,7 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
         runtime.message(Message::Input {
             connection,
             request: InputRequest {
+                observe_root_drag: None,
                 id: RequestId::new(902).unwrap(),
                 attachment,
                 command: InputCommand::Keyboard {

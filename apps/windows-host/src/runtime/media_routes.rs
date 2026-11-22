@@ -323,7 +323,8 @@ impl Runtime {
                 }
             })();
             match result {
-                Ok(Some((connection, mapping, frame))) => {
+                Ok(Some((connection, mut mapping, frame))) => {
+                    self.mark_root_drag(connection, &mut mapping);
                     if self
                         .active
                         .as_ref()

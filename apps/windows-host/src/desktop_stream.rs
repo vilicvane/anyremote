@@ -142,6 +142,7 @@ impl DesktopStream {
             self.mappings.pop_front();
         }
         Ok(Some(ServerEvent::Mapping {
+            root_drag: None,
             attachment: self.identity.id,
             mapping_id,
             mapping,

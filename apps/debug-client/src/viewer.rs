@@ -147,6 +147,7 @@ pub(crate) struct SurfacePoint {
     point: Option<[i32; 2]>,
     signed: Option<[i32; 2]>,
     pub press: u64,
+    pub screen: Option<[i32; 2]>,
 }
 
 impl SurfacePoint {
@@ -159,7 +160,17 @@ impl SurfacePoint {
                 .point(local, size)
                 .or_else(|| popup::image_point(local, p.crop, size))
         });
+        let mut screen = POINT {
+            x: local[0],
+            y: local[1],
+        };
+        // SAFETY: resolve the physical screen position at dispatch, before a
+        // later remote frame can reposition the receiving native window.
+        let screen = unsafe { ClientToScreen(hwnd, &mut screen) }
+            .as_bool()
+            .then_some([screen.x, screen.y]);
         Self {
+            screen,
             press: current().left_press.get().map_or(0, |(press, _)| press),
             route: picture.map(|p| (p.attachment, p.mapping)),
             point,
@@ -693,6 +704,10 @@ fn outer_for_client(hwnd: HWND, work: RECT, dpi: u32, extent: [u32; 2]) -> Resul
         fitted[1] as i32 + frame.bottom - frame.top,
     ])
 }
+
+#[path = "source_drag.rs"]
+mod source_drag;
+pub(crate) use source_drag::SourceDrag;
 
 pub struct Viewer {
     hwnd: HWND,

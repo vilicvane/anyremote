@@ -4,6 +4,8 @@ use super::*;
 use anyremote_session::WindowHit;
 use std::{sync::mpsc as channel, thread};
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+#[path = "source_drag.rs"]
+mod source_drag;
 
 #[derive(Clone, Copy)]
 struct Query {
@@ -22,9 +24,10 @@ struct Work {
 
 pub(super) struct Worker {
     sender: Option<channel::SyncSender<Work>>,
-    results: channel::Receiver<Result<WindowHit>>,
+    results: channel::Receiver<Result<(WindowHit, bool)>>,
     thread: Option<thread::JoinHandle<()>>,
     pending: Option<Query>,
+    drag: source_drag::State,
 }
 
 impl Worker {
@@ -47,6 +50,7 @@ impl Worker {
             results,
             thread: Some(thread),
             pending: None,
+            drag: Default::default(),
         })
     }
 }
@@ -145,15 +149,26 @@ impl Runtime {
         }
         // The owner, family/occlusion or mapping may have changed while the
         // other GUI thread was answering. Validate the original binding again.
-        let event = match result.and_then(|hit| self.hit_target(query).map(|_| hit)) {
-            Ok(hit) => ServerEvent::WindowHitTest {
-                request_id: query.request,
-                attachment: query.attachment,
-                mapping_id: query.mapping,
-                window_id: query.window,
-                point: query.point,
-                hit,
-            },
+        self.hit_tests.drag.offered = None;
+        let event = match result.and_then(|hit| self.hit_target(query).map(|work| (hit, work))) {
+            Ok(((hit, direct_client), work)) => {
+                if direct_client
+                    && let Ok(before) = work.target.snapshot()
+                    && before.foreground
+                    && !before.maximized
+                {
+                    self.hit_tests.drag.offered = Some((query, before, work.screen));
+                }
+                ServerEvent::WindowHitTest {
+                    supports_root_drag: self.hit_tests.drag.offered.is_some(),
+                    request_id: query.request,
+                    attachment: query.attachment,
+                    mapping_id: query.mapping,
+                    window_id: query.window,
+                    point: query.point,
+                    hit,
+                }
+            }
             Err(error) => ServerEvent::Error {
                 request_id: query.request,
                 attachment: Some(query.attachment),
@@ -164,11 +179,11 @@ impl Runtime {
     }
 }
 
-fn native_hit(work: &Work) -> Result<WindowHit> {
+fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
     let _dpi = native::PhysicalPixels::new()?;
     let [x, y] = work.screen;
     let (Ok(packed_x), Ok(packed_y)) = (i16::try_from(x), i16::try_from(y)) else {
-        return Ok(WindowHit::Other);
+        return Ok((WindowHit::Other, false));
     };
     let packed = u32::from(packed_x as u16) | (u32::from(packed_y as u16) << 16);
     let root = work.target.hwnd();
@@ -178,13 +193,16 @@ fn native_hit(work: &Work) -> Result<WindowHit> {
     let actual = unsafe { WindowFromPoint(POINT { x, y }) };
     if actual != root {
         // SAFETY: IsChild checks current OS-managed HWND relationships only.
-        return Ok(if unsafe { IsChild(root, actual).as_bool() } {
-            WindowHit::Client
-        } else {
-            // The regular click path can still activate an obscured window.
-            // Only its own authority and foreground checks can admit input.
-            WindowHit::Other
-        });
+        return Ok((
+            if unsafe { IsChild(root, actual).as_bool() } {
+                WindowHit::Client
+            } else {
+                // The regular click path can still activate an obscured window.
+                // Only its own authority and foreground checks can admit input.
+                WindowHit::Other
+            },
+            false,
+        ));
     }
     let mut hit = 0usize;
     // SAFETY: a lifetime-validated HWND receives only packed value coordinates.
@@ -205,19 +223,22 @@ fn native_hit(work: &Work) -> Result<WindowHit> {
     // SAFETY: recheck the same physical point after the message returns. An
     // unresponsive or newly covered window cannot authorize local frame moves.
     if sent.0 == 0 || unsafe { WindowFromPoint(POINT { x, y }) } != root {
-        return Ok(WindowHit::Other);
+        return Ok((WindowHit::Other, false));
     }
-    Ok(match hit as u32 {
-        HTCLIENT => WindowHit::Client,
-        HTCAPTION => WindowHit::Caption,
-        HTLEFT => WindowHit::Left,
-        HTRIGHT => WindowHit::Right,
-        HTTOP => WindowHit::Top,
-        HTBOTTOM => WindowHit::Bottom,
-        HTTOPLEFT => WindowHit::TopLeft,
-        HTTOPRIGHT => WindowHit::TopRight,
-        HTBOTTOMLEFT => WindowHit::BottomLeft,
-        HTBOTTOMRIGHT => WindowHit::BottomRight,
-        _ => WindowHit::Other,
-    })
+    Ok((
+        match hit as u32 {
+            HTCLIENT => WindowHit::Client,
+            HTCAPTION => WindowHit::Caption,
+            HTLEFT => WindowHit::Left,
+            HTRIGHT => WindowHit::Right,
+            HTTOP => WindowHit::Top,
+            HTBOTTOM => WindowHit::Bottom,
+            HTTOPLEFT => WindowHit::TopLeft,
+            HTTOPRIGHT => WindowHit::TopRight,
+            HTBOTTOMLEFT => WindowHit::BottomLeft,
+            HTBOTTOMRIGHT => WindowHit::BottomRight,
+            _ => WindowHit::Other,
+        },
+        hit as u32 == HTCLIENT,
+    ))
 }

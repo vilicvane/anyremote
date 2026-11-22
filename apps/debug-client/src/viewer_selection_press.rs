@@ -154,6 +154,7 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(420);
         let point = |press, x| SurfacePoint {
+            screen: None,
             route: Some((painted.attachment, painted.mapping_id)),
             point: Some([x, 25]),
             signed: Some([x, 25]),
@@ -211,6 +212,7 @@ mod tests {
         let first = header(7, 11);
         let later = header(9, 12);
         let point = |mapping, x| SurfacePoint {
+            screen: None,
             route: Some((first.attachment, mapping)),
             point: Some([x, 25]),
             signed: Some([x, 25]),

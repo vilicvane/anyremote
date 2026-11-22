@@ -387,6 +387,11 @@ pub enum Command {
 pub struct InputRequest {
     pub id: RequestId,
     pub attachment: u64,
+    /// Opt in on left DOWN using a direct WindowHitTest offer. Following tagged
+    /// PointerMove coordinates are in that press's original image space. Input
+    /// remains with the source until the ordinary button UP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe_root_drag: Option<RequestId>,
     pub command: InputCommand,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -825,6 +830,9 @@ pub enum ServerEvent {
         window_id: u64,
         point: [i32; 2],
         hit: WindowHit,
+        /// Present only for an eligible, directly observed HTCLIENT root hit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_root_drag: bool,
     },
     KeyframeRequested {
         request_id: RequestId,
@@ -885,6 +893,10 @@ pub enum ServerEvent {
         mapping_id: u64,
         mapping: crate::media::ViewMapping,
         size: [u32; 2],
+        /// Identifies the opted-in hit test while its original left press and
+        /// the exact root's native move loop still own this translation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_drag: Option<RequestId>,
     },
     Lease {
         lease: LeaseState,

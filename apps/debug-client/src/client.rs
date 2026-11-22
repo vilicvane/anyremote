@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_input::{Button, RawKey};
-use anyremote_session::{Command as Control, ServerEvent, media::VideoHeader};
+use anyremote_session::{Command as Control, InputCommand, ServerEvent, media::VideoHeader};
 use anyremote_windows_graphics::{Device, DevicePolicy};
 use anyremote_windows_video::{DecoderBackend, DecoderOptions};
 use serde_json::{Value, json};
@@ -137,6 +137,7 @@ struct Client {
     desktop_picture: Option<(u64, u64)>,
     reported_attachment: Option<u64>,
     hit_test: Option<HitTest>,
+    source_drag: Option<crate::viewer::SourceDrag>,
     viewport: ViewportState,
     restoration: Option<viewport_state::Restoration>,
     drag: crate::drag::Drag,
@@ -627,6 +628,7 @@ impl Client {
         }
         if update.presented {
             self.view.viewer.surface_presented();
+            self.follow_source_drag();
             self.resume_viewport()?;
             if self.observer.is_some()
                 && let Some(header) = self.view.video.header()
@@ -1385,6 +1387,17 @@ impl Client {
                     self.restore_reply(&event);
                     self.window_mode_reply(&event)?;
                     self.hit_reply(&event)?;
+                    if let Some(drag) = &mut self.source_drag {
+                        drag.observe(&event);
+                        let ack = drag.acknowledged(&event);
+                        if ack == Some(false) {
+                            self.source_drag = None;
+                        }
+                        self.follow_source_drag();
+                        if ack == Some(true) {
+                            self.flush_drag_motion(false)?;
+                        }
+                    }
                     if self.ime.rejected_write(&event) {
                         self.ime_unavailable = true;
                         self.refresh_mapping_title()?;
@@ -1559,10 +1572,17 @@ impl Client {
         self.apply_effects()
     }
     fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
-        if !self.input_geometry_ready() {
-            return Ok(());
-        }
-        if !self.core.remote_allowed() || !self.core.input.focused() || self.core.switching.busy() {
+        if !self.input_geometry_ready()
+            || !self.core.remote_allowed()
+            || !self.core.input.focused()
+            || self.core.switching.busy()
+        {
+            if let viewer::Event::Button(_, button, false) = event
+                && self.core.input.owns_button(button)
+            {
+                self.cancel_pointer_gesture();
+                self.core.release(Instant::now())?;
+            }
             return Ok(());
         }
         let Some(header) = self.view.video.header() else {
@@ -1578,6 +1598,28 @@ impl Client {
             .in_frame(header)
             .filter(|p| in_view(*p, header.size, &header.mapping));
         let signed = local.signed_in_frame(header);
+        let tracked_up = matches!(event, viewer::Event::Button(_, Button::Left, false))
+            && self.source_drag.is_some();
+        if matches!(event, viewer::Event::Move(_)) || tracked_up {
+            if let Some(drag) = &mut self.source_drag
+                && let Some((_, point)) = drag.original_point(local.press, local.screen)
+                && self.core.input.owns_button(Button::Left)
+            {
+                drag.queue(point);
+                self.flush_drag_motion(tracked_up)?;
+                if !tracked_up {
+                    return Ok(());
+                }
+            }
+        } else {
+            self.source_drag = None;
+        }
+        if tracked_up {
+            self.source_drag = None;
+        }
+        let Some(header) = self.view.video.header() else {
+            return Ok(());
+        };
         let mut final_move = None;
         let pointer = match event {
             viewer::Event::Move(_) => {
@@ -1600,7 +1642,7 @@ impl Client {
                 }
             }
             viewer::Event::Button(_, button, false) => {
-                if self.drag.owns(button) {
+                if self.drag.owns(button) && !tracked_up {
                     final_move = signed.and_then(|p| self.drag.motion(header, p));
                 }
                 let Some(point) = self.drag.up(button).or(visible) else {
@@ -1631,7 +1673,50 @@ impl Client {
         self.physical_input(PhysicalInput::Pointer(pointer, local.press))
     }
 
+    fn follow_source_drag(&mut self) {
+        if let Some(drag) = &mut self.source_drag
+            && (!self.core.remote_allowed()
+                || self.core.switching.busy()
+                || !self.core.input.focused()
+                || !self.core.input.synchronized()
+                || self.core.input.epoch() != drag.epoch
+                || self.core.input.arming()
+                || !self.core.foreground()
+                || self
+                    .view
+                    .video
+                    .header()
+                    .is_none_or(|h| !self.view.viewer.follow_drag(drag, h)))
+        {
+            self.source_drag = None;
+        }
+    }
+
+    fn flush_drag_motion(&mut self, terminal: bool) -> Result<()> {
+        let Some(drag) = &mut self.source_drag else {
+            return Ok(());
+        };
+        let Some(header) = self.view.video.header() else {
+            return Ok(());
+        };
+        if let Some((hit, point)) = drag.next(terminal) {
+            let command = InputCommand::PointerMove {
+                epoch: drag.epoch,
+                mapping_id: header.mapping_id,
+                point,
+            };
+            let id = self
+                .core
+                .send_bound_input(vec![0], command, Some(hit), Instant::now())?;
+            drag.sent(id);
+        }
+        Ok(())
+    }
+
     fn physical_input(&mut self, input: PhysicalInput) -> Result<()> {
+        if matches!(input, PhysicalInput::Key(_)) {
+            self.source_drag = None;
+        }
         if let Some(test) = self.hit_test.as_mut() {
             if !test.push(input) {
                 self.cancel_pointer_gesture();
@@ -1683,6 +1768,7 @@ impl Client {
     }
 
     fn cancel_pointer_gesture(&mut self) {
+        self.source_drag = None;
         self.view.selection_press = None;
         self.hit_test = None;
         self.drag = Default::default();
@@ -1739,6 +1825,42 @@ impl Client {
             self.core.release(Instant::now())?;
             return Ok(());
         };
+        if !test.chord
+            && !test.released
+            && let ServerEvent::WindowHitTest {
+                supports_root_drag: true,
+                hit: anyremote_session::WindowHit::Client,
+                mapping_id,
+                ..
+            } = event
+            && self.core.input.synchronized()
+            && !self.core.input.arming()
+            && self.core.foreground()
+            && self.input_geometry_ready()
+            && let Some(request) = anyremote_session::RequestId::new(test.request)
+            && let Some(tracking) = self.view.viewer.observe_drag(
+                request,
+                test.press,
+                self.core.input.epoch(),
+                test.point,
+                &header,
+            )
+        {
+            let pointer = Pointer::Button {
+                point: test.point,
+                button: Button::Left,
+                down: true,
+            };
+            if let Some(command) = self.core.input.pointer(*mapping_id, pointer) {
+                self.core
+                    .send_bound_input(vec![0], command, Some(request), Instant::now())?;
+                self.source_drag = Some(tracking);
+                for input in test.following {
+                    self.physical_input(input)?;
+                }
+                return Ok(());
+            }
+        }
         if test.chord || !self.view.viewer.handles_hit(hit) {
             return self.finish_hit(test, &header, true);
         }
@@ -2078,6 +2200,7 @@ fn run_viewer(
         desktop_picture: None,
         reported_attachment: None,
         hit_test: None,
+        source_drag: None,
         viewport: ViewportState::default(),
         restoration: None,
         drag: Default::default(),

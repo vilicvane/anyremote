@@ -11,6 +11,7 @@ fn frame(attachment: u64) -> (ServerEvent, VideoFrame) {
     };
     (
         ServerEvent::Mapping {
+            root_drag: None,
             attachment,
             mapping_id: 1,
             mapping: mapping.clone(),

@@ -1272,6 +1272,12 @@ impl Runtime {
             } else {
                 self.state.require_control(connection, request.attachment)?;
             }
+            if request.observe_root_drag.is_some()
+                && matches!(request.command, InputCommand::PointerMove { .. })
+            {
+                self.anchored_drag_motion(connection, request)?;
+                return Ok(None);
+            }
             let active = self.active.as_mut().expect("attachment checked");
             match &request.command {
                 InputCommand::Keyboard { sequence, events } => {
@@ -1321,6 +1327,7 @@ impl Runtime {
                 InputCommand::Release | InputCommand::Text { .. } => unreachable!(),
             }
         })();
+        self.record_drag_input(connection, request, result.is_ok());
         let user_activity = match &request.command {
             InputCommand::Keyboard { events, .. } => events
                 .iter()

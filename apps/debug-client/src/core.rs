@@ -380,6 +380,16 @@ impl ClientCore {
         Ok(wire.get())
     }
     pub fn send_input(&mut self, ids: Vec<u64>, command: InputCommand, now: Instant) -> Result<()> {
+        self.send_bound_input(ids, command, None, now).map(|_| ())
+    }
+
+    pub fn send_bound_input(
+        &mut self,
+        ids: Vec<u64>,
+        command: InputCommand,
+        observe_root_drag: Option<RequestId>,
+        now: Instant,
+    ) -> Result<RequestId> {
         if !matches!(
             command,
             InputCommand::Release
@@ -407,11 +417,12 @@ impl ClientCore {
             json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command.diagnostic()}),
         );
         self.effects.push(Effect::Input(InputRequest {
+            observe_root_drag,
             id: wire,
             attachment,
             command,
         }));
-        Ok(())
+        Ok(wire)
     }
     /// Explicit debug text requests have their own terminal replies. They do
     /// not create keyboard transitions, infer composition IDs, or replay text.

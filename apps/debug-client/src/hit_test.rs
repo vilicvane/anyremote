@@ -99,6 +99,7 @@ impl HitTest {
                 window_id,
                 point,
                 hit,
+                ..
             } if request_id.get() == self.request
                 && *attachment == self.frame.attachment
                 && *mapping_id == self.frame.mapping_id
@@ -181,6 +182,7 @@ mod tests {
     }
     fn reply() -> ServerEvent {
         ServerEvent::WindowHitTest {
+            supports_root_drag: false,
             request_id: RequestId::new(5).unwrap(),
             attachment: 10,
             mapping_id: 8,
