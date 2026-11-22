@@ -1,5 +1,6 @@
-//! Optional Shell attention hints; not a historical flash-state getter. Only
-//! actor-registered independent roots can leave this desktop's hidden observer.
+//! Optional Shell hints for attention and icon invalidation, not getters of
+//! Shell state or proof of changed pixels. Only actor-registered independent
+//! roots can leave this desktop's hidden observer.
 use super::*;
 use std::{
     cell::RefCell,
@@ -15,14 +16,16 @@ use windows::{
     core::w,
 };
 
-const FLASH: usize = 0x8006; // HSHELL_FLASH (not HSHELL_REDRAW = 6).
+const FLASH: usize = 0x8006; // HSHELL_FLASH, distinct from HSHELL_REDRAW.
+const REDRAW: usize = 6; // Invalidate the icon; the existing asset path rereads it.
 const MAX_ROOTS: usize = 4096;
 const MAX_CONNECTIONS: usize = 32;
 
 struct Entry {
     id: u64,
     revision: u64,
-    hinted: Option<u64>,
+    flash: Option<u64>,
+    redraw: Option<u64>,
 }
 #[derive(Default)]
 struct Model {
@@ -43,17 +46,25 @@ impl Model {
         let mut next = HashMap::new();
         for (hwnd, id, revision) in roots {
             ensure!(hwnd != 0 && id != 0, "invalid Shell attention identity");
-            let hinted = old
+            let previous = old
                 .remove(&hwnd)
-                .filter(|p| self.epoch == epoch && p.id == id && p.revision == revision)
-                .and_then(|p| p.hinted);
+                .filter(|p| self.epoch == epoch && p.id == id);
+            // Flash belongs to an input snapshot. An icon reread belongs to
+            // the root's lifetime: a title/icon change may itself advance its
+            // input revision before the Shell hint is drained.
+            let flash = previous
+                .as_ref()
+                .filter(|p| p.revision == revision)
+                .and_then(|p| p.flash);
+            let redraw = previous.and_then(|p| p.redraw);
             ensure!(
                 next.insert(
                     hwnd,
                     Entry {
                         id,
                         revision,
-                        hinted
+                        flash,
+                        redraw
                     }
                 )
                 .is_none(),
@@ -65,15 +76,20 @@ impl Model {
         Ok(())
     }
     fn receive(&mut self, kind: usize, hwnd: usize) {
-        if kind != FLASH || !self.roots.contains_key(&hwnd) {
+        let Some(entry) = self.roots.get_mut(&hwnd) else {
             return;
-        }
+        };
+        let field = match kind {
+            FLASH => &mut entry.flash,
+            REDRAW => &mut entry.redraw,
+            _ => return,
+        };
         let Some(sequence) = self.sequence.checked_add(1) else {
             self.roots.clear();
             return;
         };
         self.sequence = sequence;
-        self.roots.get_mut(&hwnd).unwrap().hinted = Some(sequence);
+        *field = Some(sequence);
     }
     fn delivered(&mut self, connection: u64, event: &ServerEvent) {
         if !self.known.contains_key(&connection) && self.known.len() >= MAX_CONNECTIONS {
@@ -114,17 +130,21 @@ impl Model {
     fn drain(&mut self) -> Vec<Hint> {
         let mut hints = Vec::new();
         for root in self.roots.values_mut() {
-            let Some(sequence) = root.hinted.take() else {
-                continue;
-            };
-            for (&connection, known) in &self.known {
-                if known.get(&root.id).is_some_and(|seen| *seen < sequence) {
-                    hints.push(Hint {
-                        connection,
-                        window_id: root.id,
-                        revision: root.revision,
-                        epoch: self.epoch,
-                    });
+            for (kind, sequence) in [
+                (HintKind::Attention, root.flash.take()),
+                (HintKind::Icon, root.redraw.take()),
+            ] {
+                let Some(sequence) = sequence else { continue };
+                for (&connection, known) in &self.known {
+                    if known.get(&root.id).is_some_and(|seen| *seen < sequence) {
+                        hints.push(Hint {
+                            kind,
+                            connection,
+                            window_id: root.id,
+                            revision: root.revision,
+                            epoch: self.epoch,
+                        });
+                    }
                 }
             }
         }
@@ -136,7 +156,13 @@ struct Shared {
     message: u32,
     model: Model,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HintKind {
+    Attention,
+    Icon,
+}
 struct Hint {
+    kind: HintKind,
     connection: u64,
     window_id: u64,
     revision: u64,
@@ -321,7 +347,11 @@ impl Runtime {
             let Ok(current) = member.target.snapshot() else {
                 continue;
             };
-            if current.input_revision != hint.revision
+            // An icon can change without a new directory entry or input revision.
+            // A newly hidden or re-owned root must first be reconciled instead.
+            if (!current.visible && !current.minimized)
+                || current.owner != member.snapshot.owner
+                || (hint.kind == HintKind::Attention && current.input_revision != hint.revision)
                 || member.target.id().value() != hint.window_id
                 || self.input_desktop.current().revision != hint.epoch
                 || !self.ordinary_desktop_ready()
@@ -330,8 +360,14 @@ impl Runtime {
             }
             self.control_event(
                 hint.connection,
-                ServerEvent::WindowAttention {
-                    window_id: hint.window_id,
+                match hint.kind {
+                    HintKind::Attention => ServerEvent::WindowAttention {
+                        window_id: hint.window_id,
+                    },
+                    HintKind::Icon => ServerEvent::WindowAssetChanged {
+                        window_id: hint.window_id,
+                        kind: anyremote_session::WindowAssetKind::Icon,
+                    },
                 },
             );
         }
