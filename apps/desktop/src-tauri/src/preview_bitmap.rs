@@ -1,4 +1,4 @@
-//! Owned, opaque previews for launcher tabs until remote frames are available.
+//! Owned DWM previews for launcher tabs, bounded by the Shell's requested size.
 use windows::{
     Win32::{
         Foundation::E_INVALIDARG,
@@ -16,6 +16,40 @@ const BACKGROUND: [u8; 3] = [248, 250, 252];
 pub struct Bitmap(HBITMAP);
 
 impl Bitmap {
+    /// Keep the remote aspect ratio, including portrait and ultrawide sources.
+    /// Never enlarge the small catalog capture into a large intermediary DIB.
+    pub fn from_thumbnail(
+        image: &tauri::image::Image<'_>,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Self> {
+        let (sw, sh) = (image.width(), image.height());
+        if !(1..=192).contains(&sw)
+            || !(1..=108).contains(&sh)
+            || image.rgba().len() != (sw * sh * 4) as usize
+            || max_width == 0
+            || max_height == 0
+        {
+            return Err(Error::new(E_INVALIDARG, "Invalid thumbnail dimensions"));
+        }
+        let scale = (f64::from(max_width) / f64::from(sw))
+            .min(f64::from(max_height) / f64::from(sh))
+            .min(1.0);
+        let width = (f64::from(sw) * scale).round().max(1.0) as u32;
+        let height = (f64::from(sh) * scale).round().max(1.0) as u32;
+        let (bitmap, bits) = Self::allocate(width, height)?;
+        // SAFETY: allocate returns a top-down 32-bit DIB with width*height pixels.
+        let output = unsafe { std::slice::from_raw_parts_mut(bits, (width * height * 4) as usize) };
+        for (index, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x =
+                (f64::from(index as u32 % width) + 0.5) * f64::from(sw) / f64::from(width) - 0.5;
+            let y =
+                (f64::from(index as u32 / width) + 0.5) * f64::from(sh) / f64::from(height) - 0.5;
+            *pixel = sample_icon(image, x, y);
+        }
+        Ok(bitmap)
+    }
+
     /// Creates a restrained placeholder that fits the Shell's requested bounds.
     pub fn from_icon(
         icon: &tauri::image::Image<'_>,
@@ -33,24 +67,7 @@ impl Bitmap {
             return Err(Error::new(E_INVALIDARG, "Invalid preview icon dimensions"));
         }
 
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-
-        // SAFETY: info describes a bounded, top-down 32-bit DIB; bits receives
-        // its writable storage. The owned handle keeps that storage alive.
-        let bitmap =
-            Self(unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)? });
+        let (bitmap, bits) = Self::allocate(width, height)?;
         // SAFETY: CreateDIBSection succeeded. At 32 bits per pixel, every row is
         // DWORD aligned without padding, so this is the exact allocation size.
         let pixels = unsafe {
@@ -83,6 +100,26 @@ impl Bitmap {
         }
 
         Ok(bitmap)
+    }
+
+    fn allocate(width: u32, height: u32) -> Result<(Self, *mut u8)> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        // SAFETY: both callers provide a bounded, nonempty top-down 32-bit DIB extent.
+        let bitmap =
+            Self(unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)? });
+        Ok((bitmap, bits.cast()))
     }
 
     pub fn handle(&self) -> HBITMAP {
@@ -184,6 +221,36 @@ mod tests {
         assert_eq!(sample_icon(&icon, 0.0, 0.0), [252, 250, 248, 255]);
         assert_eq!(sample_icon(&icon, 0.5, 0.0), [126, 125, 124, 255]);
         assert_eq!(sample_icon(&icon, 1.0, 0.0), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn actual_portrait_thumbnail_fits_shell_bounds_and_preserves_image_pixels() {
+        let image = tauri::image::Image::new_owned(
+            [[30, 10, 5, 255].repeat(4), [81, 37, 22, 255].repeat(4)].concat(),
+            2,
+            4,
+        );
+        for (bound, w, h) in [(100, 2, 4), (2, 1, 2)] {
+            let bitmap = Bitmap::from_thumbnail(&image, bound, bound).unwrap();
+            let mut dib = DIBSECTION::default();
+            // SAFETY: the owning bitmap outlives the metadata query and pixel read.
+            unsafe {
+                assert_eq!(
+                    GetObjectW(
+                        bitmap.handle().into(),
+                        size_of::<DIBSECTION>() as i32,
+                        Some((&mut dib as *mut DIBSECTION).cast())
+                    ),
+                    size_of::<DIBSECTION>() as i32
+                );
+                assert_eq!((dib.dsBm.bmWidth, dib.dsBm.bmHeight), (w, h));
+                let pixels =
+                    std::slice::from_raw_parts(dib.dsBm.bmBits.cast::<u8>(), (w * h * 4) as usize);
+                assert_eq!(&pixels[..4], &[5, 10, 30, 255]);
+                assert_eq!(&pixels[pixels.len() - 4..], &[22, 37, 81, 255]);
+            }
+        }
+        assert!(Bitmap::from_thumbnail(&image, 0, 10).is_err());
     }
 
     #[test]

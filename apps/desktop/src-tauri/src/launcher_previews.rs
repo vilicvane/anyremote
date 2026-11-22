@@ -2,6 +2,7 @@
 //! never become mapped windows and never represent the target's internal tabs.
 use super::windows::Icon;
 use crate::{host::Host, icons, model::Directory, preview_bitmap::Bitmap};
+use anyremote_session::{WindowAsset, WindowAssetKind};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -18,7 +19,7 @@ use windows::{
             E_FAIL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
         },
         Graphics::Dwm::{
-            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP,
+            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DwmInvalidateIconicBitmaps,
             DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail, DwmSetWindowAttribute,
         },
         System::{
@@ -35,8 +36,8 @@ use windows::{
                 GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsWindowVisible, RegisterClassW,
                 RegisterWindowMessageW, SC_CLOSE, SetWindowLongPtrW, SetWindowTextW, WA_INACTIVE,
                 WM_ACTIVATE, WM_CLOSE, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
-                WM_DWMSENDICONICTHUMBNAIL, WM_NCCREATE, WM_NCDESTROY, WM_SYSCOMMAND, WNDCLASSW,
-                WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                WM_DWMSENDICONICTHUMBNAIL, WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_SYSCOMMAND,
+                WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -87,13 +88,20 @@ struct Target {
     preview_requested: Cell<bool>,
     entry: Entry,
     icon: Icon,
+    remote: Option<RemoteArtwork>,
     alive: Arc<AtomicBool>,
     activate: Activate,
 }
 
 struct Proxy {
     hwnd: Cell<HWND>,
+    target: Rc<Target>,
 }
+
+#[path = "launcher_artwork.rs"]
+mod artwork;
+pub(super) use artwork::invalidate;
+use artwork::{Reader, RemoteArtwork};
 
 impl Drop for Proxy {
     fn drop(&mut self) {
@@ -254,6 +262,7 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
     let app = window.app_handle().clone();
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let activation_app = app.clone();
+    let reader = Reader::new(app.clone());
     let activate: Activate = Rc::new(move |window_id, alive| {
         let app = activation_app.clone();
         tauri::async_runtime::spawn(async move {
@@ -277,8 +286,15 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
             refreshing: Cell::new(false),
             project: Box::new(move |parent, replay| {
                 let directory = app.state::<Host>().snapshot()?;
-                install_group(parent, entries(&directory), activate.clone(), replay)
-                    .map_err(|e| e.to_string())
+                let reader = (directory.mode == "remote").then(|| reader.clone());
+                install_group(
+                    parent,
+                    entries(&directory),
+                    activate.clone(),
+                    replay,
+                    reader,
+                )
+                .map_err(|e| e.to_string())
             }),
         });
         let data = Rc::into_raw(watch);
@@ -333,6 +349,7 @@ fn install_group(
     entries: Vec<Entry>,
     activate: Activate,
     replay: bool,
+    reader: Option<Reader>,
 ) -> Result<()> {
     // SAFETY: this function runs on the parent HWND's COM/UI thread. Every raw
     // reference is owned by its HWND/subclass and removed at WM_NCDESTROY.
@@ -381,6 +398,7 @@ fn install_group(
                 parent,
                 preview_requested: Cell::new(false),
                 icon: Icon::from_image(&icons::application(&entry.application_id))?,
+                remote: reader.clone().map(RemoteArtwork::new),
                 entry,
                 alive: alive.clone(),
                 activate: activate.clone(),
@@ -403,6 +421,7 @@ fn install_group(
             )?;
             group.proxies.push(Proxy {
                 hwnd: Cell::new(hwnd),
+                target: target.clone(),
             });
             // RegisterTab relates HWNDs, but every window in an explicitly
             // identified application must also carry that application's AppID.
@@ -479,6 +498,11 @@ unsafe extern "system" fn proxy_proc(
         }
         let target = Rc::clone(&*data);
         match message {
+            WM_GETICON => {
+                if let Some(remote) = &target.remote {
+                    remote.request(&target, WindowAssetKind::Icon);
+                }
+            }
             WM_ACTIVATE if word.0 & 0xffff != WA_INACTIVE as usize => {
                 if target.alive.load(Ordering::Acquire) {
                     (target.activate)(target.entry.window_id.clone(), target.alive.clone());
@@ -490,6 +514,10 @@ unsafe extern "system" fn proxy_proc(
             WM_CLOSE => return LRESULT(0),
             WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
             WM_DWMSENDICONICTHUMBNAIL | WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+                if let Some(remote) = &target.remote {
+                    remote.request(&target, WindowAssetKind::Icon);
+                    remote.request(&target, WindowAssetKind::Thumbnail);
+                }
                 if !target.preview_requested.replace(true) {
                     diagnostic!("Launcher preview requested: {}", target.entry.window_id);
                 }
@@ -501,11 +529,20 @@ unsafe extern "system" fn proxy_proc(
                 };
                 let result = bounds
                     .and_then(|(width, height)| {
+                        if let Some(remote) = &target.remote {
+                            if let Some(bitmap) = remote.thumbnail(width, height)? {
+                                return Ok(bitmap);
+                            }
+                            if let Some(image) = remote.icon_image() {
+                                return Bitmap::from_icon(&image, width, height).map(Rc::new);
+                            }
+                        }
                         Bitmap::from_icon(
                             &icons::application(&target.entry.application_id),
                             width,
                             height,
                         )
+                        .map(Rc::new)
                     })
                     .and_then(|bitmap| {
                         if thumbnail {

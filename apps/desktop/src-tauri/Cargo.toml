@@ -24,6 +24,8 @@ tokio = { version = "1", features = ["sync"] }
 [target.'cfg(windows)'.dependencies]
 anyremote-debug-client = { path = "../../debug-client" }
 anyremote-session = { path = "../../../crates/anyremote-session" }
+base64 = "0.22"
+png = "0.18"
 sha2 = "0.10"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",

@@ -11,12 +11,22 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BrowserGateway } from '../adapters/browser';
 import type { DirectorySnapshot } from '../domain/model';
+import type { ClipboardExchange } from '../domain/gateway';
 import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
 
-async function setup(mappedWindows: string[] = []) {
+async function setup(
+  mappedWindows: string[] = [],
+  clipboard?: ClipboardExchange,
+  setMicrophone?: (token: string, enabled: boolean) => Promise<void>,
+) {
   const gateway = Object.assign(new BrowserGateway(), {
     reconnectRemote: vi.fn(async () => {}),
+    runRemoteCommand: vi
+      .fn<(token: string) => Promise<void>>()
+      .mockResolvedValue(undefined),
+    clipboard,
+    setMicrophone,
   });
   for (const windowId of mappedWindows) await gateway.openWindow(windowId);
   const initial = await gateway.snapshot();
@@ -77,8 +87,12 @@ function preview() {
 }
 
 const remoteDirectory: DirectorySnapshot = {
+  commands: { launchers: [], closeApps: {}, returnControl: null },
   revision: 1,
   mode: 'remote',
+  displays: [],
+  exchange: null,
+  microphone: null,
   backends: [
     {
       id: 'remote-1',
@@ -114,6 +128,135 @@ const remoteDirectory: DirectorySnapshot = {
 };
 
 describe('Windows Remote launcher', () => {
+  it('uses host-scoped commands for launch, normal APP close and session return', async () => {
+    const { gateway, replace, user } = await setup();
+    const commands = {
+      launchers: [{ token: 'launch-1-3-notes', label: '远端记事本' }],
+      closeApps: { 'app-1-2': 'close-1-3-2' },
+      returnControl: 'return-1-3-4',
+    };
+    replace({
+      ...remoteDirectory,
+      commands,
+      displays: [
+        {
+          id: 'd-1-3-1',
+          name: '主显示器',
+          width: 1920,
+          height: 1080,
+          primary: true,
+          mapped: false,
+          backendId: 'remote-1',
+        },
+      ],
+    });
+    await user.click(screen.getByRole('option', { name: /远端记事本/ }));
+    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith(
+      'launch-1-3-notes',
+    );
+    fireEvent.contextMenu(screen.getByRole('option', { name: /会议记录/ }));
+    await user.click(screen.getByRole('button', { name: '请求关闭远端应用' }));
+    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('close-1-3-2');
+    fireEvent.contextMenu(screen.getByRole('option', { name: /远端桌面/ }));
+    await user.click(
+      screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
+    );
+    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('return-1-3-4');
+  });
+  it('sends microphone changes only on request for the selected authorized attachment', async () => {
+    let finish!: () => void;
+    const setMic = vi.fn<(token: string, enabled: boolean) => Promise<void>>(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { user, replace } = await setup([], undefined, setMic);
+    replace(remoteDirectory);
+    await user.keyboard('{Control>}k{/Control}');
+    expect(screen.queryByRole('button', { name: '开启本机麦克风' })).toBeNull();
+    const microphone = {
+      targetId: 'w-1-3-4',
+      token: 'm-1-3-9',
+      enabled: false,
+    };
+    replace({ ...remoteDirectory, microphone });
+    const enable = screen.getByRole('button', { name: '开启本机麦克风' });
+    expect(setMic).not.toHaveBeenCalled();
+    await user.click(enable);
+    expect(setMic).toHaveBeenCalledWith('m-1-3-9', true);
+    expect(enable).toHaveAttribute('aria-disabled', 'true');
+    await user.click(enable);
+    expect(setMic).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    replace({
+      ...remoteDirectory,
+      microphone: { ...microphone, enabled: true },
+    });
+    await user.click(screen.getByRole('button', { name: '关闭本机麦克风' }));
+    expect(setMic).toHaveBeenLastCalledWith('m-1-3-9', false);
+    await act(async () => finish());
+    replace({
+      ...remoteDirectory,
+      microphone: { ...microphone, targetId: 'other' },
+    });
+    expect(screen.queryByRole('button', { name: '开启本机麦克风' })).toBeNull();
+  });
+  it('offers clipboard transfer only to the authorized mapping and cancels that exact operation', async () => {
+    let finish!: (ok: boolean) => void;
+    const start = vi.fn<ClipboardExchange['start']>(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const cancel = vi.fn(async () => {
+      finish(false);
+    });
+    const { user, replace } = await setup([], { start, cancel });
+    replace(remoteDirectory);
+    await user.keyboard('{Control>}k{/Control}');
+    expect(screen.queryByRole('button', { name: '取回远端剪贴板' })).toBeNull();
+    replace({
+      ...remoteDirectory,
+      exchange: { targetId: remoteDirectory.windows[0]!.id, token: 'x-1-3-8' },
+    });
+    await user.click(screen.getByRole('button', { name: '取回远端剪贴板' }));
+    const operation = start.mock.calls[0]![1];
+    expect(start).toHaveBeenCalledWith('x-1-3-8', operation, 'pullClipboard');
+    await user.click(screen.getByRole('button', { name: '取消传输' }));
+    expect(cancel).toHaveBeenCalledWith('x-1-3-8', operation);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '取消传输' })).toBeNull(),
+    );
+  });
+
+  it('opens the selected remote display and closes the same view from its actions', async () => {
+    const { user, replace, gateway, dismiss } = await setup();
+    const select = vi
+      .spyOn(gateway, 'selectDisplay')
+      .mockResolvedValue(undefined);
+    const display = {
+      id: 'd-1-3-4',
+      backendId: 'remote-1',
+      name: 'Studio',
+      width: 1920,
+      height: 1080,
+      primary: true,
+      mapped: false,
+    };
+    replace({ ...remoteDirectory, displays: [display] });
+    await user.type(query(), '桌面');
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    await user.keyboard('{Enter}');
+    expect(select).toHaveBeenCalledWith(display.id, true);
+    await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
+    replace({ ...remoteDirectory, displays: [{ ...display, mapped: true }] });
+    await user.keyboard('{Control>}k{/Control}{Enter}');
+    expect(select).toHaveBeenLastCalledWith(display.id, false);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
   it('uses the full list width without thumbnails and restores it after window actions', async () => {
     const { user, replace } = await setup();
     replace(remoteDirectory);

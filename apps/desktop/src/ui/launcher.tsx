@@ -9,12 +9,20 @@ import {
 } from 'react';
 import {
   ArrowLeft,
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  FileUp,
+  AppWindow,
+  LogOut,
+  Mic,
+  MicOff,
+  Monitor,
   PanelsTopLeft,
   Search,
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ClientGateway } from '../domain/gateway';
+import type { ClientGateway, ExchangeAction } from '../domain/gateway';
 import {
   windowEntries,
   type DirectorySnapshot,
@@ -23,10 +31,17 @@ import {
 import { AppIcon } from './primitives';
 import type { RunAction } from './window-card';
 import { WindowThumbnail } from './window-thumbnail';
+import { useWindowAssets } from './use-window-assets';
+import type { VisibleWindowAssets } from '../state/window-assets';
 import './launcher.css';
 
 interface LauncherAction {
-  id: 'close';
+  id:
+    | 'remoteCommand'
+    | 'close'
+    | ExchangeAction
+    | 'cancelExchange'
+    | 'microphone';
   label: string;
   group: string;
   icon: LucideIcon;
@@ -42,14 +57,152 @@ function matches(value: string, query: string) {
     .every((token) => text.includes(token));
 }
 
-function primaryLabel(entry: WindowEntry | undefined) {
+interface LauncherItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  mapped: boolean;
+  window?: WindowEntry;
+  launch?: boolean;
+  command?: { token: string; label: string };
+}
+
+function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
+  const windows = windowEntries(snapshot).filter(
+    (entry) => entry.backend.status === 'online',
+  );
+  const displays = snapshot.displays.filter((display) =>
+    snapshot.backends.some(
+      (backend) =>
+        backend.id === display.backendId && backend.status === 'online',
+    ),
+  );
+  return [
+    ...windows.map((entry) => {
+      const token = snapshot.commands.closeApps[entry.application.id];
+      return {
+        id: entry.window.id,
+        title: entry.window.title,
+        subtitle: entry.application.name,
+        mapped: entry.mapped,
+        window: entry,
+        command: token ? { token, label: '请求关闭远端应用' } : undefined,
+      };
+    }),
+    ...displays.map((display) => ({
+      id: display.id,
+      title: displays.length > 1 ? `远端桌面 · ${display.name}` : '远端桌面',
+      subtitle: `${display.primary ? '主显示器' : '显示器'} · ${display.width} × ${display.height}`,
+      mapped: display.mapped,
+      command: snapshot.commands.returnControl
+        ? {
+            token: snapshot.commands.returnControl,
+            label: '将会话控制权交还远端电脑',
+          }
+        : undefined,
+    })),
+    ...snapshot.commands.launchers.map(({ token, label }) => ({
+      id: token,
+      title: label,
+      subtitle: '启动远端应用',
+      mapped: false,
+      launch: true,
+    })),
+  ];
+}
+
+function ItemIcon({
+  item,
+  assets,
+}: {
+  item: LauncherItem;
+  assets: VisibleWindowAssets;
+}) {
+  const icon = assets.get(item.id, 'Icon');
+  if (icon?.kind === 'image') {
+    return (
+      <img
+        className="app-icon"
+        src={icon.value.url}
+        alt=""
+        width={36}
+        height={36}
+        draggable={false}
+      />
+    );
+  }
+  if (item.launch)
+    return (
+      <AppWindow className="app-icon app-icon-fallback" aria-hidden="true" />
+    );
+  return item.window ? (
+    <AppIcon application={item.window.application} />
+  ) : (
+    <Monitor className="app-icon app-icon-fallback" aria-hidden="true" />
+  );
+}
+
+function primaryLabel(entry: LauncherItem | undefined) {
+  if (entry?.launch) return '启动应用';
+  if (entry && !entry.window) return entry.mapped ? '聚焦桌面' : '打开桌面';
   return entry?.mapped ? '聚焦窗口' : '映射窗口';
 }
 
-function windowActions(entry: WindowEntry): LauncherAction[] {
-  return entry.mapped
-    ? [{ id: 'close', label: '关闭映射', group: '映射', icon: X }]
-    : [];
+function windowActions(
+  entry: LauncherItem,
+  exchange: boolean,
+  transferring: boolean,
+  microphone: DirectorySnapshot['microphone'],
+): LauncherAction[] {
+  const actions: LauncherAction[] = [];
+  if (entry.mapped)
+    actions.push({ id: 'close', label: '关闭映射', group: '映射', icon: X });
+  if (exchange) {
+    if (transferring)
+      actions.push({
+        id: 'cancelExchange',
+        label: '取消传输',
+        group: '剪贴板',
+        icon: X,
+      });
+    else
+      actions.push(
+        {
+          id: 'pushClipboard',
+          label: '发送本机剪贴板',
+          group: '剪贴板',
+          icon: ArrowUpFromLine,
+        },
+        {
+          id: 'pullClipboard',
+          label: '取回远端剪贴板',
+          group: '剪贴板',
+          icon: ArrowDownToLine,
+        },
+        {
+          id: 'sendFiles',
+          label: '发送文件到远端剪贴板…',
+          group: '剪贴板',
+          icon: FileUp,
+        },
+      );
+  }
+  if (microphone) {
+    actions.push({
+      id: 'microphone',
+      label: microphone.enabled ? '关闭本机麦克风' : '开启本机麦克风',
+      icon: microphone.enabled ? MicOff : Mic,
+      group: '音频',
+    });
+  }
+  if (entry.command)
+    actions.push({
+      id: 'remoteCommand',
+      label: entry.command.label,
+      group: entry.window ? '远端应用' : 'Windows 会话',
+      icon: LogOut,
+    });
+  return actions;
 }
 
 export function Launcher({
@@ -80,6 +233,13 @@ export function Launcher({
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [targetId, setTargetId] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<{
+    token: string;
+    operation: string;
+  } | null>(null);
+  const [notice, setNotice] = useState<{ token: string; text: string } | null>(
+    null,
+  );
   const remote = snapshot.mode === 'remote' ? snapshot.backends[0] : undefined;
   const reconnect =
     remote?.status === 'offline'
@@ -87,22 +247,51 @@ export function Launcher({
       : undefined;
   const connectionMessage =
     remote && remote.status !== 'online' ? remote.description : undefined;
+  const entries = launcherItems(snapshot);
+  const visible = entries.filter((entry) =>
+    matches(`${entry.title} ${entry.subtitle}`, query),
+  );
+  const target = entries.find((entry) => entry.id === targetId);
+  const selected =
+    target ?? visible.find((entry) => entry.id === selectedId) ?? visible[0];
+  const assets = useWindowAssets(
+    remote?.status === 'online' ? gateway.windowAssets : undefined,
+    resultsRef,
+    visible
+      .filter((entry) => entry.window)
+      .map((entry) => entry.id)
+      .join(','),
+    selected?.window ? selected.id : undefined,
+    activationCounter,
+  );
+  const artwork = selected && assets.get(selected.id, 'Thumbnail');
+  const previewWindow = selected?.window;
+  const previewEntry =
+    previewWindow && artwork?.kind === 'image'
+      ? {
+          ...previewWindow,
+          window: { ...previewWindow.window, thumbnail: artwork.value },
+        }
+      : previewWindow;
   const showPreview =
     snapshot.mode === 'demo' ||
-    snapshot.windows.some((window) => window.thumbnail);
-  const entries = windowEntries(snapshot).filter(
-    (entry) => entry.backend.status === 'online',
-  );
-  const visible = entries.filter((entry) =>
-    matches(`${entry.window.title} ${entry.application.name}`, query),
-  );
-  const target = entries.find((entry) => entry.window.id === targetId);
-  const selected =
-    target ??
-    visible.find((entry) => entry.window.id === selectedId) ??
-    visible[0];
-  const actions = target ? windowActions(target) : [];
-  const hasActions = !!selected && windowActions(selected).length > 0;
+    snapshot.windows.some((window) => window.thumbnail) ||
+    (remote?.status === 'online' &&
+      !!gateway.windowAssets &&
+      snapshot.windows.length > 0);
+  const exchange =
+    snapshot.exchange?.targetId === selected?.id && gateway.clipboard
+      ? snapshot.exchange
+      : null;
+  const transferring = !!exchange && transfer?.token === exchange.token;
+  const microphone =
+    snapshot.microphone?.targetId === selected?.id && gateway.setMicrophone
+      ? snapshot.microphone
+      : null;
+  const actions = target
+    ? windowActions(target, !!exchange, transferring, microphone)
+    : [];
+  const hasActions = !!(selected?.mapped || selected?.command);
   const firstActionId = actions[0]?.id;
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
@@ -138,29 +327,91 @@ export function Launcher({
       queryRef.current?.focus({ preventScroll: true });
     }
     previousTargetRef.current = targetId;
-  }, [targetId, firstActionId, snapshot.revision]);
+  }, [targetId, firstActionId, snapshot.revision, transferring]);
 
   function openActions(entry = selected) {
-    if (!entry || !windowActions(entry).length) return;
-    setSelectedId(entry.window.id);
-    setTargetId(entry.window.id);
+    if (!entry || (!entry.mapped && !entry.command)) return;
+    setNotice(null);
+    setSelectedId(entry.id);
+    setTargetId(entry.id);
   }
 
-  function execute(entry: WindowEntry | undefined, action?: LauncherAction) {
+  function execute(entry: LauncherItem | undefined, action?: LauncherAction) {
     if (!entry) return;
-    if (pending.has(entry.window.id)) return;
+    if (pending.has(entry.id)) return;
     const activation = activationCounter;
 
-    run(entry.window.id, async () => {
+    if (action?.id === 'remoteCommand' || entry.launch) {
+      const token = entry.launch ? entry.id : entry.command?.token;
+      const send = gateway.runRemoteCommand?.bind(gateway);
+      if (!send || !token) return;
+      run(entry.id, async () => {
+        await send(token);
+        if (activation !== currentActivation.current) return;
+        setTargetId(null);
+        if (entry.launch) setQuery('');
+      });
+      return;
+    }
+    if (action?.id === 'microphone') {
+      if (
+        microphone?.targetId === entry.id &&
+        gateway.setMicrophone &&
+        !pending.has(microphone.token)
+      ) {
+        const { token, enabled } = microphone;
+        run(token, () => gateway.setMicrophone!(token, !enabled));
+      }
+      return;
+    }
+    if (action && action.id !== 'close') {
+      const clipboard = gateway.clipboard;
+      const permission = snapshot.exchange;
+      if (!clipboard || !permission || permission.targetId !== entry.id) return;
+      const token = permission.token;
+      if (action.id === 'cancelExchange') {
+        if (transfer?.token === token) {
+          run(`cancel-${transfer.operation}`, () =>
+            clipboard.cancel(token, transfer.operation),
+          );
+        }
+        return;
+      }
+      if (transferring) return;
+      const operation = crypto.randomUUID();
+      const intent = action.id;
+      setTransfer({ token, operation });
+      setNotice(null);
+      run(operation, async () => {
+        try {
+          if (await clipboard.start(token, operation, intent)) {
+            setNotice({
+              token,
+              text:
+                intent === 'pullClipboard'
+                  ? '已更新本机剪贴板'
+                  : '已发送到远端剪贴板',
+            });
+          }
+        } finally {
+          setTransfer((active) =>
+            active?.operation === operation ? null : active,
+          );
+        }
+      });
+      return;
+    }
+
+    run(entry.id, async () => {
       if (!action) {
-        await gateway.openWindow(entry.window.id);
+        if (entry.window) await gateway.openWindow(entry.id);
+        else await gateway.selectDisplay(entry.id, true);
         if (activation === currentActivation.current) await onDismiss();
       } else {
-        await gateway.closeWindow(entry.window.id);
+        if (entry.window) await gateway.closeWindow(entry.id);
+        else await gateway.selectDisplay(entry.id, false);
         if (activation === currentActivation.current) {
-          setTargetId((current) =>
-            current === entry.window.id ? null : current,
-          );
+          setTargetId((current) => (current === entry.id ? null : current));
         }
       }
     });
@@ -245,9 +496,7 @@ export function Launcher({
       return;
     }
     if (!target && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-      const current = visible.findIndex(
-        (entry) => entry.window.id === selected?.window.id,
-      );
+      const current = visible.findIndex((entry) => entry.id === selected?.id);
       const next =
         visible[
           Math.max(
@@ -261,12 +510,12 @@ export function Launcher({
       event.preventDefault();
       queryRef.current?.focus({ preventScroll: true });
       if (next) {
-        setSelectedId(next.window.id);
+        setSelectedId(next.id);
         if (next === visible[0] && resultsRef.current) {
           resultsRef.current.scrollTop = 0;
         } else {
           document
-            .getElementById(`${id}-window-${next.window.id}`)
+            .getElementById(`${id}-window-${next.id}`)
             ?.scrollIntoView({ block: 'nearest' });
         }
       }
@@ -310,7 +559,7 @@ export function Launcher({
           aria-expanded="true"
           aria-controls={`${id}-windows`}
           aria-activedescendant={
-            selected ? `${id}-window-${selected.window.id}` : undefined
+            selected ? `${id}-window-${selected.id}` : undefined
           }
           autoComplete="off"
           spellCheck={false}
@@ -342,7 +591,13 @@ export function Launcher({
       >
         <div ref={resultsRef} className="launcher-main" inert={!!target}>
           <div className="launcher-section-label" data-tauri-drag-region>
-            <span>{query ? '搜索结果' : '可用窗口'}</span>
+            <span>
+              {query
+                ? '搜索结果'
+                : snapshot.displays.length
+                  ? '窗口与桌面'
+                  : '可用窗口'}
+            </span>
             <span>{visible.length}</span>
           </div>
           <div
@@ -352,23 +607,29 @@ export function Launcher({
             aria-label="窗口"
           >
             {visible.map((entry) => {
+              const taskbar = assets.get(entry.id, 'TaskbarProgress');
               const progress =
-                entry.application.capabilities.progress &&
-                entry.window.progress;
+                taskbar?.kind === 'progress'
+                  ? taskbar.value
+                  : entry.window?.application.capabilities.progress &&
+                    entry.window.window.progress;
               return (
                 <button
                   type="button"
-                  key={entry.window.id}
-                  id={`${id}-window-${entry.window.id}`}
+                  key={entry.id}
+                  id={`${id}-window-${entry.id}`}
                   className="launcher-row"
                   role="option"
+                  data-remote-window-id={
+                    remote && entry.window ? entry.id : undefined
+                  }
                   tabIndex={-1}
-                  aria-selected={selected?.window.id === entry.window.id}
-                  aria-label={`${entry.window.title}，${entry.application.name}，${entry.mapped ? '已映射，聚焦窗口' : '映射窗口'}`}
-                  aria-disabled={pending.has(entry.window.id)}
-                  onFocus={() => setSelectedId(entry.window.id)}
+                  aria-selected={selected?.id === entry.id}
+                  aria-label={`${entry.title}，${entry.subtitle}，${entry.mapped ? '已映射，' : ''}${primaryLabel(entry)}`}
+                  aria-disabled={pending.has(entry.id)}
+                  onFocus={() => setSelectedId(entry.id)}
                   onPointerMove={(event) =>
-                    pointerSelect(event, () => setSelectedId(entry.window.id))
+                    pointerSelect(event, () => setSelectedId(entry.id))
                   }
                   onContextMenu={(event) => {
                     event.preventDefault();
@@ -376,14 +637,14 @@ export function Launcher({
                   }}
                   onClick={() => execute(entry)}
                 >
-                  <AppIcon application={entry.application} />
+                  <ItemIcon item={entry} assets={assets} />
                   <span className="launcher-copy">
-                    <span className="launcher-title" title={entry.window.title}>
-                      {entry.window.title}
+                    <span className="launcher-title" title={entry.title}>
+                      {entry.title}
                     </span>
                     <span className="launcher-meta">
                       <span className="launcher-meta-text">
-                        {entry.application.name}
+                        {entry.subtitle}
                       </span>
                     </span>
                   </span>
@@ -426,6 +687,21 @@ export function Launcher({
                   {connectionMessage ||
                     (query ? '没有找到窗口' : '暂无可用窗口')}
                 </span>
+                {connectionMessage &&
+                  snapshot.commands.returnControl &&
+                  gateway.runRemoteCommand && (
+                    <button
+                      type="button"
+                      className="launcher-return"
+                      onClick={() => {
+                        const token = snapshot.commands.returnControl;
+                        if (token && !pending.has(token))
+                          run(token, () => gateway.runRemoteCommand!(token));
+                      }}
+                    >
+                      将会话控制权交还远端电脑
+                    </button>
+                  )}
               </div>
             )}
           </div>
@@ -450,12 +726,12 @@ export function Launcher({
               </button>
             </div>
             <div className="launcher-panel-identity">
-              <AppIcon application={target.application} />
+              <ItemIcon item={target} assets={assets} />
               <div className="launcher-copy">
-                <div className="launcher-title" title={target.window.title}>
-                  {target.window.title}
+                <div className="launcher-title" title={target.title}>
+                  {target.title}
                 </div>
-                <div className="launcher-meta">{target.application.name}</div>
+                <div className="launcher-meta">{target.subtitle}</div>
               </div>
             </div>
             <div
@@ -465,7 +741,11 @@ export function Launcher({
             >
               {actions.map((action, index) => {
                 const Icon = action.icon;
-                const busy = pending.has(target.window.id);
+                const micBusy =
+                  action.id === 'microphone' &&
+                  !!microphone &&
+                  pending.has(microphone.token);
+                const busy = pending.has(target.id) || micBusy;
                 return (
                   <Fragment key={action.id}>
                     {action.group !== actions[index - 1]?.group && (
@@ -489,32 +769,43 @@ export function Launcher({
                     >
                       <Icon aria-hidden="true" />
                       <span className="launcher-copy">
-                        <span className="launcher-title">{action.label}</span>
+                        <span className="launcher-title">
+                          {micBusy ? '正在切换麦克风…' : action.label}
+                        </span>
                       </span>
                     </button>
                   </Fragment>
                 );
               })}
+              {exchange &&
+                (transferring || notice?.token === exchange.token) && (
+                  <div className="launcher-action-group" role="status">
+                    {transferring ? '正在传输…' : notice?.text}
+                  </div>
+                )}
             </div>
           </section>
         ) : (
           showPreview && (
             <section className="launcher-preview" aria-label="窗口预览">
-              {selected ? (
+              {selected && previewEntry ? (
                 <>
                   <div className="launcher-preview-heading">
                     <span>窗口预览</span>
                     {snapshot.mode === 'demo' && <span>示例</span>}
                   </div>
                   <div className="launcher-preview-image">
-                    <WindowThumbnail
-                      key={`${selected.window.id}:${selected.window.thumbnail?.url ?? ''}`}
-                      entry={selected}
-                    />
+                    <WindowThumbnail key={selected.id} entry={previewEntry} />
                   </div>
                 </>
               ) : (
-                <div className="launcher-preview-empty">暂无窗口预览</div>
+                <div className="launcher-preview-empty">
+                  {selected?.launch
+                    ? '启动后可选择窗口'
+                    : selected && !selected.window
+                      ? '暂无桌面预览'
+                      : '暂无窗口预览'}
+                </div>
               )}
             </section>
           )
@@ -532,7 +823,7 @@ export function Launcher({
             disabled={
               reconnect
                 ? pending.has('reconnect')
-                : !selected || !!target || pending.has(selected.window.id)
+                : !selected || !!target || pending.has(selected.id)
             }
             onClick={() =>
               reconnect ? run('reconnect', reconnect) : execute(selected)

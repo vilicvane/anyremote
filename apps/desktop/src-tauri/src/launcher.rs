@@ -9,6 +9,18 @@ use tauri::{
 #[cfg(windows)]
 #[path = "launcher_hotkey.rs"]
 mod hotkey;
+#[cfg(windows)]
+#[path = "launcher_mapped_keys.rs"]
+mod mapped_keys;
+
+#[cfg(windows)]
+pub(crate) fn bind_mapped_shortcut(hwnd: windows::Win32::Foundation::HWND) {
+    if hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire)
+        && let Err(error) = mapped_keys::install(hwnd)
+    {
+        diagnostic!("Cannot bind the launcher shortcut to the mapped window: {error}");
+    }
+}
 
 #[cfg(windows)]
 pub struct Shortcut(std::sync::Mutex<Option<hotkey::Shortcut>>);
@@ -87,8 +99,15 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
     #[cfg(windows)]
     let focused = {
         let hwnd = window.hwnd()?;
-        // SAFETY: GetForegroundWindow only reads the current desktop's HWND.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOTOWNER, GetAncestor, GetForegroundWindow,
+        };
+        // SAFETY: read the foreground and its owner on this desktop. A modal
+        // file picker belongs to the launcher for the duration of selection.
+        unsafe {
+            let foreground = GetForegroundWindow();
+            foreground == hwnd || GetAncestor(foreground, GA_ROOTOWNER) == hwnd
+        }
     };
     #[cfg(not(windows))]
     let focused = window.is_focused()?;

@@ -37,6 +37,14 @@ const thumbnailSchema = z.object({
   width: z.number().int().positive(),
   height: z.number().int().positive(),
 });
+export const assetKindSchema = z.enum(['Icon', 'Thumbnail', 'TaskbarProgress']);
+export type AssetKind = z.infer<typeof assetKindSchema>;
+export const artworkSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('image'), value: thumbnailSchema }),
+  z.object({ kind: z.literal('progress'), value: progressSchema }),
+  z.object({ kind: z.literal('unavailable') }),
+]);
+export type Artwork = z.infer<typeof artworkSchema>;
 const windowSchema = z.object({
   id,
   applicationId: id,
@@ -71,6 +79,31 @@ export const snapshotSchema = z.object({
   backends: z.array(backendSchema),
   applications: z.array(applicationSchema),
   windows: z.array(windowSchema),
+  commands: z
+    .object({
+      launchers: z.array(z.object({ token: id, label: z.string() })),
+      closeApps: z.record(id, id),
+      returnControl: id.nullable(),
+    })
+    .default({ launchers: [], closeApps: {}, returnControl: null }),
+  exchange: z.object({ targetId: id, token: id }).nullable().default(null),
+  microphone: z
+    .object({ targetId: id, token: id, enabled: z.boolean() })
+    .nullable()
+    .default(null),
+  displays: z
+    .array(
+      z.object({
+        id,
+        backendId: id,
+        name: z.string(),
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+        primary: z.boolean(),
+        mapped: z.boolean(),
+      }),
+    )
+    .default([]),
   mediaSessions: z.array(mediaSchema),
   mappings: z.array(z.object({ windowId: id })),
 });

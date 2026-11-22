@@ -40,10 +40,23 @@ impl Icon {
     }
 
     pub(super) fn from_image(image: &tauri::image::Image<'_>) -> Result<Self> {
-        let width = image.width() as usize;
-        let height = image.height() as usize;
-        let mut bgra = Vec::with_capacity(image.rgba().len());
-        for p in image.rgba().as_chunks::<4>().0 {
+        Self::from_rgba(image.width(), image.height(), image.rgba())
+    }
+
+    pub(super) fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
+        if !(1..=1024).contains(&width)
+            || !(1..=1024).contains(&height)
+            || rgba.len() != (width * height * 4) as usize
+        {
+            return Err(Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "Invalid icon extent",
+            ));
+        }
+        let width = width as usize;
+        let height = height as usize;
+        let mut bgra = Vec::with_capacity(rgba.len());
+        for p in rgba.as_chunks::<4>().0 {
             let premultiply = |c: u8| ((u16::from(c) * u16::from(p[3]) + 127) / 255) as u8;
             bgra.extend_from_slice(&[
                 premultiply(p[2]),

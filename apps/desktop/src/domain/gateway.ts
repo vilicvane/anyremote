@@ -1,8 +1,35 @@
-import type { DirectorySnapshot, MediaAction, Progress } from './model';
+import type {
+  Artwork,
+  AssetKind,
+  DirectorySnapshot,
+  MediaAction,
+  Progress,
+} from './model';
+
+export interface WindowAssets {
+  read(windowId: string, kind: AssetKind): Promise<Artwork>;
+  subscribe(
+    listener: (windowId: string, kind: AssetKind) => void,
+  ): Promise<() => void>;
+}
+
+export type ExchangeAction = 'pushClipboard' | 'pullClipboard' | 'sendFiles';
+export interface ClipboardExchange {
+  start(
+    token: string,
+    operation: string,
+    action: ExchangeAction,
+  ): Promise<boolean>;
+  cancel(token: string, operation: string): Promise<void>;
+}
 
 /** Session data and intent boundary. Native handles and transport details stay in adapters. */
 export interface ClientGateway {
+  runRemoteCommand?(token: string): Promise<void>;
   readonly environment: 'desktop' | 'browser';
+  readonly windowAssets?: WindowAssets;
+  readonly clipboard?: ClipboardExchange;
+  setMicrophone?(token: string, enabled: boolean): Promise<void>;
   reconnectRemote?(): Promise<void>;
   snapshot(): Promise<DirectorySnapshot>;
   subscribe(
@@ -10,6 +37,7 @@ export interface ClientGateway {
   ): Promise<() => void>;
   openWindow(windowId: string): Promise<void>;
   closeWindow(windowId: string): Promise<void>;
+  selectDisplay(displayId: string, open: boolean): Promise<void>;
   controlMedia(sessionId: string, action: MediaAction): Promise<void>;
   setProgress(windowId: string, progress: Progress): Promise<void>;
   showLibrary(): Promise<void>;

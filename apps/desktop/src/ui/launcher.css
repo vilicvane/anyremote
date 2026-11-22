@@ -633,3 +633,12 @@
     height: 44px;
   }
 }
+
+.launcher-return {
+  color: var(--launcher-accent, #78a9ff);
+  background: transparent;
+  border: 0;
+  padding: 4px 8px;
+  font: inherit;
+  cursor: pointer;
+}

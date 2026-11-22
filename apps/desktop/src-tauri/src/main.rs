@@ -33,7 +33,13 @@ fn main() {
         #[cfg(not(windows))]
         let directory = model::Directory::demo()?;
         let host = host::Host::new(directory);
-        tauri::Builder::default()
+        let builder = tauri::Builder::default();
+        // Our surfaces receive window-bound pointer and keyboard messages. Tao's
+        // optional raw-device registration can prevent the launcher's shortcut
+        // hook from receiving Win+R while one of those surfaces is foreground.
+        #[cfg(windows)]
+        let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
+        builder
             .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
                 launcher::show_or_report(app);
             }))
@@ -54,6 +60,16 @@ fn main() {
             .invoke_handler(tauri::generate_handler![
                 host::directory_snapshot,
                 host::open_mapped_window,
+                host::select_remote_display,
+                host::run_remote_command,
+                #[cfg(windows)]
+                host::read_window_asset,
+                #[cfg(windows)]
+                host::exchange_clipboard,
+                #[cfg(windows)]
+                host::set_remote_microphone,
+                #[cfg(windows)]
+                host::cancel_exchange,
                 host::close_mapped_window,
                 host::control_media,
                 host::set_window_progress,

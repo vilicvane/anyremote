@@ -35,22 +35,39 @@ pub fn identify_remote_viewer(
     hwnd: isize,
     backend_id: &str,
     application_id: &str,
+    window_key: Option<&str>,
 ) -> Result<(), String> {
-    thread_local! {
-        // One native viewer per thread. The thread exits after destroying its
-        // HWND, so both WM_SETICON slots retain a live icon until destruction.
-        static FALLBACK: ::windows::core::Result<windows::Icon> =
-            windows::Icon::from_image(&crate::icons::fallback());
-    }
     let hwnd = ::windows::Win32::Foundation::HWND(hwnd as _);
+    crate::launcher::bind_mapped_shortcut(hwnd);
     let identity = windows::application_id(backend_id, application_id);
     windows::install(hwnd, &identity, true)
         .map_err(|e| format!("无法设置远端窗口任务栏身份：{e}"))?;
-    FALLBACK.with(|icon| {
-        icon.as_ref()
-            .map(|icon| icon.set_on(hwnd))
-            .map_err(|e| format!("无法设置远端窗口图标：{e}"))
-    })
+    mapped_assets::bind(hwnd, window_key).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[path = "mapped_shell_assets.rs"]
+mod mapped_assets;
+
+#[cfg(windows)]
+pub(crate) fn request_remote_attention(key: &str) {
+    mapped_assets::attention(key);
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_remote_viewer_asset(key: &str, asset: &anyremote_session::WindowAsset) {
+    if let Err(error) = mapped_assets::apply(key, asset) {
+        diagnostic!("Cannot update mapped taskbar artwork: {error}");
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn invalidate_remote_preview(
+    app: &tauri::AppHandle,
+    key: String,
+    kind: anyremote_session::WindowAssetKind,
+) {
+    launcher::invalidate(app, key, kind);
 }
 
 /// Installs identity before the hidden window is shown. COM values and subclass

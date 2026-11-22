@@ -9,6 +9,10 @@ import {
 
 /** Browser-only acceptance adapter. Desktop state is owned by the Rust host. */
 export class BrowserGateway implements ClientGateway {
+  async selectDisplay(): Promise<void> {
+    throw new Error('此连接没有远端显示器。');
+  }
+
   readonly environment = 'browser' as const;
   private state = snapshotSchema.parse(workspace);
   private readonly listeners = new Set<(snapshot: DirectorySnapshot) => void>();

@@ -9,8 +9,55 @@ pub struct Directory {
     pub backends: Vec<Backend>,
     pub applications: Vec<Application>,
     pub windows: Vec<RemoteWindow>,
+    #[serde(default)]
+    pub displays: Vec<RemoteDisplay>,
+    #[serde(default)]
+    pub commands: RemoteCommands,
+    pub exchange: Option<ExchangeTarget>,
+    pub microphone: Option<MicrophoneTarget>,
     pub media_sessions: Vec<MediaSession>,
     pub mappings: Vec<Mapping>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCommands {
+    pub launchers: Vec<LaunchEntry>,
+    pub close_apps: std::collections::BTreeMap<String, String>,
+    pub return_control: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LaunchEntry {
+    pub token: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeTarget {
+    pub target_id: String,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicrophoneTarget {
+    pub target_id: String,
+    pub token: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDisplay {
+    pub id: String,
+    pub backend_id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    pub mapped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

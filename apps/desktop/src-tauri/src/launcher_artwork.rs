@@ -1,0 +1,244 @@
+//! DWM asks synchronously. Answer with the last owned image and wake DWM
+//! when the first authorized catalog pixels arrive on the launcher's UI thread.
+use super::*;
+use tauri::{AppHandle, image::Image};
+use tokio::sync::Semaphore;
+
+#[derive(Clone)]
+pub(super) struct Reader {
+    app: AppHandle,
+    icons: Arc<Semaphore>,
+    captures: Arc<Semaphore>,
+}
+impl Reader {
+    pub(super) fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            icons: Arc::new(Semaphore::new(3)),
+            captures: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+enum Demand {
+    #[default]
+    Idle,
+    Pending,
+    Invalidated,
+    Known,
+}
+
+pub(super) struct RemoteArtwork {
+    reader: Reader,
+    icon: Cell<Demand>,
+    thumb: Cell<Demand>,
+    icon_image: RefCell<Option<Rc<Image<'static>>>>,
+    installed: RefCell<Option<Icon>>,
+    thumbnail: RefCell<Option<Rc<Thumbnail>>>,
+}
+
+struct Thumbnail {
+    image: Image<'static>,
+    native: Rc<Bitmap>,
+}
+
+impl RemoteArtwork {
+    pub(super) fn new(reader: Reader) -> Self {
+        Self {
+            reader,
+            icon: Default::default(),
+            thumb: Default::default(),
+            icon_image: Default::default(),
+            installed: Default::default(),
+            thumbnail: Default::default(),
+        }
+    }
+    pub(super) fn thumbnail(&self, width: u32, height: u32) -> Result<Option<Rc<Bitmap>>> {
+        let Some(cached) = self.thumbnail.borrow().clone() else {
+            return Ok(None);
+        };
+        if cached.image.width() <= width && cached.image.height() <= height {
+            return Ok(Some(cached.native.clone()));
+        }
+        Bitmap::from_thumbnail(&cached.image, width, height).map(|small| Some(Rc::new(small)))
+    }
+    pub(super) fn icon_image(&self) -> Option<Rc<Image<'static>>> {
+        self.icon_image.borrow().clone()
+    }
+
+    fn demand(&self, kind: WindowAssetKind) -> Option<&Cell<Demand>> {
+        match kind {
+            WindowAssetKind::Icon => Some(&self.icon),
+            WindowAssetKind::Thumbnail => Some(&self.thumb),
+            WindowAssetKind::TaskbarProgress => None,
+        }
+    }
+
+    pub(super) fn request(&self, target: &Target, kind: WindowAssetKind) {
+        let Some(state) = self.demand(kind) else {
+            return;
+        };
+        if !target.alive.load(Ordering::Acquire) || state.get() != Demand::Idle {
+            return;
+        }
+        state.set(Demand::Pending);
+        let reader = self.reader.clone();
+        let key = target.entry.window_id.clone();
+        let alive = target.alive.clone();
+        tauri::async_runtime::spawn(async move {
+            // A catalog WGC capture is single-flight on the Windows host.
+            // Waiting for another thumbnail must leave capacity for cheap icons.
+            let available = if kind == WindowAssetKind::Thumbnail {
+                &reader.captures
+            } else {
+                &reader.icons
+            };
+            let Ok(slot) = available.acquire().await else {
+                return;
+            };
+            if !alive.load(Ordering::Acquire) {
+                return;
+            }
+            let result = reader
+                .app
+                .state::<Host>()
+                .read_remote_asset(&key, kind)
+                .await;
+            drop(slot);
+            let app = reader.app.clone();
+            let _ = reader.app.run_on_main_thread(move || {
+                if alive.load(Ordering::Acquire)
+                    && let Some((proxy, target)) = lookup(&app, &key)
+                    && let Some(remote) = &target.remote
+                {
+                    remote.completed(proxy, &target, kind, result);
+                }
+            });
+        });
+    }
+
+    fn changed(&self, hwnd: HWND, target: &Target, kind: WindowAssetKind) {
+        let Some(state) = self.demand(kind) else {
+            return;
+        };
+        match state.get() {
+            Demand::Pending | Demand::Invalidated => state.set(Demand::Invalidated),
+            Demand::Known => {
+                state.set(Demand::Idle);
+                if kind == WindowAssetKind::Icon {
+                    self.request(target, kind);
+                } else {
+                    // Retain the last frame until DWM actually asks again.
+                    // SAFETY: the caller looked up this still-live UI-thread proxy.
+                    let _ = unsafe { DwmInvalidateIconicBitmaps(hwnd) };
+                }
+            }
+            Demand::Idle => {}
+        }
+    }
+
+    fn completed(
+        &self,
+        hwnd: HWND,
+        target: &Target,
+        kind: WindowAssetKind,
+        result: std::result::Result<WindowAsset, String>,
+    ) {
+        let Some(state) = self.demand(kind) else {
+            return;
+        };
+        if state.get() == Demand::Invalidated {
+            state.set(Demand::Idle);
+            self.request(target, kind);
+            return;
+        }
+        let Ok(asset) = result else {
+            // A later DWM request may retry a transient read failure.
+            state.set(Demand::Idle);
+            return;
+        };
+        if asset.kind() != kind {
+            state.set(Demand::Idle);
+            return;
+        }
+        state.set(Demand::Known);
+        match asset {
+            WindowAsset::Thumbnail(bitmap) => {
+                let image = Image::new_owned(bitmap.rgba, bitmap.width, bitmap.height);
+                let Ok(native) = Bitmap::from_thumbnail(&image, image.width(), image.height())
+                else {
+                    state.set(Demand::Idle);
+                    return;
+                };
+                // Most DWM requests exceed the small catalog capture. Prepare
+                // its reusable native DIB before inviting another Shell callback.
+                self.thumbnail.replace(Some(Rc::new(Thumbnail {
+                    image,
+                    native: Rc::new(native),
+                })));
+            }
+            WindowAsset::Unavailable(WindowAssetKind::Thumbnail) => {
+                self.thumbnail.take();
+            }
+            WindowAsset::Icon(bitmap) => {
+                let Ok(icon) = Icon::from_rgba(bitmap.width, bitmap.height, &bitmap.rgba) else {
+                    state.set(Demand::Idle);
+                    return;
+                };
+                icon.set_on(hwnd);
+                self.installed.replace(Some(icon));
+                self.icon_image.replace(Some(Rc::new(Image::new_owned(
+                    bitmap.rgba,
+                    bitmap.width,
+                    bitmap.height,
+                ))));
+            }
+            WindowAsset::Unavailable(WindowAssetKind::Icon) => {
+                target.icon.set_on(hwnd);
+                self.installed.take();
+                self.icon_image.take();
+            }
+            _ => return,
+        }
+        // SAFETY: the current UI-thread group still owns this proxy HWND.
+        if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
+            diagnostic!("Cannot refresh taskbar thumbnail: {error}");
+        }
+    }
+}
+
+fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
+    let parent = app.get_webview_window("main")?.hwnd().ok()?;
+    let mut data = 0;
+    // SAFETY: only called by run_on_main_thread. The live parent owns this
+    // subclass's Box<Rc<Group>>. No native call occurs while borrowing it.
+    let group = unsafe {
+        if !GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data)).as_bool() {
+            return None;
+        }
+        Rc::clone(&*(data as *const Rc<Group>))
+    };
+    if !group.alive.load(Ordering::Acquire) {
+        return None;
+    }
+    let proxy = group
+        .proxies
+        .iter()
+        .find(|p| p.target.entry.window_id == key)?;
+    Some((proxy.hwnd.get(), proxy.target.clone()))
+}
+
+pub(in crate::shell) fn invalidate(app: &AppHandle, key: String, kind: WindowAssetKind) {
+    if kind == WindowAssetKind::TaskbarProgress {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some((hwnd, target)) = lookup(&handle, &key)
+            && let Some(remote) = &target.remote
+        {
+            remote.changed(hwnd, &target, kind);
+        }
+    });
+}

@@ -282,6 +282,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         ],
         callback,
         false,
+        None,
     )
     .unwrap();
 
@@ -359,11 +360,25 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     assert!(group.alive.load(Ordering::Acquire));
 
     let entries = group.entries.borrow().clone();
-    install_group(parent.handle(), entries.clone(), Rc::new(|_, _| {}), false).unwrap();
+    install_group(
+        parent.handle(),
+        entries.clone(),
+        Rc::new(|_, _| {}),
+        false,
+        None,
+    )
+    .unwrap();
     assert!(group.alive.load(Ordering::Acquire));
     let mut updated = entries;
     updated[0].title = "Renamed editor".into();
-    install_group(parent.handle(), updated.clone(), Rc::new(|_, _| {}), false).unwrap();
+    install_group(
+        parent.handle(),
+        updated.clone(),
+        Rc::new(|_, _| {}),
+        false,
+        None,
+    )
+    .unwrap();
     assert!(group.alive.load(Ordering::Acquire));
     let mut title = [0; 40];
     // SAFETY: the original hidden proxy remains live on this test thread.
@@ -374,7 +389,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         "Renamed editor"
     );
     updated.pop();
-    install_group(parent.handle(), updated, Rc::new(|_, _| {}), false).unwrap();
+    install_group(parent.handle(), updated, Rc::new(|_, _| {}), false, None).unwrap();
     assert!(!group.alive.load(Ordering::Acquire));
 
     parent.destroy();

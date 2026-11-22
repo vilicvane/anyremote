@@ -36,7 +36,8 @@ use windows::Win32::{
 };
 
 const ACTIVATE: u32 = WM_APP + 1;
-const MASK_TAG: usize = 0x4152_5749;
+pub(super) const MASK_TAG: usize = 0x4152_5749;
+pub(super) static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static KEY: Cell<KeyState> = const { Cell::new(KeyState::new(false)) };
@@ -126,6 +127,7 @@ impl Shortcut {
                         return;
                     }
                 };
+                INSTALLED.store(true, Ordering::Release);
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
@@ -242,6 +244,7 @@ impl Hook {
 
 impl Drop for Hook {
     fn drop(&mut self) {
+        INSTALLED.store(false, Ordering::Release);
         if !release_pending_mask() {
             diagnostic!("Cannot release the launcher shortcut's non-modifier mask key");
         }
