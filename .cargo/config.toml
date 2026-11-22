@@ -1,0 +1,10 @@
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# opusic-sys builds its bundled C sources with CMake. Use libopus's own
+# static-runtime option so standalone Windows products work on a clean OS.
+# Target-specific names leave other platforms and their toolchains untouched.
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "apps/windows-audio-render/opus-msvc.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc = { value = "apps/windows-audio-render/opus-msvc.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_i686_pc_windows_msvc = { value = "apps/windows-audio-render/opus-msvc.cmake", relative = true }
