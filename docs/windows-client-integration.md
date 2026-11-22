@@ -122,7 +122,9 @@ ControlRequest 的实际 JSON 示例：
 
 会话的物理显示缩放同时影响同一显示器上的多个窗口。首次追加并行视图前，Host 先归还独占的 IDD DPI 和相应窗口放置。多窗口期间仍向选中的 attachment 发送 `SetWindowViewport`。Host 保持显示器实际 DPI，按源显示器与客户端 DPI 换算该窗口的客户区，在新捕获上返回 `Preserved` 和 `min_mapping_id`。切换选中窗口会保留其他窗口各自的布局，关闭单个映射按原来的窗口身份归还布局。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
 
-VIEW2 与 UI2 的配套开发包已实际切换 235×400 竖窗和 640×254 横窗，两者各自收到新的映射下限。分别修改两个源窗口的文字后，客户端各自的字形像素独立更新。本机原始记录为 `artifacts/desktop-mode-20261122/new-multi-{select,pixel}.json`。不同 IDD 上同时给每个窗口单独设置显示 DPI 仍是另外的能力。
+VIEW2 与 UI2 的配套开发包已实际切换 235×400 竖窗和 640×254 横窗，两者各自收到新的映射下限。分别向两个客户端窗口键入 7 和 9，源端对应的编辑框各自收到一个字符。关闭竖窗映射后，横窗继续接收输入，源窗口与文字均保留。本机原始记录在 `artifacts/desktop-mode-20261122/` 的 `new-multi-{select,pixel}.json`、`pair-input.jsonl` 和 `pair-after-close.json`。
+
+四窗口复验在同一开发版连接打开四个原生映射。四个源编辑框从空白切换到各自的字形后，客户端四个采样区的着墨像素从零分别变为 379、307、276、140。重新选择时仍为同四个 HWND，逐一关闭映射后，源端四个 HWND、窗口位置和客户区尺寸与初始值一致。原始记录为同目录的 `quad-{initial,pixels,returned}.json` 和 `quad-{reselected,close}.jsonl`。这轮使用同一显示 DPI。多窗口在不同 IDD 输出上各自重绘的验收方法见[预研双路 DPI 记录](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)。
 
 ### 映射前读取图标、缩略图和进度
 
