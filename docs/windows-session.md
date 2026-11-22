@@ -28,6 +28,12 @@ Windows 会话 ID、线上 session/connection ID、APP ID、attachment ID、键�
 
 本机原始证据在忽略目录 `artifacts/desktop-dpi-20261122/managed-06/`。早期 `managed-03/04` 暴露了写入后的短暂窗口观察竞争，`managed-05` 发现 Shell 报告的缩放档位可落后于实际显示 DPI。后端现在按原生有效 DPI、该次配置请求和变更后的新捕获确认结果。
 
+多窗口运行时，IDD 接受逐路径缩放，也接受替换整个拓扑的请求。窗口分离后，Windows 的 DPI 读数可能暂时仍是还原前的值。Host `5a775bd` 在增减显示路径前等待在途缩放得到确认，避免新增第三个窗口时把后台窗口已经提交的还原覆盖。已有显示路径仍可独立操作。回归用例覆盖还原期间增减路径、写入结果未确定和关闭后重新分配同一条路径。见[显示拓扑测试](../apps/windows-host/src/remote_display/topology_tests.rs)。
+
+2026-11-22，独立测试机 `ANYREMOTE-ID4`（26300.9457）的 SetupAPI 发布 `oem3.inf`，正式协调器在原普通用户会话进入 `Active`，软件 Host 实际监听 guest 回环。该次启动使用 `28e9053` 的配套 Host 和诊断客户端，注册 `text-a`、`text-b` 两个原生编辑窗口的启动器。本机启动回执在 `artifacts/windows-id4-20261122/session-deployment-02/ready-handoff.json`。
+
+ID4 的 `stage-dual-oracle` 在一个 QUIC 连接上保留两个窗口。A 在 `DISPLAY1`、B 在 `DISPLAY3` 时，实际 DPI 依次为 A96/B144、A192/B144、A192/B120。原生 EDIT 字体高度对应为 12/18、24/18、24/15 像素。每次更改均收到新的 `viewport_presented`，并从相关的解码帧取样 36 个像素。逐窗分离后，两个原 HWND 及各自文本保留，均回到 `DISPLAY1`、96 DPI、原外框和 884×681 客户区。另一轮 `stage-active-one` 中，B 首次从 96 升到 144 DPI 时，请求 816×552，实际为 810×535。两个回执均保存在 `artifacts/desktop-multi-dpi-20261122/native-proof/`。这些结果覆盖该 VM 内的软件回环和原生编辑器。
+
 自定义 DPI 会遇到系统取整。`managed-07` 请求 128 DPI，驱动提交 133% 提示，A9457 实际采用 120 DPI，旧实现因等待 128 而超时。当前 Host 优先使用源端已经生效的精确 DPI；需要调整且原档可恢复时选择最接近的标准远端档位。物理客户区按所选源 DPI 与客户端 DPI 的比例换算。源显示、逐显示器感知的窗口和新画面均确认后，精确匹配回报 `Adapted`，邻近档回报 `Adjusted`。无法安全更改显示时沿用 `Preserved`。[微软对远程 IDD 缩放提示的说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ns-iddcx-iddcx_displayconfigpath)
 
 同机 `managed-09` 在同一 HWND 和 attachment 上依次请求 96、128、144、192、128、192 DPI。两次 128 都得到 `Adjusted`，源屏和窗口实际为 120 DPI，本地 840×580 对应源客户区 788×544。远端编辑框在点击后取得焦点，收到数字和退格，文本长度依次为 0、1、0。最后从 192 DPI 分离，源窗恢复到最初的 96 DPI、884×681 和 12 像素字体，租约回到 Available。每步的原生数据、源字形与解码图像保存在 `artifacts/desktop-dpi-20261122/managed-09/`。
