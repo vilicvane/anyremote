@@ -2,6 +2,38 @@ use super::*;
 use crate::test_support::header;
 
 #[test]
+fn selection_hit_waits_for_activation_and_a_currently_presented_input_revision() {
+    use crate::test_support::{surfaces, window};
+    let now = Instant::now();
+    let mut input = InputState::default();
+    input.focus(true);
+    input.activate(1, 10, 8, now);
+    let windows = [window(true, 12)];
+    let parked = header(8, 10);
+    let fresh = header(9, 12);
+    assert!(!input.selection_hit_ready(&parked, &windows));
+    assert!(!input.selection_hit_ready(&fresh, &windows));
+    input
+        .activation(1, ActivationOutcome::Foreground, 20, 12)
+        .unwrap();
+    acknowledge_reset(&mut input);
+    assert!(!input.selection_hit_ready(&parked, &windows));
+    input.poll(Some(&fresh), true, &windows, now).unwrap();
+    assert!(input.selection_hit_ready(&fresh, &windows));
+    assert!(!input.selection_hit_ready(&parked, &windows));
+
+    let mut background = header(10, 15);
+    surfaces(&mut background)[0].foreground = false;
+    let windows = [window(false, 15)];
+    input.activate(2, 10, 9, now);
+    input
+        .activation(2, ActivationOutcome::NotForeground, 20, 15)
+        .unwrap();
+    assert!(!input.selection_hit_ready(&fresh, &windows));
+    assert!(input.selection_hit_ready(&background, &windows));
+}
+
+#[test]
 fn modal_activation_waits_for_that_surface_revision_not_the_root_revision() {
     let mut input = InputState::default();
     input.focus(true);

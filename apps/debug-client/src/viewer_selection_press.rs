@@ -72,7 +72,7 @@ impl SelectionPress {
         })
     }
 
-    fn matches(&self, frame: &VideoHeader, now: Instant) -> bool {
+    pub fn matches(&self, frame: &VideoHeader, now: Instant) -> bool {
         now < self.expires
             && self.frame.attachment == frame.attachment
             && self.frame.stream_id == frame.stream_id

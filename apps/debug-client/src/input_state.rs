@@ -25,6 +25,26 @@ struct Barrier {
     deadline: Instant,
 }
 
+impl Barrier {
+    fn admits(self, header: &VideoHeader, windows: &[WindowInfo]) -> bool {
+        let revision = windows
+            .iter()
+            .find(|w| w.window_id == self.window)
+            .map_or(0, |w| w.geometry.input_revision);
+        header.attachment == self.attachment
+            && header.mapping_id > self.mapping
+            && (matches!(header.mapping, ViewMapping::Desktop { .. }) && self.window == 0
+                || header.mapping.surfaces().iter().any(|surface| {
+                    if self.window == 0 {
+                        surface.enabled && surface.foreground
+                    } else {
+                        surface.window_id == self.window
+                            && surface.geometry.input_revision >= revision.max(self.input_revision)
+                    }
+                }))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Handshake {
     Dormant,
@@ -135,6 +155,25 @@ impl Default for InputState {
 }
 
 impl InputState {
+    /// A newly selected viewer may still be painting its parked, background
+    /// frame while Activate is in flight. A native hit query uses the same
+    /// input revision and picture barrier as the eventual button gesture.
+    pub fn selection_hit_ready(&self, frame: &VideoHeader, windows: &[WindowInfo]) -> bool {
+        match self.phase {
+            Handshake::Ready => frame.mapping.surfaces().iter().any(|surface| {
+                surface.enabled
+                    && surface.foreground
+                    && windows.iter().any(|w| {
+                        w.window_id == surface.window_id
+                            && w.foreground
+                            && surface.geometry.input_revision >= w.geometry.input_revision
+                    })
+            }),
+            Handshake::ClickMapping(barrier) => barrier.admits(frame, windows),
+            _ => false,
+        }
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -503,22 +542,7 @@ impl InputState {
         let Some(header) = header else {
             return Ok(Vec::new());
         };
-        let input_revision = windows
-            .iter()
-            .find(|window| window.window_id == barrier.window)
-            .map_or(0, |window| window.geometry.input_revision);
-        let fresh = header.attachment == barrier.attachment
-            && header.mapping_id > barrier.mapping
-            && (matches!(header.mapping, ViewMapping::Desktop { .. }) && barrier.window == 0
-                || header.mapping.surfaces().iter().any(|surface| {
-                    if barrier.window == 0 {
-                        surface.enabled && surface.foreground
-                    } else {
-                        surface.window_id == barrier.window
-                            && surface.geometry.input_revision
-                                >= input_revision.max(barrier.input_revision)
-                    }
-                }));
+        let fresh = barrier.admits(header, windows);
         let foreground = foreground && crate::input_gate::input_ready(&header.mapping);
         let compatible = self.gesture.iter().all(|g| {
             g.attachment == header.attachment

@@ -262,15 +262,32 @@ impl Client {
         if !self.input_geometry_ready() {
             return Ok(());
         }
-        let Some(press) = self.view.selection_press.take() else {
+        let Some(press) = self.view.selection_press.as_ref() else {
             return Ok(());
         };
-        if self.view.viewer.has_input_focus()
-            && self.core.input.focused()
-            && let Some(frame) = self.view.video.header()
-            && self.core.accepts_view_frame(frame)
-            && let Some(events) = press.events(frame, Instant::now())
+        let now = Instant::now();
+        let Some(frame) = self.view.video.header().filter(|f| {
+            self.view.viewer.has_input_focus()
+                && self.core.input.focused()
+                && self.core.accepts_view_frame(f)
+                && press.matches(f, now)
+        }) else {
+            self.view.selection_press = None;
+            return Ok(());
+        };
+        if !self
+            .core
+            .input
+            .selection_hit_ready(frame, &self.core.windows)
         {
+            return Ok(());
+        }
+        let press = self
+            .view
+            .selection_press
+            .take()
+            .expect("checked pending selection");
+        if let Some(events) = press.events(frame, now) {
             for event in events {
                 self.native_pointer(event)?;
             }
