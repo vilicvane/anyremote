@@ -173,7 +173,9 @@ impl Client {
             .core
             .attached()
             .ok()
-            .filter(|_| self.core.remote_allowed() && !self.core.is_desktop())
+            .filter(|_| {
+                self.core.remote_allowed() && (!self.core.is_desktop() || self.core.desktop_text)
+            })
             .map(|attachment| (attachment, self.core.input.epoch()));
         let frame = self.view.video.header();
         let target = authority.and_then(|(attachment, keyboard_epoch)| {
@@ -187,31 +189,53 @@ impl Client {
             {
                 return None;
             }
-            let window = frame
-                .mapping
-                .surfaces()
-                .iter()
-                .find(|surface| {
-                    surface.foreground
-                        && surface.enabled
-                        && self.core.windows.iter().any(|w| {
-                            w.window_id == surface.window_id
-                                && w.foreground
-                                && w.enabled
-                                && w.visible
-                                && !w.minimized
-                                && w.role != anyremote_session::WindowRole::Menu
-                                && w.geometry.input_revision == surface.geometry.input_revision
-                        })
-                })?
-                .window_id;
+            let (window, desktop_revision) = if self.core.is_desktop() {
+                let w = crate::ime::desktop_window(frame, &self.core.windows)?;
+                (w.window_id, Some(w.geometry.input_revision))
+            } else {
+                (
+                    frame
+                        .mapping
+                        .surfaces()
+                        .iter()
+                        .find(|surface| {
+                            surface.foreground
+                                && surface.enabled
+                                && self.core.windows.iter().any(|w| {
+                                    w.window_id == surface.window_id
+                                        && w.foreground
+                                        && w.enabled
+                                        && w.visible
+                                        && !w.minimized
+                                        && w.role != anyremote_session::WindowRole::Menu
+                                        && w.geometry.input_revision
+                                            == surface.geometry.input_revision
+                                })
+                        })?
+                        .window_id,
+                    None,
+                )
+            };
             Some(crate::ime::Target {
                 attachment,
                 keyboard_epoch,
                 window,
+                desktop_revision,
             })
         });
-        if let Some(command) = self.ime.next(target, authority) {
+        let placement = frame.and_then(|header| {
+            self.view.viewer.ime_placement(
+                header,
+                self.ime.placement_in_image(header, &self.core.windows)?,
+            )
+        });
+        if self.core.is_desktop() && placement.is_none() {
+            self.ime.lost_placement();
+        }
+        if let Some(command) = self
+            .ime
+            .next(target, authority, frame.map(|h| h.mapping_id))
+        {
             match self.core.text_request(0, command.clone(), Instant::now()) {
                 Ok(wire) => self.ime.sent(wire, &command),
                 Err(error) => {
@@ -220,15 +244,16 @@ impl Client {
                 }
             }
         }
-        let placement = frame.and_then(|header| {
-            self.view
-                .viewer
-                .ime_placement(header, self.ime.placement_in_image(header)?)
-        });
+        let placement = self.ime.editor().and(placement);
+        let desktop = self.core.is_desktop();
+        let admitted = !desktop || (target.is_some() && placement.is_some());
+        if desktop {
+            crate::native_ime::physical_only(self.view.viewer.surface_hwnd(), !admitted);
+        }
         crate::native_ime::sync(
             self.view.viewer.surface_hwnd(),
-            self.ime.editor(),
-            self.ime.context(),
+            self.ime.editor().filter(|_| admitted),
+            self.ime.context().filter(|_| admitted),
             placement,
         );
         if self.ime_unavailable && self.ime.editor().is_some() {
@@ -284,7 +309,7 @@ impl Client {
             self.recovering_picture = false;
             self.ime_unavailable = false;
             self.desktop_picture = None;
-            crate::native_ime::desktop_mode(
+            crate::native_ime::physical_only(
                 self.view.viewer.surface_hwnd(),
                 matches!(current, Some(SelectionTarget::Desktop(_))),
             );
@@ -1136,8 +1161,28 @@ impl Client {
             }
             Command::Release => self.core.release_input(id, now)?,
             Command::TextOpen { window_id } => {
-                self.core
-                    .text(id, anyremote_session::TextCommand::Open { window_id }, now)?
+                let command = if self.core.is_desktop() {
+                    ensure!(
+                        self.core.desktop_text && self.input_geometry_ready(),
+                        "desktop text requires a supported, current display mapping"
+                    );
+                    let frame = self
+                        .view
+                        .video
+                        .header()
+                        .context("desktop text requires a presented frame")?;
+                    let window = crate::ime::desktop_window(frame, &self.core.windows)
+                        .filter(|w| w.window_id == window_id)
+                        .context("requested APP must be foreground on this display")?;
+                    anyremote_session::TextCommand::OpenDesktop {
+                        window_id,
+                        mapping_id: frame.mapping_id,
+                        input_revision: window.geometry.input_revision,
+                    }
+                } else {
+                    anyremote_session::TextCommand::Open { window_id }
+                };
+                self.core.text(id, command, now)?
             }
             Command::TextSnapshot { generation } => self.core.text(
                 id,
@@ -1449,7 +1494,21 @@ impl Client {
                 }
             }
             viewer::Event::Ime(editor, edit) => {
-                if !self.core.is_desktop() && self.input_geometry_ready() {
+                if self.input_geometry_ready()
+                    && (!self.core.is_desktop()
+                        || self.core.desktop_text
+                            && self
+                                .view
+                                .video
+                                .header()
+                                .and_then(|h| {
+                                    self.view.viewer.ime_placement(
+                                        h,
+                                        self.ime.placement_in_image(h, &self.core.windows)?,
+                                    )
+                                })
+                                .is_some())
+                {
                     self.ime.enqueue(editor, edit);
                 }
             }

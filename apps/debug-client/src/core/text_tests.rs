@@ -411,6 +411,28 @@ fn text_result_cannot_acknowledge_keyboard_reset_or_replay_unknown_text() {
 }
 
 #[test]
+fn a_desktop_without_the_text_capability_keeps_all_editor_requests_local() {
+    let now = Instant::now();
+    let mut core = active();
+    core.attachment.as_mut().unwrap().target = ViewTarget::Desktop { display_id: 3 };
+    for command in [
+        TextCommand::Open { window_id: 20 },
+        TextCommand::OpenDesktop {
+            window_id: 20,
+            mapping_id: 9,
+            input_revision: 4,
+        },
+        TextCommand::Snapshot { generation: 3 },
+    ] {
+        assert!(core.text(2, command, now).is_err());
+    }
+    assert!(core.take_effects().is_empty());
+    core.desktop_text = true;
+    core.on_disconnected("fixture closed").unwrap();
+    assert!(!core.desktop_text);
+}
+
+#[test]
 fn explicit_detach_returns_pending_reply_while_cleanup_waits_without_new_attachment() {
     let now = Instant::now();
     let mut core = active();

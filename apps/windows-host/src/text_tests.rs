@@ -4,6 +4,28 @@ fn id(value: u64) -> RequestId {
     RequestId::new(value).unwrap()
 }
 
+#[test]
+fn configured_app_text_service_never_opens_an_unproven_desktop_target() {
+    let mut host = TextHost::new(Some(PathBuf::from("unused-app-tip.dll")));
+    for window_id in [11, 12] {
+        let denied = host
+            .command(
+                7,
+                1,
+                id(2),
+                &TextCommand::OpenDesktop {
+                    window_id,
+                    mapping_id: 3,
+                    input_revision: 4,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(denied.kind, FailureKind::Unavailable);
+        assert!(host.owner().is_none());
+        assert!(host.event().is_none());
+    }
+}
+
 fn active() -> Lifecycle {
     let mut state = Lifecycle::opening(id(1));
     let ready = state.receive(Event::Ready {

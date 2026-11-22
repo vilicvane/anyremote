@@ -13,6 +13,36 @@ fn input(command: TextCommand) -> InputRequest {
 }
 
 #[test]
+fn desktop_text_requires_an_explicit_capability_and_a_presented_target() {
+    let legacy = serde_json::json!({"Welcome":{"version":4,"session_id":1,"connection_id":2,
+        "clipboard_exchange":false,"app_audio":false,"microphone":false}});
+    let event: ServerEvent = serde_json::from_value(legacy).unwrap();
+    assert!(matches!(
+        event,
+        ServerEvent::Welcome {
+            desktop_text: false,
+            ..
+        }
+    ));
+    assert!(
+        serde_json::to_value(event).unwrap()["Welcome"]
+            .get("desktop_text")
+            .is_none()
+    );
+    for (window_id, mapping_id, input_revision) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (8, 41, 2)] {
+        let request = input(TextCommand::OpenDesktop {
+            window_id,
+            mapping_id,
+            input_revision,
+        });
+        assert_eq!(
+            request.validate().is_ok(),
+            window_id != 0 && mapping_id != 0 && input_revision != 0
+        );
+    }
+}
+
+#[test]
 fn text_requests_require_outer_generations_and_do_not_expose_unscoped_abort() {
     input(TextCommand::Open { window_id: 4 })
         .validate()

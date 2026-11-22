@@ -106,6 +106,7 @@ pub(crate) struct ClientCore {
     pub app_audio: bool,
     pub app_audio_opus10: bool,
     pub window_mode_control: bool,
+    pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
     pub retained: std::collections::BTreeMap<u64, Attachment>,
@@ -164,6 +165,7 @@ impl ClientCore {
             app_audio: false,
             app_audio_opus10: false,
             window_mode_control: false,
+            desktop_text: false,
             microphone: false,
             attachment: None,
             retained: Default::default(),
@@ -431,6 +433,18 @@ impl ClientCore {
     }
     pub fn text_request(&mut self, id: u64, command: TextCommand, now: Instant) -> Result<u64> {
         command.validate()?;
+        match command {
+            TextCommand::Close { .. } => {}
+            TextCommand::OpenDesktop { .. } => ensure!(
+                self.desktop_text && self.is_desktop(),
+                "desktop text is unavailable"
+            ),
+            TextCommand::Open { .. } => {
+                ensure!(!self.is_desktop(), "APP text requires a window mapping")
+            }
+            _ if self.is_desktop() => ensure!(self.desktop_text, "desktop text is unavailable"),
+            _ => {}
+        }
         ensure!(self.input.epoch() != 0, "text requires an input epoch");
         ensure!(
             matches!(command, TextCommand::Close { .. }) || self.input.synchronized(),
@@ -803,6 +817,7 @@ impl ClientCore {
         self.app_audio = false;
         self.app_audio_opus10 = false;
         self.window_mode_control = false;
+        self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
@@ -1082,6 +1097,7 @@ impl ClientCore {
                 app_audio,
                 app_audio_opus10,
                 window_mode_control,
+                desktop_text,
                 microphone,
                 ..
             } => {
@@ -1089,6 +1105,7 @@ impl ClientCore {
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;
                 self.window_mode_control = *window_mode_control;
+                self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
                 if self.session.is_some_and(|old| old != *session_id) {

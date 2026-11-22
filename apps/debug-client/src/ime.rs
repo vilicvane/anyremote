@@ -2,7 +2,8 @@
 //! Only one text request is in flight. An unknown write is never retried.
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use anyremote_session::{
-    CleanupResult, ServerEvent, TextCommand, TextGeometry, media::VideoHeader,
+    CleanupResult, ServerEvent, TextCommand, TextGeometry, WindowInfo, WindowRole,
+    media::{VideoHeader, ViewMapping},
 };
 use anyremote_text::{Context, Operation, Preedit};
 use std::collections::VecDeque;
@@ -12,6 +13,33 @@ pub(crate) struct Target {
     pub attachment: u64,
     pub keyboard_epoch: u64,
     pub window: u64,
+    pub desktop_revision: Option<u64>,
+}
+
+/// No foreground inference. Only an unambiguous catalog entry on the
+/// presented monitor can be proposed to the source for validation.
+pub(crate) fn desktop_window<'a>(
+    header: &VideoHeader,
+    windows: &'a [WindowInfo],
+) -> Option<&'a WindowInfo> {
+    let ViewMapping::Desktop { bounds, .. } = &header.mapping else {
+        return None;
+    };
+    let mut candidates = windows.iter().filter(|w| w.foreground);
+    let w = candidates.next()?;
+    let c = w.geometry.client;
+    (candidates.next().is_none()
+        && w.role == WindowRole::Independent
+        && w.visible
+        && w.enabled
+        && !w.minimized
+        && c[2] > c[0]
+        && c[3] > c[1]
+        && c[0] >= bounds[0]
+        && c[1] >= bounds[1]
+        && c[2] <= bounds[2]
+        && c[3] <= bounds[3])
+        .then_some(w)
 }
 
 #[cfg(test)]
@@ -62,9 +90,30 @@ pub(crate) struct Ime {
     retiring: bool,
     close_failed: bool,
     input_lifetime: u64,
+    open_frame: Option<u64>,
+    retry_frame: Option<u64>,
+    retried_open: bool,
 }
 
 impl Ime {
+    /// A read-only OpenDesktop may be explicitly rejected because the source
+    /// focused the APP after it rendered the requested picture. Allow one new
+    /// Open on a later presentation, never replay a native text operation.
+    fn presented(&mut self, desired: Option<Target>, frame: Option<u64>) {
+        if self.target == desired
+            && self.generation.is_none()
+            && self.pending.is_none()
+            && self
+                .retry_frame
+                .zip(frame)
+                .is_some_and(|(old, new)| new > old)
+        {
+            self.target = None;
+            self.blocked = false;
+            self.retry_frame = None;
+            self.retried_open = true;
+        }
+    }
     pub fn editor(&self) -> Option<Editor> {
         let context = self.context.as_ref()?;
         if self.blocked || self.retiring || !(context.can_insert || context.supported) {
@@ -84,16 +133,33 @@ impl Ime {
         self.context.as_ref()
     }
 
-    pub fn placement_in_image(&self, frame: &VideoHeader) -> Option<ImePlacement> {
+    pub fn placement_in_image(
+        &self,
+        frame: &VideoHeader,
+        windows: &[WindowInfo],
+    ) -> Option<ImePlacement> {
         let editor = self.editor()?;
         let context = self.context.as_ref()?;
         let observed = self.geometry.as_ref()?;
-        let surface = frame
-            .mapping
-            .surfaces()
-            .iter()
-            .find(|s| s.window_id == editor.target.window && s.enabled && s.foreground)?;
-        let g = &surface.geometry;
+        let g = match &frame.mapping {
+            ViewMapping::Window { surfaces, .. } if editor.target.desktop_revision.is_none() => {
+                &surfaces
+                    .iter()
+                    .find(|s| s.window_id == editor.target.window && s.enabled && s.foreground)?
+                    .geometry
+            }
+            ViewMapping::Desktop { .. } => {
+                let w = desktop_window(frame, windows)?;
+                if w.window_id != editor.target.window
+                    || w.dpi != observed.dpi
+                    || editor.target.desktop_revision != Some(w.geometry.input_revision)
+                {
+                    return None;
+                }
+                &w.geometry
+            }
+            _ => return None,
+        };
         let caret = context.caret?;
         if frame.attachment != editor.target.attachment
             || context.clipped
@@ -107,6 +173,7 @@ impl Ime {
             || caret[2] > g.client[2]
             || caret[3] > g.client[3]
             || caret[3] <= caret[1]
+            || caret[2] < caret[0]
         {
             return None;
         }
@@ -143,6 +210,12 @@ impl Ime {
             self.stop_editing();
         } else {
             self.edits.push_back(edit);
+        }
+    }
+
+    pub fn lost_placement(&mut self) {
+        if !self.edits.is_empty() || self.composition.is_some() {
+            self.stop_editing();
         }
     }
 
@@ -228,7 +301,9 @@ impl Ime {
         &mut self,
         desired: Option<Target>,
         authority: Option<(u64, u64)>,
+        mapping: Option<u64>,
     ) -> Option<TextCommand> {
+        self.presented(desired, mapping);
         if let Some(old) = self.target
             && self.target != desired
         {
@@ -251,10 +326,18 @@ impl Ime {
         }
         if self.target.is_none() {
             let target = desired?;
+            let command = match target.desktop_revision {
+                Some(input_revision) => TextCommand::OpenDesktop {
+                    window_id: target.window,
+                    mapping_id: mapping?,
+                    input_revision,
+                },
+                None => TextCommand::Open {
+                    window_id: target.window,
+                },
+            };
             self.target = Some(target);
-            return Some(TextCommand::Open {
-                window_id: target.window,
-            });
+            return Some(command);
         }
         Some(TextCommand::Apply {
             generation: self.generation?,
@@ -263,8 +346,11 @@ impl Ime {
     }
 
     pub fn sent(&mut self, wire: u64, command: &TextCommand) {
+        if let TextCommand::OpenDesktop { mapping_id, .. } = command {
+            self.open_frame = Some(*mapping_id);
+        }
         let request = match command {
-            TextCommand::Open { .. } => Request::Open,
+            TextCommand::Open { .. } | TextCommand::OpenDesktop { .. } => Request::Open,
             TextCommand::Close { .. } => Request::Close,
             _ => Request::Apply,
         };
@@ -304,6 +390,17 @@ impl Ime {
                 }
                 if request == Request::Open && outcome.as_ref().is_ok_and(|r| r.accepted) {
                     self.generation = *generation;
+                }
+                if request == Request::Open
+                    && target.desktop_revision.is_some()
+                    && generation.is_none()
+                    && cleanup.is_none()
+                    && !self.retried_open
+                    && outcome
+                        .as_ref()
+                        .is_err_and(|f| f.kind == anyremote_text::FailureKind::StaleContext)
+                {
+                    self.retry_frame = self.open_frame;
                 }
                 if request == Request::Apply && self.generation != *generation
                     || !outcome.as_ref().is_ok_and(|reply| reply.accepted)

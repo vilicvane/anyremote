@@ -445,6 +445,13 @@ pub enum TextCommand {
     Open {
         window_id: u64,
     },
+    /// Resume an APP's existing user-enabled service on the selected ordinary
+    /// display. All identities refer to the current connection and presentation.
+    OpenDesktop {
+        window_id: u64,
+        mapping_id: u64,
+        input_revision: u64,
+    },
     Snapshot {
         generation: u64,
     },
@@ -465,6 +472,16 @@ impl TextCommand {
         match self {
             Self::Open { window_id } => {
                 anyhow::ensure!(*window_id != 0, "text window ID must be nonzero")
+            }
+            Self::OpenDesktop {
+                window_id,
+                mapping_id,
+                input_revision,
+            } => {
+                anyhow::ensure!(
+                    *window_id != 0 && *mapping_id != 0 && *input_revision != 0,
+                    "desktop text requires a window, presented mapping and input revision"
+                )
             }
             Self::Snapshot { generation } | Self::Close { generation } => {
                 anyhow::ensure!(*generation != 0, "text generation must be nonzero")
@@ -722,6 +739,9 @@ pub enum ServerEvent {
         /// Older v4 hosts omit this capability and must not receive the command.
         #[serde(default, skip_serializing_if = "is_false")]
         window_mode_control: bool,
+        /// Supports OpenDesktop for a previously authorized ordinary APP.
+        #[serde(default, skip_serializing_if = "is_false")]
+        desktop_text: bool,
     },
     Windows {
         request_id: RequestId,

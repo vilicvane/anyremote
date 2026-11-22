@@ -19,8 +19,10 @@ fn editor() -> Editor {
                 attachment: 1,
                 keyboard_epoch: 1,
                 window: 2,
+                desktop_revision: None,
             }),
             Some((1, 1)),
+            None,
         )
         .unwrap();
     ime.sent(15, &cmd);
@@ -187,9 +189,14 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // Candidate Enter stays local.
     let original = input.1;
     drop(input);
-    desktop_mode(hwnd, true);
+    // The physical key's UP keeps its original owner across either transition.
+    assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
+    physical_only(hwnd, true);
     assert!(InputContext::get(hwnd).is_none());
-    desktop_mode(hwnd, true);
-    desktop_mode(hwnd, false);
+    assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags));
+    assert!(!key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
+    physical_only(hwnd, true);
+    physical_only(hwnd, false);
+    assert!(!key_route(hwnd, WM_KEYUP, 0xe5, flags));
     assert_eq!(InputContext::get(hwnd).unwrap().1, original);
 }

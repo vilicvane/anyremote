@@ -53,11 +53,10 @@ fn write_local<T>(f: impl FnOnce(&mut Local) -> T) -> T {
     f(&mut viewer::surface_context().ime.local.borrow_mut())
 }
 
-/// Desktop attachments forward physical keys to the selected display. Keep
-/// local IME composition exclusive to APP mappings with a remote text target.
-pub(crate) fn desktop_mode(hwnd: HWND, desktop: bool) {
+/// Unbind the local IMM context while the desktop has no verified editor.
+pub(crate) fn physical_only(hwnd: HWND, physical: bool) {
     let _scope = viewer::enter_window(hwnd);
-    if desktop
+    if physical
         == viewer::surface_context()
             .ime
             .desktop_context
@@ -66,9 +65,8 @@ pub(crate) fn desktop_mode(hwnd: HWND, desktop: bool) {
     {
         return;
     }
-    if desktop {
+    if physical {
         sync(hwnd, None, None, None);
-        write_local(|state| state.held.clear());
         // SAFETY: the viewer owns this HWND on the current GUI thread. Save
         // its exact prior association; the borrowed HIMC is never destroyed.
         let previous = unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
@@ -271,19 +269,29 @@ pub(crate) fn sync(
 fn is_key(message: u32) -> bool {
     matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
 }
-fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
+fn key_tag(vk: usize, flags: isize) -> u32 {
     let scan = (flags as u32 >> 16) & 0x1ff;
-    let tag = if scan == 0 {
+    if scan == 0 {
         0x10000 | (vk as u16 as u32)
     } else {
         scan
-    };
-    let local = matches!(vk,0x15..=0x1a|0x1c..=0x1f|0xe5|0xe7|0xf0..=0xf5)
-        || read_local(|s| s.composing)
-        || InputContext::get(hwnd).is_some_and(|input| {
-            // SAFETY: queries the length of this surface's local preedit.
-            unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
-        });
+    }
+}
+
+fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
+    let tag = key_tag(vk, flags);
+    let physical = viewer::surface_context()
+        .ime
+        .desktop_context
+        .get()
+        .is_some();
+    let local = !physical
+        && (matches!(vk,0x15..=0x1a|0x1c..=0x1f|0xe5|0xe7|0xf0..=0xf5)
+            || read_local(|s| s.composing)
+            || InputContext::get(hwnd).is_some_and(|input| {
+                // SAFETY: queries the length of this surface's local preedit.
+                unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
+            }));
     write_local(|state| {
         if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
             return state.held.remove(&tag).unwrap_or(local);
@@ -383,6 +391,13 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         .get()
         .is_some()
     {
+        // Per-key ownership survives a raw/IME transition until the matching UP.
+        if msg == WM_KILLFOCUS {
+            write_local(|s| s.held.clear());
+        }
+        if is_key(msg) && key_route(hwnd, msg, w.0, l.0) {
+            return Some(LRESULT(0));
+        }
         return None;
     }
     let done = Some(LRESULT(0));

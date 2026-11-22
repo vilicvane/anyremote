@@ -484,19 +484,25 @@ impl TextHost {
         request: RequestId,
         command: &TextCommand,
     ) -> Result<(), Failure> {
+        let generation = match command {
+            TextCommand::Snapshot { generation }
+            | TextCommand::Apply { generation, .. }
+            | TextCommand::Close { generation } => *generation,
+            TextCommand::OpenDesktop { .. } => {
+                return Err(failure(
+                    FailureKind::Unavailable,
+                    "desktop text is unavailable",
+                ));
+            }
+            TextCommand::Open { .. } => {
+                return Err(failure(FailureKind::Busy, "text lease already exists"));
+            }
+        };
         let lease = self
             .lease
             .as_mut()
             .filter(|lease| lease.identity.id == attachment)
             .ok_or_else(|| failure(FailureKind::StaleContext, "text lease is not active"))?;
-        let generation = match command {
-            TextCommand::Snapshot { generation }
-            | TextCommand::Apply { generation, .. }
-            | TextCommand::Close { generation } => *generation,
-            TextCommand::Open { .. } => {
-                return Err(failure(FailureKind::Busy, "text lease already exists"));
-            }
-        };
         if generation != lease.generation {
             return Err(failure(
                 FailureKind::StaleContext,

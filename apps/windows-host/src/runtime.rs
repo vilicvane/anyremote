@@ -683,6 +683,9 @@ impl Runtime {
                             session_id: self.state.session_id(),
                             connection_id: connection,
                             window_mode_control: self.authority.allowed(),
+                            // A managed-run proof binding this Host to an existing
+                            // foreground editor is required before advertising this.
+                            desktop_text: false,
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,

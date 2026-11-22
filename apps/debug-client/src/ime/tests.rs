@@ -6,11 +6,12 @@ const TARGET: Target = Target {
     attachment: 10,
     keyboard_epoch: 2,
     window: 20,
+    desktop_revision: None,
 };
 const AUTH: Option<(u64, u64)> = Some((10, 2));
 
 fn operation(ime: &mut Ime, id: u64) -> Operation {
-    let next = ime.next(Some(TARGET), AUTH).unwrap();
+    let next = ime.next(Some(TARGET), AUTH, None).unwrap();
     ime.sent(id, &next);
     let TextCommand::Apply { operation, .. } = next else {
         panic!("expected edit")
@@ -38,7 +39,7 @@ fn reply(id: u64, context: Context) -> ServerEvent {
 }
 fn open(native: bool) -> (Ime, Editor) {
     let mut ime = Ime::default();
-    let open = ime.next(Some(TARGET), AUTH).unwrap();
+    let open = ime.next(Some(TARGET), AUTH, None).unwrap();
     assert!(matches!(open, TextCommand::Open { window_id: 20 }));
     ime.sent(1, &open);
     assert!(ime.editor().is_none());
@@ -70,9 +71,9 @@ fn serializes_preedit_coalescing_and_partial_commits_without_replaying_text() {
     ime.enqueue(editor, Edit::Result(vec![0x4f60]));
     ime.enqueue(editor, preedit("h"));
     ime.enqueue(editor, Edit::End);
-    assert!(ime.next(Some(TARGET), AUTH).is_none());
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
     ime.server(&reply(77, snapshot(true)));
-    assert!(ime.next(Some(TARGET), AUTH).is_none());
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
     ime.server(&reply(2, snapshot(true)));
     let Operation::Update {
         composition: 1,
@@ -110,14 +111,14 @@ fn serializes_preedit_coalescing_and_partial_commits_without_replaying_text() {
         }
     ));
     ime.server(&reply(7, snapshot(true)));
-    assert!(ime.next(Some(TARGET), AUTH).is_none());
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
 }
 #[test]
 fn legacy_edit_receives_only_the_committed_string_and_unknown_outcome_is_never_retried() {
     let (mut ime, editor) = open(false);
     ime.enqueue(editor, Edit::Start);
     ime.enqueue(editor, preedit("ni"));
-    assert!(ime.next(Some(TARGET), AUTH).is_none());
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
     ime.enqueue(editor, Edit::Result(vec![0x4f60]));
     ime.enqueue(editor, Edit::End);
     assert!(
@@ -135,7 +136,7 @@ fn legacy_edit_receives_only_the_committed_string_and_unknown_outcome_is_never_r
     assert!(ime.editor().is_none());
     ime.enqueue(editor, Edit::Result(vec![0x4f60]));
     assert!(matches!(
-        ime.next(Some(TARGET), AUTH),
+        ime.next(Some(TARGET), AUTH, None),
         Some(TextCommand::Close { generation: 9 })
     ));
     ime.server(&ServerEvent::TextState {
@@ -143,7 +144,7 @@ fn legacy_edit_receives_only_the_committed_string_and_unknown_outcome_is_never_r
         generation: 9,
         cleanup: CleanupResult::Complete,
     });
-    assert!(ime.next(Some(TARGET), AUTH).is_none());
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
 }
 #[test]
 fn retired_editor_and_locally_queued_result_cannot_edit_a_new_context() {
@@ -160,13 +161,13 @@ fn retired_editor_and_locally_queued_result_cannot_edit_a_new_context() {
     ime.server(&reply(2, ctx));
     assert_ne!(ime.editor(), Some(editor));
     ime.enqueue(editor, Edit::Result(vec![65]));
-    assert!(ime.next(Some(TARGET), AUTH).is_none());
-    assert!(ime.next(None, None).is_none());
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
+    assert!(ime.next(None, None, None).is_none());
     let next = Target {
         attachment: 12,
         ..TARGET
     };
-    let command = ime.next(Some(next), Some((12, 2))).unwrap();
+    let command = ime.next(Some(next), Some((12, 2)), None).unwrap();
     ime.sent(3, &command);
     ime.server(&reply(3, snapshot(true))); // wrong attachment
     assert!(ime.editor().is_none());
@@ -178,7 +179,7 @@ fn same_lease_surface_switch_waits_for_exact_close_and_cannot_use_old_ack() {
         window: 21,
         ..TARGET
     };
-    let close = ime.next(Some(next), AUTH).unwrap();
+    let close = ime.next(Some(next), AUTH, None).unwrap();
     assert!(matches!(close, TextCommand::Close { generation: 9 }));
     ime.sent(2, &close);
     assert!(ime.editor().is_none());
@@ -188,13 +189,13 @@ fn same_lease_surface_switch_waits_for_exact_close_and_cannot_use_old_ack() {
         generation: 8,
         cleanup: CleanupResult::Complete,
     });
-    assert!(ime.next(Some(next), AUTH).is_none());
+    assert!(ime.next(Some(next), AUTH, None).is_none());
     ime.server(&ServerEvent::TextState {
         attachment: 10,
         generation: 9,
         cleanup: CleanupResult::Complete,
     });
-    let open = ime.next(Some(next), AUTH).unwrap();
+    let open = ime.next(Some(next), AUTH, None).unwrap();
     assert!(matches!(open, TextCommand::Open { window_id: 21 }));
     ime.sent(3, &open);
     ime.server(&reply(2, snapshot(true)));
@@ -234,7 +235,7 @@ fn only_matching_presentation_can_position_candidates() {
     };
     ime.server(&observe(ctx.clone()));
     assert_eq!(
-        ime.placement_in_image(&frame),
+        ime.placement_in_image(&frame, &[]),
         Some(ImePlacement {
             caret: [12, 20, 12, 44],
             document: [4, 10, 95, 97]
@@ -242,11 +243,113 @@ fn only_matching_presentation_can_position_candidates() {
     );
     ctx.clipped = true;
     ime.server(&observe(ctx.clone()));
-    assert_eq!(ime.placement_in_image(&frame), None);
+    assert_eq!(ime.placement_in_image(&frame, &[]), None);
     ctx.clipped = false;
     ime.server(&observe(ctx));
     crate::test_support::surfaces(&mut frame)[0]
         .geometry
         .position_revision += 1;
-    assert_eq!(ime.placement_in_image(&frame), None);
+    assert_eq!(ime.placement_in_image(&frame, &[]), None);
+}
+
+#[test]
+fn desktop_caret_stays_on_the_presented_monitor_and_original_foreground_editor() {
+    let mut w = crate::test_support::window(true, 7);
+    w.geometry.client = [-1800, -160, -1400, 120];
+    w.geometry.window = [-1808, -190, -1392, 128];
+    w.dpi = 144;
+    let mut frame = crate::test_support::header(5, 7);
+    frame.size = [1920, 1080];
+    frame.mapping = ViewMapping::Desktop {
+        display_id: 4,
+        revision: 9,
+        bounds: [-1920, -200, 0, 880],
+        dpi: 144,
+    };
+    let target = Target {
+        desktop_revision: Some(7),
+        ..TARGET
+    };
+    let mut ime = Ime::default();
+    ime.next(Some(target), AUTH, Some(5)).unwrap();
+    let open = TextCommand::OpenDesktop {
+        window_id: 20,
+        mapping_id: 5,
+        input_revision: 7,
+    };
+    ime.sent(1, &open);
+    ime.server(&reply(1, snapshot(true)));
+    let mut ctx = snapshot(true);
+    ctx.caret = Some([-1775, -124, -1775, -103]);
+    let event = ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: TextGeometry {
+            position_revision: w.geometry.position_revision,
+            layout_revision: w.geometry.layout_revision,
+            input_revision: 7,
+            window: w.geometry.window,
+            client: w.geometry.client,
+            dpi: 144,
+        },
+        context: ctx,
+    };
+    ime.server(&event);
+    let expected = Some(ImePlacement {
+        caret: [145, 76, 145, 97],
+        document: [120, 40, 520, 320],
+    });
+    let placement = |windows: &[WindowInfo]| ime.placement_in_image(&frame, windows);
+    assert_eq!(placement(std::slice::from_ref(&w)), expected);
+    assert_eq!(placement(&[w.clone(), w.clone()]), None);
+    w.foreground = false;
+    assert_eq!(placement(std::slice::from_ref(&w)), None);
+    w.foreground = true;
+    w.geometry.input_revision += 1;
+    assert_eq!(placement(std::slice::from_ref(&w)), None);
+    w.geometry.input_revision = 7;
+    w.geometry.client[2] = 1;
+    assert_eq!(placement(&[w]), None);
+    let old_editor = ime.editor().unwrap();
+    ime.enqueue(old_editor, Edit::Result(vec![0x4f60]));
+    ime.lost_placement();
+    assert_eq!(
+        ime.next(Some(target), AUTH, Some(6)),
+        Some(TextCommand::Close { generation: 9 })
+    );
+    assert!(ime.editor().is_none());
+}
+
+#[test]
+fn only_an_explicit_stale_desktop_open_can_retry_once_on_a_new_picture() {
+    let target = Target {
+        desktop_revision: Some(7),
+        ..TARGET
+    };
+    let mut ime = Ime::default();
+    for (wire, frame) in [(1, 17), (2, 18)] {
+        let open = ime.next(Some(target), AUTH, Some(frame)).unwrap();
+        assert_eq!(
+            open,
+            TextCommand::OpenDesktop {
+                window_id: 20,
+                mapping_id: frame,
+                input_revision: 7
+            }
+        );
+        ime.sent(wire, &open);
+        ime.server(&ServerEvent::TextResult {
+            request_id: RequestId::new(wire).unwrap(),
+            attachment: 10,
+            generation: None,
+            outcome: Err(Failure::new(
+                FailureKind::StaleContext,
+                "stale presentation",
+            )),
+            cleanup: None,
+        });
+        assert!(ime.next(Some(target), AUTH, Some(frame)).is_none());
+    }
+    assert!(ime.next(Some(target), AUTH, Some(19)).is_none());
 }
