@@ -1,6 +1,6 @@
 # Windows 客户端接入契约
 
-当前内部协议为 v2，Host 与客户端需成对更新。在原有认证、目录、画面、键鼠与 APP 文本基础上，v2 传递目标窗口的实际 DPI，支持绑定已呈现画面的原生非客户区命中查询。公共 crates 的 API 保持既有版本。产品桌面入口已接入认证、实时窗口目录与单个 APP 映射。可操作的启动方式见[桌面客户端说明](../apps/desktop/README.md#连接-windows-remote)。
+当前源码使用内部协议 v4，Host 与客户端需成对更新。客户端可以接入已授权的 APP／桌面、键鼠和 APP 文本，以及多窗口、窗口资产、应用音频和显式剪贴板交换。目标窗口 DPI、非客户区命中及输入都与实际呈现的画面关联。可操作的启动方式见[桌面客户端说明](../apps/desktop/README.md#连接-windows-remote)。
 
 线上类型以 [protocol.rs](../crates/anyremote-session/src/protocol.rs)、[validation.rs](../crates/anyremote-session/src/protocol/validation.rs)、[media.rs](../crates/anyremote-session/src/media.rs) 和 [transport.rs](../crates/anyremote-session/src/transport.rs) 为准。`anyremote-session` 是 `publish = false` 的内部协议包；[公共 crates](crates.md) 提供原生能力和状态模型，不等于 host 已接入其全部能力。
 
@@ -13,9 +13,11 @@
 | 正式协调会话 | 本机选择已登录、Active／Unlocked 的会话，安装 provider／可信 IDD，用 `Start-WindowsSession.ps1` 明确接管；可带 `-Desktop` | 同一 build04 的 Medium03／High03 已分别通过九项 APP／桌面检查、持键归还、正式 Stop 后 APP 保留。High03 还验证了延迟超过45秒的真实 UAC、InputPrepared→远端 Activate、唯一 High owner 与组合清理；High04 另覆盖提权前端口占用失败的正式 Recover，其余取消／异常恢复独立验证 |
 | APP 文本附加配置 | host 配置已安装且已为目标用户启用的 `--text-service ABSOLUTE_DLL_PATH` | 普通权限 APP 的 TSF 组词、Unicode 提交与清理已有原生验收；安装工具目前限制实验 VM。桌面 TextOpen 明确返回 Unavailable，High 文本未接入 |
 
-`--desktop` 授权整个普通桌面的交互，包括任务栏、运行对话框与 launcher 列表外的 APP；launcher 白名单只限制协议 `LaunchApp`。High 助手的本机 UAC 同意不代表客户端可以看到或操纵 UAC 安全桌面。所有配置当前只允许一个活动 attachment，可有多个连接查询状态，不提供并行交互视图。
+`--desktop` 授权整个普通桌面的交互，包括任务栏、运行对话框与 launcher 列表外的 APP。launcher 白名单只限制协议 `LaunchApp`。High 助手在普通桌面处理已授权的高权限输入。一个 Windows 会话最多同时保留四个独立 APP 视图，整桌面视图独占显示映射。所有视图共用唯一的键鼠和文本控制权。
 
-当前没有 `GetCapabilities`、音频／剪贴板／文件／Passkey 请求或通道，也没有网络 Resume／选择任意登录用户／提交 Windows 密码的命令。`Welcome` 只发布协议版本及会话／连接身份。客户端按本机部署配置开放功能，并处理既有类型化拒绝；不得把空显示器目录解释为永久不支持桌面，也不得把一次 Unavailable 当作永久能力发现。后续能力发现需要单独设计，本文不预设消息形状。
+`Welcome` 发布协议版本、会话和连接身份，以及本机的 `app_audio`、`microphone`、`clipboard_exchange` 配置。对应的设备或交换操作仍须取得各自的终结回复。客户端可以依据本机配置呈现入口，并依据运行中的授权、设备状态和实际回复更新可用性。音频、交换、系统 Passkey 与安全桌面的进度见[附加通道说明](windows-client-channels.md)。
+
+独立 Host 和正式协调会话的启动脚本均接受 `-AllowAppAudio`、`-AllowClipboardExchange` 和 `-VirtualMicrophoneEndpoint <本机端点 ID>`。三个授权分别生效，默认均关闭。
 
 ## 最短可运行入口
 
@@ -62,10 +64,10 @@ High 配置按 [助手构建／安装／启动](windows-input-broker.md) 执行�
 
 Rust 客户端可直接使用 `Identity::load`、`connect`、`Link`、`read_message`、`write_message`、`MediaReceiver`。读写任务需要调用方的 Tokio runtime。实现其它语言适配器时遵循同一现有字节格式：
 
-1. QUIC 双向 TLS，ALPN 为 `anyremote-session-2`，校验服务名 `anyremote-session`、CA 及证书用途；双方持不同私钥。`Link.peer_id` 是证书 SHA-256 指纹，不是 Windows 登录身份。
+1. QUIC 双向 TLS，ALPN 为 `anyremote-session-4`，校验服务名 `anyremote-session`、CA 及证书用途。双方持不同私钥，`Link.peer_id` 为证书 SHA-256 指纹。
 2. 客户端打开两条可靠双向流，各自先写四字节标签：control 为 `41 52 01 00`，input 为 `41 52 01 01`。服务端拒绝重复标签及错误版本；不为每个 APP 建新连接。
 3. 两条流后续都是大端 `u32` JSON 字节长度＋UTF-8 JSON，长度上限 128 KiB。没有换行分隔，也没有 debug-client 的 `event/reply/wire_id` 外壳。保持每条流的长期 reader；取消部分读写后必须退休连接，不能用新 read 继续解释残帧。
-4. 接收 `ServerEvent::Welcome { version: 2, session_id, connection_id }`。查询 `WindowsSessionStatus`，确认 `RemoteAllowed` 后才允许启动 APP、附着、激活或输入。目录与只读 Status 可在撤权后继续查询。
+4. 接收 `ServerEvent::Welcome` 并核对 `version: 4`、`session_id` 和 `connection_id`。开始映射前需同时取得当前连接的 `WindowsSessionInfo.state == RemoteAllowed`、`InputDesktopChanged { state: DefaultActive, revision }` 和相同 revision 的 `InputDesktopReady`。目录、状态查询和本机归还可在桌面恢复期间进行。
 5. 分别持续接收 control、input 和视频；控制／输入是独立流，跨流不保证先后顺序。入站事件使用 `validate()` 后再更新状态；出站请求也应验证。
 
 ControlRequest 的实际 JSON 示例：
@@ -100,7 +102,7 @@ ControlRequest 的实际 JSON 示例：
 
 失败判断依据 `Failure.code`、InputOutcome、CleanupResult 与相应身份，诊断 `message` 只用于展示。跨流通知可能先于其请求回复到达；即使旧视图已移除，也要保留其已知清理事务，直到得到匹配终态。
 
-入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。当前目录只发布窗口元数据，未附着窗口的图像、应用图标与任务栏进度仍待源端接入。
+入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。目录含窗口元数据，位图和进度通过 `ReadWindowAsset` 按需读取。`WindowAttention { window_id }` 是 Shell 针对当前目录窗口给出的单次提醒提示，历史次数和持续时间未知。
 
 ### APP 映射窗口的尺寸与手势
 
@@ -111,6 +113,28 @@ ControlRequest 的实际 JSON 示例：
 等到新画面已经呈现、attachment 和根窗口均匹配且 `mapping_id >= min_mapping_id`，才恢复远端输入及候选框定位。只变 DPI、物理客户区不变时也要经过这一步。调试客户端可以在同一 attachment 上依次发送 `{"id":20,"cmd":"viewport","size":[800,500],"dpi":144}` 等请求，验证不同密度。源端 PMv2 窗口的真实 DPI 通知、字体和捕获像素可独立核验。[预研验收方法](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)
 
 `WindowHitTest` 的请求和回复都携带 attachment、mapping_id、window_id 与图像像素坐标。仅附着的独立根窗口可以回答。Host 在窗口线程之外执行有超时的原生命中查询，答复前重验授权和画面绑定。只有同一次真实左键按下仍有效时，客户端才可将 Caption 或已确认的边角交给本机系统移动／缩放。客户区标签、按钮等继续走远端输入。同一窗口内部自行调用 `SetWindowPos` 或从 HTCLIENT 事后进入系统移动，目前沿原始输入处理。
+
+## 独立 APP 窗口
+
+通过 `Attach { window_id }` 打开每个独立窗口，保存回复的 attachment ID。`Attached.selected` 表示它是否持有当前输入选择。继续打开其他 APP 将新增独立的捕获、编码和映射，单个窗口可以独立请求关键帧或关闭。服务端和客户端均按 attachment 路由媒体。客户端须为每个打开的窗口保存独立解码状态、呈现映射、恢复期限和有界队列。
+
+`SelectView { attachment }` 成功时返回 `ViewSelected`。切换期间先完成旧输入和文本的原生清理。遇到 `CleanupPending` 时等待清理进度后重试。新选中视图需要新键盘 epoch 和实际呈现的匹配图像。未选中窗口仍可以持续显示。若新目标在原生绑定时消失，`ViewSelectionChanged` 可以报告空选择。关闭选中窗口后，客户端可明确选择另一个已打开窗口。
+
+会话的物理显示缩放同时影响同一显示器上的多个窗口。首次追加并行视图前，Host 先归还独占的 IDD DPI 和相应窗口放置。多窗口期间仍向选中的 attachment 发送 `SetWindowViewport`。Host 保持显示器实际 DPI，按源显示器与客户端 DPI 换算该窗口的客户区，在新捕获上返回 `Preserved` 和 `min_mapping_id`。切换选中窗口会保留其他窗口各自的布局，关闭单个映射按原来的窗口身份归还布局。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
+
+VIEW2 与 UI2 的配套开发包已实际切换 235×400 竖窗和 640×254 横窗，两者各自收到新的映射下限。分别修改两个源窗口的文字后，客户端各自的字形像素独立更新。本机原始记录为 `artifacts/desktop-mode-20261122/new-multi-{select,pixel}.json`。不同 IDD 上同时给每个窗口单独设置显示 DPI 仍是另外的能力。
+
+### 映射前读取图标、缩略图和进度
+
+使用当前连接目录返回的独立根窗口 ID，通过 control 发送 `{"id":9,"command":{"ReadWindowAsset":{"window_id":42,"kind":"Thumbnail"}}}`。调试客户端对应 `{"id":9,"cmd":"asset","window_id":42,"kind":"Thumbnail"}`。读取期间可以继续使用现有映射和输入。每个请求只接受同一连接、同一 request ID、window ID 和资产类型的终结回复。断连、撤权或目录窗口关闭后丢弃旧缓存、请求及迟到结果。
+
+| kind | WindowAsset 回复 |
+| --- | --- |
+| Icon | 源窗口图标，最大 48×48。窗口图标缺失时可以使用已验证的同一进程映像图标。 |
+| Thumbnail | 该 HWND 的 WGC 首帧等比缩小至 192×108 以内。最小化、隐藏、授权变化或未取得可用帧时可能没有预览。 |
+| TaskbarProgress | 配合发布的源窗口返回系统调用成功后的状态和可选的 completed/total。已知无进度为 `state: "None"`，缺少可信来源为 `Unavailable("TaskbarProgress")`。 |
+
+位图为逐行紧密排列的 straight RGBA8，线上 `rgba` 字段为标准 base64。SDK 返回解码后的字节。检查大小及尺寸后再缓存。Host 整体最多并行处理八个读取，其中一个可为缩略图。繁忙或原生错误通过同请求的 `Error` 返回。任务栏变化通知 `WindowAssetChanged` 只携带 window ID、kind，客户端可以重新读取。预览按需获取，缩略图请求无需激活窗口或取得输入 lease。完整契约见[窗口资产类型](../crates/anyremote-session/src/protocol/assets.rs)。
 
 ## 视频与输入建立
 
@@ -147,6 +171,7 @@ RawKey／KeyIdentity 保留 virtual key、scan code、extended、system、repeat
 | 正常 disconnect | 主动关闭 QUIC，host 清理自有输入；连接结束不等于已确认原生清理完成。新连接查 Status／Lease，不能根据旧进程退出推断 Available |
 | 网络丢失 | 不重放未确认键鼠或文本。现有 QUIC 使用 30 秒空闲失效检测和 10 秒 keepalive，异常断线清理不是零延迟承诺 |
 | Windows 撤权／ReturnLocal | 立即禁用意图、恢复与自动重附着；WindowsSessionChanged 的新状态不能被迟到 ACK 覆盖。网络无 Resume，需新的本机授权 |
+| 输入桌面变化 | 每次新 revision 都丢弃旧画面、键鼠 epoch、文本和声音授权。看到 DefaultActive 后，等待相同 revision 的 InputDesktopReady、所有旧视图退休，并复核同一连接、登录授权代次及窗口或显示器身份。重新附着需要新画面及新输入握手。Winlogon 只能说明桌面名称，具体提示类型未知 |
 
 `InputState` 推送不能确认某个 keyboard sequence；只有匹配请求的 InputResult 可推进该批次。`resume_after_mapping` 只在已确认清理后允许有限恢复，先呈现严格更新的匹配画面，再建立新 epoch；不能做 reset 重试循环。
 
@@ -172,15 +197,15 @@ Close 可以在输入已失效时清理精确的旧 generation；未知 Apply �
 | 协调会话／APP Job | windows-session 库＋coordinator/provider/IDD／host | [windows-session](windows-session.md#验收) 的接管、归还、恢复与 APP 保留；特定 9711 VM 需实验绕行，不当作系统修复 |
 | High 桌面 | 私有 broker，无新公共 API／线上消息 | [windows-input-broker](windows-input-broker.md) 的 High／Medium 输入、持键断连／Release／失焦、独立 peer/framing 负例及协调 High03；各轮是独立快照，不覆盖安全桌面／全部权限负例 |
 | APP 文本 | text/windows-text 库＋TIP／host／协议 | [remote-text](remote-text.md#本轮验证记录2026-10-23) 的实际编辑、组词与清理；不推广到桌面／High 或所有第三方编辑器 |
-| 视频 | graphics/capture/video 库＋真实 host 传输与 client 呈现 | 本阶段主要为软件编码、VM 内 QUIC 回环；库的硬件测试不能替代产品跨机／硬件全链路验收 |
-| 音频 | windows-audio 采集库；host 未接线 | 既有设备初始化／取消／进程退出检查不证明音频编解码、传输、播放或同步；当前无音频 wire 契约 |
-| Passkey | windows-webauthn 原生绑定；host 未接线 | 预研真实认证不等于正式转发验收；RP／origin 信任、通道与产品身份策略仍属于后续工作 |
-| 剪贴板／文件 | 当前无 host／session 接口 | 没有可据以接入的正式传输契约 |
+| 视频 | graphics/capture/video 库＋真实 host 传输与 client 呈现 | 本阶段主要为软件编码，VIEW2 与 UI2 的配套开发包已独立呈现横、竖两路源窗口。硬件编解码与 WAN 质量另行验收 |
+| 音频 | APP 进程树 WASAPI 下行、ARA1、客户端 WASAPI 播放；显式配置的虚拟麦克风入口接受单独授权的上行 | VIEW2／UI2 同时播放两种标记音，4 秒客户端进程回读 191,520 帧，190,080 帧含授权源，邻居标记为零。虚拟麦克风的双机设备回读另行验收 |
+| Passkey | Windows 原生绑定、内部请求政策和 provider 只读通道观测 | 正式协调会话的系统来源、同意和认证往返仍待验收 |
+| 剪贴板／文件 | 本地开关授权的显式 Push／Pull，绑定选中 attachment 与独立交换流 | 双 VM 的 Unicode 文本与普通文件往返、散列校验及取消已有证据。直接向远端 APP 原生拖放另行验收 |
 
 跨客户端可复用的现有验证入口包括 [协议／传输测试](../crates/anyremote-session/tests/)、[客户端状态测试](../apps/debug-client/src/core/)、[普通远程验收脚本](remote-debug.md#验收入口) 与各阶段原生记录。静态测试、包能力、VM 原生检查和真实跨机验收分别计数，不合并为一个“后端全部通过”。
 
 ## 后续就绪门槛
 
-基础客户端现在可以并行接入以上已有契约；普通与 High 协调模式的准入、交互、归还和停止清理已有同一构建的原生基线。扩大为统一 Windows 后端的交付承诺前，已另通过提权前端口占用失败的正式 Recover；仍需完成其余异常恢复与启动取消专项检查，并在一个明确支持的部署环境用同一交付快照完成跨机 APP→桌面→APP、实际画面／键鼠／APP 文本、断线与本机归还。软件媒体可作为显式配置，不需要先实现所有硬件或 WAN 优化。
+Windows 产品客户端已在 VIEW2 与 UI2 两台隔离 VM 之间验证 APP→桌面→同一 APP、真实键入，以及关闭本地映射后源窗口和文本仍保留。普通与 High 协调模式的归还与停止清理由独立构建的专项记录覆盖。完整交付仍需在同一部署快照上重验跨机 APP 文本、异常断连、启动取消与本机归还。
 
-桌面文本和基本音频是“日常完整桌面可用”的独立门槛；安全桌面需要独立实现及权限／恢复验证。剪贴板、文件、Passkey、并行视图、显示配置和带宽自适应可各自推进，不阻塞已有客户端契约的实现。后续若需新增能力发现或线上消息，应单独评审其协议范围，不能在客户端里假造当前 host 不存在的 API。
+产品接入可使用现有协议和双机基线。完整桌面文本／IME、虚拟麦克风双机内容、系统 Passkey 转发及 UAC 画面各有独立的实现和验收条件，详见[附加通道说明](windows-client-channels.md)。
