@@ -24,6 +24,7 @@ impl Reader {
 enum Demand {
     #[default]
     Idle,
+    BeforeAdmission,
     Pending,
     Invalidated,
     Known,
@@ -75,11 +76,29 @@ impl RemoteArtwork {
         }
     }
 
+    /// Explorer can synchronously ask for artwork while registering the tab.
+    /// Only issue the deferred reads once the proxy is clickable and searchable.
+    pub(super) fn admitted(&self, target: &Target) {
+        for (state, kind) in [
+            (&self.icon, WindowAssetKind::Icon),
+            (&self.thumb, WindowAssetKind::Thumbnail),
+        ] {
+            if state.get() == Demand::BeforeAdmission {
+                state.set(Demand::Idle);
+                self.request(target, kind);
+            }
+        }
+    }
+
     pub(super) fn request(&self, target: &Target, kind: WindowAssetKind) {
         let Some(state) = self.demand(kind) else {
             return;
         };
-        if !target.alive.load(Ordering::Acquire) || state.get() != Demand::Idle {
+        if state.get() != Demand::Idle {
+            return;
+        }
+        if !target.alive.load(Ordering::Acquire) {
+            state.set(Demand::BeforeAdmission);
             return;
         }
         state.set(Demand::Pending);
@@ -134,7 +153,7 @@ impl RemoteArtwork {
                     let _ = unsafe { DwmInvalidateIconicBitmaps(hwnd) };
                 }
             }
-            Demand::Idle => {}
+            Demand::Idle | Demand::BeforeAdmission => {}
         }
     }
 
@@ -222,10 +241,8 @@ fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
     if !group.alive.load(Ordering::Acquire) {
         return None;
     }
-    let proxy = group
-        .proxies
-        .iter()
-        .find(|p| p.target.entry.window_id == key)?;
+    let proxies = group.proxies.borrow();
+    let proxy = proxies.iter().find(|p| p.target.entry.window_id == key)?;
     Some((proxy.hwnd.get(), proxy.target.clone()))
 }
 

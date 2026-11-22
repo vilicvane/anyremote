@@ -126,8 +126,7 @@ fn taskbar_projection_waits_for_explorer_and_retries_only_on_button_creation() {
     let observed = attempts.clone();
     let watch = ShellWatch {
         created_message: 1,
-        ready: Cell::new(false),
-        refreshing: Cell::new(false),
+        state: Cell::new(WatchState::WaitingForButton),
         project: Box::new(move |_, replay| {
             let mut seen = observed.borrow_mut();
             seen.push(replay);
@@ -148,6 +147,49 @@ fn taskbar_projection_waits_for_explorer_and_retries_only_on_button_creation() {
     watch.update(hwnd, true);
     watch.update(hwnd, false);
     assert_eq!(*attempts.borrow(), [true, true, false]);
+}
+
+#[test]
+fn directory_updates_during_shell_calls_project_latest_then_discard_retired_work() {
+    let directory = Rc::new(Cell::new(1));
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let observed = reads.clone();
+    let watch: Rc<ShellWatch> = Rc::new_cyclic(|watch: &std::rc::Weak<ShellWatch>| {
+        let watch = watch.clone();
+        ShellWatch {
+            created_message: 1,
+            state: Cell::new(WatchState::WaitingForButton),
+            project: Box::new(move |parent, replay| {
+                let watch = watch.upgrade().unwrap();
+                let revision = directory.get();
+                observed.borrow_mut().push((revision, replay));
+                match revision {
+                    1 => {
+                        directory.set(2);
+                        watch.update(parent, false);
+                        directory.set(3);
+                        watch.update(parent, false);
+                    }
+                    3 => {
+                        directory.set(4);
+                        watch.update(parent, true);
+                        watch.update(parent, false);
+                        return Err("previous Explorer button disappeared".into());
+                    }
+                    4 => {
+                        directory.set(5);
+                        watch.update(parent, false);
+                        watch.state.set(WatchState::Retired);
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }),
+        }
+    });
+    watch.update(HWND::default(), true);
+    assert_eq!(*reads.borrow(), [(1, true), (3, false), (4, true)]);
+    assert!(watch.state.get() == WatchState::Retired);
 }
 
 #[test]
@@ -221,8 +263,9 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
             let group = Group {
                 entries: RefCell::new(Vec::new()),
                 parent: window.handle(),
-                taskbar: CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).unwrap(),
-                proxies: Vec::new(),
+                proxies: RefCell::default(),
+                activate: Rc::new(|_, _| {}),
+                reader: None,
                 alive: Arc::new(AtomicBool::new(true)),
             };
             assert!(group.can_register());
@@ -230,8 +273,7 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
             assert_ne!(message, 0);
             let watch = Rc::new(ShellWatch {
                 created_message: message,
-                ready: Cell::new(false),
-                refreshing: Cell::new(false),
+                state: Cell::new(WatchState::WaitingForButton),
                 project: Box::new(move |_, _| group.register().map_err(|e| e.to_string())),
             });
             let data = Rc::into_raw(watch.clone());
@@ -245,7 +287,10 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
                 .as_bool()
             );
             SendMessageW(window.handle(), message, None, None);
-            assert!(watch.ready.get(), "the taskbar callback did not complete");
+            assert!(
+                watch.state.get() == WatchState::Ready,
+                "the taskbar callback did not complete"
+            );
         }
     }
     // SAFETY: the private HWND/subclass and STA are gone. Only the created
@@ -301,7 +346,14 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         );
         Rc::clone(&*(data as *const Rc<Group>))
     };
-    let proxies: Vec<_> = group.proxies.iter().map(|proxy| proxy.hwnd.get()).collect();
+    assert!(group.proxies.borrow().is_empty());
+    group.populate(|| true, Rc::new(TestTabs::default()));
+    let proxies: Vec<_> = group
+        .proxies
+        .borrow()
+        .iter()
+        .map(|proxy| proxy.hwnd.get())
+        .collect();
     assert_eq!(proxies.len(), 2);
     // A late TaskbarButtonCreated after dismissal must not call Shell APIs
     // against the hidden parent's absent button or retire any proxy.
@@ -404,6 +456,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     assert!(
         group
             .proxies
+            .borrow()
             .iter()
             .all(|proxy| proxy.hwnd.get().is_invalid())
     );
@@ -411,4 +464,156 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     unsafe {
         assert!(proxies.iter().all(|hwnd| !IsWindow(Some(*hwnd)).as_bool()));
     }
+}
+
+#[derive(Default)]
+struct TestTabs {
+    attempted: Cell<usize>,
+    capacity: Cell<Option<usize>>,
+    // A registration failure with no partial Shell relation.
+    skip: Cell<Option<usize>>,
+    unorderable: Cell<Option<usize>>,
+    order_error: Cell<Option<HRESULT>>,
+    ordered: RefCell<Vec<HWND>>,
+    registered: RefCell<Vec<HWND>>,
+    removed: RefCell<Vec<HWND>>,
+}
+
+impl Tabs for TestTabs {
+    fn register(&self, hwnd: HWND, _: HWND) -> Result<()> {
+        let index = self.attempted.get();
+        self.attempted.set(index + 1);
+        // A synchronous activation during either Shell operation must be inert.
+        // SAFETY: the HWND is owned by this STA and only gets a test notification.
+        unsafe {
+            SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None);
+        }
+        if self.skip.get() == Some(index) {
+            return Err(Error::new(E_FAIL, "rejected target"));
+        }
+        self.registered.borrow_mut().push(hwnd);
+        Ok(())
+    }
+    fn append(&self, hwnd: HWND) -> Result<()> {
+        if self.unorderable.get() == Some(self.attempted.get() - 1) {
+            return Err(Error::new(E_INVALIDARG, "cannot order this tab"));
+        }
+        if self.capacity.get() == Some(self.ordered.borrow().len()) {
+            return Err(Error::new(
+                self.order_error.get().unwrap_or(E_INVALIDARG),
+                "full",
+            ));
+        }
+        self.ordered.borrow_mut().push(hwnd);
+        Ok(())
+    }
+    fn remove(&self, hwnd: HWND) {
+        self.removed.borrow_mut().push(hwnd);
+        self.registered.borrow_mut().retain(|old| *old != hwnd);
+        self.ordered.borrow_mut().retain(|old| *old != hwnd);
+    }
+}
+
+#[test]
+fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending_clicks() {
+    let _apartment = Apartment::new();
+    let mut parent = HiddenWindow::new();
+    let entries: Vec<_> = (0..40)
+        .map(|i| Entry {
+            window_id: format!("target-{i}"),
+            title: format!("Title {i}"),
+            application_id: "code".into(),
+        })
+        .collect();
+    let clicked = Rc::new(RefCell::new(Vec::new()));
+    let observed = clicked.clone();
+    let activate: Activate = Rc::new(move |id, live| observed.borrow_mut().push((id, live)));
+    install_group(
+        parent.handle(),
+        entries.clone(),
+        activate.clone(),
+        false,
+        None,
+    )
+    .unwrap();
+    let mut data = 0;
+    // SAFETY: clone the group from the owned hidden parent before any native operation.
+    let group = unsafe {
+        assert!(
+            GetWindowSubclass(
+                parent.handle(),
+                Some(parent_proc),
+                SUBCLASS_ID,
+                Some(&mut data)
+            )
+            .as_bool()
+        );
+        Rc::clone(&*(data as *const Rc<Group>))
+    };
+    let tabs = Rc::new(TestTabs::default());
+    tabs.capacity.set(Some(25));
+    tabs.skip.set(Some(3));
+    tabs.unorderable.set(Some(7));
+    group.populate(|| true, tabs.clone());
+    assert!(clicked.borrow().is_empty());
+    let exposed = tabs.ordered.borrow().clone();
+    assert_eq!(exposed.len(), 25);
+    assert_eq!(tabs.attempted.get(), 29);
+    assert_eq!(*tabs.registered.borrow(), exposed);
+    assert_eq!(tabs.removed.borrow().len(), 3);
+    assert_eq!(group.proxies.borrow().len(), 25);
+    assert_eq!(group.entries.borrow().len(), 40);
+    assert_eq!(group.proxies.borrow()[3].target.entry.window_id, "target-4");
+    // SAFETY: both HWNDs belong to the current test thread.
+    unsafe {
+        assert!(!IsWindow(Some(tabs.removed.borrow()[0])).as_bool());
+        SendMessageW(
+            exposed[24],
+            WM_ACTIVATE,
+            Some(WPARAM(WA_ACTIVE as usize)),
+            None,
+        );
+    }
+    assert_eq!(clicked.borrow()[0].0, "target-26");
+    assert!(clicked.borrow()[0].1.load(Ordering::Acquire));
+    let mut replacement = entries.clone();
+    replacement.remove(26);
+    install_group(parent.handle(), replacement, activate, false, None).unwrap();
+    assert!(tabs.registered.borrow().is_empty());
+    assert!(!clicked.borrow()[0].1.load(Ordering::Acquire));
+    assert!(exposed.iter().all(|h| {
+        // SAFETY: validity-only query of retired test HWND values.
+        unsafe { !IsWindow(Some(*h)).as_bool() }
+    }));
+    let mut data = 0;
+    // SAFETY: the same hidden parent now owns the replacement group.
+    let next = unsafe {
+        assert!(
+            GetWindowSubclass(
+                parent.handle(),
+                Some(parent_proc),
+                SUBCLASS_ID,
+                Some(&mut data)
+            )
+            .as_bool()
+        );
+        Rc::clone(&*(data as *const Rc<Group>))
+    };
+    tabs.attempted.set(0);
+    tabs.skip.set(None);
+    tabs.unorderable.set(None);
+    tabs.capacity.set(Some(29));
+    tabs.order_error
+        .set(Some(HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)));
+    next.populate(|| true, tabs.clone());
+    assert_eq!(tabs.ordered.borrow().len(), 29);
+    assert_eq!(tabs.attempted.get(), 30);
+    assert!(
+        next.proxies
+            .borrow()
+            .iter()
+            .all(|p| p.target.entry.window_id != "target-26")
+    );
+    parent.destroy();
+    assert!(tabs.registered.borrow().is_empty());
 }

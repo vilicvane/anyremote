@@ -1,4 +1,4 @@
-//! One taskbar launch entry per discovered top-level window. These hidden HWNDs
+//! One taskbar launch entry per top-level window accepted by Explorer. These hidden HWNDs
 //! never become mapped windows and never represent the target's internal tabs.
 use super::windows::Icon;
 use crate::{host::Host, icons, model::Directory, preview_bitmap::Bitmap};
@@ -16,7 +16,8 @@ use tauri::{Manager, WebviewWindow};
 use windows::{
     Win32::{
         Foundation::{
-            E_FAIL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
+            E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+            GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
         },
         Graphics::Dwm::{
             DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DwmInvalidateIconicBitmaps,
@@ -41,7 +42,7 @@ use windows::{
             },
         },
     },
-    core::{BOOL, Error, PCWSTR, Result, w},
+    core::{BOOL, Error, HRESULT, PCWSTR, Result, w},
 };
 
 const SUBCLASS_ID: usize = 0x4154;
@@ -94,8 +95,36 @@ struct Target {
 }
 
 struct Proxy {
+    index: usize,
     hwnd: Cell<HWND>,
     target: Rc<Target>,
+    registered: Cell<bool>,
+    tabs: Rc<dyn Tabs>,
+}
+
+/// Explorer may accept a tab and then refuse to order it. Keep those two
+/// operations distinct so partial registrations can always be rolled back.
+trait Tabs {
+    fn register(&self, hwnd: HWND, parent: HWND) -> Result<()>;
+    fn append(&self, hwnd: HWND) -> Result<()>;
+    fn remove(&self, hwnd: HWND);
+}
+
+impl Tabs for ITaskbarList3 {
+    fn register(&self, hwnd: HWND, parent: HWND) -> Result<()> {
+        // SAFETY: both handles belong to the launcher STA.
+        unsafe { self.RegisterTab(hwnd, parent) }
+    }
+    fn append(&self, hwnd: HWND) -> Result<()> {
+        // SAFETY: the caller registered this proxy with the current button.
+        unsafe { self.SetTabOrder(hwnd, HWND::default()) }
+    }
+    fn remove(&self, hwnd: HWND) {
+        // SAFETY: the HWND is still owned by the proxy during cleanup.
+        unsafe {
+            let _ = self.UnregisterTab(hwnd);
+        }
+    }
 }
 
 #[path = "launcher_artwork.rs"]
@@ -103,10 +132,14 @@ mod artwork;
 pub(super) use artwork::invalidate;
 use artwork::{Reader, RemoteArtwork};
 
-impl Drop for Proxy {
-    fn drop(&mut self) {
+impl Proxy {
+    fn retire(&self) {
+        self.target.alive.store(false, Ordering::Release);
         let hwnd = self.hwnd.replace(HWND::default());
         if !hwnd.is_invalid() {
+            if self.registered.replace(false) {
+                self.tabs.remove(hwnd);
+            }
             // SAFETY: proxy creation and destruction occur on the owning UI thread.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -114,21 +147,28 @@ impl Drop for Proxy {
         }
     }
 }
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
 
 struct Group {
     entries: RefCell<Vec<Entry>>,
     parent: HWND,
-    taskbar: ITaskbarList3,
-    proxies: Vec<Proxy>,
+    proxies: RefCell<Vec<Rc<Proxy>>>,
     alive: Arc<AtomicBool>,
+    activate: Activate,
+    reader: Option<Reader>,
 }
 
 impl Group {
-    /// Preserve the tab HWND and pending clicks when a source document or its
-    /// app label changes. Only membership/order changes need new proxies.
     fn refresh_titles(&self, entries: &[Entry]) -> Result<bool> {
         {
             let current = self.entries.borrow();
+            if current.as_slice() == entries {
+                return Ok(true);
+            }
             if current.len() != entries.len()
                 || !current.iter().zip(entries).all(|(a, b)| {
                     a.window_id == b.window_id && a.application_id == b.application_id
@@ -137,94 +177,178 @@ impl Group {
                 return Ok(false);
             }
         }
-        for (index, entry) in entries.iter().enumerate() {
+        let proxies = self.proxies.borrow().clone();
+        for proxy in proxies {
             if !self.alive.load(Ordering::Acquire) {
                 break;
             }
-            if self.entries.borrow()[index].title != entry.title {
+            let entry = &entries[proxy.index];
+            if self.entries.borrow()[proxy.index].title != entry.title {
                 let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
-                // SAFETY: this UI-thread group owns the HWND. The UTF-16 slice
-                // covers the synchronous call and no RefCell borrow spans it.
+                // SAFETY: this STA owns the HWND. No borrow spans native calls.
                 unsafe {
-                    SetWindowTextW(self.proxies[index].hwnd.get(), PCWSTR(title.as_ptr()))?;
+                    SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr()))?;
                 }
-                self.entries.borrow_mut()[index]
-                    .title
-                    .clone_from(&entry.title);
             }
         }
+        self.entries.replace(entries.to_vec());
         Ok(true)
     }
 
     fn can_register(&self) -> bool {
-        // SAFETY: a live group owns its parent until WM_NCDESTROY; a hidden
-        // launcher has no taskbar button even if an old notification is queued.
+        // SAFETY: a live group owns its parent until WM_NCDESTROY.
         self.alive.load(Ordering::Acquire) && unsafe { IsWindowVisible(self.parent).as_bool() }
     }
 
     fn register(&self) -> Result<()> {
-        for (index, proxy) in self.proxies.iter().enumerate() {
-            if !self.can_register() {
-                return Ok(());
-            }
-            // SAFETY: both HWNDs belong to this UI thread. Replay on every
-            // TaskbarButtonCreated, including a newly started Explorer.
-            unsafe {
-                // Hiding the launcher removes its button, but the tab relation
-                // can survive. RegisterTab rejects that duplicate with E_FAIL.
-                // Remove the old relation before binding to the current button;
-                // a restarted Explorer may already have forgotten it.
-                let _ = self.taskbar.UnregisterTab(proxy.hwnd.get());
-                if !self.can_register() {
-                    return Ok(());
-                }
-                self.taskbar
-                    .RegisterTab(proxy.hwnd.get(), self.parent)
-                    .map_err(|error| {
-                        Error::new(
-                            error.code(),
-                            format!(
-                                "RegisterTab failed for preview {} of {}: {error}",
-                                index + 1,
-                                self.proxies.len()
-                            ),
-                        )
-                    })?;
-                if !self.can_register() {
-                    return Ok(());
-                }
-                self.taskbar
-                    .SetTabOrder(proxy.hwnd.get(), HWND::default())
-                    .map_err(|error| {
-                        Error::new(
-                            error.code(),
-                            format!(
-                                "SetTabOrder failed for preview {} of {}: {error}",
-                                index + 1,
-                                self.proxies.len()
-                            ),
-                        )
-                    })?;
-            }
+        if !self.can_register() {
+            return Ok(());
         }
-        if self.can_register() {
-            diagnostic!("Launcher taskbar previews ready: {}", self.proxies.len());
+        if self.entries.borrow().is_empty() {
+            diagnostic!("Launcher taskbar previews ready: 0 of 0");
+            return Ok(());
         }
+        // SAFETY: this is the parent window's initialized COM STA.
+        let tabs: ITaskbarList3 =
+            unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)? };
+        // SAFETY: a fresh taskbar interface is initialized before registration.
+        unsafe { tabs.HrInit()? };
+        self.populate(|| self.can_register(), Rc::new(tabs));
         Ok(())
+    }
+
+    /// Called on a new projection, in catalog order. Only accepted targets
+    /// retain HWNDs. Explorer chooses the available capacity for this button.
+    fn populate(&self, available: impl Fn() -> bool, tabs: Rc<dyn Tabs>) {
+        let entries = self.entries.borrow().clone();
+        let count = entries.len();
+        let current = || self.alive.load(Ordering::Acquire) && available();
+        let mut invalid_slot = None;
+        for (index, entry) in entries.into_iter().enumerate() {
+            if !current() {
+                return;
+            }
+            let proxy = match self.create_proxy(index, entry, tabs.clone()) {
+                Ok(proxy) => Rc::new(proxy),
+                Err(error) => {
+                    diagnostic!(
+                        "Cannot create launcher preview {} of {count}: {error}",
+                        index + 1
+                    );
+                    if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if !current() {
+                return;
+            }
+            if let Err(error) = tabs.register(proxy.hwnd.get(), self.parent) {
+                diagnostic!(
+                    "Cannot register launcher preview {} of {count}: {error}",
+                    index + 1
+                );
+                if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+                    break;
+                }
+                continue;
+            }
+            proxy.registered.set(true);
+            if !current() {
+                return;
+            }
+            if let Err(error) = tabs.append(proxy.hwnd.get()) {
+                diagnostic!(
+                    "Cannot order launcher preview {} of {count}: {error}",
+                    index + 1
+                );
+                // E_INVALIDARG can also concern an individual tab. Let another
+                // valid HWND try that slot before treating it as exhausted.
+                let slot = self.proxies.borrow().len();
+                if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+                    || (error.code() == E_INVALIDARG && invalid_slot.replace(slot) == Some(slot))
+                {
+                    break;
+                }
+                continue;
+            }
+            if !current() {
+                return;
+            }
+            let target = proxy.target.clone();
+            self.proxies.borrow_mut().push(proxy);
+            target.alive.store(true, Ordering::Release);
+            if let Some(remote) = &target.remote {
+                remote.admitted(&target);
+            }
+        }
+        diagnostic!(
+            "Launcher taskbar previews ready: {} of {count}",
+            self.proxies.borrow().len()
+        );
     }
 
     fn stop(&self) {
         if !self.alive.swap(false, Ordering::AcqRel) {
             return;
         }
-        for proxy in &self.proxies {
-            let hwnd = proxy.hwnd.replace(HWND::default());
-            // SAFETY: unregister before destroying each owned proxy. No Rust
-            // borrow or lock crosses these potentially reentrant Win32 calls.
-            unsafe {
-                let _ = self.taskbar.UnregisterTab(hwnd);
-                let _ = DestroyWindow(hwnd);
+        let proxies = self.proxies.take();
+        for proxy in &proxies {
+            proxy.target.alive.store(false, Ordering::Release);
+        }
+        for proxy in proxies {
+            proxy.retire();
+        }
+    }
+
+    fn create_proxy(&self, index: usize, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
+        let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
+        let target = Rc::new(Target {
+            parent: self.parent,
+            preview_requested: Cell::new(false),
+            icon: Icon::from_image(&icons::application(&entry.application_id))?,
+            remote: self.reader.clone().map(RemoteArtwork::new),
+            entry,
+            alive: Arc::new(AtomicBool::new(false)),
+            activate: self.activate.clone(),
+        });
+        // SAFETY: the registered window class is STA-owned. WM_NCCREATE
+        // retains its own Rc. The proxy owns the HWND before any fallible setup.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                CLASS_NAME,
+                PCWSTR(title.as_ptr()),
+                WS_POPUP | WS_CAPTION,
+                0,
+                0,
+                640,
+                400,
+                None,
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                Some((&target as *const Rc<Target>).cast()),
+            )?;
+            let proxy = Proxy {
+                index,
+                hwnd: Cell::new(hwnd),
+                target: target.clone(),
+                registered: Cell::new(false),
+                tabs,
+            };
+            super::windows::install(hwnd, super::LIBRARY_ID, false)?;
+            target.icon.set_on(hwnd);
+            let yes = BOOL(1);
+            for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attribute,
+                    (&yes as *const BOOL).cast(),
+                    size_of::<BOOL>() as u32,
+                )?;
             }
+            Ok(proxy)
         }
     }
 }
@@ -235,23 +359,60 @@ impl Drop for Group {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum WatchState {
+    WaitingForButton,
+    Ready,
+    Refreshing { pending_replay: Option<bool> },
+    Retired,
+}
+
 struct ShellWatch {
     created_message: u32,
-    ready: Cell<bool>,
-    refreshing: Cell<bool>,
+    state: Cell<WatchState>,
     project: Box<dyn Fn(HWND, bool) -> std::result::Result<(), String>>,
 }
 
 impl ShellWatch {
-    fn update(&self, parent: HWND, button_created: bool) {
-        if (!button_created && !self.ready.get()) || self.refreshing.replace(true) {
-            return;
+    fn update(&self, parent: HWND, mut button_created: bool) {
+        match self.state.get() {
+            WatchState::WaitingForButton if !button_created => return,
+            WatchState::Retired => return,
+            WatchState::Refreshing { pending_replay } => {
+                // COM may dispatch a new directory or button notification while
+                // admitting tabs. Re-read the latest directory once it returns.
+                self.state.set(WatchState::Refreshing {
+                    pending_replay: Some(button_created || pending_replay == Some(true)),
+                });
+                return;
+            }
+            _ => {}
         }
-        let result = (self.project)(parent, button_created);
-        self.refreshing.set(false);
-        self.ready.set(result.is_ok());
-        if let Err(error) = result {
-            diagnostic!("Launcher taskbar previews unavailable: {error}");
+        loop {
+            self.state.set(WatchState::Refreshing {
+                pending_replay: None,
+            });
+            let result = (self.project)(parent, button_created);
+            let ready = result.is_ok();
+            if let Err(error) = result {
+                diagnostic!("Launcher taskbar previews unavailable: {error}");
+            }
+            match self.state.get() {
+                WatchState::Retired => return,
+                WatchState::Refreshing {
+                    pending_replay: Some(replay),
+                } if ready || replay => {
+                    button_created = replay;
+                }
+                _ => {
+                    self.state.set(if ready {
+                        WatchState::Ready
+                    } else {
+                        WatchState::WaitingForButton
+                    });
+                    return;
+                }
+            }
         }
     }
 }
@@ -282,8 +443,7 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
         }
         let watch = Rc::new(ShellWatch {
             created_message,
-            ready: Cell::new(false),
-            refreshing: Cell::new(false),
+            state: Cell::new(WatchState::WaitingForButton),
             project: Box::new(move |parent, replay| {
                 let directory = app.state::<Host>().snapshot()?;
                 let reader = (directory.mode == "remote").then(|| reader.clone());
@@ -334,6 +494,7 @@ unsafe extern "system" fn shell_proc(
     unsafe {
         let ptr = data as *const ShellWatch;
         if message == WM_NCDESTROY {
+            (*ptr).state.set(WatchState::Retired);
             let _ = RemoveWindowSubclass(hwnd, Some(shell_proc), id);
             drop(Rc::from_raw(ptr));
         } else if message == (*ptr).created_message {
@@ -359,10 +520,8 @@ fn install_group(
         let mut data = 0;
         if GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data)).as_bool() {
             let old = Rc::clone(&*(data as *const Rc<Group>));
-            if old.refresh_titles(&entries)? {
-                if replay {
-                    old.register()?;
-                }
+            // A hidden launcher's late Shell message has no new button to bind.
+            if (!replay || !old.can_register()) && old.refresh_titles(&entries)? {
                 return Ok(());
             }
             if !RemoveWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID).as_bool() {
@@ -382,62 +541,14 @@ fn install_group(
         if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
-        let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
-        taskbar.HrInit()?;
-        let alive = Arc::new(AtomicBool::new(true));
-        let mut group = Group {
-            entries: RefCell::new(entries.clone()),
+        let group = Rc::new(Group {
+            entries: RefCell::new(entries),
             parent,
-            taskbar,
-            proxies: Vec::new(),
-            alive: alive.clone(),
-        };
-        for entry in entries {
-            let title: Vec<u16> = entry.title.encode_utf16().chain(Some(0)).collect();
-            let target = Rc::new(Target {
-                parent,
-                preview_requested: Cell::new(false),
-                icon: Icon::from_image(&icons::application(&entry.application_id))?,
-                remote: reader.clone().map(RemoteArtwork::new),
-                entry,
-                alive: alive.clone(),
-                activate: activate.clone(),
-            });
-            // WM_NCCREATE clones this Rc into window-owned storage. The local
-            // owner covers creation failure without ambiguous raw-pointer cleanup.
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                CLASS_NAME,
-                PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_CAPTION,
-                0,
-                0,
-                640,
-                400,
-                None,
-                None,
-                Some(instance.into()),
-                Some((&target as *const Rc<Target>).cast()),
-            )?;
-            group.proxies.push(Proxy {
-                hwnd: Cell::new(hwnd),
-                target: target.clone(),
-            });
-            // RegisterTab relates HWNDs, but every window in an explicitly
-            // identified application must also carry that application's AppID.
-            super::windows::install(hwnd, super::LIBRARY_ID, false)?;
-            target.icon.set_on(hwnd);
-            let yes = BOOL(1);
-            for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
-                DwmSetWindowAttribute(
-                    hwnd,
-                    attribute,
-                    (&yes as *const BOOL).cast(),
-                    size_of::<BOOL>() as u32,
-                )?;
-            }
-        }
-        let group = Rc::new(group);
+            proxies: RefCell::default(),
+            alive: Arc::new(AtomicBool::new(true)),
+            activate,
+            reader,
+        });
         let data = Box::into_raw(Box::new(group.clone()));
         if !SetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, data as usize).as_bool() {
             drop(Box::from_raw(data));
