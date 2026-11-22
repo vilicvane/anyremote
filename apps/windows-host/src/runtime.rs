@@ -484,6 +484,7 @@ pub(crate) fn run(
             runtime.advance_parked_placements(viewport_display_changed);
             runtime.poll_cleanup(viewport_display_changed);
             runtime.confirm_session_cleanup()?;
+            runtime.advance_view_selection();
             runtime.complete_activation();
             runtime.complete_hit_test();
             runtime.complete_assets();
@@ -563,6 +564,7 @@ impl Runtime {
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
+            .chain(self.view_selection_deadline())
             .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
             .chain(self.media_routes.deadline())
             .chain(
@@ -722,7 +724,7 @@ impl Runtime {
                         connection,
                         ServerEvent::Error {
                             request_id: request.id,
-                            attachment: window_mode::attachment(&request.command),
+                            attachment: control_error_attachment(&request.command),
                             error: Self::failure(control_error_code(&error), error),
                         },
                     );
@@ -807,6 +809,22 @@ impl Runtime {
             return Ok(());
         }
         if self.desktop_control(connection, request)? {
+            return Ok(());
+        }
+        if let Command::Activate { attachment }
+        | Command::Resize { attachment, .. }
+        | Command::SetWindowMode { attachment, .. }
+        | Command::SetWindowViewport { attachment, .. } = request.command
+            && self.view_selection_from(connection, attachment)
+        {
+            self.control_event(
+                connection,
+                ServerEvent::Error {
+                    request_id: request.id,
+                    attachment: Some(attachment),
+                    error: Self::failure(ErrorCode::Busy, "view selection is pending"),
+                },
+            );
             return Ok(());
         }
         if matches!(
@@ -1094,6 +1112,7 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
+        self.retire_view_selection(connection, attachment);
         self.forget_view_input(attachment);
         self.cancel_audio_attachment(connection, attachment);
         self.cancel_microphone_attachment(connection, attachment);
@@ -1260,9 +1279,13 @@ impl Runtime {
                 ensure!(complete, "native input cleanup remains pending");
                 return Ok(None);
             }
-            self.remember_window_input(request)?;
             let resetting = matches!(&request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
                 || matches!(request.command, InputCommand::BeginClick { .. });
+            ensure!(
+                !resetting || !self.view_selection_from(connection, request.attachment),
+                "view selection is pending"
+            );
+            self.remember_window_input(request)?;
             if resetting {
                 // A new keyboard epoch invalidates the old text lease. Release
                 // native keys now, then retry reset after the asynchronous text
@@ -1642,6 +1665,15 @@ impl Runtime {
 
     fn video(&mut self) {
         self.video_views();
+    }
+}
+
+fn control_error_attachment(command: &Command) -> Option<u64> {
+    match command {
+        Command::SelectView { attachment } | Command::SetWindowMode { attachment, .. } => {
+            Some(*attachment)
+        }
+        _ => None,
     }
 }
 

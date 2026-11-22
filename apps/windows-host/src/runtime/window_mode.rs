@@ -16,13 +16,6 @@ impl std::fmt::Display for NotApplied {
 
 impl std::error::Error for NotApplied {}
 
-pub(super) fn attachment(command: &Command) -> Option<u64> {
-    match command {
-        Command::SetWindowMode { attachment, .. } => Some(*attachment),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     connection: u64,

@@ -162,6 +162,14 @@ impl Runtime {
         for output in poll.outputs {
             self.input_event(output.connection, output.event);
         }
+        if let Some(owner) = &poll.revoke_control
+            && self.view_selection_from(owner.connection_id, owner.id)
+        {
+            self.reject_view_selection(Self::failure(
+                ErrorCode::CleanupPending,
+                "text operation failed during view selection",
+            ));
+        }
         if let Some(owner) = poll.revoke_control
             && self
                 .active

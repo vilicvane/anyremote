@@ -2,10 +2,13 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod selection;
+
 #[derive(Default)]
 pub(super) struct Views {
     pub(super) parked: BTreeMap<u64, Passive>,
     sequences: HashMap<u64, u64>,
+    pending_selection: Option<selection::Pending>,
 }
 
 pub(super) struct Passive {
@@ -322,6 +325,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(|view| view.identity.id == attachment)
         {
+            self.supersede_view_selection();
             self.control_event(
                 connection,
                 ServerEvent::ViewSelected {
@@ -340,7 +344,21 @@ impl Runtime {
             "viewport cleanup or configuration is pending"
         );
         ensure!(self.activation.is_none(), "native activation is pending");
-        CleanupPending::check(self.request_input_release())?;
+        self.supersede_view_selection();
+        let cleanup = self.request_input_release();
+        if self.defer_view_selection(connection, request, attachment, &cleanup) {
+            return Ok(());
+        }
+        CleanupPending::check(cleanup)?;
+        self.finish_view_selection(connection, request, attachment)
+    }
+
+    fn finish_view_selection(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+    ) -> Result<()> {
         let worker = self
             .media_routes
             .worker(attachment)

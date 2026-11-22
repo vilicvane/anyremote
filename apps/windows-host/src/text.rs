@@ -429,6 +429,21 @@ impl TextHost {
             .is_some_and(|lease| lease.lifecycle.closing)
     }
 
+    /// Identify the lease whose asynchronous close can finish a waiting view switch.
+    pub fn closing_generation(&self, attachment: u64) -> Option<u64> {
+        #[cfg(test)]
+        if let Some((owner, CleanupResult::Pending { error })) = &self.cleanup_observation
+            && *owner == attachment
+            && error.code == ErrorCode::TextCleanupInProgress
+        {
+            return Some(1);
+        }
+        self.lease
+            .as_ref()
+            .filter(|lease| lease.identity.id == attachment && lease.lifecycle.closing)
+            .map(|lease| lease.generation)
+    }
+
     pub fn owner(&self) -> Option<&Attachment> {
         self.lease.as_ref().map(|lease| &lease.identity)
     }

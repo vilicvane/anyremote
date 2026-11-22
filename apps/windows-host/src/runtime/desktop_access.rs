@@ -117,7 +117,7 @@ impl Runtime {
             connection,
             ServerEvent::Error {
                 request_id: request.id,
-                attachment: window_mode::attachment(&request.command),
+                attachment: control_error_attachment(&request.command),
                 error: Self::failure(
                     ErrorCode::SessionUnavailable,
                     "the ordinary Windows input desktop is unavailable",

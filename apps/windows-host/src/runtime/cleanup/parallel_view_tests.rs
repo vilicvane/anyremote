@@ -3,6 +3,9 @@
 use super::*;
 use windows::core::w;
 
+#[path = "deferred_selection_tests.rs"]
+mod deferred_selection_tests;
+
 fn isolated() -> bool {
     use std::{
         os::windows::{io::AsRawHandle, process::CommandExt},
