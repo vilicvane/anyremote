@@ -6,7 +6,7 @@
 
 | 能力 | 正式代码已提供 | 尚未接入 |
 | --- | --- | --- |
-| APP 音频／麦克风 | 授权 APP 进程树采集、QUIC PCM 下行和 WASAPI 播放已通过双 VM 信号隔离验证。麦克风按用户操作和指定远端虚拟设备接入 | 双向虚拟麦克风的实际声音、长期音画同步、通话质量仍待验收 |
+| APP 音频／麦克风 | 授权 APP 进程树采集、QUIC PCM 下行和 WASAPI 播放已通过双 VM 信号隔离验证。客户端通信输入经用户显式授权，可传入指定虚拟麦克风。关麦、分离、断线均通过双机回读 | 长期音画同步与真实设备通话质量 |
 | 剪贴板／文件 | 选中的 attachment 可以显式 Push／Pull 文本与普通文件，逐文件核对 SHA-256。VIEW2 与 UI2 已完成产品交换 | 直接拖放到远端 APP、虚拟文件、富文本 |
 | WebAuthn／Passkey | Windows 原生请求与取消、内部请求校验，以及正式 provider 对指定动态通道的只读观测 | 正式协调会话的系统来源实测、用户同意及端到端认证 |
 | 输入桌面 | 只读检测当前登录的桌面变化，退休原视图、音频和输入，清理完成后发出对应 revision 的 Ready | UAC 安全桌面的视频、凭据界面及输入 |
@@ -17,21 +17,27 @@
 
 本轮私有接入已实现 APP／连接绑定、麦克风显式启停及世代、有界队列、过期处理和原线程退出确认。系统通信处理保留 Windows 和设备提供的语音效果，实际 AEC 及通话质量需要按设备验证。设备变化后，用户需要重新开启麦克风。
 
-2026-11-22，VIEW2 上两个独立进程同时播放 1 kHz 和 1.7 kHz 的标记音，仅授权 1 kHz 窗口。UI2 通过认证 QUIC 接收 PCM，经 WASAPI 播放并回读客户端进程声音。首次稳定运行 `cross-vm-02` 的四秒回读共 191,520 帧，190,080 帧含授权标记，邻居标记为零。未配置虚拟麦克风时，开启请求返回不可用，APP 声音仍可播放。
+2026-11-22，VIEW2 上两个独立进程同时播放 1 kHz 和 1.7 kHz 的标记音，仅授权 1 kHz 窗口。UI2 通过认证 QUIC 接收 PCM，经 WASAPI 播放并独立回读客户端进程声音。Host 未配置虚拟麦克风时，开启请求返回不可用，APP 声音仍可播放。
 
-早期测试中，窗口变化期间音频曾提前结束。Host 修正授权复查后，`cross-vm-04` 对授权窗口连续移动 50 次。客户端收到 58 次窗口变化，始终使用同一音频代次。四秒回读共 191,040 帧，187,200 帧含授权标记，邻居标记为零。以上使用配套开发包。中间一次 `cross-vm-03` 混用了不同开发版本，客户端遇到陌生的 InputDesktopReady 后断开。最终 v4 将协议版本绑定到 TLS ALPN，旧版会在开流前被拒绝。原始记录在本机 `artifacts/desktop-audio-20261122/`。
+早期测试中，窗口变化会提前结束音频，`cross-vm-04` 验证了 Host 的修正。使用配套 v4 重跑时，控制记录包含 `Welcome.version=4`、`InputDesktopReady.revision=2` 和一次 `AppAudioStarted`。连续移动授权窗口 50 次，客户端收到 51 条窗口变化，保持同一音频代次。四秒回读的 191,520 帧中，190,080 帧含授权标记，邻居标记为零。结束时客户端已向 WASAPI 写入 538,620 帧。原始记录在 `artifacts/desktop-audio-20261122/cross-vm-v4-client.jsonl` 和同目录的 `cross-vm-v4-marker.log`。
 
-随后在 VIEW2／UI2 上用 v4 配对重验。控制记录包含 `Welcome.version=4`、`InputDesktopReady.revision=2` 和一次 `AppAudioStarted`。客户端记录了 51 条窗口变化，四秒进程回读的 191,520 帧中，190,080 帧含 1 kHz 授权标记，1.7 kHz 邻居标记为零。控制记录和音频计数分别见同目录的 `cross-vm-v4-client.jsonl` 和 `cross-vm-v4-marker.log`。
+开发期间的 `cross-vm-03` 混用了不同版本，客户端收到陌生的 InputDesktopReady 后断开。v4 将版本绑定到 TLS ALPN，旧版会在开流前被拒绝。
 
-传输格式为 48 kHz 双声道 s16le，每包最多 20 ms，保留原生 QPC、设备位置及间断标记。音频使用 `ARA1` 独立单向流，由同一个媒体接收入口分发音频和视频。下行包从采集回调起只有 120 ms 发送期限，撤权同时中止已排队和仍在发送的旧代次数据。
+传输格式为 48 kHz 双声道 s16le，每包最多 20 ms，保留原生 QPC、设备位置及间断标记。每包使用一个 `ARA1` 单向流。发送方按采集顺序开流、写入并结束载荷，再独立等待传输确认。音频最多 12 包在途，视频另有 4 个名额。客户端麦克风包的发送期限为采集后 100 ms，下行包为 120 ms，撤权会取消排队和在途的旧代次数据。
 
 `StartAppAudio` 要求本机显式 `--allow-app-audio` 和当前 attachment，客户端不指定 PID。实际源为该独立根窗口进程及 Windows 定义的子进程树，并非所有同 `app_id` 的无亲缘进程。Host 核验根进程与自己的登录会话及 AuthenticationId，并保留原生进程／窗口身份；公开 API 不提供逐后代 token 过滤，不能把根检查描述为整树同登录证明。停止后等 WASAPI 对象释放和原采集线程退出才发布 `AppAudioStopped`。
 
-`RequestMicrophone` 仅向本机通过 `--virtual-microphone-endpoint <ID>` 配置的精确 render endpoint 输出；没有配置即 `Unavailable`，端点 ID 不是网络参数，也不自动选择默认扬声器。该端点由操作者明确选择为虚拟麦克风入口，MMDevice 的 render 类型本身不证明设备是虚拟设备。成功打开后才发布 `MicrophoneStarted`；客户端随后按 attachment／generation 发送 PCM。唯一 selected APP、原生前台及 Default 输入桌面必须仍匹配，旧代次、重放、失焦、切换和撤权不续传。`StopMicrophone` 与自动撤权立即停收并清队列，原 renderer 线程退出后才发布 `MicrophoneStopped`。本轮已通过源包分片、时钟、路由拒绝及真实线程退出门槛测试，另通过自身测试进程的真实 WASAPI 打开／取消；下行播放另有上文的双 VM 进程隔离实测。上行路径仍待在已配置的虚拟麦克风上回读声音。
+`RequestMicrophone` 仅向本机通过 `--virtual-microphone-endpoint <ID>` 配置的精确 render endpoint 输出；没有配置即 `Unavailable`，端点 ID 不是网络参数，也不自动选择默认扬声器。该端点由操作者明确选择为虚拟麦克风入口，MMDevice 的 render 类型本身不证明设备是虚拟设备。成功打开后才发布 `MicrophoneStarted`；客户端随后按 attachment／generation 发送 PCM。唯一 selected APP、原生前台及 Default 输入桌面必须仍匹配，旧代次、重放、失焦、切换和撤权不续传。`StopMicrophone` 与自动撤权立即停收并清队列，原 renderer 线程退出后才发布 `MicrophoneStopped`。源包分片、时钟、路由拒绝及原生线程退出均有独立测试。
 
 可借鉴 [预研麦克风](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/microphone.md)、[QUIC 验证](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/quic-demo.md) 以及 `research/src/audio_capture.rs`、`audio_codec.rs`、`microphone.rs`。已有进程树隔离、确定音频信号、Opus／QUIC 数据和虚拟设备入口证据；部分数据测试没有实际扬声器播放，不能据此宣布真实通话、AEC、长期同步或设备热切换全部通过。正式 crate 的取消／进程生命周期测试也不是完整音频通道验收。
 
-客户端可按当前固定 PCM 契约接入设备选择、授权 UI 和有界播放队列；真人麦克风仍须客户端明确授权，且等服务端精确路由已打开后才发送。编解码协商和虚拟麦克风端到端验收不属于目前已验证的范围。
+在两台安装 VB-Audio Virtual Cable 3.3.1.7 的专用测试 VM 中，UI2 将 1 kHz 合成音送入虚拟线，核对 Windows 默认通信输入后，经正式 v4 客户端和 Host 转发到 VIEW2 明确选择的虚拟端点。VIEW2 的独立进程从配对录音端点读取 PCM。三组开启期均收到标记音。显式关麦、从窗口分离、断线后，各读三秒，分别为 144,480、144,096 和 143,520 帧，标记均为零。同时 UI2 仍读到 136,320、132,480 和 131,040 个标记帧。原始控制事件、采样帧和对照分别在 `artifacts/desktop-audio-20261122/mic-stop`、`mic-detach` 和 `mic-disconnect`。此测试使用虚拟设备和合成信号，真人麦克风效果和通话质量需要单独验收。
+
+早期发送方会并发开流，Host 收到 1,725 包时有 303 包的序号落后，被作为旧包丢弃。按采集顺序开流后，晚旧包丢弃数归零。随后用独立 QUIC 夹具逐包增加 60 ms 回程延迟，实测平滑 RTT 为 61 ms。以每 10 ms 一包连续生成 480 包，4 包在途时接收端收到 352 包，8 包在途时收到并确认全部 480 包。固定延迟升到 82 ms 后，8 与 12 包在途的接收端都收到 480 包，在原有 100 ms 期限内收到确认的分别为 11 与 473 包。ACK 超时可以发生在接收端已消费 PCM 之后。
+
+同一测试还在双 VM 的真实设备上复验。两侧同时记录标记音，剔除前两秒，只统计接下来的连续四秒。未加延迟的正式客户端和 Host 两端均测得 192,000 个标记帧。在跨机中继回程固定增加 60 ms 的情况下，诊断构建实测 RTT 中位数约 79 ms。4、8 和 12 个在途包的 VIEW2 回读分别为 89,280、174,240 和 192,000 个标记帧，每轮总计 192,000 帧。12 包方案的 UI2 输入同样是 192,000 个标记帧。两侧稳态窗口均未出现设备时钟跳跃或 WASAPI 数据间断。该轮 Host 连续收到 1,725 包，缺号及倒序均为零，客户端采集队列没有溢出。12 包上限与最长 120 ms 发送期限相匹配。
+
+原始对照在本机 `artifacts/desktop-audio-20261122/` 的 `quality-{diagnostic,ordered-formal,credit-four,credit-eight,credit-twelve}`、`credit-loopback.log` 和 `credit-loopback-82.log`。双机延迟实验使用带聚合计数的诊断构建，另有 8 个在途包的正式客户端对照 `quality-credit-eight-release`。设备采样只保存计数与能量，没有保存音频内容。
 
 ## 剪贴板与文件
 
