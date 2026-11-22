@@ -446,3 +446,89 @@ fn explicitly_requested_passive_neighbor_keeps_its_own_scope_and_cannot_be_stole
     fixture.assert_no_worker();
     fixture.assert_hidden();
 }
+
+#[test]
+fn an_unsealed_revision_without_recovery_still_waits_before_constructing_capture() {
+    if isolated("an_unsealed_revision_without_recovery_still_waits_before_constructing_capture") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.host.observation_recovery = None;
+    assert_ne!(fixture.host.observed, fixture.host.tracker.revision());
+    fixture.start(760, 1);
+    for _ in 0..3 {
+        fixture.host.advance_audio();
+    }
+    assert_eq!(fixture.host.pending_audio_starts.len(), 1);
+    assert!(fixture.drain().is_empty());
+    fixture.assert_no_worker();
+    fixture.recovered();
+    let capture = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture.request.get(), 760);
+    assert_eq!(capture.target.id(), fixture.targets[0].id());
+    capture.ready();
+    fixture.host.advance_audio();
+    assert_eq!(
+        starts(&fixture.drain()),
+        [(760, 1, capture.scope.generation)]
+    );
+    fixture.host.cancel_audio_all();
+    capture.finish();
+    fixture.host.advance_audio();
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}
+
+#[test]
+fn duplicate_pending_requests_cannot_replace_the_route_that_eventually_starts() {
+    if isolated("duplicate_pending_requests_cannot_replace_the_route_that_eventually_starts") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.start(770, 1);
+    fixture.start(771, 1);
+    fixture.start(772, 2);
+    let rejected = fixture.drain();
+    assert_eq!(errors(&rejected, 771), [ErrorCode::Busy]);
+    assert_eq!(errors(&rejected, 772), [ErrorCode::Busy]);
+    assert!(errors(&rejected, 770).is_empty());
+    fixture.assert_no_worker();
+    fixture.recovered();
+    let capture = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture.request.get(), 770);
+    assert_eq!((capture.scope.attachment, capture.scope.generation), (1, 1));
+    assert_eq!(capture.target.id(), fixture.targets[0].id());
+    assert!(fixture.starts.try_recv().is_err());
+    capture.ready();
+    for _ in 0..3 {
+        fixture.host.advance_audio();
+    }
+    assert_eq!(
+        starts(&fixture.drain()),
+        [(770, 1, capture.scope.generation)]
+    );
+    fixture.host.cancel_audio_all();
+    capture.finish();
+    fixture.host.advance_audio();
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}
+
+#[test]
+fn audio_process_query_retains_the_exact_window_and_rejects_its_native_close() {
+    if isolated("audio_process_query_retains_the_exact_window_and_rejects_its_native_close") {
+        return;
+    }
+    // No InputController is required for this read-only native identity check.
+    native_test_desktop::run(|| {
+        let mut window = Window::new();
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(window.0.unwrap()).unwrap();
+        assert_eq!(
+            crate::audio::native::process_id(&target).unwrap(),
+            std::process::id()
+        );
+        window.close();
+        assert!(crate::audio::native::process_id(&target).is_err());
+    });
+}
