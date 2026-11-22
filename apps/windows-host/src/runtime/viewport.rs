@@ -4,9 +4,10 @@ use super::{
     viewport_placement::{PlacementLease, RestoreStatus},
     *,
 };
-use crate::remote_display::{Controller, EpochEnded};
+use crate::remote_display::{Controller, DisplayPool, EpochEnded};
 use anyremote_session::{WindowViewportMode, media::ViewMapping};
 mod parked;
+mod routing;
 
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -42,6 +43,7 @@ struct Request {
 struct Source {
     target: TrackedWindow,
     display: Option<Controller>,
+    route: routing::Routing,
     placement: PlacementLease,
     resize: viewport_resize::Worker,
     retiring: bool,
@@ -53,10 +55,15 @@ pub(super) struct Viewports {
     request: Option<Request>,
     source: Option<Source>,
     parked: parked::Placements,
+    displays: DisplayPool,
     retry: Option<(Instant, u64)>,
 }
 
 impl Viewports {
+    pub(super) fn take_display_change(&self) -> bool {
+        self.displays.take_changed()
+    }
+
     #[cfg(test)]
     pub(super) fn frame_waiting(&self) -> bool {
         self.request
@@ -87,11 +94,6 @@ impl Viewports {
 
     pub(super) fn manages_placement(&self) -> bool {
         self.source.is_some()
-    }
-    pub(super) fn has_display_controller(&self) -> bool {
-        self.source
-            .as_ref()
-            .is_some_and(|source| source.display.is_some())
     }
 }
 
@@ -279,13 +281,13 @@ impl Runtime {
         }
         self.require_observed()?;
         self.require_selected(request.connection, request.attachment)?;
-        let exclusive = self.view_count() == 1 && !self.viewport.parked_cleanup_pending();
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
         if self.viewport.source.is_none() {
             self.viewport.source = Some(Source {
                 target: target.clone(),
                 display: None,
+                route: Default::default(),
                 placement: PlacementLease::capture(target)?,
                 resize: viewport_resize::Worker::new(self.thread_id),
                 retiring: false,
@@ -297,13 +299,11 @@ impl Runtime {
             source.target.id() == target.id(),
             "viewport source differs from the selected root"
         );
-        if exclusive && source.display.is_none() {
-            source.display = Controller::open(&self.authority, target)?;
+        if request.dpi.is_some()
+            && !source.prepare_route(&mut self.viewport.displays, &self.authority)?
+        {
+            return Ok(());
         }
-        ensure!(
-            exclusive || source.display.is_none(),
-            "shared display still owns an exclusive DPI assignment"
-        );
         source.placement.begin_update()?;
         let target_dpi =
             if let (Some(display), Some(requested)) = (&mut source.display, request.dpi) {
@@ -560,30 +560,6 @@ impl Runtime {
         Ok(true)
     }
 
-    pub(super) fn restore_viewport_for_parallel(&mut self) -> Result<()> {
-        if !self.viewport.restoring() {
-            ensure!(
-                !self.viewport.busy(),
-                "finish the viewport operation before adding another view"
-            );
-            if !matches!(self.request_input_release(), CleanupResult::Complete) {
-                return Err(parallel_views::CleanupPending.into());
-            }
-            let view = self
-                .active
-                .as_ref()
-                .context("managed viewport owner retired")?;
-            let (connection, attachment) = (view.identity.connection_id, view.identity.id);
-            if self.retire_viewport(connection, attachment)? {
-                self.state.begin_release(attachment)?;
-            }
-        }
-        if !matches!(self.poll_cleanup(true), CleanupResult::Complete) {
-            return Err(parallel_views::CleanupPending.into());
-        }
-        Ok(())
-    }
-
     pub(super) fn restore_viewport(&mut self) -> CleanupResult {
         let Some(source) = self.viewport.source.as_mut() else {
             return CleanupResult::Complete;
@@ -643,6 +619,13 @@ impl Source {
     }
 
     fn restore(&mut self, authority: &Authority) -> Result<RestoreStatus> {
+        match self.restore_route(authority) {
+            Err(error) if error.is::<EpochEnded>() => Ok(RestoreStatus::AuthorityLost),
+            other => other,
+        }
+    }
+
+    fn restore_placement(&mut self, authority: &Authority) -> Result<RestoreStatus> {
         // A queued resize may have entered the target window procedure when
         // the attachment retired. It can still change the window on return.
         if self.resize.busy() && self.take_resize_completion().is_none() {

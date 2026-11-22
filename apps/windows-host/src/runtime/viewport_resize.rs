@@ -115,6 +115,63 @@ impl Worker {
             size.iter().all(|n| (64..=8192).contains(n)),
             "client size must be 64..=8192 physical pixels"
         );
+        self.submit_native(target, move |target| {
+            native::set_client_extent(target, size)
+        })
+    }
+
+    /// Cross-monitor placement can run arbitrary APP window procedures, just like
+    /// resizing. Keep the actor responsive and retain cleanup until native return.
+    pub(super) fn place(
+        &mut self,
+        target: &TrackedWindow,
+        before: &anyremote_windows_control::WindowSnapshot,
+        rect: anyremote_windows_control::Rect,
+    ) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let size = [i32::try_from(rect.width())?, i32::try_from(rect.height())?];
+        ensure!(size.iter().all(|n| *n > 0), "empty display placement");
+        let (anchor, dpi, position, layout, maximized) = (
+            before.window,
+            before.dpi,
+            before.position_revision,
+            before.layout_revision,
+            before.maximized,
+        );
+        self.submit_native(target, move |target| {
+            let observed = target.snapshot()?;
+            if observed.window != anchor
+                || observed.dpi != dpi
+                || observed.position_revision != position
+                || observed.layout_revision != layout
+                || observed.maximized != maximized
+                || observed.minimized
+                || !observed.visible
+            {
+                anyhow::bail!(anyremote_windows_control::Error::StateChanged);
+            }
+            // SAFETY: same pinned root in physical pixels, with its observed
+            // placement still current. Do not activate or reorder any window.
+            unsafe {
+                SetWindowPos(
+                    target.hwnd(),
+                    None,
+                    rect.left,
+                    rect.top,
+                    size[0],
+                    size[1],
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                )
+            }?;
+            Ok(())
+        })
+    }
+
+    fn submit_native(
+        &mut self,
+        target: &TrackedWindow,
+        write: impl FnOnce(&TrackedWindow) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let target = target.clone();
         let thread_id = self.thread_id;
         self.start(
@@ -129,7 +186,7 @@ impl Worker {
                     },
                     |_pixels| {
                         write_and_measure(
-                            || native::set_client_extent(&target, size),
+                            || write(&target),
                             || {
                                 let snapshot = target.snapshot()?;
                                 Ok(PlacementGeometry {

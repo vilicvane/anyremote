@@ -479,8 +479,9 @@ pub(crate) fn run(
             runtime.observe();
             runtime.announce_attention();
             runtime.poll_text();
-            runtime.advance_parked_placements(false);
-            runtime.poll_cleanup(false);
+            let viewport_display_changed = runtime.viewport.take_display_change();
+            runtime.advance_parked_placements(viewport_display_changed);
+            runtime.poll_cleanup(viewport_display_changed);
             runtime.confirm_session_cleanup()?;
             runtime.complete_activation();
             runtime.complete_hit_test();

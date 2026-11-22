@@ -1,14 +1,24 @@
-//! Single-monitor control of the coordinator's remote IDD, never a console DPI
+//! Per-connector control of the coordinator's remote IDD, never a console DPI
 //! setter. Keep this object on the runtime's pumped desktop thread. IOCTL success
 //! acknowledges a hint; the caller separately fences new mappings and pictures.
 //! Drop only closes the retained handle. Restoration is explicit and observable.
 use crate::windows_session::{Authority, DisplayGrant};
 pub(crate) type EpochEnded = crate::windows_session::DisplayEpochEnded;
 use anyhow::{Context, Result, bail, ensure};
-use anyremote_windows_control::{DisplayTracker, TrackedWindow};
+use anyremote_windows_control::{DisplaySnapshot, DisplayTracker, TrackedWindow};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+mod topology;
+use topology::Layout;
+pub(crate) use topology::{DisplayPool, Path, PathLease};
 use windows::{
     Win32::{
-        Devices::DeviceAndDriverInstallation::*,
+        Devices::{
+            DeviceAndDriverInstallation::*,
+            Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID},
+        },
         Foundation::{CloseHandle, GENERIC_WRITE, HANDLE},
         Graphics::Gdi::{
             DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, MONITOR_DEFAULTTONULL,
@@ -25,7 +35,9 @@ use windows::{
 };
 
 const INTERFACE: GUID = GUID::from_u128(0xc50f9cb7_9a82_4ec7_a83e_29df11750d92);
-const SET_SCALE: u32 = (0x22 << 16) | (2 << 14) | (0x801 << 2);
+const SET_SCALE: u32 = (0x22 << 16) | (2 << 14) | (0x811 << 2);
+const SET_TOPOLOGY: u32 = (0x22 << 16) | (2 << 14) | (0x810 << 2);
+const MAX_PATHS: usize = 4;
 const STANDARD_PERCENT: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
 struct Device(HANDLE);
@@ -60,25 +72,17 @@ impl std::fmt::Display for RestorePending {
 }
 impl std::error::Error for RestorePending {}
 
-pub(crate) struct Controller {
+/// All connector writes in a coordinator epoch share the same retained device.
+struct Adapter {
     grant: DisplayGrant,
     device: Device,
     instance: String,
     interface: String,
-    monitor: MonitorIdentity,
     tracker: DisplayTracker,
-    original: Scale,
-    original_hint_percent: Option<u32>,
-    restoration: Restoration,
 }
 
-impl Controller {
-    /// None preserves configuration for standalone and unassigned coordinated
-    /// hosts. An assigned but missing/ambiguous/wrong display is an error.
-    pub(crate) fn open(authority: &Authority, window: &TrackedWindow) -> Result<Option<Self>> {
-        let Some(grant) = authority.remote_display_grant()? else {
-            return Ok(None);
-        };
+impl Adapter {
+    fn open(authority: &Authority, grant: DisplayGrant) -> Result<Self> {
         let instance = format!(
             "SWD\\REMOTEDISPLAYENUM\\ANYREMOTE_REMOTEDISPLAY&SESSIONID_{:04X}",
             grant.session.session_id
@@ -102,33 +106,100 @@ impl Controller {
             }
             .context("open assigned remote IDD")?,
         );
-        let mut tracker = DisplayTracker::new()?;
-        let (monitor, original) = observe(
-            &mut tracker,
-            &instance,
-            Some(window),
-            grant.session.session_id,
-        )?;
-        ensure!(
-            interface_for(&instance)?.eq_ignore_ascii_case(&interface),
-            "remote IDD changed while opening"
-        );
         authority.verify_display_grant(&grant, false)?;
-        // Restore the observed effective DPI, not an unknown historical hint.
-        // Nonstandard originals retain a read-only controller: a matching
-        // request needs no write, and other requests must preserve the source.
-        let original_hint_percent = reversible_percent(original.dpi);
-        Ok(Some(Self {
+        Ok(Self {
             grant,
             device,
             instance,
             interface,
-            monitor,
-            tracker,
+            tracker: DisplayTracker::new()?,
+        })
+    }
+
+    fn layout(&mut self, authority: &Authority, cleanup: bool) -> Result<Layout> {
+        authority.verify_display_grant(&self.grant, cleanup)?;
+        ensure!(
+            interface_for(&self.instance)?.eq_ignore_ascii_case(&self.interface),
+            "assigned remote IDD interface changed"
+        );
+        let monitors = self.tracker.refresh()?;
+        ensure!(
+            (1..=MAX_PATHS).contains(&monitors.len()),
+            "unexpected IDD path count"
+        );
+        let mut paths = Vec::with_capacity(monitors.len());
+        for monitor in &monitors {
+            let snapshot = monitor.snapshot()?;
+            let (identity, connector) = monitor_identity(&snapshot, &self.instance)?;
+            paths.push(Path {
+                connector,
+                identity,
+                snapshot,
+            });
+        }
+        // The independently observed PnP ancestry and connector identity must
+        // belong to one stable native topology before admitting a write.
+        for (monitor, path) in monitors.iter().zip(&paths) {
+            if monitor.snapshot()? != path.snapshot {
+                bail!(anyremote_windows_control::Error::StateChanged);
+            }
+        }
+        paths.sort_by_key(|p| p.connector);
+        ensure!(
+            paths
+                .iter()
+                .enumerate()
+                .all(|(index, path)| index == path.connector),
+            "missing or duplicate assigned IDD connector"
+        );
+        authority.verify_display_grant(&self.grant, cleanup)?;
+        Ok(Layout(paths))
+    }
+
+    fn submit(
+        &self,
+        authority: &Authority,
+        code: u32,
+        request: &[u32],
+        cleanup: bool,
+    ) -> Result<()> {
+        authority.verify_display_grant(&self.grant, cleanup)?;
+        let mut returned = 0;
+        // SAFETY: versioned bounded input lives until the synchronous driver
+        // call returns. The retained device belongs to the same session epoch.
+        unsafe {
+            DeviceIoControl(
+                self.device.0,
+                code,
+                Some(request.as_ptr().cast()),
+                size_of_val(request) as u32,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .context("submit assigned IDD configuration")
+    }
+}
+
+pub(crate) struct Controller {
+    route: PathLease,
+    monitor: MonitorIdentity,
+    original: Scale,
+    original_hint_percent: Option<u32>,
+    restoration: Restoration,
+}
+impl Controller {
+    pub(crate) fn new(route: PathLease, path: &Path) -> Self {
+        let original = path.scale();
+        Self {
+            route,
+            monitor: path.identity.clone(),
             original,
-            original_hint_percent,
+            original_hint_percent: reversible_percent(original.dpi),
             restoration: Restoration::default(),
-        }))
+        }
     }
 
     pub(crate) fn original_dpi(&self) -> u32 {
@@ -169,7 +240,7 @@ impl Controller {
         );
         let percent =
             reversible_percent(dpi).context("target DPI is not a selected standard scale")?;
-        authority.verify_display_grant(&self.grant, false)?;
+        self.route.verify(authority, false)?;
         let sequence = self.restoration.requested(dpi)?;
         // Dirty precedes the call: an uncertain native failure cannot erase an
         // already admitted or partially processed configuration request.
@@ -204,7 +275,7 @@ impl Controller {
     /// the current pixels still show the original DPI. No implicit retry budget.
     pub(crate) fn restore(&mut self, authority: &Authority) -> Result<()> {
         let current = self.sample(authority, None, true)?;
-        authority.verify_display_grant(&self.grant, true)?;
+        self.route.verify(authority, true)?;
         match self.restoration.restore(self.original, current)? {
             RestoreAction::Complete => Ok(()),
             RestoreAction::Submit(sequence) => {
@@ -227,44 +298,13 @@ impl Controller {
         window: Option<&TrackedWindow>,
         cleanup: bool,
     ) -> Result<Scale> {
-        authority.verify_display_grant(&self.grant, cleanup)?;
-        ensure!(
-            interface_for(&self.instance)?.eq_ignore_ascii_case(&self.interface),
-            "assigned remote IDD interface changed"
-        );
-        let (monitor, scale) = observe(
-            &mut self.tracker,
-            &self.instance,
-            window,
-            self.grant.session.session_id,
-        )?;
-        same_monitor(&self.monitor, &monitor)?;
-        authority.verify_display_grant(&self.grant, cleanup)?;
-        Ok(scale)
+        let path = self.route.path(authority, window, cleanup)?;
+        same_monitor(&self.monitor, &path.identity)?;
+        Ok(path.scale())
     }
 
     fn write_scale(&self, authority: &Authority, percent: u32, cleanup: bool) -> Result<()> {
-        // The caller has just checked authority before marking the submission.
-        // No fallible pre-write operation follows that sticky state transition.
-        let request = [1u32, percent];
-        let mut returned = 0;
-        // SAFETY: bounded versioned input lives through this synchronous call;
-        // this is the original device handle, never a rediscovered replacement.
-        // The scalar driver operation also rejects a topology with != 1 monitor.
-        unsafe {
-            DeviceIoControl(
-                self.device.0,
-                SET_SCALE,
-                Some(request.as_ptr().cast()),
-                size_of_val(&request) as u32,
-                None,
-                0,
-                Some(&mut returned),
-                None,
-            )
-        }
-        .context("submit assigned remote IDD scale")?;
-        authority.verify_display_grant(&self.grant, cleanup)
+        self.route.write_scale(authority, percent, cleanup)
     }
 }
 
@@ -472,36 +512,14 @@ fn same_monitor(expected: &MonitorIdentity, actual: &MonitorIdentity) -> Result<
     Ok(())
 }
 
-fn observe(
-    tracker: &mut DisplayTracker,
+fn monitor_identity(
+    snapshot: &DisplaySnapshot,
     instance: &str,
-    window: Option<&TrackedWindow>,
-    session: u32,
-) -> Result<(MonitorIdentity, Scale)> {
-    let monitors = tracker.refresh()?;
+) -> Result<(MonitorIdentity, usize)> {
     ensure!(
-        monitors.len() == 1,
-        "remote display assignment requires exactly one active monitor"
+        snapshot.dpi[0] != 0 && snapshot.dpi[0] == snapshot.dpi[1],
+        "invalid IDD monitor DPI"
     );
-    let snapshot = monitors[0].snapshot()?;
-    if let Some(window) = window {
-        let target = window.snapshot()?;
-        let mut actual_session = 0;
-        // SAFETY: retained tracked target is checked before and after the native
-        // PID/monitor observations. No window movement or input occurs.
-        unsafe {
-            ProcessIdToSessionId(target.pid, &mut actual_session)?;
-            ensure!(
-                actual_session == session,
-                "source window belongs to another session"
-            );
-            ensure!(
-                MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONULL) == snapshot.monitor,
-                "source window is outside the assigned monitor"
-            );
-        }
-        window.validate()?;
-    }
     let name = wide(&snapshot.device_name);
     let mut interfaces = Vec::new();
     for index in 0..=64 {
@@ -532,21 +550,13 @@ fn observe(
         "assigned GDI monitor has no unique native interface"
     );
     let interface = interfaces.pop().unwrap();
-    let monitor_instance = monitor_parent(&interface, instance)?;
-    let after = monitors[0].snapshot()?;
-    ensure!(
-        after == snapshot && snapshot.dpi[0] == snapshot.dpi[1] && snapshot.dpi[0] > 0,
-        "remote monitor changed during DPI observation"
-    );
+    let (monitor_instance, connector) = monitor_parent(&interface, instance)?;
     Ok((
         MonitorIdentity {
             interface,
             instance: monitor_instance,
         },
-        Scale {
-            dpi: snapshot.dpi[0],
-            revision: snapshot.revision,
-        },
+        connector,
     ))
 }
 
@@ -559,7 +569,7 @@ impl Drop for DeviceInfo {
         }
     }
 }
-fn monitor_parent(interface: &str, expected: &str) -> Result<String> {
+fn monitor_parent(interface: &str, expected: &str) -> Result<(String, usize)> {
     // SAFETY: an empty local information set; no device installation/removal.
     let set = DeviceInfo(unsafe { SetupDiCreateDeviceInfoList(None, None) }?);
     let mut data = SP_DEVICE_INTERFACE_DATA {
@@ -602,7 +612,7 @@ fn monitor_parent(interface: &str, expected: &str) -> Result<String> {
     let mut current = node.DevInst;
     for _ in 0..32 {
         if node_id(current)?.eq_ignore_ascii_case(expected) {
-            return Ok(monitor);
+            return Ok((monitor, connector_for_node(node.DevInst)?));
         }
         let mut parent = 0;
         // SAFETY: native parent lookup is read-only. A missing/racing chain is
@@ -615,6 +625,35 @@ fn monitor_parent(interface: &str, expected: &str) -> Result<String> {
         current = parent;
     }
     bail!("monitor device ancestry exceeds bound")
+}
+// This is the monitor container GUID contract of CreateMonitor in our IDD.
+// Never use the GDI enumeration order or a potentially recycled HMONITOR.
+fn connector_for_container(id: GUID) -> Option<usize> {
+    (0..MAX_PATHS).find(|i| {
+        id == GUID::from_u128(0x95677547_d88a_4f3e_94e3_d19bc46584a5 + ((*i as u128) << 96))
+    })
+}
+fn connector_for_node(node: u32) -> Result<usize> {
+    let mut id = GUID::zeroed();
+    let mut ty = Default::default();
+    let mut size = size_of::<GUID>() as u32;
+    // SAFETY: aligned GUID storage is exactly the indicated size. Reject
+    // absent, differently typed and truncated properties.
+    let result = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_ContainerId,
+            &mut ty,
+            Some((&raw mut id).cast()),
+            &mut size,
+            0,
+        )
+    };
+    ensure!(
+        result == CR_SUCCESS && ty == DEVPROP_TYPE_GUID && size == size_of::<GUID>() as u32,
+        "assigned monitor container ID is unavailable"
+    );
+    connector_for_container(id).context("monitor container does not name an assigned IDD connector")
 }
 fn node_id(node: u32) -> Result<String> {
     let mut value = [0u16; 1024];

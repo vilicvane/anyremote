@@ -175,6 +175,7 @@ fn source(target: &TrackedWindow) -> Source {
     Source {
         target: target.clone(),
         display: None,
+        route: Default::default(),
         placement: observe(|| PlacementLease::capture(target)),
         resize: viewport_resize::Worker::new(0),
         retiring: false,
@@ -415,4 +416,96 @@ fn unknown_cleanup_epoch_retains_owner_but_confirmed_loss_relinquishes_without_w
     ui.pump();
     assert_eq!(snapshot(&first).window, before[0].window);
     assert_eq!(snapshot(&second).window, before[1].window);
+}
+
+#[test]
+fn relocation_worker_moves_and_restores_only_its_original_observed_window() {
+    if isolated("relocation_worker_moves_and_restores_only_its_original_observed_window") {
+        return;
+    }
+    let _desktop = native_test_desktop::TestDesktop::new();
+    let _apartment = native::Apartment::new().unwrap();
+    let _pixels = native::PhysicalPixels::new().unwrap();
+    let ui = Ui::new();
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(ui.windows[0]).unwrap();
+    let sibling = tracker.track(ui.windows[1]).unwrap();
+    let untouched = snapshot(&sibling);
+    let before = snapshot(&target);
+    let mut worker = viewport_resize::Worker::new(0);
+    let mut destination = before.window;
+    let mut displays = anyremote_windows_control::DisplayTracker::new().unwrap();
+    let screens = displays.refresh().unwrap();
+    // SAFETY: read only the current monitor of this private fixture's root.
+    let original_monitor = unsafe {
+        windows::Win32::Graphics::Gdi::MonitorFromWindow(
+            target.hwnd(),
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
+        )
+    };
+    let other = screens
+        .iter()
+        .map(|s| s.snapshot().unwrap())
+        .find(|s| s.monitor != original_monitor);
+    let (dx, dy) = other.as_ref().map_or((90, 0), |screen| {
+        (
+            screen.bounds.left + 48 - before.window.left,
+            screen.bounds.top + 64 - before.window.top,
+        )
+    });
+    destination.left += dx;
+    destination.right += dx;
+    destination.top += dy;
+    destination.bottom += dy;
+
+    let mut place = |from: &WindowSnapshot, to| {
+        worker.place(&target, from, to).unwrap();
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            ui.pump();
+            pump();
+            if let Some(result) = worker.try_complete() {
+                return result;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(matches!(
+        place(&before, destination),
+        viewport_resize::Completion::Finished(Ok(_))
+    ));
+    let moved = snapshot(&target);
+    assert_eq!(moved.window, destination);
+    if let Some(other) = other {
+        // SAFETY: same owned fixture, no enumeration of application windows.
+        let observed = unsafe {
+            windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                target.hwnd(),
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
+            )
+        };
+        assert_eq!(observed, other.monitor);
+        assert_eq!(moved.dpi, other.dpi[0]);
+        eprintln!(
+            "private root crossed two monitors at {} and {} DPI",
+            before.dpi, moved.dpi
+        );
+    }
+    // The original geometry cannot authorize a fresh move after an intervening placement.
+    let stale = place(&before, before.window);
+    assert!(
+        matches!(stale, viewport_resize::Completion::Finished(Err(error)) if transient_observation(&error))
+    );
+    assert_eq!(snapshot(&target).window, destination);
+    assert!(matches!(
+        place(&moved, before.window),
+        viewport_resize::Completion::Finished(Ok(_))
+    ));
+    let after = snapshot(&target);
+    assert_eq!(
+        (after.window, after.client, after.dpi),
+        (before.window, before.client, before.dpi)
+    );
+    assert_eq!(snapshot(&sibling).window, untouched.window);
 }

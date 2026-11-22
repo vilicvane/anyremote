@@ -214,19 +214,6 @@ impl Runtime {
         ) {
             return Err(CleanupPending.into());
         }
-        if self.view_count() != 0 && self.viewport.has_display_controller() {
-            // A single display-scale/placement lease must be restored before
-            // another view exists. Keep the original view and its live stream.
-            let selected = self
-                .active
-                .as_ref()
-                .context("viewport owner is not selected")?;
-            ensure!(
-                selected.identity.connection_id == connection,
-                "another connection owns the managed viewport"
-            );
-            self.restore_viewport_for_parallel()?;
-        }
         if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
             && !matches!(self.poll_cleanup(true), CleanupResult::Complete)
         {
@@ -345,7 +332,7 @@ impl Runtime {
             "view is retired"
         );
         ensure!(
-            !self.viewport.busy() && !self.viewport.has_display_controller(),
+            !self.viewport.busy(),
             "viewport cleanup or configuration is pending"
         );
         ensure!(self.activation.is_none(), "native activation is pending");

@@ -120,7 +120,7 @@ ControlRequest 的实际 JSON 示例：
 
 `SelectView { attachment }` 成功时返回 `ViewSelected`。切换期间先完成旧输入和文本的原生清理。遇到 `CleanupPending` 时等待清理进度后重试。新选中视图需要新键盘 epoch 和实际呈现的匹配图像。未选中窗口仍可以持续显示。若新目标在原生绑定时消失，`ViewSelectionChanged` 可以报告空选择。关闭选中窗口后，客户端可明确选择另一个已打开窗口。
 
-会话的物理显示缩放同时影响同一显示器上的多个窗口。首次追加并行视图前，Host 先归还独占的 IDD DPI 和相应窗口放置。多窗口期间仍向选中的 attachment 发送 `SetWindowViewport`。Host 保持显示器实际 DPI，按源显示器与客户端 DPI 换算该窗口的客户区，在新捕获上返回 `Preserved` 和 `min_mapping_id`。切换选中窗口会保留其他窗口各自的布局，关闭单个映射按原来的窗口身份归还布局。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
+客户端向每个选中的 attachment 发送 `SetWindowViewport`。普通桌面保留源显示配置，Host 换算客户区并在新的捕获上返回 `Preserved` 和 `min_mapping_id`。协调器授予专用 IDD 时，Host 按源设备和显示器容器 ID 分配显示路径。同一输出上已有映射时，Host 为另一个窗口选择空闲路径，必要时增加一条，最多四条。切换选中窗口会保留后台窗口的路径及缩放。分离时先恢复各自的缩放、窗口位置和尺寸，再收回新增的空闲输出。外部窗口已占用的输出会保留。进入完整桌面前逐个分离 APP 视图，源 APP 保留。
 
 VIEW2 与 UI2 的配套开发包已实际切换 235×400 竖窗和 640×254 横窗，两者各自收到新的映射下限。分别向两个客户端窗口键入 7 和 9，源端对应的编辑框各自收到一个字符。关闭竖窗映射后，横窗继续接收输入，源窗口与文字均保留。本机原始记录在 `artifacts/desktop-mode-20261122/` 的 `new-multi-{select,pixel}.json`、`pair-input.jsonl` 和 `pair-after-close.json`。
 

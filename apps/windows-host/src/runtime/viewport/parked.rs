@@ -1,5 +1,5 @@
-//! A parked APP retains its own window geometry. It never owns the shared
-//! display controller or an in-flight resize. Acknowledging a logical detach
+//! A parked APP retains its own window geometry and its IDD connector lease.
+//! Only a settled native placement can park. Acknowledging a logical detach
 //! does not relinquish a still-pending native placement restoration.
 use super::*;
 use std::collections::BTreeMap;
@@ -29,7 +29,6 @@ impl Viewports {
         if let Some(source) = &self.source {
             ensure!(
                 !self.busy()
-                    && source.display.is_none()
                     && !source.resize.busy()
                     && Some(source.target.id().value()) == identity.target.window_id()
                     && !self.parked.sources.contains_key(&identity.id),
@@ -72,6 +71,10 @@ impl Runtime {
         if !requested
             && placements.observed == revision
             && placements.deadline().is_none_or(|t| t > now)
+            && !placements
+                .sources
+                .values()
+                .any(|source| source.retiring && source.resize.completed())
         {
             return pending_restore();
         }

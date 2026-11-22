@@ -16,8 +16,9 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            COLOR_WINDOW, ClientToScreen, CreateFontIndirectW, DeleteObject, GetObjectW, HBRUSH,
-            HFONT, HGDIOBJ, LOGFONTW,
+            COLOR_WINDOW, ClientToScreen, CreateFontIndirectW, DeleteObject, GetMonitorInfoW,
+            GetObjectW, HBRUSH, HFONT, HGDIOBJ, LOGFONTW, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
+            MonitorFromWindow,
         },
         System::{
             Com::{
@@ -427,9 +428,18 @@ impl Fixture {
             Some([top.x, top.y, bottom.x, bottom.y])
         };
         let mut client = RECT::default();
-        // SAFETY: owned window and same-thread focus queries; physical DPI is enabled.
+        let mut bounds = RECT::default();
+        let mut monitor = MONITORINFOEXW::default();
+        monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: observe only this fixture's own root and its current output.
         let (dpi, focus, foreground) = unsafe {
             GetClientRect(self.root.get(), &mut client)?;
+            GetWindowRect(self.root.get(), &mut bounds)?;
+            GetMonitorInfoW(
+                MonitorFromWindow(self.root.get(), MONITOR_DEFAULTTONULL),
+                &mut monitor.monitorInfo,
+            )
+            .ok()?;
             (
                 GetDpiForWindow(self.root.get()),
                 GetFocus(),
@@ -447,6 +457,8 @@ impl Fixture {
             });
         Ok(json!({
             "pid":std::process::id(),"hwnd":self.root.get().0 as usize,"dpi":dpi,
+            "window_rect":[bounds.left,bounds.top,bounds.right,bounds.bottom],
+            "monitor":String::from_utf16_lossy(monitor.szDevice.split(|ch| *ch == 0).next().unwrap_or_default()),
             "dpi_changes":self.dpi_changes.get(),"client_size":[client.right,client.bottom],
             "focus_hwnd":focus.0 as usize,"foreground_hwnd":foreground.0 as usize,
             "rich":control_snapshot(self.rich.get())?,"edit":control_snapshot(self.edit.get())?,
@@ -856,7 +868,7 @@ impl Drop for OwnedWindow<'_> {
 }
 
 pub(crate) fn run() -> Result<()> {
-    computer::require_text_lab(&["ANYREMOTE-VIEW2", "ANYREMOTE-UI2"])?;
+    computer::require_text_lab(&["ANYREMOTE-VIEW2", "ANYREMOTE-UI2", "ANYREMOTE-ID4"])?;
     // SAFETY: this standalone entry owns COM initialization on its UI thread.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }?;
     let _apartment = Apartment;
