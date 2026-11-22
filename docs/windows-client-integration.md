@@ -124,6 +124,8 @@ v4 按每次命中协商此行为。独立、已激活的根窗口直接返回 `
 
 打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
 
+在保留源显示配置的普通桌面上，固定窗口的自然尺寸随客户端显示器的 DPI 换算。UI2 通过 Windows 显示设置将副屏设为 125%，主屏保持 100%。同一映射横跨两屏再移回，VIEW2 的源窗口始终为 96 DPI、528×325 像素，本地客户区和视频子窗口依次同为 528×325、660×406、528×325 像素。三个阶段点击画面首行和最右列，源 APP 每次各收到一次按下和松开，坐标分别为 y=0、x=527。结束后两块屏幕均已恢复为 100%。数据来自 Carbon `61491bb`，见 `artifacts/desktop-mode-20261122/fixed-natural-cross-dpi-61491bb-pass.json`。
+
 `WindowViewport.mode` 为 `Adapted` 时，受控远程显示器已采用请求的缩放，支持逐显示器 DPI 的源应用可以按该密度重排和绘制。`Adjusted` 表示源端采用相邻的显示缩放档位，`Preserved` 表示保留源显示配置。这两种情况下，Host 按实际源显示器 DPI 与客户端 DPI 之比换算客户区尺寸，客户端保持自己的 DPI。三种结果均回报源 HWND 的 `window_dpi`、所在显示器的 `monitor_dpi` 和实测的源客户区 `size`。应用可以限制窗口大小，DPI-unaware 窗口可以始终报告 96。[Windows 窗口 DPI 语义](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
 
 等到新画面已经呈现、attachment 和根窗口均匹配且 `mapping_id >= min_mapping_id`，才恢复远端输入及候选框定位。只变 DPI、物理客户区不变时也要经过这一步。调试客户端可以在同一 attachment 上依次发送 `{"id":20,"cmd":"viewport","size":[800,500],"dpi":144}` 等请求，验证不同密度。源端 PMv2 窗口的真实 DPI 通知、字体和捕获像素可独立核验。[预研验收方法](https://github.com/vilicvane/anyremote/blob/research/windows-app-remoting/docs/multi-dpi-session-validation.md)
