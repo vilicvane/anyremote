@@ -136,7 +136,9 @@ pub(crate) struct Output {
     wake: Arc<dyn Fn() + Send + Sync>,
     connection: Option<u64>,
     target: Option<u64>,
-    attempted: bool,
+    /// One Start per uninterrupted selection. Only sending Start sets this;
+    /// leaving the selection clears it even if the same attachment returns.
+    requested_for_selection: bool,
     route: Route,
     render_error: Option<String>,
 }
@@ -149,7 +151,7 @@ impl Output {
             wake,
             connection: None,
             target: None,
-            attempted: false,
+            requested_for_selection: false,
             route: Route::Idle,
             render_error: None,
         }
@@ -174,7 +176,7 @@ impl Output {
             self.receiver.clear();
             self.connection = connection;
             self.target = None;
-            self.attempted = false;
+            self.requested_for_selection = false;
             self.route = Route::Idle;
             self.render_error = None;
         }
@@ -198,11 +200,11 @@ impl Output {
             // opening or the next selection changes again before it stops.
             self.receiver.clear();
             self.target = target;
-            self.attempted = false;
+            self.requested_for_selection = false;
         }
 
         match self.route {
-            Route::Idle if !self.attempted => {
+            Route::Idle if !self.requested_for_selection => {
                 if let Some(attachment) = self.target {
                     let profile = if core.app_audio_opus10 {
                         AudioProfile::Opus10
@@ -222,7 +224,7 @@ impl Output {
                         request,
                         profile,
                     };
-                    self.attempted = true;
+                    self.requested_for_selection = true;
                 }
             }
             Route::Active(binding) => {
@@ -236,7 +238,7 @@ impl Output {
                         .as_ref()
                         .and_then(|stream| stream.error.lock().unwrap().take())
                 });
-                if self.target != Some(binding.attachment) || error.is_some() {
+                if !self.requested_for_selection || error.is_some() {
                     self.receiver.clear();
                     if let Some(error) = error {
                         let _ = writeln!(std::io::stderr().lock(), "Remote audio stopped: {error}");
@@ -276,8 +278,7 @@ impl Output {
                     generation: *generation,
                 };
                 self.route = Route::Active(binding);
-                if self.target == Some(*attachment) {
-                    self.attempted = true;
+                if self.requested_for_selection {
                     if requested != *profile {
                         self.render_error =
                             Some("Host confirmed a different APP audio profile".into());
@@ -333,7 +334,6 @@ impl Output {
                 },
             ) if request == request_id.get() && attachment.is_none_or(|a| a == original) => {
                 self.route = Route::Idle;
-                self.attempted = self.target == Some(original);
                 let _ = writeln!(
                     std::io::stderr().lock(),
                     "Remote audio start failed: {}",

@@ -177,6 +177,37 @@ fn superseded_start_is_held_until_denied_or_its_exact_late_generation_stops() {
 }
 
 #[test]
+fn reselecting_the_same_app_does_not_inherit_its_previous_start_result() {
+    for admitted in [false, true] {
+        let mut core = connected(1);
+        let mut output = Output::new(Arc::new(|| {}));
+        select(&mut core, A.attachment);
+        let previous = only(&mut output, &mut core, start(A.attachment));
+        select(&mut core, 5);
+        assert!(sync(&mut output, &mut core).is_empty());
+        select(&mut core, A.attachment);
+        assert!(sync(&mut output, &mut core).is_empty());
+
+        if admitted {
+            output.server(&started(previous, A, AudioProfile::Pcm));
+            assert!(
+                output.worker.is_none(),
+                "superseded audio reached the device"
+            );
+            let stopping = only(&mut output, &mut core, stop(A));
+            output.server(&stopped(Some(stopping), A));
+        } else {
+            output.server(&failed(previous, A.attachment));
+        }
+
+        let current = only(&mut output, &mut core, start(A.attachment));
+        assert_ne!(previous, current);
+        output.server(&failed(current, A.attachment));
+        assert!(sync(&mut output, &mut core).is_empty());
+    }
+}
+
+#[test]
 fn revoked_failed_and_misnegotiated_routes_are_not_restarted_on_every_sync() {
     for outcome in 0..3 {
         let mut core = connected(1);
