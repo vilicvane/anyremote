@@ -13,6 +13,10 @@ pub struct Request {
 #[serde(tag = "cmd", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Command {
     List,
+    Asset {
+        window_id: u64,
+        kind: anyremote_session::WindowAssetKind,
+    },
     Launchers,
     Apps,
     Launch {

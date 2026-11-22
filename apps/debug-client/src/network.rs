@@ -20,6 +20,13 @@ pub enum Outgoing {
 }
 
 pub enum Incoming {
+    View { id: u64, connection_id: u64, action: crate::core::ViewAction },
+    ReadAsset {
+        id: u64,
+        connection_id: u64,
+        window_id: u64,
+        kind: anyremote_session::WindowAssetKind,
+    },
     Select {
         id: u64,
         connection_id: u64,

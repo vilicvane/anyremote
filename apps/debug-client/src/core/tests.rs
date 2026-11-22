@@ -16,6 +16,9 @@ fn error() -> Failure {
 }
 pub(super) fn active() -> ClientCore {
     let mut core = ClientCore::new(None);
+    core.desktop_ready_revision = Some(1);
+    core.input_desktop = Some((1, anyremote_session::InputDesktopState::DefaultActive));
+    core.connection_id = Some(1);
     core.connection = Connection::Connected;
     core.authority
         .observe(&super::session_tests::allowed(1, 1))
@@ -31,6 +34,9 @@ pub(super) fn active() -> ClientCore {
     core.windows.push(window(true, 1));
     core
 }
+
+
+
 fn state(epoch: u64, synchronized: bool) -> InputSnapshot {
     InputSnapshot {
         keyboard: KeyboardState {
@@ -246,7 +252,10 @@ fn late_detached_for_old_attachment_does_not_cancel_new_selection() {
 #[test]
 fn first_idr_before_attached_survives_clear_effect_before_presentation() {
     let mut core = ClientCore::new(None);
+    core.desktop_ready_revision = Some(1);
+    core.input_desktop = Some((1, anyremote_session::InputDesktopState::DefaultActive));
     core.connection = Connection::Connected;
+    core.connection_id = Some(1);
     core.authority
         .observe(&super::session_tests::allowed(1, 1))
         .unwrap();
@@ -268,6 +277,7 @@ fn first_idr_before_attached_survives_clear_effect_before_presentation() {
     });
     core.server(
         ServerEvent::Attached {
+            selected: true,
             request_id: id(wire),
             attachment: Attachment {
                 id: 10,

@@ -23,6 +23,7 @@ fn changed(core: &mut ClientCore, status: WindowsSessionInfo) {
     .unwrap();
 }
 
+
 #[test]
 fn takeover_blocks_late_activation_and_reset_ack_and_clears_pending_gesture() {
     let mut core = tests::active();
@@ -96,6 +97,12 @@ fn authority_is_confirmed_on_reconnect_and_old_generation_never_reclaims() {
     core.connection = Connection::Connected;
     assert!(!core.remote_allowed());
     changed(&mut core, allowed(2, 4));
+    assert!(!core.remote_allowed());
+    core.server(ServerEvent::InputDesktopChanged {revision:1,state:anyremote_session::InputDesktopState::DefaultActive},Instant::now()).unwrap();
+    assert!(!core.remote_allowed());
+    core.server(ServerEvent::InputDesktopReady {revision:2},Instant::now()).unwrap();
+    assert!(!core.remote_allowed());
+    core.server(ServerEvent::InputDesktopReady {revision:1},Instant::now()).unwrap();
     assert!(core.remote_allowed());
     assert!(!core.input.synchronized());
     assert!(!core.input.arming());
@@ -104,6 +111,9 @@ fn authority_is_confirmed_on_reconnect_and_old_generation_never_reclaims() {
     core.connection = Connection::Connected;
     assert!(!core.remote_allowed());
     changed(&mut core, allowed(2, 4));
+    core.server(ServerEvent::InputDesktopChanged {revision:1,state:anyremote_session::InputDesktopState::DefaultActive},Instant::now()).unwrap();
+    assert!(!core.remote_allowed());
+    core.server(ServerEvent::InputDesktopReady {revision:1},Instant::now()).unwrap();
     assert!(core.remote_allowed());
 }
 

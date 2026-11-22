@@ -5,7 +5,7 @@ use crate::{
     network::{Events, Incoming},
 };
 use anyhow::{Result, anyhow, ensure};
-use anyremote_session::{AppInfo, WindowInfo};
+use anyremote_session::{AppInfo, Attachment, WindowInfo};
 use std::{
     net::SocketAddr,
     path::PathBuf,
@@ -19,6 +19,11 @@ use std::{
 
 #[derive(Debug)]
 pub struct EmbeddedDirectory {
+    pub input_desktop: Option<(u64, anyremote_session::InputDesktopState)>,
+    /// Host confirmation that the preceding desktop's native resources have retired.
+    pub desktop_ready_revision: Option<u64>,
+    pub attachments: Vec<Attachment>,
+    pub selected_attachment: Option<u64>,
     pub session_id: Option<u64>,
     pub connection_id: Option<u64>,
     pub connected: bool,
@@ -33,6 +38,17 @@ pub struct EmbeddedDirectory {
 #[derive(Debug)]
 pub enum EmbeddedEvent {
     Directory(EmbeddedDirectory),
+    WindowAsset {
+        id: u64,
+        connection_id: u64,
+        window_id: u64,
+        asset: anyremote_session::WindowAsset,
+    },
+    WindowAssetChanged {
+        connection_id: u64,
+        window_id: u64,
+        kind: anyremote_session::WindowAssetKind,
+    },
     Reply {
         id: u64,
         result: Result<(), String>,
@@ -64,6 +80,76 @@ pub struct EmbeddedClient {
 }
 
 impl EmbeddedClient {
+    /// Open another real APP stream without changing an existing input selection.
+    pub fn open_window_view(&self, id: u64, connection_id: u64, window_id: u64) -> Result<()> {
+        self.request_view(
+            id,
+            connection_id,
+            crate::core::ViewAction::OpenWindow(window_id),
+        )
+    }
+    /// Select a retained view once the Host has released the previous input owner.
+    pub fn select_view(&self, id: u64, connection_id: u64, attachment: u64) -> Result<()> {
+        self.request_view(
+            id,
+            connection_id,
+            crate::core::ViewAction::Select(attachment),
+        )
+    }
+    /// Retire one mapping. Closing the selected mapping leaves selection vacant.
+    pub fn close_view(&self, id: u64, connection_id: u64, attachment: u64) -> Result<()> {
+        self.request_view(
+            id,
+            connection_id,
+            crate::core::ViewAction::Close(attachment),
+        )
+    }
+    fn request_view(
+        &self,
+        id: u64,
+        connection_id: u64,
+        action: crate::core::ViewAction,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && connection_id != 0,
+            "invalid view request identity"
+        );
+        self.events
+            .sender
+            .try_send(Incoming::View {
+                id,
+                connection_id,
+                action,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+    /// Fetch pixels or a progress value for one authorized directory entry.
+    /// Completion is a WindowAsset event or an error Reply for this ID.
+    pub fn read_window_asset(
+        &self,
+        id: u64,
+        connection_id: u64,
+        window_id: u64,
+        kind: anyremote_session::WindowAssetKind,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && connection_id != 0 && window_id != 0,
+            "invalid asset identity"
+        );
+        self.events
+            .sender
+            .try_send(Incoming::ReadAsset {
+                id,
+                connection_id,
+                window_id,
+                kind,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
     /// Wait for local viewer initialization. Authentication and remote
     /// directory discovery complete asynchronously through the observer.
     pub fn start(

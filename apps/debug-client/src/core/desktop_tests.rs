@@ -180,6 +180,7 @@ fn window_to_desktop_waits_for_text_and_lease_cleanup_in_both_orders() {
         ));
         core.server(
             ServerEvent::Attached {
+                selected: true,
                 request_id: attach.id,
                 attachment: Attachment {
                     id: 11,

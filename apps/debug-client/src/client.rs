@@ -315,6 +315,15 @@ impl Client {
         }
         if self.last_directory != Some(state) || self.directory_dirty {
             observer(EmbeddedEvent::Directory(EmbeddedDirectory {
+                input_desktop: self.core.input_desktop,
+                desktop_ready_revision: self.core.desktop_ready_revision,
+                attachments: self.core.retained.values().cloned().collect(),
+                selected_attachment: self
+                    .core
+                    .attachment
+                    .as_ref()
+                    .filter(|_| allowed)
+                    .map(|a| a.id),
                 session_id: state.session,
                 connection_id: state.connection,
                 connected: state.connected,
@@ -424,6 +433,34 @@ impl Client {
         }
         for effect in effects {
             match effect {
+                Effect::WindowAsset {
+                    id,
+                    connection_id,
+                    window_id,
+                    asset,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::WindowAsset {
+                            id,
+                            connection_id,
+                            window_id,
+                            asset,
+                        });
+                    }
+                }
+                Effect::WindowAssetChanged {
+                    connection_id,
+                    window_id,
+                    kind,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::WindowAssetChanged {
+                            connection_id,
+                            window_id,
+                            kind,
+                        });
+                    }
+                }
                 Effect::SelectionResult(id, result) => {
                     if id != 0
                         && let Some(observer) = self.observer.clone()
@@ -807,6 +844,10 @@ impl Client {
                 self.core.control(id, Control::ListWindows, now)?;
                 self.core.control(0, Control::ListDisplays, now)?;
             }
+            Command::Asset { window_id, kind } => {
+                self.core
+                    .control(id, Control::ReadWindowAsset { window_id, kind }, now)?;
+            }
             Command::Displays => {
                 self.core.control(id, Control::ListDisplays, now)?;
             }
@@ -946,6 +987,48 @@ impl Client {
     }
     fn incoming(&mut self, incoming: Incoming) -> Result<()> {
         match incoming {
+            Incoming::View {
+                id,
+                connection_id,
+                action,
+            } => {
+                if let Err(error) =
+                    self.core
+                        .request_view(id, connection_id, action, Instant::now())
+                    && let Some(observer) = &self.observer
+                {
+                    observer(EmbeddedEvent::Reply {
+                        id,
+                        result: Err(error.to_string()),
+                    });
+                }
+            }
+            Incoming::ReadAsset {
+                id,
+                connection_id,
+                window_id,
+                kind,
+            } => {
+                let result = if self.core.connection_id == Some(connection_id) {
+                    self.core
+                        .control(
+                            id,
+                            Control::ReadWindowAsset { window_id, kind },
+                            Instant::now(),
+                        )
+                        .map(|_| ())
+                } else {
+                    Err(anyhow::anyhow!("remote connection changed"))
+                };
+                if let Err(error) = result
+                    && let Some(observer) = &self.observer
+                {
+                    observer(EmbeddedEvent::Reply {
+                        id,
+                        result: Err(error.to_string()),
+                    });
+                }
+            }
             Incoming::Select {
                 id,
                 connection_id,
