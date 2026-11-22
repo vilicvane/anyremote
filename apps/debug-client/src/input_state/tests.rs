@@ -18,6 +18,7 @@ fn selection_hit_waits_for_activation_and_a_currently_presented_input_revision()
         .unwrap();
     acknowledge_reset(&mut input);
     assert!(!input.selection_hit_ready(&parked, &windows));
+    assert!(input.selection_hit_ready(&fresh, &windows));
     input.poll(Some(&fresh), true, &windows, now).unwrap();
     assert!(input.selection_hit_ready(&fresh, &windows));
     assert!(!input.selection_hit_ready(&parked, &windows));

@@ -159,8 +159,8 @@ impl InputState {
     /// frame while Activate is in flight. A native hit query uses the same
     /// input revision and picture barrier as the eventual button gesture.
     pub fn selection_hit_ready(&self, frame: &VideoHeader, windows: &[WindowInfo]) -> bool {
-        match self.phase {
-            Handshake::Ready => frame.mapping.surfaces().iter().any(|surface| {
+        let current_foreground = || {
+            frame.mapping.surfaces().iter().any(|surface| {
                 surface.enabled
                     && surface.foreground
                     && windows.iter().any(|w| {
@@ -168,7 +168,17 @@ impl InputState {
                             && w.foreground
                             && surface.geometry.input_revision >= w.geometry.input_revision
                     })
-            }),
+            })
+        };
+        match self.phase {
+            Handshake::Ready => current_foreground(),
+            // The viewer examines the buffered physical press immediately
+            // before poll advances this same presented frame to Ready. Static
+            // windows need not produce another picture or native event.
+            Handshake::Mapping {
+                barrier,
+                click: false,
+            } => barrier.admits(frame, windows) && current_foreground(),
             Handshake::ClickMapping(barrier) => barrier.admits(frame, windows),
             _ => false,
         }
