@@ -151,6 +151,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyremote-windows-audio-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyremote-windows-audio",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "anyremote-windows-capture"
 version = "0.1.0"
 dependencies = [
