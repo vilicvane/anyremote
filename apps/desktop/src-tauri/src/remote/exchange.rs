@@ -1,4 +1,4 @@
-use super::{Completion, RemoteSession};
+use super::{Completion, Observation, RemoteSession, Runtime};
 use anyremote_debug_client::EmbeddedExchange;
 use serde::Deserialize;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
@@ -28,7 +28,33 @@ pub(crate) enum ExchangeAction {
 pub(super) struct Transfer {
     pub id: u64,
     pub done: Completion,
-    operation: String,
+    operation: Option<String>,
+}
+
+pub(super) fn begin(
+    state: &mut Observation,
+    runtime: &Runtime,
+    connection: u64,
+    attachment: u64,
+    operation: Option<String>,
+    action: EmbeddedExchange,
+) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+    let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
+    if state.transfer.is_some() {
+        return Err("已有传输正在进行。".into());
+    }
+    state.next_id = state.next_id.checked_add(1).ok_or("操作标识已耗尽。")?;
+    let id = state.next_id;
+    let (done, completed) = oneshot::channel();
+    client
+        .exchange(id, connection, attachment, action)
+        .map_err(|e| e.to_string())?;
+    state.transfer = Some(Transfer {
+        id,
+        done,
+        operation,
+    });
+    Ok(completed)
 }
 
 impl RemoteSession {
@@ -71,24 +97,16 @@ impl RemoteSession {
         };
         let completed = {
             let runtime = self.runtime.lock().unwrap();
-            let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
             let mut state = self.observer.observed.lock().unwrap();
             let (connection, attachment) = Self::exchange_scope(&state, &token)?;
-            if state.transfer.is_some() {
-                return Err("已有传输正在进行。".into());
-            }
-            state.next_id = state.next_id.checked_add(1).ok_or("操作标识已耗尽。")?;
-            let id = state.next_id;
-            let (done, completed) = oneshot::channel();
-            client
-                .exchange(id, connection, attachment, action)
-                .map_err(|e| e.to_string())?;
-            state.transfer = Some(Transfer {
-                id,
-                done,
-                operation,
-            });
-            completed
+            begin(
+                &mut state,
+                &runtime,
+                connection,
+                attachment,
+                Some(operation),
+                action,
+            )?
         };
         completed.await.map_err(|_| "映射已结束，传输已停止。")??;
         Ok(true)
@@ -98,7 +116,11 @@ impl RemoteSession {
         let runtime = self.runtime.lock().unwrap();
         let mut state = self.observer.observed.lock().unwrap();
         let (connection, attachment) = Self::exchange_scope(&state, token)?;
-        let Some(transfer) = state.transfer.as_mut().filter(|t| t.operation == operation) else {
+        let Some(transfer) = state
+            .transfer
+            .as_mut()
+            .filter(|t| t.operation.as_deref() == Some(operation))
+        else {
             return Ok(());
         };
         runtime

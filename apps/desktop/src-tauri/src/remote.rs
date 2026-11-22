@@ -3,6 +3,7 @@
 pub(crate) mod assets;
 mod commands;
 pub(crate) mod exchange;
+mod file_drop;
 mod microphone;
 use crate::model::{
     Application, Backend, Capabilities, Directory, Mapping, RemoteDisplay, RemoteWindow,
@@ -202,11 +203,13 @@ struct Observation {
     reads: AssetReads,
     exchange_attachment: Option<u64>,
     transfer: Option<exchange::Transfer>,
+    file_drop: file_drop::State,
     microphone: microphone::Observation,
 }
 
 struct Observer {
     config: RemoteConfig,
+    runtime: std::sync::Weak<Mutex<Runtime>>,
     observed: Mutex<Observation>,
     publish: Box<dyn Fn(Directory) + Send + Sync>,
     invalidate: Box<dyn Fn(String, WindowAssetKind) + Send + Sync>,
@@ -221,6 +224,7 @@ impl Observer {
             observed.selected = None;
             observed.allowed = false;
             observed.exchange_attachment = None;
+            observed.file_drop.update(None);
             observed.transfer = None;
             observed.microphone.clear();
             observed.reads.clear();
@@ -232,10 +236,11 @@ impl Observer {
             }
             observed.offline = true;
         }
+        file_drop::refresh(None);
         (self.publish)(self.config.directory("offline", reason));
     }
 
-    fn event(&self, event: EmbeddedEvent) {
+    fn event(self: &Arc<Self>, event: EmbeddedEvent) {
         match event {
             EmbeddedEvent::Directory(source) => {
                 let mut observed = self.observed.lock().unwrap();
@@ -256,6 +261,9 @@ impl Observer {
                     observed.transfer = None;
                 }
                 observed.exchange_attachment = source.exchange_attachment;
+                let grant = file_drop::Grant::from_directory(&source);
+                let drop_key = grant.as_ref().map(|g| g.key);
+                let drop_changed = observed.file_drop.update(grant);
                 observed.microphone.observe(&source);
                 observed.reads.retain(|_, read| {
                     source.remote_allowed
@@ -266,6 +274,9 @@ impl Observer {
                         })
                 });
                 drop(observed);
+                if drop_changed {
+                    file_drop::refresh(drop_key);
+                }
                 (self.publish)(self.config.project(&source));
             }
             EmbeddedEvent::Reply { id, result } => {
@@ -360,6 +371,15 @@ impl Observer {
                 hwnd,
             } => {
                 let connection = self.observed.lock().unwrap().connection;
+                file_drop::bind(
+                    hwnd,
+                    connection.map(|(session, connection)| file_drop::Key {
+                        session,
+                        connection,
+                        window: window_id,
+                    }),
+                    self,
+                );
                 if let Some((session, connection)) = connection
                     && let Err(error) = crate::shell::identify_remote_viewer(
                         hwnd,
@@ -372,6 +392,7 @@ impl Observer {
                 }
             }
             EmbeddedEvent::PresentingDisplay { hwnd, .. } => {
+                file_drop::bind(hwnd, None, self);
                 if let Err(error) = crate::shell::identify_remote_viewer(
                     hwnd,
                     &self.config.backend_id,
@@ -418,15 +439,17 @@ impl RemoteSession {
         publish: impl Fn(Directory) + Send + Sync + 'static,
         invalidate: impl Fn(String, WindowAssetKind) + Send + Sync + 'static,
     ) -> Self {
+        let runtime = Arc::new(Mutex::default());
         let observer = Arc::new(Observer {
             config,
+            runtime: Arc::downgrade(&runtime),
             observed: Mutex::new(Observation::default()),
             publish: Box::new(publish),
             invalidate: Box::new(invalidate),
         });
         Self {
             observer,
-            runtime: Arc::new(Mutex::default()),
+            runtime,
             mapping_operation: Arc::default(),
             thumbnail_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_slots: Arc::new(tokio::sync::Semaphore::new(5)),
