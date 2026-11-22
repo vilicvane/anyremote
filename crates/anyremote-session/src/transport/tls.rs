@@ -4,8 +4,11 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path, sync::Arc};
 
-const ALPN: &[u8] = b"anyremote-session-3";
 pub(super) const NAME: &str = "anyremote-session";
+
+fn session_alpn() -> Vec<u8> {
+    format!("anyremote-session-{}", crate::PROTOCOL_VERSION).into_bytes()
+}
 
 /// Private credential plus the trusted peer authority. No Debug implementation.
 #[derive(Serialize, Deserialize)]
@@ -84,7 +87,7 @@ pub(super) fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> 
     let mut tls = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.certificate.clone().into()], identity.key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![session_alpn()];
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));
@@ -92,10 +95,13 @@ pub(super) fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> 
     Ok(config)
 }
 pub(super) fn client_config(identity: &Identity) -> Result<quinn::ClientConfig> {
+    client_with_alpn(identity, session_alpn())
+}
+fn client_with_alpn(identity: &Identity, alpn: Vec<u8>) -> Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder()
         .with_root_certificates(identity.roots()?)
         .with_client_auth_cert(vec![identity.certificate.clone().into()], identity.key())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn];
     let mut config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     ));
@@ -123,4 +129,40 @@ fn fingerprint(certificate: &[u8]) -> String {
         write!(result, "{byte:02x}").expect("String write cannot fail");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn older_peer_is_rejected_before_session_channels_open() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-session-alpn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        generate_identity_pair(&dir)?;
+        let server_id = Identity::load(&dir.join("server.json"))?;
+        let client_id = Identity::load(&dir.join("client.json"))?;
+        for file in ["server.json", "client.json"] {
+            fs::remove_file(dir.join(file))?;
+        }
+        fs::remove_dir(dir)?;
+
+        let server = crate::Server::bind("127.0.0.1:0".parse()?, &server_id)?;
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        let legacy = client_with_alpn(&client_id, b"anyremote-session-3".to_vec())?;
+        let pending = endpoint.connect_with(legacy, server.local_addr()?, NAME)?;
+        let (client, host) = tokio::join!(pending, server.accept());
+        assert!(client.is_err());
+        let error = host.err().context("v3 peer established session channels")?;
+        assert!(
+            format!("{error:#}").to_lowercase().contains("protocol"),
+            "{error:#}"
+        );
+        Ok(())
+    }
 }

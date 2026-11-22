@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Active Windows input desktop observed in the locally bound Windows session.
 /// Winlogon identifies a desktop name. Its dialog or lock reason is unknown.
