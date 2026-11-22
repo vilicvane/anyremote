@@ -24,6 +24,63 @@ pub(in crate::runtime) struct TestDesktop {
     original: HDESK,
     owned: HDESK,
 }
+
+/// Own the desktop outside a fresh UI thread. User32 may still retain
+/// thread-local GUI resources after application HWND destruction, so this path
+/// does not assume that such a thread can migrate back with SetThreadDesktop.
+/// Actual thread exit, followed by CloseDesktop, is the cleanup boundary.
+pub(in crate::runtime) fn run(body: impl FnOnce() + Send + 'static) {
+    let name: Vec<_> = format!(
+        "AnyRemote-Native-Thread-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    // SAFETY: new private desktop, expressly without DESKTOP_SWITCHDESKTOP.
+    // The caller keeps its handle until the only fixture UI thread has exited.
+    let owned = unsafe {
+        CreateDesktopW(
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            DESKTOP_READOBJECTS.0
+                | DESKTOP_WRITEOBJECTS.0
+                | DESKTOP_CREATEWINDOW.0
+                | DESKTOP_HOOKCONTROL.0,
+            None,
+        )
+        .unwrap()
+    };
+    let desktop = owned.0 as usize;
+    let thread = std::thread::Builder::new()
+        .name("private-native-ui".into())
+        .spawn(move || {
+            // SAFETY: this fresh thread has created no HWNDs or hooks. The parent
+            // retains the original desktop object through this thread's actual exit.
+            unsafe { SetThreadDesktop(HDESK(desktop as *mut _)).unwrap() };
+            body();
+        });
+    let outcome = match thread {
+        Ok(thread) => thread.join(),
+        Err(error) => {
+            // SAFETY: thread creation failed, so no fixture can reference it.
+            unsafe { CloseDesktop(owned).unwrap() };
+            panic!("start private fixture UI thread: {error}");
+        }
+    };
+    // SAFETY: the original join handle proves that thread and its GUI resources
+    // have ended, even when the test panicked. No switch, retry or forced exit.
+    unsafe { CloseDesktop(owned).unwrap() };
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
 impl TestDesktop {
     pub(in crate::runtime) fn new() -> Self {
         // SAFETY: this exact isolated test child has not created any UI yet.
