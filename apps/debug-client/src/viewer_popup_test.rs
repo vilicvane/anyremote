@@ -168,7 +168,12 @@ fn native_window_mode_changes() {
     assert!(
         !drain_routed()
             .iter()
-            .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
+            .any(|(_, e)| matches!(e, Event::WindowMode { .. } | Event::Viewport { .. }))
+    );
+    let viewport = viewer.viewport_after_mode(43).unwrap();
+    assert_eq!(
+        viewer.state.mapped_view.get().unwrap().last_viewport,
+        Some(viewport)
     );
 }
 

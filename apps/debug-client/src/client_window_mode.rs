@@ -153,7 +153,7 @@ impl Client {
         }
         if modes.needs_viewport
             && self.view.configured
-            && let Some(local) = self.view.viewer.local_viewport(target.attachment)
+            && let Some(local) = self.view.viewer.viewport_after_mode(target.attachment)
         {
             // Require a post-transition presented frame even when the restored
             // client size is identical to the last ordinary viewport.

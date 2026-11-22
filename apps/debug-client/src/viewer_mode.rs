@@ -60,12 +60,24 @@ impl Viewer {
             }
             WindowMode::Maximized => return false,
         };
+        let previous = self.state.exact_video_resize.replace(true);
         self.show_without_mode_intent(command);
         // Restoring an iconic window whose last state was maximized first
         // returns to that state. ShowNormal explicitly requests restored bounds.
         if mode == WindowMode::Normal && read(self.hwnd) == WindowMode::Maximized {
             self.show_without_mode_intent(SW_SHOWNOACTIVATE);
         }
+        self.state.exact_video_resize.set(previous);
         read(self.hwnd) == mode
+    }
+
+    pub(crate) fn viewport_after_mode(&self, attachment: u64) -> Option<LocalViewport> {
+        let viewport = self.local_viewport(attachment)?;
+        let mut view = self.state.mapped_view.get()?;
+        // reflect_mode suppressed the intermediate WM_SIZE from restoring a
+        // minimized maximized window. Bind the next ACK to the final size.
+        view.last_viewport = Some(viewport);
+        self.state.mapped_view.set(Some(view));
+        Some(viewport)
     }
 }
