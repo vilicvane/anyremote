@@ -86,13 +86,13 @@ impl DesktopStream {
 
     pub fn request_keyframe(&mut self) {
         if let Err(error) = self.media.borrow_mut().request_keyframe(self.identity.id) {
-            eprintln!("media keyframe: {error:#}");
+            crate::diagnostic!("media keyframe: {error:#}");
         }
     }
 
     pub fn sent(&mut self, delivered: bool) {
         if let Err(error) = self.media.borrow_mut().sent(self.identity.id, delivered) {
-            eprintln!("media credit: {error:#}");
+            crate::diagnostic!("media credit: {error:#}");
         }
     }
 
@@ -169,7 +169,7 @@ impl DesktopStream {
 impl Drop for DesktopStream {
     fn drop(&mut self) {
         if let Err(error) = self.media.borrow_mut().set_scene(None) {
-            eprintln!("media retirement: {error:#}");
+            crate::diagnostic!("media retirement: {error:#}");
         }
     }
 }

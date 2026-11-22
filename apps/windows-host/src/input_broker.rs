@@ -409,7 +409,7 @@ impl InputBroker {
         );
         if matches!(result, CleanupResult::Complete) && !self.exit_reported {
             self.exit_reported = true;
-            eprintln!(
+            crate::diagnostic!(
                 "{}",
                 serde_json::json!({
                     "event": "input_broker_shutdown_complete", "notice_seq": self.progress.notice_seq,
@@ -451,7 +451,7 @@ impl InputBroker {
                 break;
             }
             if terminal {
-                eprintln!(
+                crate::diagnostic!(
                     "{}",
                     serde_json::json!({
                         "event": "input_broker_stopped", "notice_seq": self.progress.notice_seq,

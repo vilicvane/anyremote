@@ -38,7 +38,7 @@ impl Drop for WindowStream {
         // Only logical retirement runs on the input actor. The supervised child
         // acknowledges native resource cleanup independently, with a deadline.
         if let Err(error) = self.media.borrow_mut().set_scene(None) {
-            eprintln!("media retirement: {error:#}");
+            crate::diagnostic!("media retirement: {error:#}");
         }
         self.trace("stream_drop_end");
     }
@@ -117,7 +117,7 @@ impl WindowStream {
 
     pub fn request_keyframe(&mut self) {
         if let Err(error) = self.media.borrow_mut().request_keyframe(self.identity.id) {
-            eprintln!("media keyframe: {error:#}");
+            crate::diagnostic!("media keyframe: {error:#}");
         }
     }
 
@@ -141,7 +141,7 @@ impl WindowStream {
 
     pub fn sent(&mut self, delivered: bool) {
         if let Err(error) = self.media.borrow_mut().sent(self.identity.id, delivered) {
-            eprintln!("media credit: {error:#}");
+            crate::diagnostic!("media credit: {error:#}");
         }
     }
 

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "closed_stderr.rs"]
+mod closed_stderr;
+
 #[path = "viewport_acceptance.rs"]
 mod viewport_acceptance;
 

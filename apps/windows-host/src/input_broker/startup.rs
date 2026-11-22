@@ -200,7 +200,7 @@ impl InputBroker {
             "broker handshake differs from authenticated native peers"
         );
         self.progress.notice_seq = 1;
-        eprintln!(
+        crate::diagnostic!(
             "{}",
             serde_json::json!({
                 "event":"input_broker_authenticated", "notice_seq":1,

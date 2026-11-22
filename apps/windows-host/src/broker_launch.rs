@@ -167,7 +167,7 @@ pub(crate) async fn prepare(
     installed.verify_process(&bootstrap_peer)?;
     peer::verify_linked_pair(&host, &bootstrap_peer)?;
     let attempt = bootstrap::Attempt::new(&nonce, &host, &bootstrap_peer);
-    eprintln!(
+    crate::diagnostic!(
         "{}",
         serde_json::json!({"event":"bootstrap_authenticated","role":"host","attempt":attempt})
     );
@@ -288,7 +288,7 @@ impl PreparedBroker {
         peer::verify_high_child(&bootstrap_peer, &owner)?;
         let login = peer::verify_linked_pair(&host, &owner)?;
         owner.require_no_job()?;
-        eprintln!(
+        crate::diagnostic!(
             "{}",
             serde_json::json!({"event":"owner_created","role":"host","chain":chain,"owner_in_job":false})
         );
@@ -340,7 +340,7 @@ impl PreparedBroker {
             peer::verify_linked_pair(&host, &owner)? == login,
             "owner login changed during handoff"
         );
-        eprintln!(
+        crate::diagnostic!(
             "{}",
             serde_json::json!({"event":"bootstrap_handoff_complete","role":"host","chain":chain,"bootstrap_exit_code":exit_code,"owner_in_job":false})
         );

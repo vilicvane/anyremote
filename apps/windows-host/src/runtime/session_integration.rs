@@ -8,14 +8,14 @@ impl Runtime {
             // Input has already been applied or admitted asynchronously. Keep
             // its result truthful, but retire authority if its idle accounting
             // channel is broken instead of silently operating with stale data.
-            eprintln!("Windows input activity notification failed: {error:#}");
+            crate::diagnostic!("Windows input activity notification failed: {error:#}");
             let was_allowed = self.authority.allowed();
             let revoked = self.authority.revoke(WindowsSessionReason::Unavailable);
             if was_allowed && !self.authority.allowed() {
                 self.retire_session();
             }
             if let Err(error) = revoked {
-                eprintln!("Windows session retirement notification failed: {error:#}");
+                crate::diagnostic!("Windows session retirement notification failed: {error:#}");
             }
         }
     }

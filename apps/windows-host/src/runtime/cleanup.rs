@@ -228,7 +228,7 @@ impl Runtime {
                 );
                 budget_reported = true;
                 if !complete {
-                    eprintln!(
+                    crate::diagnostic!(
                         "coordinated shutdown retains pending cleanup after its observation budget: {cleanup:?}"
                     );
                 }

@@ -361,24 +361,17 @@ impl MediaProcess {
                     move || {
                         let mut diagnostics = BufReader::new(diagnostics);
                         loop {
-                            let result = read_log_line(&mut diagnostics).and_then(|line| {
-                                let Some(line) = line else {
-                                    return Ok(false);
-                                };
-                                // All host diagnostics use this process's Rust
-                                // stderr lock. Hold it for the entire raw line,
-                                // never share the underlying pipe with the child.
-                                std::io::stderr().lock().write_all(&line)?;
-                                Ok(true)
-                            });
-                            match result {
-                                Ok(true) => {}
-                                Ok(false) => break,
+                            match read_log_line(&mut diagnostics) {
+                                Ok(Some(line)) => {
+                                    // Serialize complete lines with Host diagnostics.
+                                    // Keep draining if the parent's sink closes so
+                                    // a full pipe cannot block the worker's cleanup.
+                                    let _ = std::io::stderr().lock().write_all(&line);
+                                }
+                                Ok(None) => break,
                                 Err(error) => {
                                     if !logger.stopping.load(Ordering::Acquire) {
-                                        logger.fail(format!(
-                                            "forward media worker stderr: {error:#}"
-                                        ));
+                                        logger.fail(format!("read media worker stderr: {error:#}"));
                                     }
                                     break;
                                 }
@@ -849,7 +842,7 @@ impl MediaProcess {
 impl Drop for MediaProcess {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            eprintln!(
+            crate::diagnostic!(
                 "{}",
                 serde_json::json!({"event":"media_process_cleanup_failed","error":format!("{error:#}")})
             );
@@ -922,7 +915,7 @@ fn read_log_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anyremote_session::Attachment;
 
@@ -1116,14 +1109,25 @@ function Read-Command {
     }
     return ([Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json)
 }
+function Write-DiagnosticBurst {
+    if ($env:ANYREMOTE_PRIVATE_TEST_MODE -ne 'stderr_burst') { return }
+    $diagnostics = [Console]::OpenStandardError()
+    $line = [Text.Encoding]::UTF8.GetBytes(('x' * 4095) + "`n")
+    for ($index = 0; $index -lt 64; $index++) {
+        $diagnostics.Write($line, 0, $line.Length)
+    }
+    $diagnostics.Flush()
+}
 Send-Event '"Ready"'
 if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'exit') { exit 0 }
 while ($null -ne ($request = Read-Command)) {
     if ($null -ne $request.Configure) {
         if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'stall_config') { [Threading.Thread]::Sleep(-1) }
+        Write-DiagnosticBurst
         Send-Event ('{"Applied":{"operation":' + $request.Configure.operation + '}}')
     } elseif ($null -ne $request.Shutdown) {
         if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'stall_shutdown') { [Threading.Thread]::Sleep(-1) }
+        Write-DiagnosticBurst
         Send-Event ('{"Applied":{"operation":' + $request.Shutdown.operation + '}}')
         exit 0
     }
@@ -1149,6 +1153,31 @@ while ($null -ne ($request = Read-Command)) {
                 .saturating_duration_since(Instant::now());
             process.shared.wait(remaining);
         }
+    }
+
+    pub(crate) fn closed_stderr_worker_lifecycle() {
+        // Called only inside the Host test subprocess after its parent has
+        // closed stderr. Both 256-KiB bursts precede the corresponding Applied
+        // receipt, proving the production reader kept draining a bounded pipe.
+        let mut process = worker("stderr_burst");
+        ready(&mut process);
+        process.set_scene(None).unwrap();
+        loop {
+            process.poll().unwrap();
+            if process.progress.configure.is_none() && process.writes.is_empty() {
+                break;
+            }
+            let remaining = process
+                .deadline()
+                .unwrap()
+                .saturating_duration_since(Instant::now());
+            process.shared.wait(remaining);
+        }
+        process.shutdown().unwrap();
+        assert!(process.stop_applied && process.exited);
+        assert!(process.failure.is_none());
+        assert!(process.termination_error.is_none());
+        assert!(process.child.try_wait().unwrap().unwrap().success());
     }
 
     #[test]

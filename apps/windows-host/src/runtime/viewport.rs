@@ -533,7 +533,7 @@ impl Runtime {
                 | RestoreStatus::AuthorityLost
                 | RestoreStatus::Closed),
             ) => {
-                eprintln!("viewport retirement: {outcome:?}");
+                crate::diagnostic!("viewport retirement: {outcome:?}");
                 self.viewport.source = None;
                 CleanupResult::Complete
             }

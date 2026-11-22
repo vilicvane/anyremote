@@ -85,7 +85,7 @@ pub(crate) fn trace(stage: &str, attachment: Option<u64>) {
         .unwrap_or(0);
     // SAFETY: queries the calling thread without changing its state.
     let thread = unsafe { GetCurrentThreadId() };
-    eprintln!(
+    crate::diagnostic!(
         "{}",
         serde_json::json!({"event":"lifecycle","stage":stage,"attachment":attachment,"at_unix_us":at,"pid":std::process::id(),"tid":thread})
     );
@@ -179,7 +179,7 @@ pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64)
     let validation = target.validate();
     // Preserve the native return and both observations: a delayed transition must
     // not be diagnosed as a policy denial solely from the immediate HWND sample.
-    eprintln!(
+    crate::diagnostic!(
         "{}",
         serde_json::json!({
             "event":"activation_attempt",

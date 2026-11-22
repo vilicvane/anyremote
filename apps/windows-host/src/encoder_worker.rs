@@ -216,7 +216,7 @@ fn take_completion(
 impl Drop for EncoderWorker {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            eprintln!("encoder shutdown: {error:#}");
+            crate::diagnostic!("encoder shutdown: {error:#}");
         }
     }
 }

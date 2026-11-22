@@ -51,12 +51,12 @@ pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
                         if clients.len()>=16 {link.connection.close(1_u32.into(),b"host connection limit");}
                         else {clients.spawn(client(link,bridge.clone()));}
                     }
-                    Err(error)=>eprintln!("{}",serde_json::json!({"event":"accept_error","error":error.to_string()})),
+                    Err(error)=>crate::diagnostic!("{}",serde_json::json!({"event":"accept_error","error":error.to_string()})),
                 }
                 accepting=Box::pin(server.accept());
             },
             ended=clients.join_next(),if !clients.is_empty()=>if let Some(result)=ended {
-                match result {Ok(Ok(()))=>{},Ok(Err(error))=>eprintln!("client ended: {error:#}"),Err(error)=>eprintln!("client task failed: {error}")}
+                match result {Ok(Ok(()))=>{},Ok(Err(error))=>crate::diagnostic!("client ended: {error:#}"),Err(error)=>crate::diagnostic!("client task failed: {error}")}
             },
         }
     }
@@ -165,7 +165,7 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
                 })
                 .await?;
             if let Err(error) = result {
-                eprintln!("media frame discarded; IDR requested: {error:#}");
+                crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
             }
         }
         Ok::<(), anyhow::Error>(())

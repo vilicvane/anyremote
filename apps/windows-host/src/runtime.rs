@@ -200,12 +200,12 @@ impl Drop for Runtime {
             match active.retire(&mut self.state, text) {
                 Ok(CleanupResult::Complete) => {}
                 Ok(CleanupResult::Pending { error }) => {
-                    eprintln!(
+                    crate::diagnostic!(
                         "native cleanup pending during attachment teardown: {}",
                         error.message
                     );
                 }
-                Err(error) => eprintln!("attachment teardown: {error:#}"),
+                Err(error) => crate::diagnostic!("attachment teardown: {error:#}"),
             }
         }
         // Input teardown never waits on capture or GPU resources. Worker shutdown
@@ -214,7 +214,7 @@ impl Drop for Runtime {
             native::trace("media_shutdown_begin", None);
         }
         if let Err(error) = self.worker.borrow_mut().shutdown() {
-            eprintln!("media teardown: {error:#}");
+            crate::diagnostic!("media teardown: {error:#}");
         }
         if self.diagnostics {
             native::trace("media_shutdown_end", None);
@@ -263,7 +263,7 @@ pub(crate) fn run(
         );
         for (hwnd, process_windows) in handles {
             let target = tracker.track(HWND(hwnd as *mut _))?;
-            eprintln!(
+            crate::diagnostic!(
                 "{}",
                 serde_json::json!({"event":"target","window_id":target.id().value(),"hwnd":hwnd})
             );
@@ -563,12 +563,12 @@ impl Runtime {
                         );
                     }
                     let _ = result.send(connection);
-                    eprintln!(
+                    crate::diagnostic!(
                         "{}",
                         serde_json::json!({"event":"connected","connection_id":connection})
                     );
                 }
-                Err(error) => eprintln!("connection rejected: {error:#}"),
+                Err(error) => crate::diagnostic!("connection rejected: {error:#}"),
             },
             Message::Control {
                 connection,
@@ -1038,7 +1038,7 @@ impl Runtime {
             let attachment = active.identity.id;
             match self.retire(connection, attachment) {
                 Ok(CleanupResult::Complete) => {}
-                cleanup => eprintln!(
+                cleanup => crate::diagnostic!(
                     "{}",
                     serde_json::json!({"event":"cleanup_pending","connection_id":connection,"result":format!("{cleanup:?}")})
                 ),
@@ -1046,7 +1046,7 @@ impl Runtime {
         }
         self.state.disconnect(connection);
         self.lease_changed();
-        eprintln!(
+        crate::diagnostic!(
             "{}",
             serde_json::json!({"event":"disconnected","connection_id":connection,"lease":self.state.snapshot().lease})
         );
@@ -1324,7 +1324,7 @@ impl Runtime {
             }
             self.observation_recovery = None;
             self.observed = self.tracker.revision();
-            eprintln!("window family observation: {error:#}");
+            crate::diagnostic!("window family observation: {error:#}");
             let failure = Self::failure(ErrorCode::Platform, error);
             self.catalog_fault = Some(failure.clone());
             self.broadcast(ServerEvent::Fault {
@@ -1475,7 +1475,7 @@ impl Runtime {
             Ok(completed) => completed,
             Err(error) => {
                 let error = Self::failure(ErrorCode::Codec, error);
-                eprintln!(
+                crate::diagnostic!(
                     "{}",
                     serde_json::json!({"event":"media_failed","error":error})
                 );

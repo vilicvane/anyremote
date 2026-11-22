@@ -6,6 +6,17 @@ use windows::Win32::{
     System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
 };
 
+/// Diagnostics must not turn a successful operation or cleanup into an actor
+/// panic when the launching process closes its stderr pipe. Protocol stdout and
+/// the operation's own Result remain independent of this best-effort output.
+macro_rules! diagnostic {
+    ($($args:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($args)*);
+    }};
+}
+pub(crate) use diagnostic;
+
 pub(crate) struct Logs {
     _stdout: File,
     _stderr: File,

@@ -367,7 +367,7 @@ impl Authority {
                     reason = Some(Reason::Unavailable);
                 }
                 Err(error) => {
-                    eprintln!("Windows session observation failed: {error}");
+                    crate::diagnostic!("Windows session observation failed: {error}");
                     self.observer = None;
                     self.console = false;
                     reason = Some(Reason::Unavailable);

@@ -327,7 +327,7 @@ impl Worker {
                 if !configured.invalidated {
                     configured.invalidated = true;
                     if self.diagnostics {
-                        eprintln!("media source invalidated: {error:#}");
+                        crate::diagnostic!("media source invalidated: {error:#}");
                     }
                     self.output.event(Event::Invalidated {
                         attachment: configured.spec.identity.id,
