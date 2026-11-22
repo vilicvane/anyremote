@@ -140,6 +140,10 @@ v4 按每次命中协商此行为。独立、已激活的根窗口直接返回 `
 
 新选中视图需要新键盘 epoch 和实际呈现的匹配图像。未选中窗口仍可以持续显示。若新目标在原生绑定时消失，`ViewSelectionChanged` 可以报告空选择。关闭选中窗口后，客户端可明确选择另一个已打开窗口。
 
+每个映射窗口独立遵守自己的 `SetWindowViewport` 请求。请求未确认时保留已显示的画面。确认后，只呈现同一 attachment、同一根窗口且 `mapping_id >= min_mapping_id` 的新帧。切到其他窗口再切回时仍遵守这个下限。仅在后台打开、从未请求调整尺寸的映射可以直接显示源画面。关闭映射会取消该窗口正在进行的解码。
+
+在 Windows 私有桌面的两个原生映射窗口上，向 A 确认下限 40 后选中 B，再向后台的 A 交付迟到的第 11 号画面。旧版 `92335a7` 将它呈现为红色。修复版 `b12a572` 的 A 保留绿色，收到第 40 号画面才变为黄色。再次快速切回 A、再切到 B 后，A 仍跳过第 12 号画面，呈现第 41 号画面。两轮都读取了各 HWND 的 DXGI 呈现次数和交换链像素，B 持续独立更新。控制消息和帧在进程内送达，视频使用真实的 Media Foundation H.264 编解码。新旧版本对照在 `artifacts/desktop-late-frame-20261123/parked-ab/comparison-b12a572.json`。
+
 UI2 的 Carbon `784d7d9` 与 VIEW2 的 Host `a872a97` 已完成后台标题栏首击验收。点击前，A 在两端均为前台，B 是普通窗口。点击一次 B 的最大化按钮后，B 在两端均成为前台并最大化，客户区均为 1920×1009。A 在两端各自保留原位置和 518×290 客户区。窗口状态回读在 `artifacts/desktop-mode-20261122/parked-native-max-ac14-0c47.json`。同名 Host 日志记录了对 B 的激活尝试，客户端日志记录了新画面的呈现。此次双机日志没有逐项记录本次选择请求 ID 和输入法清理事件；正常收尾与失败时的请求归属另由 Host 回归覆盖。
 
 同一 Carbon 连接旧 Host `e98f418` 时，旧窗口的文本租约仍在清理，Host 明确拒绝了这次选择。本地 B 短暂最大化，点击后 46 毫秒已恢复普通状态。源 B 始终是普通窗口，源前台仍是 A。新 Host `a872a97` 成功切换时，两个应用保留各自的任务栏 AppUserModelID。同一 Host 配 Carbon `61491bb` 的双窗口对照中，分别从本地和源端最小化 A，B 的 HWND、布局和任务栏分组均保持原样。两次恢复 A 后，输入的字符都只进入 A。[拒绝后回滚](../artifacts/desktop-mode-20261122/parked-native-max-3742-0c47-rejected-rollback.json) · [双窗口隔离](../artifacts/desktop-mode-20261122/show-mode-peer-ac14-b6ab.json)
