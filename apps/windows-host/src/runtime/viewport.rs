@@ -33,6 +33,8 @@ struct Request {
     id: RequestId,
     attachment: u64,
     size: [u32; 2],
+    /// A DPI transition may make the richer frame hint temporarily unknown.
+    initial_fixed: bool,
     /// None is the existing Resize command, whose extent is in source pixels.
     dpi: Option<u32>,
     deadline: Instant,
@@ -111,6 +113,21 @@ fn physical_extent(size: [u32; 2], monitor: u32, client: u32) -> [u32; 2] {
     })
 }
 
+fn viewport_resize_size(
+    snapshot: &WindowSnapshot,
+    frame: Option<anyremote_session::WindowFrame>,
+    requested: [u32; 2],
+    initial_fixed: bool,
+) -> Option<[u32; 2]> {
+    // Native maximized placement and an explicitly fixed frame own their size.
+    // DPI routing still precedes this decision; the new capture reports the
+    // resulting natural client extent, even when it exceeds the client viewport.
+    if snapshot.maximized || frame.map_or(initial_fixed, |frame| !frame.can_resize) {
+        return None;
+    }
+    (requested != [snapshot.client.width(), snapshot.client.height()]).then_some(requested)
+}
+
 /// Only called after the frame and source have both reached the selected DPI.
 fn viewport_mode(target_dpi: Option<u32>, client_dpi: u32) -> WindowViewportMode {
     match target_dpi {
@@ -161,12 +178,17 @@ impl Runtime {
             snapshot.visible && !snapshot.minimized,
             "source window is not visible"
         );
+        let initial_fixed = native::monitor_dpi(target)
+            .ok()
+            .and_then(|dpi| crate::window_frame::read(target, &snapshot, dpi))
+            .is_some_and(|frame| !frame.can_resize);
         self.viewport.retry = None;
         self.viewport.request = Some(Request {
             connection,
             id,
             attachment,
             size,
+            initial_fixed,
             dpi,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
@@ -367,9 +389,12 @@ impl Runtime {
         let size = request.dpi.map_or(request.size, |dpi| {
             physical_extent(request.size, monitor_dpi, dpi)
         });
-        // A maximized source keeps its native work-area placement. Resizing it
-        // while maximized can corrupt the application's normal restore bounds.
-        if !snapshot.maximized && size != [snapshot.client.width(), snapshot.client.height()] {
+        if let Some(size) = viewport_resize_size(
+            &snapshot,
+            crate::window_frame::read(&source.target, &snapshot, monitor_dpi),
+            size,
+            request.initial_fixed,
+        ) {
             let transition = source.placement.resize_dpi_transition();
             source.placement.prepare_resize(size)?;
             if let Err(error) =
@@ -715,3 +740,7 @@ mod tests {
         assert_eq!(viewport_mode(None, 128), WindowViewportMode::Preserved);
     }
 }
+
+#[cfg(test)]
+#[path = "viewport/fixed_tests.rs"]
+mod fixed_tests;
