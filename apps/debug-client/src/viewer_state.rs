@@ -22,6 +22,8 @@ pub(crate) struct NativeState {
     pub(super) presented: Cell<Option<Picture>>,
     pub(super) mapped_view: Cell<Option<MappedView>>,
     pub(super) frame: Cell<Option<anyremote_session::WindowFrame>>,
+    pub(super) window_mode: Cell<Option<anyremote_session::WindowMode>>,
+    pub(super) applying_mode: Cell<bool>,
     pub(super) releasing_capture: Cell<bool>,
     pub(super) exact_video_resize: Cell<bool>,
     pub(super) surface_empty: Cell<bool>,

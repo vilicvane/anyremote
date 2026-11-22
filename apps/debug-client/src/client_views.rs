@@ -5,6 +5,8 @@ use crate::{core::ViewAction, frame_queue::FrameRoutes, viewport_state::Presenta
 use anyremote_session::Attachment;
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::HWND;
+#[path = "client_window_mode.rs"]
+mod window_mode;
 
 pub(super) struct ViewSlot {
     pub video: VideoView,
@@ -16,6 +18,7 @@ pub(super) struct ViewSlot {
     pub selection_press: Option<viewer::SelectionPress>,
     pub configured: bool,
     pub background_once: bool,
+    pub modes: window_mode::Modes,
 }
 
 pub(super) struct Views {
@@ -84,6 +87,7 @@ impl Views {
             selection_press: None,
             configured,
             background_once: false,
+            modes: Default::default(),
         })
     }
 }
@@ -227,7 +231,7 @@ impl Client {
             if self.view.attachment == Some(attachment.id) {
                 continue;
             }
-            if let Some(view) = self.views.parked.get(&attachment.id) {
+            if let Some(view) = self.views.parked.get_mut(&attachment.id) {
                 if let Some(window) = self
                     .core
                     .windows
@@ -235,6 +239,9 @@ impl Client {
                     .find(|window| Some(window.window_id) == attachment.target.window_id())
                 {
                     view.viewer.update_frame(window.frame)?;
+                    if self.core.window_mode_control {
+                        view.modes.observe(window.mode, Some(attachment.id) == next);
+                    }
                     view.viewer.title(&window.title)?;
                 }
                 continue;
@@ -253,6 +260,9 @@ impl Client {
                     view.configured = true;
                 }
                 view.viewer.title(&window.title)?;
+                if self.core.window_mode_control {
+                    view.modes.observe(window.mode, false);
+                }
                 if let Some(observer) = &self.observer {
                     observer(EmbeddedEvent::Presenting {
                         app_id: window.app_id,

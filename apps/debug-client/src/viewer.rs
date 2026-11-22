@@ -3,7 +3,7 @@ use crate::hit_test::GestureOutcome;
 use crate::viewport::{self, Crop, LocalViewport, Popup};
 use anyhow::{Result, ensure};
 use anyremote_input::{Button, RawKey};
-use anyremote_session::{DisplayInfo, WindowHit, WindowInfo, media::VideoHeader};
+use anyremote_session::{DisplayInfo, WindowHit, WindowInfo, WindowMode, media::VideoHeader};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -23,6 +23,8 @@ use windows::{
 
 #[path = "viewer_frame.rs"]
 mod frame;
+#[path = "viewer_mode.rs"]
+mod mode;
 #[path = "viewer_popup.rs"]
 mod popup;
 #[path = "viewer_selection_press.rs"]
@@ -58,6 +60,11 @@ pub enum Event {
     FrameGesture(u64, GestureOutcome),
     Overflow,
     Close,
+    WindowMode {
+        attachment: u64,
+        previous: WindowMode,
+        current: WindowMode,
+    },
     Viewport {
         attachment: u64,
         current: LocalViewport,
@@ -566,6 +573,7 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_SIZE if current().mapped_only.get() => {
+            mode::observe(hwnd);
             layout_picture(hwnd);
             if wparam.0 != SIZE_MINIMIZED as usize && current().modal_depth.get() == 0 {
                 viewport_changed(hwnd);
@@ -1109,16 +1117,12 @@ impl Viewer {
     }
 
     pub(crate) fn show_background(&self) {
-        // SAFETY: showing the existing placement must not restore a maximized
-        // window or transfer focus to a view reopened after an interruption.
-        unsafe {
-            let command = if self.state.resume_minimized.replace(false) {
-                SW_SHOWMINNOACTIVE
-            } else {
-                SW_SHOWNA
-            };
-            let _ = ShowWindow(self.hwnd, command);
-        }
+        let command = if self.state.resume_minimized.replace(false) {
+            SW_SHOWMINNOACTIVE
+        } else {
+            SW_SHOWNA
+        };
+        self.show_without_mode_intent(command);
     }
 
     pub fn show_mapping(&self) {
@@ -1130,7 +1134,7 @@ impl Viewer {
             } else {
                 SW_SHOW
             };
-            let _ = ShowWindow(self.hwnd, show);
+            self.show_without_mode_intent(show);
             let _ = SetForegroundWindow(self.hwnd);
             if GetForegroundWindow() == self.hwnd {
                 let _ = SetFocus(Some(self.surface));

@@ -105,6 +105,7 @@ pub(crate) struct ClientCore {
     clipboard_exchange: bool,
     pub app_audio: bool,
     pub app_audio_opus10: bool,
+    pub window_mode_control: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
     pub retained: std::collections::BTreeMap<u64, Attachment>,
@@ -162,6 +163,7 @@ impl ClientCore {
             clipboard_exchange: false,
             app_audio: false,
             app_audio_opus10: false,
+            window_mode_control: false,
             microphone: false,
             attachment: None,
             retained: Default::default(),
@@ -331,11 +333,22 @@ impl ClientCore {
                 | Command::Activate { .. }
                 | Command::Resize { .. }
                 | Command::SetWindowViewport { .. }
+                | Command::SetWindowMode { .. }
                 | Command::WindowHitTest { .. }
                 | Command::LaunchApp { .. }
                 | Command::CloseApp { .. }
         ) {
             self.require_remote()?;
+        }
+        if let Command::SetWindowMode { attachment, .. } = &command {
+            ensure!(
+                self.window_mode_control
+                    && !self.switching.busy()
+                    && self.attachment.as_ref().is_some_and(
+                        |view| view.id == *attachment && view.target.window_id().is_some()
+                    ),
+                "window mode requires a selected APP and host support"
+            );
         }
         let asset = if let Command::ReadWindowAsset { window_id, kind } = &command {
             self.require_remote()?;
@@ -778,6 +791,7 @@ impl ClientCore {
         self.clipboard_exchange = false;
         self.app_audio = false;
         self.app_audio_opus10 = false;
+        self.window_mode_control = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
@@ -1056,12 +1070,14 @@ impl ClientCore {
                 clipboard_exchange,
                 app_audio,
                 app_audio_opus10,
+                window_mode_control,
                 microphone,
                 ..
             } => {
                 self.clipboard_exchange = *clipboard_exchange;
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;
+                self.window_mode_control = *window_mode_control;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
                 if self.session.is_some_and(|old| old != *session_id) {

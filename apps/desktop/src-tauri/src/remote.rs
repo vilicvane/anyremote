@@ -660,6 +660,7 @@ mod tests {
             dpi: 96,
             monitor_dpi: 144,
             frame: None,
+            mode: None,
             geometry: Geometry {
                 position_revision: 1,
                 layout_revision: 1,

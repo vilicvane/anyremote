@@ -38,6 +38,7 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
             SetThreadDesktop(desktop).unwrap();
         }
         restored_window_placement();
+        native_window_mode_changes();
         exercise();
         return;
     }
@@ -134,6 +135,41 @@ fn restored_window_placement() {
             assert_eq!(origin.y, rect.top + 1);
         }
     }
+}
+
+fn native_window_mode_changes() {
+    let viewer = Viewer::new(false, true).unwrap();
+    viewer
+        .configure_mapping(43, &test_support::window(true, 1))
+        .unwrap();
+    viewer.show_background();
+    drain_routed();
+    // SAFETY: these windows live on the parent's private non-input desktop.
+    unsafe {
+        let _ = ShowWindow(viewer.hwnd, SW_SHOWMAXIMIZED);
+        assert!(IsZoomed(viewer.hwnd).as_bool());
+    }
+    assert!(drain_routed().iter().any(|(_, e)| matches!(
+        e,
+        Event::WindowMode {
+            attachment: 43,
+            previous: WindowMode::Normal,
+            current: WindowMode::Maximized
+        }
+    )));
+    assert!(viewer.reflect_mode(WindowMode::Minimized));
+    // SAFETY: read the show state of the same private window.
+    assert!(unsafe { IsIconic(viewer.hwnd) }.as_bool());
+    assert!(viewer.reflect_mode(WindowMode::Normal));
+    // SAFETY: read the show state of the same private window.
+    unsafe {
+        assert!(!IsIconic(viewer.hwnd).as_bool() && !IsZoomed(viewer.hwnd).as_bool());
+    }
+    assert!(
+        !drain_routed()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
+    );
 }
 
 fn exercise() {

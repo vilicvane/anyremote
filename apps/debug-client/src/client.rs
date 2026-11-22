@@ -295,6 +295,11 @@ impl Client {
                 .cloned()
             {
                 self.view.viewer.update_frame(window.frame)?;
+                if self.core.window_mode_control {
+                    self.view
+                        .modes
+                        .observe(window.mode, self.shown != current || refocus);
+                }
                 if let Some(target) = self.viewport_target() {
                     match viewport_state::open_step(
                         &window,
@@ -684,6 +689,7 @@ impl Client {
             return self.current_desktop_picture().is_some();
         }
         self.restoration.is_none()
+            && !self.view.modes.blocks_input()
             && self
                 .viewport
                 .permits(self.view.video.header(), self.observer.is_some())
@@ -798,6 +804,7 @@ impl Client {
             // Adjusted and Preserved return pixels at the source monitor's
             // scale. Keep the local viewport and map input through its crop.
             if follow.is_none()
+                && !self.view.modes.blocks_input()
                 && self.observer.is_some()
                 && *mode == anyremote_session::WindowViewportMode::Adapted
             {
@@ -805,7 +812,7 @@ impl Client {
                     .viewer
                     .accept_native_size(*attachment, request.viewport, *size)?;
             }
-            if self.observer.is_some() && follow.is_none() {
+            if self.observer.is_some() && follow.is_none() && !self.view.modes.blocks_input() {
                 self.view.layout = Some(viewport_state::ConfirmedLayout {
                     floor,
                     local: request.viewport,
@@ -830,7 +837,9 @@ impl Client {
             self.viewport.rejected();
             self.refresh_mapping_title()?;
         }
-        if let Some(latest) = follow {
+        if let Some(latest) = follow
+            && !self.view.modes.blocks_input()
+        {
             return self.set_viewport(0, latest);
         }
         // A fresh picture can arrive on the media channel before the control ACK.
@@ -849,6 +858,7 @@ impl Client {
         if self.observer.is_some()
             && self.view.viewer.has_input_focus()
             && self.core.input.focused()
+            && !self.view.modes.blocks_input()
         {
             self.activate(0)?;
         }
@@ -1370,6 +1380,7 @@ impl Client {
                 if self.observer.is_some() {
                     event.validate()?;
                     self.restore_reply(&event);
+                    self.window_mode_reply(&event)?;
                     self.hit_reply(&event)?;
                     if self.ime.rejected_write(&event) {
                         self.ime_unavailable = true;
@@ -1492,11 +1503,28 @@ impl Client {
             viewer::Event::FrameGesture(press, outcome) => {
                 self.native_frame_result(press, outcome)?
             }
+            viewer::Event::WindowMode {
+                attachment,
+                previous,
+                current,
+            } => {
+                if self.core.window_mode_control
+                    && self
+                        .viewport_target()
+                        .is_some_and(|t| t.attachment == attachment)
+                {
+                    self.view.modes.local(previous, current);
+                    self.cancel_pointer_gesture();
+                    self.view.layout = None;
+                    self.core.release(Instant::now())?;
+                }
+            }
             viewer::Event::Viewport {
                 attachment,
                 current,
             } => {
                 if self.restoration.is_none()
+                    && !self.view.modes.blocks_input()
                     && self
                         .viewport_target()
                         .is_some_and(|t| t.attachment == attachment)
@@ -2031,6 +2059,7 @@ fn run_viewer(
             selection_press: None,
             configured: false,
             background_once: false,
+            modes: Default::default(),
         },
         views,
         audio,
@@ -2176,6 +2205,7 @@ impl ViewerPump {
             }
         }
         client.flush_view_requests()?;
+        client.sync_window_modes()?;
         client.apply_effects()?;
         let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
             .then_some(client.core.attachment.as_ref())

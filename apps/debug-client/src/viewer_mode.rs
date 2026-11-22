@@ -1,0 +1,71 @@
+//! Distinguish native user changes from the changes we make to reflect the source.
+use super::*;
+
+fn read(hwnd: HWND) -> WindowMode {
+    // SAFETY: query only the live PMv2 root on its owning thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            WindowMode::Minimized
+        } else if IsZoomed(hwnd).as_bool() {
+            WindowMode::Maximized
+        } else {
+            WindowMode::Normal
+        }
+    }
+}
+
+pub(super) fn observe(hwnd: HWND) {
+    let state = current();
+    let mode = read(hwnd);
+    let previous = state.window_mode.replace(Some(mode));
+    if let Some(previous) = previous
+        && previous != mode
+        && !state.applying_mode.get()
+        && let Some(view) = state.mapped_view.get()
+    {
+        enqueue(Event::WindowMode {
+            attachment: view.attachment,
+            previous,
+            current: mode,
+        });
+    }
+}
+
+impl Viewer {
+    pub(super) fn show_without_mode_intent(&self, command: SHOW_WINDOW_CMD) {
+        let previous = self.state.applying_mode.replace(true);
+        // SAFETY: ShowWindow can synchronously deliver WM_SIZE on this same thread.
+        let _ = unsafe { ShowWindow(self.hwnd, command) };
+        self.state.window_mode.set(Some(read(self.hwnd)));
+        self.state.applying_mode.set(previous);
+    }
+
+    /// A false result defers until the user's move loop finishes or this HWND
+    /// is foreground. Windows has no SW_SHOWMAXIMIZED-without-activation flag.
+    pub(crate) fn reflect_mode(&self, mode: WindowMode) -> bool {
+        if read(self.hwnd) == mode {
+            return true;
+        }
+        // SAFETY: only read visibility and foreground identity of our own top level.
+        if self.state.modal_depth.get() != 0 || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            return false;
+        }
+        let command = match mode {
+            WindowMode::Minimized => SW_SHOWMINNOACTIVE,
+            WindowMode::Normal => SW_SHOWNOACTIVATE,
+            // SAFETY: read User32's foreground identity immediately before
+            // calling a show command that can activate this HWND.
+            WindowMode::Maximized if unsafe { GetForegroundWindow() } == self.hwnd => {
+                SW_SHOWMAXIMIZED
+            }
+            WindowMode::Maximized => return false,
+        };
+        self.show_without_mode_intent(command);
+        // Restoring an iconic window whose last state was maximized first
+        // returns to that state. ShowNormal explicitly requests restored bounds.
+        if mode == WindowMode::Normal && read(self.hwnd) == WindowMode::Maximized {
+            self.show_without_mode_intent(SW_SHOWNOACTIVATE);
+        }
+        read(self.hwnd) == mode
+    }
+}
