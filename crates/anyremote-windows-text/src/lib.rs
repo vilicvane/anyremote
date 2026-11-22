@@ -31,7 +31,7 @@ pub(crate) const PROFILE: windows::core::GUID =
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod service_support {
-    pub const ABI_VERSION: u32 = 1;
+    pub const ABI_VERSION: u32 = 2;
     pub use crate::agent::{can_unload, class_object, hook};
     pub const CLSID: windows::core::GUID = crate::CLSID;
     pub const PROFILE: windows::core::GUID = crate::PROFILE;

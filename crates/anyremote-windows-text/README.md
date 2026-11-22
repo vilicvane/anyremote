@@ -63,8 +63,10 @@ Explicit detach and owner-exit notification share one cleanup operation. All
 waiters receive the same terminal result; profile restoration runs after the
 composition edit callback releases its document lock. A lease-owned message-only
 window keeps that cleanup dispatch available after the application root closes.
-If confirmation fails, a typed `Failed` event preserves the native or domain
-error before `Closed(Pending)`; a timeout is never treated as successful cleanup.
+The matching TIP signals a separate event for that lease once it has verified
+profile restoration and released the owner. If a bounded detach reports
+`Closed(Pending)`, retain the session to receive a later `Closed(Complete)`
+when that event signals or the original process exits. Drop ends this wait.
 
 Context caret rectangles use physical screen pixels. Events include matching
 before/after `WindowSnapshot` facts when stable; otherwise caret data is removed.

@@ -159,6 +159,7 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
         .select_view(connection, RequestId::new(120).unwrap(), 2)
         .unwrap_err();
     assert_eq!(control_error_code(&error), ErrorCode::CleanupPending);
+    assert!(error.to_string().contains("capture remains active"));
     assert_eq!(runtime.active.as_ref().unwrap().identity.id, 1);
     assert_eq!(
         runtime.state.snapshot().lease,

@@ -755,12 +755,7 @@ impl Runtime {
     }
 
     fn prepare_attach(&mut self) -> Result<()> {
-        if !matches!(
-            self.advance_parked_placements(true),
-            CleanupResult::Complete
-        ) {
-            return Err(parallel_views::CleanupPending.into());
-        }
+        parallel_views::CleanupPending::check(self.advance_parked_placements(true))?;
         ensure!(
             self.worker_error.is_none(),
             "media worker is unavailable; inspect the reported capture failure"
@@ -770,11 +765,7 @@ impl Runtime {
             "detach the current attachment before selecting another view"
         );
         if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
-            let cleanup = self.poll_cleanup(true);
-            ensure!(
-                matches!(cleanup, CleanupResult::Complete),
-                "retired input/text cleanup remains pending: {cleanup:?}"
-            );
+            parallel_views::CleanupPending::check(self.poll_cleanup(true))?;
         }
         ensure!(
             self.broker_work.is_none()

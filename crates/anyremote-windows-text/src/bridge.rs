@@ -40,16 +40,6 @@ pub(crate) struct Bridge {
     marker_value: u64,
     stop: HANDLE,
     timeout: Duration,
-    process: Process,
-}
-struct Process(HANDLE);
-impl Drop for Process {
-    fn drop(&mut self) {
-        // SAFETY: the bridge exclusively owns this process handle.
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
 }
 impl Bridge {
     pub(crate) fn attach(
@@ -57,7 +47,7 @@ impl Bridge {
         dll: &Path,
         lease: [u64; 2],
         notice: &str,
-        stop: HANDLE,
+        shared: &crate::session::Shared,
         timeout: Duration,
         dispatched: &AtomicBool,
     ) -> Result<(Self, Reply)> {
@@ -69,13 +59,8 @@ impl Bridge {
                 GetAncestor(target.hwnd(), GA_ROOT) == target.hwnd(),
                 "text target must be an explicit top-level window"
             );
-            let process = Process(OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                false,
-                snapshot.pid,
-            )?);
             let (mut target_arch, mut caller_arch) = (Default::default(), Default::default());
-            let checked = IsWow64Process2(process.0, &mut target_arch, None)
+            let checked = IsWow64Process2(shared.target_process(), &mut target_arch, None)
                 .and_then(|_| IsWow64Process2(GetCurrentProcess(), &mut caller_arch, None));
             checked?;
             ensure!(
@@ -129,9 +114,8 @@ impl Bridge {
                 lease,
                 marker,
                 marker_value,
-                stop,
+                stop: shared.revoke_event(),
                 timeout,
-                process,
             };
             this.target.validate()?;
             SetPropW(
@@ -166,11 +150,6 @@ impl Bridge {
     }
     pub(crate) fn detach(&self) -> Result<Reply> {
         self.command(Command::Detach { lease: self.lease }, false, None)
-    }
-    pub(crate) fn process_ended(&self) -> bool {
-        // SAFETY: the original process handle is retained, so PID reuse cannot
-        // turn an unrelated process exit into a cleanup acknowledgement.
-        unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_OBJECT_0 }
     }
     fn command(
         &self,

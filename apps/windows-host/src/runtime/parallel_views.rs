@@ -121,11 +121,22 @@ impl MediaView<'_> {
 }
 
 #[derive(Debug)]
-pub(super) struct CleanupPending;
+pub(super) struct CleanupPending(Failure);
+impl CleanupPending {
+    pub(super) fn check(result: CleanupResult) -> Result<()> {
+        match result {
+            CleanupResult::Complete => Ok(()),
+            CleanupResult::Pending { error } => Err(Self(error).into()),
+        }
+    }
+}
 impl std::fmt::Display for CleanupPending {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .write_str("previous input, text, or viewport cleanup is pending; retry after cleanup")
+        write!(
+            formatter,
+            "previous view cleanup is pending: {}",
+            self.0.message
+        )
     }
 }
 impl std::error::Error for CleanupPending {}
@@ -208,16 +219,9 @@ impl Runtime {
                     .is_none_or(|broker| broker.borrow().switch_ready()),
             "previous helper binding has not retired"
         );
-        if !matches!(
-            self.advance_parked_placements(true),
-            CleanupResult::Complete
-        ) {
-            return Err(CleanupPending.into());
-        }
-        if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
-            && !matches!(self.poll_cleanup(true), CleanupResult::Complete)
-        {
-            return Err(CleanupPending.into());
+        CleanupPending::check(self.advance_parked_placements(true))?;
+        if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+            CleanupPending::check(self.poll_cleanup(true))?;
         }
         ensure!(!self.viewport.busy(), "viewport change is pending");
         let target = self
@@ -336,9 +340,7 @@ impl Runtime {
             "viewport cleanup or configuration is pending"
         );
         ensure!(self.activation.is_none(), "native activation is pending");
-        if !matches!(self.request_input_release(), CleanupResult::Complete) {
-            return Err(CleanupPending.into());
-        }
+        CleanupPending::check(self.request_input_release())?;
         let worker = self
             .media_routes
             .worker(attachment)

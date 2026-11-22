@@ -7,12 +7,13 @@ use anyremote_text::{Context, Failure, FailureKind, Operation, Reply};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
 use std::{
     collections::VecDeque,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -112,7 +113,8 @@ pub enum Event {
         /// Matching before/after source geometry.
         geometry: Option<WindowSnapshot>,
     },
-    /// The worker has finished cleanup; the handle remains readable.
+    /// The lease accepts no new work. Pending may be followed by Complete
+    /// when the retained original process exits or its TIP confirms cleanup.
     Closed {
         /// Confirmed or unresolved cleanup.
         cleanup: Cleanup,
@@ -185,16 +187,39 @@ struct Queue {
     highest: u64,
     outstanding: usize,
 }
-struct Shared {
+pub(crate) struct Shared {
     queue: Mutex<Queue>,
     changed: Signal,
     request: Signal,
     revoke: Signal,
     notice: Signal,
+    released: Signal,
+    disposed: Signal,
+    target_process: OwnedHandle,
     revoked: AtomicBool,
     closed: AtomicBool,
 }
 impl Shared {
+    pub(crate) fn target_process(&self) -> HANDLE {
+        HANDLE(self.target_process.as_raw_handle())
+    }
+    pub(crate) fn revoke_event(&self) -> HANDLE {
+        self.revoke.0
+    }
+    // Root destruction, revocation and timeouts cannot confirm profile restore.
+    // The target can confirm independently of its root HWND. Session Drop stops
+    // observation without turning abandonment into a successful release.
+    fn observe_release(&self, timeout: u32) -> bool {
+        // SAFETY: this worker retains all three handles throughout this wait.
+        let observed = unsafe {
+            WaitForMultipleObjects(
+                &[self.disposed.0, self.released.0, self.target_process()],
+                false,
+                timeout,
+            )
+        };
+        observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) || observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 2)
+    }
     fn emit(&self, event: Event) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
         if matches!(event, Event::Context { .. }) {
@@ -277,6 +302,23 @@ impl Desktop {
 impl Session {
     /// Start asynchronous attach. Returning success does not mean the TIP is ready.
     pub fn open(target: TrackedWindow, options: Options) -> Result<Self, Error> {
+        let snapshot = target
+            .snapshot()
+            .map_err(|error| Error::InvalidTarget(error.to_string()))?;
+        // SAFETY: OpenProcess returns an owned kernel handle. The second target
+        // validation prevents a recycled PID from becoming our cleanup witness.
+        let target_process = unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                snapshot.pid,
+            )
+            .map_err(|source| Error::Native {
+                operation: "retain text target process",
+                source,
+            })?;
+            OwnedHandle::from_raw_handle(handle.0)
+        };
         target
             .validate()
             .map_err(|error| Error::InvalidTarget(error.to_string()))?;
@@ -297,6 +339,9 @@ impl Session {
             request: Signal::new(None, false)?,
             revoke: Signal::new(Some(&notice.replace(".notice", ".gone")), true)?,
             notice: Signal::new(Some(&notice), false)?,
+            released: Signal::new(Some(&notice.replace(".notice", ".released")), true)?,
+            disposed: Signal::new(None, true)?,
+            target_process,
             revoked: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
@@ -383,6 +428,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.revoke();
+        self.shared.disposed.set();
     }
 }
 
@@ -449,6 +495,14 @@ fn run_worker(
         native_failure(&shared, "close text worker desktop", error);
     }
     finish(&shared, cleanup);
+    // No hook, target desktop or edit operation is retained here. A late
+    // acknowledgement can discharge this same quarantined lease after its
+    // bounded request deadline. Only a retained Session observes the result.
+    if cleanup == Cleanup::Pending && shared.observe_release(INFINITE) {
+        shared.emit(Event::Closed {
+            cleanup: Cleanup::Complete,
+        });
+    }
 }
 
 fn geometry(
@@ -489,7 +543,7 @@ fn run(
         &options.tip_dll,
         lease,
         &notice,
-        shared.revoke.0,
+        &shared,
         options.deadline,
         &dispatched,
     );
@@ -649,9 +703,17 @@ fn run(
             geometry: None,
         });
     }
-    let cleanup = detach(&shared, &bridge);
+    let deadline = Instant::now() + options.deadline;
+    let result = bridge.detach();
     drop(bridge);
-    cleanup
+    let wait = if result.as_ref().is_err() {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32
+    } else {
+        0
+    };
+    cleanup_result(&shared, result, shared.observe_release(wait))
 }
 fn emit_observation(shared: &Shared, reply: Reply, geometry: Option<WindowSnapshot>) -> bool {
     if !reply.accepted {
@@ -717,14 +779,15 @@ fn fail_observation(shared: &Shared, error: &anyhow::Error) {
     });
     shared.revoke();
 }
-fn detach(shared: &Shared, bridge: &Bridge) -> Cleanup {
-    cleanup_result(shared, bridge.detach(), bridge.process_ended())
-}
-fn cleanup_result(shared: &Shared, result: anyhow::Result<Reply>, process_ended: bool) -> Cleanup {
+fn cleanup_result(
+    shared: &Shared,
+    result: anyhow::Result<Reply>,
+    release_confirmed: bool,
+) -> Cleanup {
     if result
         .as_ref()
         .is_ok_and(|reply| reply.accepted && reply.context.composition.is_none())
-        || process_ended
+        || release_confirmed
     {
         return Cleanup::Complete;
     }
@@ -879,6 +942,24 @@ mod tests {
         ));
     }
     #[test]
+    fn late_cleanup_requires_the_same_lease_or_its_original_process() {
+        let former = session();
+        let current = session();
+        former.shared.released.set();
+        current.revoke();
+        assert!(former.shared.observe_release(0));
+        assert!(!current.shared.observe_release(0));
+        // SAFETY: the fixture uses a private event as a retained process handle.
+        unsafe { SetEvent(current.shared.target_process()).unwrap() };
+        assert!(current.shared.observe_release(0));
+        let waiting = session();
+        let worker = waiting.shared.clone();
+        let wait = std::thread::spawn(move || worker.observe_release(INFINITE));
+        drop(waiting);
+        assert!(!wait.join().unwrap());
+    }
+
+    #[test]
     fn cleanup_failure_preserves_native_and_domain_diagnostics_before_closed() {
         let session = session();
         let denied =
@@ -965,6 +1046,13 @@ mod tests {
                 request: Signal::new(None, false).unwrap(),
                 revoke: Signal::new(None, true).unwrap(),
                 notice: Signal::new(None, false).unwrap(),
+                released: Signal::new(None, true).unwrap(),
+                disposed: Signal::new(None, true).unwrap(),
+                // SAFETY: this test owns a fresh non-signaled waitable object
+                // standing in for the exact live process of a native lease.
+                target_process: unsafe {
+                    OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
+                },
                 revoked: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             }),

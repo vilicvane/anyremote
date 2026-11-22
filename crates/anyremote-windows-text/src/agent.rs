@@ -9,6 +9,7 @@ use anyremote_text::*;
 use std::{
     cell::{Cell, RefCell},
     mem::ManuallyDrop,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     rc::{Rc, Weak},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -88,6 +89,7 @@ struct Owner {
     cleanup: Option<Rc<DetachWork>>,
     previous: TF_INPUTPROCESSORPROFILE,
     notice: HANDLE,
+    released: Rc<OwnedHandle>,
     process: HANDLE,
     gone: HANDLE,
     stop: HANDLE,
@@ -1349,10 +1351,14 @@ fn restore() -> WinResult<()> {
         })?;
     RETIRED.with(|retired| *retired.borrow_mut() = Some((owner.pid, owner.lease)));
     let completed = owner.cleanup.clone();
+    let released = owner.released.clone();
     drop(owner);
     if let Some(completed) = completed {
         completed.complete(&Reply::accepted(Context::default()));
     }
+    // SAFETY: this event was opened for this exact host PID and lease. Signal
+    // only after the composition, profile, watcher and dispatcher were released.
+    unsafe { SetEvent(HANDLE(released.as_raw_handle()))? };
     Ok(())
 }
 #[implement(ITfEditSession)]
@@ -1971,8 +1977,11 @@ fn attach(
             domain(FailureKind::Busy, "another text controller is attached")
         );
         anyhow::ensure!(
-            notice.starts_with(&format!("Local\\AnyRemote.Text.{owner}."))
-                && notice.ends_with(".notice"),
+            notice
+                == format!(
+                    "Local\\AnyRemote.Text.{owner}.{:016x}{:016x}.notice",
+                    lease_id[0], lease_id[1]
+                ),
             "unexpected IME event namespace"
         );
         anyhow::ensure!(
@@ -1986,6 +1995,14 @@ fn attach(
         let event = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide(notice).as_ptr()))?;
         let mut event_transferred = false;
         let result = (|| -> anyhow::Result<Context> {
+            let released = Rc::new(OwnedHandle::from_raw_handle(
+                OpenEventW(
+                    EVENT_MODIFY_STATE,
+                    false,
+                    PCWSTR(wide(&notice.replace(".notice", ".released")).as_ptr()),
+                )?
+                .0,
+            ));
             let profiles: ITfInputProcessorProfileMgr =
                 CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
             let previous = active_profile(&profiles)?;
@@ -2039,6 +2056,7 @@ fn attach(
                 profile_touched: false,
                 cleanup: None,
                 notice: event,
+                released,
                 process,
                 gone,
                 stop,
