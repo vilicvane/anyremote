@@ -56,16 +56,21 @@ impl Icon {
         let width = width as usize;
         let height = height as usize;
         let mut bgra = Vec::with_capacity(rgba.len());
-        for p in rgba.as_chunks::<4>().0 {
-            let premultiply = |c: u8| ((u16::from(c) * u16::from(p[3]) + 127) / 255) as u8;
-            bgra.extend_from_slice(&[
-                premultiply(p[2]),
-                premultiply(p[1]),
-                premultiply(p[0]),
-                p[3],
-            ]);
+        let mask_stride = width.div_ceil(16) * 2;
+        let mut mask = vec![0u8; mask_stride * height];
+        for (y, row) in rgba.chunks_exact(width * 4).enumerate() {
+            for (x, &[r, g, b, a]) in row.as_chunks::<4>().0.iter().enumerate() {
+                if a == 0 {
+                    // User32 falls back to AND/XOR when every alpha byte is zero.
+                    mask[y * mask_stride + x / 8] |= 0x80 >> (x % 8);
+                    bgra.extend_from_slice(&[0; 4]);
+                } else {
+                    // CreateIcon takes straight color. User32 applies the alpha
+                    // when it draws the HICON onto a title bar or taskbar.
+                    bgra.extend_from_slice(&[b, g, r, a]);
+                }
+            }
         }
-        let mask = vec![0u8; width.div_ceil(16) * 2 * height];
         // SAFETY: embedded RGBA icons have validated dimensions; both buffers
         // cover every pixel and are copied by CreateIcon.
         unsafe {
@@ -178,6 +183,55 @@ mod tests {
         },
         core::w,
     };
+
+    #[test]
+    fn native_icons_composite_the_source_alpha_once_and_preserve_transparency() {
+        use windows::Win32::{
+            Foundation::COLORREF,
+            Graphics::Gdi::{
+                CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject,
+                SetPixelV,
+            },
+            UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx},
+        };
+
+        // An odd width exercises the alignment of the monochrome AND mask.
+        const WIDTH: i32 = 17;
+        const HEIGHT: i32 = 3;
+        let transparent = [255, 127, 80, 0].repeat((WIDTH * HEIGHT) as usize);
+        let mut rgba = transparent.clone();
+        rgba[..4].copy_from_slice(&[255, 0, 0, 128]);
+        let last = rgba.len() - 4;
+        rgba[last..].copy_from_slice(&[0, 0, 255, 255]);
+        let render = |pixels: &[u8], background: COLORREF| {
+            let icon = Icon::from_rgba(WIDTH as u32, HEIGHT as u32, pixels).unwrap();
+            // SAFETY: this memory DC and bitmap are private to the test. Remove
+            // the bitmap from the DC before deleting either native resource.
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                let bitmap = CreateBitmap(WIDTH, HEIGHT, 1, 32, None);
+                assert!(!dc.is_invalid() && !bitmap.is_invalid());
+                let old = SelectObject(dc, bitmap.into());
+                let points = [(0, 0), (8, 1), (16, 2)];
+                for (x, y) in points {
+                    assert!(SetPixelV(dc, x, y, background).as_bool());
+                }
+                DrawIconEx(dc, 0, 0, icon.0, WIDTH, HEIGHT, 0, None, DI_NORMAL).unwrap();
+                let result = points.map(|(x, y)| GetPixel(dc, x, y).0);
+                SelectObject(dc, old);
+                assert!(DeleteObject(bitmap.into()).as_bool());
+                assert!(DeleteDC(dc).as_bool());
+                result
+            }
+        };
+        // COLORREF is 0x00bbggrr.
+        assert_eq!(render(&rgba, COLORREF(0)), [0x80, 0, 0xff0000]);
+        assert_eq!(
+            render(&rgba, COLORREF(0xffffff)),
+            [0x7f7fff, 0xffffff, 0xff0000]
+        );
+        assert_eq!(render(&transparent, COLORREF(0x315579)), [0x315579; 3]);
+    }
 
     #[test]
     fn identity_separates_apps_and_backends_without_ambiguous_boundaries() {
