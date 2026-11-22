@@ -285,7 +285,7 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
 }
 
 async fn send_audio(
-    sender: anyremote_session::AudioSender,
+    mut sender: anyremote_session::AudioSender,
     mut receiver: mpsc::Receiver<crate::audio::Delivery>,
 ) -> Result<()> {
     let mut writes = JoinSet::new();
@@ -295,19 +295,24 @@ async fn send_audio(
             done = writes.join_next(), if !writes.is_empty() => {
                 done.context("audio writer ended")?.context("audio writer panicked")?;
             }
-            delivery = receiver.recv(), if writes.len() < 4 => {
+            delivery = receiver.recv(), if writes.len() < anyremote_session::AudioSender::CAPACITY => {
                 let Some(mut delivery) = delivery else { return Ok(()) };
                 if Instant::now() >= delivery.expires || !*delivery.allowed.borrow_and_update() {
                     continue;
                 }
-                let sender = sender.clone();
+                let started = tokio::select! {
+                    biased;
+                    _ = delivery.allowed.changed() => continue,
+                    result = sender.start(&delivery.frame, delivery.expires) => result,
+                };
+                let Ok(acknowledgement) = started else { continue };
                 writes.spawn(async move {
                     // Cancellation drops the writer, resetting this packet's
                     // stream. Sequence gaps are visible at the receiver.
                     tokio::select! {
                         biased;
                         _ = delivery.allowed.changed() => {}
-                        _ = sender.send(&delivery.frame, delivery.expires) => {}
+                        _ = acknowledgement => {}
                     }
                 });
             }

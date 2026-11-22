@@ -20,6 +20,8 @@ use tokio::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ABANDONED: u32 = 1;
+const VIDEO_STREAMS: usize = 4;
+const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 
 fn transport_config() -> Arc<TransportConfig> {
@@ -28,7 +30,7 @@ fn transport_config() -> Arc<TransportConfig> {
         // Control and input remain open. One disposable lower-priority
         // bidirectional stream per explicit clipboard/file operation.
         .max_concurrent_bidi_streams(3u32.into())
-        .max_concurrent_uni_streams(8u32.into())
+        .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
         .send_window(16 * 1024 * 1024)
         .stream_receive_window((8u32 * 1024 * 1024).into())
         .receive_window((16u32 * 1024 * 1024).into())
@@ -85,8 +87,8 @@ impl Server {
                 control: channels[0].take().expect("validated control"),
                 input: channels[1].take().expect("validated input"),
                 peer_id,
-                media_credit: Arc::new(Semaphore::new(4)),
-                audio_credit: Arc::new(Semaphore::new(4)),
+                media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
+                audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
                 _endpoint: self.endpoint.clone(),
             })
         })
@@ -152,8 +154,8 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
             control,
             input: Channel { send, recv },
             peer_id,
-            media_credit: Arc::new(Semaphore::new(4)),
-            audio_credit: Arc::new(Semaphore::new(4)),
+            media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
+            audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
             _endpoint: endpoint,
         })
     })

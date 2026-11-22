@@ -160,7 +160,7 @@ async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() ->
     };
     let mut video = frame();
     video.header.attachment = 7;
-    let speaker = host.audio_sender();
+    let mut speaker = host.audio_sender();
     let mut pictures = host.media_sender();
     let deadline = Instant::now() + Duration::from_secs(3);
     let collect = async {
@@ -177,7 +177,7 @@ async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() ->
         Ok::<_, anyhow::Error>(())
     };
     let (a, v, received) = tokio::join!(
-        speaker.send(&audio, deadline),
+        async { speaker.start(&audio, deadline).await?.await },
         pictures.send(&video, deadline),
         tokio::time::timeout_at(deadline.into(), collect)
     );
@@ -190,6 +190,59 @@ async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() ->
             .await??
             .is_some()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn microphone_streams_keep_capture_order_when_acks_are_polled_in_reverse()
+-> anyhow::Result<()> {
+    use anyremote_session::audio::{PcmFrame, PcmHeader, read_frame};
+
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+    let mut microphone = client.audio_sender();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut acknowledgements = Vec::new();
+    let capacity = anyremote_session::AudioSender::CAPACITY as u64;
+    for sequence in 1..=capacity {
+        let frame = PcmFrame {
+            header: PcmHeader {
+                attachment: 1,
+                generation: 1,
+                sequence,
+                frames: 480,
+                device_position: (sequence - 1) * 480,
+                qpc_100ns: sequence * 100_000,
+                timestamp_valid: true,
+                discontinuity: false,
+                silent: false,
+            },
+            pcm: vec![42; 480 * 4],
+        };
+        acknowledgements.push(microphone.start(&frame, deadline).await?);
+        if sequence == capacity {
+            let limit = Instant::now() + Duration::from_millis(30);
+            assert!(microphone.start(&frame, limit).await.is_err());
+        }
+    }
+    let receive = async {
+        for sequence in 1..=capacity {
+            let mut stream = host.connection.accept_uni().await?;
+            assert_eq!(read_frame(&mut stream).await?.header.sequence, sequence);
+            assert!(stream.read(&mut [0; 1]).await?.is_none());
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let acknowledge = async {
+        while let Some(ack) = acknowledgements.pop() {
+            ack.await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout_at(deadline.into(), async {
+        tokio::try_join!(receive, acknowledge)
+    })
+    .await??;
     Ok(())
 }
 

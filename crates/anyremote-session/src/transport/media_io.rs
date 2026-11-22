@@ -8,7 +8,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+};
 
 /// One complete, validated frame from a server-initiated unidirectional stream.
 #[derive(Debug)]
@@ -32,12 +35,14 @@ impl MediaSender {
     /// Wait for transport acknowledgement. The Host supplies at most one
     /// outstanding frame per attachment. All video senders share four slots.
     pub async fn send(&mut self, frame: &VideoFrame, deadline: Instant) -> Result<()> {
-        send(
+        start(
             &self.connection,
             &self.credit,
             Payload::Video(frame),
             deadline,
         )
+        .await?
+        .acknowledged()
         .await
     }
 }
@@ -49,26 +54,43 @@ pub struct AudioSender {
 }
 
 impl AudioSender {
-    /// Each PCM packet has a capture-relative expiry and independent credit.
-    pub async fn send(&self, frame: &PcmFrame, deadline: Instant) -> Result<()> {
-        send(
+    /// Eight in-flight packets carry 80 ms of typical 10 ms WASAPI periods
+    /// without waiting a round trip between packets. Every packet retains
+    /// its own absolute expiry and the video stream has separate credit.
+    pub const CAPACITY: usize = 8;
+
+    /// Start packets in capture order on the producer task. After the complete
+    /// payload is queued, the returned future may await its ACK independently.
+    /// Dropping it resets the stream. Its credit and capture-relative deadline
+    /// remain in force until acknowledgement or cancellation.
+    pub async fn start(
+        &mut self,
+        frame: &PcmFrame,
+        deadline: Instant,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
+        let transfer = start(
             &self.connection,
             &self.credit,
             Payload::Audio(frame),
             deadline,
         )
-        .await
+        .await?;
+        Ok(transfer.acknowledged())
     }
 }
 
-async fn send(
+async fn start(
     connection: &Connection,
-    credit: &Semaphore,
+    credit: &Arc<Semaphore>,
     payload: Payload<'_>,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<Transfer> {
     tokio::time::timeout_at(deadline.into(), async {
-        let _credit = credit.acquire().await?;
+        let permit = credit.clone().acquire_owned().await?;
+        ensure!(
+            Instant::now() < deadline,
+            "media transmission deadline expired"
+        );
         let mut guard = SendGuard {
             stream: connection.open_uni().await?,
             complete: false,
@@ -84,15 +106,29 @@ async fn send(
             }
         }
         guard.stream.finish()?;
-        ensure!(
-            guard.stream.stopped().await?.is_none(),
-            "receiver cancelled media frame"
-        );
-        guard.complete = true;
-        Ok(())
+        Ok(Transfer {
+            guard,
+            _credit: permit,
+            deadline,
+        })
     })
     .await
     .context("media transmission deadline expired")?
+}
+struct Transfer {
+    guard: SendGuard,
+    _credit: OwnedSemaphorePermit,
+    deadline: Instant,
+}
+impl Transfer {
+    async fn acknowledged(mut self) -> Result<()> {
+        let stopped = tokio::time::timeout_at(self.deadline.into(), self.guard.stream.stopped())
+            .await
+            .context("media transmission deadline expired")??;
+        ensure!(stopped.is_none(), "receiver cancelled media frame");
+        self.guard.complete = true;
+        Ok(())
+    }
 }
 struct SendGuard {
     stream: SendStream,
@@ -140,7 +176,7 @@ impl MediaReceiver {
                 result = self.reads.join_next(), if !self.reads.is_empty() => {
                     return result.context("media reader ended")?.context("media reader panicked")?;
                 }
-                stream = self.connection.accept_uni(), if self.reads.len() < 8 => {
+                stream = self.connection.accept_uni(), if self.reads.len() < super::MEDIA_STREAMS => {
                     let guard = ReceiveGuard { stream: stream?, complete: false };
                     self.reads.spawn(read(guard, Instant::now() + timeout));
                 }

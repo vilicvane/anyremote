@@ -10,8 +10,6 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
-const MAX_IN_FLIGHT: usize = 4;
-
 pub(super) enum Status {
     Opening,
     Ready,
@@ -63,7 +61,7 @@ impl Drop for Uplink {
     }
 }
 impl Uplink {
-    pub(crate) async fn send(mut self, sender: AudioSender) {
+    pub(crate) async fn send(mut self, mut sender: AudioSender) {
         *self.permission.bound.lock().unwrap() = true;
         self.permission.changed.notify_all();
         // One acknowledgement can take longer than a capture period. Bound
@@ -74,13 +72,18 @@ impl Uplink {
                 biased;
                 _ = self.live.changed() => break,
                 _ = writes.join_next(), if !writes.is_empty() => {}
-                packet = self.packets.recv(), if writes.len() < MAX_IN_FLIGHT => {
+                packet = self.packets.recv(), if writes.len() < AudioSender::CAPACITY => {
                     let Some((deadline, frame)) = packet else { break };
                     if deadline <= Instant::now() {
                         continue;
                     }
-                    let sender = sender.clone();
                     let mut permission = self.live.clone();
+                    let started = tokio::select! {
+                        biased;
+                        _ = permission.changed() => break,
+                        result = sender.start(&frame, deadline) => result,
+                    };
+                    let Ok(acknowledgement) = started else { continue };
                     writes.spawn(async move {
                         if !*permission.borrow() {
                             return;
@@ -88,7 +91,7 @@ impl Uplink {
                         tokio::select! {
                             biased;
                             _ = permission.changed() => {}
-                            _ = sender.send(&frame, deadline) => {}
+                            _ = acknowledgement => {}
                         }
                     });
                 }
