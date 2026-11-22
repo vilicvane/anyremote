@@ -50,6 +50,7 @@ impl WindowId {
 }
 
 fn next_id() -> Result<u64, Error> {
+    #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
     NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)

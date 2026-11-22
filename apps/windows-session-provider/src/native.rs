@@ -224,6 +224,7 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
     // SAFETY: ComObject guarantees the Header prefix; the last owned reference alone reconstructs the original Box.
     let header = unsafe { &*this.cast::<Header>() };
     // Saturating at MAX intentionally leaks instead of wrapping a live refcount.
+    #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
     header
         .references
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -238,6 +239,7 @@ unsafe extern "system" fn release<T: ComObject>(this: *mut c_void) -> u32 {
         }
         // SAFETY: ComObject guarantees the Header prefix; the last owned reference alone reconstructs the original Box.
         let header = unsafe { &*this.cast::<Header>() };
+        #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
         let previous = header
             .references
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -317,6 +319,7 @@ unsafe extern "system" fn create_instance(
 }
 
 fn update_server_locks(lock: bool) -> HRESULT {
+    #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
     let result = SERVER_LOCKS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
         if lock {
             n.checked_add(1)

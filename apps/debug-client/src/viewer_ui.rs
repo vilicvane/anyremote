@@ -400,24 +400,23 @@ pub fn layout(parent: HWND) {
     let mut y = -scroll;
     let width = panel_rect.right.max(1);
     let third = ((width - 2 * gap) / 3).max(1);
-    for column in 0..3 {
-        place(
-            handles.buttons[column],
-            [x + column as i32 * (third + gap), y, third, button_height],
-        );
-    }
+    let place_button_row = |buttons: &[HWND], y| {
+        for (column, &button) in buttons.iter().enumerate() {
+            place(
+                button,
+                [x + column as i32 * (third + gap), y, third, button_height],
+            );
+        }
+    };
+    let (toolbar, actions) = handles.buttons.split_at(3);
+    place_button_row(toolbar, y);
     y += button_height + gap;
     place(handles.list_label, [x, y, width, label_height]);
     y += label_height;
     place(handles.list, [x, y, width, list_height]);
     y += list_height + gap;
-    for row in 1..3 {
-        for column in 0..3 {
-            place(
-                handles.buttons[row * 3 + column],
-                [x + column as i32 * (third + gap), y, third, button_height],
-            );
-        }
+    for row in actions.chunks(3) {
+        place_button_row(row, y);
         y += button_height + gap;
     }
     place(handles.command_label, [x, y, width, label_height]);

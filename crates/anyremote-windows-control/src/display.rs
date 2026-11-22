@@ -200,6 +200,7 @@ impl State {
         let virtual_bounds = virtual_bounds(&native)?;
         let mut snapshots = Vec::with_capacity(native.len());
         for display in &native {
+            #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
             let id = NEXT_DISPLAY
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| Error::ObservationLost)?;

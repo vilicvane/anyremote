@@ -46,6 +46,7 @@ impl ModeRequest {
     /// calling. Success means admission, not that WM_CANCELMODE has returned.
     /// A cross-thread completion requires the sending thread to pump messages.
     pub(super) fn send(origin: &PointerOrigin, hwnd: HWND) -> Result<Self, Error> {
+        #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
         let cookie = NEXT_COOKIE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)

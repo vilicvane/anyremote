@@ -2338,6 +2338,7 @@ impl IClassFactory_Impl for Factory_Impl {
         if lock.as_bool() {
             LOCKS.fetch_add(1, Ordering::Relaxed);
         } else {
+            #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
             let _ = LOCKS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
         }
         Ok(())
