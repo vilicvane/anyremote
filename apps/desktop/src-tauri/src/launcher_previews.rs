@@ -200,7 +200,7 @@ impl Group {
             }
         }
         if self.can_register() {
-            eprintln!("Launcher taskbar previews ready: {}", self.proxies.len());
+            diagnostic!("Launcher taskbar previews ready: {}", self.proxies.len());
         }
         Ok(())
     }
@@ -243,7 +243,7 @@ impl ShellWatch {
         self.refreshing.set(false);
         self.ready.set(result.is_ok());
         if let Err(error) = result {
-            eprintln!("Launcher taskbar previews unavailable: {error}");
+            diagnostic!("Launcher taskbar previews unavailable: {error}");
         }
     }
 }
@@ -258,7 +258,7 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
         let app = activation_app.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = crate::host::open_taskbar_window(app, window_id, &alive).await {
-                eprintln!("Cannot open taskbar target: {error}");
+                diagnostic!("Cannot open taskbar target: {error}");
             }
         });
     });
@@ -491,7 +491,7 @@ unsafe extern "system" fn proxy_proc(
             WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
             WM_DWMSENDICONICTHUMBNAIL | WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
                 if !target.preview_requested.replace(true) {
-                    eprintln!("Launcher preview requested: {}", target.entry.window_id);
+                    diagnostic!("Launcher preview requested: {}", target.entry.window_id);
                 }
                 let thumbnail = message == WM_DWMSENDICONICTHUMBNAIL;
                 let bounds = if thumbnail {
@@ -515,7 +515,7 @@ unsafe extern "system" fn proxy_proc(
                         }
                     });
                 if let Err(error) = result {
-                    eprintln!("Cannot render launcher preview: {error}");
+                    diagnostic!("Cannot render launcher preview: {error}");
                 }
                 return LRESULT(0);
             }

@@ -222,7 +222,12 @@ impl Client {
         if self.observer.is_none() {
             emit(value)?;
         } else if value["event"] == "error" {
-            eprintln!("Mapped viewer {}: {}", value["code"], value["message"]);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Mapped viewer {}: {}",
+                value["code"],
+                value["message"]
+            );
         }
         Ok(())
     }
@@ -479,9 +484,13 @@ impl Client {
                 && let Some(header) = self.video.header()
                 && self.reported_attachment != Some(header.attachment)
             {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "Mapped viewer presented attachment {}: {}x{} (mapping {})",
-                    header.attachment, header.size[0], header.size[1], header.mapping_id
+                    header.attachment,
+                    header.size[0],
+                    header.size[1],
+                    header.mapping_id
                 );
                 self.reported_attachment = Some(header.attachment);
                 self.refresh_mapping_title()?;
@@ -636,7 +645,8 @@ impl Client {
                     .accept_native_size(*attachment, request.viewport, *size)?;
             }
             if self.observer.is_some() {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "Mapped viewport {attachment}: requested {}x{} @ {} DPI, applied {}x{}, APP {window_dpi} DPI, monitor {monitor_dpi} DPI ({mode:?}), first mapping {min_mapping_id}",
                     request.viewport.size[0],
                     request.viewport.size[1],

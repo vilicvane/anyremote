@@ -20,7 +20,7 @@ pub fn initialize_library(window: &WebviewWindow) -> Result<(), String> {
 #[cfg(windows)]
 fn watch_library(window: &WebviewWindow) {
     if let Err(error) = launcher::watch(window) {
-        eprintln!("Launcher taskbar previews unavailable: {error}");
+        diagnostic!("Launcher taskbar previews unavailable: {error}");
     }
 }
 
@@ -141,10 +141,10 @@ pub fn sync_media(app: &tauri::AppHandle, directory: &Directory) {
                 taskbar::update(hwnd, playing, revision).map_err(|e| e.to_string())
             });
             if let Err(error) = result {
-                eprintln!("Cannot update thumbnail media state: {error}");
+                diagnostic!("Cannot update thumbnail media state: {error}");
             }
         }) {
-            eprintln!("Cannot dispatch thumbnail media state: {error}");
+            diagnostic!("Cannot dispatch thumbnail media state: {error}");
         }
     }
     #[cfg(not(windows))]

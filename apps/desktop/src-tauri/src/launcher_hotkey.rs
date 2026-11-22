@@ -145,7 +145,7 @@ impl Shortcut {
                         break;
                     }
                     if received.0 != WAIT_OBJECT_0.0 + 1 {
-                        eprintln!(
+                        diagnostic!(
                             "Launcher shortcut message wait failed: {}",
                             windows::core::Error::from_thread()
                         );
@@ -168,7 +168,7 @@ impl Shortcut {
                                     }
                                     pending.store(false, Ordering::Release);
                                 }) {
-                                    eprintln!("Cannot dispatch launcher shortcut: {error}");
+                                    diagnostic!("Cannot dispatch launcher shortcut: {error}");
                                     break 'messages;
                                 }
                             }
@@ -242,7 +242,7 @@ impl Hook {
 impl Drop for Hook {
     fn drop(&mut self) {
         if !release_pending_mask() {
-            eprintln!("Cannot release the launcher shortcut's non-modifier mask key");
+            diagnostic!("Cannot release the launcher shortcut's non-modifier mask key");
         }
         // SAFETY: this guard uniquely owns the hook on its installing thread.
         unsafe {

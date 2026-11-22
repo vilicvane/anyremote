@@ -151,6 +151,112 @@ fn taskbar_projection_waits_for_explorer_and_retries_only_on_button_creation() {
 }
 
 #[test]
+fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
+    use std::{
+        io::{Read, Write},
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    use windows::Win32::{
+        System::{
+            StationsAndDesktops::{
+                CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+                SetThreadDesktop,
+            },
+            Threading::GetCurrentThreadId,
+        },
+        UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow},
+    };
+
+    const CHILD: &str = "ANYREMOTE_TASKBAR_BROKEN_PIPE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shell::launcher::tests::taskbar_button_created_returns_when_launcher_stderr_reader_has_closed",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        child.stdin.take().unwrap().write_all(b"1").unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+
+    // The parent closes the only read handle BEFORE releasing the child.
+    std::io::stdin().read_exact(&mut [0]).unwrap();
+    assert!(std::io::stderr().lock().write_all(b"pipe probe").is_err());
+
+    let name: Vec<_> = format!("AnyRemotePreviewTest-{}\0", std::process::id())
+        .encode_utf16()
+        .collect();
+    // SAFETY: the fresh test thread owns no HWNDs or hooks. The private
+    // desktop is never switched into view and is used only by this child.
+    let (original, private) = unsafe {
+        let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+        let private = CreateDesktopW(
+            PCWSTR(name.as_ptr()),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            0x1000_0000,
+            None,
+        )
+        .unwrap();
+        SetThreadDesktop(private).unwrap();
+        (original, private)
+    };
+    {
+        let _apartment = Apartment::new();
+        let window = HiddenWindow::new();
+        // SAFETY: all HWNDs and COM objects below belong to this private
+        // desktop's STA. The empty directory needs no Explorer tab operations.
+        unsafe {
+            let _ = ShowWindow(window.handle(), SW_SHOWNOACTIVATE);
+            let group = Group {
+                entries: RefCell::new(Vec::new()),
+                parent: window.handle(),
+                taskbar: CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).unwrap(),
+                proxies: Vec::new(),
+                alive: Arc::new(AtomicBool::new(true)),
+            };
+            assert!(group.can_register());
+            let message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+            assert_ne!(message, 0);
+            let watch = Rc::new(ShellWatch {
+                created_message: message,
+                ready: Cell::new(false),
+                refreshing: Cell::new(false),
+                project: Box::new(move |_, _| group.register().map_err(|e| e.to_string())),
+            });
+            let data = Rc::into_raw(watch.clone());
+            assert!(
+                SetWindowSubclass(
+                    window.handle(),
+                    Some(shell_proc),
+                    SHELL_WATCH_ID,
+                    data as usize
+                )
+                .as_bool()
+            );
+            SendMessageW(window.handle(), message, None, None);
+            assert!(watch.ready.get(), "the taskbar callback did not complete");
+        }
+    }
+    // SAFETY: the private HWND/subclass and STA are gone. Only the created
+    // desktop handle is closed; the original thread desktop is borrowed.
+    unsafe {
+        SetThreadDesktop(original).unwrap();
+        CloseDesktop(private).unwrap();
+    }
+}
+
+#[test]
 fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     let _apartment = Apartment::new();
     let mut parent = HiddenWindow::new();

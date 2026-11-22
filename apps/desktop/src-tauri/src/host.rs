@@ -34,7 +34,7 @@ impl Host {
         let session = crate::remote::RemoteSession::new(config, move |directory| {
             let host = handle.state::<Host>();
             if let Err(error) = host.publish_remote(&handle, directory) {
-                eprintln!("Cannot publish remote directory: {error}");
+                diagnostic!("Cannot publish remote directory: {error}");
             }
         });
         self.remote
@@ -72,7 +72,7 @@ impl Host {
                 if let Some(window) = handle.get_webview_window("main")
                     && let Err(error) = crate::shell::refresh_library(&window)
                 {
-                    eprintln!("Cannot refresh launcher taskbar previews: {error}");
+                    diagnostic!("Cannot refresh launcher taskbar previews: {error}");
                 }
             }) {
                 self.preview_refresh_pending.store(false, Ordering::Release);
@@ -223,7 +223,7 @@ async fn open_window(app: AppHandle, host: &Host, window_id: String) -> Result<(
                     Ok(())
                 })
         {
-            eprintln!("Failed to retire mapped window: {error}");
+            diagnostic!("Failed to retire mapped window: {error}");
         }
     });
     let result = (|| {

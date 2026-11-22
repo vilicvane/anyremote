@@ -210,7 +210,7 @@ impl Observer {
                         &app_id(session, application),
                     )
                 {
-                    eprintln!("Cannot group remote viewer: {error}");
+                    diagnostic!("Cannot group remote viewer: {error}");
                 }
             }
             EmbeddedEvent::Disconnected(reason) => {

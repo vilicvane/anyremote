@@ -142,7 +142,7 @@ unsafe extern "system" fn window_proc(
         // Clear properties before destruction, including title-bar close, host
         // destroy and shutdown. Windows does not release these values itself.
         if let Err(error) = clear(hwnd) {
-            eprintln!("Failed to clear taskbar identity: {error}");
+            diagnostic!("Failed to clear taskbar identity: {error}");
         }
         // SAFETY: removing this exact live subclass from its owning callback.
         unsafe {

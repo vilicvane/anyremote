@@ -97,7 +97,7 @@ impl Toolbar {
         }
         self.ready.set(true);
         self.apply_progress(hwnd)?;
-        eprintln!(
+        diagnostic!(
             "Taskbar ready: media={}, progress={}",
             self.session_id.is_some(),
             self.progress.borrow().is_some()
@@ -257,7 +257,7 @@ unsafe extern "system" fn window_proc(
         Ok(())
     };
     if let Err(error) = result {
-        eprintln!("Thumbnail toolbar failed: {error}");
+        diagnostic!("Thumbnail toolbar failed: {error}");
     }
     if message == WM_NCDESTROY {
         // SAFETY: remove once before releasing the subclass's owning Rc. The local

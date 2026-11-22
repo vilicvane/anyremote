@@ -1,5 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The launcher outlives its parent process. A closed diagnostic pipe must
+// never unwind through an Explorer or User32 callback.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod host;
 mod icons;
 mod launcher;
@@ -63,7 +72,7 @@ fn main() {
         Ok(())
     })();
     if let Err(error) = result {
-        eprintln!("AnyRemote could not start: {error}");
+        diagnostic!("AnyRemote could not start: {error}");
         std::process::exit(1);
     }
 }

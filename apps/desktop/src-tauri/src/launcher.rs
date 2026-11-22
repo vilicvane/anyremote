@@ -25,12 +25,12 @@ pub fn initialize(
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             if let Err(error) = owned.hide() {
-                eprintln!("Cannot dismiss launcher: {error}");
+                diagnostic!("Cannot dismiss launcher: {error}");
             }
         }
         WindowEvent::Focused(false) => {
             if let Err(error) = dismiss_if_inactive(&owned) {
-                eprintln!("Cannot dismiss inactive launcher: {error}");
+                diagnostic!("Cannot dismiss inactive launcher: {error}");
             }
         }
         WindowEvent::ThemeChanged(theme) => update_background(&owned, *theme),
@@ -69,7 +69,7 @@ pub fn initialize(
         let shortcut = match hotkey::Shortcut::start(app.clone()) {
             Ok(shortcut) => Some(shortcut),
             Err(error) => {
-                eprintln!("Launcher remains available without Win+R: {error}");
+                diagnostic!("Launcher remains available without Win+R: {error}");
                 report_shortcut_unavailable(app);
                 None
             }
@@ -104,7 +104,7 @@ fn update_background(window: &WebviewWindow, theme: Theme) {
         _ => Color(255, 255, 255, 255),
     };
     if let Err(error) = window.set_background_color(Some(color)) {
-        eprintln!("Cannot update launcher background: {error}");
+        diagnostic!("Cannot update launcher background: {error}");
     }
 }
 
@@ -134,7 +134,7 @@ fn report_shortcut_unavailable(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("anyremote")
         && let Err(error) = tray.set_tooltip(Some("AnyRemote · Win+R 不可用"))
     {
-        eprintln!("Cannot report unavailable launcher shortcut: {error}");
+        diagnostic!("Cannot report unavailable launcher shortcut: {error}");
     }
 }
 
@@ -150,7 +150,7 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
 
 pub fn show_or_report(app: &AppHandle) {
     if let Err(error) = show(app) {
-        eprintln!("Cannot activate launcher: {error}");
+        diagnostic!("Cannot activate launcher: {error}");
     }
 }
 
