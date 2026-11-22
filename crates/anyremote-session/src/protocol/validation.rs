@@ -162,6 +162,14 @@ impl ControlRequest {
                 );
                 validate_viewport_dpi(dpi)?;
             }
+            Command::SetWindowMode {
+                attachment,
+                generation,
+                ..
+            } => anyhow::ensure!(
+                attachment != 0 && generation != 0,
+                "invalid window mode attachment or generation"
+            ),
             Command::WindowHitTest {
                 attachment,
                 mapping_id,
@@ -216,6 +224,11 @@ impl WindowInfo {
         anyhow::ensure!(
             self.role != WindowRole::Independent || self.parent_window_id.is_none(),
             "independent window cannot have an owner"
+        );
+        anyhow::ensure!(
+            self.mode
+                .is_none_or(|mode| self.minimized == (mode == super::WindowMode::Minimized)),
+            "window mode contradicts minimized state"
         );
         Ok(())
     }
@@ -399,6 +412,14 @@ impl ServerEvent {
                 validate_viewport_dpi(*window_dpi)?;
                 validate_viewport_dpi(*monitor_dpi)?;
             }
+            Self::WindowModeResult {
+                attachment,
+                generation,
+                ..
+            } => anyhow::ensure!(
+                *attachment != 0 && *generation != 0,
+                "invalid window mode attachment or generation"
+            ),
             Self::WindowHitTest {
                 attachment,
                 mapping_id,

@@ -202,6 +202,7 @@ fn window(foreground: bool) -> WindowInfo {
         minimized: false,
         foreground,
         frame: None,
+        mode: None,
     }
 }
 

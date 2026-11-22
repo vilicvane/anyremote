@@ -3,6 +3,10 @@ use std::{fmt, num::NonZeroU64};
 
 pub const PROTOCOL_VERSION: u32 = 4;
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 /// Active Windows input desktop observed in the locally bound Windows session.
 /// Winlogon identifies a desktop name. Its dialog or lock reason is unknown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -92,6 +96,9 @@ pub struct WindowInfo {
     /// This is presentation metadata, never authority to operate the window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<WindowFrame>,
+    /// Observed native show state. Absence means unknown, not normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<WindowMode>,
 }
 
 /// Native frame capabilities observed for this source window.
@@ -102,6 +109,24 @@ pub struct WindowFrame {
     pub can_minimize: bool,
     pub can_maximize: bool,
     pub can_resize: bool,
+}
+
+/// Confirmed native show state, independent of the client's viewport extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowMode {
+    Normal,
+    Maximized,
+    Minimized,
+}
+
+/// Explicit native-state intent. Restore preserves the native restore target;
+/// ShowNormal explicitly leaves maximized or minimized state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowModeAction {
+    Minimize,
+    Maximize,
+    Restore,
+    ShowNormal,
 }
 
 /// Confirmed native relationship; `Owned` does not imply modal behavior.
@@ -337,6 +362,13 @@ pub enum Command {
         attachment: u64,
         size: [u32; 2],
         dpi: u32,
+    },
+    /// Requires Welcome.window_mode_control. Generation is a nonzero intent
+    /// generation scoped to the attachment, not a frame or input epoch.
+    SetWindowMode {
+        attachment: u64,
+        generation: u64,
+        action: WindowModeAction,
     },
     /// Read-only hit test at the physical image pixel of an authorized mapping.
     WindowHitTest {
@@ -681,6 +713,10 @@ pub enum ServerEvent {
         #[serde(default)]
         app_audio_opus10: bool,
         microphone: bool,
+        /// Supports SetWindowMode and its correlated WindowModeResult.
+        /// Older v4 hosts omit this capability and must not receive the command.
+        #[serde(default, skip_serializing_if = "is_false")]
+        window_mode_control: bool,
     },
     Windows {
         request_id: RequestId,
@@ -773,6 +809,14 @@ pub enum ServerEvent {
         monitor_dpi: u32,
         mode: WindowViewportMode,
         min_mapping_id: u64,
+    },
+    /// Observed native show state for the matching intent. This does not prove
+    /// activation, a presented frame, input readiness or placement restoration.
+    WindowModeResult {
+        request_id: RequestId,
+        attachment: u64,
+        generation: u64,
+        mode: WindowMode,
     },
     WindowHitTest {
         request_id: RequestId,
@@ -878,6 +922,7 @@ impl ServerEvent {
             | Self::Activation { request_id, .. }
             | Self::Resized { request_id, .. }
             | Self::WindowViewport { request_id, .. }
+            | Self::WindowModeResult { request_id, .. }
             | Self::WindowHitTest { request_id, .. }
             | Self::KeyframeRequested { request_id, .. }
             | Self::Status { request_id, .. }
