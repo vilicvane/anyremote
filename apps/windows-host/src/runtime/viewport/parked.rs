@@ -30,6 +30,7 @@ impl Viewports {
             ensure!(
                 !self.busy()
                     && !source.resize.busy()
+                    && !source.modes.pending()
                     && Some(source.target.id().value()) == identity.target.window_id()
                     && !self.parked.sources.contains_key(&identity.id),
                 "viewport cannot park the selected root"
@@ -52,6 +53,7 @@ impl Runtime {
             return CleanupResult::Complete;
         };
         source.retiring = true;
+        source.modes.worker.cancel();
         let result = source.cleanup(&self.authority);
         if result == CleanupResult::Complete {
             self.viewport.parked.sources.remove(&attachment);
@@ -71,10 +73,9 @@ impl Runtime {
         if !requested
             && placements.observed == revision
             && placements.deadline().is_none_or(|t| t > now)
-            && !placements
-                .sources
-                .values()
-                .any(|source| source.retiring && source.resize.completed())
+            && !placements.sources.values().any(|source| {
+                source.retiring && (source.resize.completed() || source.modes.worker.completed())
+            })
         {
             return pending_restore();
         }

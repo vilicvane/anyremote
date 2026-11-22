@@ -36,6 +36,7 @@ enum UiCommand {
     Resize(usize, TrackedWindow, [u32; 2], channel::SyncSender<()>),
     Pump(channel::SyncSender<()>),
     Close(usize, channel::SyncSender<()>),
+    Mode(usize, SHOW_WINDOW_CMD, channel::SyncSender<()>),
 }
 
 struct Ui {
@@ -97,6 +98,12 @@ impl Ui {
                         windows[index] = HWND::default();
                         done.send(()).unwrap();
                     }
+                    UiCommand::Mode(index, mode, done) => {
+                        // SAFETY: only this fixture's exact window on its own
+                        // private, never-input desktop. No user's HWND is used.
+                        let _ = unsafe { ShowWindow(windows[index], mode) };
+                        done.send(()).unwrap();
+                    }
                 }
             }
             for window in windows {
@@ -131,6 +138,9 @@ impl Ui {
     }
     fn close(&self, index: usize) {
         self.command(|done| UiCommand::Close(index, done));
+    }
+    fn mode(&self, index: usize, mode: SHOW_WINDOW_CMD) {
+        self.command(|done| UiCommand::Mode(index, mode, done));
     }
 }
 impl Drop for Ui {
@@ -172,15 +182,7 @@ fn snapshot(target: &TrackedWindow) -> WindowSnapshot {
 }
 
 fn source(target: &TrackedWindow) -> Source {
-    Source {
-        target: target.clone(),
-        display: None,
-        route: Default::default(),
-        placement: observe(|| PlacementLease::capture(target)),
-        resize: viewport_resize::Worker::new(0),
-        retiring: false,
-        frozen: false,
-    }
+    observe(|| Source::capture(target, 0, false))
 }
 
 fn identity(id: u64, target: &TrackedWindow) -> anyremote_session::Attachment {
@@ -206,8 +208,11 @@ fn resized(source: &mut Source, ui: &Ui, index: usize, size: [u32; 2]) {
             client: measured.client,
             dpi: measured.dpi,
         }));
-    observe(|| source.placement.record_applied());
+    observe(|| source.record_viewport_applied());
 }
+
+#[path = "mode_tests.rs"]
+mod mode_tests;
 
 fn runtime() -> Runtime {
     let (mut runtime, peer, _events, _) = broker_runtime(false, false);

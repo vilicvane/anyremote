@@ -6,6 +6,7 @@ use super::{
 };
 use crate::remote_display::{Controller, DisplayPool, EpochEnded};
 use anyremote_session::{WindowViewportMode, media::ViewMapping};
+mod modes;
 mod parked;
 mod routing;
 
@@ -48,6 +49,7 @@ struct Source {
     route: routing::Routing,
     placement: PlacementLease,
     resize: viewport_resize::Worker,
+    modes: modes::Modes,
     retiring: bool,
     frozen: bool,
 }
@@ -55,6 +57,7 @@ struct Source {
 #[derive(Default)]
 pub(super) struct Viewports {
     request: Option<Request>,
+    pub(super) mode_request: Option<super::window_mode::Request>,
     source: Option<Source>,
     parked: parked::Placements,
     displays: DisplayPool,
@@ -73,7 +76,7 @@ impl Viewports {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.request.is_some() || self.restoring()
+        self.request.is_some() || self.mode_request.is_some() || self.restoring()
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -81,7 +84,11 @@ impl Viewports {
             self.retry
                 .map_or(r.deadline, |(next, _)| next.min(r.deadline))
         });
-        request.into_iter().chain(self.parked.deadline()).min()
+        request
+            .into_iter()
+            .chain(self.mode_request.map(|request| request.deadline))
+            .chain(self.parked.deadline())
+            .min()
     }
 
     pub(super) fn restoring(&self) -> bool {
@@ -91,7 +98,7 @@ impl Viewports {
     pub(super) fn resize_completed(&self) -> bool {
         self.source
             .as_ref()
-            .is_some_and(|source| source.resize.completed())
+            .is_some_and(|source| source.resize.completed() || source.modes.worker.completed())
     }
 
     pub(super) fn manages_placement(&self) -> bool {
@@ -306,15 +313,7 @@ impl Runtime {
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
         if self.viewport.source.is_none() {
-            self.viewport.source = Some(Source {
-                target: target.clone(),
-                display: None,
-                route: Default::default(),
-                placement: PlacementLease::capture(target)?,
-                resize: viewport_resize::Worker::new(self.thread_id),
-                retiring: false,
-                frozen: false,
-            });
+            self.viewport.source = Some(Source::capture(target, self.thread_id, false)?);
         }
         let source = self.viewport.source.as_mut().expect("retained source");
         ensure!(
@@ -326,6 +325,10 @@ impl Runtime {
         {
             return Ok(());
         }
+        source.modes.before_update(
+            target,
+            source.display.is_none() && !source.route.owns_connector(),
+        )?;
         source.placement.begin_update()?;
         let target_dpi =
             if let (Some(display), Some(requested)) = (&mut source.display, request.dpi) {
@@ -434,7 +437,7 @@ impl Runtime {
             .source
             .as_mut()
             .context("viewport source retired")?;
-        source.placement.record_applied()?;
+        source.record_viewport_applied()?;
         // Refresh even for pure DPI changes with identical client bounds.
         let view = self
             .active
@@ -569,6 +572,7 @@ impl Runtime {
     }
 
     pub(super) fn retire_viewport(&mut self, connection: u64, attachment: u64) -> Result<bool> {
+        self.cancel_window_mode(connection, attachment);
         if let Some(request) = self.viewport.request.take() {
             self.control_event(
                 connection,
@@ -587,6 +591,7 @@ impl Runtime {
         }
         source.retiring = true;
         source.resize.cancel();
+        source.modes.worker.cancel();
         Ok(true)
     }
 
@@ -649,7 +654,12 @@ impl Source {
     }
 
     fn restore(&mut self, authority: &Authority) -> Result<RestoreStatus> {
-        match self.restore_route(authority) {
+        let result = if self.modes.required() {
+            self.restore_mode_viewport(authority)
+        } else {
+            self.restore_route(authority)
+        };
+        match result {
             Err(error) if error.is::<EpochEnded>() => Ok(RestoreStatus::AuthorityLost),
             other => other,
         }

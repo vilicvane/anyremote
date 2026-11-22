@@ -216,14 +216,18 @@ impl PlacementModel {
             original.normal(),
             "viewport placement requires a visible non-minimized window"
         );
-        Ok(Self {
+        Ok(Self::captured(original))
+    }
+
+    fn captured(original: Observation) -> Self {
+        Self {
             original,
             managed: original,
             preserve_external: false,
             phase: Phase::Managed,
             resize: None,
             scale: None,
-        })
+        }
     }
 
     fn begin_update(&mut self, current: Observation) -> Result<()> {
@@ -539,6 +543,83 @@ pub(crate) struct PlacementLease {
 }
 
 impl PlacementLease {
+    pub(super) fn pending_native_update(&self) -> bool {
+        self.model.resize.is_some() || self.model.scale.is_some()
+    }
+    /// Mode-only admission can begin while minimized. Its icon rectangle is
+    /// never a viewport restore rectangle: the source retains WINDOWPLACEMENT,
+    /// and establishes a normal geometry baseline only after its own mode write.
+    pub(super) fn capture_mode(target: &TrackedWindow) -> Result<Self> {
+        let original = observe(target)?;
+        ensure!(
+            original.visible || original.minimized,
+            "mode source is hidden"
+        );
+        Ok(Self {
+            target: target.clone(),
+            model: PlacementModel::captured(original),
+            #[cfg(test)]
+            last_restore_observation: None,
+        })
+    }
+
+    pub(super) fn record_mode_applied(
+        &mut self,
+        measured: &super::window_mode::native::Observation,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.model.phase, Phase::Managed)
+                && self.model.resize.is_none()
+                && self.model.scale.is_none(),
+            "mode completion conflicts with viewport restoration"
+        );
+        let snapshot = self.target.snapshot()?;
+        ensure!(
+            measured.matches_snapshot(&snapshot),
+            ControlError::StateChanged
+        );
+        let current = observe(&self.target)?;
+        ensure!(
+            measured.matches_snapshot(&self.target.snapshot()?),
+            ControlError::StateChanged
+        );
+        // This baseline is geometry-only. The original minimized mode and its
+        // saved normal bounds remain in Source::modes until final cleanup.
+        if self.model.original.minimized && current.normal() {
+            self.model.original = current;
+        }
+        self.model.managed = current;
+        Ok(())
+    }
+
+    /// The mode owner will restore the complete native placement. This gate
+    /// checks the same display rollback without issuing the ordinary rectangle
+    /// write, which could overwrite the saved normal bounds of a maximized APP.
+    pub(super) fn mode_restore_ready(&mut self) -> Result<RestoreStatus> {
+        let current = match self.read()? {
+            Ok(value) => value,
+            Err(status) => return Ok(status),
+        };
+        if let Phase::Finished(status) = self.model.phase {
+            return Ok(status);
+        }
+        let Phase::Frozen(frozen) = self.model.phase else {
+            return Ok(RestoreStatus::Pending(PendingReason::Observation));
+        };
+        if current.display.device != frozen.display.device || !current.same_state(frozen) {
+            return Ok(self.model.finish(RestoreStatus::PreservedExternal));
+        }
+        if current.display.dpi != self.model.original.display.dpi
+            || current.geometry.dpi != self.model.original.geometry.dpi
+        {
+            return Ok(RestoreStatus::Pending(PendingReason::Display));
+        }
+        if !mode_restore_ownership(current, frozen) {
+            return Ok(self.model.finish(RestoreStatus::PreservedExternal));
+        }
+        Ok(RestoreStatus::Ready)
+    }
+
     pub(crate) fn capture(target: &TrackedWindow) -> Result<Self> {
         Ok(Self {
             target: target.clone(),
@@ -610,9 +691,21 @@ impl PlacementLease {
         self.model.resize = None;
     }
 
-    /// Read actual placement once the operation has settled, including clamping.
-    pub(crate) fn record_applied(&mut self) -> Result<()> {
-        self.model.record_applied(observe(&self.target)?)
+    /// Commit both native readers' shared observation, including APP clamping.
+    pub(super) fn record_applied_mode(
+        &mut self,
+        measured: &super::window_mode::native::Observation,
+    ) -> Result<()> {
+        ensure!(
+            measured.matches_snapshot(&self.target.snapshot()?),
+            ControlError::StateChanged
+        );
+        let current = observe(&self.target)?;
+        ensure!(
+            measured.matches_snapshot(&self.target.snapshot()?),
+            ControlError::StateChanged
+        );
+        self.model.record_applied(current)
     }
 
     pub(crate) fn freeze_restore(
@@ -727,6 +820,14 @@ impl PlacementLease {
             },
         }
     }
+}
+
+fn mode_restore_ownership(current: Observation, frozen: Observation) -> bool {
+    current.ownership_matches(frozen)
+        || (current.display.device == frozen.display.device
+            && current.same_state(frozen)
+            && current.display.dpi != frozen.display.dpi
+            && (current.position_matches_dpi_transition(frozen) || current.maximized))
 }
 
 struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
@@ -846,6 +947,29 @@ mod tests {
         model.record_applied(adapted()).unwrap();
         assert_eq!(model.freeze(adapted()), RestoreStatus::Ready);
         model
+    }
+
+    #[test]
+    fn mode_restore_rejects_same_shape_external_revision_without_a_dpi_return() {
+        let baseline = original();
+        assert!(mode_restore_ownership(baseline, baseline));
+        for position in [false, true] {
+            let mut away_and_back = baseline;
+            if position {
+                away_and_back.position_revision += 2;
+            } else {
+                away_and_back.layout_revision += 2;
+            }
+            assert!(!mode_restore_ownership(away_and_back, baseline));
+        }
+        let scaled = adapted();
+        let mut returned = scaled;
+        returned.display.dpi = 96;
+        returned.geometry.dpi = 96;
+        returned.layout_revision += 1;
+        assert!(mode_restore_ownership(returned, scaled));
+        returned.position_revision += 2;
+        assert!(!mode_restore_ownership(returned, scaled));
     }
 
     fn resized(mut before: Observation, extra: i32) -> Observation {

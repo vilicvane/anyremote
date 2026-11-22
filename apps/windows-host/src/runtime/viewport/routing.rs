@@ -14,6 +14,12 @@ pub(super) struct Routing {
     cleaned: Option<RestoreStatus>,
 }
 
+impl Routing {
+    pub(super) fn owns_connector(&self) -> bool {
+        self.lease.is_some()
+    }
+}
+
 struct Movement {
     original: WindowSnapshot,
     destination: Path,
@@ -51,6 +57,27 @@ fn translated(rect: Rect, from: Rect, to: Rect) -> Result<Rect> {
 }
 
 impl Source {
+    pub(super) fn settle_route_for_mode_cleanup(&mut self, authority: &Authority) -> Result<bool> {
+        if let Some(lease) = &self.route.lease {
+            lease.verify(authority, true)?;
+        }
+        self.finish_route_move(authority, true)
+    }
+
+    pub(super) fn check_mode_original_route(&self, authority: &Authority) -> Result<()> {
+        if let Some(lease) = &self.route.lease {
+            lease.check_source(authority)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_mode_route(&self, authority: &Authority) -> Result<()> {
+        if let Some(lease) = &self.route.lease {
+            lease.release(authority)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_route(
         &mut self,
         pool: &mut DisplayPool,
@@ -146,9 +173,11 @@ impl Source {
                 // A second read can race an external move; never adopt that
                 // different geometry as the restoration baseline.
                 let captured = PlacementLease::capture(&self.target)?;
+                let mode = super::super::window_mode::native::inspect(&self.target)?;
                 if geometry(&self.target.snapshot()?) != current {
                     anyhow::bail!(anyremote_windows_control::Error::StateChanged);
                 }
+                self.modes.record_owned(mode)?;
                 self.placement = captured;
                 movement.phase = Phase::Applied(current);
             } else {
