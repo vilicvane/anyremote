@@ -15,6 +15,7 @@ pub(super) struct ViewSlot {
     pub viewer: Viewer,
     pub attachment: Option<u64>,
     pub layout: Option<viewport_state::ConfirmedLayout>,
+    pub parked_presentation: Presentation,
     pub selection_press: Option<viewer::SelectionPress>,
     pub configured: bool,
     pub background_once: bool,
@@ -64,6 +65,12 @@ impl Views {
             .any(|view| view.viewer.surface_hwnd() == hwnd)
     }
 
+    pub fn parked_viewport_reply(&mut self, event: &ServerEvent) {
+        for view in self.parked.values_mut() {
+            view.parked_presentation.parked_reply(event);
+        }
+    }
+
     fn create(&self, attachment: &Attachment) -> Result<ViewSlot> {
         let (viewer, configured) = Viewer::for_mapping(
             self.resume.placement(attachment.target),
@@ -84,6 +91,9 @@ impl Views {
             viewer,
             attachment: Some(attachment.id),
             layout: None,
+            // Before its first selection a passive view follows the source
+            // without ever requesting a local viewport.
+            parked_presentation: Presentation::Unrestricted,
             selection_press: None,
             configured,
             background_once: false,
@@ -461,7 +471,7 @@ impl Client {
             };
             let update =
                 view.video
-                    .tick(Some(attachment), &view.viewer, Presentation::Unrestricted)?;
+                    .tick(Some(attachment), &view.viewer, view.parked_presentation)?;
             if update.presented
                 && view
                     .video

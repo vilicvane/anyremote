@@ -792,7 +792,7 @@ impl Client {
         }
         let wire = self.core.control(id, command, now)?;
         self.view.layout = None;
-        self.viewport.sent(viewport_state::Pending {
+        self.view.parked_presentation = self.viewport.sent(viewport_state::Pending {
             wire,
             target,
             viewport: local,
@@ -805,13 +805,24 @@ impl Client {
         let Some(wire) = event.request_id() else {
             return Ok(());
         };
-        let Some((request, follow)) = self.viewport.replied(wire.get()) else {
+        let active = match self.viewport.replied(wire.get()) {
+            Some(pending) if self.viewport_target() == Some(pending.0.target) => Some(pending),
+            Some(_) => {
+                self.viewport = ViewportState::default();
+                None
+            }
+            None => None,
+        };
+        let Some((request, follow)) = active else {
+            // Selection resets the active input handshake. A real resize
+            // request and its media floor still belong to the original HWND,
+            // even if the user has already selected it and left it again.
+            if self.observer.is_some() {
+                self.view.parked_presentation.parked_reply(event);
+                self.views.parked_viewport_reply(event);
+            }
             return Ok(());
         };
-        if self.viewport_target() != Some(request.target) {
-            self.viewport = ViewportState::default();
-            return Ok(());
-        }
         if let ServerEvent::WindowViewport {
             attachment,
             size,
@@ -827,7 +838,7 @@ impl Client {
                 target: request.target,
                 mapping: *min_mapping_id,
             };
-            self.viewport.wait_for(floor);
+            self.view.parked_presentation = self.viewport.wait_for(floor);
             // Adjusted and Preserved return pixels at the source monitor's
             // scale. Keep the local viewport and map input through its crop.
             if follow.is_none()
@@ -865,6 +876,7 @@ impl Client {
             self.emit(json!({"event":"viewport_applied","attachment":attachment,"size":size,"requested_size":request.viewport.size,"requested_dpi":request.viewport.dpi,"window_dpi":window_dpi,"monitor_dpi":monitor_dpi,"mode":mode,"min_mapping_id":min_mapping_id}))?;
         } else {
             self.viewport.rejected();
+            self.view.parked_presentation = viewport_state::Presentation::Wait;
             self.refresh_mapping_title()?;
         }
         if let Some(latest) = follow
@@ -1415,20 +1427,21 @@ impl Client {
                 }
             }
             Incoming::Server(event) => {
-                if self.observer.is_some() {
+                let embedded = self.observer.is_some();
+                if embedded || self.viewport.pending.is_some() {
                     event.validate()?;
+                }
+                if embedded {
                     self.observe_interruption(&event);
                     self.observe_foreground(&event);
                 }
                 use anyremote_session::ServerEvent::*;
                 self.audio.server(&event);
                 self.microphone.server(&event);
-                if self.viewport.pending.is_some() {
-                    event.validate()?;
+                if embedded || self.viewport.pending.is_some() {
                     self.viewport_reply(&event)?;
                 }
-                if self.observer.is_some() {
-                    event.validate()?;
+                if embedded {
                     self.restore_reply(&event);
                     self.window_mode_reply(&event)?;
                     self.hit_reply(&event)?;
@@ -2240,6 +2253,7 @@ fn run_viewer(
             frames,
             attachment: None,
             layout: None,
+            parked_presentation: viewport_state::Presentation::Unrestricted,
             selection_press: None,
             configured: false,
             background_once: false,

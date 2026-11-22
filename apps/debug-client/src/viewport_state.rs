@@ -2,8 +2,8 @@
 //! both the host's native result and presentation of a matching capture.
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use crate::viewport::LocalViewport;
-use anyremote_session::WindowInfo;
 use anyremote_session::media::VideoHeader;
+use anyremote_session::{ServerEvent, WindowInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -109,13 +109,41 @@ impl ConfirmedLayout {
 
 /// Control and video arrive on separate streams. Keep at most the latest
 /// decoded picture while the host's capture barrier is still unknown.
+#[derive(Clone, Copy)]
 pub(crate) enum Presentation {
     Unrestricted,
     Wait,
+    Awaiting(Pending),
     From(FrameFloor),
 }
 
 impl Presentation {
+    /// An inactive window can receive the reply to its last local resize.
+    /// Advance only its picture barrier. Input and size negotiation belong
+    /// to the selected window and are reconciled again on selection.
+    pub fn parked_reply(&mut self, event: &ServerEvent) {
+        let Self::Awaiting(request) = *self else {
+            return;
+        };
+        if !event
+            .request_id()
+            .is_some_and(|id| id.get() == request.wire)
+        {
+            return;
+        }
+        *self = match event {
+            ServerEvent::WindowViewport {
+                attachment,
+                min_mapping_id,
+                ..
+            } if *attachment == request.target.attachment => Self::From(FrameFloor {
+                target: request.target,
+                mapping: *min_mapping_id,
+            }),
+            _ => Self::Wait,
+        };
+    }
+
     pub fn take_ready<T>(
         self,
         latest: &mut Option<T>,
@@ -123,7 +151,7 @@ impl Presentation {
     ) -> Option<T> {
         match self {
             Self::Unrestricted => latest.take(),
-            Self::Wait => None,
+            Self::Wait | Self::Awaiting(_) => None,
             Self::From(floor) => latest.take().filter(|frame| floor.admits(header(frame))),
         }
     }
@@ -147,10 +175,11 @@ impl ViewportState {
             .and_then(|p| (p.viewport != latest).then_some(latest));
     }
 
-    pub fn sent(&mut self, pending: Pending) {
+    pub fn sent(&mut self, pending: Pending) -> Presentation {
         self.pending = Some(pending);
         self.waiting_frame = false;
         self.failed = false;
+        Presentation::Awaiting(pending)
     }
 
     pub fn replied(&mut self, wire: u64) -> Option<(Pending, Option<LocalViewport>)> {
@@ -160,9 +189,10 @@ impl ViewportState {
         Some((self.pending.take()?, self.queued.take()))
     }
 
-    pub fn wait_for(&mut self, floor: FrameFloor) {
+    pub fn wait_for(&mut self, floor: FrameFloor) -> Presentation {
         self.floor = Some(floor);
         self.waiting_frame = true;
+        Presentation::From(floor)
     }
 
     pub fn rejected(&mut self) {
@@ -203,11 +233,12 @@ impl ViewportState {
     }
 
     fn mapped_presentation(&self, restoring: bool) -> Presentation {
-        match self.floor {
-            Some(floor) if !restoring && self.pending.is_none() && !self.failed => {
-                Presentation::From(floor)
-            }
-            _ => Presentation::Wait,
+        if restoring || self.failed {
+            Presentation::Wait
+        } else if let Some(request) = self.pending {
+            Presentation::Awaiting(request)
+        } else {
+            self.floor.map_or(Presentation::Wait, Presentation::From)
         }
     }
 
@@ -223,6 +254,114 @@ impl ViewportState {
 mod tests {
     use super::*;
     use crate::test_support::header;
+
+    #[test]
+    fn late_decode_keeps_the_parked_windows_floor_across_source_resizes() {
+        let target = Target {
+            attachment: 10,
+            root: 20,
+        };
+        let app = anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: target.root,
+        };
+        let mut active = ViewportState::default();
+        let parked = active.wait_for(FrameFloor { target, mapping: 8 });
+        // B becomes selected while A's pre-resize picture is still decoding.
+        let mut late = Some(header(7, 1));
+        assert!(parked.take_ready(&mut late, |h| h).is_none());
+        assert!(late.is_none());
+
+        // A is selected again and immediately parked before a new local
+        // resize is sent. The fresh active handshake doesn't own A's floor.
+        let reselected = ViewportState::default();
+        let mut latest = Some(header(8, 1));
+        assert!(
+            reselected
+                .presentation_for(Some(app), false)
+                .take_ready(&mut latest, |h| h)
+                .is_none()
+        );
+        assert_eq!(parked.take_ready(&mut latest, |h| h).unwrap().mapping_id, 8);
+
+        let mut resized = header(9, 2);
+        resized.size = [220, 110];
+        let anyremote_session::media::ViewMapping::Window {
+            geometry, surfaces, ..
+        } = &mut resized.mapping
+        else {
+            unreachable!()
+        };
+        geometry.window = [0, 0, 220, 110];
+        geometry.client = geometry.window;
+        geometry.layout_revision += 1;
+        surfaces[0].geometry.clone_from(geometry);
+        let mut latest = Some(resized);
+        assert_eq!(
+            parked.take_ready(&mut latest, |h| h).unwrap().size,
+            [220, 110]
+        );
+    }
+
+    #[test]
+    fn ack_after_selection_changes_only_unblocks_its_own_parked_window() {
+        use anyremote_session::{RequestId, ViewTarget, WindowViewportMode};
+        let target = Target {
+            attachment: 10,
+            root: 20,
+        };
+        let app = ViewTarget::Window {
+            app_id: 1,
+            window_id: target.root,
+        };
+        let mut active = ViewportState::default();
+        active.wait_for(FrameFloor { target, mapping: 3 });
+        let mut parked = active.sent(Pending {
+            wire: 17,
+            target,
+            viewport: LocalViewport {
+                size: [100, 100],
+                dpi: 144,
+            },
+        });
+        let ack = |wire, attachment| ServerEvent::WindowViewport {
+            request_id: RequestId::new(wire).unwrap(),
+            attachment,
+            size: [100, 100],
+            window_dpi: 144,
+            monitor_dpi: 144,
+            mode: WindowViewportMode::Adapted,
+            min_mapping_id: 8,
+        };
+        let mut latest = Some(header(8, 1));
+        parked.parked_reply(&ack(18, 11));
+        assert!(parked.take_ready(&mut latest, |h| h).is_none());
+        assert!(latest.is_some());
+
+        let mut wrong_target = parked;
+        wrong_target.parked_reply(&ack(17, 11));
+        wrong_target.parked_reply(&ack(17, 10));
+        assert!(wrong_target.take_ready(&mut latest, |h| h).is_none());
+        let mut rejected = parked;
+        rejected.parked_reply(&ServerEvent::Error {
+            request_id: RequestId::new(17).unwrap(),
+            attachment: Some(10),
+            error: anyremote_session::Failure {
+                code: anyremote_session::ErrorCode::StaleGeometry,
+                message: "viewport retired".into(),
+            },
+        });
+        rejected.parked_reply(&ack(17, 10));
+        assert!(rejected.take_ready(&mut latest, |h| h).is_none());
+        let mut restoring = active.presentation_for(Some(app), true);
+        restoring.parked_reply(&ack(17, 10));
+        assert!(restoring.take_ready(&mut latest, |h| h).is_none());
+
+        parked.parked_reply(&ack(17, 10));
+        assert_eq!(parked.take_ready(&mut latest, |h| h).unwrap().mapping_id, 8);
+        let mut late = Some(header(7, 1));
+        assert!(parked.take_ready(&mut late, |h| h).is_none());
+    }
 
     #[test]
     fn reselect_reuses_only_the_presented_layout_of_the_same_live_window() {
