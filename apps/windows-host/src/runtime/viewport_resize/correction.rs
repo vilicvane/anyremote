@@ -164,13 +164,37 @@ pub(super) fn resize(
     let Ok(after) = Sample::read(target, &snapshot) else {
         return Ok(Some(first));
     };
-    let Some(corrected) = candidate(scale, &before, &after, size, submitted) else {
+    correct(
+        target,
+        scale,
+        &before,
+        &after,
+        size,
+        submitted,
+        claim_correction,
+    )
+}
+
+/// Consume the first write's observations. Separating this step lets native
+/// tests establish both stable and invalidated receipts without changing the
+/// production path's immediate, non-waiting readback or replaying its write.
+fn correct(
+    target: &TrackedWindow,
+    scale: ResizeDpiTransition,
+    before: &Sample,
+    after: &Sample,
+    size: [u32; 2],
+    submitted: [i32; 2],
+    claim_correction: impl FnOnce() -> bool,
+) -> Result<Option<PlacementGeometry>> {
+    let first = after.geometry;
+    let Some(corrected) = candidate(scale, before, after, size, submitted) else {
         return Ok(Some(first));
     };
     // A fresh full sample fences external movement, style/menu changes, and
     // observed A→B→A changes. Failed/changed samples preserve the FIRST receipt;
     // they must not accidentally adopt an external layout as our completion.
-    if Sample::capture(target).ok().as_ref() != Some(&after) || !claim_correction() {
+    if Sample::capture(target).ok().as_ref() != Some(after) || !claim_correction() {
         return Ok(Some(first));
     }
     // At most one additional synchronous native call. A cancellation after the
