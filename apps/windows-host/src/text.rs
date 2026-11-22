@@ -20,13 +20,16 @@ pub(crate) struct Output {
 #[derive(Debug)]
 enum Pending {
     Open(RequestId),
+    /// The optional service declined Open. No text operation was admitted.
+    /// Only the worker's terminal cleanup decides if keyboard input can continue.
+    OpenUnavailable(RequestId, Failure),
     Operation(RequestId),
 }
 
 impl Pending {
     fn id(&self) -> RequestId {
         match self {
-            Self::Open(id) | Self::Operation(id) => *id,
+            Self::Open(id) | Self::OpenUnavailable(id, _) | Self::Operation(id) => *id,
         }
     }
 }
@@ -191,7 +194,17 @@ impl Lifecycle {
                     transition.context = Some((context, geometry));
                 }
             }
-            Event::Failed { failure, .. } => self.fail(failure, &mut transition),
+            Event::Failed { failure, .. } => {
+                if let Some(Pending::Open(id)) = self.pending
+                    && !self.closing
+                    && failure.kind == FailureKind::Unavailable
+                {
+                    self.pending = Some(Pending::OpenUnavailable(id, failure));
+                    self.closing = true;
+                } else {
+                    self.fail(failure, &mut transition);
+                }
+            }
             Event::Closed { cleanup } => {
                 let complete = cleanup == Cleanup::Complete;
                 let cleanup = if complete {
@@ -210,20 +223,22 @@ impl Lifecycle {
                     transition.revoke = true;
                 }
                 if let Some(pending) = self.pending.take() {
+                    let request = pending.id();
+                    // Cleanup can be proven even when an edit's result is unknown.
+                    // The keyboard lease still needs revocation in that case.
+                    transition.revoke |= matches!(pending, Pending::Operation(_));
                     let error = match pending {
                         Pending::Open(_) => {
                             failure(FailureKind::Cancelled, "text open was revoked")
                         }
+                        Pending::OpenUnavailable(_, error) => error,
                         Pending::Operation(_) => failure(
                             FailureKind::OutcomeUnknown,
                             "text lease ended without the operation's terminal result; do not replay",
                         ),
                     };
-                    // Cleanup can be proven even when an edit's result is unknown.
-                    // The keyboard lease still needs revocation in that case.
-                    transition.revoke |= matches!(pending, Pending::Operation(_));
                     transition.replies.push(Completion {
-                        request: pending.id(),
+                        request,
                         outcome: Err(error),
                         cleanup: Some(cleanup.clone()),
                     });

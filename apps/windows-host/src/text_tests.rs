@@ -25,6 +25,31 @@ fn completed(request: u64, kind: FailureKind) -> Event {
 }
 
 #[test]
+fn unavailable_open_preserves_physical_input_only_after_native_cleanup() {
+    for cleanup in [Cleanup::Complete, Cleanup::Pending] {
+        let mut state = Lifecycle::opening(id(7));
+        let unavailable = state.receive(Event::Failed {
+            failure: failure(FailureKind::Unavailable, "profile disabled"),
+            detail: String::new(),
+        });
+        assert!(state.closing);
+        assert!(!unavailable.revoke && unavailable.replies.is_empty());
+        let closed = state.receive(Event::Closed { cleanup });
+        assert_eq!(closed.revoke, cleanup == Cleanup::Pending);
+        assert_eq!(closed.released, cleanup == Cleanup::Complete);
+        let [reply] = &closed.replies[..] else {
+            panic!("expected one Open reply")
+        };
+        assert_eq!(reply.request, id(7));
+        assert_eq!(
+            reply.outcome.as_ref().unwrap_err().kind,
+            FailureKind::Unavailable
+        );
+        assert_eq!(reply.cleanup, closed.cleanup);
+    }
+}
+
+#[test]
 fn uncertain_terminal_reply_retires_immediately_and_never_publishes_context() {
     for kind in [FailureKind::OutcomeUnknown, FailureKind::CleanupPending] {
         let mut state = active();
