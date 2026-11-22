@@ -99,16 +99,18 @@ pub(crate) fn fit(image: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
         return [0; 2];
     }
     let (w, h) = (u64::from(image[0]), u64::from(image[1]));
-    if u64::from(viewport[0]) * h <= u64::from(viewport[1]) * w {
-        [
-            viewport[0],
-            ((u64::from(viewport[0]) * h / w) as u32).max(1),
-        ]
+    let width_scaled = u64::from(viewport[0]) * h;
+    let height_scaled = u64::from(viewport[1]) * w;
+    // Windows rounds each axis of a DPI-scaled client independently. A
+    // single scale can round to both requested axes when their half-pixel
+    // rounding intervals overlap: |client_w * h - client_h * w| < (w+h)/2.
+    if width_scaled.abs_diff(height_scaled) < (w + h).div_ceil(2) {
+        return viewport;
+    }
+    if width_scaled <= height_scaled {
+        [viewport[0], ((width_scaled / w) as u32).max(1)]
     } else {
-        [
-            ((u64::from(viewport[1]) * w / h) as u32).max(1),
-            viewport[1],
-        ]
+        [((height_scaled / h) as u32).max(1), viewport[1]]
     }
 }
 
@@ -133,6 +135,31 @@ pub(crate) fn local_client_extent(window: &WindowInfo, local_dpi: u32) -> [u32; 
 mod tests {
     use super::*;
     use crate::test_support::{geometry, header, surfaces};
+
+    #[test]
+    fn a_dpi_rounded_client_has_no_unmapped_edge_pixels() {
+        for (source, local) in [
+            ([528, 325], [660, 406]),
+            ([325, 528], [406, 660]),
+            ([427, 893], [534, 1116]),
+        ] {
+            assert_eq!(scale(source, 120, 96), local);
+            let surface = fit(source, local);
+            assert_eq!(surface, local);
+            let crop = Crop {
+                origin: [0, 0],
+                size: source,
+            };
+            let corner = local.map(|n| n as i32 - 1);
+            assert_eq!(
+                crop.point(corner, surface),
+                Some(source.map(|n| n as i32 - 1))
+            );
+        }
+        // A genuinely wider viewport still has room beside the video.
+        assert!(fit([528, 325], [700, 406])[0] < 700);
+        assert_eq!(fit([100, 100], [101, 100]), [100, 100]);
+    }
 
     #[test]
     fn true_client_and_owned_popups_survive_clipped_negative_monitor_geometry() {
