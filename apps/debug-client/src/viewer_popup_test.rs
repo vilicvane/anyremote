@@ -38,6 +38,7 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
             SetThreadDesktop(desktop).unwrap();
         }
         restored_window_placement();
+        restore_after_monitor_removal();
         native_window_mode_changes();
         exercise();
         return;
@@ -134,6 +135,39 @@ fn restored_window_placement() {
             ClientToScreen(restored.hwnd(), &mut origin).ok().unwrap();
             assert_eq!(origin.y, rect.top + 1);
         }
+    }
+}
+
+fn restore_after_monitor_removal() {
+    let saved = crate::desktop_resume::WindowPosition {
+        bounds: [100_000, 100_000, 100_420, 100_320],
+        frame: Some(anyremote_session::WindowFrame {
+            system_caption: false,
+            ..frame::STANDARD
+        }),
+        maximized: true,
+        minimized: true,
+    };
+    // SAFETY: this test only reads the foreground identity on its private desktop.
+    let foreground = unsafe { GetForegroundWindow() };
+    let (viewer, configured) = Viewer::for_mapping(Some(saved), Some(41)).unwrap();
+    assert!(configured);
+    viewer.show_background();
+    let position = viewer.position().unwrap();
+    assert_eq!(position.frame, saved.frame);
+    assert!(position.maximized && position.minimized);
+    let [left, top, right, bottom] = position.bounds;
+    let work = work_area(viewer.hwnd).unwrap();
+    assert!(left >= work.left && right <= work.right);
+    assert!(top >= work.top && bottom <= work.bottom);
+    assert_eq!(right - left, 420.min(work.right - work.left));
+    assert_eq!(bottom - top, 320.min(work.bottom - work.top));
+    // SAFETY: only compare the foreground and presentation state of our private HWND.
+    unsafe {
+        assert_eq!(GetForegroundWindow(), foreground);
+        assert!(IsIconic(viewer.hwnd).as_bool());
+        let _ = ShowWindow(viewer.hwnd, SW_RESTORE);
+        assert!(IsZoomed(viewer.hwnd).as_bool());
     }
 }
 

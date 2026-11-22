@@ -653,13 +653,17 @@ fn native_hit(hit: WindowHit) -> Option<u32> {
 }
 
 fn monitor_info(hwnd: HWND) -> Result<MONITORINFO> {
+    // SAFETY: read the monitor for the caller's live HWND on the PMv2 thread.
+    monitor_details(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_details(monitor: HMONITOR) -> Result<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: monitor lookup and correctly sized output are read-only, on a PMv2 thread.
     unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         ensure!(
             GetMonitorInfoW(monitor, &mut info).as_bool(),
             "cannot query monitor work area"
@@ -1097,21 +1101,7 @@ impl Viewer {
         saved: Option<crate::desktop_resume::WindowPosition>,
         app: Option<u64>,
     ) -> Result<(Self, bool)> {
-        let saved = saved.filter(|p| {
-            let [left, top, right, bottom] = p.bounds;
-            let rect = RECT {
-                left,
-                top,
-                right,
-                bottom,
-            };
-            // SAFETY: monitor lookup only, on the viewer's PMv2 thread.
-            right > left
-                && bottom > top
-                && !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }
-                    .0
-                    .is_null()
-        });
+        let saved = saved.and_then(mode::restore_position);
         let viewer = Self::create(false, true, saved)?;
         if let Some(position) = saved {
             // SAFETY: use the DPI of the newly created HWND on its actual monitor.

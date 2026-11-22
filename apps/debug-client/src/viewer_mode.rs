@@ -1,6 +1,39 @@
 //! Distinguish native user changes from the changes we make to reflect the source.
 use super::*;
 
+pub(super) fn restore_position(
+    mut position: crate::desktop_resume::WindowPosition,
+) -> Option<crate::desktop_resume::WindowPosition> {
+    let [left, top, right, bottom] = position.bounds;
+    let width = right.checked_sub(left).filter(|w| *w > 0)?;
+    let height = bottom.checked_sub(top).filter(|h| *h > 0)?;
+    let _dpi = state::Dpi::acquire().ok()?;
+    let rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    // SAFETY: this is a read-only monitor lookup with a physical screen rectangle.
+    let nearest = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    let monitor = monitor_details(nearest).ok()?;
+    let screen = monitor.rcMonitor;
+    if left < screen.right && right > screen.left && top < screen.bottom && bottom > screen.top {
+        return Some(position);
+    }
+    // A monitor can disappear while the source desktop is suspended. Keep
+    // the frame and restore-to-maximized state, with reachable normal bounds.
+    let work = monitor.rcWork;
+    let available_width = work.right.checked_sub(work.left).filter(|w| *w > 0)?;
+    let available_height = work.bottom.checked_sub(work.top).filter(|h| *h > 0)?;
+    let width = width.min(available_width);
+    let height = height.min(available_height);
+    let left = work.left + (available_width - width) / 2;
+    let top = work.top + (available_height - height) / 2;
+    position.bounds = [left, top, left + width, top + height];
+    Some(position)
+}
+
 fn read(hwnd: HWND) -> WindowMode {
     // SAFETY: query only the live PMv2 root on its owning thread.
     unsafe {
