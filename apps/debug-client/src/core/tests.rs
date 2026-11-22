@@ -35,6 +35,7 @@ pub(super) fn active() -> ClientCore {
     core
 }
 
+#[cfg(windows)]
 #[test]
 fn microphone_cancel_before_authorization_never_opens_capture_and_releases_the_late_generation() {
     use crate::microphone::Microphone;
@@ -90,6 +91,7 @@ fn microphone_cancel_before_authorization_never_opens_capture_and_releases_the_l
     assert!(!mic.enabled());
 }
 
+#[cfg(windows)]
 #[test]
 fn optional_audio_deadlines_keep_the_video_connection_and_foreground_loss_retires_microphone() {
     use crate::microphone::Microphone;

@@ -82,6 +82,87 @@ fn ordinary_desktop_resume_requires_the_original_grant_retirement_and_ready_revi
 }
 
 #[test]
+fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source() {
+    use crate::desktop_resume::{DesktopResume, WindowPosition};
+    use anyremote_session::{InputDesktopState, RetirementReason};
+    for source_closed in [false, true] {
+        let mut core = tests::active();
+        let original = core.attachment.clone().unwrap();
+        core.retained.insert(original.id, original.clone());
+        let mut resume = DesktopResume::default();
+        let mut deliver = |core: &mut ClientCore, event: ServerEvent| {
+            resume.observe(core, &event, |_| {
+                Some(WindowPosition {
+                    bounds: [-700, 37, -60, 400],
+                    maximized: true,
+                    minimized: false,
+                })
+            });
+            core.server(event, Instant::now()).unwrap();
+            resume.advance(core).unwrap();
+            let effects = core.take_effects();
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Input(_)))
+            );
+            effects.into_iter().find_map(|effect| match effect {
+                Effect::Control(req) if matches!(req.command, Command::Attach { .. }) => {
+                    Some(req.id)
+                }
+                _ => None,
+            })
+        };
+        let desktop = |revision, state| ServerEvent::InputDesktopChanged { revision, state };
+        assert!(deliver(&mut core, desktop(2, InputDesktopState::OtherDesktop)).is_none());
+        assert!(deliver(&mut core, desktop(3, InputDesktopState::DefaultActive)).is_none());
+        assert!(deliver(&mut core, ServerEvent::InputDesktopReady { revision: 3 }).is_none());
+        let old_request = deliver(
+            &mut core,
+            ServerEvent::AttachmentRetired {
+                attachment: original.id,
+                reason: RetirementReason::Failure(Failure {
+                    code: ErrorCode::SessionUnavailable,
+                    message: "input desktop changed".into(),
+                }),
+                cleanup: CleanupResult::Complete,
+            },
+        )
+        .expect("the source can now reopen");
+        assert!(deliver(&mut core, desktop(4, InputDesktopState::OtherDesktop)).is_none());
+        assert!(
+            deliver(
+                &mut core,
+                ServerEvent::Error {
+                    request_id: old_request,
+                    attachment: None,
+                    error: Failure {
+                        code: ErrorCode::SessionUnavailable,
+                        message: "unavailable".into()
+                    }
+                }
+            )
+            .is_none()
+        );
+        if source_closed {
+            assert!(deliver(&mut core, ServerEvent::WindowClosed { window_id: 20 }).is_none());
+        }
+        assert!(deliver(&mut core, desktop(5, InputDesktopState::DefaultActive)).is_none());
+        assert_eq!(
+            deliver(&mut core, ServerEvent::InputDesktopReady { revision: 5 }).is_some(),
+            !source_closed
+        );
+        assert_eq!(resume.is_reopening(original.target), !source_closed);
+        let placement = resume.placement(original.target);
+        assert_eq!(placement.is_some(), !source_closed);
+        if let Some(position) = placement {
+            assert_eq!(position.bounds, [-700, 37, -60, 400]);
+            assert!(position.maximized && !position.minimized);
+        }
+    }
+}
+
+#[test]
 fn takeover_blocks_late_activation_and_reset_ack_and_clears_pending_gesture() {
     let mut core = tests::active();
     let now = Instant::now();

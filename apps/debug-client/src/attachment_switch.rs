@@ -9,6 +9,7 @@ pub(crate) enum SelectionTarget {
 }
 
 impl SelectionTarget {
+    #[cfg(windows)]
     pub fn display(self) -> Option<u64> {
         match self {
             Self::Desktop(id) => Some(id),

@@ -61,7 +61,12 @@ impl DesktopResume {
                     }
                 }
                 self.session = Some(session);
-                self.opening = None;
+                if let Some(in_flight) = self.opening.take() {
+                    // The original attachment was already retired. A grant-wide
+                    // Ready barrier also drains a new Attach racing this switch.
+                    // An acknowledged replacement below gets its own retirement.
+                    self.saved.push_front(in_flight);
+                }
                 for a in core.retained.values() {
                     self.saved.retain(|saved| saved.old.target != a.target);
                     let saved = Saved {
@@ -137,6 +142,9 @@ impl DesktopResume {
         self.opening = None;
         while let Some(saved) = self.saved.pop_front() {
             let target = saved.old.target;
+            if core.retained.values().any(|view| view.target == target) {
+                continue;
+            }
             let now = Instant::now();
             match target {
                 ViewTarget::Window { app_id, window_id }

@@ -11,10 +11,10 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyremote-input = { path = "../../crates/anyremote-input" }
+anyremote-session = { path = "../../crates/anyremote-session" }
 anyremote-text = { path = "../../crates/anyremote-text" }
 
 [target.'cfg(windows)'.dependencies]
-anyremote-session = { path = "../../crates/anyremote-session" }
 anyremote-windows-exchange = { path = "../windows-exchange" }
 anyremote-windows-passkey = { path = "../windows-passkey" }
 anyremote-windows-webauthn = { path = "../../crates/anyremote-windows-webauthn" }
@@ -44,9 +44,6 @@ windows = { workspace = true, features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Security", "Win32_System_StationsAndDesktops", "Win32_UI_Shell", "Win32_UI_TextServices", "Win32_System_SystemInformation"] }
-
-[target.'cfg(not(windows))'.dev-dependencies]
-anyremote-session = { path = "../../crates/anyremote-session" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
