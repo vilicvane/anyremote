@@ -28,6 +28,7 @@ const CANCELLED: u8 = 2;
 const CORRECTING: u8 = 3;
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug)]
 pub(super) enum Completion {
     /// Native resize never began.
     Cancelled,
@@ -656,6 +657,15 @@ mod tests {
         // Both native fixtures use the production process-wide resize lane.
         static NATIVE_TEST: Mutex<()> = Mutex::new(());
 
+        fn await_native_entry(receiver: &Receiver<()>, worker: &mut Worker) {
+            if let Err(wait) = receiver.recv_timeout(Duration::from_secs(5)) {
+                panic!(
+                    "fixture native entry failed: {wait}; worker {:?}",
+                    worker.try_complete()
+                );
+            }
+        }
+
         struct WindowState {
             armed: Arc<AtomicBool>,
             entered: mpsc::SyncSender<()>,
@@ -829,7 +839,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(5),
                 )
                 .unwrap();
-            receive(&running);
+            await_native_entry(&running, &mut worker);
             worker.cancel();
             assert!(worker.busy());
             assert!(!worker.completed());
@@ -914,7 +924,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(5),
                 )
                 .unwrap();
-            receive(&clamped);
+            await_native_entry(&clamped, &mut worker);
             let deadline = Instant::now() + Duration::from_secs(5);
             let measured = loop {
                 if let Some(completion) = worker.try_complete() {

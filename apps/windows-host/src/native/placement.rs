@@ -23,6 +23,7 @@ pub(crate) struct WorkArea {
 
 impl WorkArea {
     fn read(monitor: HMONITOR) -> Result<Self> {
+        let _pixels = super::PhysicalPixels::new()?;
         ensure!(!monitor.0.is_null(), "window has no monitor");
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
