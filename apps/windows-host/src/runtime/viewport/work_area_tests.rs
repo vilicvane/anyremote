@@ -1,5 +1,46 @@
 use super::*;
 
+fn apply_resize(
+    source: &mut Source,
+    ui: &Ui,
+    size: [u32; 2],
+    area: native::WorkArea,
+) -> (WindowSnapshot, native::ResizePlan) {
+    observe(|| source.placement.begin_update());
+    let deadline = Instant::now() + BUDGET;
+    observe(|| {
+        let before = source.target.snapshot()?;
+        let plan = native::ResizePlan::new(&before, size, area)?;
+        assert!(!plan.is_noop());
+        source.placement.prepare_resize_plan(&plan)?;
+        source.resize.submit(&source.target, plan, None, deadline)?;
+        loop {
+            ui.pump();
+            pump();
+            if let Some(done) = source.take_resize_completion() {
+                return match done {
+                    viewport_resize::Completion::Resized {
+                        result: Ok(()),
+                        applied: Some(_),
+                    } => Ok((before, plan)),
+                    // A late WinEvent can invalidate the observation even after
+                    // SetWindowPos returned on the fixture UI thread. Only an
+                    // explicit proof of *no* write permits fresh preparation.
+                    viewport_resize::Completion::Resized {
+                        result: Err(error),
+                        applied: None,
+                    } if error.is::<native::ResizeNotApplied>() => {
+                        Err(error.downcast::<native::ResizeNotApplied>().unwrap().0)
+                    }
+                    other => panic!("unexpected native resize completion: {other:?}"),
+                };
+            }
+            assert!(Instant::now() < deadline, "native resize did not finish");
+            thread::yield_now();
+        }
+    })
+}
+
 // Exercise both the native write and the lease that must own its new anchor.
 // The windows belong to the fixture; "reachable" here means physical geometry.
 #[test]
@@ -37,26 +78,7 @@ fn edge_resize_fits_client_and_restores_only_our_placement() {
                 [original.client.width(), original.client.height()],
                 [8192, 8192],
             ] {
-                let before = snapshot(&target);
-                let plan = native::ResizePlan::new(&before, size, area).unwrap();
-                assert!(!plan.is_noop());
-                observe(|| source.placement.begin_update());
-                observe(|| source.placement.prepare_resize_plan(&plan));
-                let deadline = Instant::now() + BUDGET;
-                source.resize.submit(&target, plan, None, deadline).unwrap();
-                loop {
-                    ui.pump();
-                    pump();
-                    if let Some(done) = source.take_resize_completion() {
-                        match done {
-                            viewport_resize::Completion::Resized { result, .. } => result.unwrap(),
-                            _ => panic!("expected completion of the owned resize"),
-                        }
-                        break;
-                    }
-                    assert!(Instant::now() < deadline, "native resize did not finish");
-                    thread::yield_now();
-                }
+                let (before, plan) = apply_resize(&mut source, &ui, size, area);
                 observe(|| source.record_viewport_applied());
                 let actual = snapshot(&target);
                 assert_eq!(actual.window, plan.outer);
@@ -80,7 +102,12 @@ fn edge_resize_fits_client_and_restores_only_our_placement() {
             } else {
                 original
             };
-            let frozen = observe(|| source.placement.freeze_restore(|| Ok(true)));
+            let frozen = observe(|| match source.placement.freeze_restore(|| Ok(true))? {
+                RestoreStatus::Pending(viewport_placement::PendingReason::Observation) => {
+                    Err(anyremote_windows_control::Error::StateChanged.into())
+                }
+                outcome => Ok(outcome),
+            });
             if external_move {
                 assert_eq!(frozen, RestoreStatus::PreservedExternal);
             } else {
