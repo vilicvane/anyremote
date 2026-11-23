@@ -172,6 +172,10 @@ Host `e2bdc67` 在主屏工作区能容纳请求时保留 1308×761，将客户�
 
 在 ID4 的同一虚拟显示器上，以已配置的 192 DPI 启动独立普通 Host `e2bdc67` 和双输入框窗口。依次请求 1768×1362、2264×1495、2615×1522、1868×1522，四次均收到匹配的新解码帧。最大尺寸时外框右下角恰为工作区右下角 (7680,2064)，两个输入框和按钮的右边线均可见。关闭映射后，测试窗口恢复原有位置和 1768×1362 客户区。[192 DPI 修复前后对照](../artifacts/desktop-resize-clip-20261124/id4-05/comparison.json)
 
+实体机 Win+R 入口连接 A9457 的旧 Host 时，192 DPI 的双输入框客户区为 2628×1362，源客户区从物理 x=1562 开始。远端屏幕右界为 3840，用户截图和本机视频子窗口都恰好从 x=2278（3840−1562）开始变白。保持原映射和客户区尺寸，将同一远端窗口左移 363 像素后，按钮灰面和右边线立即重现。两次使用 WGC 定向读取同一本机视频子窗口，期间该窗口被其他应用遮挡。[源窗口移动回执](../artifacts/windows-a9457-viewport-e2bdc67/Translate.json) · [实体机像素对照](../artifacts/desktop-resize-clip-20261124/resident-source-move-ab.json)
+
+A9457 随后在原端口和配对上启动受管 Host `e2bdc67`，实体机 Win+R 入口运行客户端 `b12a572`。旧源窗口保留在远端桌面，新会话通过原 launcher 授权启动两个同款实例。在其中一个实例上把源外框左上角设为原现场的 (1549,465)，再从实体机将同一映射的客户区由 1768×1362 拉到 2628×1362。Host 自动将原点改到 (1186,465)，完整保留请求的客户区和 192 DPI。在该映射的新画面上读到两个输入框与按钮的右边线，原裁口以右也有完整的按钮灰面。[实体机验收截图](../artifacts/desktop-resize-clip-20261124/resident-fixed-a-from-original-position-20261123151512-0.png) · [逐点检查](../artifacts/desktop-resize-clip-20261124/resident-fixed-a-from-original-position-20261123151512.json)
+
 ### 映射前读取图标、缩略图和进度
 
 使用当前连接目录返回的独立根窗口 ID，通过 control 发送 `{"id":9,"command":{"ReadWindowAsset":{"window_id":42,"kind":"Thumbnail"}}}`。调试客户端对应 `{"id":9,"cmd":"asset","window_id":42,"kind":"Thumbnail"}`。读取期间可以继续使用现有映射和输入。每个请求只接受同一连接、同一 request ID、window ID 和资产类型的终结回复。断连、撤权或目录窗口关闭后丢弃旧缓存、请求及迟到结果。
