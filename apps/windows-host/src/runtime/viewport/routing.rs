@@ -45,14 +45,30 @@ fn geometry(snapshot: &WindowSnapshot) -> PlacementGeometry {
     }
 }
 
-fn translated(rect: Rect, from: Rect, to: Rect) -> Result<Rect> {
-    let dx = i64::from(to.left) - i64::from(from.left);
-    let dy = i64::from(to.top) - i64::from(from.top);
+fn destination_rect(rect: Rect, from: Rect, to: Rect, work: Rect, maximized: bool) -> Result<Rect> {
+    let anchor = [
+        i64::from(to.left) + i64::from(rect.left) - i64::from(from.left),
+        i64::from(to.top) + i64::from(rect.top) - i64::from(from.top),
+    ];
+    let extent = [i32::try_from(rect.width())?, i32::try_from(rect.height())?];
+    // Routing preserves the natural extent, including for fixed-size windows.
+    // Fit the origin now; a resizable root takes its new size after observing
+    // the destination DPI. Windows owns the hidden borders on maximized roots.
+    let [left, top] = if maximized {
+        [i32::try_from(anchor[0])?, i32::try_from(anchor[1])?]
+    } else {
+        let fitted = native::fit_outer_rect(anchor, extent, work)?;
+        [fitted.left, fitted.top]
+    };
     Ok(Rect {
-        left: i32::try_from(i64::from(rect.left) + dx)?,
-        top: i32::try_from(i64::from(rect.top) + dy)?,
-        right: i32::try_from(i64::from(rect.right) + dx)?,
-        bottom: i32::try_from(i64::from(rect.bottom) + dy)?,
+        left,
+        top,
+        right: left
+            .checked_add(extent[0])
+            .context("route exceeds screen coordinates")?,
+        bottom: top
+            .checked_add(extent[1])
+            .context("route exceeds screen coordinates")?,
     })
 }
 
@@ -98,14 +114,18 @@ impl Source {
         if !path.same_connector(lease.source()) {
             if self.route.movement.is_none() {
                 let current = self.target.snapshot()?;
-                let requested = translated(
+                let area = native::WorkArea::for_display(&path.snapshot)?;
+                let requested = destination_rect(
                     current.window,
                     lease.source().snapshot.bounds,
                     path.snapshot.bounds,
+                    area.work,
+                    current.maximized,
                 )?;
                 lease.check_window(authority, &self.target, lease.source(), false)?;
                 lease.verify(authority, false)?;
-                self.resize.place(&self.target, &current, requested)?;
+                self.resize
+                    .place(&self.target, &current, requested, Some(area))?;
                 self.route.movement = Some(Movement {
                     original: current,
                     destination: path,
@@ -145,6 +165,10 @@ impl Source {
                     movement.phase = Phase::Observing(measured)
                 }
                 Some(Completion::Cancelled) => movement.phase = Phase::Unowned,
+                Some(Completion::Resized { .. }) => {
+                    movement.phase = Phase::Unowned;
+                    anyhow::bail!("unexpected resize completion during outbound placement");
+                }
                 Some(Completion::Finished(Err(error))) => {
                     movement.phase = Phase::Unowned;
                     return Err(error);
@@ -228,7 +252,7 @@ impl Source {
                         lease.check_window(authority, &self.target, &movement.destination, true)?;
                         lease.check_source(authority)?;
                         self.resize
-                            .place(&self.target, current, movement.original.window)?;
+                            .place(&self.target, current, movement.original.window, None)?;
                         movement.phase = Phase::Returning;
                         return Ok(waiting);
                     }
@@ -242,6 +266,10 @@ impl Source {
                     match self.resize.try_complete() {
                         None => return Ok(waiting),
                         Some(Completion::Finished(Ok(_))) => movement.phase = Phase::Returned,
+                        Some(Completion::Resized { .. }) => {
+                            movement.phase = Phase::Unowned;
+                            anyhow::bail!("unexpected resize completion during return placement");
+                        }
                         Some(Completion::Cancelled) => {
                             // Retirement already started before this cleanup
                             // write. A repeated revoke may still cancel its queue.
@@ -289,5 +317,55 @@ impl Source {
             return Ok(RestoreStatus::PreservedExternal);
         }
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn outbound_uses_destination_work_area_and_preserves_natural_extent() {
+        let from = rect(0, 0, 1920, 1080);
+        let to = rect(-1280, -100, 0, 924);
+        let work = rect(-1240, -100, 0, 884);
+        // Source offsets are relative to the monitor. A left taskbar and a
+        // lower destination work-area edge both require a minimal translation.
+        assert_eq!(
+            destination_rect(rect(20, 800, 620, 1100), from, to, work, false).unwrap(),
+            rect(-1240, 584, -640, 884)
+        );
+        assert_eq!(
+            destination_rect(rect(200, 45, 800, 345), from, to, work, false).unwrap(),
+            rect(-1080, -55, -480, 245)
+        );
+        assert_eq!(
+            destination_rect(rect(600, 5, 2200, 305), from, to, work, false).unwrap(),
+            rect(-1240, -95, 360, 205)
+        );
+        assert_eq!(
+            destination_rect(rect(-8, -8, 1928, 1048), from, to, work, true).unwrap(),
+            rect(-1288, -108, 648, 948)
+        );
+    }
+
+    #[test]
+    fn fit_before_narrowing_virtual_coordinates() {
+        let from = rect(-2000, 0, 0, 1000);
+        let to = rect(i32::MAX - 1024, 0, i32::MAX, 1000);
+        let source = rect(-10, 10, 190, 110);
+        assert_eq!(
+            destination_rect(source, from, to, to, false).unwrap(),
+            rect(i32::MAX - 200, 10, i32::MAX, 110)
+        );
     }
 }

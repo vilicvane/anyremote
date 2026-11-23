@@ -1,0 +1,284 @@
+//! A captured work area and one explicit, owned viewport placement intent.
+//! Planning never writes. Execution revalidates that exact intent; APP constraints
+//! are measured by the caller rather than retried as if they were stale chrome.
+
+use anyhow::{Context, Result, ensure};
+use anyremote_windows_control::{DisplaySnapshot, Rect, TrackedWindow, WindowId, WindowSnapshot};
+use windows::Win32::{
+    Graphics::Gdi::{
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    },
+    UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos},
+};
+
+/// Native monitor identity plus its usable desktop area. The handle is borrowed,
+/// not an authority token; a fresh exact comparison is required before writing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkArea {
+    monitor: usize,
+    pub(crate) device: [u16; 32],
+    pub(crate) bounds: Rect,
+    pub(crate) work: Rect,
+}
+
+impl WorkArea {
+    fn read(monitor: HMONITOR) -> Result<Self> {
+        ensure!(!monitor.0.is_null(), "window has no monitor");
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: the borrowed monitor is queried into correctly sized local storage.
+        unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo).ok()? };
+        let bounds: Rect = info.monitorInfo.rcMonitor.into();
+        let work: Rect = info.monitorInfo.rcWork.into();
+        ensure!(
+            work.width() > 0
+                && work.height() > 0
+                && work.left >= bounds.left
+                && work.top >= bounds.top
+                && work.right <= bounds.right
+                && work.bottom <= bounds.bottom,
+            "invalid monitor work area"
+        );
+        Ok(Self {
+            monitor: monitor.0 as usize,
+            device: info.szDevice,
+            bounds,
+            work,
+        })
+    }
+
+    pub(crate) fn for_window(target: &TrackedWindow) -> Result<Self> {
+        target.validate()?;
+        // SAFETY: a read-only monitor lookup for the retained target.
+        let area =
+            Self::read(unsafe { MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST) })?;
+        target.validate()?;
+        Ok(area)
+    }
+
+    /// Select only the already assigned display, never a nearest-monitor fallback.
+    pub(crate) fn for_display(display: &DisplaySnapshot) -> Result<Self> {
+        let area = Self::read(display.monitor)?;
+        let end = area
+            .device
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(area.device.len());
+        ensure!(
+            area.bounds == display.bounds
+                && String::from_utf16(&area.device[..end])? == display.device_name,
+            "assigned display identity changed"
+        );
+        Ok(area)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            Self::read(HMONITOR(self.monitor as *mut _))? == *self,
+            "monitor work area changed before placement"
+        );
+        Ok(())
+    }
+}
+
+/// Fit a positive outer extent inside rcWork, moving the proposed anchor only
+/// as far as necessary. All differences use i64, including negative monitors.
+pub(crate) fn fit_outer_rect(anchor: [i64; 2], extent: [i32; 2], work: Rect) -> Result<Rect> {
+    fn axis(anchor: i64, extent: i32, low: i32, high: i32) -> Result<(i32, i32)> {
+        let available = i64::from(high) - i64::from(low);
+        ensure!(
+            extent > 0 && available > 0,
+            "invalid placement extent/work area"
+        );
+        let extent = i64::from(extent).min(available);
+        let start = anchor.clamp(i64::from(low), i64::from(high) - extent);
+        Ok((i32::try_from(start)?, i32::try_from(start + extent)?))
+    }
+    let (left, right) = axis(anchor[0], extent[0], work.left, work.right)?;
+    let (top, bottom) = axis(anchor[1], extent[1], work.top, work.bottom)?;
+    Ok(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// Only source-local facts fence a queued write; an unrelated catalog event or
+/// foreground change is not permission to recompute this window's intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Before {
+    id: WindowId,
+    hwnd: usize,
+    pid: u32,
+    thread: u32,
+    owner: Option<usize>,
+    window: Rect,
+    client: Rect,
+    dpi: u32,
+    visible: bool,
+    enabled: bool,
+    minimized: bool,
+    maximized: bool,
+    position: u64,
+    layout: u64,
+    input: u64,
+}
+impl From<&WindowSnapshot> for Before {
+    fn from(value: &WindowSnapshot) -> Self {
+        Self {
+            id: value.id,
+            hwnd: value.hwnd.0 as usize,
+            pid: value.pid,
+            thread: value.thread_id,
+            owner: value.owner.map(|owner| owner.0 as usize),
+            window: value.window,
+            client: value.client,
+            dpi: value.dpi,
+            visible: value.visible,
+            enabled: value.enabled,
+            minimized: value.minimized,
+            maximized: value.maximized,
+            position: value.position_revision,
+            layout: value.layout_revision,
+            input: value.input_revision,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResizePlan {
+    before: Before,
+    pub(crate) area: WorkArea,
+    pub(crate) requested: [u32; 2],
+    pub(crate) client: [u32; 2],
+    pub(crate) outer: Rect,
+}
+
+/// Validation failed before SetWindowPos was entered. This proof allows the
+/// caller to cancel its queued placement intent; only a transient inner error
+/// may be reobserved, and the original placement lease must still match.
+#[derive(Debug)]
+pub(crate) struct ResizeNotApplied(pub(crate) anyhow::Error);
+
+impl std::fmt::Display for ResizeNotApplied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "viewport placement was not applied: {}", self.0)
+    }
+}
+
+impl std::error::Error for ResizeNotApplied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl ResizePlan {
+    pub(crate) fn new(
+        before: &WindowSnapshot,
+        requested: [u32; 2],
+        area: WorkArea,
+    ) -> Result<Self> {
+        ensure!(
+            !before.minimized && !before.maximized,
+            "viewport placement requires normal window mode"
+        );
+        ensure!(
+            requested.iter().all(|n| (64..=8192).contains(n)),
+            "client size must be 64..=8192 physical pixels"
+        );
+        let outer = before.window;
+        let client = before.client;
+        ensure!(
+            outer.width() > 0
+                && outer.height() > 0
+                && client.width() > 0
+                && client.height() > 0
+                && client.left >= outer.left
+                && client.top >= outer.top
+                && client.right <= outer.right
+                && client.bottom <= outer.bottom,
+            "invalid observed non-client geometry"
+        );
+        let margins = [
+            outer.width() - client.width(),
+            outer.height() - client.height(),
+        ];
+        let desired = super::client_outer_extent(before, requested)?;
+        let outer = fit_outer_rect(
+            [i64::from(outer.left), i64::from(outer.top)],
+            desired,
+            area.work,
+        )?;
+        let client = [
+            outer
+                .width()
+                .checked_sub(margins[0])
+                .filter(|n| *n > 0)
+                .context("work area cannot contain window frame")?,
+            outer
+                .height()
+                .checked_sub(margins[1])
+                .filter(|n| *n > 0)
+                .context("work area cannot contain window frame")?,
+        ];
+        Ok(Self {
+            before: before.into(),
+            area,
+            requested,
+            client,
+            outer,
+        })
+    }
+
+    pub(crate) fn matches_before(&self, actual: &WindowSnapshot) -> bool {
+        self.before == Before::from(actual)
+    }
+
+    pub(crate) fn is_noop(&self) -> bool {
+        self.before.window == self.outer
+    }
+}
+
+/// Caller owns cancellation/authorization and the plan before entering this
+/// synchronous write. A returned error never proves that a native write did not
+/// occur; the worker must preserve the caller's placement cleanup obligation.
+pub(crate) fn apply_resize_plan(target: &TrackedWindow, plan: &ResizePlan) -> Result<()> {
+    let prepare = || -> Result<[i32; 2]> {
+        plan.area.validate()?;
+        let size = [
+            i32::try_from(plan.outer.width())?,
+            i32::try_from(plan.outer.height())?,
+        ];
+        // SAFETY: queries the retained target; no fallback to a different display is accepted.
+        let monitor = unsafe { MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST) };
+        ensure!(
+            monitor.0 as usize == plan.area.monitor,
+            "window left its assigned monitor before placement"
+        );
+        ensure!(
+            plan.matches_before(&target.snapshot()?),
+            anyremote_windows_control::Error::StateChanged
+        );
+        Ok(size)
+    };
+    let size = prepare().map_err(ResizeNotApplied)?;
+    let rect = plan.outer;
+    // SAFETY: exact retained HWND and captured work area were revalidated. Only
+    // this plan's explicit rectangle is written, without activation or z-order changes.
+    unsafe {
+        SetWindowPos(
+            target.hwnd(),
+            None,
+            rect.left,
+            rect.top,
+            size[0],
+            size[1],
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        )
+    }
+    .context("apply planned viewport placement")
+}
+
+#[cfg(test)]
+mod tests;

@@ -179,11 +179,28 @@ fn hidden_native_inset_change_corrects_once_and_respects_clamp_and_cancel() {
             permit
         };
         let result = if full_entry {
-            resize(&target, size, Some(scale), claim)
+            let plan = crate::native::ResizePlan::new(
+                &target.snapshot().unwrap(),
+                size,
+                crate::native::WorkArea::for_window(&target).unwrap(),
+            )
+            .unwrap();
+            let (result, receipt) = resize(
+                &target,
+                plan,
+                Some(scale),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                claim,
+            );
+            result.map(|()| receipt.and_then(|receipt| receipt.measured))
         } else {
-            let submitted =
-                crate::native::client_outer_extent(&target.snapshot().unwrap(), size).unwrap();
-            crate::native::set_outer_extent(&target, submitted).unwrap();
+            let plan = crate::native::ResizePlan::new(
+                &target.snapshot().unwrap(),
+                size,
+                crate::native::WorkArea::for_window(&target).unwrap(),
+            )
+            .unwrap();
+            crate::native::apply_resize_plan(&target, &plan).unwrap();
             delivered(&tracker, &marker_target);
             let after = Sample::capture(&target).unwrap();
             if late_hint {
@@ -203,13 +220,20 @@ fn hidden_native_inset_change_corrects_once_and_respects_clamp_and_cancel() {
                 changed.input = after.input;
                 assert_eq!(changed, after, "only the observed invalidation changed");
             }
-            correct(&target, scale, &before, &after, size, submitted, claim)
+            correct(&target, scale, &before, &after, plan, claim).map(|receipt| receipt.measured)
         }
         .unwrap()
         .expect("native readback must be observed for this fixture");
         delivered(&tracker, &marker_target);
         let actual = target.snapshot().unwrap();
         assert_eq!(extent(actual.client), expected_client);
+        if expected_client == [816, 552] {
+            assert_eq!(
+                extent(actual.window),
+                [838, 608],
+                "real correction plan accounts for the observed 22x56 frame"
+            );
+        }
         assert_eq!(state.writes.get(), expected_writes);
         assert_eq!(claimed.get(), clamp != Some(1) && !late_hint);
         assert_eq!(result.window, actual.window);

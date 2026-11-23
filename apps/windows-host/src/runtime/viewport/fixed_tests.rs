@@ -143,7 +143,7 @@ fn resizable_native_frame_keeps_requested_extent_and_maximized_source_keeps_work
             [before.client.width(), before.client.height()],
             false,
         ),
-        None
+        Some([before.client.width(), before.client.height()])
     );
     // A missing frame hint does not turn the root into a fixed-size window.
     let unknown = crate::window_frame::read(&target, &before, dpi + 1);

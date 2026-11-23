@@ -226,6 +226,19 @@ impl Controller {
         Ok(self.sample(authority, window, false)?.dpi)
     }
 
+    /// Bind the physical work area and DPI to the same authorized connector.
+    pub(crate) fn observe_viewport(
+        &self,
+        authority: &Authority,
+        window: &TrackedWindow,
+    ) -> Result<(u32, crate::native::WorkArea)> {
+        let path = self.assigned_path(authority, Some(window), false)?;
+        Ok((
+            path.scale().dpi,
+            crate::native::WorkArea::for_display(&path.snapshot)?,
+        ))
+    }
+
     /// Submit one display-scale hint. No synchronous application/DPI guarantee.
     pub(crate) fn request_dpi(&mut self, authority: &Authority, dpi: u32) -> Result<()> {
         let current = self.sample(authority, None, false)?;
@@ -298,9 +311,18 @@ impl Controller {
         window: Option<&TrackedWindow>,
         cleanup: bool,
     ) -> Result<Scale> {
+        Ok(self.assigned_path(authority, window, cleanup)?.scale())
+    }
+
+    fn assigned_path(
+        &self,
+        authority: &Authority,
+        window: Option<&TrackedWindow>,
+        cleanup: bool,
+    ) -> Result<Path> {
         let path = self.route.path(authority, window, cleanup)?;
         same_monitor(&self.monitor, &path.identity)?;
-        Ok(path.scale())
+        Ok(path)
     }
 
     fn write_scale(&self, authority: &Authority, percent: u32, cleanup: bool) -> Result<()> {

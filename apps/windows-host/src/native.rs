@@ -11,6 +11,11 @@ use windows::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+mod placement;
+pub(crate) use placement::{
+    ResizeNotApplied, ResizePlan, WorkArea, apply_resize_plan, fit_outer_rect,
+};
+
 pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
 pub(crate) struct Apartment;

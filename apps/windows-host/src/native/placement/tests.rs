@@ -1,0 +1,295 @@
+use super::*;
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[test]
+fn in_bounds_anchor_is_preserved_and_translation_is_minimal() {
+    let work = rect(20, 40, 1020, 740);
+    assert_eq!(
+        fit_outer_rect([100, 120], [300, 200], work).unwrap(),
+        rect(100, 120, 400, 320)
+    );
+    assert_eq!(
+        fit_outer_rect([950, 690], [300, 200], work).unwrap(),
+        rect(720, 540, 1020, 740)
+    );
+    assert_eq!(
+        fit_outer_rect([-100, 0], [300, 200], work).unwrap(),
+        rect(20, 40, 320, 240)
+    );
+}
+
+#[test]
+fn oversized_outer_extent_uses_work_area_not_full_monitor() {
+    let work = rect(40, 30, 1920, 1040);
+    assert_eq!(fit_outer_rect([0, 0], [2000, 1200], work).unwrap(), work);
+    assert_eq!(
+        fit_outer_rect([100, 100], [500, 1200], work).unwrap(),
+        rect(100, 30, 600, 1040)
+    );
+}
+
+#[test]
+fn negative_monitor_and_out_of_i32_candidates_are_clamped_before_conversion() {
+    let work = rect(-1920, -1080, 0, -40);
+    assert_eq!(
+        fit_outer_rect([-2000, -1200], [640, 480], work).unwrap(),
+        rect(-1920, -1080, -1280, -600)
+    );
+    assert_eq!(
+        fit_outer_rect([i64::MAX, i64::MIN], [640, 480], work).unwrap(),
+        rect(-640, -1080, 0, -600)
+    );
+    let wide = rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+    assert_eq!(
+        fit_outer_rect([i64::MAX; 2], [i32::MAX; 2], wide).unwrap(),
+        rect(0, 0, i32::MAX, i32::MAX)
+    );
+}
+
+#[test]
+fn empty_work_areas_and_nonpositive_extents_are_rejected() {
+    for work in [rect(1, 0, 1, 20), rect(0, 2, 10, 1)] {
+        assert!(fit_outer_rect([0, 0], [10, 10], work).is_err());
+    }
+    for extent in [[0, 20], [20, -1]] {
+        assert!(fit_outer_rect([0, 0], extent, rect(0, 0, 100, 100)).is_err());
+    }
+}
+
+#[test]
+fn plans_are_sendable_without_promoting_native_handles_to_authority() {
+    fn send<T: Send>() {}
+    send::<ResizePlan>();
+}
+
+mod native {
+    use super::*;
+    use crate::{native::PhysicalPixels, runtime::native_test_desktop};
+    use anyremote_windows_control::WindowTracker;
+    use std::cell::Cell;
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            UI::WindowsAndMessaging::*,
+        },
+        core::w,
+    };
+
+    thread_local! {
+        static MAX_WIDTH: Cell<i32> = const { Cell::new(i32::MAX) };
+        static WRITES: Cell<usize> = const { Cell::new(0) };
+    }
+    unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGING {
+            // SAFETY: User32 provides a writable WINDOWPOS for this callback.
+            let position = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+            WRITES.with(|value| value.set(value.get() + 1));
+            if !position.flags.contains(SWP_NOSIZE) {
+                position.cx = position.cx.min(MAX_WIDTH.with(Cell::get));
+            }
+        }
+        // SAFETY: forward this own fixture's original callback arguments.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    struct Fixture {
+        target: TrackedWindow,
+        marker: TrackedWindow,
+        tracker: WindowTracker,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let class = w!("AnyRemoteNativeWorkAreaFixture");
+            let wc = WNDCLASSW {
+                lpszClassName: class,
+                lpfnWndProc: Some(procedure),
+                ..Default::default()
+            };
+            // SAFETY: both hidden windows belong only to this private non-input desktop/thread.
+            let (hwnd, marker) = unsafe {
+                assert_ne!(RegisterClassW(&wc), 0);
+                (
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE,
+                        class,
+                        None,
+                        WS_OVERLAPPEDWINDOW,
+                        30,
+                        30,
+                        300,
+                        200,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE,
+                        w!("STATIC"),
+                        None,
+                        WS_POPUP,
+                        0,
+                        0,
+                        20,
+                        20,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                )
+            };
+            let tracker = WindowTracker::new().unwrap();
+            let target = tracker.track(hwnd).unwrap();
+            let marker = tracker.track(marker).unwrap();
+            let this = Self {
+                target,
+                marker,
+                tracker,
+            };
+            this.seal();
+            this
+        }
+        fn seal(&self) {
+            native_test_desktop::location_marker(&self.tracker, &self.marker);
+        }
+        fn move_own(&self, left: i32, top: i32) {
+            // SAFETY: only the fixture HWND on the private desktop is moved without activation.
+            unsafe {
+                SetWindowPos(
+                    self.target.hwnd(),
+                    None,
+                    left,
+                    top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .unwrap()
+            };
+            self.seal();
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: these are this thread's own hidden HWNDs. No input-desktop resources.
+            unsafe {
+                DestroyWindow(self.target.hwnd()).unwrap();
+                DestroyWindow(self.marker.hwnd()).unwrap();
+                UnregisterClassW(w!("AnyRemoteNativeWorkAreaFixture"), None).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn same_size_offscreen_plan_moves_once_and_reports_real_app_constraints() {
+        if native_test_desktop::isolated(concat!(
+            module_path!(),
+            "::same_size_offscreen_plan_moves_once_and_reports_real_app_constraints"
+        )) {
+            return;
+        }
+        native_test_desktop::run(|| {
+            let _dpi = PhysicalPixels::new().unwrap();
+            let fixture = Fixture::new();
+            let area = WorkArea::for_window(&fixture.target).unwrap();
+            let initial = fixture.target.snapshot().unwrap();
+            // Keep most of the root on its original monitor even on a host
+            // whose neighboring monitors touch these edges. Only 20px spill
+            // outside rcWork; moving its whole body next door tests a different gate.
+            fixture.move_own(
+                area.work.right - i32::try_from(initial.window.width()).unwrap() + 20,
+                area.work.bottom - i32::try_from(initial.window.height()).unwrap() + 20,
+            );
+            assert_eq!(WorkArea::for_window(&fixture.target).unwrap(), area);
+            let before = fixture.target.snapshot().unwrap();
+            let size = [before.client.width(), before.client.height()];
+            let plan = ResizePlan::new(&before, size, area).unwrap();
+            assert!(!plan.is_noop());
+            assert_eq!(plan.client, size);
+            WRITES.with(|value| value.set(0));
+            apply_resize_plan(&fixture.target, &plan).unwrap();
+            assert_eq!(WRITES.with(Cell::get), 1);
+            fixture.seal();
+            let actual = fixture.target.snapshot().unwrap();
+            assert_eq!(actual.window, plan.outer);
+            assert_eq!([actual.client.width(), actual.client.height()], size);
+            assert!(!actual.visible && !actual.foreground);
+
+            let noop = ResizePlan::new(&actual, size, area).unwrap();
+            assert!(noop.is_noop());
+            // Reuse this HWND's already accepted extent rather than assuming
+            // a 200px caption can satisfy the OS minimum at every host DPI.
+            let limit = actual.window.width();
+            MAX_WIDTH.with(|value| value.set(i32::try_from(limit).unwrap()));
+            let constrained =
+                ResizePlan::new(&actual, [size[0] + 300, size[1] + 100], area).unwrap();
+            assert!(constrained.outer.width() > limit);
+            WRITES.with(|value| value.set(0));
+            apply_resize_plan(&fixture.target, &constrained).unwrap();
+            assert_eq!(WRITES.with(Cell::get), 1);
+            fixture.seal();
+            let actual = fixture.target.snapshot().unwrap();
+            assert_eq!(actual.window.width(), limit);
+            assert_ne!(actual.window, constrained.outer);
+            MAX_WIDTH.with(|value| value.set(i32::MAX));
+        });
+    }
+
+    #[test]
+    fn stale_baseline_or_work_area_is_rejected_before_any_write() {
+        if native_test_desktop::isolated(concat!(
+            module_path!(),
+            "::stale_baseline_or_work_area_is_rejected_before_any_write"
+        )) {
+            return;
+        }
+        native_test_desktop::run(|| {
+            let _dpi = PhysicalPixels::new().unwrap();
+            let fixture = Fixture::new();
+            let area = WorkArea::for_window(&fixture.target).unwrap();
+            let before = fixture.target.snapshot().unwrap();
+            let plan = ResizePlan::new(&before, [400, 300], area).unwrap();
+            fixture.move_own(before.window.left + 10, before.window.top + 10);
+            WRITES.with(|value| value.set(0));
+            let rejected = apply_resize_plan(&fixture.target, &plan).unwrap_err();
+            let rejected = rejected.downcast_ref::<ResizeNotApplied>().unwrap();
+            assert!(matches!(
+                rejected
+                    .0
+                    .downcast_ref::<anyremote_windows_control::Error>(),
+                Some(anyremote_windows_control::Error::StateChanged)
+            ));
+            assert_eq!(WRITES.with(Cell::get), 0);
+
+            let before = fixture.target.snapshot().unwrap();
+            let mut plan = ResizePlan::new(&before, [400, 300], area).unwrap();
+            plan.area.work.left += 1;
+            assert!(
+                apply_resize_plan(&fixture.target, &plan)
+                    .unwrap_err()
+                    .is::<ResizeNotApplied>()
+            );
+            assert_eq!(WRITES.with(Cell::get), 0);
+            let mut other = before.clone();
+            other.input_revision += 1;
+            assert!(!plan.matches_before(&other));
+            other = before.clone();
+            other.maximized = true;
+            assert!(ResizePlan::new(&other, [400, 300], area).is_err());
+            other = before;
+            other.client.left = other.window.left - 1;
+            assert!(ResizePlan::new(&other, [400, 300], area).is_err());
+        });
+    }
+}

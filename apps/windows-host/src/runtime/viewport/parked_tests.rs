@@ -34,6 +34,7 @@ impl Drop for Permission {
 
 enum UiCommand {
     Resize(usize, TrackedWindow, [u32; 2], channel::SyncSender<()>),
+    Move(usize, [i32; 2], channel::SyncSender<()>),
     Pump(channel::SyncSender<()>),
     Close(usize, channel::SyncSender<()>),
     Mode(usize, SHOW_WINDOW_CMD, channel::SyncSender<()>),
@@ -83,6 +84,22 @@ impl Ui {
             // restoration cannot execute until the test explicitly pumps it.
             while let Ok(command) = received.recv() {
                 match command {
+                    UiCommand::Move(index, [x, y], done) => {
+                        // SAFETY: only this thread's own private fixture is moved.
+                        unsafe {
+                            SetWindowPos(
+                                windows[index],
+                                None,
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            )
+                            .unwrap();
+                        }
+                        done.send(()).unwrap();
+                    }
                     UiCommand::Resize(index, target, size, done) => {
                         assert_eq!(target.hwnd(), windows[index]);
                         native::set_client_extent(&target, size).unwrap();
@@ -213,6 +230,8 @@ fn resized(source: &mut Source, ui: &Ui, index: usize, size: [u32; 2]) {
 
 #[path = "mode_tests.rs"]
 mod mode_tests;
+#[path = "work_area_tests.rs"]
+mod work_area_tests;
 
 fn runtime() -> Runtime {
     let (mut runtime, peer, _events, _) = broker_runtime(false, false);
@@ -464,7 +483,7 @@ fn relocation_worker_moves_and_restores_only_its_original_observed_window() {
     destination.bottom += dy;
 
     let mut place = |from: &WindowSnapshot, to| {
-        worker.place(&target, from, to).unwrap();
+        worker.place(&target, from, to, None).unwrap();
         let deadline = Instant::now() + BUDGET;
         loop {
             ui.pump();

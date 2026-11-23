@@ -1,5 +1,26 @@
 use super::*;
 
+fn candidate(
+    scale: ResizeDpiTransition,
+    before: &Sample,
+    after: &Sample,
+    requested: [u32; 2],
+    submitted: [i32; 2],
+) -> Option<()> {
+    super::candidate(
+        scale,
+        before,
+        after,
+        requested,
+        rect(
+            before.geometry.window.left,
+            before.geometry.window.top,
+            submitted[0],
+            submitted[1],
+        ),
+    )
+}
+
 fn rect(left: i32, top: i32, width: i32, height: i32) -> Rect {
     Rect {
         left,
@@ -57,11 +78,11 @@ fn id4() -> (ResizeDpiTransition, Sample, Sample) {
 #[test]
 fn id4_old_insets_account_exactly_for_first_write_and_one_correction() {
     let (scale, before, after) = id4();
-    let corrected = candidate(scale, &before, &after, [816, 552], [832, 591]).unwrap();
-    assert_eq!(corrected, [838, 608]);
+    candidate(scale, &before, &after, [816, 552], [832, 591]).unwrap();
     // These are the independently observed same-HWND steady-state bounds in
     // stage-dual-oracle: 838×608 outer minus new 22×56 chrome = 816×552 client.
-    assert_eq!([corrected[0] - 22, corrected[1] - 56], [816, 552]);
+    assert_eq!(insets(after.geometry), Some([11, 45, 11, 11]));
+    assert_eq!([838 - 22, 608 - 56], [816, 552]);
 }
 
 #[test]

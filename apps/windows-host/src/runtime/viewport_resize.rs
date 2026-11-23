@@ -36,6 +36,19 @@ pub(super) enum Completion {
     /// matching an APP-clamped result during restoration. Missing readback does
     /// not undo write success. The actor still observes layout and a new frame.
     Finished(Result<Option<PlacementGeometry>>),
+    /// Resize may have completed its first write before a correction failed.
+    /// Preserve the last successful submission for conservative cleanup.
+    Resized {
+        result: Result<()>,
+        applied: Option<ResizeReceipt>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResizeReceipt {
+    pub submitted: anyremote_windows_control::Rect,
+    pub client: [u32; 2],
+    pub measured: Option<PlacementGeometry>,
 }
 
 struct Control {
@@ -126,18 +139,15 @@ impl Worker {
     pub(super) fn submit(
         &mut self,
         target: &TrackedWindow,
-        size: [u32; 2],
+        plan: native::ResizePlan,
         transition: Option<ResizeDpiTransition>,
         deadline: Instant,
     ) -> Result<()> {
-        ensure!(
-            size.iter().all(|n| (64..=8192).contains(n)),
-            "client size must be 64..=8192 physical pixels"
-        );
-        self.submit_native(target, move |target, control| {
-            correction::resize(target, size, transition, || {
+        self.submit_completion(target, move |target, control| {
+            let (result, applied) = correction::resize(target, plan, transition, deadline, || {
                 control.claim_correction(deadline)
-            })
+            });
+            Completion::Resized { result, applied }
         })
     }
 
@@ -148,6 +158,7 @@ impl Worker {
         target: &TrackedWindow,
         before: &anyremote_windows_control::WindowSnapshot,
         rect: anyremote_windows_control::Rect,
+        destination: Option<native::WorkArea>,
     ) -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let size = [i32::try_from(rect.width())?, i32::try_from(rect.height())?];
@@ -173,6 +184,9 @@ impl Worker {
             }
             write_and_measure(
                 || {
+                    if let Some(area) = destination {
+                        area.validate()?;
+                    }
                     // SAFETY: same pinned root in physical pixels, with its observed
                     // placement still current. Do not activate or reorder any window.
                     unsafe {
@@ -200,19 +214,29 @@ impl Worker {
         + Send
         + 'static,
     ) -> Result<()> {
+        self.submit_completion(target, move |target, control| {
+            Completion::Finished(write(target, control))
+        })
+    }
+
+    fn submit_completion(
+        &mut self,
+        target: &TrackedWindow,
+        execute: impl FnOnce(&TrackedWindow, &Control) -> Completion + Send + 'static,
+    ) -> Result<()> {
         let target = target.clone();
         let thread_id = self.thread_id;
         self.start(
             &IN_FLIGHT,
             move |control| {
-                run(
+                run_completed(
                     control,
                     || {
                         let pixels = native::PhysicalPixels::new()?;
                         target.validate()?;
                         Ok(pixels)
                     },
-                    |_pixels| write(&target, control),
+                    |_pixels| execute(&target, control),
                 )
             },
             move || native::wake_thread(thread_id, super::WAKE),
@@ -297,10 +321,21 @@ impl Drop for Worker {
     }
 }
 
+#[cfg(test)]
 fn run<T>(
     control: &Control,
     prepare: impl FnOnce() -> Result<T>,
     execute: impl FnOnce(T) -> Result<Option<PlacementGeometry>>,
+) -> Completion {
+    run_completed(control, prepare, |prepared| {
+        Completion::Finished(execute(prepared))
+    })
+}
+
+fn run_completed<T>(
+    control: &Control,
+    prepare: impl FnOnce() -> Result<T>,
+    execute: impl FnOnce(T) -> Completion,
 ) -> Completion {
     if control.phase.load(Ordering::Acquire) == CANCELLED {
         return Completion::Cancelled;
@@ -314,7 +349,7 @@ fn run<T>(
     if !control.claim() {
         return Completion::Cancelled;
     }
-    Completion::Finished(execute(prepared))
+    execute(prepared)
 }
 
 fn write_and_measure(
@@ -784,7 +819,12 @@ mod tests {
             worker
                 .submit(
                     &target,
-                    [360, 240],
+                    native::ResizePlan::new(
+                        &target.snapshot().unwrap(),
+                        [360, 240],
+                        native::WorkArea::for_window(&target).unwrap(),
+                    )
+                    .unwrap(),
                     None,
                     Instant::now() + Duration::from_secs(5),
                 )
@@ -830,7 +870,7 @@ mod tests {
             }
             assert!(worker.completed());
             match worker.try_complete() {
-                Some(Completion::Finished(result)) => {
+                Some(Completion::Resized { result, .. }) => {
                     result.unwrap();
                 }
                 _ => panic!("an entered native resize must return its actual completion"),
@@ -864,7 +904,12 @@ mod tests {
             worker
                 .submit(
                     &target,
-                    requested,
+                    native::ResizePlan::new(
+                        &before,
+                        requested,
+                        native::WorkArea::for_window(&target).unwrap(),
+                    )
+                    .unwrap(),
                     None,
                     Instant::now() + Duration::from_secs(5),
                 )
@@ -874,14 +919,24 @@ mod tests {
             let measured = loop {
                 if let Some(completion) = worker.try_complete() {
                     break match completion {
-                        Completion::Finished(Ok(Some(measured))) => measured,
-                        Completion::Finished(Ok(None)) => {
+                        Completion::Resized {
+                            result: Ok(()),
+                            applied:
+                                Some(ResizeReceipt {
+                                    measured: Some(measured),
+                                    ..
+                                }),
+                        } => measured,
+                        Completion::Resized { result: Ok(()), .. } => {
                             panic!("native clamp completed without a confirmed geometry readback")
                         }
-                        Completion::Finished(Err(error)) => {
+                        Completion::Resized {
+                            result: Err(error), ..
+                        } => {
                             panic!("native clamp failed: {error:#}")
                         }
                         Completion::Cancelled => panic!("native clamp was not cancelled"),
+                        Completion::Finished(_) => panic!("native resize returned a place receipt"),
                     };
                 }
                 assert!(Instant::now() < deadline, "native clamp did not complete");

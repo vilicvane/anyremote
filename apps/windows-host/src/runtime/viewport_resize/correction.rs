@@ -2,7 +2,7 @@
 //! This is not a convergence loop: a constrained outer rectangle, unknown
 //! readback, external placement change or cancellation never grants another write.
 
-use super::{PlacementGeometry, ResizeDpiTransition, native};
+use super::{PlacementGeometry, ResizeDpiTransition, ResizeReceipt, native};
 use anyhow::Result;
 use anyremote_windows_control::{Rect, TrackedWindow, WindowSnapshot};
 use windows::Win32::{
@@ -70,6 +70,7 @@ impl Sample {
         })
     }
 
+    #[cfg(test)]
     fn capture(target: &TrackedWindow) -> Result<Self> {
         Self::read(target, &target.snapshot()?)
     }
@@ -96,8 +97,8 @@ fn candidate(
     before: &Sample,
     after: &Sample,
     requested: [u32; 2],
-    submitted: [i32; 2],
-) -> Option<[i32; 2]> {
+    submitted: Rect,
+) -> Option<()> {
     let old_insets = insets(scale.before)?;
     let new_insets = insets(after.geometry)?;
     let anchor = |g: PlacementGeometry| [g.window.left, g.window.top];
@@ -108,7 +109,7 @@ fn candidate(
         || before.monitor_dpi != scale.dpi || after.monitor_dpi != scale.dpi
         || before.device != scale.device || after.device != scale.device
         || anchor(scale.before) != anchor(before.geometry)
-        || anchor(before.geometry) != anchor(after.geometry)
+        || anchor(after.geometry) != [submitted.left, submitted.top]
         || before.minimized || after.minimized || before.maximized || after.maximized
         || before.visible != after.visible || before.enabled != after.enabled
         || before.style != after.style || before.extended_style != after.extended_style
@@ -117,62 +118,73 @@ fn candidate(
         || insets(before.geometry)? != old_insets || old_insets == new_insets
         // This is the critical clamp distinction: Windows/APP must have adopted
         // exactly the outer rectangle we submitted, not merely returned success.
-        || extent(after.geometry.window).map(i64::from) != submitted.map(i64::from)
+        || after.geometry.window != submitted
         || extent(after.geometry.client) == requested
     {
         return None;
     }
-    // The observed inset change exactly accounts for the discrepancy because
-    // the first outer extent is known. Never predict standard Windows chrome.
-    let width = i32::try_from(
-        i64::from(requested[0]) + i64::from(new_insets[0]) + i64::from(new_insets[2]),
-    )
-    .ok()?;
-    let height = i32::try_from(
-        i64::from(requested[1]) + i64::from(new_insets[1]) + i64::from(new_insets[3]),
-    )
-    .ok()?;
-    (width > 0 && height > 0).then_some([width, height])
+    // The first submitted rectangle proves that new insets explain the entire
+    // discrepancy. The one real second plan computes dimensions and fit using
+    // those freshly observed insets and the original client request.
+    Some(())
 }
 
 pub(super) fn resize(
     target: &TrackedWindow,
-    size: [u32; 2],
+    plan: native::ResizePlan,
     scale: Option<ResizeDpiTransition>,
+    deadline: std::time::Instant,
     claim_correction: impl FnOnce() -> bool,
-) -> Result<Option<PlacementGeometry>> {
-    let snapshot = target.snapshot()?;
-    let submitted = native::client_outer_extent(&snapshot, size)?;
+) -> (Result<()>, Option<ResizeReceipt>) {
+    let snapshot = match target.snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return (Err(native::ResizeNotApplied(error.into()).into()), None),
+    };
     let before = scale.and_then(|scale| {
         Sample::read(target, &snapshot)
             .ok()
             .map(|sample| (scale, sample))
     });
-    native::set_outer_extent(target, submitted)?;
+    if std::time::Instant::now() >= deadline {
+        return (
+            Err(native::ResizeNotApplied(anyhow::anyhow!(
+                "viewport resize deadline elapsed before native entry"
+            ))
+            .into()),
+            None,
+        );
+    }
+    if let Err(error) = native::apply_resize_plan(target, &plan) {
+        return (Err(error), None);
+    }
     let measured = super::postwrite_snapshot(target).ok();
-    let Some(snapshot) = measured else {
-        return Ok(None);
+    let first = ResizeReceipt {
+        submitted: plan.outer,
+        client: plan.client,
+        measured: measured.as_ref().map(|snapshot| PlacementGeometry {
+            window: snapshot.window,
+            client: snapshot.client,
+            dpi: snapshot.dpi,
+        }),
     };
-    let first = PlacementGeometry {
-        window: snapshot.window,
-        client: snapshot.client,
-        dpi: snapshot.dpi,
+    let Some(snapshot) = measured else {
+        return (Ok(()), Some(first));
     };
     let Some((scale, before)) = before else {
-        return Ok(Some(first));
+        return (Ok(()), Some(first));
     };
     let Ok(after) = Sample::read(target, &snapshot) else {
-        return Ok(Some(first));
+        return (Ok(()), Some(first));
     };
-    correct(
-        target,
-        scale,
-        &before,
-        &after,
-        size,
-        submitted,
-        claim_correction,
-    )
+    match correct(target, scale, &before, &after, plan, claim_correction) {
+        Ok(applied) => (Ok(()), Some(applied)),
+        Err(error) => (
+            Err(anyhow::anyhow!(
+                "viewport correction failed after initial write: {error:#}"
+            )),
+            Some(first),
+        ),
+    }
 }
 
 /// Consume the first write's observations. Separating this step lets native
@@ -183,24 +195,34 @@ fn correct(
     scale: ResizeDpiTransition,
     before: &Sample,
     after: &Sample,
-    size: [u32; 2],
-    submitted: [i32; 2],
+    plan: native::ResizePlan,
     claim_correction: impl FnOnce() -> bool,
-) -> Result<Option<PlacementGeometry>> {
-    let first = after.geometry;
-    let Some(corrected) = candidate(scale, before, after, size, submitted) else {
-        return Ok(Some(first));
+) -> Result<ResizeReceipt> {
+    let first = ResizeReceipt {
+        submitted: plan.outer,
+        client: plan.client,
+        measured: Some(after.geometry),
+    };
+    let Some(()) = candidate(scale, before, after, plan.client, plan.outer) else {
+        return Ok(first);
     };
     // A fresh full sample fences external movement, style/menu changes, and
     // observed A→B→A changes. Failed/changed samples preserve the FIRST receipt;
     // they must not accidentally adopt an external layout as our completion.
-    if Sample::capture(target).ok().as_ref() != Some(after) || !claim_correction() {
-        return Ok(Some(first));
+    let Ok(snapshot) = target.snapshot() else {
+        return Ok(first);
+    };
+    if Sample::read(target, &snapshot).ok().as_ref() != Some(after) {
+        return Ok(first);
+    }
+    let corrected = native::ResizePlan::new(&snapshot, plan.requested, plan.area)?;
+    if corrected.is_noop() || !claim_correction() {
+        return Ok(first);
     }
     // At most one additional synchronous native call. A cancellation after the
     // claim retains the worker until this call really returns. If the APP clamps
     // this call, its real final extent wins; there is no third attempt.
-    if let Err(error) = native::set_outer_extent(target, corrected) {
+    if let Err(error) = native::apply_resize_plan(target, &corrected) {
         // Do not return a transient StateChanged that could replay the original
         // write after it has already succeeded.
         anyhow::bail!("viewport DPI correction failed after initial resize: {error:#}");
@@ -209,11 +231,17 @@ fn correct(
         "{}",
         serde_json::json!({
             "event":"viewport_inset_correction", "window_id":target.id().value(),
-            "requested_client":size, "first_outer":submitted, "corrected_outer":corrected,
+            "requested_client":plan.requested,
+            "first_outer":[plan.outer.left,plan.outer.top,plan.outer.right,plan.outer.bottom],
+            "corrected_outer":[corrected.outer.left,corrected.outer.top,corrected.outer.right,corrected.outer.bottom],
             "dpi":scale.dpi,
         })
     );
-    Ok(super::measure(target).ok())
+    Ok(ResizeReceipt {
+        submitted: corrected.outer,
+        client: corrected.client,
+        measured: super::measure(target).ok(),
+    })
 }
 
 #[cfg(test)]

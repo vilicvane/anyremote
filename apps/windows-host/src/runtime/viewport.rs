@@ -132,7 +132,9 @@ fn viewport_resize_size(
     if snapshot.maximized || frame.map_or(initial_fixed, |frame| !frame.can_resize) {
         return None;
     }
-    (requested != [snapshot.client.width(), snapshot.client.height()]).then_some(requested)
+    // A same-size normal window can still need a minimal fit translation.
+    // Only the native plan can prove that the whole operation is a no-op.
+    Some(requested)
 }
 
 /// Only called after the frame and source have both reached the selected DPI.
@@ -297,6 +299,25 @@ impl Runtime {
                 return Err(error);
             }
             Some(viewport_resize::Completion::Finished(Ok(_))) => {}
+            Some(viewport_resize::Completion::Resized {
+                result: Err(error), ..
+            }) => {
+                if error.is::<native::ResizeNotApplied>() {
+                    self.viewport.request.as_mut().expect("live request").stage =
+                        Stage::Display(target_dpi);
+                    return Err(error.downcast::<native::ResizeNotApplied>().unwrap().0);
+                }
+                return Err(error);
+            }
+            Some(viewport_resize::Completion::Resized {
+                result: Ok(()),
+                applied,
+            }) => {
+                ensure!(
+                    applied.is_some(),
+                    "resize succeeded without a submission receipt"
+                );
+            }
         }
         self.viewport.request.as_mut().expect("live request").stage =
             Stage::Settle(target_dpi, dpi);
@@ -369,9 +390,12 @@ impl Runtime {
             .source
             .as_mut()
             .context("viewport source retired")?;
-        let monitor_dpi = match &mut source.display {
-            Some(display) => display.observe(&self.authority, Some(&source.target))?,
-            None => native::monitor_dpi(&source.target)?,
+        let (monitor_dpi, area) = match &mut source.display {
+            Some(display) => display.observe_viewport(&self.authority, &source.target)?,
+            None => (
+                native::monitor_dpi(&source.target)?,
+                native::WorkArea::for_window(&source.target)?,
+            ),
         };
         self.viewport
             .request
@@ -398,19 +422,22 @@ impl Runtime {
             size,
             request.initial_fixed,
         ) {
-            let transition = source.placement.resize_dpi_transition();
-            source.placement.prepare_resize(size)?;
-            if let Err(error) =
-                source
-                    .resize
-                    .submit(&source.target, size, transition, request.deadline)
-            {
-                source.placement.cancel_resize();
-                return Err(error);
+            let plan = native::ResizePlan::new(&snapshot, size, area)?;
+            if !plan.is_noop() {
+                let transition = source.placement.resize_dpi_transition();
+                source.placement.prepare_resize_plan(&plan)?;
+                if let Err(error) =
+                    source
+                        .resize
+                        .submit(&source.target, plan, transition, request.deadline)
+                {
+                    source.placement.cancel_resize();
+                    return Err(error);
+                }
+                self.viewport.request.as_mut().expect("live request").stage =
+                    Stage::Resizing(target_dpi, monitor_dpi);
+                return Ok(());
             }
-            self.viewport.request.as_mut().expect("live request").stage =
-                Stage::Resizing(target_dpi, monitor_dpi);
-            return Ok(());
         }
         // Advance before the first post-write read. A transient snapshot
         // invalidation can only repeat observation, never the native write.
@@ -643,6 +670,15 @@ impl Source {
                 self.placement.cancel_resize()
             }
             Completion::Finished(Err(_)) => self.placement.resize_failed(),
+            Completion::Resized {
+                applied: Some(applied),
+                ..
+            } => self.placement.resize_plan_completed(*applied),
+            Completion::Resized {
+                result: Err(error),
+                applied: None,
+            } if error.is::<native::ResizeNotApplied>() => self.placement.cancel_resize(),
+            Completion::Resized { applied: None, .. } => self.placement.resize_failed(),
         }
         Some(completion)
     }

@@ -63,6 +63,8 @@ struct Display {
 struct Observation {
     geometry: PlacementGeometry,
     display: Display,
+    bounds: Rect,
+    work: Rect,
     visible: bool,
     enabled: bool,
     minimized: bool,
@@ -84,7 +86,11 @@ impl Observation {
     }
 
     fn placement_matches(self, other: Self) -> bool {
-        self.geometry == other.geometry && self.display == other.display && self.same_state(other)
+        self.geometry == other.geometry
+            && self.display == other.display
+            && self.bounds == other.bounds
+            && self.work == other.work
+            && self.same_state(other)
     }
 
     fn ownership_matches(self, other: Self) -> bool {
@@ -126,21 +132,35 @@ struct PendingResize {
     size: [u32; 2],
     completion: ResizeCompletion,
     measured: Option<PlacementGeometry>,
+    submitted: Option<Rect>,
+    work_area: Option<[Rect; 2]>,
 }
 
 impl PendingResize {
-    fn matches(self, current: Observation) -> bool {
+    fn state_matches(self, current: Observation) -> bool {
+        let anchor = self.submitted.unwrap_or(self.before.geometry.window);
         current.normal()
-            && current.same_anchor(self.before)
+            && [current.geometry.window.left, current.geometry.window.top]
+                == [anchor.left, anchor.top]
             && current.same_state(self.before)
             && current.display == self.before.display
             && current.geometry.dpi == self.before.geometry.dpi
+            && self
+                .work_area
+                .is_none_or(|area| area == [current.bounds, current.work])
+    }
+
+    fn matches(self, current: Observation) -> bool {
+        self.state_matches(current)
             && self.measured.map_or_else(
                 || {
                     [
                         current.geometry.client.width(),
                         current.geometry.client.height(),
                     ] == self.size
+                        && self
+                            .submitted
+                            .is_none_or(|outer| current.geometry.window == outer)
                 },
                 |measured| measured == current.geometry,
             )
@@ -162,13 +182,18 @@ impl PendingScale {
             && current.display.dpi == self.dpi
     }
 
-    fn can_recover_previous(self, current: Observation, original: Observation) -> bool {
+    fn can_recover_previous(
+        self,
+        current: Observation,
+        original: Observation,
+        translated: bool,
+    ) -> bool {
         // An unconfirmed hint owns no new geometry. It may only defer the
         // decision until the original display returns, preserving the last
         // already-managed placement on that display as an exact readback gate.
         self.before.display == original.display
             && self.before.geometry.dpi == original.geometry.dpi
-            && self.before.same_anchor(original)
+            && (self.before.same_anchor(original) || translated)
             && self.before.same_state(original)
             && current.normal()
             && !current.maximized
@@ -199,6 +224,7 @@ struct PlacementModel {
     original: Observation,
     managed: Observation,
     preserve_external: bool,
+    translated: bool,
     phase: Phase,
     resize: Option<PendingResize>,
     scale: Option<PendingScale>,
@@ -224,6 +250,7 @@ impl PlacementModel {
             original,
             managed: original,
             preserve_external: false,
+            translated: false,
             phase: Phase::Managed,
             resize: None,
             scale: None,
@@ -243,6 +270,7 @@ impl PlacementModel {
             if current.display == self.original.display && !self.preserve_external {
                 // A new viewport operation cannot undo an intervening user move.
                 self.original = current;
+                self.translated = false;
             } else {
                 // The display is already adapted. There is no sound original-
                 // display interpretation of an externally chosen new placement.
@@ -309,6 +337,8 @@ impl PlacementModel {
             size,
             completion: ResizeCompletion::Pending,
             measured: None,
+            submitted: None,
+            work_area: None,
         });
         Ok(())
     }
@@ -337,19 +367,20 @@ impl PlacementModel {
             // An APP may clamp its size, but native completion never authorizes
             // adopting a concurrent move, display change or window state change.
             ensure!(
-                current.normal()
-                    && current.same_anchor(resize.before)
-                    && current.same_state(resize.before)
-                    && current.display == resize.before.display
-                    && current.geometry.dpi == resize.before.geometry.dpi,
+                resize.state_matches(current),
                 "source placement changed during resize"
             );
             ensure!(
-                resize
-                    .measured
-                    .is_none_or(|measured| measured == current.geometry),
+                if resize.submitted.is_some() && !current.same_anchor(resize.before) {
+                    resize.matches(current)
+                } else {
+                    resize
+                        .measured
+                        .is_none_or(|measured| measured == current.geometry)
+                },
                 "source placement changed after measured resize"
             );
+            self.translated |= resize.submitted.is_some() && !current.same_anchor(resize.before);
         }
         if let Some(scale) = self.scale {
             ensure!(
@@ -397,6 +428,8 @@ impl PlacementModel {
                             // snapshot may have failed with StateChanged. A
                             // later exact native read retains the old baseline.
                             self.managed = current;
+                            self.translated |=
+                                resize.submitted.is_some() && !current.same_anchor(resize.before);
                         }
                         ResizeCompletion::Succeeded | ResizeCompletion::Failed => {
                             // A returned failure is no future write. Unchanged
@@ -417,7 +450,7 @@ impl PlacementModel {
                         self.managed = current;
                     } else if !self.preserve_external
                         && scale.before.ownership_matches(self.managed)
-                        && scale.can_recover_previous(current, self.original)
+                        && scale.can_recover_previous(current, self.original, self.translated)
                     {
                         self.phase = Phase::ScaleRollback {
                             before: scale.before,
@@ -517,7 +550,7 @@ impl PlacementModel {
                 self.finish(RestoreStatus::PreservedExternal),
             ));
         }
-        let keep_anchor = dpi_transition;
+        let keep_anchor = dpi_transition && !self.translated;
         if keep_anchor
             && (current.geometry.window.left != self.original.geometry.window.left
                 || current.geometry.window.top != self.original.geometry.window.top)
@@ -667,8 +700,49 @@ impl PlacementLease {
 
     /// Observe before queuing the worker. Until a completion/cancellation is
     /// reported, cleanup cannot restore placement ahead of the pending write.
+    #[cfg(test)]
     pub(crate) fn prepare_resize(&mut self, size: [u32; 2]) -> Result<()> {
         self.model.prepare_resize(observe(&self.target)?, size)
+    }
+
+    /// Bind a planned move/size to this same retained root and work area before
+    /// queueing. The worker revalidates this immutable plan before native entry.
+    pub(super) fn prepare_resize_plan(&mut self, plan: &crate::native::ResizePlan) -> Result<()> {
+        let before = self.target.snapshot()?;
+        ensure!(plan.matches_before(&before), ControlError::StateChanged);
+        ensure!(
+            crate::native::WorkArea::for_window(&self.target)? == plan.area,
+            "viewport work area changed before preparation"
+        );
+        let current = observe(&self.target)?;
+        ensure!(
+            plan.matches_before(&self.target.snapshot()?),
+            ControlError::StateChanged
+        );
+        ensure!(
+            current.geometry.window == before.window
+                && current.geometry.client == before.client
+                && current.geometry.dpi == before.dpi
+                && current.display.device == plan.area.device
+                && current.bounds == plan.area.bounds
+                && current.work == plan.area.work,
+            "viewport placement sample changed before preparation"
+        );
+        self.model.prepare_resize(current, plan.requested)?;
+        let resize = self.model.resize.as_mut().expect("prepared resize");
+        resize.size = plan.client;
+        resize.submitted = Some(plan.outer);
+        resize.work_area = Some([plan.area.bounds, plan.area.work]);
+        Ok(())
+    }
+
+    pub(super) fn resize_plan_completed(&mut self, applied: super::viewport_resize::ResizeReceipt) {
+        if let Some(resize) = &mut self.model.resize {
+            resize.submitted = Some(applied.submitted);
+            resize.size = applied.client;
+            resize.completion = ResizeCompletion::Succeeded;
+            resize.measured = applied.measured;
+        }
     }
 
     /// Only after successful return from the synchronous native write; not on
@@ -875,10 +949,17 @@ fn observe(target: &TrackedWindow) -> Result<Observation> {
             device: info.szDevice,
             dpi: x,
         },
+        info.monitorInfo.rcMonitor.into(),
+        info.monitorInfo.rcWork.into(),
     ))
 }
 
-fn from_snapshot(value: &WindowSnapshot, display: Display) -> Observation {
+fn from_snapshot(
+    value: &WindowSnapshot,
+    display: Display,
+    bounds: Rect,
+    work: Rect,
+) -> Observation {
     Observation {
         geometry: PlacementGeometry {
             window: value.window,
@@ -886,6 +967,8 @@ fn from_snapshot(value: &WindowSnapshot, display: Display) -> Observation {
             dpi: value.dpi,
         },
         display,
+        bounds,
+        work,
         visible: value.visible,
         enabled: value.enabled,
         minimized: value.minimized,
@@ -920,6 +1003,18 @@ mod tests {
             display: Display {
                 device: [7; 32],
                 dpi: 96,
+            },
+            bounds: Rect {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            work: Rect {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1040,
             },
             visible: true,
             enabled: true,
@@ -1017,6 +1112,127 @@ mod tests {
         assert_eq!(model.original, original());
     }
 
+    fn translated_resize(
+        model: &mut PlacementModel,
+        before: Observation,
+        dx: i32,
+        dy: i32,
+        measured: bool,
+    ) -> Observation {
+        let mut applied = resized(before, 100);
+        for rect in [&mut applied.geometry.window, &mut applied.geometry.client] {
+            rect.left += dx;
+            rect.right += dx;
+            rect.top += dy;
+            rect.bottom += dy;
+        }
+        applied.position_revision += 1;
+        model.prepare_resize(before, client_size(applied)).unwrap();
+        let pending = model.resize.as_mut().unwrap();
+        pending.submitted = Some(applied.geometry.window);
+        pending.work_area = Some([before.bounds, before.work]);
+        model.resize_completed(
+            ResizeCompletion::Succeeded,
+            measured.then_some(applied.geometry),
+        );
+        applied
+    }
+
+    #[test]
+    fn planned_translation_keeps_original_through_repeat_resize_and_dpi_return() {
+        for measured in [false, true] {
+            let mut model = PlacementModel::new(original()).unwrap();
+            let first = translated_resize(&mut model, original(), -100, -20, measured);
+            model.record_applied(first).unwrap();
+            model.begin_update(first).unwrap();
+            let second = translated_resize(&mut model, first, -50, -10, measured);
+            model.record_applied(second).unwrap();
+            assert_eq!(model.original, original());
+            assert_normal_restore(&mut model, second);
+        }
+        // A verified DPI return may reshape the translated window. Its frozen
+        // translated anchor is still ours, so restore the original anchor too.
+        let mut model = PlacementModel::new(original()).unwrap();
+        model.record_applied(adapted()).unwrap();
+        let moved = translated_resize(&mut model, adapted(), -100, -20, true);
+        model.record_applied(moved).unwrap();
+        assert_eq!(model.freeze(moved), RestoreStatus::Ready);
+        let mut returned = moved;
+        returned.display.dpi = 96;
+        returned.geometry.dpi = 96;
+        returned.geometry.window.right -= 100;
+        returned.geometry.client.right -= 100;
+        assert_eq!(
+            model.decide(returned).unwrap(),
+            Decision::Write {
+                rectangle: original().geometry.window,
+                keep_anchor: false
+            }
+        );
+    }
+
+    #[test]
+    fn planned_translation_does_not_adopt_external_anchor_or_changed_work_area() {
+        for change in 0..6 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            let moved = translated_resize(&mut model, original(), -100, -20, true);
+            let mut external = moved;
+            match change {
+                0 => {
+                    external.geometry.window.left += 1;
+                    external.geometry.window.right += 1;
+                }
+                1 => external.geometry.client.right -= 1,
+                2 => external.work.bottom -= 1,
+                3 => external.bounds.right -= 1,
+                4 => external.display.device[0] += 1,
+                _ => external.maximized = true,
+            }
+            assert!(model.record_applied(external).is_err());
+            assert_eq!(model.freeze(external), RestoreStatus::PreservedExternal);
+        }
+        let mut model = PlacementModel::new(original()).unwrap();
+        let moved = translated_resize(&mut model, original(), -100, -20, true);
+        model.record_applied(moved).unwrap();
+        let mut external = moved;
+        external.geometry.window.left -= 20;
+        external.geometry.window.right -= 20;
+        external.geometry.client.left -= 20;
+        external.geometry.client.right -= 20;
+        external.position_revision += 1;
+        model.begin_update(external).unwrap();
+        assert_eq!(
+            model.original, external,
+            "new request preserves intervening external move"
+        );
+        assert!(!model.translated);
+    }
+
+    #[test]
+    fn translated_write_retains_pending_and_only_the_last_successful_receipt() {
+        let mut model = PlacementModel::new(original()).unwrap();
+        let moved = translated_resize(&mut model, original(), -100, -20, true);
+        model.resize.as_mut().unwrap().completion = ResizeCompletion::Pending;
+        assert_eq!(
+            model.freeze(moved),
+            RestoreStatus::Pending(PendingReason::NativeWrite)
+        );
+        // A later correction failure must retain this first successful receipt,
+        // never manufacture ownership for the second requested rectangle.
+        model.resize_completed(ResizeCompletion::Succeeded, Some(moved.geometry));
+        assert_normal_restore(&mut model, moved);
+        let mut model = PlacementModel::new(original()).unwrap();
+        let moved = translated_resize(&mut model, original(), -100, -20, false);
+        let mut unmeasured_clamp = moved;
+        unmeasured_clamp.geometry.window.right -= 1;
+        unmeasured_clamp.geometry.client.right -= 1;
+        assert!(model.record_applied(unmeasured_clamp).is_err());
+        assert_eq!(
+            model.freeze(unmeasured_clamp),
+            RestoreStatus::PreservedExternal
+        );
+    }
+
     #[test]
     fn queued_resize_never_adopts_an_external_matching_size_and_cancel_removes_intent() {
         let mut model = PlacementModel::new(original()).unwrap();
@@ -1100,6 +1316,36 @@ mod tests {
         model.record_applied(clamped).unwrap();
         assert!(model.resize.is_none() && model.scale.is_none());
         assert_normal_restore(&mut model, clamped);
+    }
+
+    #[test]
+    fn planned_same_anchor_unmeasured_clamp_keeps_active_semantics_but_not_freeze_guessing() {
+        let requested = resized(original(), 300);
+        let clamped = resized(original(), 100);
+        for record in [false, true] {
+            let mut model = PlacementModel::new(original()).unwrap();
+            model
+                .prepare_resize(original(), client_size(requested))
+                .unwrap();
+            let pending = model.resize.as_mut().unwrap();
+            pending.submitted = Some(requested.geometry.window);
+            pending.work_area = Some([original().bounds, original().work]);
+            model.resize_completed(ResizeCompletion::Succeeded, None);
+            if record {
+                model.record_applied(clamped).unwrap();
+                assert_normal_restore(&mut model, clamped);
+            } else {
+                assert_eq!(model.freeze(clamped), RestoreStatus::PreservedExternal);
+            }
+        }
+        let mut model = PlacementModel::new(original()).unwrap();
+        let moved = translated_resize(&mut model, original(), -100, -20, false);
+        let mut wrong_frame = moved;
+        // Same planned anchor and client extent cannot stand in for the exact
+        // submitted outer rectangle when no measured readback was available.
+        wrong_frame.geometry.window.right += 1;
+        assert!(model.record_applied(wrong_frame).is_err());
+        assert_eq!(model.freeze(wrong_frame), RestoreStatus::PreservedExternal);
     }
 
     #[test]
@@ -1293,6 +1539,68 @@ mod tests {
             model.decide(original()).unwrap(),
             Decision::Status(RestoreStatus::Restored)
         );
+    }
+
+    #[test]
+    fn failed_scale_exact_round_trip_retains_prior_owned_translation() {
+        for altered_return in [false, true] {
+            let mut model = PlacementModel::new(original()).unwrap();
+            let translated = translated_resize(&mut model, original(), -100, -20, true);
+            model.record_applied(translated).unwrap();
+            model.begin_scale(translated, 128).unwrap();
+            let mut unconfirmed = resized(translated, 200);
+            unconfirmed.display.dpi = 120;
+            unconfirmed.geometry.dpi = 120;
+            assert!(model.record_applied(unconfirmed).is_err());
+            assert_eq!(model.freeze(unconfirmed), RestoreStatus::Ready);
+            assert_eq!(model.managed, translated);
+            assert_eq!(model.original, original());
+            assert_eq!(
+                model.decide(unconfirmed).unwrap(),
+                Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+            );
+            let mut returned = translated;
+            returned.layout_revision += 2;
+            returned.input_revision += 8;
+            if altered_return {
+                returned.geometry.client.right -= 1;
+                assert_eq!(
+                    model.decide(returned).unwrap(),
+                    Decision::Status(RestoreStatus::PreservedExternal)
+                );
+            } else {
+                assert_eq!(
+                    model.decide(returned).unwrap(),
+                    Decision::Write {
+                        rectangle: original().geometry.window,
+                        keep_anchor: false
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_scale_translation_gate_rejects_external_movement_and_unowned_baseline() {
+        for change in 0..4 {
+            let mut model = PlacementModel::new(original()).unwrap();
+            let translated = translated_resize(&mut model, original(), -100, -20, true);
+            model.record_applied(translated).unwrap();
+            model.begin_scale(translated, 128).unwrap();
+            let mut unconfirmed = resized(translated, 200);
+            unconfirmed.display.dpi = 120;
+            unconfirmed.geometry.dpi = 120;
+            match change {
+                0 => {
+                    unconfirmed.geometry.window.left -= 1;
+                    unconfirmed.geometry.window.right -= 1;
+                }
+                1 => unconfirmed.position_revision += 2,
+                2 => model.translated = false,
+                _ => model.managed.layout_revision += 1,
+            }
+            assert_eq!(model.freeze(unconfirmed), RestoreStatus::PreservedExternal);
+        }
     }
 
     #[test]
