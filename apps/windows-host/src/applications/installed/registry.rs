@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use windows::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
-        System::{Environment::ExpandEnvironmentStringsW, Registry::*},
+        System::Registry::*,
     },
     core::{PCWSTR, PWSTR, w},
 };
@@ -130,18 +130,11 @@ fn default_value(key: HKEY) -> Option<String> {
     if data[count - 1] != 0 || data[..count - 1].contains(&0) {
         return None;
     }
+    let value = String::from_utf16(&data[..count - 1]).ok()?;
     if kind == REG_EXPAND_SZ {
-        let mut expanded = vec![0u16; 32768];
-        // SAFETY: checked terminated input and fixed output buffer. Expansion
-        // reads only the current host environment, not an application override.
-        let count = unsafe { ExpandEnvironmentStringsW(PCWSTR(data.as_ptr()), Some(&mut expanded)) }
-            as usize;
-        if count == 0 || count > expanded.len() || expanded[count - 1] != 0 {
-            return None;
-        }
-        String::from_utf16(&expanded[..count - 1]).ok()
+        super::environment::expand(&value)
     } else {
-        String::from_utf16(&data[..count - 1]).ok()
+        Some(value)
     }
 }
 

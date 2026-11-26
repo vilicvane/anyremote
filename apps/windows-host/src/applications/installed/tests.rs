@@ -369,6 +369,8 @@ fn actual_host_installed_directory_metadata() {
         "Visual Studio",
         "Notepad",
         "Calculator",
+        "Character Map",
+        "System Information",
     ] {
         let (found, incomplete) = installed.search(query);
         eprintln!(
@@ -388,3 +390,6 @@ fn actual_host_installed_directory_metadata() {
         }
     }
 }
+
+#[path = "environment_tests.rs"]
+mod environment_links;
