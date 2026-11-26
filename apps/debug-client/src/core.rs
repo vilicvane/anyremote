@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 mod authority;
+mod catalog;
+pub(crate) use catalog::AssetRead;
 mod parallel;
 pub(crate) use parallel::ViewAction;
 
@@ -30,6 +32,23 @@ pub(crate) enum Connection {
 }
 
 pub(crate) enum Effect {
+    ApplicationSearchResults {
+        id: u64,
+        connection_id: u64,
+        applications: Vec<LauncherInfo>,
+        truncated: bool,
+    },
+    AppLaunched {
+        id: u64,
+        connection_id: u64,
+        app: AppInfo,
+    },
+    LauncherIcon {
+        id: u64,
+        connection_id: u64,
+        launcher_id: String,
+        icon: Option<anyremote_session::WindowBitmap>,
+    },
     WindowAttention {
         connection_id: u64,
         window_id: u64,
@@ -63,10 +82,11 @@ mod lifecycle;
 pub use lifecycle::DesktopAction;
 
 struct Pending {
+    search: bool,
     action: Option<DesktopAction>,
     local_audio: bool,
     view: Option<parallel::ViewRequest>,
-    asset: Option<(u64, anyremote_session::WindowAssetKind)>,
+    asset: Option<AssetRead>,
     ids: Vec<u64>,
     epoch: Option<u64>,
     release: bool,
@@ -126,6 +146,10 @@ pub(crate) struct ClientCore {
     pub displays: Vec<DisplayInfo>,
     pub apps: Vec<AppInfo>,
     pub launchers: Vec<LauncherInfo>,
+    pub launcher_icons: bool,
+    pub app_search: bool,
+    pub launch_by_path: bool,
+    search_results: Vec<LauncherInfo>,
     authority: authority::Authority,
     effects: Vec<Effect>,
 }
@@ -141,11 +165,14 @@ impl ClientCore {
 
     fn retire_asset_reads(&mut self, revoke_all: bool) {
         let windows = &self.windows;
+        let launchers = &self.launchers;
+        let results = &self.search_results;
+        let launcher_icons = self.launcher_icons;
         let retired: Vec<_> = self
             .pending
             .extract_if(|_, p| {
-                p.asset.is_some_and(|(window, _)| {
-                    revoke_all || !Self::has_asset_window(windows, window)
+                p.asset.as_ref().is_some_and(|asset| {
+                    revoke_all || !asset.authorized(windows, launchers, results, launcher_icons)
                 })
             })
             .flat_map(|(_, p)| p.ids)
@@ -183,6 +210,10 @@ impl ClientCore {
             displays: Vec::new(),
             apps: Vec::new(),
             launchers: Vec::new(),
+            launcher_icons: false,
+            app_search: false,
+            launch_by_path: false,
+            search_results: Vec::new(),
             authority: authority::Authority::default(),
             effects: Vec::new(),
         }
@@ -227,6 +258,15 @@ impl ClientCore {
         Ok(())
     }
     fn revoke_intent(&mut self) -> Result<()> {
+        self.clear_search();
+        let launched: Vec<_> = self
+            .pending
+            .extract_if(|_, p| p.action.as_ref().is_some_and(DesktopAction::is_launch))
+            .flat_map(|(_, p)| p.ids)
+            .collect();
+        for id in launched {
+            self.error(id, "launch_unavailable", "remote launch authority changed");
+        }
         self.retained.clear();
         self.effects.push(Effect::WindowsChanged);
         self.retire_asset_reads(true);
@@ -309,6 +349,7 @@ impl ClientCore {
         self.pending.insert(
             self.wire,
             Pending {
+                search: false,
                 local_audio: false,
                 view: None,
                 asset: None,
@@ -338,6 +379,8 @@ impl ClientCore {
                 | Command::SetWindowMode { .. }
                 | Command::WindowHitTest { .. }
                 | Command::LaunchApp { .. }
+                | Command::LaunchExecutable { .. }
+                | Command::SearchApplications { .. }
                 | Command::CloseApp { .. }
         ) {
             self.require_remote()?;
@@ -352,23 +395,48 @@ impl ClientCore {
                 "window mode requires a selected APP and host support"
             );
         }
-        let asset = if let Command::ReadWindowAsset { window_id, kind } = &command {
+        let asset = AssetRead::from_command(&command);
+        let search = matches!(command, Command::SearchApplications { .. });
+        if search {
+            ensure!(
+                self.app_search,
+                "remote does not support application search"
+            );
+            self.clear_search();
+        }
+        if matches!(command, Command::LaunchExecutable { .. }) {
+            ensure!(
+                self.launch_by_path,
+                "remote does not allow launching by path"
+            );
+        }
+        if let Some(asset) = &asset {
             self.require_remote()?;
             ensure!(
-                Self::has_asset_window(&self.windows, *window_id),
-                "window is no longer in the authorized directory"
+                asset.authorized(
+                    &self.windows,
+                    &self.launchers,
+                    &self.search_results,
+                    self.launcher_icons
+                ),
+                "asset is not in the authorized directory"
             );
             ensure!(
                 self.pending.values().filter(|p| p.asset.is_some()).count() < 8,
                 "too many outstanding asset requests"
             );
-            Some((*window_id, *kind))
-        } else {
-            None
-        };
+        }
         let wire = self.next_id(vec![id], None, now)?;
         let pending = self.pending.get_mut(&wire.get()).expect("inserted request");
         pending.asset = asset;
+        pending.action = match &command {
+            Command::LaunchApp { launcher_id } => Some(DesktopAction::Launch(launcher_id.clone())),
+            Command::LaunchExecutable { path } => {
+                Some(DesktopAction::LaunchExecutable(path.clone()))
+            }
+            _ => None,
+        };
+        pending.search = search;
         pending.local_audio = matches!(
             command,
             Command::StartAppAudio { .. }
@@ -376,7 +444,9 @@ impl ClientCore {
                 | Command::RequestMicrophone { .. }
                 | Command::StopMicrophone { .. }
         );
-        self.log(json!({"event":"send_control","id":id,"wire_id":wire,"command":command}));
+        self.log(
+            json!({"event":"send_control","id":id,"wire_id":wire,"command":command.diagnostic()}),
+        );
         self.effects
             .push(Effect::Control(ControlRequest { id: wire, command }));
         Ok(wire.get())
@@ -813,6 +883,11 @@ impl ClientCore {
         self.retained.clear();
         self.effects.push(Effect::WindowsChanged);
         self.connection_id = None;
+        self.launcher_icons = false;
+        self.app_search = false;
+        self.launch_by_path = false;
+        self.search_results.clear();
+        self.launchers.clear();
         self.clipboard_exchange = false;
         self.app_audio = false;
         self.app_audio_opus10 = false;
@@ -880,7 +955,11 @@ impl ClientCore {
         let expired: Vec<_> = self
             .pending
             .extract_if(|_, p| {
-                (p.asset.is_some() || p.local_audio) && now >= p.started + Duration::from_secs(10)
+                (p.asset.is_some()
+                    || p.search
+                    || p.local_audio
+                    || p.action.as_ref().is_some_and(DesktopAction::is_launch))
+                    && now >= p.started + Duration::from_secs(10)
             })
             .collect();
         for (_, pending) in expired {
@@ -890,7 +969,21 @@ impl ClientCore {
                 continue;
             }
             for id in pending.ids {
-                self.error(id, "asset_timeout", "window asset read timed out");
+                if pending
+                    .action
+                    .as_ref()
+                    .is_some_and(DesktopAction::is_launch)
+                {
+                    self.error(
+                        id,
+                        "launch_timeout",
+                        "remote launch was not confirmed; check the window list",
+                    );
+                } else if pending.search {
+                    self.error(id, "search_timeout", "application search timed out");
+                } else {
+                    self.error(id, "asset_timeout", "window asset read timed out");
+                }
             }
         }
         if self.deadline().is_some_and(|deadline| now >= deadline) {
@@ -1010,15 +1103,46 @@ impl ClientCore {
             return Ok(());
         }
         let wire = event.request_id().map(RequestId::get);
-        if matches!(event, ServerEvent::WindowAsset { .. })
+        if matches!(event, ServerEvent::AppLaunched { .. })
             && !wire
                 .and_then(|id| self.pending.get(&id))
-                .is_some_and(|p| p.asset.is_some())
+                .and_then(|p| p.action.as_ref())
+                .is_some_and(DesktopAction::is_launch)
+        {
+            return Ok(());
+        }
+        if matches!(event, ServerEvent::ApplicationSearchResults { .. })
+            && !wire
+                .and_then(|id| self.pending.get(&id))
+                .is_some_and(|p| p.search)
+        {
+            return Ok(());
+        }
+        if matches!(
+            event,
+            ServerEvent::WindowAsset { .. } | ServerEvent::LauncherIcon { .. }
+        ) && !wire
+            .and_then(|id| self.pending.get(&id))
+            .is_some_and(|p| p.asset.is_some())
         {
             // Late or unsolicited observations cannot complete a different command.
             return Ok(());
         }
         let pending = wire.and_then(|id| self.pending.remove(&id));
+        if let ServerEvent::AppLaunched { .. } = &event
+            && let Some(pending) = &pending
+            && let Some(action) = &pending.action
+            && let Err(error) = action.result(&event)
+        {
+            self.error(pending.ids[0], "launch_mismatch", error);
+            return Ok(());
+        }
+        if let Some(p) = &pending
+            && p.search
+        {
+            self.finish_search(p.ids[0], event);
+            return Ok(());
+        }
         if let Some(p) = &pending
             && let Some(view) = p.view
         {
@@ -1026,34 +1150,14 @@ impl ClientCore {
             return Ok(());
         }
         if let Some(Pending {
-            asset: Some((window, kind)),
+            asset: Some(asset),
             ids,
             ..
         }) = &pending
         {
             let id = ids[0];
             self.log(json!({"event":"reply","id":id,"wire_id":wire,"message":event.diagnostic()}));
-            let effect = match event {
-                ServerEvent::WindowAsset {
-                    window_id, asset, ..
-                } if window_id == *window
-                    && asset.kind() == *kind
-                    && self.remote_allowed()
-                    && Self::has_asset_window(&self.windows, window_id) =>
-                {
-                    Effect::WindowAsset {
-                        id,
-                        connection_id: self.connection_id.context("asset reply before welcome")?,
-                        window_id,
-                        asset,
-                    }
-                }
-                ServerEvent::Error { error, .. } => Effect::SelectionResult(id, Err(error.message)),
-                _ => Effect::SelectionResult(
-                    id,
-                    Err("asset reply no longer matches the request or window".into()),
-                ),
-            };
+            let effect = asset.complete(self, id, event);
             self.effects.push(effect);
             return Ok(());
         }
@@ -1113,6 +1217,10 @@ impl ClientCore {
                     self.authority = authority::Authority::default();
                     self.apps.clear();
                     self.launchers.clear();
+                    self.launcher_icons = false;
+                    self.app_search = false;
+                    self.launch_by_path = false;
+                    self.clear_search();
                     self.windows.clear();
                     self.displays.clear();
                     self.effects.push(Effect::WindowsChanged);
@@ -1169,7 +1277,23 @@ impl ClientCore {
                     self.reopen_remembered(now)?;
                 }
             }
-            ServerEvent::Launchers { launchers, .. } => self.launchers.clone_from(launchers),
+            ServerEvent::Launchers {
+                launchers,
+                launcher_icons,
+                app_search,
+                launch_by_path,
+                ..
+            } => {
+                self.launchers.clone_from(launchers);
+                self.launcher_icons = *launcher_icons;
+                self.app_search = *app_search;
+                self.launch_by_path = *launch_by_path;
+                if !self.app_search {
+                    self.clear_search();
+                }
+                self.retire_asset_reads(false);
+                self.effects.push(Effect::WindowsChanged);
+            }
             ServerEvent::Apps { apps, .. } => self.apps.clone_from(apps),
             ServerEvent::AppLaunched { app, .. }
             | ServerEvent::AppCloseRequested { app, .. }
@@ -1573,10 +1697,8 @@ impl ClientCore {
         if let Some(pending) = &pending
             && let Some(action) = &pending.action
         {
-            self.effects.push(Effect::SelectionResult(
-                pending.ids[0],
-                action.result(&event),
-            ));
+            self.effects
+                .push(action.complete(self, pending.ids[0], &event));
         }
         let diagnostic = event.diagnostic();
         if let Some(pending) = pending {
@@ -1596,6 +1718,8 @@ impl ClientCore {
 
 #[cfg(test)]
 mod asset_tests;
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod desktop_tests;
 #[cfg(test)]

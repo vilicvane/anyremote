@@ -1,22 +1,37 @@
 import type { WindowAssets } from '../domain/gateway';
 import type { Artwork, AssetKind } from '../domain/model';
 
+export interface AssetRow {
+  windowId?: string;
+  iconId: string;
+  fallbackIconId?: string;
+}
+
 interface Request {
   id: string;
   kind: AssetKind;
   state: 'queued' | 'reading' | 'invalidated' | 'ready';
   value?: Artwork;
+  readAt?: number;
+  // Retaining the decoded image also keeps it warm in the WebView's image cache.
+  decoded?: HTMLImageElement;
 }
 
-/** Only the highlighted thumbnail and the rows currently on screen are retained. */
+// Each remote preview is at most 192 × 108. Keep a bounded working set across
+// scrolling, search, and hiding the launcher, even with multiple connected hosts.
+const previewLimit = 32;
+export const previewRefreshMs = 15_000;
+
 export class VisibleWindowAssets {
   private requests = new Map<string, Request>();
+  private readonly previews = new Map<string, Request>();
+  private catalog: ReadonlyMap<string, string> = new Map();
   private readonly listeners = new Set<() => void>();
   private thumbnailActive = false;
   private metadataReads = 0;
   private version = 0;
   private selected: string | undefined;
-  private visible: readonly string[] = [];
+  private visible: readonly AssetRow[] = [];
 
   constructor(private readonly source: WindowAssets | undefined) {}
 
@@ -27,7 +42,36 @@ export class VisibleWindowAssets {
   getVersion = () => this.version;
 
   get(id: string, kind: AssetKind) {
-    return this.requests.get(`${id}/${kind}`)?.value;
+    return (
+      kind === 'Thumbnail'
+        ? this.previews.get(id)
+        : this.requests.get(`${id}/${kind}`)
+    )?.value;
+  }
+
+  isDecoded(id: string) {
+    return !!this.previews.get(id)?.decoded;
+  }
+
+  setCatalog(grants: ReadonlyMap<string, string>) {
+    const retained = (id: string) =>
+      grants.has(id) && grants.get(id) === this.catalog.get(id);
+    let changed = false;
+    for (const id of this.previews.keys()) {
+      if (!retained(id)) {
+        this.previews.delete(id);
+        changed = true;
+      }
+    }
+    for (const [key, request] of this.requests) {
+      if (!retained(request.id)) {
+        this.requests.delete(key);
+        changed = true;
+      }
+    }
+    this.catalog = grants;
+    this.update();
+    if (changed) this.changed();
   }
 
   highlight(id?: string) {
@@ -35,42 +79,92 @@ export class VisibleWindowAssets {
     this.update();
   }
 
-  show(ids: readonly string[]) {
-    this.visible = ids;
+  show(rows: readonly AssetRow[]) {
+    this.visible = rows;
     this.update();
   }
 
   invalidate = (id: string, kind: AssetKind) => {
-    const request = this.requests.get(`${id}/${kind}`);
+    const request =
+      kind === 'Thumbnail'
+        ? this.previews.get(id)
+        : this.requests.get(`${id}/${kind}`);
     if (!request) return;
-    // Keep the last confirmed value on this visible row while rereading it.
-    // An event during the read needs at most one subsequent request.
-    switch (request.state) {
-      case 'reading':
-        request.state = 'invalidated';
-        break;
-      case 'ready':
-        request.state = 'queued';
-        this.pump();
-        break;
+    // Coalesce changes that arrive during a read. Keep the previous confirmed
+    // value until a replacement (including an explicit Unavailable) arrives.
+    if (request.state === 'reading') request.state = 'invalidated';
+    else if (request.state === 'ready') {
+      request.state = 'queued';
+      this.pump();
     }
+  };
+
+  refreshPreviews = () => {
+    const now = performance.now();
+    for (const request of this.requests.values()) {
+      if (
+        request.kind === 'Thumbnail' &&
+        request.state === 'ready' &&
+        now - (request.readAt ?? 0) >= previewRefreshMs
+      ) {
+        request.state = 'queued';
+      }
+    }
+    this.pump();
   };
 
   private update() {
     const next = new Map<string, Request>();
+    const previews = new Set<string>();
+    const retainPreview = (id?: string) => {
+      if (
+        !id ||
+        !this.catalog.has(id) ||
+        previews.has(id) ||
+        previews.size >= previewLimit
+      )
+        return;
+      previews.add(id);
+      const request = this.previews.get(id) ?? {
+        id,
+        kind: 'Thumbnail',
+        state: 'queued',
+      };
+      next.set(`${id}/Thumbnail`, request);
+      // Move every wanted preview after the idle ones before trimming the cache.
+      this.previews.delete(id);
+      this.previews.set(id, request);
+    };
     const retain = (id: string, kind: AssetKind) => {
       const key = `${id}/${kind}`;
-      next.set(key, this.requests.get(key) ?? { id, kind, state: 'queued' });
+      const request = next.get(key) ??
+        this.requests.get(key) ?? { id, kind, state: 'queued' };
+      next.set(key, request);
+      return request;
     };
-    if (this.selected) retain(this.selected, 'Thumbnail');
-    for (const id of this.visible) {
-      retain(id, 'Icon');
-      retain(id, 'TaskbarProgress');
+    retainPreview(this.selected);
+    for (const row of this.visible) {
+      if (!this.catalog.has(row.iconId)) continue;
+      const primary = retain(row.iconId, 'Icon');
+      if (
+        row.fallbackIconId &&
+        this.catalog.has(row.fallbackIconId) &&
+        primary.value?.kind === 'unavailable'
+      )
+        retain(row.fallbackIconId, 'Icon');
+      if (row.windowId && this.catalog.has(row.windowId)) {
+        retain(row.windowId, 'TaskbarProgress');
+        retainPreview(row.windowId);
+      }
+    }
+    for (const id of this.previews.keys()) {
+      if (this.previews.size <= previewLimit) break;
+      this.previews.delete(id);
     }
     const removed = [...this.requests.keys()].some((key) => !next.has(key));
     this.requests = next;
     if (removed) this.changed();
-    this.pump();
+    this.refreshPreviews();
   }
 
   private changed() {
@@ -80,34 +174,75 @@ export class VisibleWindowAssets {
 
   private pump() {
     if (!this.source) return;
-    for (const [key, request] of this.requests) {
+    // Capture missing images before refreshing known ones. When WGC is slow,
+    // oldest-first refresh prevents the first visible row from starving the last.
+    let preview: Request | undefined;
+    if (!this.thumbnailActive) {
+      for (const request of this.requests.values()) {
+        if (request.kind !== 'Thumbnail' || request.state !== 'queued')
+          continue;
+        if (!preview || (request.readAt ?? -1) < (preview.readAt ?? -1))
+          preview = request;
+      }
+    }
+    for (const request of this.requests.values()) {
       if (request.state !== 'queued') continue;
-      // Windows captures one catalog thumbnail at a time. Leave subsequent
-      // highlights here until that slot is free so arrowing past a window
-      // never queues its obsolete capture ahead of the final selection.
+      // One WGC read at a time. The highlighted preview is first in this map,
+      // and background captures cannot occupy the two slots for row metadata.
       const thumbnail = request.kind === 'Thumbnail';
-      if (thumbnail ? this.thumbnailActive : this.metadataReads >= 2) continue;
+      if (thumbnail ? request !== preview : this.metadataReads >= 2) continue;
       if (thumbnail) this.thumbnailActive = true;
       else ++this.metadataReads;
       request.state = 'reading';
-      // A result queued before a selection change or invalidation cannot replace its successor.
-      void this.source
-        .read(request.id, request.kind)
-        .catch((): Artwork => ({ kind: 'unavailable' }))
-        .then((value) => {
-          if (thumbnail) this.thumbnailActive = false;
-          else --this.metadataReads;
-          if (this.requests.get(key) === request) {
-            if (request.state === 'invalidated') {
-              request.state = 'queued';
-            } else {
-              request.state = 'ready';
-              request.value = value;
-              this.changed();
-            }
-          }
-          this.pump();
-        });
+      void this.read(this.source, request);
     }
+  }
+
+  private async read(source: WindowAssets, request: Request) {
+    const { id, kind } = request;
+    let value: Artwork | undefined;
+    let decoded: HTMLImageElement | undefined;
+    try {
+      value = await source.read(id, kind);
+      if (
+        kind === 'Thumbnail' &&
+        value.kind === 'image' &&
+        typeof Image.prototype.decode === 'function'
+      ) {
+        decoded = new Image();
+        decoded.src = value.value.url;
+        await decoded.decode();
+      }
+    } catch {
+      // A transient capture/IPC failure does not invalidate an authorized
+      // cached frame. A confirmed Unavailable response above does replace it.
+      value = kind === 'Thumbnail' ? request.value : undefined;
+      decoded = kind === 'Thumbnail' ? request.decoded : undefined;
+    }
+    if (kind === 'Thumbnail') this.thumbnailActive = false;
+    else --this.metadataReads;
+    const current =
+      kind === 'Thumbnail'
+        ? this.previews.get(id)
+        : this.requests.get(`${id}/${kind}`);
+    if (current === request) {
+      if (request.state === 'invalidated') {
+        request.state = 'queued';
+      } else {
+        request.state = 'ready';
+        request.value = value ?? { kind: 'unavailable' };
+        request.decoded = decoded;
+        request.readAt = performance.now();
+        this.changed();
+        if (
+          kind === 'Icon' &&
+          this.visible.some((row) => row.iconId === id && row.fallbackIconId)
+        ) {
+          this.update();
+          return;
+        }
+      }
+    }
+    this.pump();
   }
 }

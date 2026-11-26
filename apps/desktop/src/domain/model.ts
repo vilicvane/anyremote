@@ -3,6 +3,17 @@ import { z } from 'zod';
 const id = z.string().regex(/^[a-z0-9-]+$/);
 // Configured launcher IDs also allow uppercase letters, periods and underscores.
 const launcherToken = z.string().regex(/^[A-Za-z0-9._-]+$/);
+const launchEntry = z.object({
+  token: launcherToken,
+  label: z.string(),
+});
+export const remoteSearchResultsSchema = z.object({
+  applications: z.array(launchEntry).max(32),
+  truncated: z.boolean(),
+});
+export type RemoteSearchResults = z.infer<typeof remoteSearchResultsSchema>;
+export type RemoteLaunchTarget =
+  { kind: 'launcher'; token: string } | { kind: 'path'; path: string };
 export const remoteProfileSchema = z.object({
   id,
   name: z.string(),
@@ -25,8 +36,12 @@ const backendSchema = z.object({
   latencyMs: z.number().nonnegative().nullable(),
   commands: z
     .object({
-      launchers: z.array(z.object({ token: launcherToken, label: z.string() })),
+      launchers: z.array(launchEntry),
+      launcherWindows: z.record(launcherToken, id).optional(),
       closeApps: z.record(id, id),
+      launchScope: id.nullable().optional(),
+      appSearch: z.boolean().optional(),
+      launchByPath: z.boolean().optional(),
       returnControl: id.nullable(),
     })
     .default({ launchers: [], closeApps: {}, returnControl: null }),

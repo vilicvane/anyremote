@@ -4,13 +4,14 @@ pub(crate) mod assets;
 mod commands;
 pub(crate) mod exchange;
 mod file_drop;
+mod launch;
 mod microphone;
 use crate::model::{
     Application, Backend, Capabilities, Directory, Mapping, RemoteDisplay, RemoteWindow,
 };
 use anyremote_debug_client::{EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent};
 use anyremote_session::{Attachment, WindowAssetKind, WindowRole};
-use assets::AssetReads;
+use assets::{AssetReads, AssetTarget};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -145,22 +146,27 @@ impl RemoteConfig {
         } else {
             self.directory("restricted", commands::session_status(source))
         };
-        directory.backends[0].commands = commands::project(source, attempt, session, connection);
+        let source_apps: BTreeMap<_, _> = source.apps.iter().map(|app| (app.app_id, app)).collect();
+        let mut launcher_windows = BTreeMap::new();
         let mut apps = BTreeMap::new();
         for info in source
             .windows
             .iter()
             .filter(|info| info.role == WindowRole::Independent && (info.visible || info.minimized))
         {
+            let source_app = source_apps.get(&info.app_id).copied();
+            if let Some(launcher) = source_app.and_then(|app| app.launcher_id.as_deref()) {
+                // Prefer the focused window's current icon. A stable native ID
+                // breaks ties when several instances or windows are available.
+                let rank = (!info.foreground, info.minimized, info.window_id);
+                let best = launcher_windows.entry(launcher).or_insert(rank);
+                *best = rank.min(*best);
+            }
             let app = apps.entry(info.app_id).or_insert_with(|| {
-                let name = source
-                    .apps
-                    .iter()
-                    .find(|app| app.app_id == info.app_id && !app.label.is_empty())
-                    .map_or_else(
-                        || format!("Windows 进程 {}", info.process_id),
-                        |app| app.label.clone(),
-                    );
+                let name = source_app.filter(|app| !app.label.is_empty()).map_or_else(
+                    || format!("Windows 进程 {}", info.process_id),
+                    |app| app.label.clone(),
+                );
                 Application {
                     id: attempt.bind(app_id(session, info.app_id)),
                     backend_id: self.backend_id.clone(),
@@ -196,6 +202,19 @@ impl RemoteConfig {
                 progress: None,
             });
         }
+        let mut commands = commands::project(source, attempt, session, connection);
+        if source.remote_allowed {
+            commands.launcher_windows = launcher_windows
+                .into_iter()
+                .map(|(launcher, (_, _, window))| {
+                    (
+                        attempt.bind(format_args!("launch-{session}-{connection}-{launcher}")),
+                        attempt.window(session, connection, window),
+                    )
+                })
+                .collect();
+        }
+        directory.backends[0].commands = commands;
         directory.applications = apps.into_values().collect();
         if source.remote_allowed
             && let Some(attachment) = source.exchange_attachment
@@ -241,20 +260,29 @@ fn app_id(session: u64, application: u64) -> String {
 
 type Completion = oneshot::Sender<Result<(), String>>;
 
+struct PendingMapping {
+    id: u64,
+    grant: Option<launch::Grant>,
+    done: Completion,
+}
+
 #[derive(Default)]
 struct Observation {
     connection: Option<(u64, u64)>,
     allowed: bool,
+    launcher_icons: bool,
+    launchers: std::collections::BTreeSet<String>,
     offline: bool,
     attachments: Vec<Attachment>,
     selected: Option<u64>,
     next_id: u64,
-    pending: Option<(u64, Completion)>,
+    pending: Option<PendingMapping>,
     reads: AssetReads,
     exchange_attachment: Option<u64>,
     transfer: Option<exchange::Transfer>,
     file_drop: file_drop::State,
     microphone: microphone::Observation,
+    launch: launch::Observation,
 }
 
 struct Observer {
@@ -265,6 +293,12 @@ struct Observer {
     observed: Mutex<Observation>,
     publish: Box<dyn Fn(Directory) + Send + Sync>,
     invalidate: Box<dyn Fn(String, WindowAssetKind) + Send + Sync>,
+}
+
+impl Observation {
+    fn accepts_launcher(&self, id: &str) -> bool {
+        self.launchers.contains(id) || self.launch.accepts_launcher_id(id)
+    }
 }
 
 impl Observer {
@@ -278,13 +312,16 @@ impl Observer {
             observed.attachments.clear();
             observed.selected = None;
             observed.allowed = false;
+            observed.launcher_icons = false;
+            observed.launchers.clear();
             observed.exchange_attachment = None;
             observed.file_drop.update(None);
             observed.transfer = None;
             observed.microphone.clear();
+            observed.launch.clear();
             observed.reads.clear();
-            if let Some((_, done)) = observed.pending.take() {
-                let _ = done.send(Err(reason.into()));
+            if let Some(pending) = observed.pending.take() {
+                let _ = pending.done.send(Err(reason.into()));
             }
             if observed.offline {
                 return;
@@ -308,11 +345,29 @@ impl Observer {
                     return;
                 }
                 observed.offline = false;
-                observed.connection = source
+                let connection = source
                     .session_id
                     .zip(source.connection_id)
                     .filter(|_| source.connected);
+                let grant = launch::Grant::from_directory(&source);
+                let connection_changed = connection != observed.connection;
+                if connection_changed || grant != observed.launch.grant {
+                    observed.reads.clear();
+                }
+                if let Some(pending) = observed.pending.take_if(|p| {
+                    connection_changed
+                        || p.grant
+                            .is_some_and(|g| !source.remote_allowed || grant != g)
+                }) {
+                    let _ = pending.done.send(Err("远端连接或授权已变化。".into()));
+                }
+                if connection_changed {
+                    observed.launch.clear();
+                }
+                observed.connection = connection;
                 observed.allowed = source.remote_allowed;
+                observed.launcher_icons = source.launcher_icons;
+                observed.launchers = source.launchers.iter().map(|l| l.id.clone()).collect();
                 observed.attachments.clone_from(&source.attachments);
                 observed.selected = source.selected_attachment;
                 if observed.exchange_attachment != source.exchange_attachment
@@ -325,13 +380,22 @@ impl Observer {
                 let drop_key = grant.as_ref().map(|g| g.key);
                 let drop_changed = observed.file_drop.update(grant);
                 observed.microphone.observe(&source);
-                observed.reads.retain(|_, read| {
+                observed.launch.observe(&source);
+                let Observation { reads, launch, .. } = &mut *observed;
+                reads.retain(|_, read| {
                     source.remote_allowed
-                        && source.windows.iter().any(|w| {
-                            w.window_id == read.window
-                                && w.role == WindowRole::Independent
-                                && (w.visible || w.minimized)
-                        })
+                        && match &read.target {
+                            AssetTarget::Window(window, _) => source.windows.iter().any(|w| {
+                                w.window_id == *window
+                                    && w.role == WindowRole::Independent
+                                    && (w.visible || w.minimized)
+                            }),
+                            AssetTarget::LauncherIcon(launcher) => {
+                                source.launcher_icons
+                                    && (source.launchers.iter().any(|l| l.id == *launcher)
+                                        || launch.accepts_launcher_id(launcher))
+                            }
+                        }
                 });
                 drop(observed);
                 if drop_changed {
@@ -341,6 +405,9 @@ impl Observer {
             }
             EmbeddedEvent::Reply { id, result } => {
                 let mut observed = self.observed.lock().unwrap();
+                if let Err(reason) = &result {
+                    observed.launch.fail(id, reason);
+                }
                 if let Some(transfer) = observed.transfer.take_if(|transfer| transfer.id == id) {
                     let _ = transfer.done.send(result);
                 } else if let Some((_, done)) =
@@ -351,10 +418,35 @@ impl Observer {
                     let _ = read.done.send(Some(Err(result
                         .err()
                         .unwrap_or_else(|| "未收到远端窗口资产。".into()))));
-                } else if let Some((_, done)) =
-                    observed.pending.take_if(|(pending, _)| *pending == id)
+                } else if let Some(pending) = observed.pending.take_if(|pending| pending.id == id) {
+                    let _ = pending.done.send(result);
+                }
+            }
+            EmbeddedEvent::ApplicationSearchResults {
+                id,
+                connection_id,
+                applications,
+                truncated,
+            } => {
+                let mut observed = self.observed.lock().unwrap();
+                if let Some(session) = observed
+                    .connection
+                    .filter(|(_, c)| observed.allowed && *c == connection_id)
                 {
-                    let _ = done.send(result);
+                    observed
+                        .launch
+                        .searched(self.attempt, session, id, applications, truncated);
+                }
+            }
+            EmbeddedEvent::AppLaunched {
+                id,
+                connection_id,
+                app,
+            } => {
+                let mut observed = self.observed.lock().unwrap();
+                if observed.allowed && observed.connection.is_some_and(|(_, c)| c == connection_id)
+                {
+                    observed.launch.launched(id, app.app_id);
                 }
             }
             EmbeddedEvent::WindowAsset {
@@ -363,30 +455,27 @@ impl Observer {
                 window_id,
                 asset,
             } => {
-                let (current, read) = {
-                    let mut observed = self.observed.lock().unwrap();
-                    (
-                        observed
-                            .connection
-                            .filter(|(_, c)| observed.allowed && *c == connection_id),
-                        observed.reads.remove(&id),
-                    )
-                };
-                if let Some(read) = read {
-                    let result = if let Some((session, _)) = current
-                        && read.window == window_id
-                        && read.kind == asset.kind()
-                    {
-                        crate::shell::apply_remote_viewer_asset(
-                            &self.attempt.window(session, connection_id, window_id),
-                            &asset,
-                        );
-                        Ok(Arc::new(asset))
-                    } else {
-                        Err("远端窗口已变化。".into())
-                    };
-                    let _ = read.done.send(Some(result));
-                }
+                self.complete_asset(
+                    id,
+                    connection_id,
+                    AssetTarget::Window(window_id, asset.kind()),
+                    asset,
+                );
+            }
+            EmbeddedEvent::LauncherIcon {
+                id,
+                connection_id,
+                launcher_id,
+                icon,
+            } => {
+                self.complete_asset(
+                    id,
+                    connection_id,
+                    AssetTarget::LauncherIcon(launcher_id),
+                    icon.map(anyremote_session::WindowAsset::Icon).unwrap_or(
+                        anyremote_session::WindowAsset::Unavailable(WindowAssetKind::Icon),
+                    ),
+                );
             }
             EmbeddedEvent::WindowAttention {
                 connection_id,
@@ -417,7 +506,7 @@ impl Observer {
                     if connection.is_some() {
                         observed
                             .reads
-                            .retain(|_, read| !(read.window == window_id && read.kind == kind));
+                            .retain(|_, read| read.target != AssetTarget::Window(window_id, kind));
                     }
                     connection
                 };
@@ -600,6 +689,16 @@ impl RemoteSession {
             .try_lock()
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, window) = self.mapping_target(id, "w")?;
+        self.open_target(session, window, None).await
+    }
+
+    /// Caller serializes the attachment change with `mapping_operation`.
+    async fn open_target(
+        &self,
+        session: (u64, u64),
+        window: u64,
+        grant: Option<launch::Grant>,
+    ) -> Result<(), String> {
         let in_desktop = self
             .observer
             .observed
@@ -610,20 +709,24 @@ impl RemoteSession {
             .any(|a| a.connection_id == session.1 && a.target.window_id().is_none());
         if in_desktop {
             return self
-                .mapping_step(session, |c, id| {
+                .mapping_step(session, grant, |c, id| {
                     c.select(id, session.1, EmbeddedIntent::Open(window))
                 })
                 .await;
         }
         if self.window_attachment(session.1, window).is_none() {
-            self.mapping_step(session, |c, id| c.open_window_view(id, session.1, window))
-                .await?;
+            self.mapping_step(session, grant, |c, id| {
+                c.open_window_view(id, session.1, window)
+            })
+            .await?;
         }
         let attachment = self
             .window_attachment(session.1, window)
             .ok_or("远端窗口映射已关闭。")?;
-        self.mapping_step(session, |c, id| c.select_view(id, session.1, attachment))
-            .await
+        self.mapping_step(session, grant, |c, id| {
+            c.select_view(id, session.1, attachment)
+        })
+        .await
     }
 
     pub(crate) async fn close(&self, id: &str) -> Result<(), String> {
@@ -635,8 +738,10 @@ impl RemoteSession {
         let attachment = self
             .window_attachment(session.1, window)
             .ok_or("远端窗口映射已关闭。")?;
-        self.mapping_step(session, |c, id| c.close_view(id, session.1, attachment))
-            .await
+        self.mapping_step(session, None, |c, id| {
+            c.close_view(id, session.1, attachment)
+        })
+        .await
     }
 
     pub(crate) async fn select_display(&self, id: &str, open: bool) -> Result<(), String> {
@@ -660,8 +765,10 @@ impl RemoteSession {
                     .collect()
             };
             for attachment in parked {
-                self.mapping_step(session, |c, id| c.close_view(id, session.1, attachment))
-                    .await?;
+                self.mapping_step(session, None, |c, id| {
+                    c.close_view(id, session.1, attachment)
+                })
+                .await?;
             }
         }
         let intent = if open {
@@ -669,20 +776,23 @@ impl RemoteSession {
         } else {
             EmbeddedIntent::CloseDisplay(display)
         };
-        self.mapping_step(session, |c, id| c.select(id, session.1, intent))
+        self.mapping_step(session, None, |c, id| c.select(id, session.1, intent))
             .await
     }
 
     async fn mapping_step<E: std::fmt::Display>(
         &self,
         session: (u64, u64),
+        grant: Option<launch::Grant>,
         request: impl FnOnce(&EmbeddedClient, u64) -> Result<(), E>,
     ) -> Result<(), String> {
         let completed = {
             let runtime = self.runtime.lock().unwrap();
             let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
             let mut observed = self.observer.observed.lock().unwrap();
-            if observed.connection != Some(session) {
+            if observed.connection != Some(session)
+                || grant.is_some_and(|g| !observed.allowed || g != observed.launch.grant)
+            {
                 return Err("远端会话或授权已变化。".into());
             }
             if observed.pending.is_some() {
@@ -692,7 +802,7 @@ impl RemoteSession {
             let id = observed.next_id;
             let (done, completed) = oneshot::channel();
             request(client, id).map_err(|error| error.to_string())?;
-            observed.pending = Some((id, done));
+            observed.pending = Some(PendingMapping { id, grant, done });
             completed
         };
         completed

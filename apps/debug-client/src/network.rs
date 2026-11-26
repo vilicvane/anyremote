@@ -56,11 +56,10 @@ pub enum Incoming {
         attachment: u64,
         result: Result<(), String>,
     },
-    ReadAsset {
+    CatalogRead {
         id: u64,
         connection_id: u64,
-        window_id: u64,
-        kind: anyremote_session::WindowAssetKind,
+        command: anyremote_session::Command,
     },
     Select {
         id: u64,

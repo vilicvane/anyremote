@@ -19,11 +19,33 @@ pub struct Directory {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteCommands {
     pub launchers: Vec<LaunchEntry>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub launcher_windows: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub launch_scope: Option<String>,
+    #[serde(default)]
+    pub app_search: bool,
+    #[serde(default)]
+    pub launch_by_path: bool,
     pub close_apps: std::collections::BTreeMap<String, String>,
     pub return_control: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum LaunchTarget {
+    Launcher { token: String },
+    Path { path: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApplicationSearch {
+    pub applications: Vec<LaunchEntry>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LaunchEntry {
     pub token: String,
     pub label: String,

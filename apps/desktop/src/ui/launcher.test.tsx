@@ -19,6 +19,7 @@ import type {
   RemoteProfile,
 } from '../domain/model';
 import type { ClipboardExchange } from '../domain/gateway';
+import type { RemoteLaunchTarget, RemoteSearchResults } from '../domain/model';
 import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
 
@@ -28,6 +29,9 @@ async function setup(
   setMicrophone?: (token: string, enabled: boolean) => Promise<void>,
 ) {
   const gateway = Object.assign(new BrowserGateway(), {
+    setLauncherPage: vi
+      .fn<(page: 'search' | 'remotes') => Promise<void>>()
+      .mockResolvedValue(undefined),
     remotes: {
       list: vi.fn(async (): Promise<RemoteProfile[]> => []),
       save: vi.fn(async (draft: RemoteProfileDraft) => ({
@@ -105,6 +109,182 @@ async function setup(
 function query() {
   return screen.getByRole('combobox', { name: '搜索窗口或应用' });
 }
+
+async function setupAppSearch() {
+  const harness = await setup();
+  const search = vi
+    .fn<(scope: string, text: string) => Promise<RemoteSearchResults>>()
+    .mockResolvedValue({ applications: [], truncated: false });
+  const launch = vi
+    .fn<(scope: string, target: RemoteLaunchTarget) => Promise<void>>()
+    .mockResolvedValue(undefined);
+  Object.assign(harness.gateway, {
+    searchApplications: search,
+    launchApplication: launch,
+  });
+  function directory(names: string[]) {
+    return {
+      ...remoteDirectory,
+      backends: names.map((name, index) => ({
+        ...remoteDirectory.backends[0]!,
+        name,
+        id: 'remote-' + (index + 1),
+        commands: {
+          ...remoteDirectory.backends[0]!.commands,
+          appSearch: true,
+          launchByPath: true,
+          launchScope: 'scope-' + (index + 1),
+        },
+      })),
+    };
+  }
+  return { ...harness, search, launch, directory };
+}
+
+describe('remote application launch', () => {
+  it('keeps a pasted path local and requires a destination even if another remote goes offline', async () => {
+    const { user, launch, search, replace, directory, dismiss } =
+      await setupAppSearch();
+    const hosts = directory(['工作站', '书房']);
+    replace(hosts);
+    const path = 'C:\\Program Files\\Recorder.exe';
+    await user.paste('"' + path + '"');
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    expect(query()).not.toHaveAttribute('aria-activedescendant');
+    await user.keyboard('{Enter}');
+    expect(launch).not.toHaveBeenCalled();
+    hosts.backends[0]!.status = 'offline';
+    replace({ ...hosts });
+    await user.keyboard('{Enter}');
+    expect(launch).not.toHaveBeenCalled();
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(launch).toHaveBeenCalledExactlyOnceWith('scope-2', {
+      kind: 'path',
+      path,
+    });
+    expect(search).not.toHaveBeenCalled();
+    await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
+  });
+
+  it('offers one primary launch for a sole authorized remote and preserves the path on failure', async () => {
+    const { user, launch, search, replace, directory, dismiss, error } =
+      await setupAppSearch();
+    const hosts = directory(['工作站', '书房']);
+    hosts.backends[1]!.commands.launchByPath = false;
+    replace(hosts);
+    const path = 'D:\\Tools\\App.EXE';
+    await user.paste(path);
+    launch.mockRejectedValueOnce(new Error('应用不存在'));
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(error).toHaveBeenCalled());
+    expect(query()).toHaveValue(path);
+    expect(dismiss).not.toHaveBeenCalled();
+    await user.keyboard('{Enter}');
+    expect(launch).toHaveBeenLastCalledWith('scope-1', { kind: 'path', path });
+    await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
+    for (const invalid of [
+      '"' + path + '" --flag',
+      '\\\\server\\share\\app.exe',
+      '\\\\?\\C:\\App.exe',
+      'C:App.exe',
+      'C:\\dir\\..\\app.exe',
+    ]) {
+      await user.clear(query());
+      await user.paste(invalid);
+      expect(screen.queryByRole('option')).toBeNull();
+      await user.keyboard('{Enter}');
+    }
+    expect(launch).toHaveBeenCalledTimes(2);
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('ranks windows first and deduplicates configured and discovered apps within each remote', async () => {
+    const { user, launch, search, replace, directory } = await setupAppSearch();
+    const label = '会议记录';
+    const item = { token: 'notes', label };
+    const hosts = directory(['工作站', '书房']);
+    replace({
+      ...hosts,
+      backends: hosts.backends.map((backend) => ({
+        ...backend,
+        commands: { ...backend.commands, launchers: [item] },
+      })),
+    });
+    search.mockResolvedValue({ applications: [item], truncated: false });
+    await user.paste(label);
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(2));
+    const options = screen.getAllByRole('option');
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAccessibleName(/会议记录.*聚焦窗口/);
+    expect(options[1]).toHaveAccessibleName(/启动远端应用 · 工作站/);
+    await user.click(options[2]!);
+    expect(launch).toHaveBeenCalledExactlyOnceWith('scope-2', {
+      kind: 'launcher',
+      token: 'notes',
+    });
+  });
+
+  it('coalesces queries per remote and excludes stale results and revoked grants', async () => {
+    const { user, launch, search, replace, directory } = await setupAppSearch();
+    const hosts = directory(['工作站', '书房']);
+    hosts.backends[1]!.commands.appSearch = false;
+    replace(hosts);
+    let resolveFirst!: (result: RemoteSearchResults) => void;
+    search.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    search.mockResolvedValue({
+      applications: [{ token: 'latest', label: '最新应用' }],
+      truncated: false,
+    });
+    await user.type(query(), 'abc');
+    expect(search).toHaveBeenCalledExactlyOnceWith('scope-1', 'a');
+    await act(async () =>
+      resolveFirst({
+        applications: [{ token: 'obsolete', label: '旧应用' }],
+        truncated: false,
+      }),
+    );
+    expect(search.mock.calls).toEqual([
+      ['scope-1', 'a'],
+      ['scope-1', 'abc'],
+    ]);
+    expect(
+      await screen.findByRole('option', { name: /最新应用/ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('旧应用')).toBeNull();
+    hosts.backends[0]!.status = 'offline';
+    replace({ ...hosts });
+    await user.keyboard('{Enter}');
+    expect(launch).not.toHaveBeenCalled();
+    expect(screen.queryByText('最新应用')).toBeNull();
+  });
+
+  it('keeps management open when a previous launch finishes mapping', async () => {
+    const { user, launch, replace, directory, dismiss } =
+      await setupAppSearch();
+    replace(directory(['工作站']));
+    let complete!: () => void;
+    launch.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve;
+        }),
+    );
+    await user.paste('D:\\tools\\atlas.exe');
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: '正在启动…' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '管理远端' }));
+    await act(async () => complete());
+    expect(
+      screen.getByRole('heading', { name: '管理远端' }),
+    ).toBeInTheDocument();
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+});
 function preview() {
   return screen.getByRole('region', { name: '窗口预览' });
 }
@@ -154,7 +334,45 @@ function backend(change: Partial<Backend>) {
   return [{ ...remoteDirectory.backends[0]!, ...change }];
 }
 
+// Deliver the WebView's initial visibility notification for newly observed rows.
+class VisibleRowObserver {
+  constructor(
+    private readonly notify: (
+      entries: Partial<IntersectionObserverEntry>[],
+    ) => void,
+  ) {}
+  observe(row: Element) {
+    queueMicrotask(() => this.notify([{ target: row, isIntersecting: true }]));
+  }
+  unobserve() {}
+  disconnect() {}
+}
+
 describe('Windows Remote launcher', () => {
+  it('enters a regular window before opening a form and rejects a late navigation after Win+R', async () => {
+    const { replace, gateway, user, activate } = await setup();
+    replace({ ...remoteDirectory, windows: [], backends: [] });
+    let entered!: () => void;
+    gateway.setLauncherPage.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          entered = resolve;
+        }),
+    );
+    await user.keyboard('{Enter}');
+    expect(gateway.setLauncherPage).toHaveBeenCalledWith('remotes');
+    expect(query()).toBeInTheDocument();
+    activate();
+    await act(async () => entered());
+    expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('search');
+    expect(query()).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('textbox', { name: '名称' })).toHaveFocus();
+    expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('remotes');
+    await user.keyboard('{Escape}');
+    expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('search');
+    expect(query()).toHaveFocus();
+  });
   it('discards a late native file selection after a fresh launcher activation', async () => {
     const { replace, gateway, user, activate } = await setup();
     replace({
@@ -367,23 +585,7 @@ describe('Windows Remote launcher', () => {
     expect(gateway.remotes.connect).not.toHaveBeenCalled();
   });
   it('keeps confirmed row artwork when another remote window opens or closes', async () => {
-    // Deliver the same initial visibility notification a WebView sends for
-    // each newly observed row. Previously all rows were observed again.
-    class RowObserver {
-      constructor(
-        private readonly notify: (
-          entries: Partial<IntersectionObserverEntry>[],
-        ) => void,
-      ) {}
-      observe(row: Element) {
-        queueMicrotask(() =>
-          this.notify([{ target: row, isIntersecting: true }]),
-        );
-      }
-      unobserve() {}
-      disconnect() {}
-    }
-    vi.stubGlobal('IntersectionObserver', RowObserver);
+    vi.stubGlobal('IntersectionObserver', VisibleRowObserver);
     try {
       const { gateway, replace } = await setup();
       const read = vi.fn(
@@ -423,6 +625,71 @@ describe('Windows Remote launcher', () => {
         '37',
       );
       expect(originalReads()).toHaveLength(initialReads);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('shares a running window icon with its launch entry and falls back to that entry when the source clears it', async () => {
+    vi.stubGlobal('IntersectionObserver', VisibleRowObserver);
+    try {
+      const { gateway, replace } = await setup();
+      const windowId = remoteDirectory.windows[0]!.id;
+      const launch = 'r1-launch-1-3-text';
+      const idle = 'r1-launch-1-3-idle';
+      let windowImage: string | undefined = '/live.png';
+      let invalidate!: (id: string, kind: AssetKind) => void;
+      const read = vi.fn(
+        async (id: string, kind: AssetKind): Promise<Artwork> => {
+          const url =
+            id === windowId
+              ? windowImage
+              : id === launch
+                ? '/text.png'
+                : '/idle.png';
+          return kind === 'Icon' && url
+            ? { kind: 'image', value: { width: 32, height: 32, url } }
+            : { kind: 'unavailable' };
+        },
+      );
+      Object.assign(gateway, {
+        windowAssets: {
+          read,
+          subscribe: async (listener: typeof invalidate) => {
+            invalidate = listener;
+            return () => {};
+          },
+        },
+      });
+      replace({
+        ...remoteDirectory,
+        backends: backend({
+          commands: {
+            launchers: [
+              { token: launch, label: '文字编辑器' },
+              { token: idle, label: '未启动的应用' },
+            ],
+            launchScope: 'scope-1',
+            launcherWindows: { [launch]: windowId },
+            closeApps: {},
+            returnControl: null,
+          },
+        }),
+      });
+      const image = (name: RegExp) =>
+        screen.getByRole('option', { name }).querySelector('img');
+      await waitFor(() => {
+        expect(image(/会议记录/)).toHaveAttribute('src', '/live.png');
+        expect(image(/文字编辑器/)).toHaveAttribute('src', '/live.png');
+        expect(image(/未启动的应用/)).toHaveAttribute('src', '/idle.png');
+      });
+      expect(read).not.toHaveBeenCalledWith(launch, 'Icon');
+      windowImage = undefined;
+      act(() => invalidate(windowId, 'Icon'));
+      await waitFor(() =>
+        expect(image(/文字编辑器/)).toHaveAttribute('src', '/text.png'),
+      );
+      expect(image(/会议记录/)).toBeNull();
+      expect(image(/未启动的应用/)).toHaveAttribute('src', '/idle.png');
     } finally {
       vi.unstubAllGlobals();
     }

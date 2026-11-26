@@ -64,6 +64,10 @@ fn main() {
                 host::select_remote_display,
                 host::run_remote_command,
                 #[cfg(windows)]
+                host::search_remote_applications,
+                #[cfg(windows)]
+                host::launch_remote_application,
+                #[cfg(windows)]
                 host::read_window_asset,
                 #[cfg(windows)]
                 host::exchange_clipboard,
@@ -76,6 +80,7 @@ fn main() {
                 host::set_window_progress,
                 host::show_library,
                 host::dismiss_launcher,
+                launcher::set_launcher_page,
                 #[cfg(windows)]
                 profile_commands::list_remote_profiles,
                 #[cfg(windows)]

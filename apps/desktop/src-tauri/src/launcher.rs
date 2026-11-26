@@ -93,6 +93,11 @@ pub fn initialize(
 }
 
 fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
+    // The search surface is topmost. Configuration uses an ordinary window
+    // so another app can cover it while the user copies an address or path.
+    if !window.is_always_on_top()? {
+        return Ok(());
+    }
     // WebView focus events can be queued behind a native activation (for
     // example the single-instance WM_COPYDATA callback). Do not hide a window
     // that has already regained foreground by the time its old event arrives.
@@ -159,12 +164,36 @@ fn report_shortcut_unavailable(app: &AppHandle) {
 
 pub fn show(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
+    window
+        .set_always_on_top(true)
+        .map_err(|error| error.to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     window
         .emit("launcher-activated", ())
         .map_err(|error| error.to_string())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LauncherPage {
+    Search,
+    Remotes,
+}
+
+#[tauri::command]
+pub(crate) fn set_launcher_page(view: WebviewWindow, page: LauncherPage) -> Result<(), String> {
+    crate::host::authorize(&view, None)?;
+    let search = matches!(page, LauncherPage::Search);
+    view.set_always_on_top(search)
+        .map_err(|error| error.to_string())?;
+    if search {
+        // A connection can finish in the background and return its form to
+        // search without producing another focus event.
+        dismiss_if_inactive(&view).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn show_or_report(app: &AppHandle) {

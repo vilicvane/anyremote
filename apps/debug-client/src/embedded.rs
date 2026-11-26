@@ -27,6 +27,10 @@ pub struct EmbeddedDirectory {
     /// Host confirmation that the preceding desktop's native resources have retired.
     pub desktop_ready_revision: Option<u64>,
     pub launchers: Vec<anyremote_session::LauncherInfo>,
+    /// This peer supports lazy icon reads for authorized launchers.
+    pub launcher_icons: bool,
+    pub app_search: bool,
+    pub launch_by_path: bool,
     pub windows_session: Option<anyremote_session::WindowsSessionInfo>,
     pub attachments: Vec<Attachment>,
     pub selected_attachment: Option<u64>,
@@ -57,6 +61,23 @@ pub enum EmbeddedEvent {
         window_id: u64,
     },
     Directory(Box<EmbeddedDirectory>),
+    ApplicationSearchResults {
+        id: u64,
+        connection_id: u64,
+        applications: Vec<anyremote_session::LauncherInfo>,
+        truncated: bool,
+    },
+    AppLaunched {
+        id: u64,
+        connection_id: u64,
+        app: anyremote_session::AppInfo,
+    },
+    LauncherIcon {
+        id: u64,
+        connection_id: u64,
+        launcher_id: String,
+        icon: Option<anyremote_session::WindowBitmap>,
+    },
     WindowAsset {
         id: u64,
         connection_id: u64,
@@ -305,17 +326,59 @@ impl EmbeddedClient {
         window_id: u64,
         kind: anyremote_session::WindowAssetKind,
     ) -> Result<()> {
+        ensure!(window_id != 0, "invalid window identity");
+        self.read_asset(
+            id,
+            connection_id,
+            crate::core::AssetRead::Window(window_id, kind),
+        )
+    }
+
+    /// Fetch the registered application's icon from a peer advertising launcher icons.
+    pub fn read_launcher_icon(
+        &self,
+        id: u64,
+        connection_id: u64,
+        launcher_id: String,
+    ) -> Result<()> {
+        self.read_asset(
+            id,
+            connection_id,
+            crate::core::AssetRead::LauncherIcon(launcher_id),
+        )
+    }
+
+    /// Search one connected peer's application catalog. A newer query supersedes the previous one.
+    pub fn search_applications(&self, id: u64, connection_id: u64, query: String) -> Result<()> {
+        ensure!(id != 0 && connection_id != 0, "invalid search identity");
+        self.events
+            .sender
+            .try_send(Incoming::CatalogRead {
+                id,
+                connection_id,
+                command: anyremote_session::Command::SearchApplications { query },
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    fn read_asset(
+        &self,
+        id: u64,
+        connection_id: u64,
+        target: crate::core::AssetRead,
+    ) -> Result<()> {
         ensure!(
-            id != 0 && connection_id != 0 && window_id != 0,
-            "invalid asset identity"
+            id != 0 && connection_id != 0,
+            "invalid asset request identity"
         );
         self.events
             .sender
-            .try_send(Incoming::ReadAsset {
+            .try_send(Incoming::CatalogRead {
                 id,
                 connection_id,
-                window_id,
-                kind,
+                command: target.into_command(),
             })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();

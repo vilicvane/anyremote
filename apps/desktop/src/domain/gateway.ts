@@ -6,6 +6,8 @@ import type {
   Progress,
   RemoteProfile,
   RemoteProfileDraft,
+  RemoteLaunchTarget,
+  RemoteSearchResults,
 } from './model';
 
 export interface RemoteProfiles {
@@ -36,6 +38,11 @@ export interface ClipboardExchange {
 
 /** Session data and intent boundary. Native handles and transport details stay in adapters. */
 export interface ClientGateway {
+  searchApplications?(
+    scope: string,
+    query: string,
+  ): Promise<RemoteSearchResults>;
+  launchApplication?(scope: string, target: RemoteLaunchTarget): Promise<void>;
   runRemoteCommand?(token: string): Promise<void>;
   readonly environment: 'desktop' | 'browser';
   readonly windowAssets?: WindowAssets;
@@ -52,6 +59,8 @@ export interface ClientGateway {
   controlMedia(sessionId: string, action: MediaAction): Promise<void>;
   setProgress(windowId: string, progress: Progress): Promise<void>;
   showLibrary(): Promise<void>;
+  /** Switch the native entry window between transient search and regular pages. */
+  setLauncherPage?(page: 'search' | 'remotes'): Promise<void>;
   /** Dismiss the launcher without closing mappings or ending the session. */
   dismissLauncher(): Promise<void>;
   /** A native shortcut or entry point requested a fresh launcher interaction. */

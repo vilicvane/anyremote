@@ -3,17 +3,25 @@ import type { WindowEntry } from '../domain/model';
 import { AppIcon } from './primitives';
 import './window-thumbnail.css';
 
-export function WindowThumbnail({ entry }: { entry: WindowEntry }) {
+interface ThumbnailProps {
+  entry: WindowEntry;
+  decoded?: boolean;
+}
+
+export function WindowThumbnail({ entry, decoded }: ThumbnailProps) {
   return (
     <ThumbnailImage
       key={`${entry.window.id}:${entry.window.thumbnail?.url ?? ''}`}
       entry={entry}
+      decoded={decoded}
     />
   );
 }
 
-function ThumbnailImage({ entry }: { entry: WindowEntry }) {
-  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+function ThumbnailImage({ entry, decoded }: ThumbnailProps) {
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>(
+    decoded ? 'ready' : 'loading',
+  );
   const thumbnail = entry.window.thumbnail;
 
   return (

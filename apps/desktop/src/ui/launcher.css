@@ -642,3 +642,18 @@
   font: inherit;
   cursor: pointer;
 }
+
+.launcher-search-note {
+  margin: 6px 18px 12px;
+  color: var(--launcher-muted);
+  font-size: 12px;
+}
+
+.launcher-search-note button {
+  margin-inline-start: 8px;
+}
+
+.launcher-pick-hint {
+  color: var(--launcher-muted);
+  font-size: 12px;
+}

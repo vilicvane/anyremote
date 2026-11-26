@@ -1,7 +1,7 @@
 use super::*;
 use anyremote_session::{Geometry, WindowInfo};
 
-fn source() -> EmbeddedDirectory {
+pub(super) fn source() -> EmbeddedDirectory {
     let window = WindowInfo {
         window_id: u64::MAX,
         app_id: u64::MAX - 1,
@@ -36,6 +36,9 @@ fn source() -> EmbeddedDirectory {
         desktop_ready_revision: Some(1),
         input_desktop: Some((1, anyremote_session::InputDesktopState::DefaultActive)),
         launchers: Vec::new(),
+        app_search: false,
+        launch_by_path: false,
+        launcher_icons: false,
         windows_session: None,
         attachments: vec![Attachment {
             id: 7,
@@ -139,4 +142,184 @@ fn projected_ids_keep_host_precision_and_only_independent_windows_are_candidates
         config.project(attempt, &source).windows[0].id,
         result.windows[0].id
     );
+}
+
+#[test]
+fn launcher_icon_follows_the_foreground_instance_and_uses_stable_window_ids() {
+    use anyremote_session::{AppInfo, AppState, LauncherInfo};
+    let config = RemoteConfig::profile(
+        "host".into(),
+        "Host".into(),
+        ([127, 0, 0, 1], 4711).into(),
+        PathBuf::new(),
+    );
+    let mut state = source();
+    state.apps = ["editor", "editor", "idle"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| AppInfo {
+            app_id: i as u64 + 1,
+            launcher_id: Some(id.into()),
+            label: "Same".into(),
+            process_id: None,
+            state: AppState::Running,
+        })
+        .collect();
+    state.launchers = ["editor", "idle"]
+        .map(|id| LauncherInfo {
+            id: id.into(),
+            label: "Same".into(),
+        })
+        .to_vec();
+    let template = state.windows[0].clone();
+    state.windows = vec![
+        WindowInfo {
+            app_id: 1,
+            window_id: 4,
+            minimized: true,
+            ..template.clone()
+        },
+        WindowInfo {
+            app_id: 1,
+            window_id: 5,
+            ..template.clone()
+        },
+        WindowInfo {
+            app_id: 2,
+            window_id: 7,
+            foreground: true,
+            ..template.clone()
+        },
+        WindowInfo {
+            app_id: 3,
+            window_id: 1,
+            role: WindowRole::Owned,
+            ..template.clone()
+        },
+        WindowInfo {
+            app_id: 3,
+            window_id: 2,
+            visible: false,
+            ..template
+        },
+    ];
+    let icons = |state: &EmbeddedDirectory, attempt| {
+        let commands = config
+            .project(Attempt(attempt), state)
+            .backends
+            .remove(0)
+            .commands;
+        commands
+            .launchers
+            .into_iter()
+            .map(|l| commands.launcher_windows.get(&l.token).cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(icons(&state, 8), [Some("r8-w-11-21-7".into()), None]);
+    state.windows[2].foreground = false;
+    state.windows.reverse();
+    assert_eq!(icons(&state, 9), [Some("r9-w-11-21-5".into()), None]);
+    state.windows.retain(|w| w.minimized);
+    assert_eq!(icons(&state, 8), [Some("r8-w-11-21-4".into()), None]);
+    // A search result may still be visible while its new window appears.
+    // Its running icon follows the same directory even without a preset entry.
+    state.launchers.clear();
+    let commands = config
+        .project(Attempt(8), &state)
+        .backends
+        .remove(0)
+        .commands;
+    assert!(commands.launchers.is_empty());
+    assert_eq!(
+        commands
+            .launcher_windows
+            .get("r8-launch-11-21-editor")
+            .map(String::as_str),
+        Some("r8-w-11-21-4"),
+    );
+}
+
+#[test]
+fn launcher_icon_reads_are_scoped_to_advertised_sources_kind_and_connection() {
+    use anyremote_session::{LauncherInfo, WindowAsset, WindowBitmap};
+    use assets::PendingAsset;
+    let config = RemoteConfig::profile(
+        "host".into(),
+        "Host".into(),
+        ([127, 0, 0, 1], 4712).into(),
+        PathBuf::new(),
+    );
+    let remote = RemoteSession::new(config, Attempt(1), |_| {}, |_, _| {});
+    let directory = |launcher_icons, advertised| {
+        let mut state = source();
+        state.launcher_icons = launcher_icons;
+        if advertised {
+            state.launchers.push(LauncherInfo {
+                id: "editor".into(),
+                label: "Text".into(),
+            });
+        }
+        remote
+            .observer
+            .event(EmbeddedEvent::Directory(Box::new(state)));
+    };
+    directory(false, true);
+    let read = |key, kind| tauri::async_runtime::block_on(remote.read_asset(key, kind));
+    let key = "launch-11-21-editor";
+    assert_eq!(
+        read(key, WindowAssetKind::Icon),
+        Ok(WindowAsset::Unavailable(WindowAssetKind::Icon))
+    );
+    assert!(read("launch-11-21-other", WindowAssetKind::Icon).is_err());
+    assert!(read("launch-11-22-editor", WindowAssetKind::Icon).is_err());
+    assert!(read(key, WindowAssetKind::Thumbnail).is_err());
+    assert_eq!(remote.observer.observed.lock().unwrap().next_id, 0);
+    directory(true, true);
+    let pending = || {
+        let (done, reply) = tokio::sync::watch::channel(None);
+        remote.observer.observed.lock().unwrap().reads.insert(
+            1,
+            PendingAsset {
+                target: AssetTarget::LauncherIcon("editor".into()),
+                done,
+            },
+        );
+        reply
+    };
+    let pixel = WindowBitmap {
+        width: 1,
+        height: 1,
+        rgba: vec![10, 20, 30, 255],
+    };
+    let response = |connection_id, launcher_id: &str| EmbeddedEvent::LauncherIcon {
+        id: 1,
+        connection_id,
+        launcher_id: launcher_id.into(),
+        icon: Some(pixel.clone()),
+    };
+    for event in [
+        response(99, "editor"),
+        response(21, "other"),
+        EmbeddedEvent::WindowAsset {
+            id: 1,
+            connection_id: 21,
+            window_id: 1,
+            asset: WindowAsset::Icon(pixel.clone()),
+        },
+    ] {
+        let reply = pending();
+        remote.observer.event(event);
+        assert!(reply.borrow().as_ref().unwrap().is_err());
+    }
+    let reply = pending();
+    remote.observer.event(response(21, "editor"));
+    assert_eq!(
+        reply.borrow().as_ref().unwrap().as_deref().unwrap(),
+        &WindowAsset::Icon(pixel.clone())
+    );
+    let reply = pending();
+    directory(true, false);
+    remote.observer.event(response(21, "editor"));
+    assert!(reply.has_changed().is_err());
+    assert!(read(key, WindowAssetKind::Icon).is_err());
 }

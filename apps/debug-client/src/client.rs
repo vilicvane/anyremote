@@ -417,6 +417,9 @@ impl Client {
                 input_desktop: self.core.input_desktop,
                 desktop_ready_revision: self.core.desktop_ready_revision,
                 launchers: self.core.launchers.clone(),
+                launcher_icons: self.core.launcher_icons,
+                app_search: self.core.app_search,
+                launch_by_path: self.core.launch_by_path,
                 windows_session: self.core.windows_session().cloned(),
                 attachments: self.core.retained.values().cloned().collect(),
                 selected_attachment: self
@@ -564,6 +567,49 @@ impl Client {
                         observer(EmbeddedEvent::WindowAttention {
                             connection_id,
                             window_id,
+                        });
+                    }
+                }
+                Effect::AppLaunched {
+                    id,
+                    connection_id,
+                    app,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::AppLaunched {
+                            id,
+                            connection_id,
+                            app,
+                        });
+                    }
+                }
+                Effect::ApplicationSearchResults {
+                    id,
+                    connection_id,
+                    applications,
+                    truncated,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::ApplicationSearchResults {
+                            id,
+                            connection_id,
+                            applications,
+                            truncated,
+                        });
+                    }
+                }
+                Effect::LauncherIcon {
+                    id,
+                    connection_id,
+                    launcher_id,
+                    icon,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::LauncherIcon {
+                            id,
+                            connection_id,
+                            launcher_id,
+                            icon,
                         });
                     }
                 }
@@ -1364,23 +1410,17 @@ impl Client {
                     });
                 }
             }
-            Incoming::ReadAsset {
+            Incoming::CatalogRead {
                 id,
                 connection_id,
-                window_id,
-                kind,
+                command,
             } => {
-                let result = if self.core.connection_id == Some(connection_id) {
-                    self.core
-                        .control(
-                            id,
-                            Control::ReadWindowAsset { window_id, kind },
-                            Instant::now(),
-                        )
-                        .map(|_| ())
-                } else {
-                    Err(anyhow::anyhow!("remote connection changed"))
-                };
+                let result =
+                    if self.core.connection_id == Some(connection_id) && !self.core.duplicate(id) {
+                        self.core.control(id, command, Instant::now()).map(|_| ())
+                    } else {
+                        Err(anyhow::anyhow!("remote connection changed"))
+                    };
                 if let Err(error) = result
                     && let Some(observer) = &self.observer
                 {

@@ -4,15 +4,41 @@ use super::*;
 #[derive(Clone, Debug)]
 pub enum DesktopAction {
     Launch(String),
+    LaunchExecutable(String),
     CloseApp(u64),
     ReturnLocal(u64),
 }
 
 impl DesktopAction {
+    pub(super) fn is_launch(&self) -> bool {
+        matches!(self, Self::Launch(_) | Self::LaunchExecutable(_))
+    }
+
+    pub(super) fn complete(&self, core: &ClientCore, id: u64, event: &ServerEvent) -> Effect {
+        match (self.result(event), event) {
+            (Ok(()), ServerEvent::AppLaunched { app, .. }) => {
+                match core.connection_id.filter(|_| core.remote_allowed()) {
+                    Some(connection_id) => Effect::AppLaunched {
+                        id,
+                        connection_id,
+                        app: app.clone(),
+                    },
+                    None => {
+                        Effect::SelectionResult(id, Err("remote launch authority changed".into()))
+                    }
+                }
+            }
+            (result, _) => Effect::SelectionResult(id, result),
+        }
+    }
+
     pub(super) fn result(&self, event: &ServerEvent) -> Result<(), String> {
         let acknowledged = match (self, event) {
             (Self::Launch(expected), ServerEvent::AppLaunched { app, .. }) => {
                 app.launcher_id.as_ref() == Some(expected)
+            }
+            (Self::LaunchExecutable(_), ServerEvent::AppLaunched { app, .. }) => {
+                app.launcher_id.is_none()
             }
             (Self::CloseApp(id), ServerEvent::AppCloseRequested { app, .. }) => id == &app.app_id,
             (Self::ReturnLocal(_), ServerEvent::LocalReturnRequested { .. }) => true,
@@ -40,7 +66,10 @@ impl ClientCore {
         let wire = match &action {
             DesktopAction::Launch(launcher) => {
                 ensure!(
-                    self.launchers.iter().any(|l| l.id == *launcher),
+                    self.launchers
+                        .iter()
+                        .chain(&self.search_results)
+                        .any(|l| l.id == *launcher),
                     "remote launcher is unavailable"
                 );
                 self.control(
@@ -50,6 +79,9 @@ impl ClientCore {
                     },
                     now,
                 )?
+            }
+            DesktopAction::LaunchExecutable(path) => {
+                self.control(id, Command::LaunchExecutable { path: path.clone() }, now)?
             }
             DesktopAction::CloseApp(app_id) => {
                 ensure!(

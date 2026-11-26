@@ -245,11 +245,11 @@ impl Host {
         window_id: &str,
         kind: anyremote_session::WindowAssetKind,
     ) -> Result<anyremote_session::WindowAsset, String> {
-        {
+        let (remote, local) = self.route(window_id)?;
+        if !local.starts_with("launch-") || kind != anyremote_session::WindowAssetKind::Icon {
             let directory = self.directory.lock().map_err(|_| "工作区状态不可用。")?;
             directory.validate_open(window_id)?;
         }
-        let (remote, local) = self.route(window_id)?;
         remote.read_asset(local, kind).await
     }
 
@@ -383,6 +383,32 @@ pub async fn run_remote_command(
         return remote.run_command(local).await;
     }
     Err("当前连接不提供此操作。".into())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn search_remote_applications(
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    scope: String,
+    query: String,
+) -> Result<crate::model::ApplicationSearch, String> {
+    authorize(&view, None)?;
+    let (remote, local) = host.route(&scope)?;
+    remote.search_applications(local, query).await
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn launch_remote_application(
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    scope: String,
+    target: crate::model::LaunchTarget,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    let (remote, local) = host.route(&scope)?;
+    remote.launch_application(local, target).await
 }
 
 #[tauri::command]

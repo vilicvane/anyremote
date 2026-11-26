@@ -5,13 +5,60 @@ use serde::Serialize;
 use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 use tokio::sync::watch;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AssetTarget {
+    Window(u64, WindowAssetKind),
+    LauncherIcon(String),
+}
+
 pub(super) struct PendingAsset {
-    pub window: u64,
-    pub kind: WindowAssetKind,
+    pub target: AssetTarget,
     pub done: watch::Sender<Option<Result<Arc<WindowAsset>, String>>>,
 }
 
 pub(super) type AssetReads = HashMap<u64, PendingAsset>;
+
+impl super::Observer {
+    pub(super) fn complete_asset(
+        &self,
+        id: u64,
+        connection_id: u64,
+        target: AssetTarget,
+        asset: WindowAsset,
+    ) {
+        let (read, current) = {
+            let mut state = self.observed.lock().unwrap();
+            let Some(read) = state.reads.remove(&id) else {
+                return;
+            };
+            let current = state.connection.filter(|(_, connection)| {
+                *connection == connection_id
+                    && state.allowed
+                    && read.target == target
+                    && match &target {
+                        AssetTarget::Window(..) => true,
+                        AssetTarget::LauncherIcon(launcher) => {
+                            state.launcher_icons && state.accepts_launcher(launcher)
+                        }
+                    }
+            });
+            (read, current)
+        };
+        let result =
+            current
+                .ok_or_else(|| "远端目标已变化。".into())
+                .map(|(session, connection)| {
+                    if let AssetTarget::Window(window, _) = target {
+                        crate::shell::apply_remote_viewer_asset(
+                            &self.attempt.window(session, connection, window),
+                            &asset,
+                        );
+                    }
+                    Arc::new(asset)
+                });
+        let _ = read.done.send(Some(result));
+    }
+}
 
 // Release a queued read even if its last caller leaves during semaphore admission.
 struct ReadOwner<'a> {
@@ -37,25 +84,35 @@ impl super::RemoteSession {
         key: &str,
         kind: WindowAssetKind,
     ) -> Result<WindowAsset, String> {
-        let (session, connection, window, id, mut reply, owner) = {
+        let (session, connection, target, id, mut reply, owner) = {
             let mut state = self.observer.observed.lock().unwrap();
             let (session, connection) = state
                 .connection
                 .filter(|_| state.allowed)
                 .ok_or("窗口访问已结束。")?;
-            let window = key
+            let target = if let Some(window) = key
                 .strip_prefix(&format!("w-{session}-{connection}-"))
                 .and_then(|id| id.parse().ok())
-                .ok_or("窗口所属连接已变化。")?;
-            if let Some((id, read)) = state
-                .reads
-                .iter()
-                .find(|(_, r)| r.kind == kind && r.window == window)
             {
+                AssetTarget::Window(window, kind)
+            } else if kind == WindowAssetKind::Icon
+                && let Some(launcher) = key.strip_prefix(&format!("launch-{session}-{connection}-"))
+            {
+                if !state.accepts_launcher(launcher) {
+                    return Err("远端应用已不可用。".into());
+                }
+                if !state.launcher_icons {
+                    return Ok(WindowAsset::Unavailable(kind));
+                }
+                AssetTarget::LauncherIcon(launcher.to_owned())
+            } else {
+                return Err("目标所属连接已变化。".into());
+            };
+            if let Some((id, read)) = state.reads.iter().find(|(_, r)| r.target == target) {
                 (
                     session,
                     connection,
-                    window,
+                    target,
                     *id,
                     read.done.subscribe(),
                     None,
@@ -67,11 +124,17 @@ impl super::RemoteSession {
                 state.next_id = state.next_id.checked_add(1).ok_or("操作标识已耗尽。")?;
                 let id = state.next_id;
                 let (done, reply) = watch::channel(None);
-                state.reads.insert(id, PendingAsset { window, kind, done });
+                state.reads.insert(
+                    id,
+                    PendingAsset {
+                        target: target.clone(),
+                        done,
+                    },
+                );
                 (
                     session,
                     connection,
-                    window,
+                    target,
                     id,
                     reply,
                     Some(ReadOwner { session: self, id }),
@@ -93,15 +156,20 @@ impl super::RemoteSession {
                     if !state.allowed
                         || state.connection != Some((session, connection))
                         || !state.reads.contains_key(&id)
+                        || matches!(&target, AssetTarget::LauncherIcon(id) if !state.launcher_icons || !state.accepts_launcher(id))
                     {
                         return Err("窗口已变化。".into());
                     }
-                    runtime
-                        .client
-                        .as_ref()
-                        .ok_or("Windows Remote 未连接。")?
-                        .read_window_asset(id, connection, window, kind)
-                        .map_err(|e| e.to_string())?;
+                    let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
+                    match target {
+                        AssetTarget::Window(window, kind) => {
+                            client.read_window_asset(id, connection, window, kind)
+                        }
+                        AssetTarget::LauncherIcon(launcher) => {
+                            client.read_launcher_icon(id, connection, launcher)
+                        }
+                    }
+                    .map_err(|e| e.to_string())?;
                 }
                 Some(permit)
             } else {

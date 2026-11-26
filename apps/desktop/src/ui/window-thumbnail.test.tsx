@@ -5,6 +5,17 @@ import { windowEntries } from '../domain/model';
 import { WindowThumbnail } from './window-thumbnail';
 
 describe('window thumbnail', () => {
+  it('displays a predecoded selection in the first render', async () => {
+    const entries = windowEntries(await new BrowserGateway().snapshot());
+    const view = render(<WindowThumbnail entry={entries[0]!} decoded />);
+    view.rerender(<WindowThumbnail entry={entries[1]!} decoded />);
+    expect(screen.getByRole('img')).toHaveAttribute(
+      'src',
+      entries[1]!.window.thumbnail?.url,
+    );
+    expect(screen.queryByText('正在加载预览…')).not.toBeInTheDocument();
+  });
+
   it('never displays a previous window image when the next image has not loaded', async () => {
     const entries = windowEntries(await new BrowserGateway().snapshot());
     const first = entries[0]!;

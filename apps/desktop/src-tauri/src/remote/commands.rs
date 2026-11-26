@@ -21,6 +21,12 @@ pub(super) fn project(
         };
     }
     RemoteCommands {
+        launch_scope: Some(
+            attempt.bind(super::launch::Grant::from_directory(source).scope((session, connection))),
+        ),
+        app_search: source.app_search,
+        launch_by_path: source.launch_by_path,
+        launcher_windows: Default::default(),
         launchers: source
             .launchers
             .iter()
@@ -92,16 +98,28 @@ fn action(token: &str, session: (u64, u64)) -> Result<DesktopAction, String> {
 
 impl RemoteSession {
     pub(crate) async fn run_command(&self, token: &str) -> Result<(), String> {
-        let session = self
-            .observer
-            .observed
-            .lock()
-            .unwrap()
-            .connection
-            .ok_or("Windows Remote 未连接。")?;
+        let (session, grant) = {
+            let state = self.observer.observed.lock().unwrap();
+            (
+                state.connection.ok_or("Windows Remote 未连接。")?,
+                state.launch.grant,
+            )
+        };
         let action = action(token, session)?;
-        self.mapping_step(session, |c, id| c.desktop_action(id, session.1, action))
-            .await
+        if matches!(action, DesktopAction::Launch(_)) {
+            return self
+                .launch_application(
+                    &grant.scope(session),
+                    crate::model::LaunchTarget::Launcher {
+                        token: self.attempt().bind(token),
+                    },
+                )
+                .await;
+        }
+        self.mapping_step(session, None, |c, id| {
+            c.desktop_action(id, session.1, action)
+        })
+        .await
     }
 }
 

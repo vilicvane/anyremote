@@ -12,6 +12,8 @@ import {
   assetKindSchema,
   artworkSchema,
   remoteProfileSchema,
+  remoteSearchResultsSchema,
+  type RemoteLaunchTarget,
   type DirectorySnapshot,
   type MediaAction,
   type Progress,
@@ -58,11 +60,28 @@ export class DesktopGateway implements ClientGateway {
     await invoke('run_remote_command', { token });
   }
 
+  async searchApplications(scope: string, query: string) {
+    return remoteSearchResultsSchema.parse(
+      await invoke('search_remote_applications', { scope, query }),
+    );
+  }
+
+  async launchApplication(
+    scope: string,
+    target: RemoteLaunchTarget,
+  ): Promise<void> {
+    await invoke('launch_remote_application', { scope, target });
+  }
+
   async snapshot() {
     return snapshotSchema.parse(await invoke('directory_snapshot'));
   }
   async showLibrary() {
     await invoke('show_library');
+  }
+
+  async setLauncherPage(page: 'search' | 'remotes') {
+    await invoke('set_launcher_page', { page });
   }
 
   async dismissLauncher() {
