@@ -38,6 +38,8 @@ mod fixture;
 #[cfg(windows)]
 mod input_broker;
 #[cfg(windows)]
+mod local_executable;
+#[cfg(windows)]
 mod logging;
 #[cfg(windows)]
 mod microphone;
@@ -150,6 +152,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     let mut log_directory: Option<PathBuf> = None;
     let mut input_broker: Option<PathBuf> = None;
     let mut settings = runtime::Settings {
+        launch_grants: Default::default(),
         windows: Vec::new(),
         app_windows: Vec::new(),
         fixture: false,
@@ -188,6 +191,8 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
             "--desktop" => settings.desktop = true,
+            "--allow-app-search" => settings.launch_grants.app_search = true,
+            "--allow-launch-by-path" => settings.launch_grants.launch_by_path = true,
             "--allow-clipboard-exchange" => settings.clipboard_exchange = true,
             "--allow-app-audio" => settings.app_audio = true,
             "--virtual-microphone-endpoint" => {
@@ -252,7 +257,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--desktop [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--allow-app-search] [--allow-launch-by-path] [--desktop [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }

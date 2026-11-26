@@ -135,6 +135,7 @@ impl Bridge {
 }
 
 pub(crate) struct Settings {
+    pub(crate) launch_grants: crate::applications::LaunchGrants,
     pub(crate) windows: Vec<usize>,
     pub(crate) app_windows: Vec<usize>,
     pub(crate) fixture: bool,
@@ -300,7 +301,12 @@ pub(crate) fn run(
         );
         let tracker = WindowTracker::new()?;
         let mut catalog = Catalog::default();
-        let applications = Applications::new(settings.launchers.as_deref(), thread_id, WAKE)?;
+        let applications = Applications::new(
+            settings.launchers.as_deref(),
+            thread_id,
+            WAKE,
+            settings.launch_grants,
+        )?;
         let mut handles: Vec<_> = settings
             .app_windows
             .into_iter()
@@ -312,7 +318,7 @@ pub(crate) fn run(
         }
         ensure!(
             !handles.is_empty() || applications.configured() || settings.desktop,
-            "provide --window HWND, --app-window HWND, --fixture, --launchers or --desktop"
+            "provide window, desktop, fixture or application authorization"
         );
         for (hwnd, process_windows) in handles {
             let target = tracker.track(HWND(hwnd as *mut _))?;
@@ -885,8 +891,10 @@ impl Runtime {
                 },
             ),
             Command::ListLaunchers
+            | Command::SearchApplications { .. }
             | Command::ListApps
             | Command::LaunchApp { .. }
+            | Command::LaunchExecutable { .. }
             | Command::CloseApp { .. } => unreachable!("APP commands dispatched above"),
             Command::WindowsSessionStatus | Command::ReturnLocal { .. } => {
                 unreachable!("session commands dispatched above")

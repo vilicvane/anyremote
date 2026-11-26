@@ -25,6 +25,8 @@ param(
     [string]$Listen = '0.0.0.0:47990',
     [switch]$Software,
     [switch]$Desktop,
+    [switch]$AllowAppSearch,
+    [switch]$AllowLaunchByPath,
     [switch]$AllowAppAudio,
     [switch]$AllowClipboardExchange,
     [ValidateNotNullOrEmpty()][string]$VirtualMicrophoneEndpoint,
@@ -79,6 +81,8 @@ try {
         '--credential-file', (Get-SessionInstallerPath $CredentialFile), '--user', $UserName, '--domain', $Domain, '--listen', $Listen)
     if ($Software) { $arguments += '--software' }
     if ($Desktop) { $arguments += '--desktop' }
+    if ($AllowAppSearch) { $arguments += '--allow-app-search' }
+    if ($AllowLaunchByPath) { $arguments += '--allow-launch-by-path' }
     if ($AllowAppAudio) { $arguments += '--allow-app-audio' }
     if ($AllowClipboardExchange) { $arguments += '--allow-clipboard-exchange' }
     if ($VirtualMicrophoneEndpoint) { $arguments += @('--virtual-microphone-endpoint', $VirtualMicrophoneEndpoint) }

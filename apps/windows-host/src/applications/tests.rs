@@ -30,7 +30,7 @@ fn configured_arguments_roundtrip_through_windows_parser() {
         arguments: values.iter().map(|s| (*s).to_owned()).collect(),
         directory: None,
     };
-    let command = command_line(&launcher).unwrap();
+    let command = command_line(&launcher.executable, &launcher.arguments).unwrap();
     let mut count = 0;
     // SAFETY: command is null terminated; native output is freed exactly once.
     unsafe {
@@ -55,9 +55,65 @@ fn command_line_rejects_nul_and_oversized_launches() {
         arguments: vec!["a\0b".into()],
         directory: None,
     };
-    assert!(command_line(&launcher).is_err());
+    assert!(command_line(&launcher.executable, &launcher.arguments).is_err());
     launcher.arguments = vec!["a".repeat(32767)];
-    assert!(command_line(&launcher).is_err());
+    assert!(command_line(&launcher.executable, &launcher.arguments).is_err());
+}
+
+#[test]
+fn direct_launch_preserves_the_literal_file_and_uses_its_own_job() {
+    let directory = std::env::temp_dir().join(format!(
+        "AnyRemote O'Brien {} {}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("路径 fixture.exe"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let fixture = Fixture(directory);
+    let executable = fixture.0.join("路径 fixture.exe");
+    // This private, hidden console fixture exits without any arguments or UI.
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    std::fs::copy(system.join("hostname.exe"), &executable).unwrap();
+    let path = executable.to_str().unwrap();
+    let mut apps = Applications::new(
+        None,
+        0,
+        0,
+        LaunchGrants {
+            app_search: false,
+            launch_by_path: true,
+        },
+    )
+    .unwrap();
+    let info = apps.launch(41, LaunchSource::Path(path)).unwrap();
+    info.validate().unwrap();
+    assert_eq!(
+        (info.app_id, info.launcher_id, info.label.as_str()),
+        (41, None, "路径 fixture")
+    );
+    assert!(info.process_id.is_some());
+    assert!(apps.launchers().is_empty());
+    let app = &apps.apps[&41];
+    let mut belongs = windows::core::BOOL(0);
+    // SAFETY: the new APP owns both retained handles through this assertion.
+    unsafe {
+        IsProcessInJob(app.root.0, Some(app.job.0), &mut belongs).unwrap();
+        assert_eq!(
+            WaitForSingleObject(app.root.0, 10_000),
+            windows::Win32::Foundation::WAIT_OBJECT_0
+        );
+    }
+    assert!(belongs.as_bool());
+    assert_eq!(app.exit_code(), Some(0));
 }
 
 /// The APP lifetime follows its actual job, including a child left behind by
@@ -120,9 +176,9 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
     };
     // This test does not create or activate windows; the completion worker's
     // wake target is deliberately unused and queries below use native handles.
-    let mut apps = Applications::new(None, 0, 0).unwrap();
+    let mut apps = Applications::new(None, 0, 0, Default::default()).unwrap();
     apps.launchers.insert(launcher.id.clone(), launcher);
-    apps.launch(1, "job-test").unwrap();
+    apps.launch(1, LaunchSource::Launcher("job-test")).unwrap();
     // SAFETY: handles are retained throughout both bounded process/event waits.
     unsafe {
         assert_eq!(WaitForSingleObject(ready.0, 10_000), WAIT_OBJECT_0);

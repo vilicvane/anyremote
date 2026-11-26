@@ -6,6 +6,9 @@ mod catalog_asset_tests;
 #[path = "launcher_icon_tests.rs"]
 mod launcher_icon_tests;
 
+#[path = "app_grant_tests.rs"]
+mod app_grant_tests;
+
 #[path = "audio_authority_tests.rs"]
 mod audio_authority_tests;
 
@@ -316,7 +319,7 @@ fn broker_runtime_with_supervisor(
         observation_recovery: None,
         catalog_fault: None,
         text: TextHost::new(None),
-        applications: Applications::new(None, 0, WAKE).unwrap(),
+        applications: Applications::new(None, 0, WAKE, Default::default()).unwrap(),
         application_fault: None,
         authority: crate::windows_session::tests::local_granted(),
         input_desktop: super::super::desktop_state::Observer::test_default(),

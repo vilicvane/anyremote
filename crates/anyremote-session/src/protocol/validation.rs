@@ -112,6 +112,8 @@ impl ControlRequest {
     /// Validate scalar wire limits before issuing native operations.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.command {
+            Command::SearchApplications { ref query } => super::validate_application_query(query)?,
+            Command::LaunchExecutable { ref path } => super::validate_executable_path(path)?,
             Command::LaunchApp {
                 launcher_id: ref id,
             }
@@ -475,6 +477,21 @@ impl ServerEvent {
                 launcher_id(id)?;
                 if let Some(image) = image {
                     image.validate_icon()?;
+                }
+            }
+            Self::ApplicationSearchResults { applications, .. } => {
+                anyhow::ensure!(
+                    applications.len() <= 32,
+                    "application search count exceeds limit"
+                );
+                for (index, application) in applications.iter().enumerate() {
+                    application.validate()?;
+                    anyhow::ensure!(
+                        !applications[..index]
+                            .iter()
+                            .any(|other| other.id == application.id),
+                        "duplicate application search identity"
+                    );
                 }
             }
             Self::Apps { apps, .. } => {

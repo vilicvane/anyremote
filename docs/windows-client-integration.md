@@ -13,7 +13,7 @@
 | 正式协调会话 | 本机选择已登录、Active／Unlocked 的会话，安装 provider／可信 IDD，用 `Start-WindowsSession.ps1` 明确接管；可带 `-Desktop` | 同一 build04 的 Medium03／High03 已分别通过九项 APP／桌面检查、持键归还、正式 Stop 后 APP 保留。High03 还验证了延迟超过45秒的真实 UAC、InputPrepared→远端 Activate、唯一 High owner 与组合清理；High04 另覆盖提权前端口占用失败的正式 Recover，其余取消／异常恢复独立验证 |
 | APP 文本附加配置 | host 配置已安装且已为目标用户启用的 `--text-service ABSOLUTE_DLL_PATH` | 普通权限 APP 的 TSF 组词、Unicode 提交与清理已有原生验收；安装工具目前限制实验 VM。桌面 TextOpen 明确返回 Unavailable，High 文本未接入 |
 
-`--desktop` 授权整个普通桌面的交互，包括任务栏、运行对话框与 launcher 列表外的 APP。launcher 白名单只限制协议 `LaunchApp`。High 助手在普通桌面处理已授权的高权限输入。一个 Windows 会话最多同时保留四个独立 APP 视图，整桌面视图独占显示映射。所有视图共用唯一的键鼠和文本控制权。
+`--desktop` 授权整个普通桌面的交互，包括任务栏、运行对话框与 launcher 列表外的 APP。协议启动使用本机给出的预设项、已安装应用搜索或完整路径授权。High 助手在普通桌面处理已授权的高权限输入。一个 Windows 会话最多同时保留四个独立 APP 视图，整桌面视图独占显示映射。所有视图共用唯一的键鼠和文本控制权。
 
 `Welcome` 发布协议版本、会话和连接身份，以及本机的 `app_audio`、`microphone`、`clipboard_exchange` 配置。对应的设备或交换操作仍须取得各自的终结回复。客户端可以依据本机配置呈现入口，并依据运行中的授权、设备状态和实际回复更新可用性。音频、交换、系统 Passkey 与安全桌面的进度见[附加通道说明](windows-client-channels.md)。
 
@@ -89,6 +89,8 @@ ControlRequest 的实际 JSON 示例：
 | --- | --- |
 | ListLaunchers | Launchers；launcher 配置在 host 启动时加载，没有后续变更推送 |
 | ReadLauncherIcon | LauncherIcon，含同一请求 ID、启动器 ID 和可选位图 |
+| SearchApplications | ApplicationSearchResults，含同一请求 ID、应用列表和截断标记 |
+| LaunchExecutable | AppLaunched，按本次启动的 app_id 关联后续窗口 |
 | ListApps／ListWindows／ListDisplays | Apps／Windows／Displays；目录后续还会收到变更推送 |
 | LaunchApp／CloseApp | AppLaunched／AppCloseRequested；窗口可晚于启动出现，只有 AppExited 表示受管理 Job 已空 |
 | Attach／AttachDesktop | Attached，含本轮 attachment 与 ViewInfo；不代表已获得输入权 |
@@ -110,6 +112,19 @@ ControlRequest 的实际 JSON 示例：
 每次连接先读取 `ListLaunchers`。只有该连接的 `Launchers.launcher_icons` 为 `true` 时，才按需发送 `{"id":10,"command":{"ReadLauncherIcon":{"launcher_id":"editor"}}}`。缺少此字段的 v4 Host 继续使用客户端占位图。目录只带名称和 ID，读取图标无需启动应用或打开窗口。
 
 Host 从本机配置的可执行文件读取内嵌图标。有资源时，`LauncherIcon.image` 使用与窗口图标相同的 `WindowBitmap`，上限为 48×48、逐行紧密排列的 straight RGBA8，线上以 base64 编码。没有可用资源时 `image` 为 `null`。启动器 ID 不存在时返回同一请求的 `Error(UnknownLauncher)`。同一 Host 的启动器图标和窗口资产共用八个读取名额。客户端按连接、请求 ID 和启动器 ID 匹配回复；两台主机上的同名 ID 可以有不同图标。
+
+### 搜索已安装应用和按路径启动
+
+每台 Host 可以单独开启以下两项权限。客户端从该连接的 `Launchers` 回执读取能力，缺少的字段按 `false` 处理。已有的预设启动项仍由 `ListLaunchers` 列出。
+
+| 本机 Host 选项 | 客户端能力字段 | 操作 |
+| --- | --- | --- |
+| `--allow-app-search` | `app_search` | 用 `SearchApplications { query }` 搜索远端应用名称或可执行文件名。每项含 `id` 和 `label`，可用该 ID 读取图标或发送 `LaunchApp`。 |
+| `--allow-launch-by-path` | `launch_by_path` | 用 `LaunchExecutable { path }` 发送远端本地固定磁盘上的完整 .exe 路径。支持空格、中文和文件名中的单引号。整段作为一个文件名，参数列表为空。 |
+
+PowerShell 启动入口的对应开关是 `-AllowAppSearch` 和 `-AllowLaunchByPath`。Host 启动时为当前远端用户读取经典程序的 App Paths 注册和开始菜单快捷方式。搜索文本限 128 个 UTF-8 字节，每次最多返回 32 项；`truncated` 表示建目录时读取不全，或本次匹配多于返回数量。新安装的程序在下次构建目录时可见。多远端客户端应在每个结果上保留连接身份，按用户选中的远端发送启动请求。
+
+两种启动均返回 `AppLaunched.app.app_id`。按路径启动时 `launcher_id` 为 `null`。等待同一会话出现该 `app_id` 的独立窗口再建立映射。若单实例程序把请求转交给已运行的进程，本次受管进程可以先退出，旧窗口仍归原进程。仅提供打包应用激活入口的程序，以及需要命令行参数或提权的快捷方式，均在本轮经典程序搜索的范围以外。Windows 对商店应用提供按应用模型 ID 激活的独立接口。[Microsoft 应用注册](https://learn.microsoft.com/en-us/windows/win32/shell/app-registration) · [打包应用激活](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication)
 
 ### APP 映射窗口的尺寸与手势
 

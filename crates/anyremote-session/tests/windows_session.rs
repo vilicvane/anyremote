@@ -60,6 +60,8 @@ fn catalogs_reject_duplicates_and_oversize_payloads() {
             request_id: id(),
             launchers: vec![launcher.clone(), launcher],
             launcher_icons: false,
+            app_search: false,
+            launch_by_path: false,
         }
         .validate()
         .is_err()
@@ -90,6 +92,8 @@ fn catalogs_reject_duplicates_and_oversize_payloads() {
             request_id: id(),
             launchers,
             launcher_icons: false,
+            app_search: false,
+            launch_by_path: false,
         }
         .validate()
         .is_err()

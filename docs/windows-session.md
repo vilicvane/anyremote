@@ -1,6 +1,6 @@
 # Windows 会话与 APP 宿主
 
-本阶段把显式选择的 Windows 登录、远端显示、配置启动的 APP 与 QUIC 调试协议接在一起。目标用户必须已登录，开始时处于明确的 Active / Unlocked 状态；锁定、锁态未知或非活动会话在创建 run journal、注册 provider 和发起连接前拒绝，需先在本机解锁。网络客户端不能选择任意用户、提交密码、传入可执行路径或恢复已撤销的授权。
+本阶段把显式选择的 Windows 登录、远端显示、配置启动的 APP 与 QUIC 调试协议接在一起。目标用户必须已登录，开始时处于明确的 Active / Unlocked 状态；锁定、锁态未知或非活动会话在创建 run journal、注册 provider 和发起连接前拒绝，需先在本机解锁。登录身份、凭据和已撤销授权的恢复均由本机管理。默认只允许客户端选择预设启动项。本机可分别用 `-AllowAppSearch` 和 `-AllowLaunchByPath` 开放已安装应用搜索和完整路径启动。[应用启动权限](windows-client-integration.md#搜索已安装应用和按路径启动)
 
 2026-10-29 已完成同会话 APP ↔ 单显示器桌面切换与普通桌面 OLE 捕获／安全取消检查点：`run-11` 八项桌面检查、`ole-product-13/14` 各 20 项原生 OLE 检查及 `regression-11` 的 36 项回归，共 84 项使用同一冻结 host/client 二进制通过。OLE 阶段四轮实际 Claude Opus 5.5 Extra 英文静态审查收尾无剩余阻断发现，详见 [OLE 验证记录](remote-debug.md#桌面-ole-验证记录2026-10-29)。后续协调器桌面检查点又通过启动失败的正式 Recover，以及 `-Desktop` 接管、持键归还和 Stop 后原 APP 保留，见下文。
 

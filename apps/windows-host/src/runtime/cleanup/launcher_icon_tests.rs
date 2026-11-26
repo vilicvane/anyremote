@@ -40,7 +40,8 @@ impl Config {
         Self(path)
     }
     fn install(&self, runtime: &mut Runtime) {
-        runtime.applications = Applications::new(Some(&self.0), 0, WAKE).unwrap();
+        runtime.applications =
+            Applications::new(Some(&self.0), 0, WAKE, Default::default()).unwrap();
     }
 }
 impl Drop for Config {
@@ -348,7 +349,10 @@ fn disconnected_and_reconfigured_launchers_never_publish_old_pixels() {
                 match case {
                     0 => runtime.message(Message::Disconnect { connection }),
                     1 => replacement.install(&mut runtime),
-                    _ => runtime.applications = Applications::new(None, 0, WAKE).unwrap(),
+                    _ => {
+                        runtime.applications =
+                            Applications::new(None, 0, WAKE, Default::default()).unwrap()
+                    }
                 }
                 assert_eq!(job.cancel.cancelled(), case == 0);
                 assert_eq!(runtime.assets.test_pending_len(), 1);

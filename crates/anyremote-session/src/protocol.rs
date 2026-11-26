@@ -21,6 +21,8 @@ pub enum InputDesktopState {
 mod assets;
 pub use assets::*;
 mod conversions;
+mod launchers;
+pub use launchers::{validate_application_query, validate_executable_path};
 mod validation;
 
 /// Nonzero correlation for exactly one request and its terminal reply.
@@ -302,6 +304,17 @@ pub enum Command {
     ReadLauncherIcon {
         launcher_id: String,
     },
+    /// Requires app_search in this connection's Launchers reply. Results are
+    /// locally configured/discovered launcher IDs, never executable paths.
+    SearchApplications {
+        query: String,
+    },
+    /// Requires launch_by_path in this connection's Launchers reply. This is
+    /// exactly one absolute remote executable path, never a command line.
+    /// Native admission still verifies the file and local-disk ownership.
+    LaunchExecutable {
+        path: String,
+    },
     ListApps,
     LaunchApp {
         launcher_id: String,
@@ -386,6 +399,21 @@ pub enum Command {
         attachment: u64,
     },
     Status,
+}
+
+impl Command {
+    /// Log control intent without executable paths or application search text.
+    pub fn diagnostic(&self) -> serde_json::Value {
+        match self {
+            Self::LaunchExecutable { .. } => {
+                serde_json::json!({"LaunchExecutable":{"path_redacted":true}})
+            }
+            Self::SearchApplications { .. } => {
+                serde_json::json!({"SearchApplications":{"query_redacted":true}})
+            }
+            _ => serde_json::json!(self),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,6 +693,19 @@ pub enum ServerEvent {
         /// Older v4 hosts omit this flag and must not receive the command.
         #[serde(default, skip_serializing_if = "is_false")]
         launcher_icons: bool,
+        /// Supports SearchApplications. Older v4 hosts default to false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        app_search: bool,
+        /// Supports LaunchExecutable. Older v4 hosts default to false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        launch_by_path: bool,
+    },
+    ApplicationSearchResults {
+        request_id: RequestId,
+        /// At most 32 distinct configured/discovered launcher IDs.
+        applications: Vec<LauncherInfo>,
+        /// More matching applications were omitted from this bounded reply.
+        truncated: bool,
     },
     /// Icon of a configured launcher, independent of any running APP/window.
     /// None means no image is available; pixels never exceed 48 by 48.
@@ -954,6 +995,7 @@ impl ServerEvent {
     pub fn request_id(&self) -> Option<RequestId> {
         match self {
             Self::Launchers { request_id, .. }
+            | Self::ApplicationSearchResults { request_id, .. }
             | Self::LauncherIcon { request_id, .. }
             | Self::Apps { request_id, .. }
             | Self::AppLaunched { request_id, .. }

@@ -44,14 +44,19 @@ There are two explicit window authorization scopes, with at most 64 starting win
 
 `--desktop` separately authorizes full ordinary-privilege interactive control of
 the current login's desktop, including Run, the taskbar and applications outside
-the launcher list. Launcher restrictions constrain the protocol launch command,
-not programs opened through the authorized desktop's system UI. Normal UIPI
+the launcher list. Protocol launch grants are configured independently of this desktop access. Normal UIPI
 boundaries still apply. The grant can be used alone or with window/launcher
 grants. Without it, `ListDisplays`
 returns an empty directory and `AttachDesktop` is rejected. The client chooses
 a current host-issued display ID, never an HMONITOR. `Start-RemoteDebug.ps1`
 and `Start-WindowsSession.ps1` expose the same explicit grant as `-Desktop`;
 the session coordinator forwards `--desktop` to its ordinary user host.
+
+`--allow-app-search` permits the paired client to search and start classic
+applications discovered for this user at Host startup. `--allow-launch-by-path`
+separately permits starting a local executable by its complete drive path with
+an empty argument list. Both grants default to off. These applications share
+the managed Job and window lifecycle described below. [Client protocol](../../docs/windows-client-integration.md#搜索已安装应用和按路径启动)
 
 `--launchers ABSOLUTE_JSON_PATH` adds configured launchers. Each definition has
 `id`, `label`, an existing absolute `executable`, `arguments`, and optional

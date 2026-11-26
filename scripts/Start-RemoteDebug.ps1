@@ -9,6 +9,8 @@ param(
     [string]$Launchers,
     [switch]$Fixture,
     [switch]$Desktop,
+    [switch]$AllowAppSearch,
+    [switch]$AllowLaunchByPath,
     [switch]$AllowAppAudio,
     [switch]$AllowClipboardExchange,
     [ValidateNotNullOrEmpty()][string]$VirtualMicrophoneEndpoint,
@@ -42,8 +44,8 @@ switch ($Mode) {
         & $binary identities --directory $IdentityDirectory
     }
     'Host' {
-        if (-not $Fixture -and -not $Desktop -and -not $Launchers -and $Window.Count -eq 0 -and $AppWindow.Count -eq 0) {
-            throw 'Select -Window HWND, -AppWindow HWND, -Launchers JSON, -Desktop, or -Fixture in a dedicated AnyRemote lab VM.'
+        if (-not ($Fixture -or $Desktop -or $Launchers -or $AllowAppSearch -or $AllowLaunchByPath -or $Window.Count -or $AppWindow.Count)) {
+            throw 'Select a window, launcher, desktop, application grant or fixture for the remote session.'
         }
         $arguments = @('--listen', $Endpoint, '--identity', (Join-Path $IdentityDirectory 'server.json'))
         foreach ($handle in $Window) { $arguments += @('--window', [string]$handle) }
@@ -51,6 +53,8 @@ switch ($Mode) {
         if ($Launchers) { $arguments += @('--launchers', [IO.Path]::GetFullPath($Launchers)) }
         if ($Fixture) { $arguments += '--fixture' }
         if ($Desktop) { $arguments += '--desktop' }
+        if ($AllowAppSearch) { $arguments += '--allow-app-search' }
+        if ($AllowLaunchByPath) { $arguments += '--allow-launch-by-path' }
         if ($AllowAppAudio) { $arguments += '--allow-app-audio' }
         if ($AllowClipboardExchange) { $arguments += '--allow-clipboard-exchange' }
         if ($VirtualMicrophoneEndpoint) { $arguments += @('--virtual-microphone-endpoint', $VirtualMicrophoneEndpoint) }

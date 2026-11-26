@@ -53,7 +53,12 @@ impl Args {
             ensure!(flag.starts_with("--"), "unexpected argument");
             let value = if matches!(
                 flag.as_str(),
-                "--software" | "--desktop" | "--allow-clipboard-exchange" | "--allow-app-audio"
+                "--software"
+                    | "--desktop"
+                    | "--allow-clipboard-exchange"
+                    | "--allow-app-audio"
+                    | "--allow-app-search"
+                    | "--allow-launch-by-path"
             ) {
                 "true".into()
             } else {
@@ -319,6 +324,8 @@ fn start(mut args: Args) -> Result<()> {
     let desktop = args.0.remove("--desktop").is_some();
     let clipboard_exchange = args.0.remove("--allow-clipboard-exchange").is_some();
     let app_audio = args.0.remove("--allow-app-audio").is_some();
+    let app_search = args.0.remove("--allow-app-search").is_some();
+    let launch_by_path = args.0.remove("--allow-launch-by-path").is_some();
     let microphone_endpoint = args.0.remove("--virtual-microphone-endpoint");
     if let Some(endpoint) = &microphone_endpoint {
         let id = endpoint
@@ -509,6 +516,12 @@ fn start(mut args: Args) -> Result<()> {
         }
         if app_audio {
             launch.args.push("--allow-app-audio".into());
+        }
+        if app_search {
+            launch.args.push("--allow-app-search".into());
+        }
+        if launch_by_path {
+            launch.args.push("--allow-launch-by-path".into());
         }
         if let Some(endpoint) = microphone_endpoint {
             launch

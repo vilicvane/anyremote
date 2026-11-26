@@ -210,7 +210,7 @@ fn middle() {
         )
         .unwrap()
     });
-    let mut apps = Applications::new(None, 0, 0).unwrap();
+    let mut apps = Applications::new(None, 0, 0, Default::default()).unwrap();
     apps.launchers.insert(
         "stdio-test".into(),
         Launcher {
@@ -230,7 +230,9 @@ fn middle() {
             directory: None,
         },
     );
-    let launched = apps.launch(1, "stdio-test").unwrap();
+    let launched = apps
+        .launch(1, LaunchSource::Launcher("stdio-test"))
+        .unwrap();
     let identity = (
         launched.process_id.unwrap(),
         creation_time(apps.apps[&1].root.0),

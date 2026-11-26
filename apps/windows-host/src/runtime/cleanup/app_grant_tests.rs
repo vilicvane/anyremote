@@ -1,0 +1,251 @@
+//! Exercise application admission through the actual actor with no process
+//! launch, registry discovery, GUI, or input. Native launch success and installed
+//! inventory parsing have their own Applications tests.
+use super::*;
+use crate::applications::LaunchGrants;
+use anyremote_session::InputDesktopState;
+
+fn run(name: &str, body: fn()) {
+    if !super::native_test_desktop::isolated(&format!(
+        "runtime::cleanup::tests::app_grant_tests::{name}"
+    )) {
+        super::native_test_desktop::run(body);
+    }
+}
+fn idle(launch_by_path: bool) -> (Runtime, mpsc::Receiver<Outbound>, u64) {
+    let (mut runtime, peer, events, _) = broker_runtime(false, false);
+    runtime.input_broker.take();
+    drop(peer);
+    runtime.state = SessionState::new(1).unwrap();
+    let connection = runtime
+        .state
+        .connect("application admission oracle".into())
+        .unwrap();
+    assert!(runtime.clients.contains_key(&connection));
+    runtime.applications = Applications::new(
+        None,
+        0,
+        WAKE,
+        LaunchGrants {
+            app_search: false,
+            launch_by_path,
+        },
+    )
+    .unwrap();
+    (runtime, events, connection)
+}
+fn control(runtime: &mut Runtime, connection: u64, id: u64, command: Command) {
+    runtime.message(Message::Control {
+        connection,
+        request: ControlRequest {
+            id: RequestId::new(id).unwrap(),
+            command,
+        },
+    });
+}
+fn drain(events: &mut mpsc::Receiver<Outbound>) -> Vec<ServerEvent> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| match event {
+            Outbound::Control(event) | Outbound::Input(event) => event,
+        })
+        .collect()
+}
+fn missing_image() -> String {
+    let path = std::env::temp_dir().join(format!(
+        "anyremote-no-launch-{}-{}.exe",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    assert!(!path.exists());
+    path.to_str().unwrap().to_owned()
+}
+fn error(events: &[ServerEvent], id: u64, code: ErrorCode) {
+    assert!(
+        matches!(events, [ServerEvent::Error { request_id, attachment: None, error }]
+        if request_id.get() == id && error.code == code),
+        "{events:?}"
+    );
+}
+fn empty(runtime: &Runtime) {
+    assert!(runtime.applications.apps().is_empty());
+    assert!(runtime.active.is_none());
+    assert!(runtime.state.snapshot().attachments.is_empty());
+    assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
+}
+
+#[test]
+fn disabled_grants_and_unknown_ids_do_not_refresh_jobs_or_reserve_app_identity() {
+    run(
+        "disabled_grants_and_unknown_ids_do_not_refresh_jobs_or_reserve_app_identity",
+        || {
+            let (mut runtime, mut events, connection) = idle(false);
+            let fault = Runtime::failure(ErrorCode::Platform, "retained lifecycle fault");
+            runtime.application_fault = Some(fault.clone());
+            control(&mut runtime, connection, 1, Command::ListLaunchers);
+            assert!(matches!(&drain(&mut events)[..], [ServerEvent::Launchers {
+            request_id, launcher_icons: true, app_search: false, launch_by_path: false, launchers,
+        }] if request_id.get() == 1 && launchers.is_empty()));
+            for (id, command, code) in [
+                (
+                    2,
+                    Command::SearchApplications {
+                        query: "Editor".into(),
+                    },
+                    ErrorCode::Unavailable,
+                ),
+                (
+                    3,
+                    Command::LaunchExecutable {
+                        path: missing_image(),
+                    },
+                    ErrorCode::Unavailable,
+                ),
+                (
+                    4,
+                    Command::LaunchApp {
+                        launcher_id: "unknown-local-id".into(),
+                    },
+                    ErrorCode::UnknownLauncher,
+                ),
+            ] {
+                control(&mut runtime, connection, id, command);
+                error(&drain(&mut events), id, code);
+                assert_eq!(
+                    runtime.application_fault,
+                    Some(fault.clone()),
+                    "read-only/denied request refreshed native jobs"
+                );
+                empty(&runtime);
+            }
+            assert_eq!(runtime.catalog.reserve_managed().unwrap(), 1);
+            runtime.catalog.retire_managed(1);
+        },
+    );
+}
+
+#[test]
+fn granted_path_failure_retires_reserved_identity_without_reporting_a_launch() {
+    run(
+        "granted_path_failure_retires_reserved_identity_without_reporting_a_launch",
+        || {
+            let (mut runtime, mut events, connection) = idle(true);
+            control(&mut runtime, connection, 10, Command::ListLaunchers);
+            assert!(matches!(&drain(&mut events)[..], [ServerEvent::Launchers {
+            request_id, app_search: false, launch_by_path: true, ..
+        }] if request_id.get() == 10));
+            control(
+                &mut runtime,
+                connection,
+                11,
+                Command::LaunchExecutable {
+                    path: missing_image(),
+                },
+            );
+            let replies = drain(&mut events);
+            assert!(
+                matches!(&replies[..], [ServerEvent::Error { request_id, attachment: None, .. }]
+            if request_id.get() == 11),
+                "{replies:?}"
+            );
+            empty(&runtime);
+            assert!(
+                runtime.catalog.update_managed(1, Vec::new()).is_err(),
+                "failed launch retained its authorization"
+            );
+            assert_eq!(
+                runtime.catalog.reserve_managed().unwrap(),
+                2,
+                "failure must follow the actual shared reservation path"
+            );
+            runtime.catalog.retire_managed(2);
+            control(&mut runtime, connection, 12, Command::Status);
+            assert!(
+                matches!(&drain(&mut events)[..], [ServerEvent::Status { request_id, .. }]
+            if request_id.get() == 12)
+            );
+        },
+    );
+}
+
+#[test]
+fn desktop_and_session_retirement_precede_application_admission() {
+    run(
+        "desktop_and_session_retirement_precede_application_admission",
+        || {
+            for return_local in [false, true] {
+                let (mut runtime, mut events, connection) = idle(true);
+                if return_local {
+                    let expected_revision = runtime.authority.info().revision;
+                    control(
+                        &mut runtime,
+                        connection,
+                        20,
+                        Command::ReturnLocal { expected_revision },
+                    );
+                    assert!(!runtime.authority.allowed());
+                } else {
+                    runtime
+                        .input_desktop
+                        .test_set_state(InputDesktopState::Unknown);
+                    runtime.observe_input_desktop(false).unwrap();
+                    assert!(!runtime.ordinary_desktop_ready());
+                }
+                drain(&mut events);
+                for (id, command) in [
+                    (
+                        21,
+                        Command::SearchApplications {
+                            query: "Editor".into(),
+                        },
+                    ),
+                    (
+                        22,
+                        Command::LaunchExecutable {
+                            path: missing_image(),
+                        },
+                    ),
+                    (
+                        23,
+                        Command::LaunchApp {
+                            launcher_id: "unknown-local-id".into(),
+                        },
+                    ),
+                ] {
+                    control(&mut runtime, connection, id, command);
+                    error(&drain(&mut events), id, ErrorCode::SessionUnavailable);
+                    empty(&runtime);
+                }
+                assert_eq!(runtime.catalog.reserve_managed().unwrap(), 1);
+                runtime.catalog.retire_managed(1);
+            }
+        },
+    );
+}
+
+#[test]
+fn disconnected_request_cannot_consume_a_locally_granted_launch() {
+    run(
+        "disconnected_request_cannot_consume_a_locally_granted_launch",
+        || {
+            let (mut runtime, mut events, connection) = idle(true);
+            runtime.message(Message::Disconnect { connection });
+            drain(&mut events);
+            control(
+                &mut runtime,
+                connection,
+                30,
+                Command::LaunchExecutable {
+                    path: missing_image(),
+                },
+            );
+            assert!(drain(&mut events).is_empty());
+            assert!(runtime.clients.is_empty());
+            empty(&runtime);
+            assert_eq!(runtime.catalog.reserve_managed().unwrap(), 1);
+            runtime.catalog.retire_managed(1);
+        },
+    );
+}

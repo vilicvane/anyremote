@@ -9,8 +9,10 @@ impl Runtime {
         if !matches!(
             request.command,
             Command::ListLaunchers
+                | Command::SearchApplications { .. }
                 | Command::ListApps
                 | Command::LaunchApp { .. }
+                | Command::LaunchExecutable { .. }
                 | Command::CloseApp { .. }
         ) {
             return Ok(false);
@@ -19,9 +21,6 @@ impl Runtime {
             self.clients.contains_key(&connection),
             "connection is retired"
         );
-        // Completion-port packets are hints and may be lost. An explicit APP
-        // query or operation refreshes native job facts even without a wake.
-        self.observe_apps(true);
         match &request.command {
             Command::ListLaunchers => self.control_event(
                 connection,
@@ -29,55 +28,90 @@ impl Runtime {
                     request_id: request.id,
                     launchers: self.applications.launchers(),
                     launcher_icons: true,
+                    app_search: self.applications.app_search_enabled(),
+                    launch_by_path: self.applications.launch_by_path_enabled(),
                 },
             ),
-            Command::ListApps => self.control_event(
-                connection,
-                ServerEvent::Apps {
-                    request_id: request.id,
-                    apps: self.applications.apps(),
-                },
-            ),
-            Command::LaunchApp { launcher_id } => {
-                ensure!(
-                    self.application_fault.is_none(),
-                    "APP lifecycle observation is unavailable"
-                );
-                if !self.applications.has_launcher(launcher_id) {
+            Command::SearchApplications { query } => {
+                if !self.applications.app_search_enabled() {
                     self.control_event(
                         connection,
                         ServerEvent::Error {
                             request_id: request.id,
                             attachment: None,
                             error: Self::failure(
-                                ErrorCode::UnknownLauncher,
-                                "unknown configured launcher",
+                                ErrorCode::Unavailable,
+                                "application search was not granted locally",
                             ),
                         },
                     );
                     return Ok(true);
                 }
-                let id = self.catalog.reserve_managed()?;
-                let app = match self.applications.launch(id, launcher_id) {
-                    Ok(app) => app,
-                    Err(error) => {
-                        self.catalog.retire_managed(id);
-                        return Err(error);
-                    }
-                };
+                // Search only the locally prepared launcher inventory. It does
+                // not enumerate the system or refresh native APP jobs here.
+                let (applications, truncated) = self.applications.search(query)?;
                 self.control_event(
                     connection,
-                    ServerEvent::AppLaunched {
+                    ServerEvent::ApplicationSearchResults {
                         request_id: request.id,
-                        app: app.clone(),
+                        applications,
+                        truncated,
                     },
                 );
-                self.broadcast(ServerEvent::AppChanged { app });
+            }
+            Command::ListApps => {
+                // Completion-port packets are hints and may be lost. Explicit
+                // lifecycle queries refresh actual job facts without a wake.
                 self.observe_apps(true);
-                self.observed = 0;
-                self.observe();
+                self.control_event(
+                    connection,
+                    ServerEvent::Apps {
+                        request_id: request.id,
+                        apps: self.applications.apps(),
+                    },
+                );
+            }
+            Command::LaunchApp { launcher_id } => {
+                if !self.applications.has_launcher(launcher_id) {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(ErrorCode::UnknownLauncher, "unknown launcher ID"),
+                        },
+                    );
+                    return Ok(true);
+                }
+                self.launch_managed_app(
+                    connection,
+                    request.id,
+                    crate::applications::LaunchSource::Launcher(launcher_id),
+                )?;
+            }
+            Command::LaunchExecutable { path } => {
+                if !self.applications.launch_by_path_enabled() {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(
+                                ErrorCode::Unavailable,
+                                "launching executable paths was not granted locally",
+                            ),
+                        },
+                    );
+                    return Ok(true);
+                }
+                self.launch_managed_app(
+                    connection,
+                    request.id,
+                    crate::applications::LaunchSource::Path(path),
+                )?;
             }
             Command::CloseApp { app_id } => {
+                self.observe_apps(true);
                 if !self.applications.contains(*app_id) {
                     self.control_event(
                         connection,
@@ -148,6 +182,39 @@ impl Runtime {
             _ => unreachable!(),
         }
         Ok(true)
+    }
+
+    fn launch_managed_app(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        source: crate::applications::LaunchSource<'_>,
+    ) -> Result<()> {
+        self.observe_apps(true);
+        ensure!(
+            self.application_fault.is_none(),
+            "APP lifecycle observation is unavailable"
+        );
+        let id = self.catalog.reserve_managed()?;
+        let app = match self.applications.launch(id, source) {
+            Ok(app) => app,
+            Err(error) => {
+                self.catalog.retire_managed(id);
+                return Err(error);
+            }
+        };
+        self.control_event(
+            connection,
+            ServerEvent::AppLaunched {
+                request_id: request,
+                app: app.clone(),
+            },
+        );
+        self.broadcast(ServerEvent::AppChanged { app });
+        self.observe_apps(true);
+        self.observed = 0;
+        self.observe();
+        Ok(())
     }
 
     pub(super) fn observe_apps(&mut self, force: bool) {

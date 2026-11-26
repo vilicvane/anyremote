@@ -378,7 +378,7 @@ impl Runtime {
                 ServerEvent::Error {
                     request_id: id,
                     attachment: None,
-                    error: Self::failure(ErrorCode::UnknownLauncher, "unknown configured launcher"),
+                    error: Self::failure(ErrorCode::UnknownLauncher, "unknown launcher ID"),
                 },
             );
             return Ok(());

@@ -1,5 +1,4 @@
-//! Configured launchers and job-owned APP lifetimes. Network callers choose an
-//! identifier, never an executable, argument, user token or working directory.
+//! Host-selected launch grants and job-owned APP lifetimes.
 use crate::native;
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{AppInfo, AppState, LauncherInfo};
@@ -24,6 +23,28 @@ use windows::{
 
 const MAX_APPS: usize = 32;
 const MAX_PROCESSES: usize = 64;
+
+mod installed;
+use installed::Installed;
+
+#[derive(Default)]
+pub(crate) struct LaunchGrants {
+    pub app_search: bool,
+    pub launch_by_path: bool,
+}
+
+pub(crate) enum LaunchSource<'a> {
+    Launcher(&'a str),
+    Path(&'a str),
+}
+
+struct Program<'a> {
+    launcher_id: Option<&'a str>,
+    label: &'a str,
+    executable: &'a Path,
+    arguments: &'a [String],
+    directory: Option<&'a Path>,
+}
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +86,7 @@ impl Launcher {
             self.arguments.len() <= 128 && self.arguments.iter().all(|s| !s.contains('\0')),
             "invalid launcher arguments"
         );
-        command_line(self)?;
+        command_line(&self.executable, &self.arguments)?;
         Ok(())
     }
     fn info(&self) -> LauncherInfo {
@@ -253,6 +274,8 @@ impl Application {
 
 pub(crate) struct Applications {
     launchers: BTreeMap<String, Launcher>,
+    installed: Option<Installed>,
+    launch_by_path: bool,
     apps: BTreeMap<u64, Application>,
     notifications: Notifications,
 }
@@ -261,7 +284,12 @@ pub(crate) struct Observation {
     pub exited: Vec<(u64, Option<u32>)>,
 }
 impl Applications {
-    pub fn new(path: Option<&Path>, thread: u32, message: u32) -> Result<Self> {
+    pub fn new(
+        path: Option<&Path>,
+        thread: u32,
+        message: u32,
+        grants: LaunchGrants,
+    ) -> Result<Self> {
         let mut launchers = BTreeMap::new();
         if let Some(path) = path {
             ensure!(
@@ -279,20 +307,42 @@ impl Applications {
                 launchers.insert(launcher.id.clone(), launcher);
             }
         }
+        let installed = grants
+            .app_search
+            .then(|| Installed::discover(launchers.keys().map(String::as_str)))
+            .transpose()?;
         Ok(Self {
             launchers,
+            installed,
+            launch_by_path: grants.launch_by_path,
             apps: BTreeMap::new(),
             notifications: Notifications::new(thread, message)?,
         })
     }
     pub fn configured(&self) -> bool {
-        !self.launchers.is_empty()
+        !self.launchers.is_empty() || self.app_search_enabled() || self.launch_by_path
+    }
+    pub fn app_search_enabled(&self) -> bool {
+        self.installed.is_some()
+    }
+    pub fn launch_by_path_enabled(&self) -> bool {
+        self.launch_by_path
+    }
+    pub fn search(&self, query: &str) -> Result<(Vec<LauncherInfo>, bool)> {
+        anyremote_session::validate_application_query(query)?;
+        Ok(self
+            .installed
+            .as_ref()
+            .context("application search is disabled")?
+            .search(query))
     }
     pub fn has_launcher(&self, id: &str) -> bool {
-        self.launchers.contains_key(id)
+        self.launcher(id).is_some()
     }
     pub fn launcher(&self, id: &str) -> Option<&Launcher> {
-        self.launchers.get(id)
+        self.launchers
+            .get(id)
+            .or_else(|| self.installed.as_ref()?.get(id))
     }
     pub fn contains(&self, id: u64) -> bool {
         self.apps.contains_key(&id)
@@ -303,21 +353,61 @@ impl Applications {
     pub fn apps(&self) -> Vec<AppInfo> {
         self.apps.values().map(|a| a.info.clone()).collect()
     }
-    pub fn launch(&mut self, id: u64, launcher: &str) -> Result<AppInfo> {
+    pub fn launch(&mut self, id: u64, source: LaunchSource<'_>) -> Result<AppInfo> {
         ensure!(self.apps.len() < MAX_APPS, "active APP limit reached");
-        let launcher = self
-            .launchers
-            .get(launcher)
-            .context("unknown launcher ID")?;
-        // Recheck the local administrator/user supplied configuration at use time.
-        launcher.validate()?;
-        let mut command = command_line(launcher)?;
-        let executable = wide(launcher.executable.as_os_str())?;
-        let directory = launcher
-            .directory
-            .as_ref()
-            .map(|p| wide(p.as_os_str()))
-            .transpose()?;
+        let configured =
+            matches!(source, LaunchSource::Launcher(id) if self.launchers.contains_key(id));
+        let program = match source {
+            LaunchSource::Launcher(id) => {
+                let launcher = self.launcher(id).context("unknown launcher ID")?;
+                if configured {
+                    launcher.validate()?;
+                }
+                Program {
+                    launcher_id: Some(id),
+                    label: &launcher.label,
+                    executable: &launcher.executable,
+                    arguments: &launcher.arguments,
+                    directory: launcher.directory.as_deref(),
+                }
+            }
+            LaunchSource::Path(path) => {
+                ensure!(self.launch_by_path, "launch by path is disabled");
+                anyremote_session::validate_executable_path(path)?;
+                let executable = Path::new(path);
+                let label = executable
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .filter(|label| !label.is_empty() && label.len() <= 1024)
+                    .context("invalid application name")?;
+                Program {
+                    launcher_id: None,
+                    label,
+                    executable,
+                    arguments: &[],
+                    directory: executable.parent(),
+                }
+            }
+        };
+        // A discovered or directly selected image must still be a local executable
+        // at launch time. Keep its path pinned through CreateProcessW.
+        let _pins = if configured {
+            None
+        } else {
+            let image = crate::local_executable::Image::open(program.executable)?;
+            let directory = program
+                .directory
+                .filter(|directory| Some(*directory) != program.executable.parent())
+                .map(|directory| {
+                    crate::local_executable::retain(directory, true, false)
+                        .context("local application working directory is unavailable")
+                })
+                .transpose()?;
+            Some((image, directory))
+        };
+        let mut command = command_line(program.executable, program.arguments)?;
+        let executable = wide(program.executable.as_os_str())?;
+        let directory = program.directory.map(|p| wide(p.as_os_str())).transpose()?;
         // SAFETY: creates an unnamed job owned only by this APP host.
         let job = Handle(unsafe { CreateJobObjectW(None, PCWSTR::null())? });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -405,8 +495,8 @@ impl Applications {
         }
         let info = AppInfo {
             app_id: id,
-            launcher_id: Some(launcher.id.clone()),
-            label: launcher.label.clone(),
+            launcher_id: program.launcher_id.map(str::to_owned),
+            label: program.label.to_owned(),
             process_id: Some(process.dwProcessId),
             state: AppState::Running,
         };
@@ -491,10 +581,10 @@ fn quote(value: &OsStr, output: &mut Vec<u16>) {
     output.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
     output.push(b'"' as u16);
 }
-fn command_line(launcher: &Launcher) -> Result<Vec<u16>> {
+fn command_line(executable: &Path, arguments: &[String]) -> Result<Vec<u16>> {
     let mut output = Vec::new();
-    quote(launcher.executable.as_os_str(), &mut output);
-    for arg in &launcher.arguments {
+    quote(executable.as_os_str(), &mut output);
+    for arg in arguments {
         output.push(b' ' as u16);
         quote(OsStr::new(arg), &mut output);
     }

@@ -1,13 +1,17 @@
 //! Real PE resource extraction only. No HWND, target launch, UI or input.
 use super::*;
 use std::{
+    fs::{File, OpenOptions},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
+    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
     System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW},
     UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON},
 };
+use windows::core::PCWSTR;
 
 struct Files(PathBuf);
 impl Files {
@@ -175,7 +179,7 @@ fn file_scope_rejects_commands_shortcuts_streams_and_nonlocal_paths() {
         r"\\.\C:\program.exe",
         "C:\\bad\0.exe",
     ] {
-        assert!(local_path(Path::new(path)).is_none(), "{path:?}");
+        assert!(Image::open(Path::new(path)).is_err(), "{path:?}");
         assert!(
             read_executable(Path::new(path), 32).unwrap().is_none(),
             "{path:?}"
@@ -189,7 +193,7 @@ fn local_reparse_ancestor_is_not_followed_and_retained_file_cannot_be_replaced()
     use windows::Win32::{Foundation::HANDLE, System::IO::DeviceIoControl};
     let files = Files::new();
     let path = files.image("configured.exe", true);
-    let pins = retain_image(&path).unwrap();
+    let pins = Image::open(&path).unwrap();
     assert!(std::fs::rename(&path, files.0.join("replaced.exe")).is_err());
     assert!(OpenOptions::new().write(true).open(&path).is_err());
     drop(pins);
