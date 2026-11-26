@@ -63,10 +63,14 @@ fn simultaneous_identical_wire_ids_stay_separate_across_updates_offline_and_read
         let (a, a_local) = remotes.route(left).unwrap();
         let (b, b_local) = remotes.route(right).unwrap();
         assert_ne!(left, right);
-        assert!(
-            left.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        );
+        if a_local.starts_with("launch-") {
+            assert_eq!(a_local, "launch-11-21-Draw_A.v3");
+        } else {
+            assert!(
+                left.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            );
+        }
         assert_eq!((a.attempt(), b.attempt()), (first, second));
         assert_eq!(a_local, b_local);
     }

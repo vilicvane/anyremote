@@ -2,13 +2,6 @@ use super::{Attempt, RemoteSession, app_id};
 use crate::model::{LaunchEntry, RemoteCommands};
 use anyremote_debug_client::{DesktopAction, EmbeddedDirectory};
 use anyremote_session::{AppState, InputDesktopState, WindowsSessionReason, WindowsSessionState};
-use sha2::{Digest, Sha256};
-
-// Valid host launcher IDs may contain uppercase, dots and underscores. Renderer
-// tokens use only lowercase ASCII and hyphens, while the command keeps the exact ID.
-pub(super) fn launcher_key(id: &str) -> String {
-    format!("{:x}", Sha256::digest(id.as_bytes()))
-}
 
 pub(super) fn project(
     source: &EmbeddedDirectory,
@@ -32,10 +25,7 @@ pub(super) fn project(
             .launchers
             .iter()
             .map(|l| LaunchEntry {
-                token: attempt.bind(format_args!(
-                    "launch-{session}-{connection}-{}",
-                    launcher_key(&l.id)
-                )),
+                token: attempt.bind(format_args!("launch-{session}-{connection}-{}", l.id)),
                 label: l.label.clone(),
             })
             .collect(),
@@ -86,9 +76,22 @@ pub(super) fn session_status(source: &EmbeddedDirectory) -> &'static str {
     }
 }
 
+fn action(token: &str, session: (u64, u64)) -> Result<DesktopAction, String> {
+    let (kind, _) = token.split_once('-').ok_or("无效的操作标识。")?;
+    let value = token
+        .strip_prefix(&format!("{kind}-{}-{}-", session.0, session.1))
+        .filter(|v| !v.is_empty())
+        .ok_or("远端会话已变化。")?;
+    Ok(match kind {
+        "launch" => DesktopAction::Launch(value.into()),
+        "close" => DesktopAction::CloseApp(value.parse().map_err(|_| "应用标识无效。")?),
+        "return" => DesktopAction::ReturnLocal(value.parse().map_err(|_| "会话版本无效。")?),
+        _ => return Err("未知的远端操作。".into()),
+    })
+}
+
 impl RemoteSession {
     pub(crate) async fn run_command(&self, token: &str) -> Result<(), String> {
-        let (kind, _) = token.split_once('-').ok_or("无效的操作标识。")?;
         let session = self
             .observer
             .observed
@@ -96,26 +99,25 @@ impl RemoteSession {
             .unwrap()
             .connection
             .ok_or("Windows Remote 未连接。")?;
-        let value = token
-            .strip_prefix(&format!("{kind}-{}-{}-", session.0, session.1))
-            .filter(|v| !v.is_empty())
-            .ok_or("远端会话已变化。")?;
-        let action = match kind {
-            "launch" => DesktopAction::Launch(
-                self.observer
-                    .observed
-                    .lock()
-                    .unwrap()
-                    .launchers
-                    .get(value)
-                    .ok_or("启动项已不可用。")?
-                    .clone(),
-            ),
-            "close" => DesktopAction::CloseApp(value.parse().map_err(|_| "应用标识无效。")?),
-            "return" => DesktopAction::ReturnLocal(value.parse().map_err(|_| "会话版本无效。")?),
-            _ => return Err("未知的远端操作。".into()),
-        };
+        let action = action(token, session)?;
         self.mapping_step(session, |c, id| c.desktop_action(id, session.1, action))
             .await
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launch_preserves_the_configured_id_and_requires_the_current_connection() {
+    let config = super::RemoteConfig::profile(
+        "host".into(),
+        "Workstation".into(),
+        ([127, 0, 0, 1], 4010).into(),
+        "test.json".into(),
+    );
+    let directory = super::tests::snapshot(&config, Attempt(3));
+    let token = &directory.backends[0].commands.launchers[0].token;
+    let (attempt, local) = Attempt::split(token).unwrap();
+    assert_eq!(attempt, Attempt(3));
+    assert!(matches!(action(local, (11, 21)), Ok(DesktopAction::Launch(id)) if id == "Draw_A.v3"));
+    assert!(action(local, (11, 22)).is_err());
 }

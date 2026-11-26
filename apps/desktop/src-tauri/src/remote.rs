@@ -245,7 +245,6 @@ type Completion = oneshot::Sender<Result<(), String>>;
 struct Observation {
     connection: Option<(u64, u64)>,
     allowed: bool,
-    launchers: BTreeMap<String, String>,
     offline: bool,
     attachments: Vec<Attachment>,
     selected: Option<u64>,
@@ -279,7 +278,6 @@ impl Observer {
             observed.attachments.clear();
             observed.selected = None;
             observed.allowed = false;
-            observed.launchers.clear();
             observed.exchange_attachment = None;
             observed.file_drop.update(None);
             observed.transfer = None;
@@ -315,11 +313,6 @@ impl Observer {
                     .zip(source.connection_id)
                     .filter(|_| source.connected);
                 observed.allowed = source.remote_allowed;
-                observed.launchers = source
-                    .launchers
-                    .iter()
-                    .map(|item| (commands::launcher_key(&item.id), item.id.clone()))
-                    .collect();
                 observed.attachments.clone_from(&source.attachments);
                 observed.selected = source.selected_attachment;
                 if observed.exchange_attachment != source.exchange_attachment
