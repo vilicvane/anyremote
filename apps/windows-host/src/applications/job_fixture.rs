@@ -1,0 +1,104 @@
+//! Native test-executable children: no PowerShell startup inside Job assertions.
+use super::*;
+use std::{
+    os::windows::{io::IntoRawHandle, process::CommandExt},
+    process::Stdio,
+};
+use windows::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
+
+pub(super) fn arguments(role: &str) -> Vec<String> {
+    // libtest's filter omits the crate prefix included by module_path!().
+    let module = module_path!().split_once("::").unwrap().1;
+    vec![
+        "--ignored".into(),
+        "--exact".into(),
+        format!("{module}::{role}"),
+        "--nocapture".into(),
+    ]
+}
+
+fn require_exact(role: &str) {
+    assert_eq!(
+        std::env::args().skip(1).collect::<Vec<_>>(),
+        arguments(role),
+        "this fixture runs only as the exact private child"
+    );
+}
+
+pub(super) fn prefix(pid: u32, process: HANDLE) -> String {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the caller retains the process handle and all outputs are valid.
+    unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user).unwrap() };
+    let creation = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    format!("Local\\AnyRemote.AppJobTest.{pid}-{creation}")
+}
+
+pub(super) fn event(prefix: &str, role: &str) -> Handle {
+    let name = wide(OsStr::new(&format!("{prefix}.{role}"))).unwrap();
+    // SAFETY: the parent and exact root lifetime atomically rendezvous on the
+    // same manual-reset event; its name includes the retained creation time.
+    Handle(unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())).unwrap() })
+}
+
+#[test]
+#[ignore = "private exact APP Job root fixture"]
+fn root() {
+    require_exact("root");
+    // SAFETY: the current process pseudo handle is valid for this query.
+    let prefix = prefix(std::process::id(), unsafe { GetCurrentProcess() });
+    let _ready = event(&prefix, "Ready");
+    let _release = event(&prefix, "Release");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(arguments("child"))
+        .env("ANYREMOTE_PRIVATE_APP_JOB_PREFIX", &prefix)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .unwrap();
+    // Transfer the exact Windows process handle. The outer test owns the Job
+    // and will wait for this child after this fixture root has already exited.
+    let child = Handle(HANDLE(child.into_raw_handle()));
+    // Wait until the child holds the events before the root's last local event
+    // handles close. The parent independently observes this same native Ready.
+    // SAFETY: the event is retained across the fixed setup wait.
+    let ready = unsafe { WaitForSingleObject(_ready.0, 10_000) };
+    if ready != WAIT_OBJECT_0 {
+        // Failure containment is limited to our exact test child.
+        // SAFETY: the original child handle remains owned through termination
+        // and the bounded native exit wait; no PID lookup or unrelated process.
+        unsafe {
+            TerminateProcess(child.0, 1).unwrap();
+            assert_eq!(WaitForSingleObject(child.0, 10_000), WAIT_OBJECT_0);
+        }
+    }
+    assert_eq!(
+        ready, WAIT_OBJECT_0,
+        "native child initialization timed out"
+    );
+    // Closing this handle does not terminate the child: Job membership, not
+    // this root's lifetime, must keep the APP observable by the parent test.
+}
+
+#[test]
+#[ignore = "private exact APP Job retained child fixture"]
+fn child() {
+    require_exact("child");
+    let prefix = std::env::var("ANYREMOTE_PRIVATE_APP_JOB_PREFIX").unwrap();
+    assert!(prefix.starts_with("Local\\AnyRemote.AppJobTest."));
+    let ready = event(&prefix, "Ready");
+    let release = event(&prefix, "Release");
+    // SAFETY: the exact test child owns both handles. It cannot outlive a lost
+    // parent indefinitely; a timeout is a failed fixture, never successful exit.
+    unsafe {
+        SetEvent(ready.0).unwrap();
+        assert_eq!(WaitForSingleObject(release.0, 15_000), WAIT_OBJECT_0);
+    }
+    // Preserve the original fixture's distinctive release receipt. A libtest
+    // success without this branch or a timeout cannot impersonate it.
+    std::process::exit(7);
+}

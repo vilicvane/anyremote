@@ -1,5 +1,4 @@
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use windows::{
     Win32::{
         Foundation::{HLOCAL, LocalFree},
@@ -10,6 +9,9 @@ use windows::{
 
 #[path = "stdio_tests.rs"]
 mod stdio;
+
+#[path = "job_fixture.rs"]
+mod job_fixture;
 
 #[test]
 fn configured_arguments_roundtrip_through_windows_parser() {
@@ -130,58 +132,30 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
             }
         }
     }
-    let unique = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let release_name = format!("Local\\AnyRemote.AppJobTest.{unique}.Release");
-    let ready_name = format!("Local\\AnyRemote.AppJobTest.{unique}.Ready");
-    let event = |name: &str| {
-        let value = wide(OsStr::new(name)).unwrap();
-        // SAFETY: creates a new process-scoped test event with a unique name.
-        Handle(unsafe { CreateEventW(None, true, false, PCWSTR(value.as_ptr())).unwrap() })
-    };
-    let release = Release(event(&release_name));
-    let ready = event(&ready_name);
-    let child = format!(
-        "$r=[Threading.EventWaitHandle]::OpenExisting('{ready_name}'); $e=[Threading.EventWaitHandle]::OpenExisting('{release_name}'); $r.Set()|Out-Null; $e.WaitOne(15000)|Out-Null; exit 7"
-    );
-    let encoded = STANDARD.encode(
-        child
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let script = format!(
-        "Start-Process -FilePath \"$PSHOME\\powershell.exe\" -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded}') | Out-Null"
-    );
+    let executable = std::env::current_exe().unwrap();
     let launcher = Launcher {
         id: "job-test".into(),
         label: "Job test".into(),
-        executable: PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-        arguments: vec![
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-WindowStyle".into(),
-            "Hidden".into(),
-            "-Command".into(),
-            script,
-        ],
+        executable: executable.clone(),
+        arguments: job_fixture::arguments("root"),
         directory: None,
     };
     // This test does not create or activate windows; the completion worker's
     // wake target is deliberately unused and queries below use native handles.
     let mut apps = Applications::new(None, 0, 0, Default::default()).unwrap();
     apps.launchers.insert(launcher.id.clone(), launcher);
-    apps.launch(1, LaunchSource::Launcher("job-test")).unwrap();
+    let launched = apps.launch(1, LaunchSource::Launcher("job-test")).unwrap();
+    let prefix = job_fixture::prefix(launched.process_id.unwrap(), apps.apps[&1].root.0);
+    let release = Release(job_fixture::event(&prefix, "Release"));
+    let ready = job_fixture::event(&prefix, "Ready");
     // SAFETY: handles are retained throughout both bounded process/event waits.
     unsafe {
-        assert_eq!(WaitForSingleObject(ready.0, 10_000), WAIT_OBJECT_0);
+        assert_eq!(
+            WaitForSingleObject(ready.0, 10_000),
+            WAIT_OBJECT_0,
+            "native child did not signal Ready; root exit={:?}",
+            apps.apps[&1].exit_code()
+        );
         assert_eq!(
             WaitForSingleObject(apps.apps[&1].root.0, 10_000),
             WAIT_OBJECT_0
@@ -207,7 +181,13 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
         }
         let path = PathBuf::from(String::from_utf16_lossy(&name[..size as usize]));
         let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
-        if name == "powershell.exe" {
+        if name
+            == executable
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase()
+        {
             children.push(member);
         } else {
             assert_eq!(
@@ -216,7 +196,7 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
             );
         }
     }
-    // A hidden PowerShell console also creates conhost.exe in the same job;
+    // The hidden root console can create conhost.exe in the same job;
     // neither an exact process count nor the root PID defines APP lifetime.
     assert_eq!(
         children.len(),
@@ -230,5 +210,11 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
     unsafe {
         SetEvent(release.0.0).unwrap();
         assert_eq!(WaitForSingleObject(child.handle(), 10_000), WAIT_OBJECT_0);
+        let mut code = u32::MAX;
+        GetExitCodeProcess(child.handle(), &mut code).unwrap();
+        assert_eq!(
+            code, 7,
+            "child must observe release, not its fallback timeout"
+        );
     }
 }

@@ -1136,18 +1136,18 @@ function Send-Event([string] $json) {
     $sink.Write($bytes, 0, $bytes.Length)
     $sink.Flush()
 }
-function Read-Command {
+function Read-Command([IO.Stream] $inputStream = $source) {
     $size = New-Object byte[] 4
     $offset = 0
     while ($offset -lt 4) {
-        $read = $source.Read($size, $offset, 4 - $offset)
+        $read = $inputStream.Read($size, $offset, 4 - $offset)
         if ($read -eq 0) { return $null }
         $offset += $read
     }
     $bytes = New-Object byte[] ([BitConverter]::ToUInt32($size, 0))
     $offset = 0
     while ($offset -lt $bytes.Length) {
-        $read = $source.Read($bytes, $offset, $bytes.Length - $offset)
+        $read = $inputStream.Read($bytes, $offset, $bytes.Length - $offset)
         if ($read -eq 0) { throw 'truncated command' }
         $offset += $read
     }
@@ -1163,6 +1163,18 @@ function Write-DiagnosticBurst {
     $diagnostics.Flush()
 }
 if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'stall_startup') { [Threading.Thread]::Sleep(-1) }
+# Complete the fixture's first parser/module initialization before Ready. This
+# uses the identical framing/parser; it is not a command sent by the supervisor.
+$setupJson = if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'invalid_protocol_setup') { '{bad' } else { '{"Shutdown":{"operation":0}}' }
+$setupBytes = [Text.Encoding]::UTF8.GetBytes($setupJson)
+$setup = [IO.MemoryStream]::new()
+try {
+    $setup.Write([BitConverter]::GetBytes([uint32]$setupBytes.Length), 0, 4)
+    $setup.Write($setupBytes, 0, $setupBytes.Length)
+    $setup.Position = 0
+    $parsed = Read-Command $setup
+    if ($parsed.Shutdown.operation -ne 0) { throw 'fixture protocol initialization failed' }
+} finally { $setup.Dispose() }
 Send-Event '"Ready"'
 if ($env:ANYREMOTE_PRIVATE_TEST_MODE -eq 'exit') { exit 0 }
 $credits = 0
@@ -1416,6 +1428,25 @@ while ($null -ne ($request = Read-Command)) {
             assert!(process.exited);
             assert!(process.child.try_wait().unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn protocol_initialization_failure_never_publishes_ready() {
+        let mut process = worker("invalid_protocol_setup");
+        let deadline = process.progress.startup.unwrap();
+        assert!(
+            wait_process(
+                &process.child,
+                deadline.saturating_duration_since(Instant::now())
+            )
+            .unwrap(),
+            "fixture parser failure did not exit before its setup deadline"
+        );
+        assert!(!process.child.try_wait().unwrap().unwrap().success());
+        assert!(process.poll().is_err());
+        assert!(!process.ready, "failed parser setup must not publish Ready");
+        assert!(process.shutdown().is_err());
+        assert!(process.exited);
     }
 
     #[test]
