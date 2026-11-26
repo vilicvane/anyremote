@@ -3,8 +3,14 @@ use super::*;
 #[path = "catalog_asset_tests.rs"]
 mod catalog_asset_tests;
 
+#[path = "catalog_snapshot_tests.rs"]
+mod catalog_snapshot_tests;
+
 #[path = "launcher_icon_tests.rs"]
 mod launcher_icon_tests;
+
+#[path = "outbound_tests.rs"]
+mod outbound_tests;
 
 #[path = "app_grant_tests.rs"]
 mod app_grant_tests;
@@ -284,11 +290,12 @@ fn broker_runtime_with_supervisor(
         tracker: WindowTracker::new().unwrap(),
         catalog: Catalog::default(),
         observed: 0,
+        observed_desktop_revision: None,
         announced: HashMap::new(),
         clients: HashMap::from([(
             connection,
             Client {
-                events,
+                events: events.into(),
                 media,
                 audio: mpsc::channel(4).0,
                 microphone: tokio::sync::watch::channel(None).0,

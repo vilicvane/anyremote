@@ -35,7 +35,7 @@ fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
     let (result, mut response) = oneshot::channel();
     runtime.message(Message::Connect {
         peer: "desktop readiness fixture".into(),
-        events,
+        events: events.into(),
         media: mpsc::channel(1).0,
         audio: mpsc::channel(1).0,
         microphone: tokio::sync::watch::channel(None).0,

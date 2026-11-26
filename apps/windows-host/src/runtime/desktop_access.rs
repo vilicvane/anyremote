@@ -10,6 +10,10 @@ impl Runtime {
             && current.state == InputDesktopState::DefaultActive
             && Some(current.revision) == self.desktop_ready_revision
     }
+    pub(super) fn desktop_catalog_revision(&self) -> Option<u64> {
+        (self.desktop_authorized && self.ordinary_desktop_ready())
+            .then(|| self.input_desktop.current().revision)
+    }
     pub(super) fn input_desktop_event(&self) -> ServerEvent {
         let snapshot = self.input_desktop.current();
         ServerEvent::InputDesktopChanged {
@@ -93,6 +97,11 @@ impl Runtime {
         self.broadcast(ServerEvent::InputDesktopReady {
             revision: current.revision,
         });
+        if self.desktop_authorized {
+            // Readiness can change without any HWND event. Publish the newly
+            // authorized roots even if no client sends another request.
+            self.observe();
+        }
     }
 
     pub(super) fn desktop_blocks(&mut self, connection: u64, request: &ControlRequest) -> bool {

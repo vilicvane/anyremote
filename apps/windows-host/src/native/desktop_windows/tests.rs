@@ -1,0 +1,321 @@
+use super::*;
+use crate::runtime::native_test_desktop;
+use anyremote_windows_control::WindowTracker;
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+    core::{BOOL, w},
+};
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmDisableIME(thread: u32) -> BOOL;
+}
+
+fn run(body: impl FnOnce() + Send + 'static) {
+    native_test_desktop::run(move || {
+        // SAFETY: only this fresh test UI thread, before its first WM_CREATE.
+        // These tests do not use text input. Without this documented opt-out,
+        // Windows may create a process-lived CicLoaderWndClass on the private
+        // desktop; its helper thread prevents the final CloseDesktop.
+        // https://learn.microsoft.com/windows/win32/api/imm/nf-imm-immdisableime
+        assert!(unsafe { ImmDisableIME(0) }.as_bool());
+        body();
+    });
+}
+
+struct Fixture(HWND);
+impl Fixture {
+    fn new(style: WINDOW_STYLE, extended: WINDOW_EX_STYLE, owner: Option<HWND>) -> Self {
+        // SAFETY: called only inside a fresh private non-input desktop thread;
+        // these local STATIC fixtures never appear on or switch the input desktop.
+        Self(unsafe {
+            CreateWindowExW(
+                extended,
+                w!("STATIC"),
+                w!("AnyRemote ordinary root fixture"),
+                style,
+                30,
+                30,
+                260,
+                180,
+                owner,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: destroy exactly this self-owned fixture on its creating thread.
+        unsafe { DestroyWindow(self.0).unwrap() };
+    }
+}
+
+fn observed(tracker: &WindowTracker) -> (DesktopSnapshot, HashSet<u64>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let revision = tracker.revision();
+        let attempt = tracker
+            .discover()
+            .map_err(anyhow::Error::from)
+            .and_then(|snapshot| {
+                let ids = roots(tracker, &snapshot)?;
+                for window in &snapshot.windows {
+                    if window.target.snapshot()?.input_revision != window.snapshot.input_revision {
+                        return Err(Error::StateChanged.into());
+                    }
+                }
+                Ok((snapshot, ids))
+            });
+        match attempt {
+            Ok(value) => return value,
+            Err(error)
+                if error
+                    .downcast_ref::<Error>()
+                    .is_some_and(|e| matches!(e, Error::StateChanged)) =>
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "fixture did not settle: {error:#}"
+                );
+                // Only a proved overlapping native observation is repeated; no
+                // actions/writes are replayed and no eligibility error is hidden.
+                let _ = tracker.wait_for_change(revision, Some(Duration::from_millis(10)));
+            }
+            Err(error) => panic!("ordinary root observation: {error:#}"),
+        }
+    }
+}
+
+fn selected(snapshot: &DesktopSnapshot, hwnd: HWND) -> &DiscoveredWindow {
+    snapshot
+        .windows
+        .iter()
+        .find(|w| w.target.hwnd() == hwnd)
+        .unwrap()
+}
+
+#[test]
+fn ordinary_visible_and_minimized_roots_exclude_hidden_tool_and_owned_windows() {
+    run(|| {
+        let normal = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        let hidden = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let tool = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_TOOLWINDOW, None);
+        let passive = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_NOACTIVATE, None);
+        let owned = Fixture::new(WS_POPUP | WS_VISIBLE, WINDOW_EX_STYLE(0), Some(normal.0));
+        let tracker = WindowTracker::new().unwrap();
+        let (before, ids) = observed(&tracker);
+        let target = selected(&before, normal.0).target.clone();
+        assert_eq!(ids, HashSet::from([target.id().value()]));
+        for hwnd in [hidden.0, tool.0, passive.0, owned.0] {
+            assert!(!ids.contains(&selected(&before, hwnd).target.id().value()));
+        }
+        // SAFETY: minimize only this private desktop's own window, without activation.
+        unsafe {
+            let _ = ShowWindow(normal.0, SW_SHOWMINNOACTIVE);
+        }
+        let (after, ids) = observed(&tracker);
+        let actual = selected(&after, normal.0);
+        assert!(actual.snapshot.minimized && actual.snapshot.visible);
+        assert_eq!(actual.target.id(), target.id());
+        assert!(ids.contains(&target.id().value()));
+    });
+}
+
+#[test]
+fn native_cloaking_hides_an_otherwise_eligible_root() {
+    run(|| {
+        let fixture = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        let tracker = WindowTracker::new().unwrap();
+        let (_, before) = observed(&tracker);
+        assert_eq!(before.len(), 1);
+        let cloak = BOOL(1);
+        // SAFETY: change only this owned private desktop HWND's DWM cloak bit.
+        unsafe {
+            DwmSetWindowAttribute(
+                fixture.0,
+                DWMWA_CLOAK,
+                (&cloak as *const BOOL).cast(),
+                size_of::<BOOL>() as u32,
+            )
+            .unwrap();
+        }
+        let (snapshot, ids) = observed(&tracker);
+        assert!(selected(&snapshot, fixture.0).snapshot.visible);
+        let mut actual = 0u32;
+        // SAFETY: independent readback of this fixture's actual DWM cloak state.
+        unsafe {
+            DwmGetWindowAttribute(
+                fixture.0,
+                DWMWA_CLOAKED,
+                (&mut actual as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+            .unwrap();
+        }
+        assert_ne!(actual, 0);
+        assert!(ids.is_empty());
+    });
+}
+
+#[test]
+fn shell_metadata_and_foreign_logon_never_create_desktop_grants() {
+    run(|| {
+        let fixture = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        let tracker = WindowTracker::new().unwrap();
+        let (mut snapshot, _) = observed(&tracker);
+        let window = snapshot
+            .windows
+            .iter_mut()
+            .find(|w| w.target.hwnd() == fixture.0)
+            .unwrap();
+        let pid = window.snapshot.pid;
+        assert!(ordinary(window, 0, HWND::default(), HWND::default()));
+        for class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "EdgeUiInputTopWndClass",
+        ] {
+            window.class_name = class.into();
+            assert!(
+                !ordinary(window, pid, HWND::default(), HWND::default()),
+                "{class}"
+            );
+            assert!(
+                ordinary(window, pid + 1, HWND::default(), HWND::default()),
+                "same class is not shell identity"
+            );
+        }
+        // These are policy negatives, not an attempt to create another user's token.
+        // SAFETY: borrowed process pseudo-handle for a read-only native token query.
+        let actual = login(unsafe { GetCurrentProcess() }).unwrap();
+        let retained = ProcessLease::open(pid).unwrap();
+        assert_eq!(actual, login(retained.handle()).unwrap());
+        window.class_name = "STATIC".into();
+        assert_eq!(
+            roots_for_login(&tracker, &snapshot, &actual).unwrap().len(),
+            1
+        );
+        for foreign in [
+            Login {
+                session: actual.session + 1,
+                ..actual.clone()
+            },
+            Login {
+                low: actual.low.wrapping_add(1),
+                ..actual.clone()
+            },
+            Login {
+                high: actual.high.wrapping_add(1),
+                ..actual.clone()
+            },
+            Login {
+                user: vec![0],
+                ..actual.clone()
+            },
+        ] {
+            assert!(
+                roots_for_login(&tracker, &snapshot, &foreign)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    });
+}
+
+#[test]
+fn integrity_is_an_access_ceiling_not_a_logon_identity() {
+    let host = Login {
+        user: vec![1],
+        integrity: 0x2000,
+        session: 1,
+        low: 7,
+        high: 0,
+    };
+    for integrity in [0, 0x1000, 0x2000] {
+        assert!(host.permits(&Login {
+            integrity,
+            ..host.clone()
+        }));
+    }
+    for integrity in [0x2100, 0x3000, 0x4000] {
+        assert!(!host.permits(&Login {
+            integrity,
+            ..host.clone()
+        }));
+    }
+    let elevated = Login {
+        integrity: 0x3000,
+        ..host.clone()
+    };
+    assert!(!elevated.permits(&elevated));
+    assert!(!host.permits(&Login {
+        low: 8,
+        integrity: 0x1000,
+        ..host.clone()
+    }));
+}
+
+#[test]
+fn destroyed_identity_cannot_reenter_through_a_replacement_window() {
+    run(|| {
+        let original = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        let tracker = WindowTracker::new().unwrap();
+        let (old, ids) = observed(&tracker);
+        let old_id = selected(&old, original.0).target.id();
+        assert!(ids.contains(&old_id.value()));
+        {
+            let other = WindowTracker::new().unwrap();
+            let (foreign, _) = observed(&other);
+            let different_id = selected(&foreign, original.0).target.id();
+            assert_ne!(different_id, old_id);
+            assert!(roots(&tracker, &foreign).unwrap().is_empty());
+        }
+        drop(original);
+        let replacement = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        assert!(!roots(&tracker, &old).unwrap().contains(&old_id.value()));
+        let (new, ids) = observed(&tracker);
+        let current = selected(&new, replacement.0);
+        assert_ne!(old_id, current.target.id());
+        assert!(ids.contains(&current.target.id().value()));
+        assert!(!ids.contains(&old_id.value()));
+        drop(new);
+        drop(old);
+        drop(tracker);
+        drop(replacement);
+    });
+}
+
+#[test]
+fn another_private_desktop_is_not_an_enumeration_or_tracking_source() {
+    run(|| {
+        let local = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        let tracker = WindowTracker::new().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let other = std::thread::spawn(move || {
+            run(move || {
+                let foreign =
+                    Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+                ready_tx.send(foreign.0.0 as usize).unwrap();
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+        });
+        let foreign = HWND(ready_rx.recv_timeout(Duration::from_secs(5)).unwrap() as *mut _);
+        let foreign_rejected = matches!(tracker.track(foreign), Err(Error::InvalidTarget(_)));
+        let (snapshot, ids) = observed(&tracker);
+        done_tx.send(()).unwrap();
+        other.join().unwrap();
+        assert!(foreign_rejected);
+        assert_eq!(
+            ids,
+            HashSet::from([selected(&snapshot, local.0).target.id().value()])
+        );
+    });
+}

@@ -1,6 +1,8 @@
 //! Application membership policy. Native identities and input ownership live in
 //! windows-control; a process grant is an explicit debug-host policy, not a
 //! claim that arbitrary Windows applications have one process.
+mod desktop;
+
 use crate::native;
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{WindowInfo, WindowRole};
@@ -8,7 +10,7 @@ use anyremote_windows_control::{DesktopSnapshot, TrackedWindow, WindowSnapshot};
 use std::collections::{HashMap, HashSet};
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
-const MAX_MEMBERS: usize = 256;
+pub(crate) const MAX_MEMBERS: usize = 256;
 pub(crate) const MAX_SURFACES: usize = 16;
 
 struct Application {
@@ -37,9 +39,7 @@ struct Relation {
     role: WindowRole,
 }
 
-/// Recompute authority from current facts. Prior membership is deliberately
-/// absent: an owner change cannot leave a window authorized by its old family.
-fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
+fn granted_roots(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
     let mut admitted = HashMap::new();
     for fact in facts {
         let grant = grants
@@ -64,30 +64,35 @@ fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
             );
         }
     }
-    loop {
-        let before = admitted.len();
-        for fact in facts {
-            if admitted.contains_key(&fact.id) {
-                continue;
-            }
-            let Some(parent) = fact.parent else { continue };
-            let Some(owner) = admitted.get(&parent) else {
-                continue;
-            };
-            let same_process = facts
-                .iter()
-                .any(|candidate| candidate.id == parent && candidate.pid == fact.pid);
+    admitted
+}
+
+/// Follow only current owner edges. A changed owner cannot retain the old
+/// family's input or capture authority.
+fn admit_owned(facts: &[Facts], grants: &[Grant], admitted: &mut HashMap<u64, Relation>) {
+    let mut children: HashMap<u64, Vec<&Facts>> = HashMap::new();
+    let mut pending = Vec::new();
+    for fact in facts {
+        if let Some(root) = admitted.get(&fact.id) {
+            pending.push((fact, root.app_id));
+        } else if let Some(parent) = fact.parent {
+            children.entry(parent).or_default().push(fact);
+        }
+    }
+    while let Some((parent, app_id)) = pending.pop() {
+        for &fact in children.get(&parent.id).into_iter().flatten() {
+            let same_process = parent.pid == fact.pid;
             let same_job = grants
                 .iter()
-                .any(|grant| grant.app_id == owner.app_id && grant.managed.contains(&fact.pid));
+                .any(|grant| grant.app_id == app_id && grant.managed.contains(&fact.pid));
             if !same_process && !same_job {
                 continue;
             }
             admitted.insert(
                 fact.id,
                 Relation {
-                    app_id: owner.app_id,
-                    parent: Some(parent),
+                    app_id,
+                    parent: Some(parent.id),
                     role: if fact.menu {
                         WindowRole::Menu
                     } else {
@@ -95,12 +100,9 @@ fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
                     },
                 },
             );
-        }
-        if admitted.len() == before {
-            break;
+            pending.push((fact, app_id));
         }
     }
-    admitted
 }
 
 #[derive(Clone)]
@@ -150,14 +152,32 @@ impl Member {
 #[derive(Default)]
 pub(crate) struct Catalog {
     applications: HashMap<u64, Application>,
+    // A desktop-discovered root has a directory identity, never a process
+    // grant or a managed Job. Keep its identity across hide/show while the
+    // tracker still observes the same lifetime on the authorized desktop.
+    desktop_apps: HashMap<u64, u64>,
     pub members: HashMap<u64, Member>,
     next_app: u64,
 }
 
 pub(crate) struct Changes {
-    pub opened: Vec<u64>,
     pub closed: Vec<u64>,
     pub applications_closed: Vec<u64>,
+}
+
+pub(crate) struct Observation {
+    members: HashMap<u64, Member>,
+    desktop_apps: HashMap<u64, u64>,
+    changes: Changes,
+}
+
+impl Observation {
+    pub fn directory(&self) -> Result<HashMap<u64, WindowInfo>> {
+        self.members
+            .iter()
+            .map(|(&id, m)| Ok((id, m.info()?)))
+            .collect()
+    }
 }
 
 impl Catalog {
@@ -208,7 +228,11 @@ impl Catalog {
     }
     pub fn authorize(&mut self, target: TrackedWindow, process_windows: bool) -> Result<()> {
         let snapshot = target.snapshot()?;
-        if self.members.contains_key(&target.id().value()) {
+        if self
+            .members
+            .get(&target.id().value())
+            .is_some_and(|member| self.applications.contains_key(&member.app_id))
+        {
             return Ok(());
         }
         let existing = self.applications.iter().find_map(|(&id, app)| {
@@ -257,17 +281,23 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn reconcile(&mut self, desktop: DesktopSnapshot) -> Result<Changes> {
+    pub fn observe(
+        &self,
+        desktop: DesktopSnapshot,
+        desktop_roots: Option<&HashSet<u64>>,
+        mapped: &HashSet<u64>,
+    ) -> Result<Observation> {
         let old: HashSet<_> = self.members.keys().copied().collect();
         let observed: HashSet<_> = desktop
             .windows
             .iter()
             .map(|window| window.target.id().value())
             .collect();
+        let previous_desktop_apps: HashSet<_> = self.desktop_apps.values().copied().collect();
         // Build the next catalog transactionally. A live authorized window that
         // could not be observed must not be mistaken for a closed/reparented one.
         for (&id, member) in &self.members {
-            if !observed.contains(&id) {
+            if !observed.contains(&id) && !previous_desktop_apps.contains(&member.app_id) {
                 match member.target.validate() {
                     Ok(()) => return Err(anyremote_windows_control::Error::StateChanged.into()),
                     Err(
@@ -292,6 +322,7 @@ impl Catalog {
                 .any(|app| app.seeds.contains(&id));
             if !old.contains(&id)
                 && !explicit
+                && !desktop_roots.is_some_and(|roots| roots.contains(&id))
                 && (!window.snapshot.visible
                     || window.snapshot.window.width() == 0
                     || window.snapshot.window.height() == 0)
@@ -303,7 +334,10 @@ impl Catalog {
                 menu.then(|| menu_owner(window.snapshot.thread_id))
                     .flatten()
             });
-            if old.contains(&id)
+            if self
+                .members
+                .get(&id)
+                .is_some_and(|member| !previous_desktop_apps.contains(&member.app_id))
                 && owner
                     .is_some_and(|owner| desktop.unavailable.iter().any(|gap| gap.hwnd == owner))
             {
@@ -341,11 +375,24 @@ impl Catalog {
             })
             .collect();
         grants.sort_by_key(|grant| grant.app_id);
-        let admitted = admit(&facts, &grants);
-        ensure!(
-            admitted.len() <= MAX_MEMBERS,
-            "authorized APP catalog exceeds {MAX_MEMBERS} windows"
-        );
+        let mut admitted = granted_roots(&facts, &grants);
+        let mut next_app = self.next_app;
+        let mut desktop_apps = desktop::applications(
+            &self.desktop_apps,
+            &observed,
+            desktop_roots,
+            &mut admitted,
+            &mut next_app,
+        )?;
+        admit_owned(&facts, &grants, &mut admitted);
+        // A former desktop root may now belong to another root as a popup.
+        desktop_apps.retain(|window, app| admitted.get(window).is_none_or(|r| r.app_id == *app));
+        desktop::fit_families(&mut admitted, &desktop_apps, mapped, &old)?;
+        // Do not reserve an application identity for a new family which was
+        // never published. Hidden, previously admitted roots keep theirs.
+        desktop_apps.retain(|window, _| {
+            admitted.contains_key(window) || self.desktop_apps.contains_key(window)
+        });
         let mut members = HashMap::new();
         for window in desktop.windows {
             let id = window.target.id().value();
@@ -372,27 +419,37 @@ impl Catalog {
                     && !members.values().any(|member| member.app_id == *id)
             })
             .collect();
+        applications_closed.extend(
+            self.desktop_apps
+                .iter()
+                .filter_map(|(window, app)| (!desktop_apps.contains_key(window)).then_some(*app)),
+        );
         applications_closed.sort_unstable();
-        for id in &applications_closed {
-            self.applications.remove(id);
-        }
-        let mut opened: Vec<_> = members
-            .keys()
-            .copied()
-            .filter(|id| !old.contains(id))
-            .collect();
         let mut closed: Vec<_> = old
             .into_iter()
             .filter(|id| !members.contains_key(id))
             .collect();
-        opened.sort_unstable();
         closed.sort_unstable();
-        self.members = members;
-        Ok(Changes {
-            opened,
-            closed,
-            applications_closed,
+        Ok(Observation {
+            members,
+            desktop_apps,
+            changes: Changes {
+                closed,
+                applications_closed,
+            },
         })
+    }
+
+    pub fn apply(&mut self, observation: Observation) -> Changes {
+        for id in &observation.changes.applications_closed {
+            self.applications.remove(id);
+        }
+        if let Some(latest) = observation.desktop_apps.values().max() {
+            self.next_app = self.next_app.max(*latest);
+        }
+        self.members = observation.members;
+        self.desktop_apps = observation.desktop_apps;
+        observation.changes
     }
     pub fn family(&self, root: u64) -> Result<Vec<Member>> {
         ensure!(
@@ -454,6 +511,11 @@ fn menu_owner(thread: u32) -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
+        let mut roots = granted_roots(facts, grants);
+        admit_owned(facts, grants, &mut roots);
+        roots
+    }
     #[test]
     fn family_follows_explicit_owners_without_absorbing_independent_windows() {
         let parent = |id| match id {
@@ -552,6 +614,51 @@ mod tests {
         assert_eq!(admitted[&2].parent, Some(1));
         assert_eq!(admitted[&4].role, WindowRole::Independent);
         assert!(!admitted.contains_key(&3));
+    }
+
+    #[test]
+    fn desktop_discovery_adds_only_unclaimed_roots_and_their_current_family() {
+        let mut managed = grant(11, 99, false);
+        managed.managed = vec![20];
+        let mut managed_window = fact(2, None);
+        managed_window.pid = 20;
+        let mut other_process_popup = fact(5, Some(3));
+        other_process_popup.pid = 30;
+        let facts = [
+            fact(1, None),
+            managed_window,
+            fact(3, None),
+            fact(4, Some(3)),
+            other_process_popup,
+            fact(6, None),
+        ];
+        let grants = [grant(10, 1, false), managed];
+        let eligible = HashSet::from([1, 2, 3]);
+        let mut roots = granted_roots(&facts, &grants);
+        let mut next = 11;
+        let external = desktop::applications(
+            &HashMap::new(),
+            &eligible,
+            Some(&eligible),
+            &mut roots,
+            &mut next,
+        )
+        .unwrap();
+        admit_owned(&facts, &grants, &mut roots);
+        assert_eq!(external, HashMap::from([(3, 12)]));
+        assert_eq!(roots[&1].app_id, 10);
+        assert_eq!(roots[&2].app_id, 11);
+        assert_eq!(roots[&3].app_id, 12);
+        assert_eq!(
+            roots[&4],
+            Relation {
+                app_id: 12,
+                parent: Some(3),
+                role: WindowRole::Owned
+            }
+        );
+        assert!(!roots.contains_key(&5));
+        assert!(!roots.contains_key(&6));
     }
 
     #[test]

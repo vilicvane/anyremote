@@ -488,7 +488,7 @@ mod actor {
         let (result, mut connection) = oneshot::channel();
         runtime.message(Message::Connect {
             peer: "own Shell actor fixture".into(),
-            events,
+            events: events.into(),
             media: mpsc::channel(1).0,
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,

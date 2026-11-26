@@ -1,0 +1,135 @@
+//! Separate bounded input traffic from ordered control traffic. Only scalar
+//! directory notifications receive the catalogue burst allowance.
+use crate::runtime::Outbound;
+use anyremote_session::ServerEvent;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+
+const ORDINARY_CAPACITY: usize = 128;
+const INPUT_CAPACITY: usize = 128;
+// An initial catalogue plus a complete replacement without any intervening
+// network progress: Open N, Close N, AppClosed <= N, replacement Open N.
+const CATALOG_CAPACITY: usize = 4 * crate::family::MAX_MEMBERS;
+
+#[derive(Clone)]
+pub(crate) struct Sender(Kind);
+
+#[derive(Clone)]
+enum Kind {
+    Network {
+        control: mpsc::Sender<Delivery>,
+        input: mpsc::Sender<Delivery>,
+        ordinary: Arc<Semaphore>,
+        catalog: Arc<Semaphore>,
+        inputs: Arc<Semaphore>,
+    },
+    // Existing actor fixtures deliberately use small, directly inspectable
+    // queues. The network tests below exercise the real budgets and writers.
+    #[cfg(test)]
+    Fixture(mpsc::Sender<Outbound>),
+}
+
+pub(crate) struct Delivery {
+    pub(crate) event: ServerEvent,
+    // Count a message until the writer has finished with it, not just until
+    // dequeue. In particular a blocked image write cannot free its budget.
+    _budget: OwnedSemaphorePermit,
+}
+
+pub(crate) struct Reservation<'a> {
+    event: Outbound,
+    slot: Slot<'a>,
+}
+
+enum Slot<'a> {
+    Network(mpsc::Permit<'a, Delivery>, OwnedSemaphorePermit),
+    #[cfg(test)]
+    Fixture(mpsc::Permit<'a, Outbound>),
+}
+
+pub(crate) fn channel() -> (Sender, mpsc::Receiver<Delivery>, mpsc::Receiver<Delivery>) {
+    let (control, control_output) = mpsc::channel(CATALOG_CAPACITY + ORDINARY_CAPACITY);
+    let (input, input_output) = mpsc::channel(INPUT_CAPACITY);
+    (
+        Sender(Kind::Network {
+            control,
+            input,
+            ordinary: Arc::new(Semaphore::new(ORDINARY_CAPACITY)),
+            catalog: Arc::new(Semaphore::new(CATALOG_CAPACITY)),
+            inputs: Arc::new(Semaphore::new(INPUT_CAPACITY)),
+        }),
+        control_output,
+        input_output,
+    )
+}
+
+fn is_catalog(event: &ServerEvent) -> bool {
+    matches!(
+        event,
+        ServerEvent::WindowOpened { .. }
+            | ServerEvent::WindowChanged { .. }
+            | ServerEvent::WindowClosed { .. }
+            | ServerEvent::AppClosed { .. }
+    )
+}
+
+impl Sender {
+    pub(crate) fn reserve(&self, event: Outbound) -> Result<Reservation<'_>, ()> {
+        let slot = match &self.0 {
+            Kind::Network {
+                control,
+                input,
+                ordinary,
+                catalog,
+                inputs,
+            } => {
+                let (queue, budget) = match &event {
+                    Outbound::Input(_) => (input, inputs),
+                    Outbound::Control(event) if is_catalog(event) => (control, catalog),
+                    Outbound::Control(_) => (control, ordinary),
+                };
+                let budget = Arc::clone(budget).try_acquire_owned().map_err(|_| ())?;
+                let permit = queue.try_reserve().map_err(|_| ())?;
+                Slot::Network(permit, budget)
+            }
+            #[cfg(test)]
+            Kind::Fixture(queue) => Slot::Fixture(queue.try_reserve().map_err(|_| ())?),
+        };
+        Ok(Reservation { event, slot })
+    }
+
+    pub(crate) fn try_send(&self, event: Outbound) -> Result<(), ()> {
+        self.reserve(event)?.send();
+        Ok(())
+    }
+}
+
+impl Reservation<'_> {
+    pub(crate) fn event(&self) -> &Outbound {
+        &self.event
+    }
+
+    pub(crate) fn send(self) {
+        match self.slot {
+            Slot::Network(permit, budget) => {
+                let (Outbound::Input(event) | Outbound::Control(event)) = self.event;
+                permit.send(Delivery {
+                    event,
+                    _budget: budget,
+                });
+            }
+            #[cfg(test)]
+            Slot::Fixture(permit) => permit.send(self.event),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<mpsc::Sender<Outbound>> for Sender {
+    fn from(sender: mpsc::Sender<Outbound>) -> Self {
+        Self(Kind::Fixture(sender))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

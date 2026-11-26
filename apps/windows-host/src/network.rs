@@ -1,4 +1,4 @@
-use crate::runtime::{Bridge, Message, Outbound};
+use crate::runtime::{Bridge, Message};
 use anyhow::{Context, Result};
 use anyremote_session::{ControlRequest, InputRequest, Link, Server, read_message, write_message};
 use anyremote_windows_video::Cancellation;
@@ -7,9 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::AsyncWrite,
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+
+pub(crate) mod outbox;
 
 pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
     bridge.send(Message::Listening).await?;
@@ -74,7 +77,7 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     let mut media_sender = link.media_sender();
     let peer = link.peer_id.clone();
     let cancellation = Cancellation::new()?;
-    let (events, mut event_receiver) = mpsc::channel(128);
+    let (events, control_output, input_output) = outbox::channel();
     let (media, mut media_receiver) = mpsc::channel::<anyremote_session::media::VideoFrame>(1);
     let (reply, response) = oneshot::channel();
     bridge
@@ -91,12 +94,10 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     let id = response
         .await
         .context("host rejected session registration")?;
-    let mut control_send = link.control.send;
+    let control_send = link.control.send;
     let mut control_receive = link.control.recv;
-    let mut input_send = link.input.send;
+    let input_send = link.input.send;
     let mut input_receive = link.input.recv;
-    let (control_events, mut control_output) = mpsc::channel(64);
-    let (input_events, mut input_output) = mpsc::channel(64);
     let control_reader = async {
         loop {
             let request: ControlRequest = read_message(&mut control_receive).await?;
@@ -123,41 +124,8 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    let route = async {
-        while let Some(event) = event_receiver.recv().await {
-            match event {
-                Outbound::Input(event) => input_events
-                    .try_send(event)
-                    .context("input reply queue is full or closed")?,
-                Outbound::Control(event) => control_events
-                    .try_send(event)
-                    .context("control reply queue is full or closed")?,
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-    let control_writer = async {
-        while let Some(event) = control_output.recv().await {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                write_message(&mut control_send, &event),
-            )
-            .await
-            .context("control reply deadline")??;
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-    let input_writer = async {
-        while let Some(event) = input_output.recv().await {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                write_message(&mut input_send, &event),
-            )
-            .await
-            .context("input reply deadline")??;
-        }
-        Ok::<(), anyhow::Error>(())
-    };
+    let control_writer = write_events(control_send, control_output, "control reply deadline");
+    let input_writer = write_events(input_send, input_output, "input reply deadline");
     let video_writer = async {
         while let Some(frame) = media_receiver.recv().await {
             let result = media_sender
@@ -272,7 +240,6 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
         result=exchanges=>result,
         result=control_reader=>result,
         result=input_reader=>result,
-        result=route=>result,
         result=control_writer=>result,
         result=input_writer=>result,
         result=video_writer=>result,
@@ -282,6 +249,23 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     connection.close(0_u32.into(), b"session closed");
     bridge.send(Message::Disconnect { connection: id }).await?;
     outcome
+}
+
+async fn write_events<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut events: mpsc::Receiver<outbox::Delivery>,
+    deadline_context: &'static str,
+) -> Result<()> {
+    while let Some(delivery) = events.recv().await {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_message(&mut writer, &delivery.event),
+        )
+        .await
+        .context(deadline_context)??;
+        drop(delivery);
+    }
+    Ok(())
 }
 
 async fn send_audio(

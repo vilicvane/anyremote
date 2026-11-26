@@ -63,7 +63,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     let clients = HashMap::from([(
         1,
         Client {
-            events,
+            events: events.into(),
             media,
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
@@ -170,7 +170,7 @@ fn capture_barrier_discards_only_route_held_pixels_and_returns_one_credit() {
         let clients = HashMap::from([(
             1,
             Client {
-                events,
+                events: events.into(),
                 media,
                 audio: mpsc::channel(4).0,
                 microphone: tokio::sync::watch::channel(None).0,

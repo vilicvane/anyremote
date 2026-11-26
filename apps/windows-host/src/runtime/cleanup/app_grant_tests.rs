@@ -1,6 +1,5 @@
-//! Exercise application admission through the actual actor with no process
-//! launch, registry discovery, GUI, or input. Native launch success and installed
-//! inventory parsing have their own Applications tests.
+//! Exercise application admission through the actor on a private desktop.
+//! Native launch success and installed inventory parsing have their own tests.
 use super::*;
 use crate::applications::LaunchGrants;
 use anyremote_session::InputDesktopState;
@@ -246,6 +245,89 @@ fn disconnected_request_cannot_consume_a_locally_granted_launch() {
             empty(&runtime);
             assert_eq!(runtime.catalog.reserve_managed().unwrap(), 1);
             runtime.catalog.retire_managed(1);
+        },
+    );
+}
+
+#[test]
+fn desktop_window_is_listed_only_while_granted_and_cannot_be_closed_as_a_managed_app() {
+    run(
+        "desktop_window_is_listed_only_while_granted_and_cannot_be_closed_as_a_managed_app",
+        || {
+            // SAFETY: run() placed this thread on its private, non-input desktop.
+            // This standard test window is destroyed by its creating thread.
+            let window = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    windows::core::w!("AnyRemote external application"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    30,
+                    30,
+                    320,
+                    180,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let (mut runtime, mut events, connection) = idle(false);
+            let target = runtime.tracker.track(window).unwrap();
+            let native_id = target.id().value();
+            runtime.observe();
+            assert!(!runtime.catalog.members.contains_key(&native_id));
+
+            runtime.desktop_authorized = true;
+            // As at startup, the ordinary desktop is known but has not yet
+            // finished confirming the new revision. No HWND event is required.
+            runtime.desktop_ready_revision = None;
+            runtime.confirm_input_desktop();
+            assert!(
+                runtime.ordinary_desktop_ready(),
+                "desktop readiness requires the original input desktop"
+            );
+            control(&mut runtime, connection, 41, Command::ListWindows);
+            let messages = drain(&mut events);
+            let app = messages
+                .iter()
+                .find_map(|event| match event {
+                    ServerEvent::Windows {
+                        request_id,
+                        windows,
+                    } if request_id.get() == 41 => windows
+                        .iter()
+                        .find(|w| w.window_id == native_id && w.role == WindowRole::Independent)
+                        .map(|w| w.app_id),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("the visible window {native_id} was absent: {messages:?}")
+                });
+            assert!(messages.iter().any(|e| matches!(e, ServerEvent::WindowOpened { window } if window.window_id == native_id)));
+            assert_eq!(runtime.catalog.family(native_id).unwrap().len(), 1);
+            assert!(!runtime.applications.contains(app));
+            control(
+                &mut runtime,
+                connection,
+                42,
+                Command::CloseApp { app_id: app },
+            );
+            error(&drain(&mut events), 42, ErrorCode::UnknownApp);
+
+            runtime
+                .input_desktop
+                .test_set_state(InputDesktopState::Unknown);
+            runtime.observe_input_desktop(false).unwrap();
+            control(&mut runtime, connection, 43, Command::ListWindows);
+            let messages = drain(&mut events);
+            assert!(messages.iter().any(
+                |e| matches!(e, ServerEvent::WindowClosed { window_id } if *window_id == native_id)
+            ));
+            assert!(messages.iter().any(|e| matches!(e, ServerEvent::Windows {request_id,windows} if request_id.get()==43 && windows.iter().all(|w| w.window_id != native_id))));
+            // SAFETY: this window still belongs to the fixture; CloseApp did not touch it.
+            unsafe { DestroyWindow(window).unwrap() };
         },
     );
 }

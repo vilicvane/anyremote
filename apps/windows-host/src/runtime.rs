@@ -87,7 +87,7 @@ pub(crate) enum Message {
     Listening,
     Connect {
         peer: String,
-        events: mpsc::Sender<Outbound>,
+        events: crate::network::outbox::Sender,
         media: mpsc::Sender<VideoFrame>,
         audio: mpsc::Sender<crate::audio::Delivery>,
         microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
@@ -151,7 +151,7 @@ pub(crate) struct Settings {
 }
 
 struct Client {
-    events: mpsc::Sender<Outbound>,
+    events: crate::network::outbox::Sender,
     media: mpsc::Sender<VideoFrame>,
     audio: mpsc::Sender<crate::audio::Delivery>,
     microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
@@ -188,6 +188,7 @@ struct Runtime {
     tracker: WindowTracker,
     catalog: Catalog,
     observed: u64,
+    observed_desktop_revision: Option<u64>,
     announced: HashMap<u64, WindowInfo>,
     clients: HashMap<u64, Client>,
     state: SessionState,
@@ -341,6 +342,7 @@ pub(crate) fn run(
             tracker,
             catalog,
             observed: 0,
+            observed_desktop_revision: None,
             announced: HashMap::new(),
             clients: HashMap::new(),
             state: SessionState::new(session_id)?,
@@ -597,6 +599,7 @@ impl Runtime {
         if self.catalog_fault.is_some()
             || self.observation_recovery.is_some()
             || self.observed != self.tracker.revision()
+            || self.observed_desktop_revision != self.desktop_catalog_revision()
         {
             return Err(anyremote_windows_control::Error::StateChanged.into());
         }
@@ -605,16 +608,16 @@ impl Runtime {
 
     fn emit(&mut self, connection: u64, event: Outbound) {
         if let Some(client) = self.clients.get(&connection) {
-            match client.events.try_reserve() {
+            match client.events.reserve(event) {
                 Ok(permit) => {
-                    if let Outbound::Control(ref control) = event
+                    if let Outbound::Control(control) = permit.event()
                         && let Some(observer) = &mut self.attention
                     {
                         // The reservation guarantees this directory event is
                         // queued, before any later attention hint on this stream.
                         observer.delivered(connection, control);
                     }
-                    permit.send(event);
+                    permit.send();
                 }
                 Err(_) => {
                     let _ = client.cancellation.cancel();
@@ -866,15 +869,27 @@ impl Runtime {
                 self.begin_launcher_icon(connection, request.id, &launcher_id)?
             }
             Command::ListWindows => {
-                let windows = self
-                    .catalog
-                    .members
-                    .values()
-                    .map(|member| {
-                        let snapshot = member.target.snapshot()?;
-                        self.info(&member.target, &snapshot)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut windows = if self.desktop_authorized {
+                    // A new connection needs every previously announced root,
+                    // even while another window is changing. Attachment still
+                    // requires a fresh observation and a live window identity.
+                    self.observe();
+                    if self.observed_desktop_revision == self.desktop_catalog_revision() {
+                        self.announced.values().cloned().collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.catalog
+                        .members
+                        .values()
+                        .map(|member| {
+                            let snapshot = member.target.snapshot()?;
+                            self.info(&member.target, &snapshot)
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
+                windows.sort_unstable_by_key(|window| window.window_id);
                 self.control_event(
                     connection,
                     ServerEvent::Windows {
@@ -1433,13 +1448,55 @@ impl Runtime {
     }
 
     fn observe(&mut self) {
-        if self.observed == self.tracker.revision() && self.observation_recovery.is_none() {
+        let desktop_revision = self.desktop_catalog_revision();
+        if self.observed == self.tracker.revision()
+            && self.observation_recovery.is_none()
+            && self.observed_desktop_revision == desktop_revision
+        {
             return;
         }
         let result = (|| -> Result<()> {
             let desktop = self.tracker.discover()?;
             let revision = desktop.revision;
-            let changes = self.catalog.reconcile(desktop)?;
+            let roots = desktop_revision
+                .map(|_| native::desktop_windows::roots(&self.tracker, &desktop))
+                .transpose()?;
+            if self.desktop_catalog_revision() != desktop_revision {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            let mapped = self
+                .active
+                .iter()
+                .map(|a| &a.identity)
+                .chain(self.parallel.parked.values().map(|v| &v.identity))
+                .filter_map(|identity| identity.target.window_id())
+                .collect();
+            let observation = self.catalog.observe(desktop, roots.as_ref(), &mapped)?;
+            let directory = observation.directory()?;
+            if self.desktop_catalog_revision() != desktop_revision {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            // Finish every native metadata read before replacing either the
+            // authority graph or the snapshot served to joining connections.
+            let replay = self.observed_desktop_revision != desktop_revision;
+            let updates: Vec<_> = directory
+                .iter()
+                .filter_map(|(id, window)| match self.announced.get(id) {
+                    None => Some(ServerEvent::WindowOpened {
+                        window: window.clone(),
+                    }),
+                    Some(_) if replay => Some(ServerEvent::WindowOpened {
+                        window: window.clone(),
+                    }),
+                    Some(old) if old != window => Some(ServerEvent::WindowChanged {
+                        window: window.clone(),
+                    }),
+                    Some(_) => None,
+                })
+                .collect();
+            let changes = self.catalog.apply(observation);
+            self.announced = directory;
+            self.observed_desktop_revision = desktop_revision;
             for window_id in changes.closed {
                 let retired: Vec<_> = self
                     .parallel
@@ -1467,29 +1524,18 @@ impl Runtime {
                     };
                     self.retire_unsolicited(reason);
                 }
-                self.announced.remove(&window_id);
                 self.broadcast(ServerEvent::WindowClosed { window_id });
             }
             for app_id in changes.applications_closed {
                 self.broadcast(ServerEvent::AppClosed { app_id });
             }
-            let infos = self
-                .catalog
-                .members
-                .values()
-                .map(|m| m.info())
-                .collect::<Result<Vec<_>>>()?;
-            for window in infos {
-                let id = window.window_id;
-                if self.announced.get(&id) != Some(&window) {
-                    let new = !self.announced.contains_key(&id);
-                    self.announced.insert(id, window.clone());
-                    if new || changes.opened.contains(&id) {
-                        self.broadcast(ServerEvent::WindowOpened { window });
-                    } else {
-                        self.broadcast(ServerEvent::WindowChanged { window });
-                    }
-                }
+            if self.desktop_catalog_revision() != desktop_revision {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            // A connection that joined before this desktop revision was
+            // published received an empty list. Replay unchanged rows as well.
+            for update in updates {
+                self.broadcast(update);
             }
             self.refresh_family()?;
             self.refresh_parallel_families()?;

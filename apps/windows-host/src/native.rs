@@ -11,6 +11,7 @@ use windows::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+pub(crate) mod desktop_windows;
 mod placement;
 pub(crate) use placement::{
     ResizeNotApplied, ResizePlan, WorkArea, apply_resize_plan, fit_outer_rect,
