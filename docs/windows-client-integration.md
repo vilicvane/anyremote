@@ -188,6 +188,10 @@ v4 按每次命中协商此行为。独立、已激活的根窗口直接返回 `
 
 A9457 的 `b189846` 曾在首次适配 192 DPI 时将此情况作为错误并退役映射。相同请求在窗口 21 的原生尺寸写入前失败，在窗口 37 得到 1768×1362 的新画面。事后只读核对显示，两者均为 96 DPI、900×720 的普通窗口，处于同一个工作区，顶边分别为 906 和 100。此次旧版协议日志只记录了归属检查失败。[原始请求与回执](../artifacts/desktop-launch-flow-20261126/text-launch-qa/run-71c6cec18194417181a08e05176a47c8/native-diagnostic.log) · [同一窗口身份的原生对照](../artifacts/desktop-launch-flow-20261126/text-launch-qa/source-21-37-precheck.json)
 
+同一台工作站保留原配对升级到 `89c0665` 后，两扇原窗均收到首帧。靠近下边的那扇窗口从 96 切到 192 DPI 时仍在同一设备，Windows 报告的工作区变了，窗口顶边从 906 移到 635，左边仍为 605。Host 保留这个结果，按实测 1774×1369 的客户区确认了第 1 个映射画面。另一扇原窗在新目录中的编号由 37 变为 39。分别关闭本地映射后，两扇窗口的位置、还原位置及 96 DPI 均与打开前一致，原有六个进程都保留。[本次原生状态变化](../artifacts/viewport-preserved-20261126/workstation-89c0665/first-placement-diagnostics.json) · [工作站首帧和分离回执](../artifacts/desktop-launch-flow-20261126/text-launch-qa/run-1abcf76e7eec4e39a5bca82fa5a890e5/receipt.json)
+
+UI2 和 VIEW2 上的普通显示器验收另行检查了用户操作。只往右拖宽时，源客户区和本地视频同时从 884×681 扩至 1308×681，两输入框与底部按钮在新增区域可见，点击按钮到达源端。正常关闭映射会还原原来的位置；在源端另行移动过窗口时，关闭后保留新位置。这个 Host 的本地工作流检查覆盖 Windows、Ubuntu、最低支持的 Rust 版本及公共 crate 打包。对冻结提交发起的英文 Opus 5.5 审查因账户余额不足返回 403，没有获得审查意见。[右边缘像素和点击](../artifacts/desktop-first-frame-20261126/right-edge-pixels-369.json) · [摆放与分离对照](../artifacts/desktop-first-frame-20261126/host89c0665-client369-summary.json) · [本地检查索引](../artifacts/viewport-preserved-20261126/local-validation-89c0665.json) · [审查调用回执](../artifacts/viewport-preserved-20261126/review-89c0665/review-receipt.json)
+
 在 Windows 私有桌面的两个原生映射窗口上，向 A 确认下限 40 后选中 B，再向后台的 A 交付迟到的第 11 号画面。旧版 `92335a7` 将它呈现为红色。修复版 `b12a572` 的 A 保留绿色，收到第 40 号画面才变为黄色。再次快速切回 A、再切到 B 后，A 仍跳过第 12 号画面，呈现第 41 号画面。两轮都读取了各 HWND 的 DXGI 呈现次数和交换链像素，B 持续独立更新。控制消息和帧在进程内送达，视频使用真实的 Media Foundation H.264 编解码。新旧版本对照在 `artifacts/desktop-late-frame-20261123/parked-ab/comparison-b12a572.json`。
 
 双机验收若发现后台窗口变暗，可以保持选中状态，对照同一次呈现的解码图和交换链，再读取相同桌面坐标的像素。此次 UI2 上用于比较的两个点均命中视频子窗口，也都落在上方辅助窗口的阴影内。只移动辅助窗口就能消除并复现屏幕色差，六次呈现的解码图和交换链颜色一致。[采样条件与数值](../.agents/project-memory/62.md)
