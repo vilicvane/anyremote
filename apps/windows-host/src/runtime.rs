@@ -856,6 +856,9 @@ impl Runtime {
             Command::ReadWindowAsset { window_id, kind } => {
                 self.begin_asset(connection, request.id, window_id, kind)?
             }
+            Command::ReadLauncherIcon { launcher_id } => {
+                self.begin_launcher_icon(connection, request.id, &launcher_id)?
+            }
             Command::ListWindows => {
                 let windows = self
                     .catalog

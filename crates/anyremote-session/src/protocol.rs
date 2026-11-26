@@ -297,6 +297,11 @@ pub struct ControlRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     ListLaunchers,
+    /// Read a configured launcher's icon without launching or attaching it.
+    /// Requires launcher_icons in this connection's Launchers reply.
+    ReadLauncherIcon {
+        launcher_id: String,
+    },
     ListApps,
     LaunchApp {
         launcher_id: String,
@@ -656,6 +661,17 @@ pub enum ServerEvent {
     Launchers {
         request_id: RequestId,
         launchers: Vec<LauncherInfo>,
+        /// Supports ReadLauncherIcon and its correlated LauncherIcon reply.
+        /// Older v4 hosts omit this flag and must not receive the command.
+        #[serde(default, skip_serializing_if = "is_false")]
+        launcher_icons: bool,
+    },
+    /// Icon of a configured launcher, independent of any running APP/window.
+    /// None means no image is available; pixels never exceed 48 by 48.
+    LauncherIcon {
+        request_id: RequestId,
+        launcher_id: String,
+        image: Option<WindowBitmap>,
     },
     Apps {
         request_id: RequestId,
@@ -938,6 +954,7 @@ impl ServerEvent {
     pub fn request_id(&self) -> Option<RequestId> {
         match self {
             Self::Launchers { request_id, .. }
+            | Self::LauncherIcon { request_id, .. }
             | Self::Apps { request_id, .. }
             | Self::AppLaunched { request_id, .. }
             | Self::AppCloseRequested { request_id, .. }
@@ -990,6 +1007,16 @@ impl ServerEvent {
     /// Safe default protocol logging: omit native document excerpts and text
     /// payloads while preserving identity, outcome and position metadata.
     pub fn diagnostic(&self) -> serde_json::Value {
+        if let Self::LauncherIcon {
+            request_id,
+            launcher_id,
+            image,
+        } = self
+        {
+            return serde_json::json!({"LauncherIcon":{
+                "request_id":request_id,"launcher_id":launcher_id,"available":image.is_some()
+            }});
+        }
         if let Self::WindowAsset {
             request_id,
             window_id,

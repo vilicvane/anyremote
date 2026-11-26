@@ -88,6 +88,7 @@ ControlRequest 的实际 JSON 示例：
 | 请求 | 终结回复／后续事实 |
 | --- | --- |
 | ListLaunchers | Launchers；launcher 配置在 host 启动时加载，没有后续变更推送 |
+| ReadLauncherIcon | LauncherIcon，含同一请求 ID、启动器 ID 和可选位图 |
 | ListApps／ListWindows／ListDisplays | Apps／Windows／Displays；目录后续还会收到变更推送 |
 | LaunchApp／CloseApp | AppLaunched／AppCloseRequested；窗口可晚于启动出现，只有 AppExited 表示受管理 Job 已空 |
 | Attach／AttachDesktop | Attached，含本轮 attachment 与 ViewInfo；不代表已获得输入权 |
@@ -103,6 +104,12 @@ ControlRequest 的实际 JSON 示例：
 失败判断依据 `Failure.code`、InputOutcome、CleanupResult 与相应身份，诊断 `message` 只用于展示。跨流通知可能先于其请求回复到达；即使旧视图已移除，也要保留其已知清理事务，直到得到匹配终态。
 
 入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。目录含窗口元数据，位图和进度通过 `ReadWindowAsset` 按需读取。`WindowAttention { window_id }` 是 Shell 针对当前目录窗口给出的单次提醒提示，历史次数和持续时间未知。
+
+### 启动前的应用图标
+
+每次连接先读取 `ListLaunchers`。只有该连接的 `Launchers.launcher_icons` 为 `true` 时，才按需发送 `{"id":10,"command":{"ReadLauncherIcon":{"launcher_id":"editor"}}}`。缺少此字段的 v4 Host 继续使用客户端占位图。目录只带名称和 ID，读取图标无需启动应用或打开窗口。
+
+Host 从本机配置的可执行文件读取内嵌图标。有资源时，`LauncherIcon.image` 使用与窗口图标相同的 `WindowBitmap`，上限为 48×48、逐行紧密排列的 straight RGBA8，线上以 base64 编码。没有可用资源时 `image` 为 `null`。启动器 ID 不存在时返回同一请求的 `Error(UnknownLauncher)`。同一 Host 的启动器图标和窗口资产共用八个读取名额。客户端按连接、请求 ID 和启动器 ID 匹配回复；两台主机上的同名 ID 可以有不同图标。
 
 ### APP 映射窗口的尺寸与手势
 

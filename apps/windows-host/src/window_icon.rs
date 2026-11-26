@@ -25,6 +25,9 @@ use windows::{
 const MESSAGE_BUDGET: Duration = Duration::from_millis(150);
 const MAX_EDGE: u32 = 256;
 
+mod executable;
+pub(crate) use executable::read_executable;
+
 pub(crate) struct Icon {
     pub width: u32,
     pub height: u32,
@@ -137,15 +140,20 @@ fn process_icon(target: &TrackedWindow, pid: u32, edge: u32) -> Result<Option<Ow
         "invalid process image path"
     );
     path[length as usize] = 0;
+    let owned = extract_file(&path, edge);
+    target.validate()?;
+    Ok(owned)
+}
+
+fn extract_file(path: &[u16], edge: u32) -> Option<OwnedIcon> {
     let mut icon = HICON::default();
     // SAFETY: default PE/icon extraction receives a terminated path from the
-    // authorized process, without executing the image or a shell extension.
+    // authorized source, without executing the image or a shell extension.
     let result =
         unsafe { SHDefExtractIconW(PCWSTR(path.as_ptr()), 0, 0, Some(&mut icon), None, edge) };
     let owned = (!icon.is_invalid()).then_some(OwnedIcon(icon));
-    target.validate()?;
     // Missing/unreadable executable resources are an unavailable fallback.
-    Ok(if result.is_ok() { owned } else { None })
+    if result.is_ok() { owned } else { None }
 }
 
 struct Process(HANDLE);

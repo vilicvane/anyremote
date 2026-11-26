@@ -25,7 +25,7 @@ use windows::{
 const MAX_APPS: usize = 32;
 const MAX_PROCESSES: usize = 64;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Launcher {
     pub id: String,
@@ -290,6 +290,9 @@ impl Applications {
     }
     pub fn has_launcher(&self, id: &str) -> bool {
         self.launchers.contains_key(id)
+    }
+    pub fn launcher(&self, id: &str) -> Option<&Launcher> {
+        self.launchers.get(id)
     }
     pub fn contains(&self, id: u64) -> bool {
         self.apps.contains_key(&id)

@@ -28,6 +28,7 @@ impl Runtime {
                 ServerEvent::Launchers {
                     request_id: request.id,
                     launchers: self.applications.launchers(),
+                    launcher_icons: true,
                 },
             ),
             Command::ListApps => self.control_event(

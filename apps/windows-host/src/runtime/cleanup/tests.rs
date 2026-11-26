@@ -3,6 +3,9 @@ use super::*;
 #[path = "catalog_asset_tests.rs"]
 mod catalog_asset_tests;
 
+#[path = "launcher_icon_tests.rs"]
+mod launcher_icon_tests;
+
 #[path = "audio_authority_tests.rs"]
 mod audio_authority_tests;
 

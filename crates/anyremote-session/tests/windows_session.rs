@@ -58,7 +58,8 @@ fn catalogs_reject_duplicates_and_oversize_payloads() {
     assert!(
         ServerEvent::Launchers {
             request_id: id(),
-            launchers: vec![launcher.clone(), launcher]
+            launchers: vec![launcher.clone(), launcher],
+            launcher_icons: false,
         }
         .validate()
         .is_err()
@@ -87,7 +88,8 @@ fn catalogs_reject_duplicates_and_oversize_payloads() {
     assert!(
         ServerEvent::Launchers {
             request_id: id(),
-            launchers
+            launchers,
+            launcher_icons: false,
         }
         .validate()
         .is_err()

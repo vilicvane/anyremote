@@ -114,6 +114,9 @@ impl ControlRequest {
         match self.command {
             Command::LaunchApp {
                 launcher_id: ref id,
+            }
+            | Command::ReadLauncherIcon {
+                launcher_id: ref id,
             } => launcher_id(id)?,
             Command::CloseApp { app_id } => anyhow::ensure!(app_id != 0, "APP ID must be nonzero"),
             Command::ReturnLocal { expected_revision } => anyhow::ensure!(
@@ -462,6 +465,16 @@ impl ServerEvent {
                             .any(|other| other.id == launcher.id),
                         "duplicate launcher identity"
                     );
+                }
+            }
+            Self::LauncherIcon {
+                launcher_id: id,
+                image,
+                ..
+            } => {
+                launcher_id(id)?;
+                if let Some(image) = image {
+                    image.validate_icon()?;
                 }
             }
             Self::Apps { apps, .. } => {

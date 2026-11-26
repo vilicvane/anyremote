@@ -29,6 +29,10 @@ impl fmt::Debug for WindowBitmap {
 }
 
 impl WindowBitmap {
+    pub(super) fn validate_icon(&self) -> Result<()> {
+        self.validate(48, 48)
+    }
+
     fn validate(&self, max_width: u32, max_height: u32) -> Result<()> {
         ensure!(
             (1..=max_width).contains(&self.width) && (1..=max_height).contains(&self.height),
@@ -100,7 +104,7 @@ impl WindowAsset {
     }
     pub(super) fn validate(&self) -> Result<()> {
         match self {
-            Self::Icon(bitmap) => bitmap.validate(48, 48)?,
+            Self::Icon(bitmap) => bitmap.validate_icon()?,
             Self::Thumbnail(bitmap) => bitmap.validate(192, 108)?,
             Self::TaskbarProgress(progress) => {
                 if let Some(value) = progress.value {
