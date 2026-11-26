@@ -1,19 +1,25 @@
 //! One decoder on its own MTA. The viewer only submits when the prior result
 //! has been consumed. Attachment changes invalidate both queued and running work.
 use crate::frame_queue::QueuedFrame;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use anyremote_session::media::VideoHeader;
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{
-    AlphaPlane, Cancellation, Decoder, DecoderOptions, EncodedFrame, FrameTiming,
-    StreamDescription, Wait,
+    AlphaPlane, Cancellation, DecodedFrame, Decoder, DecoderBackend, DecoderOptions, EncodedFrame,
+    Error as VideoError, ErrorKind, FrameTiming, StreamDescription, Wait,
 };
 use std::{
+    io::Write,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::{
+    Foundation::{E_NOINTERFACE, E_NOTIMPL},
+    Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED,
+    Media::MediaFoundation::MF_E_UNSUPPORTED_D3D_TYPE,
+    System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+};
 
 pub(crate) struct Decoded {
     pub header: VideoHeader,
@@ -102,7 +108,7 @@ impl DecodeWorker {
             }
         }
         let _apartment = Apartment;
-        let mut decoder = None;
+        let mut decoder = PlaybackDecoder::new(device, options.clone());
         let mut generation = 0;
         loop {
             let state = shared.state.lock().expect("decoder queue poisoned");
@@ -121,22 +127,14 @@ impl DecodeWorker {
             drop(state);
             if next != generation {
                 // A fresh attachment may reuse the old stream's sequence numbers.
-                decoder = None;
+                decoder.codec = None;
+                decoder.options.backend = options.backend;
                 generation = next;
             }
             let Some(job) = job else {
                 continue;
             };
-            let result = (|| {
-                if decoder.is_none() {
-                    decoder = Some(Decoder::new(device.clone(), options.clone())?);
-                }
-                decode(
-                    decoder.as_mut().expect("decoder initialized"),
-                    job,
-                    &cancellation,
-                )
-            })();
+            let result = decode(&mut decoder, job, &cancellation);
             let mut state = shared.state.lock().expect("decoder queue poisoned");
             if state.generation == generation && !state.stopped {
                 state.result = Some(result);
@@ -204,8 +202,91 @@ impl Drop for DecodeWorker {
     }
 }
 
+struct PlaybackDecoder {
+    device: Arc<Device>,
+    options: DecoderOptions,
+    codec: Option<Decoder>,
+}
+
+impl PlaybackDecoder {
+    fn new(device: Arc<Device>, options: DecoderOptions) -> Self {
+        Self {
+            device,
+            options,
+            codec: None,
+        }
+    }
+
+    fn codec(&mut self) -> Result<&mut Decoder> {
+        if self.codec.is_none() {
+            self.codec = Some(Decoder::new(self.device.clone(), self.options.clone())?);
+        }
+        Ok(self.codec.as_mut().expect("decoder initialized"))
+    }
+
+    fn decode(
+        &mut self,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+        reset: bool,
+    ) -> Result<DecodedFrame> {
+        let decoder = self.codec()?;
+        if reset {
+            decoder.reset();
+        }
+        match decoder.decode(packet, wait) {
+            Ok(frame) => Ok(frame),
+            Err(error) => self.try_software(error, packet, wait),
+        }
+    }
+
+    fn try_software(
+        &mut self,
+        error: VideoError,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+    ) -> Result<DecodedFrame> {
+        if self.options.backend != DecoderBackend::D3d11
+            || !unsupported_surface(&error)
+            || wait.cancellation.is_cancelled()
+            || Instant::now() >= wait.deadline
+        {
+            return Err(error.into());
+        }
+        // The MFT negotiates its manager on the first IDR; successful shell
+        // creation alone says nothing about the availability of DXGI output.
+        self.codec = None;
+        self.options.backend = DecoderBackend::Software;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "Mapped video uses software H.264 decoding on the same display device: {error}"
+        );
+        if !packet.is_keyframe() {
+            // Recovery requests a fresh IDR before the new reference chain starts.
+            return Err(error.into());
+        }
+        self.codec()?.decode(packet, wait).with_context(|| {
+            format!("software H.264 fallback after D3D11 decoding failed ({error})")
+        })
+    }
+}
+
+fn unsupported_surface(error: &VideoError) -> bool {
+    error.kind() == ErrorKind::Platform
+        && error.hresult().is_some_and(|code| {
+            [
+                E_NOINTERFACE,
+                E_NOTIMPL,
+                DXGI_ERROR_UNSUPPORTED,
+                MF_E_UNSUPPORTED_D3D_TYPE,
+            ]
+            .iter()
+            .any(|hr| hr.0 == code)
+        })
+}
+
 fn decode(
-    decoder: &mut Decoder,
+    decoder: &mut PlaybackDecoder,
     queued: QueuedFrame,
     cancellation: &Cancellation,
 ) -> Result<Decoded> {
@@ -228,9 +309,6 @@ fn decode(
         frame.h264,
         frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
     )?;
-    if queued.reset_decoder {
-        decoder.reset();
-    }
     let start = Instant::now();
     let decoded = decoder.decode(
         &packet,
@@ -238,10 +316,11 @@ fn decode(
             deadline: start + Duration::from_secs(2),
             cancellation,
         },
+        queued.reset_decoder,
     )?;
     Ok(Decoded {
         header,
-        image: decoded.image().clone(),
+        image: decoded.into_image(),
         decode_us: start.elapsed().as_micros(),
         h264_bytes,
         alpha_bytes,
@@ -280,44 +359,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sta_submits_without_waiting_and_never_receives_the_retired_image() -> Result<()> {
-        let device = Device::new(DevicePolicy::Warp)?;
-        let source = device.clone();
-        let packet = thread::spawn(move || -> Result<_> {
-            let size = [100, 100];
-            let image = source.upload(
-                PixelFormat::Bgra8,
+    fn fixture_frames(source: Arc<Device>) -> Result<[EncodedFrame; 2]> {
+        let size = [100, 100];
+        let image = source.upload(
+            PixelFormat::Bgra8,
+            size,
+            &[32, 64, 96, 255].repeat(100 * 100),
+            400,
+        )?;
+        let mut encoder = Encoder::new(
+            source,
+            StreamDescription {
+                stream_id: 10,
+                generation: 1,
                 size,
-                &[32, 64, 96, 255].repeat(100 * 100),
-                400,
-            )?;
-            let mut encoder = Encoder::new(
-                source,
-                StreamDescription {
-                    stream_id: 10,
-                    generation: 1,
-                    size,
-                },
-                EncoderOptions {
-                    backend: EncoderBackend::Software,
-                    ..Default::default()
-                },
-            )?;
-            Ok(encoder.encode(
+            },
+            EncoderOptions {
+                backend: EncoderBackend::Software,
+                ..Default::default()
+            },
+        )?;
+        let cancellation = Cancellation::new()?;
+        let mut encode = |timestamp_100ns| {
+            encoder.encode(
                 &image,
                 FrameTiming {
-                    timestamp_100ns: 0,
+                    timestamp_100ns,
                     duration_100ns: 166667,
                 },
                 Wait {
                     deadline: Instant::now() + Duration::from_secs(5),
-                    cancellation: &Cancellation::new()?,
+                    cancellation: &cancellation,
                 },
-            )?)
-        })
-        .join()
-        .expect("fixture encoder panicked")?;
+            )
+        };
+        Ok([encode(0)?, encode(166667)?])
+    }
+
+    #[test]
+    fn unsupported_dxgi_negotiation_replays_the_idr_on_the_shared_device_and_keeps_the_chain()
+    -> Result<()> {
+        let device = Device::new(DevicePolicy::Warp)?;
+        let [idr, delta] = fixture_frames(device.clone())?;
+        assert!(idr.is_keyframe());
+        assert!(!delta.is_keyframe());
+        let cancellation = Cancellation::new()?;
+        let wait = Wait {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: &cancellation,
+        };
+        let unsupported = || {
+            VideoError::from(anyhow::Error::from(windows::core::Error::from_hresult(
+                E_NOINTERFACE,
+            )))
+        };
+        let mut decoder = PlaybackDecoder::new(
+            device.clone(),
+            DecoderOptions {
+                backend: DecoderBackend::D3d11,
+                ..Default::default()
+            },
+        );
+        let denied = VideoError::from(anyhow::Error::from(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        )));
+        assert!(decoder.try_software(denied, &idr, wait).is_err());
+        assert_eq!(decoder.options.backend, DecoderBackend::D3d11);
+        let cancelled = Cancellation::new()?;
+        cancelled.cancel()?;
+        assert!(
+            decoder
+                .try_software(
+                    unsupported(),
+                    &idr,
+                    Wait {
+                        cancellation: &cancelled,
+                        ..wait
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(decoder.options.backend, DecoderBackend::D3d11);
+
+        let decoded = decoder.try_software(unsupported(), &idr, wait)?;
+        assert_eq!(decoder.options.backend, DecoderBackend::Software);
+        assert!(Arc::ptr_eq(decoded.image().device(), &device));
+        for (actual, expected) in decoded.image().readback()?[..4]
+            .iter()
+            .zip([32, 64, 96, 255])
+        {
+            assert!(actual.abs_diff(expected) <= 6);
+        }
+        // A native error on an already software decoder cannot trigger another fallback.
+        assert!(decoder.try_software(unsupported(), &idr, wait).is_err());
+        assert_eq!(
+            decoder.decode(&delta, wait, false)?.sequence(),
+            delta.sequence()
+        );
+
+        // A failed inter frame cannot bootstrap a new codec. Recover only on IDR.
+        let mut interrupted = PlaybackDecoder::new(
+            device,
+            DecoderOptions {
+                backend: DecoderBackend::D3d11,
+                ..Default::default()
+            },
+        );
+        assert!(
+            interrupted
+                .try_software(unsupported(), &delta, wait)
+                .is_err()
+        );
+        assert!(interrupted.codec.is_none());
+        assert_eq!(
+            interrupted.decode(&idr, wait, true)?.sequence(),
+            idr.sequence()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sta_submits_without_waiting_and_never_receives_the_retired_image() -> Result<()> {
+        let device = Device::new(DevicePolicy::Warp)?;
+        let source = device.clone();
+        let [packet, _] = thread::spawn(move || fixture_frames(source))
+            .join()
+            .expect("fixture encoder panicked")?;
         // SAFETY: this test initializes COM on its own thread and balances it below.
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;

@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_input::{Button, RawKey};
 use anyremote_session::{Command as Control, InputCommand, ServerEvent, media::VideoHeader};
-use anyremote_windows_graphics::{Device, DevicePolicy};
+use anyremote_windows_graphics::{Device, DeviceKind, DevicePolicy};
 use anyremote_windows_video::{DecoderBackend, DecoderOptions};
 use serde_json::{Value, json};
 use std::{
@@ -2211,15 +2211,19 @@ fn run_viewer(
     let device = Device::new(if arguments.software {
         DevicePolicy::Warp
     } else {
-        DevicePolicy::Hardware
+        DevicePolicy::HardwareOrWarp
     })?;
     let decoder_options = DecoderOptions {
-        backend: if arguments.software {
+        backend: if device.kind() == DeviceKind::Warp {
             DecoderBackend::Software
         } else {
             DecoderBackend::D3d11
         },
         ..DecoderOptions::default()
+    };
+    let initial_backend = match decoder_options.backend {
+        DecoderBackend::Software => "software",
+        DecoderBackend::D3d11 => "d3d11",
     };
     // SAFETY: query the owning GUI thread after CreateWindow established its message queue.
     let thread_id = unsafe { GetCurrentThreadId() };
@@ -2283,7 +2287,7 @@ fn run_viewer(
         last_directory: None,
     };
     client.emit(
-        json!({"event":"ready","viewer_hwnd":format!("0x{:X}",client.view.viewer.hwnd().0 as usize),"surface_hwnd":format!("0x{:X}",client.view.viewer.surface_hwnd().0 as usize),"backend":if arguments.software{"software"}else{"d3d11"}}),
+        json!({"event":"ready","viewer_hwnd":format!("0x{:X}",client.view.viewer.hwnd().0 as usize),"surface_hwnd":format!("0x{:X}",client.view.viewer.surface_hwnd().0 as usize),"backend":initial_backend}),
     )?;
     client.core.connect(0)?;
     client.apply_effects()?;

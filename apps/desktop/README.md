@@ -35,7 +35,7 @@ pnpm tauri build
 ./scripts/Start-DesktopRemote.ps1 -Endpoint '192.0.2.1:47990' -ClientIdentity 'C:\AnyRemote\client.json'
 ```
 
-将示例地址和文件路径换成本次部署值。默认使用硬件解码，使用软件路径联调时加 `-Software`。开发版本也可以设置 `ANYREMOTE_REMOTE_ADDRESS`、`ANYREMOTE_REMOTE_IDENTITY` 和可选的 `ANYREMOTE_REMOTE_SOFTWARE=1` 后运行 `pnpm desktop`。启动脚本只给子进程设置这些变量。启动时已有同地址的已保存配置时，客户端按该配置的自动连接选项处理。
+将示例地址和文件路径换成本次部署值。客户端优先使用硬件；图形设备或解码器不支持所需的硬件路径时会尝试软件路径。联调时可用 `-Software` 直接选择软件渲染和解码。开发版本也可以设置 `ANYREMOTE_REMOTE_ADDRESS`、`ANYREMOTE_REMOTE_IDENTITY` 和可选的 `ANYREMOTE_REMOTE_SOFTWARE=1` 后运行 `pnpm desktop`。启动脚本只给子进程设置这些变量。启动时已有同地址的已保存配置时，客户端按该配置的自动连接选项处理。
 
 - 用 Win+R 唤起入口，搜索窗口名或应用名，按 Enter 打开。再次选择同一项会聚焦已有映射。同一条认证连接最多保留四个独立 APP 窗口。每个映射拥有自己的本地窗口、视频解码器和任务栏身份。输入交给当前选中的窗口。选择“远端桌面”会归还应用映射并打开选定显示器；重新选择应用可回到同一远端实例。
 - 标题和窗口增减随目录事件更新。只列出独立且可见或已最小化的窗口。选中已最小化的目标时，客户端先请求远端还原，取得可见客户区的实际尺寸后再配置映射。菜单和有 owner 的弹层随所属窗口呈现。Host 只授权一个 HWND 时可能没有应用名称，此时用该窗口的进程号作为名称。
