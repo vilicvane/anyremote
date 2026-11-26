@@ -7,6 +7,20 @@ use tauri::{
 };
 
 #[cfg(windows)]
+static ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn activation() -> u64 {
+    ACTIVATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn foreground() -> isize {
+    // SAFETY: reads the current input desktop's foreground window without changing focus.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
+}
+
+#[cfg(windows)]
 #[path = "launcher_hotkey.rs"]
 mod hotkey;
 #[cfg(windows)]
@@ -164,6 +178,8 @@ fn report_shortcut_unavailable(app: &AppHandle) {
 
 pub fn show(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
+    #[cfg(windows)]
+    ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     window
         .set_always_on_top(true)
         .map_err(|error| error.to_string())?;

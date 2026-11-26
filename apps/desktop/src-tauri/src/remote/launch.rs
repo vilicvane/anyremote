@@ -282,7 +282,7 @@ impl RemoteSession {
         &self,
         local: &str,
         target: LaunchTarget,
-    ) -> Result<(), String> {
+    ) -> Result<super::PresentedWindow, String> {
         let (session, grant, id, reply) = {
             let runtime = self.runtime.lock().unwrap();
             let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
@@ -325,10 +325,12 @@ impl RemoteSession {
             }
         };
         drop(waiter);
-        let _operation =
-            tokio::time::timeout(Duration::from_secs(10), self.mapping_operation.lock())
-                .await
-                .map_err(|_| "应用已启动，另一个窗口操作尚未结束。")?;
+        let operation = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.mapping_operation.clone().lock_owned(),
+        )
+        .await
+        .map_err(|_| "应用已启动，另一个窗口操作尚未结束。")?;
         let window = {
             let state = self.observer.observed.lock().unwrap();
             state.launch_connection(local)?;
@@ -339,7 +341,7 @@ impl RemoteSession {
                 .ok_or("应用已启动，其窗口已关闭。")?
                 .window
         };
-        self.open_target(session, window, Some(grant))
+        self.open_target(operation, session, window, Some(grant))
             .await
             .map_err(|error| format!("应用已启动，打开窗口失败：{error}"))
     }

@@ -61,6 +61,8 @@ fn main() {
             .invoke_handler(tauri::generate_handler![
                 host::directory_snapshot,
                 host::open_mapped_window,
+                #[cfg(windows)]
+                host::focus_presented_window,
                 host::select_remote_display,
                 host::run_remote_command,
                 #[cfg(windows)]

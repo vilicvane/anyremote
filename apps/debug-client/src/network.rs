@@ -23,6 +23,14 @@ pub enum Outgoing {
 }
 
 pub enum Incoming {
+    FocusPresented {
+        id: u64,
+        connection_id: u64,
+        window_id: u64,
+        attachment: u64,
+        generation: u64,
+        should_focus: Box<dyn FnOnce() -> bool + Send>,
+    },
     DesktopAction {
         id: u64,
         connection_id: u64,
@@ -92,7 +100,7 @@ impl Events {
         self.sender
             .send(event)
             .await
-            .context("viewer event queue closed")?;
+            .map_err(|_| anyhow::anyhow!("viewer event queue closed"))?;
         (self.wake)();
         Ok(())
     }
@@ -100,7 +108,7 @@ impl Events {
     pub fn blocking_send(&self, event: Incoming) -> Result<()> {
         self.sender
             .blocking_send(event)
-            .context("viewer event queue closed")?;
+            .map_err(|_| anyhow::anyhow!("viewer event queue closed"))?;
         (self.wake)();
         Ok(())
     }

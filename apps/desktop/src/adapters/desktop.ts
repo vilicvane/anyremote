@@ -66,11 +66,16 @@ export class DesktopGateway implements ClientGateway {
     );
   }
 
-  async launchApplication(
-    scope: string,
-    target: RemoteLaunchTarget,
-  ): Promise<void> {
-    await invoke('launch_remote_application', { scope, target });
+  async launchApplication(scope: string, target: RemoteLaunchTarget) {
+    const receipt = await invoke<string>('launch_remote_application', {
+      scope,
+      target,
+    });
+    return this.presentedWindow(receipt);
+  }
+
+  private presentedWindow(receipt: string) {
+    return { focus: () => invoke<void>('focus_presented_window', { receipt }) };
   }
 
   async snapshot() {
@@ -102,7 +107,10 @@ export class DesktopGateway implements ClientGateway {
   }
 
   async openWindow(windowId: string) {
-    await invoke('open_mapped_window', { windowId });
+    const receipt = await invoke<string | null>('open_mapped_window', {
+      windowId,
+    });
+    if (receipt) return this.presentedWindow(receipt);
   }
 
   async closeWindow(windowId: string) {

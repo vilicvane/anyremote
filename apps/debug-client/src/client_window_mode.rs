@@ -232,6 +232,26 @@ impl Client {
             return Ok(());
         }
         modes.reflect(&self.view.viewer);
+        if modes.reflect == Some(WindowMode::Maximized)
+            && self.defer_window_focus
+            && self.view.configured
+            && self.view.picture.awaiting_initial_viewport()
+            && let Some(source) = self
+                .core
+                .windows
+                .iter()
+                .find(|w| w.window_id == target.root)
+            && let Some(local) = self
+                .view
+                .viewer
+                .viewport_before_maximize(target.attachment, source)
+        {
+            // Maximizing needs local foreground, which the launcher grants only
+            // after a presented frame. Negotiate that frame without activating
+            // the HWND; needs_viewport keeps input gated until the real maximize.
+            self.set_viewport(0, local)?;
+            return Ok(());
+        }
         if modes.reflect.is_some() || modes.actual == Some(WindowMode::Minimized) {
             return Ok(());
         }
@@ -337,5 +357,20 @@ mod tests {
         assert_eq!(modes.reflect, Some(WindowMode::Normal));
         assert!(modes.needs_viewport);
         assert!(modes.local.is_none());
+    }
+
+    #[test]
+    fn initial_maximize_and_restore_to_maximize_keep_input_gated() {
+        for minimized_first in [false, true] {
+            let mut modes = Modes::default();
+            if minimized_first {
+                modes.observe(Some(WindowMode::Minimized), true);
+            }
+            modes.observe(Some(WindowMode::Maximized), !minimized_first);
+            assert_eq!(modes.reflect, Some(WindowMode::Maximized));
+            assert!(modes.blocks_input());
+            assert!(modes.needs_viewport);
+            assert!(modes.local.is_none());
+        }
     }
 }

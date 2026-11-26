@@ -57,7 +57,7 @@ pub(crate) struct FrameFloor {
 }
 
 impl FrameFloor {
-    fn admits(self, frame: &VideoHeader) -> bool {
+    pub(crate) fn admits(self, frame: &VideoHeader) -> bool {
         self.target.attachment == frame.attachment
             && frame.mapping_id >= self.mapping
             && frame

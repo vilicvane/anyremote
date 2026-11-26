@@ -51,6 +51,17 @@ pub struct EmbeddedDirectory {
     pub microphone_enabled: bool,
 }
 
+/// Local presentation of a window attachment after negotiating its viewport.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WindowPresentation {
+    /// A fresh viewport or restoration is waiting for a confirmed picture.
+    Pending,
+    /// The viewer successfully presented a frame admitted by the Host's mapping floor.
+    Ready { mapping_id: u64 },
+    /// The viewport or attachment could not provide that picture.
+    Failed(String),
+}
+
 /// Callbacks run synchronously on the viewer thread. Return promptly, and
 /// never wait for a request or destroy the client from inside a callback.
 #[derive(Debug)]
@@ -98,6 +109,16 @@ pub enum EmbeddedEvent {
     Reply {
         id: u64,
         result: Result<(), String>,
+    },
+    /// A change in actual picture availability. Generations are local to this
+    /// exact attachment. An existing mapped HWND can renegotiate its viewport.
+    WindowPresentation {
+        session_id: u64,
+        connection_id: u64,
+        attachment: u64,
+        window_id: u64,
+        generation: u64,
+        state: WindowPresentation,
     },
     /// Borrowed HWND, valid only during this callback, before showing its APP.
     Presenting {
@@ -184,6 +205,7 @@ pub(crate) fn desktop_picture(
 pub(crate) struct Startup {
     pub ready: mpsc::SyncSender<Events>,
     pub stop: Arc<AtomicBool>,
+    pub defer_window_focus: bool,
 }
 
 pub struct EmbeddedClient {
@@ -193,6 +215,37 @@ pub struct EmbeddedClient {
 }
 
 impl EmbeddedClient {
+    /// Bring a presented APP window forward if the initiating interaction is still current.
+    /// The predicate runs on the viewer's GUI thread immediately before activation.
+    /// An obsolete user interaction is a successful no-op; stale view identities are rejected.
+    pub fn focus_presented(
+        &self,
+        id: u64,
+        connection_id: u64,
+        window_id: u64,
+        attachment: u64,
+        generation: u64,
+        should_focus: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<()> {
+        ensure!(
+            id != 0 && connection_id != 0 && window_id != 0 && attachment != 0,
+            "invalid presentation identity"
+        );
+        self.events
+            .sender
+            .try_send(Incoming::FocusPresented {
+                id,
+                connection_id,
+                window_id,
+                attachment,
+                generation,
+                should_focus: Box::new(should_focus),
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
     /// Explicitly start or stop microphone capture for the current input owner.
     /// The terminal reply covers native readiness or completion of teardown.
     pub fn set_microphone(
@@ -398,11 +451,33 @@ impl EmbeddedClient {
         software: bool,
         observer: impl Fn(EmbeddedEvent) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_viewer(address, identity, software, false, observer)
+    }
+
+    /// Start an embedded viewer whose APP windows open in the background after their
+    /// first presented frame. The launcher may then call `focus_presented`.
+    pub fn start_for_launcher(
+        address: SocketAddr,
+        identity: PathBuf,
+        software: bool,
+        observer: impl Fn(EmbeddedEvent) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_viewer(address, identity, software, true, observer)
+    }
+
+    fn start_viewer(
+        address: SocketAddr,
+        identity: PathBuf,
+        software: bool,
+        defer_window_focus: bool,
+        observer: impl Fn(EmbeddedEvent) + Send + 'static,
+    ) -> Result<Self> {
         let (ready, initialized) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let startup = Startup {
             ready,
             stop: stop.clone(),
+            defer_window_focus,
         };
         let worker = thread::Builder::new()
             .name("desktop-mapped-viewer".into())

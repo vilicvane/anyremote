@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -24,7 +25,11 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { ClientGateway, ExchangeAction } from '../domain/gateway';
+import type {
+  ClientGateway,
+  ExchangeAction,
+  OpenedWindow,
+} from '../domain/gateway';
 import type { DirectorySnapshot } from '../domain/model';
 import { AppIcon } from './primitives';
 import type { RunAction } from './window-card';
@@ -358,6 +363,17 @@ export function Launcher({
     if (!remotePage) queryRef.current?.focus({ preventScroll: true });
   }, [remotePage]);
 
+  useEffect(() => {
+    const leave = () => {
+      interaction.current++;
+    };
+    window.addEventListener('blur', leave);
+    return () => {
+      window.removeEventListener('blur', leave);
+      leave();
+    };
+  }, []);
+
   useLayoutEffect(() => {
     if (targetId && firstActionId) {
       // Entering actions moves actual keyboard focus, without a second search.
@@ -378,9 +394,15 @@ export function Launcher({
 
   function openActions(entry = selected) {
     if (!entry || !hasWindowActions(entry)) return;
+    interaction.current++;
     setNotice(null);
     setSelectedId(entry.id);
     setTargetId(entry.id);
+  }
+
+  function selectResult(id: string) {
+    if (selected?.id !== id) interaction.current++;
+    setSelectedId(id);
   }
 
   function navigateRemotePage(page: typeof remotePage) {
@@ -398,22 +420,44 @@ export function Launcher({
     });
   }
 
-  function execute(entry: LauncherItem | undefined, action?: LauncherAction) {
-    if (!entry) return;
-    if (pending.has(entry.id)) return;
-    const intent = ++interaction.current;
+  function openResult(
+    id: string,
+    intent: number,
+    open: () => Promise<OpenedWindow | void>,
+  ) {
+    setSelectedId(id);
+    queryRef.current?.focus({ preventScroll: true });
+    run(id, async () => {
+      try {
+        const opened = await open();
+        if (intent !== interaction.current) return;
+        if (opened) await opened.focus();
+        else await onDismiss();
+      } catch (error) {
+        if (intent === interaction.current) throw error;
+      }
+    });
+  }
 
+  function execute(entry: LauncherItem | undefined, action?: LauncherAction) {
+    if (!entry || pending.has(entry.id)) return;
+    const intent = ++interaction.current;
+    if (!action && entry.window) {
+      openResult(entry.id, intent, () => gateway.openWindow(entry.id));
+      return;
+    }
     if (!action && entry.launch) {
       const { scope, target } = entry.launch;
-      run(entry.id, async () => {
-        if (scope && gateway.launchApplication) {
-          await gateway.launchApplication(scope, target);
-          if (intent === interaction.current) await onDismiss();
-        } else if (target.kind === 'launcher' && gateway.runRemoteCommand) {
-          await gateway.runRemoteCommand(target.token);
+      const launch = gateway.launchApplication?.bind(gateway);
+      const send = gateway.runRemoteCommand?.bind(gateway);
+      if (scope && launch) {
+        openResult(entry.id, intent, () => launch(scope, target));
+      } else if (target.kind === 'launcher' && send) {
+        run(entry.id, async () => {
+          await send(target.token);
           if (intent === interaction.current) setQuery('');
-        }
-      });
+        });
+      }
       return;
     }
     if (action?.id === 'closeApp' || action?.id === 'returnControl') {
@@ -482,8 +526,7 @@ export function Launcher({
 
     run(entry.id, async () => {
       if (!action) {
-        if (entry.window) await gateway.openWindow(entry.id);
-        else await gateway.selectDisplay(entry.id, true);
+        await gateway.selectDisplay(entry.id, true);
         if (intent === interaction.current) await onDismiss();
       } else {
         if (entry.window) await gateway.closeWindow(entry.id);
@@ -596,7 +639,7 @@ export function Launcher({
       event.preventDefault();
       queryRef.current?.focus({ preventScroll: true });
       if (next) {
-        setSelectedId(next.id);
+        selectResult(next.id);
         if (next === visible[0] && resultsRef.current) {
           resultsRef.current.scrollTop = 0;
         } else {
@@ -744,9 +787,9 @@ export function Launcher({
                   aria-selected={selected?.id === entry.id}
                   aria-label={`${entry.title}，${entry.subtitle}，${entry.mapped ? '已映射，' : ''}${primaryLabel(entry)}`}
                   aria-disabled={pending.has(entry.id)}
-                  onFocus={() => setSelectedId(entry.id)}
+                  onFocus={() => selectResult(entry.id)}
                   onPointerMove={(event) =>
-                    pointerSelect(event, () => setSelectedId(entry.id))
+                    pointerSelect(event, () => selectResult(entry.id))
                   }
                   onContextMenu={(event) => {
                     event.preventDefault();
@@ -1028,7 +1071,9 @@ export function Launcher({
                   ? '重新连接'
                   : selected?.launch && pending.has(selected.id)
                     ? '正在启动…'
-                    : primaryLabel(selected)}
+                    : selected?.window && !target && pending.has(selected.id)
+                      ? '正在映射…'
+                      : primaryLabel(selected)}
               </span>
               <kbd aria-hidden="true">↵</kbd>
             </button>

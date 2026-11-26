@@ -6,12 +6,14 @@ pub(crate) mod exchange;
 mod file_drop;
 mod launch;
 mod microphone;
+mod presentation;
 use crate::model::{
     Application, Backend, Capabilities, Directory, Mapping, RemoteDisplay, RemoteWindow,
 };
 use anyremote_debug_client::{EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent};
 use anyremote_session::{Attachment, WindowAssetKind, WindowRole};
 use assets::{AssetReads, AssetTarget};
+pub(crate) use presentation::PresentedWindow;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -283,6 +285,7 @@ struct Observation {
     file_drop: file_drop::State,
     microphone: microphone::Observation,
     launch: launch::Observation,
+    presentation: presentation::Observation,
 }
 
 struct Observer {
@@ -319,6 +322,7 @@ impl Observer {
             observed.transfer = None;
             observed.microphone.clear();
             observed.launch.clear();
+            observed.presentation.invalidate("远端连接已断开。");
             observed.reads.clear();
             if let Some(pending) = observed.pending.take() {
                 let _ = pending.done.send(Err(reason.into()));
@@ -351,6 +355,9 @@ impl Observer {
                     .filter(|_| source.connected);
                 let grant = launch::Grant::from_directory(&source);
                 let connection_changed = connection != observed.connection;
+                observed
+                    .presentation
+                    .directory(&source, connection_changed, grant);
                 if connection_changed || grant != observed.launch.grant {
                     observed.reads.clear();
                 }
@@ -402,6 +409,26 @@ impl Observer {
                     file_drop::refresh(drop_key);
                 }
                 (self.publish)(self.config.project(self.attempt, &source));
+            }
+            EmbeddedEvent::WindowPresentation {
+                session_id,
+                connection_id,
+                attachment,
+                window_id,
+                generation,
+                state,
+            } => {
+                let mut observed = self.observed.lock().unwrap();
+                if observed.allowed && observed.connection == Some((session_id, connection_id)) {
+                    let admitted = observed.attachments.iter().any(|a| {
+                        a.connection_id == connection_id
+                            && a.id == attachment
+                            && a.target.window_id() == Some(window_id)
+                    });
+                    observed
+                        .presentation
+                        .event(window_id, attachment, generation, state, admitted);
+                }
             }
             EmbeddedEvent::Reply { id, result } => {
                 let mut observed = self.observed.lock().unwrap();
@@ -634,7 +661,7 @@ impl RemoteSession {
         }
         let events = self.observer.clone();
         let config = &self.observer.config;
-        match EmbeddedClient::start(
+        match EmbeddedClient::start_for_launcher(
             config.address,
             config.identity.clone(),
             config.software,
@@ -694,30 +721,38 @@ impl RemoteSession {
             .map(|a| a.id)
     }
 
-    pub(crate) async fn open(&self, id: &str) -> Result<(), String> {
-        let _operation = self
+    pub(crate) async fn open(&self, id: &str) -> Result<PresentedWindow, String> {
+        let operation = self
             .mapping_operation
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, window) = self.mapping_target(id, "w")?;
-        self.open_target(session, window, None).await
+        self.open_target(operation, session, window, None).await
     }
 
     /// Caller serializes the attachment change with `mapping_operation`.
-    async fn open_target(
+    async fn select_window_target(
         &self,
         session: (u64, u64),
         window: u64,
         grant: Option<launch::Grant>,
     ) -> Result<(), String> {
-        let in_desktop = self
-            .observer
-            .observed
-            .lock()
-            .unwrap()
-            .attachments
-            .iter()
-            .any(|a| a.connection_id == session.1 && a.target.window_id().is_none());
+        let (in_desktop, already_open) = {
+            let mut state = self.observer.observed.lock().unwrap();
+            let targets = || {
+                state
+                    .attachments
+                    .iter()
+                    .filter(|a| a.connection_id == session.1)
+            };
+            let desktop = targets().any(|a| a.target.window_id().is_none());
+            let existing = targets().any(|a| a.target.window_id() == Some(window));
+            if !existing {
+                state.presentation.creating(window);
+            }
+            (desktop, existing)
+        };
         if in_desktop {
             return self
                 .mapping_step(session, grant, |c, id| {
@@ -725,7 +760,7 @@ impl RemoteSession {
                 })
                 .await;
         }
-        if self.window_attachment(session.1, window).is_none() {
+        if !already_open {
             self.mapping_step(session, grant, |c, id| {
                 c.open_window_view(id, session.1, window)
             })

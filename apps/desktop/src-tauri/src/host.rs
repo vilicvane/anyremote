@@ -10,6 +10,52 @@ use {
     remotes::Remotes,
 };
 
+/// Echoed as an opaque string by the launcher so JS never rounds a native u64
+/// identity. Every field is rechecked against the live viewer before focusing.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OpenReceipt {
+    #[cfg(windows)]
+    activation: u64,
+    #[cfg(windows)]
+    target: crate::remote::PresentedWindow,
+}
+
+impl OpenReceipt {
+    fn encode(self) -> Result<String, String> {
+        serde_json::to_string(&self).map_err(|e| e.to_string())
+    }
+
+    #[cfg(windows)]
+    async fn focus(
+        self,
+        host: &Host,
+        current: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), String> {
+        let (remote, _) = host.route(&self.target.window_id)?;
+        let activation = self.activation;
+        remote
+            .focus_presented(&self.target, move || {
+                crate::launcher::activation() == activation && current()
+            })
+            .await
+    }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn focus_presented_window(
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    receipt: String,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    let result: OpenReceipt = serde_json::from_str(&receipt).map_err(|_| "窗口打开请求已失效。")?;
+    let entry = view.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    result
+        .focus(&host, move || crate::launcher::foreground() == entry)
+        .await
+}
+
 pub struct Host {
     directory: Mutex<Directory>,
     #[cfg(windows)]
@@ -405,10 +451,15 @@ pub async fn launch_remote_application(
     host: tauri::State<'_, Host>,
     scope: String,
     target: crate::model::LaunchTarget,
-) -> Result<(), String> {
+) -> Result<String, String> {
     authorize(&view, None)?;
+    let activation = crate::launcher::activation();
     let (remote, local) = host.route(&scope)?;
-    remote.launch_application(local, target).await
+    OpenReceipt {
+        activation,
+        target: remote.launch_application(local, target).await?,
+    }
+    .encode()
 }
 
 #[tauri::command]
@@ -442,19 +493,32 @@ pub async fn open_mapped_window(
     view: WebviewWindow,
     host: tauri::State<'_, Host>,
     window_id: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     authorize(&view, Some(&window_id))?;
-    open_window(app, &host, window_id, None).await
+    open_window(app, &host, window_id, None)
+        .await?
+        .map(OpenReceipt::encode)
+        .transpose()
 }
 
 #[cfg(windows)]
 pub(crate) async fn open_taskbar_window(
     app: AppHandle,
     window_id: String,
-    alive: &std::sync::atomic::AtomicBool,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    origin: isize,
 ) -> Result<(), String> {
     let host = app.state::<Host>();
-    open_window(app.clone(), &host, window_id, Some(alive)).await
+    if let Some(receipt) = open_window(app.clone(), &host, window_id, Some(&alive)).await? {
+        receipt
+            .focus(&host, move || {
+                origin != 0
+                    && alive.load(std::sync::atomic::Ordering::Acquire)
+                    && crate::launcher::foreground() == origin
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 async fn open_window(
@@ -462,21 +526,25 @@ async fn open_window(
     host: &Host,
     window_id: String,
     alive: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), String> {
+) -> Result<Option<OpenReceipt>, String> {
     let cancelled = || alive.is_some_and(|alive| !alive.load(std::sync::atomic::Ordering::Acquire));
     if cancelled() {
-        return Ok(());
+        return Ok(None);
     }
     let snapshot = host.snapshot()?;
     let remote = snapshot.validate_open(&window_id)?;
     #[cfg(windows)]
     if snapshot.mode == "remote" {
+        let activation = crate::launcher::activation();
         let (session, local) = host.route(&window_id)?;
-        return session.open(local).await;
+        return Ok(Some(OpenReceipt {
+            activation,
+            target: session.open(local).await?,
+        }));
     }
     let _operation = host.operations.lock().await;
     if cancelled() {
-        return Ok(());
+        return Ok(None);
     }
     let application = snapshot
         .applications
@@ -486,7 +554,10 @@ async fn open_window(
     let label = format!("mapped-{window_id}");
     if let Some(window) = app.get_webview_window(&label) {
         window.unminimize().map_err(|error| error.to_string())?;
-        return window.set_focus().map_err(|error| error.to_string());
+        return window
+            .set_focus()
+            .map(|()| None)
+            .map_err(|error| error.to_string());
     }
 
     // Only validated fixture identities reach the URL. No arbitrary paths or scripts are accepted.
@@ -543,7 +614,7 @@ async fn open_window(
     if result.is_err() {
         let _ = window.destroy();
     }
-    result
+    result.map(|()| None)
 }
 
 #[tauri::command]

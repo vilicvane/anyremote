@@ -36,13 +36,21 @@ export interface ClipboardExchange {
   cancel(token: string, operation: string): Promise<void>;
 }
 
+/** A rendered mapping. The caller decides whether the user's opening interaction still owns focus. */
+export interface OpenedWindow {
+  focus(): Promise<void>;
+}
+
 /** Session data and intent boundary. Native handles and transport details stay in adapters. */
 export interface ClientGateway {
   searchApplications?(
     scope: string,
     query: string,
   ): Promise<RemoteSearchResults>;
-  launchApplication?(scope: string, target: RemoteLaunchTarget): Promise<void>;
+  launchApplication?(
+    scope: string,
+    target: RemoteLaunchTarget,
+  ): Promise<OpenedWindow | void>;
   runRemoteCommand?(token: string): Promise<void>;
   readonly environment: 'desktop' | 'browser';
   readonly windowAssets?: WindowAssets;
@@ -53,7 +61,7 @@ export interface ClientGateway {
   subscribe(
     listener: (snapshot: DirectorySnapshot) => void,
   ): Promise<() => void>;
-  openWindow(windowId: string): Promise<void>;
+  openWindow(windowId: string): Promise<OpenedWindow | void>;
   closeWindow(windowId: string): Promise<void>;
   selectDisplay(displayId: string, open: boolean): Promise<void>;
   controlMedia(sessionId: string, action: MediaAction): Promise<void>;

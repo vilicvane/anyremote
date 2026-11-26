@@ -18,7 +18,11 @@ import type {
   RemoteProfileDraft,
   RemoteProfile,
 } from '../domain/model';
-import type { ClipboardExchange } from '../domain/gateway';
+import type {
+  ClientGateway,
+  ClipboardExchange,
+  OpenedWindow,
+} from '../domain/gateway';
 import type { RemoteLaunchTarget, RemoteSearchResults } from '../domain/model';
 import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
@@ -116,7 +120,12 @@ async function setupAppSearch() {
     .fn<(scope: string, text: string) => Promise<RemoteSearchResults>>()
     .mockResolvedValue({ applications: [], truncated: false });
   const launch = vi
-    .fn<(scope: string, target: RemoteLaunchTarget) => Promise<void>>()
+    .fn<
+      (
+        scope: string,
+        target: RemoteLaunchTarget,
+      ) => Promise<OpenedWindow | void>
+    >()
     .mockResolvedValue(undefined);
   Object.assign(harness.gateway, {
     searchApplications: search,
@@ -282,6 +291,33 @@ describe('remote application launch', () => {
     expect(
       screen.getByRole('heading', { name: '管理远端' }),
     ).toBeInTheDocument();
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+
+  it('keeps a path selected until its window is ready to take focus', async () => {
+    const { user, launch, replace, directory, dismiss } =
+      await setupAppSearch();
+    replace(directory(['工作站']));
+    const focus = vi.fn(async () => {});
+    let present!: () => void;
+    launch.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          present = () => resolve({ focus });
+        }),
+    );
+    const path = 'D:\\tools\\atlas.exe';
+    await user.paste(path);
+    await user.keyboard('{Enter}');
+    expect(query()).toHaveValue(path);
+    expect(query()).toHaveFocus();
+    expect(screen.getByRole('option', { selected: true })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(focus).not.toHaveBeenCalled();
+    await act(async () => present());
+    expect(focus).toHaveBeenCalledOnce();
     expect(dismiss).not.toHaveBeenCalled();
   });
 });
@@ -1086,16 +1122,67 @@ describe('Carbon launcher', () => {
       .spyOn(gateway, 'openWindow')
       .mockRejectedValueOnce(new Error('远端窗口暂时无法打开'));
     await user.type(query(), 'terminal');
-    await user.keyboard('{Enter}');
+    await user.click(screen.getByRole('option', { selected: true }));
     await waitFor(() => expect(error).toHaveBeenCalledOnce());
     expect(dismiss).not.toHaveBeenCalled();
     expect(query()).toHaveValue('terminal');
+    expect(query()).toHaveFocus();
     expect(
       within(preview()).getByAltText('AnyRemote workspace的缩略图'),
     ).toBeInTheDocument();
     await user.keyboard('{Enter}');
     await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
     expect(opening).toHaveBeenCalledTimes(2);
+  });
+
+  it('focuses an existing rendered mapping directly from the search result', async () => {
+    const { user, gateway, dismiss } = await setup(['code-main']);
+    const focus = vi.fn(async () => {});
+    vi.spyOn(gateway as ClientGateway, 'openWindow').mockResolvedValue({
+      focus,
+    });
+    await user.click(screen.getByRole('option', { name: /已映射/ }));
+    expect(focus).toHaveBeenCalledOnce();
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+
+  it.each(['selection', 'search', 'blur', 'activation'] as const)(
+    'leaves focus with the user when %s changes before presentation',
+    async (change) => {
+      const { gateway, user, activate, dismiss } = await setup();
+      const focus = vi.fn(async () => {});
+      let present!: () => void;
+      vi.spyOn(gateway as ClientGateway, 'openWindow').mockReturnValueOnce(
+        new Promise((resolve) => {
+          present = () => resolve({ focus });
+        }),
+      );
+      const original = screen.getByRole('option', { selected: true });
+      await user.keyboard('{Enter}');
+      expect(screen.getByRole('button', { name: '正在映射…' })).toBeDisabled();
+      if (change === 'selection') {
+        await user.keyboard('{ArrowDown}');
+        expect(original).toHaveAttribute('aria-selected', 'false');
+      } else if (change === 'search') await user.type(query(), 'terminal');
+      else if (change === 'blur') fireEvent(window, new Event('blur'));
+      else activate();
+      await act(async () => present());
+      expect(focus).not.toHaveBeenCalled();
+      expect(dismiss).not.toHaveBeenCalled();
+    },
+  );
+
+  it('discards a failure after the user moves to another result', async () => {
+    const { gateway, user, error } = await setup();
+    let fail!: (error: Error) => void;
+    vi.spyOn(gateway, 'openWindow').mockReturnValueOnce(
+      new Promise<void>((_, reject) => {
+        fail = reject;
+      }),
+    );
+    await user.keyboard('{Enter}{ArrowDown}');
+    await act(async () => fail(new Error('远端窗口已关闭')));
+    expect(error).not.toHaveBeenCalled();
   });
 
   it('keeps the mapping target locked while keyboard navigation stays within actions', async () => {

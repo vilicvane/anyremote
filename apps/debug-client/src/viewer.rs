@@ -1152,6 +1152,13 @@ impl Viewer {
         self.show_without_mode_intent(command);
     }
 
+    pub(crate) fn show_background_if_hidden(&self) {
+        // SAFETY: the viewer owns this root HWND on the calling thread.
+        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.show_background();
+        }
+    }
+
     pub fn show_mapping(&self) {
         // SAFETY: restore/show and request foreground for this process's own
         // window. Windows can decline foreground; clicking still grants focus.

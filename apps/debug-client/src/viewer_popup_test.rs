@@ -40,6 +40,7 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
         restored_window_placement();
         restore_after_monitor_removal();
         native_window_mode_changes();
+        deferred_maximize_and_passive_restore();
         retire_during_native_gesture();
         cancel_native_resize_after_dpi_change();
         exercise();
@@ -318,6 +319,44 @@ fn native_window_mode_changes() {
     assert_eq!(
         viewer.state.mapped_view.get().unwrap().last_viewport,
         Some(viewport)
+    );
+}
+
+fn deferred_maximize_and_passive_restore() {
+    let viewer = Viewer::new(false, true).unwrap();
+    let source = test_support::window(false, 1);
+    viewer.configure_mapping(43, &source).unwrap();
+    drain_routed();
+    // SAFETY: all show-state checks below only query the private desktop and our HWND.
+    let visibility = || unsafe {
+        (
+            GetForegroundWindow(),
+            IsWindowVisible(viewer.hwnd).as_bool(),
+            IsIconic(viewer.hwnd).as_bool(),
+        )
+    };
+    let (foreground, visible, iconic) = visibility();
+    assert!(!visible && !iconic);
+    assert!(!viewer.reflect_mode(WindowMode::Maximized));
+    let initial = viewer.viewport_before_maximize(43, &source).unwrap();
+    assert_eq!(viewer.local_viewport(43), Some(initial));
+    assert!(!viewer.restore_minimized_background(false));
+    assert_eq!(visibility(), (foreground, false, false));
+    assert!(viewer.restore_minimized_background(true));
+    assert_eq!(visibility(), (foreground, true, true));
+    assert_eq!(viewer.local_viewport(43), None);
+    let restored = viewer.viewport_before_maximize(43, &source).unwrap();
+    assert_eq!(restored.dpi, initial.dpi);
+    assert_eq!(
+        restored.size,
+        viewport::local_client_extent(&source, initial.dpi)
+    );
+    assert_eq!(viewer.viewport_before_maximize(44, &source), None);
+    assert_eq!(visibility(), (foreground, true, true));
+    assert!(
+        !drain_routed()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
     );
 }
 

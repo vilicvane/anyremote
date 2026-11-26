@@ -16,6 +16,7 @@ pub(super) struct ViewSlot {
     pub attachment: Option<u64>,
     pub layout: Option<viewport_state::ConfirmedLayout>,
     pub parked_presentation: Presentation,
+    pub(super) picture: presentation::Picture,
     pub selection_press: Option<viewer::SelectionPress>,
     pub configured: bool,
     pub background_once: bool,
@@ -71,7 +72,7 @@ impl Views {
         }
     }
 
-    fn create(&self, attachment: &Attachment) -> Result<ViewSlot> {
+    fn create(&self, attachment: &Attachment, picture: presentation::Picture) -> Result<ViewSlot> {
         let (viewer, configured) = Viewer::for_mapping(
             self.resume.placement(attachment.target),
             attachment.target.window_id().map(|_| attachment.id),
@@ -94,6 +95,7 @@ impl Views {
             // Before its first selection a passive view follows the source
             // without ever requesting a local viewport.
             parked_presentation: Presentation::Unrestricted,
+            picture,
             selection_press: None,
             configured,
             background_once: false,
@@ -126,6 +128,13 @@ impl ForegroundFollow {
 }
 
 impl Client {
+    pub(super) fn observe_window_pictures(&mut self, event: &ServerEvent) {
+        self.view.picture.observe(event);
+        for slot in self.views.parked.values_mut() {
+            slot.picture.observe(event);
+        }
+    }
+
     pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
         let window = match event {
             ServerEvent::WindowChanged { window } | ServerEvent::WindowOpened { window } => window,
@@ -192,6 +201,11 @@ impl Client {
     }
 
     pub(super) fn show_selected(&mut self) {
+        if self.defer_window_focus && !self.core.is_desktop() {
+            // The launcher transfers focus explicitly after the first frame, provided
+            // its initiating click is still current. Retained views keep their Z order.
+            return;
+        }
         if std::mem::take(&mut self.view.background_once)
             || self
                 .views
@@ -252,11 +266,24 @@ impl Client {
                     if self.core.window_mode_control {
                         view.modes.observe(window.mode, Some(attachment.id) == next);
                     }
+                    if Some(attachment.id) != next
+                        && view.background_once
+                        && view.viewer.restore_minimized_background(window.minimized)
+                    {
+                        view.background_once = false;
+                    }
                     view.viewer.title(&window.title)?;
                 }
                 continue;
             }
-            let mut view = self.views.create(attachment)?;
+            let picture = presentation::Picture::new(
+                self.core
+                    .session
+                    .context("mapped window session has ended")?,
+                attachment,
+                self.observer.clone().expect("embedded viewer"),
+            );
+            let mut view = self.views.create(attachment, picture)?;
             view.background_once = self.views.resume.is_reopening(attachment.target);
             if Some(attachment.id) != next
                 && let Some(window) = self
@@ -282,8 +309,15 @@ impl Client {
                 }
                 // Selection is confirmed separately. Showing a second window
                 // must never start sending it input before the selection ACK.
-                view.viewer.show_background();
-                view.background_once = false;
+                if !self.defer_window_focus {
+                    view.viewer.show_background();
+                    view.background_once = false;
+                } else if view.background_once
+                    && view.viewer.restore_minimized_background(window.minimized)
+                {
+                    // An iconic source need not produce a video frame.
+                    view.background_once = false;
+                }
             }
             self.views.parked.insert(attachment.id, view);
         }
@@ -469,16 +503,21 @@ impl Client {
             else {
                 continue;
             };
-            let update =
-                view.video
-                    .tick(Some(attachment), &view.viewer, view.parked_presentation)?;
+            let update = view
+                .video
+                .tick(Some(attachment), &view.viewer, view.parked_presentation)
+                .inspect_err(|error| view.picture.fail(&error.to_string()))?;
             if update.presented
-                && view
-                    .video
-                    .header()
-                    .is_some_and(|h| self.core.accepts_view_frame(h))
+                && let Some(header) = view.video.header()
+                && self.core.accepts_view_frame(header)
             {
                 view.viewer.surface_presented();
+                let recovered =
+                    std::mem::take(&mut view.background_once) && view.picture.unrestricted();
+                let requested = view.picture.presented(header);
+                if (recovered || requested) && self.defer_window_focus {
+                    view.viewer.show_background_if_hidden();
+                }
             }
             if update.keyframe {
                 self.core.request_view_keyframe(*id, Instant::now())?;

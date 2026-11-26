@@ -131,6 +131,7 @@ struct Client {
     last_status: String,
     running: bool,
     observer: Option<Rc<dyn Fn(EmbeddedEvent)>>,
+    defer_window_focus: bool,
     directory_dirty: bool,
     last_directory: Option<DirectoryState>,
     shown: Option<SelectionTarget>,
@@ -163,6 +164,8 @@ use views::{ViewSlot, Views};
 
 #[path = "client_exchange.rs"]
 mod exchange;
+#[path = "client_presentation.rs"]
+mod presentation;
 
 impl Client {
     fn sync_ime(&mut self) -> Result<()> {
@@ -335,6 +338,7 @@ impl Client {
                     ) {
                         viewport_state::OpenStep::Restore => {
                             // Restore the minimized source without arming keyboard input.
+                            self.view.picture.prepare();
                             self.view.layout = None;
                             self.cancel_pointer_gesture();
                             if self.shown == current {
@@ -365,18 +369,33 @@ impl Client {
                             }) {
                                 self.viewport.wait_for(layout.floor);
                                 self.reported_attachment = Some(target.attachment);
+                                if let Some(frame) = self.view.video.header()
+                                    && self.view.picture.reuse(layout.floor, frame)
+                                    && self.defer_window_focus
+                                {
+                                    self.view.viewer.show_background_if_hidden();
+                                }
                                 self.resume_viewport()?;
                             } else if self.view.configured {
+                                self.view.picture.prepare();
                                 self.view.viewer.retry_viewport(target.attachment);
                             } else {
+                                self.view.picture.prepare();
                                 self.view
                                     .viewer
-                                    .configure_mapping(target.attachment, &window)?;
+                                    .configure_mapping(target.attachment, &window)
+                                    .inspect_err(|error| {
+                                        self.view.picture.fail(&error.to_string())
+                                    })?;
                                 self.view.configured = true;
                             }
                         }
                         viewport_state::OpenStep::Wait => {
-                            if refocus && self.restoration.is_none() && self.viewport.failed() {
+                            if refocus
+                                && self.restoration.is_none()
+                                && (self.viewport.failed() || self.view.picture.can_retry())
+                            {
+                                self.view.picture.prepare();
                                 self.view.viewer.retry_viewport(target.attachment);
                             }
                         }
@@ -547,16 +566,37 @@ impl Client {
         let catalog_changed = effects
             .iter()
             .any(|effect| matches!(effect, Effect::WindowsChanged));
-        let selected_changed = self.reconcile_views(catalog_changed)?;
-        if self.observer.is_some() {
-            self.directory_dirty |= catalog_changed;
-            self.update_desktop(
-                selected_changed
-                    || effects
-                        .iter()
-                        .any(|e| matches!(e, Effect::SelectWindow(_) | Effect::SelectDisplay(_))),
-            )?;
+        let prepare = self
+            .reconcile_views(catalog_changed)
+            .and_then(|selected_changed| {
+                if self.observer.is_some() {
+                    self.directory_dirty |= catalog_changed;
+                    self.update_desktop(
+                        selected_changed
+                            || effects.iter().any(|e| {
+                                matches!(e, Effect::SelectWindow(_) | Effect::SelectDisplay(_))
+                            }),
+                    )?;
+                }
+                Ok(selected_changed)
+            });
+        if let Err(error) = &prepare
+            && let Some(observer) = &self.observer
+        {
+            // Local HWND/graphics setup can fail before even the first Directory
+            // binds the attachment to the caller. Answer its exact pending ID.
+            for effect in &effects {
+                if let Effect::SelectionResult(id, Ok(())) = effect
+                    && *id != 0
+                {
+                    observer(EmbeddedEvent::Reply {
+                        id: *id,
+                        result: Err(format!("本地映射窗口初始化失败：{error:#}")),
+                    });
+                }
+            }
         }
+        let selected_changed = prepare?;
         for effect in effects {
             match effect {
                 Effect::WindowAttention {
@@ -817,6 +857,10 @@ impl Client {
             }
             _ => {
                 restore.failed = true;
+                self.view.picture.fail(match event {
+                    ServerEvent::Error { error, .. } => &error.message,
+                    _ => "远端窗口未能从最小化状态还原。",
+                });
                 self.directory_dirty = true;
             }
         }
@@ -850,6 +894,7 @@ impl Client {
             self.core.release(now)?;
         }
         let wire = self.core.control(id, command, now)?;
+        self.view.picture.sent(wire);
         self.view.layout = None;
         self.view.parked_presentation = self.viewport.sent(viewport_state::Pending {
             wire,
@@ -953,6 +998,9 @@ impl Client {
         };
         if !self.viewport.presented(header) {
             return Ok(());
+        }
+        if self.view.picture.presented(header) && self.defer_window_focus {
+            self.view.viewer.show_background_if_hidden();
         }
         self.emit(json!({"event":"viewport_presented","attachment":header.attachment,"mapping_id":header.mapping_id,"size":header.size}))?;
         self.refresh_mapping_title()?;
@@ -1348,6 +1396,33 @@ impl Client {
             self.forget_selection_presses();
         }
         match incoming {
+            Incoming::FocusPresented {
+                id,
+                connection_id,
+                window_id,
+                attachment,
+                generation,
+                should_focus,
+            } => {
+                let result = if !should_focus() {
+                    Ok(())
+                } else if self.core.remote_allowed()
+                    && self.core.connection_id == Some(connection_id)
+                    && self.core.attachment.as_ref().is_some_and(|a| {
+                        a.id == attachment && a.target.window_id() == Some(window_id)
+                    })
+                    && self.view.attachment == Some(attachment)
+                    && self.view.picture.ready_generation() == Some(generation)
+                {
+                    self.view.viewer.show_mapping();
+                    Ok(())
+                } else {
+                    Err("窗口或画面已变化，请重新选择。".into())
+                };
+                if let Some(observer) = &self.observer {
+                    observer(EmbeddedEvent::Reply { id, result });
+                }
+            }
             Incoming::Microphone {
                 id,
                 connection_id,
@@ -1487,6 +1562,7 @@ impl Client {
                 if embedded {
                     self.observe_interruption(&event);
                     self.observe_foreground(&event);
+                    self.observe_window_pictures(&event);
                 }
                 use anyremote_session::ServerEvent::*;
                 self.audio.server(&event);
@@ -1656,6 +1732,7 @@ impl Client {
                 {
                     self.view.modes.local(previous, current);
                     self.cancel_pointer_gesture();
+                    self.view.picture.prepare();
                     self.view.layout = None;
                     self.core.release(Instant::now())?;
                 }
@@ -1670,7 +1747,8 @@ impl Client {
                         .viewport_target()
                         .is_some_and(|t| t.attachment == attachment)
                 {
-                    self.set_viewport(0, current)?;
+                    self.set_viewport(0, current)
+                        .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
                 }
             }
             viewer::Event::Overflow => {
@@ -2311,6 +2389,7 @@ fn run_viewer(
             attachment: None,
             layout: None,
             parked_presentation: viewport_state::Presentation::Unrestricted,
+            picture: Default::default(),
             selection_press: None,
             configured: false,
             background_once: false,
@@ -2325,6 +2404,7 @@ fn run_viewer(
         thread_id,
         last_status: String::new(),
         running: true,
+        defer_window_focus: startup.as_ref().is_some_and(|s| s.defer_window_focus),
         observer,
         shown: None,
         desktop_picture: None,
@@ -2476,7 +2556,8 @@ impl ViewerPump {
         let update = client
             .view
             .video
-            .tick(attachment, &client.view.viewer, presentation)?;
+            .tick(attachment, &client.view.viewer, presentation)
+            .inspect_err(|error| client.view.picture.fail(&error.to_string()))?;
         client.apply_video(update)?;
         let parked_ready = client.tick_parked()?;
         client.flush_selection_press()?;

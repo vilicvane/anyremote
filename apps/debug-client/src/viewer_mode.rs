@@ -113,4 +113,33 @@ impl Viewer {
         self.state.mapped_view.set(Some(view));
         Some(viewport)
     }
+
+    pub(crate) fn viewport_before_maximize(
+        &self,
+        attachment: u64,
+        source: &WindowInfo,
+    ) -> Option<LocalViewport> {
+        self.local_viewport(attachment).or_else(|| {
+            // A restored source can already be maximized while the local HWND
+            // is still iconic. Use its actual source extent at the mapped DPI.
+            let view = self
+                .state
+                .mapped_view
+                .get()
+                .filter(|v| v.attachment == attachment)?;
+            Some(LocalViewport {
+                size: viewport::local_client_extent(source, view.dpi),
+                dpi: view.dpi,
+            })
+        })
+    }
+
+    pub(crate) fn restore_minimized_background(&self, source_minimized: bool) -> bool {
+        if source_minimized || self.state.resume_minimized.get() {
+            self.state.resume_minimized.set(false);
+            self.show_without_mode_intent(SW_SHOWMINNOACTIVE);
+            return true;
+        }
+        false
+    }
 }

@@ -115,7 +115,8 @@ impl RemoteSession {
                         token: self.attempt().bind(token),
                     },
                 )
-                .await;
+                .await
+                .map(|_| ());
         }
         self.mapping_step(session, None, |c, id| {
             c.desktop_action(id, session.1, action)

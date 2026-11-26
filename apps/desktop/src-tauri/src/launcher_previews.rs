@@ -426,8 +426,11 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
     let reader = Reader::new(app.clone());
     let activate: Activate = Rc::new(move |window_id, alive| {
         let app = activation_app.clone();
+        let origin = crate::launcher::foreground();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = crate::host::open_taskbar_window(app, window_id, &alive).await {
+            if let Err(error) =
+                crate::host::open_taskbar_window(app, window_id, alive, origin).await
+            {
                 diagnostic!("Cannot open taskbar target: {error}");
             }
         });

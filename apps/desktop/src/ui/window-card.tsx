@@ -185,7 +185,10 @@ export function WindowCard({
         disabled={busy || entry.backend.status !== 'online'}
         onClick={() => {
           onOpenWindow();
-          run(entry.window.id, () => gateway.openWindow(entry.window.id));
+          run(entry.window.id, async () => {
+            const opened = await gateway.openWindow(entry.window.id);
+            await opened?.focus();
+          });
         }}
       >
         <span className="window-preview" aria-hidden="true">
