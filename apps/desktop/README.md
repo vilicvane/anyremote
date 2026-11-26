@@ -143,6 +143,10 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D w
 
 测试覆盖快照到达顺序、订阅失败/清理、动作目标校验、媒体回绕、映射流程、操作焦点与目标锁定、异步唤起保护、缩略图切换及失败恢复，以及真实隐藏 HWND 的分组属性和销毁清理。Windows CI 执行检查并构建 release EXE。Shell 调用成功不等于已经验证所有任务栏设置、DPI 和 Explorer 恢复场景。
 
+2026-11-26 在 UI2 和 VIEW2 上分别安装同名程序 Atlas Studio。客户端 `d93e9dd` 按远端展示两台机器各自的 EXE 图标。选中目标后自动映射对应的独立窗口，改变源窗口图标后，只有该机的列表行和映射窗口更新。程序名搜索、带空格或引号的路径输入、单机和多机选择、启动失败后修改查询均有对应回归。原生客户端测试还核对了切走再返回时表单保留，以及移动选择前下一窗口的缩略图已解码。客户端 `1828e4d` 从操作面板正常关闭按路径启动的应用时，另一台的映射保留了同一 HWND。双机验收回执位于本机 `artifacts/desktop-launcher-polish-20261126/`。
+
+工作站用同一客户端和已保存的「remote 1」连接 A9457 Host `516c983`。在独立 Windows 桌面中，从搜索结果选择 Character Map 和输入 `C:\Windows\System32\charmap.exe` 各启动一次，核对了新源进程的 PID、窗口、映射首帧和正常关闭。测试结束后启动常驻客户端，保存的配置文件哈希一致。[工作站验收回执](../../artifacts/desktop-launch-flow-20261126/workstation-qa/run-3cc434fa52004ed7b6b4768cbce9b3e6/receipt.json)
+
 本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/` 和 `artifacts/desktop-20261013/`，不作为运行依赖。原生示例图标直接编译包含 `public/app-icons/<application-id>.png`，替换后需重建客户端；缺图时前端直接绘制 Lucide 分类图标，原生任务栏和映射窗口使用同一 AppWindow 字形的 PNG。
 
 2026-10-13 缩略图调整：移除当前实现的最近文件链路并采用双栏入口。29 项前端测试、15 项 Rust 测试、严格检查及 release 构建通过。浏览器实看浅／深色、800／650／320 宽度、竖图、空结果、慢图和失败占位；验证不抢焦点、操作目标锁定、Tab／Esc、媒体及关闭映射。12 组真实 release WebView2 检查覆盖六张图片加载、快照和 IPC 清理、映射复用、跨窗媒体／进度同步、权限拒绝及重新唤起；另实际查看桌面外框与预览。检查时发现并修正键盘切换后旧鼠标行残留 hover 底色的问题，候选高亮只由选择状态决定。证据在 `artifacts/desktop-20261013/preview-*` 与 `client-thumbnail-*`。以下为历史验收，当时的最近文件行为已由本次调整移除。
