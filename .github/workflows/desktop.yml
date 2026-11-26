@@ -12,6 +12,7 @@ on:
       - 'crates/anyremote-windows-*/**'
       - 'Cargo.toml'
       - '.github/workflows/desktop.yml'
+      - '!apps/desktop/README.md'
   pull_request:
     paths:
       - 'apps/desktop/**'
