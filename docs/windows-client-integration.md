@@ -126,6 +126,12 @@ PowerShell 启动入口的对应开关是 `-AllowAppSearch` 和 `-AllowLaunchByP
 
 两种启动均返回 `AppLaunched.app.app_id`。按路径启动时 `launcher_id` 为 `null`。等待同一会话出现该 `app_id` 的独立窗口再建立映射。若单实例程序把请求转交给已运行的进程，本次受管进程可以先退出，旧窗口仍归原进程。仅提供打包应用激活入口的程序，以及需要命令行参数或提权的快捷方式，均在本轮经典程序搜索的范围以外。Windows 对商店应用提供按应用模型 ID 激活的独立接口。[Microsoft 应用注册](https://learn.microsoft.com/en-us/windows/win32/shell/app-registration) · [打包应用激活](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-iapplicationactivationmanager-activateapplication)
 
+工作站的 `remote 1`（A9457）在原端口、配对和 Windows 登录中升级到 Host `516c983`。从归还旧会话到启动新版 Host，六个源进程都保留了相同的 PID 和创建时间。用原配对连接新版 Host，实测应用搜索、按路径启动和启动前图标三项能力均已开启，目录中仍有原预设启动项 `v4-text-a` 和 `v4-text-b`。[归还回执](../artifacts/windows-a9457-launch-ca9ceb3/phase-current-Return-124212.json) · [启动回执](../artifacts/windows-a9457-launch-ca9ceb3/phase-new-Start-124331.json) · [配对连接读回](../artifacts/windows-a9457-launch-ca9ceb3/verified.json)
+
+A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射表」。在远端尚无该进程时，按名称搜索得到 `Character Map`，再用结果中的 ID 读到 48×48 图标。这两步均可在用户决定启动前完成。[原始快捷方式](../artifacts/windows-a9457-launch-ca9ceb3/charmap-before.json) · [搜索及图标读回](../artifacts/windows-a9457-launch-ca9ceb3/verified.json)
+
+工作站随后用原保存配置，在私有桌面运行发布版客户端。按名称启动时映射到 A9457 新建的应用 1（PID 16040），按完整路径 `C:\Windows\System32\charmap.exe` 启动时映射到应用 2（PID 8100）。两次均显示源窗口首帧，从客户端正常关闭后，对应远端进程均已退出。工作站恢复常驻客户端后，Host 日志记录到新的唯一在线连接。[工作站两次启动与关闭回执](../artifacts/desktop-launch-flow-20261126/workstation-qa/run-3cc434fa52004ed7b6b4768cbce9b3e6/receipt.json) · [Host 重连记录](../artifacts/windows-a9457-launch-ca9ceb3/workstation-reconnect.json)
+
 ### APP 映射窗口的尺寸与手势
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
