@@ -1,6 +1,8 @@
 //! Native test-executable children: no PowerShell startup inside Job assertions.
 use super::*;
 use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
     os::windows::{io::IntoRawHandle, process::CommandExt},
     process::Stdio,
 };
@@ -26,14 +28,60 @@ fn require_exact(role: &str) {
 }
 
 pub(super) fn prefix(pid: u32, process: HANDLE) -> String {
+    format!("Local\\AnyRemote.AppJobTest.{pid}-{}", creation(process))
+}
+
+pub(super) fn creation(process: HANDLE) -> u64 {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // SAFETY: the caller retains the process handle and all outputs are valid.
     unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user).unwrap() };
-    let creation = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-    format!("Local\\AnyRemote.AppJobTest.{pid}-{creation}")
+    (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+}
+
+/// One root-lifetime mailbox, written only from its actual spawn handle. A
+/// stale file makes the root fail CreateNew; the parent also requires exit 0.
+pub(super) struct ChildReceipt(PathBuf);
+impl ChildReceipt {
+    pub(super) fn new(prefix: &str) -> Self {
+        let leaf = prefix.strip_prefix("Local\\AnyRemote.AppJobTest.").unwrap();
+        assert!(
+            leaf.bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        );
+        Self(std::env::temp_dir().join(format!("AnyRemote.AppJobTest.{leaf}.child")))
+    }
+
+    fn write(&self, pid: u32, process: HANDLE) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.0)
+            .unwrap();
+        file.write_all(&pid.to_le_bytes()).unwrap();
+        file.write_all(&creation(process).to_le_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    pub(super) fn read(&self) -> (u32, u64) {
+        let mut bytes = Vec::new();
+        File::open(&self.0)
+            .unwrap()
+            .take(13)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes.len(), 12, "exact child PID and creation-time receipt");
+        (
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            u64::from_le_bytes(bytes[4..].try_into().unwrap()),
+        )
+    }
+
+    pub(super) fn remove(&self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 pub(super) fn event(prefix: &str, role: &str) -> Handle {
@@ -60,9 +108,11 @@ fn root() {
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .unwrap();
+    let child_pid = child.id();
     // Transfer the exact Windows process handle. The outer test owns the Job
     // and will wait for this child after this fixture root has already exited.
     let child = Handle(HANDLE(child.into_raw_handle()));
+    ChildReceipt::new(&prefix).write(child_pid, child.0);
     // Wait until the child holds the events before the root's last local event
     // handles close. The parent independently observes this same native Ready.
     // SAFETY: the event is retained across the fixed setup wait.

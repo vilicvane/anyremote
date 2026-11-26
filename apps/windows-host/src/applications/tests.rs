@@ -146,6 +146,7 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
     apps.launchers.insert(launcher.id.clone(), launcher);
     let launched = apps.launch(1, LaunchSource::Launcher("job-test")).unwrap();
     let prefix = job_fixture::prefix(launched.process_id.unwrap(), apps.apps[&1].root.0);
+    let receipt = job_fixture::ChildReceipt::new(&prefix);
     let release = Release(job_fixture::event(&prefix, "Release"));
     let ready = job_fixture::event(&prefix, "Ready");
     // SAFETY: handles are retained throughout both bounded process/event waits.
@@ -161,49 +162,38 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
             WAIT_OBJECT_0
         );
     }
+    assert_eq!(apps.apps[&1].exit_code(), Some(0));
+    let (child_pid, child_creation) = receipt.read();
+    assert_ne!(child_pid, launched.process_id.unwrap());
+    assert_ne!(child_pid, 0);
+    assert_ne!(child_creation, 0);
     let mut observed = apps.observe(true).unwrap();
     assert!(observed.exited.is_empty());
     assert_eq!(observed.members.len(), 1);
     let members = observed.members.pop().unwrap().1;
-    let mut children = Vec::new();
-    for member in &members {
-        let mut name = [0u16; 32768];
-        let mut size = name.len() as u32;
-        // SAFETY: read-only query of each retained member into sized storage.
-        unsafe {
-            QueryFullProcessImageNameW(
-                member.handle(),
-                PROCESS_NAME_WIN32,
-                PWSTR(name.as_mut_ptr()),
-                &mut size,
-            )
-            .unwrap();
-        }
-        let path = PathBuf::from(String::from_utf16_lossy(&name[..size as usize]));
-        let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
-        if name
-            == executable
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .to_lowercase()
-        {
-            children.push(member);
-        } else {
-            assert_eq!(
-                name, "conhost.exe",
-                "the only ancillary member is the child's Windows console host"
-            );
-        }
-    }
-    // The hidden root console can create conhost.exe in the same job;
-    // neither an exact process count nor the root PID defines APP lifetime.
+    // Job membership may include Windows console infrastructure whose image
+    // name is not queryable through a read/wait-only ProcessLease. Identify the
+    // self-created child from its root's exact spawn receipt, never by assuming
+    // that every ancillary member is queryable or by relaxing process access.
+    let children: Vec<_> = members
+        .iter()
+        .filter(|member| member.pid() == child_pid)
+        .collect();
     assert_eq!(
         children.len(),
         1,
         "the child keeps the APP alive after its root exits"
     );
     let child = children[0];
+    assert_eq!(job_fixture::creation(child.handle()), child_creation);
+    let mut belongs = windows::core::BOOL(0);
+    // SAFETY: both the observed child and original APP Job handles are retained.
+    unsafe {
+        assert_eq!(GetProcessId(child.handle()), child_pid);
+        IsProcessInJob(child.handle(), Some(apps.apps[&1].job.0), &mut belongs).unwrap();
+    }
+    assert!(belongs.as_bool());
+    assert!(child.alive());
     drop(apps);
     assert!(child.alive(), "host teardown must preserve APPs");
     // SAFETY: only our retained helper lifetime receives the release signal.
@@ -217,4 +207,7 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
             "child must observe release, not its fallback timeout"
         );
     }
+    // Failed or stale mailboxes remain diagnostic evidence; remove only the
+    // fresh root's receipt after every lifetime assertion has succeeded.
+    receipt.remove();
 }
