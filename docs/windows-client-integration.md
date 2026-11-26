@@ -115,6 +115,12 @@ ControlRequest 的实际 JSON 示例：
 
 前台切换会让之前的输入坐标需要重新核实。只要源窗口的身份、可见性、所属窗口和桌面授权仍有效，已有映射就应继续存在。双机复现时，`78c39ac` 在启动另一个短命程序后错误地移除了两个映射。两扇源窗口一直存在，控制连接和桌面授权代次也相同。Host 重新列出了相同的应用和窗口编号，但此前发出的 `WindowClosed` 已让客户端关闭映射。原生跟踪确认这批窗口的输入版本同时改变，窗口身份、归属、可见性和样式均相同。[协议事件](../artifacts/desktop-window-discovery-20261126/wire-proof.log) · [原生对照](../artifacts/desktop-window-discovery-20261126/native-wire-proof.log)
 
+UI2 客户端连接 VIEW2 上的 `b189846` 发布包，连续四次启动同一个短命程序，两路映射均保留了原来的编号和源 HWND。另一轮中，隐藏一个源窗口后，只撤下了对应映射。在留下的编辑器里点击输入框并按 F23，远端控件获得焦点，按下和抬起次数各增加一次，原文保持完整。[四次窗口身份对照](../artifacts/desktop-window-discovery-20261126/release-stability.json) · [保留窗口的输入验证](../artifacts/desktop-window-discovery-20261126/release-sibling-input.json)
+
+A9457 在工作站零映射且正常断开后切到同一发布包。原配对、原端口的 `ListWindows` 在升级前返回 0 项，升级后返回 14 个独立窗口，其中 5 个已最小化。六个原进程的 PID 和创建时间跨切换保持一致，每个进程均有一个窗口出现在新目录中。此时 `ListApps` 为 0，新 Host 尚未启动任何托管应用。GitHub 工作流保持停用，本地针对该提交执行了 Windows、Linux 和最低 Rust 版本检查。[升级前](../artifacts/windows-a9457-presets-20261126/readback/before.json) · [升级后](../artifacts/windows-a9457-presets-20261126/readback/after-b189846.json) · [进程及启动回执](../artifacts/windows-a9457-presets-20261126/start-b189846.json) · [本地检查](../artifacts/desktop-window-catalog-20261126/local-validation-b189846.json)
+
+工作站首页依次点选 text-a、text-b、text-a、text-b，四次均启动了独立进程，取得首帧并在正常关闭后退出。点选两个升级前已存在的文本窗口也能在约半秒内看到画面。分离这两个映射后，六个原进程及其窗口均保留。另一个原文本窗口（本次会话的窗口 21）在首帧前退役，目录行和源进程均仍存在。[四次预设启动](../artifacts/desktop-launch-flow-20261126/text-launch-qa/run-bc61dc8c2134400ab74c80b32651c77b/receipt.json) · [三个既有窗口的逐项结果](../artifacts/desktop-launch-flow-20261126/text-launch-qa/run-affa9e688643418a9835c19572854f1c/receipt.json)
+
 ### 启动前的应用图标
 
 每次连接先读取 `ListLaunchers`。只有该连接的 `Launchers.launcher_icons` 为 `true` 时，才按需发送 `{"id":10,"command":{"ReadLauncherIcon":{"launcher_id":"editor"}}}`。缺少此字段的 v4 Host 继续使用客户端占位图。目录只带名称和 ID，读取图标无需启动应用或打开窗口。
