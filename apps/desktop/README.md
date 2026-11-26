@@ -38,7 +38,7 @@ pnpm tauri build
 将示例地址和文件路径换成本次部署值。客户端优先使用硬件；图形设备或解码器不支持所需的硬件路径时会尝试软件路径。联调时可用 `-Software` 直接选择软件渲染和解码。开发版本也可以设置 `ANYREMOTE_REMOTE_ADDRESS`、`ANYREMOTE_REMOTE_IDENTITY` 和可选的 `ANYREMOTE_REMOTE_SOFTWARE=1` 后运行 `pnpm desktop`。启动脚本只给子进程设置这些变量。启动时已有同地址的已保存配置时，客户端按该配置的自动连接选项处理。
 
 - 用 Win+R 唤起入口，搜索窗口名或应用名，按 Enter 打开。再次选择同一项会聚焦已有映射。同一条认证连接最多保留四个独立 APP 窗口。每个映射拥有自己的本地窗口、视频解码器和任务栏身份。输入交给当前选中的窗口。选择“远端桌面”会归还应用映射并打开选定显示器；重新选择应用可回到同一远端实例。
-- 标题和窗口增减随目录事件更新。只列出独立且可见或已最小化的窗口。选中已最小化的目标时，客户端先请求远端还原，取得可见客户区的实际尺寸后再配置映射。菜单和有 owner 的弹层随所属窗口呈现。Host 只授权一个 HWND 时可能没有应用名称，此时用该窗口的进程号作为名称。
+- 标题和窗口增减随目录事件更新。允许整桌面访问的 Windows Host 会列出同一普通桌面上已打开的独立应用窗口，包括已经最小化的窗口。在首页选择窗口即可映射原实例。仅授权特定应用或窗口的 Host 按授权范围提供列表。选中已最小化的目标时，客户端先请求远端还原，再按实际客户区尺寸映射。菜单和有 owner 的弹层随所属窗口呈现。缺少应用名称时，列表用进程号标识来源。
 - 关闭映射窗口或在入口使用“关闭映射”会分离画面，远端应用继续运行。断线时收起对应远端的窗口及映射，连接失败原因可在「管理远端」查看。重新连接后客户端会读取新的目录。
 - 列表显示远端窗口的图标和可用的任务栏进度。启动项优先使用关联窗口的图标，未运行的应用可从支持的 Host 读取程序图标。浏览列表时，客户端预取可见窗口的缩略图并缓存最近使用的画面。移动高亮立即显示已有预览，后台更新完成后再换图。
 - 悬停入口的任务栏图标可预览授权窗口，点击缩略图会打开或聚焦对应映射。源窗口在后台请求任务栏提醒时，对应的本地后台窗口闪烁一次，当前键盘焦点保持原位。
@@ -141,11 +141,15 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
-测试覆盖快照到达顺序、订阅失败/清理、动作目标校验、媒体回绕、映射流程、操作焦点与目标锁定、异步唤起保护、缩略图切换及失败恢复，以及真实隐藏 HWND 的分组属性和销毁清理。Windows CI 执行检查并构建 release EXE。Shell 调用成功不等于已经验证所有任务栏设置、DPI 和 Explorer 恢复场景。
+测试覆盖快照到达顺序、订阅失败/清理、动作目标校验、媒体回绕、映射流程、操作焦点与目标锁定、异步唤起保护、缩略图切换及失败恢复，以及真实隐藏 HWND 的分组属性和销毁清理。Windows 客户端的完整检查和 release EXE 构建命令见 [desktop.yml](../../.github/workflows/desktop.yml)。任务栏设置、DPI 和 Explorer 恢复场景另需原生验收。
 
 2026-11-26 在 UI2 和 VIEW2 上分别安装同名程序 Atlas Studio。客户端 `d93e9dd` 按远端展示两台机器各自的 EXE 图标。选中目标后自动映射对应的独立窗口，改变源窗口图标后，只有该机的列表行和映射窗口更新。程序名搜索、带空格或引号的路径输入、单机和多机选择、启动失败后修改查询均有对应回归。原生客户端测试还核对了切走再返回时表单保留，以及移动选择前下一窗口的缩略图已解码。客户端 `1828e4d` 从操作面板正常关闭按路径启动的应用时，另一台的映射保留了同一 HWND。双机验收回执位于本机 `artifacts/desktop-launcher-polish-20261126/`。
 
 工作站用同一客户端和已保存的「remote 1」连接 A9457 Host `516c983`。在独立 Windows 桌面中，从搜索结果选择 Character Map 和输入 `C:\Windows\System32\charmap.exe` 各启动一次，核对了新源进程的 PID、窗口、映射首帧和正常关闭。测试结束后启动常驻客户端，保存的配置文件哈希一致。[工作站验收回执](../../artifacts/desktop-launch-flow-20261126/workstation-qa/run-3cc434fa52004ed7b6b4768cbce9b3e6/receipt.json)
+
+在 UI2 和 VIEW2 上，Host `b189846` 仅凭已有整桌面授权列出了原先打开的编辑器、最小化窗口和资源管理器。连续四次启动短命进程后，两扇映射窗口均保留原身份。真正隐藏其中一扇后，另一扇仍能接收输入，源程序记录到一次 F23 按下和松开。[双窗口验收](../../artifacts/desktop-window-discovery-20261126/release-stability.json) · [输入回执](../../artifacts/desktop-window-discovery-20261126/release-sibling-input.json)
+
+在工作站保存的「remote 1」上，同一配对升级前返回 0 扇窗口，升级后返回 14 扇，其中 5 扇已最小化。从空搜索页依次点 `A9457 v4 text-a`、`text-b`、`text-a`、`text-b`，四次都创建了独立实例并显示原生映射首帧。另从首页选择升级前就已存在的 text-a 和 text-b 窗口，两者均显示首帧；关闭本地映射后两扇源窗口仍在。[目录快照](../../artifacts/windows-a9457-presets-20261126/readback/after-b189846.json) · [重复启动](../../artifacts/desktop-launch-flow-20261126/text-launch-qa/run-bc61dc8c2134400ab74c80b32651c77b/receipt.json) · [原窗口映射](../../artifacts/desktop-launch-flow-20261126/text-launch-qa/run-affa9e688643418a9835c19572854f1c/receipt.json)
 
 本机验收脚本与证据位于忽略目录 `artifacts/desktop-20261010/` 和 `artifacts/desktop-20261013/`，不作为运行依赖。原生示例图标直接编译包含 `public/app-icons/<application-id>.png`，替换后需重建客户端；缺图时前端直接绘制 Lucide 分类图标，原生任务栏和映射窗口使用同一 AppWindow 字形的 PNG。
 
