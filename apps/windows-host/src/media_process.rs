@@ -183,6 +183,31 @@ struct Progress {
 }
 
 impl Progress {
+    fn set_busy(&mut self, active: bool, at: Instant, timeout: Duration) {
+        if active {
+            self.busy.get_or_insert(at + timeout);
+        } else {
+            self.busy = None;
+        }
+    }
+
+    fn begin_encoding(&mut self, attachment: u64, at: Instant, timeout: Duration) -> Result<()> {
+        if let Some((current, _)) = self.encoding {
+            ensure!(current == attachment, "overlapping encoder attachments");
+        } else {
+            self.encoding = Some((attachment, at + timeout));
+        }
+        Ok(())
+    }
+
+    fn end_encoding(&mut self, attachment: u64) -> Result<()> {
+        if let Some((current, _)) = self.encoding {
+            ensure!(current == attachment, "mismatched encoder completion");
+        }
+        self.encoding = None;
+        Ok(())
+    }
+
     fn queue(&mut self, scene: Option<SceneSpec>, deadline: Instant) {
         if let Some(queued) = &mut self.queued {
             // Updating the latest scene cannot keep an unresponsive worker alive.
@@ -678,24 +703,13 @@ impl MediaProcess {
                 }
             }
             Notice::Event(Event::Busy { active }) => {
-                if active {
-                    self.progress.busy.get_or_insert(at + self.timeout);
-                } else {
-                    self.progress.busy = None;
-                }
+                self.progress.set_busy(active, at, self.timeout);
             }
             Notice::Event(Event::Encoding { attachment }) => {
-                if let Some((current, _)) = self.progress.encoding {
-                    ensure!(current == attachment, "overlapping encoder attachments");
-                } else {
-                    self.progress.encoding = Some((attachment, at + self.timeout));
-                }
+                self.progress.begin_encoding(attachment, at, self.timeout)?;
             }
             Notice::Event(Event::Encoded { attachment }) => {
-                if let Some((current, _)) = self.progress.encoding {
-                    ensure!(current == attachment, "mismatched encoder completion");
-                }
-                self.progress.encoding = None;
+                self.progress.end_encoding(attachment)?;
             }
             Notice::Event(Event::Frame { revision, frame }) => {
                 if self
@@ -1260,7 +1274,17 @@ while ($null -ne ($request = Read-Command)) {
         let mut process = worker("normal");
         ready(&mut process);
         assert!(process.deadline().is_none());
-        process.shutdown().unwrap();
+        let started = Instant::now();
+        let result = process.shutdown();
+        assert!(
+            result.is_ok(),
+            "graceful shutdown: {result:?}; elapsed={:?}, stop_applied={}, output_closed={}, exited={}, writes_pending={}",
+            started.elapsed(),
+            process.stop_applied,
+            process.output_closed,
+            process.exited,
+            process.writes.len()
+        );
         assert!(process.exited);
         assert!(process.stop_applied);
         assert!(process.child.try_wait().unwrap().unwrap().success());
@@ -1268,50 +1292,59 @@ while ($null -ne ($request = Read-Command)) {
 
     #[test]
     fn busy_and_encoder_deadlines_are_independent_and_do_not_slide() {
-        let mut process = worker("normal");
-        ready(&mut process);
+        // These are actor-side stamped notices, not events emitted by the
+        // PowerShell fixture. Exercise the production state directly; real
+        // graceful and forced child exits have separate tests.
+        let mut progress = Progress::default();
         let start = Instant::now();
-        let mut event = |event, at| {
-            process
-                .apply(Stamped {
-                    at,
-                    notice: Notice::Event(event),
-                })
-                .unwrap()
-        };
-        event(Event::Busy { active: true }, start);
-        event(
-            Event::Encoding { attachment: 1 },
-            start + Duration::from_secs(1),
-        );
-        event(Event::Busy { active: true }, start + Duration::from_secs(2));
-        event(
-            Event::Encoding { attachment: 1 },
-            start + Duration::from_secs(3),
-        );
-        assert_eq!(process.progress.busy, Some(start + OPERATION_TIMEOUT));
+        progress.set_busy(true, start, OPERATION_TIMEOUT);
+        progress
+            .begin_encoding(1, start + Duration::from_secs(1), OPERATION_TIMEOUT)
+            .unwrap();
+        progress.set_busy(true, start + Duration::from_secs(2), OPERATION_TIMEOUT);
+        progress
+            .begin_encoding(1, start + Duration::from_secs(3), OPERATION_TIMEOUT)
+            .unwrap();
+        assert_eq!(progress.busy, Some(start + OPERATION_TIMEOUT));
         assert_eq!(
-            process.progress.encoding,
+            progress.encoding,
             Some((1, start + OPERATION_TIMEOUT + Duration::from_secs(1)))
         );
-        process
-            .apply(Stamped {
-                at: start,
-                notice: Notice::Event(Event::Busy { active: false }),
-            })
-            .unwrap();
+        assert_eq!(progress.deadline(), Some(start + OPERATION_TIMEOUT));
         assert_eq!(
-            process.deadline(),
+            progress.expired(start + OPERATION_TIMEOUT),
+            Some("native media operation")
+        );
+        progress.set_busy(false, start, OPERATION_TIMEOUT);
+        assert_eq!(
+            progress.deadline(),
             Some(start + OPERATION_TIMEOUT + Duration::from_secs(1))
         );
-        process
-            .apply(Stamped {
-                at: start,
-                notice: Notice::Event(Event::Encoded { attachment: 1 }),
-            })
+        assert_eq!(progress.expired(start + OPERATION_TIMEOUT), None);
+        assert_eq!(
+            progress.expired(start + OPERATION_TIMEOUT + Duration::from_secs(1)),
+            Some("encoding")
+        );
+        progress.end_encoding(1).unwrap();
+        assert!(progress.deadline().is_none());
+    }
+
+    #[test]
+    fn encoder_attachment_mismatch_preserves_the_original_deadline() {
+        let mut progress = Progress::default();
+        let start = Instant::now();
+        progress
+            .begin_encoding(1, start, OPERATION_TIMEOUT)
             .unwrap();
-        assert!(process.deadline().is_none());
-        process.shutdown().unwrap();
+        assert!(
+            progress
+                .begin_encoding(2, start, OPERATION_TIMEOUT)
+                .is_err()
+        );
+        assert!(progress.end_encoding(2).is_err());
+        assert_eq!(progress.encoding, Some((1, start + OPERATION_TIMEOUT)));
+        progress.end_encoding(1).unwrap();
+        assert!(progress.deadline().is_none());
     }
 
     #[test]
