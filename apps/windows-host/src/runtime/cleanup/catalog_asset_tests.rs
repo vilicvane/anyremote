@@ -2,10 +2,11 @@
 //! worker/channel/event path. Only native asset acquisition is controlled; the
 //! minimized-root admission and identity checks are real. Each child runs a
 //! fresh UI thread on a non-input desktop and joins it before closing that
-//! desktop. It never switches the user's input desktop. Other global WinEvents
-//! therefore cannot prevent this catalog from converging. These are not WGC
-//! pixel or native input acceptance tests.
-use super::native_test_desktop::{location_marker, run};
+//! desktop. It never switches the user's input desktop. Same-desktop native
+//! notifications still arrive asynchronously, including the Runtime's own
+//! display-observer window creation. These are not WGC, IME or input acceptance
+//! tests.
+use super::native_test_desktop::location_marker;
 use super::*;
 use anyremote_session::{WindowAsset, WindowAssetKind, WindowBitmap};
 use std::sync::{Arc, mpsc as channel};
@@ -15,6 +16,52 @@ use windows::{
 };
 
 const BUDGET: Duration = Duration::from_secs(5);
+
+fn run(body: impl FnOnce() + Send + 'static) {
+    super::native_test_desktop::run(move || {
+        #[link(name = "imm32")]
+        unsafe extern "system" {
+            fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+        }
+        // SAFETY: opt out only this fresh private fixture thread, before its
+        // first WM_CREATE. This suite never tests IME. Implicit TSF UI otherwise
+        // adds unrelated asynchronous discovery events and desktop references.
+        assert!(unsafe { ImmDisableIME(0) }.as_bool());
+        body();
+    });
+}
+
+#[derive(Debug)]
+enum CatalogMarker {
+    Create,
+    Name,
+}
+
+fn catalog_marker(tracker: &WindowTracker, marker: &TrackedWindow, kind: CatalogMarker) {
+    let event = match kind {
+        CatalogMarker::Create => EVENT_OBJECT_CREATE,
+        CatalogMarker::Name => EVENT_OBJECT_NAMECHANGE,
+    };
+    let prior = marker.snapshot().unwrap().input_revision;
+    // SAFETY: the unchanged hidden marker belongs to this private UI thread.
+    // watch.rs has separate hooks per event type: use the SAME type and source
+    // thread to order earlier fixture notifications, not a location substitute.
+    unsafe {
+        windows::Win32::UI::Accessibility::NotifyWinEvent(event, marker.hwnd(), OBJID_WINDOW.0, 0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let revision = tracker.revision();
+        match marker.snapshot() {
+            Ok(snapshot) if snapshot.input_revision > prior => return,
+            Ok(_) | Err(anyremote_windows_control::Error::StateChanged) => {}
+            Err(error) => panic!("catalog marker identity lost: {error:?}"),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "catalog {kind:?} marker not observed");
+        tracker.wait_for_change(revision, Some(remaining)).unwrap();
+    }
+}
 
 fn isolated(name: &str) -> bool {
     super::native_test_desktop::isolated(&format!(
@@ -284,7 +331,10 @@ fn rejected(events: &[ServerEvent], id: u64) {
     assert!(!events.iter().any(|event| matches!(event,
         ServerEvent::WindowAsset { request_id, .. } if request_id.get() == id)));
 }
-fn idle() -> (Runtime, mpsc::Receiver<Outbound>, u64) {
+fn idle() -> (Runtime, mpsc::Receiver<Outbound>, u64, Window) {
+    // Create before WindowTracker installs its hooks, so the marker's own
+    // constructor notification cannot race its initial immutable snapshot.
+    let marker = Window::new(false);
     let (mut runtime, peer, received, _) = broker_runtime(false, false);
     runtime.input_broker.take();
     drop(peer);
@@ -294,7 +344,12 @@ fn idle() -> (Runtime, mpsc::Receiver<Outbound>, u64) {
         .connect("catalog asset oracle".into())
         .unwrap();
     assert!(runtime.clients.contains_key(&connection));
-    (runtime, received, connection)
+    let target = runtime.tracker.track(marker.0).unwrap();
+    // Runtime constructs DisplayNotice after WindowTracker has installed its
+    // CREATE hook. Drain that real constructor event before catalog admission.
+    // Retain the marker through the case: early destruction adds another event.
+    catalog_marker(&runtime.tracker, &target, CatalogMarker::Create);
+    (runtime, received, connection, marker)
 }
 
 #[test]
@@ -307,7 +362,7 @@ fn applied_source_frame_style_emits_window_changed_without_resize_or_relisting()
 
 fn applied_source_frame_style() {
     let _dpi = native::PhysicalPixels::new().unwrap();
-    let (mut runtime, mut events, _) = idle();
+    let (mut runtime, mut events, _, _marker) = idle();
     // SAFETY: only visible on our private, never-activated desktop. Our
     // thread owns this top-level window and uses its normal nonclient layout.
     let window = Window(unsafe {
@@ -398,7 +453,7 @@ fn admission() {
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::new(false);
     let owned = Window::owned(&window);
-    let (mut runtime, mut events, connection) = idle();
+    let (mut runtime, mut events, connection, _marker) = idle();
     let gate = gates(&mut runtime);
     let id = authorize(&mut runtime, &window);
     let owned_id = runtime.tracker.track(owned.0).unwrap().id().value();
@@ -424,10 +479,17 @@ fn admission() {
     for request_id in 1..=3 {
         rejected(&replies, request_id);
     }
-    assert!(replies.iter().any(|event| matches!(event,
+    assert!(
+        replies.iter().any(|event| matches!(event,
         ServerEvent::Error { request_id, error, .. }
             if request_id.get() == 3
-                && error.message == "window is not an authorized directory root")));
+                && error.message == "window is not an authorized directory root")),
+        "owned window admission replies: {replies:?}; observed={}, tracker={}, recovery={}, fault={:?}",
+        runtime.observed,
+        runtime.tracker.revision(),
+        runtime.observation_recovery.is_some(),
+        runtime.catalog_fault
+    );
     assert_eq!(runtime.assets.test_pending_len(), 0);
     assert!(gate.try_recv().is_err());
     assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
@@ -456,10 +518,11 @@ fn correlation() {
     let second = Window::new(true);
     let marker = Window::new(false);
     let (mut runtime, mut peer, mut events, attachment) = broker_runtime(true, false);
+    let marker_target = runtime.tracker.track(marker.0).unwrap();
+    catalog_marker(&runtime.tracker, &marker_target, CatalogMarker::Create);
     let connection = runtime.active.as_ref().unwrap().identity.connection_id;
     let first_id = authorize(&mut runtime, &first);
     let second_id = authorize(&mut runtime, &second);
-    let marker_target = runtime.tracker.track(marker.0).unwrap();
     let gate = gates(&mut runtime);
     drain(&mut events);
     let before = runtime.active.as_ref().unwrap().input_snapshot();
@@ -487,7 +550,7 @@ fn correlation() {
     // pending. It may emit WindowChanged, but never input/lease transitions.
     // SAFETY: mutate only the title of our own hidden window, with no input.
     unsafe { SetWindowTextW(first.0, w!("Catalog title changed while assets pending")).unwrap() };
-    location_marker(&runtime.tracker, &marker_target);
+    catalog_marker(&runtime.tracker, &marker_target, CatalogMarker::Name);
     assert_ne!(runtime.observed, runtime.tracker.revision());
     finish(b, 22);
     complete(&mut runtime, 1);
@@ -533,7 +596,7 @@ fn bounded_slots() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::new(true);
-    let (mut runtime, mut events, connection) = idle();
+    let (mut runtime, mut events, connection, _marker) = idle();
     let id = authorize(&mut runtime, &window);
     let gate = gates(&mut runtime);
     drain(&mut events);
@@ -598,7 +661,7 @@ fn return_local() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::new(true);
-    let (mut runtime, mut events, connection) = idle();
+    let (mut runtime, mut events, connection, _marker) = idle();
     let id = authorize(&mut runtime, &window);
     let gate = gates(&mut runtime);
     drain(&mut events);
@@ -643,7 +706,7 @@ fn late_results() {
     let _apartment = native::Apartment::new().unwrap();
     let _dpi = native::PhysicalPixels::new().unwrap();
     let window = Window::independent();
-    let (mut runtime, mut events, connection) = idle();
+    let (mut runtime, mut events, connection, marker) = idle();
     let target = runtime.tracker.track(window.0).unwrap();
     let id = target.id().value();
     let first_app = managed_grant(&mut runtime, &target);
@@ -657,10 +720,11 @@ fn late_results() {
     let second_app = managed_grant(&mut runtime, &target);
     assert!(second_app > first_app);
     // Reconcile once more inside completion: it cannot restore the old grant.
+    let reconciled_floor = runtime.tracker.revision();
     runtime.observed = 0;
     finish(changed, 61);
     complete(&mut runtime, 0);
-    assert_eq!(runtime.observed, runtime.tracker.revision());
+    assert!(runtime.observed >= reconciled_floor);
     assert_eq!(runtime.catalog.members[&id].app_id, second_app);
     assert_eq!(runtime.catalog.members[&id].target.id(), target.id());
     let replies = drain(&mut events);
@@ -668,6 +732,16 @@ fn late_results() {
     assert!(replies.iter().any(|event| matches!(event,
         ServerEvent::Error { request_id, error, .. }
             if request_id.get() == 61 && error.message == "window authorization changed")));
+    // Completion seals a successful observation, not all future WinEvents.
+    // Prove that a later real notification cannot invalidate the grant-change
+    // rejection or native identity just asserted; no operation is replayed.
+    let completed_revision = runtime.observed;
+    let marker_target = runtime.tracker.track(marker.0).unwrap();
+    location_marker(&runtime.tracker, &marker_target);
+    assert!(runtime.tracker.revision() > completed_revision);
+    assert_eq!(runtime.observed, completed_revision);
+    assert_eq!(runtime.catalog.members[&id].app_id, second_app);
+    assert_eq!(runtime.catalog.members[&id].target.id(), target.id());
     request(&mut runtime, connection, 62, id, WindowAssetKind::Icon);
     let removed = started(&gate);
     runtime.catalog.retire_managed(second_app);
