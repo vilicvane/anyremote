@@ -152,6 +152,7 @@ fn joining_clients_get_same_epoch_snapshot_then_replay_after_incomplete_new_epoc
         runtime.observed = 0;
         settle(&mut runtime);
         let published = runtime.announced[&id].clone();
+        assert!(!runtime.catalog.is_desktop_member(id)); // Explicit grant takes precedence.
         let published_epoch = runtime.desktop_catalog_revision().unwrap();
         assert_eq!(runtime.observed_desktop_revision, Some(published_epoch));
         assert_eq!(

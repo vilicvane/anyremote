@@ -2,7 +2,7 @@
 //! This filter adds no process-family or input authority. It consumes existing
 //! strong tracker identities and never adopts a raw HWND supplied by a client.
 use super::ProcessLease;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use anyremote_windows_control::{DesktopSnapshot, DiscoveredWindow, Error, WindowTracker};
 use std::{
     collections::{HashMap, HashSet},
@@ -10,14 +10,17 @@ use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
 };
 use windows::Win32::{
-    Foundation::{GetLastError, HANDLE, HWND, SetLastError, WIN32_ERROR},
+    Foundation::{
+        E_ACCESSDENIED, GetLastError, HANDLE, HWND, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        WIN32_ERROR,
+    },
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     Security::{
         GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenIntegrityLevel,
         TokenSessionId, TokenStatistics, TokenUser,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
     UI::WindowsAndMessaging::*,
 };
 
@@ -155,10 +158,12 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
 }
 
 fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
+    const STYLE_MASK: u32 = WS_CHILD.0;
+    const EXTENDED_MASK: u32 = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
     let target = &window.target;
     target.validate()?;
-    let current_style = style(target.hwnd(), GWL_STYLE)?;
-    let current_extended = style(target.hwnd(), GWL_EXSTYLE)?;
+    let current_style = style(target.hwnd(), GWL_STYLE)? & STYLE_MASK;
+    let current_extended = style(target.hwnd(), GWL_EXSTYLE)? & EXTENDED_MASK;
     let mut cloaked = 0u32;
     // SAFETY: bounded read-only DWM metadata; failure never means uncloaked.
     unsafe {
@@ -170,40 +175,119 @@ fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
         )?;
     }
     let after = target.snapshot()?;
+    let mut class = [0u16; 256];
+    // SAFETY: read-only metadata for the retained HWND. Revalidate the exact
+    // lifetime below; these queries never activate or send application input.
+    let (root, root_owner, length, failure) = unsafe {
+        let root = GetAncestor(target.hwnd(), GA_ROOT);
+        let root_owner = GetAncestor(target.hwnd(), GA_ROOTOWNER);
+        SetLastError(WIN32_ERROR(0));
+        let length = GetClassNameW(target.hwnd(), &mut class);
+        let failure =
+            (length == 0 && GetLastError().0 != 0).then(windows::core::Error::from_thread);
+        (root, root_owner, length, failure)
+    };
+    target.validate()?;
+    if let Some(failure) = failure {
+        return Err(failure.into());
+    }
+    if root.0.is_null() || root_owner.0.is_null() || length == 0 {
+        return Err(Error::StateChanged.into());
+    }
+    // Input/geometry revisions and unrelated style bits can change without
+    // changing directory eligibility (for example a foreground notification or
+    // EnableWindow). They must still fence input, not manufacture source closure.
     if after.id != window.snapshot.id
-        || after.input_revision != window.snapshot.input_revision
         || after.owner != window.snapshot.owner
         || after.visible != window.snapshot.visible
-        || current_style != window.style.0
-        || current_extended != window.extended_style.0
+        || root != window.root
+        || root_owner != window.root_owner
+        || String::from_utf16_lossy(&class[..length as usize]) != window.class_name
+        || current_style != window.style.0 & STYLE_MASK
+        || current_extended != window.extended_style.0 & EXTENDED_MASK
+        || current_style != style(target.hwnd(), GWL_STYLE)? & STYLE_MASK
+        || current_extended != style(target.hwnd(), GWL_EXSTYLE)? & EXTENDED_MASK
     {
         return Err(Error::StateChanged.into());
     }
+    target.validate()?;
     Ok(cloaked == 0)
+}
+
+fn rejected(error: &(dyn std::error::Error + 'static), published: bool) -> Result<()> {
+    let mut terminal = false;
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        match current.downcast_ref::<Error>() {
+            Some(Error::Closed) => return Err(Error::Closed.into()),
+            Some(Error::ObservationLost) => return Err(Error::ObservationLost.into()),
+            Some(Error::StaleTarget) => terminal = true,
+            _ => {}
+        }
+        terminal |= current
+            .downcast_ref::<windows::core::Error>()
+            .is_some_and(|native| native.code() == E_ACCESSDENIED);
+        cause = current.source();
+    }
+    if published && !terminal {
+        // Unknown reads grant no new access. The existing actor recovery fences
+        // input and media, and keeps its original deadline; it is not permission.
+        return Err(Error::StateChanged)
+            .with_context(|| format!("desktop root eligibility: {error}"));
+    }
+    Ok(())
+}
+
+fn alive(process: &ProcessLease) -> Result<bool> {
+    // SAFETY: nonblocking wait on the original retained process handle.
+    match unsafe { WaitForSingleObject(process.handle(), 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => Err(windows::core::Error::from_thread().into()),
+    }
 }
 
 /// Return eligible IDs from this exact tracker observation. Minimized ordinary
 /// roots remain eligible; this is catalog admission, never an input/capture grant.
-/// Other desktop/logon and inaccessible windows are omitted. A concurrently
-/// changing candidate is omitted until a later native observation; only a failed
-/// tracker invalidates the whole batch. `tracker` must be this actor's tracker.
-pub(crate) fn roots(tracker: &WindowTracker, desktop: &DesktopSnapshot) -> Result<HashSet<u64>> {
+/// Other desktop/logon and inaccessible windows are omitted. An uncertain new
+/// candidate grants nothing; an already published strong root's StateChanged
+/// defers the transaction through the actor's bounded recovery instead of
+/// publishing a false closure. `tracker` must be this actor's tracker.
+pub(crate) fn roots(
+    tracker: &WindowTracker,
+    desktop: &DesktopSnapshot,
+    was_published: impl Fn(u64) -> bool,
+) -> Result<HashSet<u64>> {
     // SAFETY: borrowed current process pseudo-handle, never closed here.
     let ours = login(unsafe { GetCurrentProcess() })?;
-    roots_for_login(tracker, desktop, &ours)
+    roots_for_login(tracker, desktop, &ours, was_published)
 }
 
 fn roots_for_login(
     tracker: &WindowTracker,
     desktop: &DesktopSnapshot,
     ours: &Login,
+    was_published: impl Fn(u64) -> bool,
 ) -> Result<HashSet<u64>> {
+    for gap in &desktop.unavailable {
+        // A naked HWND is not publication identity. Tracking recovers the
+        // still-retained lifetime or creates a new ID after reuse, which
+        // cannot inherit the old root's recovery privilege or input authority.
+        match tracker.track(gap.hwnd) {
+            Ok(target) if was_published(target.id().value()) => match target.validate() {
+                Ok(()) => rejected(&gap.error, true)?,
+                Err(error) => rejected(&error, true)?,
+            },
+            Ok(_) => {}
+            Err(error) => rejected(&error, false)?,
+        }
+    }
     // SAFETY: read-only optional shell and desktop handles, never closed here.
     let (shell, desktop_hwnd) = unsafe { (GetShellWindow(), GetDesktopWindow()) };
     let mut shell_pid = 0;
     // SAFETY: read-only optional shell identity; absent shell retains PID 0.
     unsafe { GetWindowThreadProcessId(shell, Some(&mut shell_pid)) };
-    let mut processes: HashMap<u32, Option<ProcessLease>> = HashMap::new();
+    let mut processes: HashMap<u32, Result<Option<ProcessLease>>> = HashMap::new();
     let mut result = HashSet::new();
     for window in &desktop.windows {
         if !ordinary(window, shell_pid, shell, desktop_hwnd) {
@@ -215,16 +299,31 @@ fn roots_for_login(
         match tracker.track(window.target.hwnd()) {
             Ok(tracked) if tracked.id() == window.target.id() => {}
             Ok(_) => continue,
-            Err(error @ (Error::Closed | Error::ObservationLost)) => return Err(error.into()),
-            Err(_) => continue,
+            Err(error) => {
+                rejected(&error, was_published(window.target.id().value()))?;
+                continue;
+            }
         }
         let process = processes.entry(window.snapshot.pid).or_insert_with(|| {
-            let retained = ProcessLease::open(window.snapshot.pid).ok()?;
-            ours.permits(&login(retained.handle()).ok()?)
-                .then_some(retained)
+            let retained = ProcessLease::open(window.snapshot.pid)?;
+            Ok(ours.permits(&login(retained.handle())?).then_some(retained))
         });
-        let Some(process) = process else { continue };
-        if !process.alive() {
+        let process = match process {
+            Ok(Some(process)) => process,
+            Ok(None) => continue, // Readable, confirmed login or integrity mismatch.
+            Err(error) => {
+                rejected(error.as_ref(), was_published(window.target.id().value()))?;
+                continue;
+            }
+        };
+        let live = match alive(process) {
+            Ok(live) => live,
+            Err(error) => {
+                rejected(error.as_ref(), was_published(window.target.id().value()))?;
+                continue;
+            }
+        };
+        if !live {
             continue;
         }
         match unchanged(window) {
@@ -232,14 +331,7 @@ fn roots_for_login(
                 result.insert(window.target.id().value());
             }
             Ok(false) => {}
-            Err(error)
-                if error
-                    .downcast_ref::<Error>()
-                    .is_some_and(|e| matches!(e, Error::Closed | Error::ObservationLost)) =>
-            {
-                return Err(error);
-            }
-            Err(_) => {} // Native access failure or lost HWND is not admission.
+            Err(error) => rejected(error.as_ref(), was_published(window.target.id().value()))?,
         }
     }
     Ok(result)

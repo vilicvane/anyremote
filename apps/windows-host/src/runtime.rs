@@ -1448,6 +1448,13 @@ impl Runtime {
     }
 
     fn observe(&mut self) {
+        self.observe_with(|tracker| Ok(tracker.discover()?));
+    }
+
+    fn observe_with(
+        &mut self,
+        discover: impl FnOnce(&WindowTracker) -> Result<anyremote_windows_control::DesktopSnapshot>,
+    ) {
         let desktop_revision = self.desktop_catalog_revision();
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
@@ -1456,10 +1463,14 @@ impl Runtime {
             return;
         }
         let result = (|| -> Result<()> {
-            let desktop = self.tracker.discover()?;
+            let desktop = discover(&self.tracker)?;
             let revision = desktop.revision;
             let roots = desktop_revision
-                .map(|_| native::desktop_windows::roots(&self.tracker, &desktop))
+                .map(|_| {
+                    native::desktop_windows::roots(&self.tracker, &desktop, |id| {
+                        self.catalog.is_desktop_member(id)
+                    })
+                })
                 .transpose()?;
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());

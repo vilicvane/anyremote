@@ -7,6 +7,9 @@ use windows::{
     core::{BOOL, w},
 };
 
+#[path = "tests/revision.rs"]
+mod revision;
+
 #[link(name = "imm32")]
 unsafe extern "system" {
     fn ImmDisableIME(thread: u32) -> BOOL;
@@ -63,7 +66,7 @@ fn observed(tracker: &WindowTracker) -> (DesktopSnapshot, HashSet<u64>) {
             .discover()
             .map_err(anyhow::Error::from)
             .and_then(|snapshot| {
-                let ids = roots(tracker, &snapshot)?;
+                let ids = roots(tracker, &snapshot, |_| false)?;
                 for window in &snapshot.windows {
                     if window.target.snapshot()?.input_revision != window.snapshot.input_revision {
                         return Err(Error::StateChanged.into());
@@ -174,6 +177,7 @@ fn shell_metadata_and_foreign_logon_never_create_desktop_grants() {
             .find(|w| w.target.hwnd() == fixture.0)
             .unwrap();
         let pid = window.snapshot.pid;
+        let original_class = window.class_name.clone();
         assert!(ordinary(window, 0, HWND::default(), HWND::default()));
         for class in [
             "Progman",
@@ -197,9 +201,11 @@ fn shell_metadata_and_foreign_logon_never_create_desktop_grants() {
         let actual = login(unsafe { GetCurrentProcess() }).unwrap();
         let retained = ProcessLease::open(pid).unwrap();
         assert_eq!(actual, login(retained.handle()).unwrap());
-        window.class_name = "STATIC".into();
+        window.class_name = original_class;
         assert_eq!(
-            roots_for_login(&tracker, &snapshot, &actual).unwrap().len(),
+            roots_for_login(&tracker, &snapshot, &actual, |_| false)
+                .unwrap()
+                .len(),
             1
         );
         for foreign in [
@@ -221,7 +227,7 @@ fn shell_metadata_and_foreign_logon_never_create_desktop_grants() {
             },
         ] {
             assert!(
-                roots_for_login(&tracker, &snapshot, &foreign)
+                roots_for_login(&tracker, &snapshot, &foreign, |_| true)
                     .unwrap()
                     .is_empty()
             );
@@ -275,11 +281,15 @@ fn destroyed_identity_cannot_reenter_through_a_replacement_window() {
             let (foreign, _) = observed(&other);
             let different_id = selected(&foreign, original.0).target.id();
             assert_ne!(different_id, old_id);
-            assert!(roots(&tracker, &foreign).unwrap().is_empty());
+            assert!(roots(&tracker, &foreign, |_| false).unwrap().is_empty());
         }
         drop(original);
         let replacement = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
-        assert!(!roots(&tracker, &old).unwrap().contains(&old_id.value()));
+        assert!(
+            !roots(&tracker, &old, |_| false)
+                .unwrap()
+                .contains(&old_id.value())
+        );
         let (new, ids) = observed(&tracker);
         let current = selected(&new, replacement.0);
         assert_ne!(old_id, current.target.id());

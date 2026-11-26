@@ -113,6 +113,8 @@ ControlRequest 的实际 JSON 示例：
 
 整桌面连接的 `ListWindows` 返回同一桌面授权期间最近一次成功发布的目录快照。窗口正变化时，客户端仍可用这份快照填充首屏。切换桌面后，若新目录尚未就绪，Host 先返回空列表，随后为新目录的每个窗口发送 `WindowOpened`。实际建立映射时会重新核实目录和窗口身份。
 
+前台切换会让之前的输入坐标需要重新核实。只要源窗口的身份、可见性、所属窗口和桌面授权仍有效，已有映射就应继续存在。双机复现时，`78c39ac` 在启动另一个短命程序后错误地移除了两个映射。两扇源窗口一直存在，控制连接和桌面授权代次也相同。Host 重新列出了相同的应用和窗口编号，但此前发出的 `WindowClosed` 已让客户端关闭映射。原生跟踪确认这批窗口的输入版本同时改变，窗口身份、归属、可见性和样式均相同。[协议事件](../artifacts/desktop-window-discovery-20261126/wire-proof.log) · [原生对照](../artifacts/desktop-window-discovery-20261126/native-wire-proof.log)
+
 ### 启动前的应用图标
 
 每次连接先读取 `ListLaunchers`。只有该连接的 `Launchers.launcher_icons` 为 `true` 时，才按需发送 `{"id":10,"command":{"ReadLauncherIcon":{"launcher_id":"editor"}}}`。缺少此字段的 v4 Host 继续使用客户端占位图。目录只带名称和 ID，读取图标无需启动应用或打开窗口。

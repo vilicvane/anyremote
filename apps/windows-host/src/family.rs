@@ -181,6 +181,14 @@ impl Observation {
 }
 
 impl Catalog {
+    /// True for a published window whose membership came from the desktop
+    /// grant, including a popup belonging to a discovered root.
+    pub(crate) fn is_desktop_member(&self, window: u64) -> bool {
+        self.members
+            .get(&window)
+            .is_some_and(|member| self.desktop_apps.values().any(|app| *app == member.app_id))
+    }
+
     pub fn reserve_managed(&mut self) -> Result<u64> {
         self.next_app = self
             .next_app

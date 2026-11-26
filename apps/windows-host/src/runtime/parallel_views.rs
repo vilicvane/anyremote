@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 mod selection;
 
+#[cfg(test)]
+mod desktop_catalog_tests;
+
 #[derive(Default)]
 pub(super) struct Views {
     pub(super) parked: BTreeMap<u64, Passive>,
