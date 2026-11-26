@@ -136,6 +136,13 @@ fn path_launch_validates_permissions_target_and_grant_lifetime() {
             .iter()
             .any(|e| matches!(e, Effect::AppLaunched { id: 3, .. }))
     );
+    core.desktop_action(4, 1, DesktopAction::CloseApp(17), now)
+        .unwrap();
+    // The attached external window is not a Host-managed process.
+    assert!(
+        core.desktop_action(5, 1, DesktopAction::CloseApp(1), now)
+            .is_err()
+    );
 }
 
 #[test]

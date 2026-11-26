@@ -86,7 +86,6 @@ impl ClientCore {
             DesktopAction::CloseApp(app_id) => {
                 ensure!(
                     self.apps.iter().any(|a| a.app_id == *app_id
-                        && a.launcher_id.is_some()
                         && a.state != anyremote_session::AppState::CloseRequested),
                     "managed application is no longer available"
                 );

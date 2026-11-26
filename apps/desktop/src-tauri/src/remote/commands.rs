@@ -38,7 +38,8 @@ pub(super) fn project(
         close_apps: source
             .apps
             .iter()
-            .filter(|a| a.launcher_id.is_some() && a.state != AppState::CloseRequested)
+            // ListApps is the Host's managed process catalog. A path launch has no launcher ID.
+            .filter(|a| a.state != AppState::CloseRequested)
             .map(|a| {
                 (
                     attempt.bind(app_id(session, a.app_id)),
