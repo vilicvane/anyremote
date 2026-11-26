@@ -72,6 +72,12 @@ pub enum EmbeddedEvent {
         connection_id: u64,
         app: anyremote_session::AppInfo,
     },
+    /// The Host observed the end of this managed application instance.
+    AppExited {
+        connection_id: u64,
+        app_id: u64,
+        exit_code: Option<u32>,
+    },
     LauncherIcon {
         id: u64,
         connection_id: u64,

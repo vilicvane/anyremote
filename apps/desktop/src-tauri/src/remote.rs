@@ -449,6 +449,17 @@ impl Observer {
                     observed.launch.launched(id, app.app_id);
                 }
             }
+            EmbeddedEvent::AppExited {
+                connection_id,
+                app_id,
+                exit_code,
+            } => {
+                let mut observed = self.observed.lock().unwrap();
+                if observed.allowed && observed.connection.is_some_and(|(_, c)| c == connection_id)
+                {
+                    observed.launch.exited(app_id, exit_code);
+                }
+            }
             EmbeddedEvent::WindowAsset {
                 id,
                 connection_id,

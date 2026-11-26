@@ -127,6 +127,17 @@ impl Observation {
         }
     }
 
+    pub(super) fn exited(&mut self, app: u64, exit_code: Option<u32>) {
+        self.roots.remove(&app);
+        if let Some(launch) = self.pending.take_if(|launch| launch.app == Some(app)) {
+            let message = match exit_code {
+                Some(code) => format!("应用在出现可映射窗口前已退出（退出码 {code}）。"),
+                None => "应用在出现可映射窗口前已退出。".into(),
+            };
+            let _ = launch.ready.send(Err(message));
+        }
+    }
+
     fn begin_search(&mut self, id: u64, done: Reply<ApplicationSearch>) {
         if let Some((_, old)) = self.search.replace((id, done)) {
             let _ = old.send(Err("搜索内容已变化。".into()));
@@ -349,6 +360,46 @@ mod tests {
             ready,
         });
         result
+    }
+
+    #[test]
+    fn an_explicit_exit_ends_only_its_acknowledged_launch_before_a_root_arrives() {
+        let mut directory = source();
+        let mut root = directory.windows[0].clone();
+        root.app_id = 18;
+        directory.windows.clear();
+        let mut state = Observation::default();
+        state.observe(&directory);
+        let mut first = wait_for_launch(&mut state, 4);
+        state.exited(17, Some(0));
+        state.launched(4, 18);
+        state.exited(17, Some(7));
+        assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
+        state.exited(18, Some(23));
+        assert_eq!(
+            first.try_recv().unwrap().unwrap_err(),
+            "应用在出现可映射窗口前已退出（退出码 23）。"
+        );
+        directory.windows.push(root.clone());
+        state.observe(&directory);
+        assert!(state.pending.is_none());
+
+        let mut second = wait_for_launch(&mut state, 5);
+        state.launched(5, 19);
+        state.exited(19, None);
+        assert_eq!(
+            second.try_recv().unwrap().unwrap_err(),
+            "应用在出现可映射窗口前已退出。"
+        );
+
+        let mut third = wait_for_launch(&mut state, 6);
+        state.launched(6, 20);
+        root.app_id = 20;
+        directory.windows.push(root);
+        state.observe(&directory);
+        state.exited(20, Some(0));
+        assert_eq!(third.try_recv(), Ok(Ok(20)));
+        assert!(!state.roots.contains_key(&20));
     }
 
     #[test]

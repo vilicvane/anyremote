@@ -43,6 +43,11 @@ pub(crate) enum Effect {
         connection_id: u64,
         app: AppInfo,
     },
+    AppExited {
+        connection_id: u64,
+        app_id: u64,
+        exit_code: Option<u32>,
+    },
     LauncherIcon {
         id: u64,
         connection_id: u64,
@@ -1298,7 +1303,16 @@ impl ClientCore {
             ServerEvent::AppLaunched { app, .. }
             | ServerEvent::AppCloseRequested { app, .. }
             | ServerEvent::AppChanged { app } => self.update_app(app)?,
-            ServerEvent::AppExited { app_id, .. } => self.apps.retain(|app| app.app_id != *app_id),
+            ServerEvent::AppExited { app_id, exit_code } => {
+                self.apps.retain(|app| app.app_id != *app_id);
+                if let Some(connection_id) = self.connection_id {
+                    self.effects.push(Effect::AppExited {
+                        connection_id,
+                        app_id: *app_id,
+                        exit_code: *exit_code,
+                    });
+                }
+            }
             ServerEvent::Attached {
                 request_id,
                 attachment,

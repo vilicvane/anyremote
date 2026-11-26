@@ -36,6 +36,27 @@ fn launched(request_id: RequestId, launcher: Option<&str>) -> ServerEvent {
 }
 
 #[test]
+fn app_exit_retains_the_host_instance_connection_and_exit_status() {
+    let mut core = tests::active();
+    core.server(
+        ServerEvent::AppExited {
+            app_id: 17,
+            exit_code: Some(23),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(core.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::AppExited {
+            connection_id: 1,
+            app_id: 17,
+            exit_code: Some(23)
+        }
+    )));
+}
+
+#[test]
 fn a_search_only_authorizes_the_latest_matching_reply_on_its_grant() {
     let mut core = tests::active();
     let now = Instant::now();

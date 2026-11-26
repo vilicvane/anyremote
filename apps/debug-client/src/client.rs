@@ -583,6 +583,19 @@ impl Client {
                         });
                     }
                 }
+                Effect::AppExited {
+                    connection_id,
+                    app_id,
+                    exit_code,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::AppExited {
+                            connection_id,
+                            app_id,
+                            exit_code,
+                        });
+                    }
+                }
                 Effect::ApplicationSearchResults {
                     id,
                     connection_id,
