@@ -111,18 +111,20 @@ impl ProfileStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("无法读取连接配置：{error}")),
         };
-        let saved: SavedProfiles = serde_json::from_reader(BufReader::new(file))
+        let mut saved: SavedProfiles = serde_json::from_reader(BufReader::new(file))
             .map_err(|_| "连接配置格式无效，请检查 profiles.json。")?;
         let mut ids = HashSet::new();
-        for profile in &saved.profiles {
-            if Uuid::try_parse(&profile.id).is_err()
-                || !ids.insert(&profile.id)
+        for profile in &mut saved.profiles {
+            let id = Uuid::try_parse(&profile.id)
+                .map_err(|_| "连接配置包含无效的标识，请检查 profiles.json。")?;
+            if !ids.insert(id)
                 || !valid_name(&profile.name)
                 || profile.address.port() == 0
                 || validate_identity_path(&profile.identity_path).is_err()
             {
                 return Err("连接配置包含无效的数据，请检查 profiles.json。".into());
             }
+            profile.id = id.to_string();
         }
         Ok(saved.profiles)
     }

@@ -157,6 +157,40 @@ fn bad_config_is_reported_and_preserved() {
     assert_eq!(fs::read(path).unwrap(), wrong_data);
 }
 
+#[test]
+fn persisted_uuid_spelling_cannot_invalidate_the_launcher_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let identity = temp.path().join("client.json");
+    fs::write(&identity, "{}").unwrap();
+    let store = ProfileStore::new(temp.path().into());
+    let mut profile = store
+        .save(None, draft(&identity, "127.0.0.1:123"), |_| Ok(()))
+        .unwrap();
+    let original_id = profile.id.clone();
+    profile.id = format!("{{{}}}", original_id.to_uppercase());
+    let config = temp.path().join("profiles.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&SavedProfiles {
+            profiles: vec![profile.clone()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.list().unwrap()[0].id, original_id);
+    let mut duplicate = profile.clone();
+    duplicate.id = original_id;
+    fs::write(
+        config,
+        serde_json::to_vec(&SavedProfiles {
+            profiles: vec![profile, duplicate],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(store.list().is_err());
+}
+
 #[cfg(windows)]
 #[test]
 fn failed_replace_keeps_previous_file_and_cleans_up_temporary_file() {
