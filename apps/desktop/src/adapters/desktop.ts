@@ -4,12 +4,14 @@ import { z } from 'zod';
 import type {
   ClientGateway,
   ClipboardExchange,
+  RemoteProfiles,
   WindowAssets,
 } from '../domain/gateway';
 import {
   snapshotSchema,
   assetKindSchema,
   artworkSchema,
+  remoteProfileSchema,
   type DirectorySnapshot,
   type MediaAction,
   type Progress,
@@ -17,6 +19,18 @@ import {
 
 export class DesktopGateway implements ClientGateway {
   readonly environment = 'desktop' as const;
+  readonly remotes: RemoteProfiles = {
+    list: async () =>
+      z.array(remoteProfileSchema).parse(await invoke('list_remote_profiles')),
+    save: async ({ id, ...draft }) =>
+      remoteProfileSchema.parse(
+        await invoke('save_remote_profile', { id, draft }),
+      ),
+    remove: (id) => invoke('remove_remote_profile', { id }),
+    connect: (id) => invoke('connect_remote_profile', { id }),
+    disconnect: (id) => invoke('disconnect_remote_profile', { id }),
+    pickIdentity: () => invoke('pick_remote_identity'),
+  };
   async setMicrophone(token: string, enabled: boolean): Promise<void> {
     await invoke('set_remote_microphone', { token, enabled });
   }
@@ -42,10 +56,6 @@ export class DesktopGateway implements ClientGateway {
 
   async runRemoteCommand(token: string): Promise<void> {
     await invoke('run_remote_command', { token });
-  }
-
-  async reconnectRemote() {
-    await invoke('reconnect_remote');
   }
 
   async snapshot() {

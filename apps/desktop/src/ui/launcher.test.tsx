@@ -10,7 +10,14 @@ import {
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BrowserGateway } from '../adapters/browser';
-import type { Artwork, AssetKind, DirectorySnapshot } from '../domain/model';
+import type {
+  Artwork,
+  AssetKind,
+  Backend,
+  DirectorySnapshot,
+  RemoteProfileDraft,
+  RemoteProfile,
+} from '../domain/model';
 import type { ClipboardExchange } from '../domain/gateway';
 import type { RunAction } from './window-card';
 import { Launcher } from './launcher';
@@ -21,7 +28,23 @@ async function setup(
   setMicrophone?: (token: string, enabled: boolean) => Promise<void>,
 ) {
   const gateway = Object.assign(new BrowserGateway(), {
-    reconnectRemote: vi.fn(async () => {}),
+    remotes: {
+      list: vi.fn(async (): Promise<RemoteProfile[]> => []),
+      save: vi.fn(async (draft: RemoteProfileDraft) => ({
+        ...draft,
+        id: draft.id ?? 'new-remote',
+      })),
+      connect: vi
+        .fn<(id: string) => Promise<void>>()
+        .mockResolvedValue(undefined),
+      disconnect: vi
+        .fn<(id: string) => Promise<void>>()
+        .mockResolvedValue(undefined),
+      remove: vi
+        .fn<(id: string) => Promise<void>>()
+        .mockResolvedValue(undefined),
+      pickIdentity: vi.fn(async (): Promise<string | null> => null),
+    },
     runRemoteCommand: vi
       .fn<(token: string) => Promise<void>>()
       .mockResolvedValue(undefined),
@@ -87,12 +110,9 @@ function preview() {
 }
 
 const remoteDirectory: DirectorySnapshot = {
-  commands: { launchers: [], closeApps: {}, returnControl: null },
   revision: 1,
   mode: 'remote',
   displays: [],
-  exchange: null,
-  microphone: null,
   backends: [
     {
       id: 'remote-1',
@@ -101,6 +121,9 @@ const remoteDirectory: DirectorySnapshot = {
       description: '',
       status: 'online',
       latencyMs: null,
+      commands: { launchers: [], closeApps: {}, returnControl: null },
+      exchange: null,
+      microphone: null,
     },
   ],
   applications: [
@@ -127,7 +150,222 @@ const remoteDirectory: DirectorySnapshot = {
   mediaSessions: [],
 };
 
+function backend(change: Partial<Backend>) {
+  return [{ ...remoteDirectory.backends[0]!, ...change }];
+}
+
 describe('Windows Remote launcher', () => {
+  it('discards a late native file selection after a fresh launcher activation', async () => {
+    const { replace, gateway, user, activate } = await setup();
+    replace({
+      ...remoteDirectory,
+      backends: [],
+      applications: [],
+      windows: [],
+      mappings: [],
+    });
+    await user.keyboard('{Enter}');
+    let finish!: (path: string) => void;
+    gateway.remotes.pickIdentity.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await user.click(screen.getByRole('button', { name: '选择身份文件' }));
+    activate();
+    expect(query()).toHaveFocus();
+    await act(async () => finish('C:/test/late.json'));
+    expect(query()).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('button', { name: '选择身份文件' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('late.json')).toBeNull();
+    expect(gateway.remotes.connect).not.toHaveBeenCalled();
+  });
+  it('opens the first connection from search, preserves the form during composition, and returns focus on Escape', async () => {
+    const { replace, user, dismiss, gateway } = await setup();
+    replace({
+      ...remoteDirectory,
+      backends: [],
+      applications: [],
+      windows: [],
+      mappings: [],
+    });
+    expect(query()).toHaveFocus();
+    expect(
+      screen.getByRole('button', { name: '添加远端' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('option')).toBeNull();
+    await user.keyboard('{Enter}');
+    const name = screen.getByRole('textbox', { name: '名称' });
+    expect(name).toHaveFocus();
+    fireEvent.keyDown(name, { key: 'Escape', isComposing: true });
+    expect(name).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(query()).toHaveFocus();
+    expect(gateway.remotes.save).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+  it('saves the selected credential path and connects the returned profile once', async () => {
+    const { replace, gateway, user } = await setup();
+    replace({
+      ...remoteDirectory,
+      backends: [],
+      applications: [],
+      windows: [],
+      mappings: [],
+    });
+    await user.click(screen.getByRole('button', { name: '添加远端' }));
+    await user.type(screen.getByLabelText('名称'), '工作站');
+    await user.type(screen.getByLabelText('连接地址'), '192.0.2.4:47990');
+    const identity = screen.getByRole('button', { name: '选择身份文件' });
+    await user.click(screen.getByRole('button', { name: '保存并连接' }));
+    expect(identity).toHaveFocus();
+    expect(gateway.remotes.save).not.toHaveBeenCalled();
+    gateway.remotes.pickIdentity
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('C:/test/workstation.json');
+    await user.click(identity);
+    expect(identity).toHaveFocus();
+    await user.click(identity);
+    expect(identity).toHaveTextContent('workstation.json');
+    expect(screen.getByLabelText('启动时自动连接')).toBeChecked();
+    await user.click(screen.getByRole('button', { name: '保存并连接' }));
+    expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
+      name: '工作站',
+      address: '192.0.2.4:47990',
+      identityPath: 'C:/test/workstation.json',
+      autoConnect: true,
+    });
+    expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith(
+      'new-remote',
+    );
+    expect(query()).toHaveFocus();
+  });
+  it('keeps an existing target connected on edits and warns before removing live mappings', async () => {
+    const { replace, gateway, user } = await setup();
+    const profile = {
+      id: 'remote-1',
+      name: '工作站',
+      address: '192.0.2.4:47990',
+      identityPath: 'C:/test/workstation.json',
+      autoConnect: true,
+    };
+    gateway.remotes.list.mockResolvedValue([profile]);
+    replace(remoteDirectory);
+    await user.click(screen.getByRole('button', { name: '管理远端' }));
+    await user.click(
+      await screen.findByRole('button', { name: '编辑 工作站' }),
+    );
+    expect(screen.getByLabelText('连接地址')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '更换身份文件' })).toBeDisabled();
+    await user.click(screen.getByLabelText('启动时自动连接'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
+      ...profile,
+      autoConnect: false,
+    });
+    expect(gateway.remotes.connect).not.toHaveBeenCalled();
+    expect(gateway.remotes.disconnect).not.toHaveBeenCalled();
+    const edit = await screen.findByRole('button', { name: '编辑 工作站' });
+    expect(edit).toHaveFocus();
+    await user.click(edit);
+    await user.type(screen.getByLabelText('名称'), '草稿');
+    await user.click(screen.getByRole('button', { name: '删除远端' }));
+    expect(screen.getByText(/连接和窗口映射将关闭/)).toBeInTheDocument();
+    await user.keyboard('{Enter}');
+    expect(gateway.remotes.remove).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('名称')).toHaveValue('工作站草稿');
+    await user.click(screen.getByRole('button', { name: '删除远端' }));
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
+    expect(gateway.remotes.remove).toHaveBeenCalledExactlyOnceWith('remote-1');
+  });
+  it('opens management from an entirely offline directory and can reconnect an unsaved launch target', async () => {
+    const { replace, user, gateway } = await setup();
+    const [one] = backend({ status: 'offline', name: '工作站' });
+    replace({
+      ...remoteDirectory,
+      windows: [],
+      applications: [],
+      mappings: [],
+      backends: [one!, { ...one!, id: 'session-only', name: '临时远端' }],
+    });
+    expect(screen.getByText('所有远端均未连接')).toBeInTheDocument();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('button', { name: '编辑 临时远端' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '连接 临时远端' }));
+    expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith(
+      'session-only',
+    );
+    await user.keyboard('{Escape}');
+    expect(query()).toHaveFocus();
+  });
+  it('uses the selected source for duplicate titles even when the other host is offline or has a display', async () => {
+    const { replace, user, gateway } = await setup();
+    const first = remoteDirectory.backends[0]!;
+    const second = {
+      ...first,
+      id: 'other',
+      name: '书房',
+      commands: {
+        launchers: [
+          { token: 'r2-launch-11-21-Code.Stable_2', label: '记事本' },
+        ],
+        closeApps: {},
+        returnControl: 'return-b',
+      },
+    };
+    const base = {
+      ...remoteDirectory,
+      backends: [
+        {
+          ...first,
+          name: '工作站',
+          commands: {
+            ...first.commands,
+            launchers: [{ token: 'start-a', label: '记事本' }],
+          },
+        },
+        second,
+      ],
+      displays: [
+        {
+          id: 'd-a',
+          backendId: first.id,
+          name: '主屏幕',
+          width: 1920,
+          height: 1080,
+          primary: true,
+          mapped: false,
+        },
+      ],
+    };
+    replace(base);
+    expect(
+      screen.getByRole('option', { name: /记事本，启动远端应用 · 工作站/ }),
+    ).toBeInTheDocument();
+    const b = screen.getByRole('option', {
+      name: /记事本，启动远端应用 · 书房/,
+    });
+    await user.click(b);
+    expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
+      'r2-launch-11-21-Code.Stable_2',
+    );
+    fireEvent.contextMenu(b);
+    await user.click(
+      screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
+    );
+    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('return-b');
+    replace({ ...base, backends: [{ ...first, status: 'offline' }, second] });
+    await user.type(query(), '书房');
+    await user.keyboard('{Enter}');
+    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith(
+      'r2-launch-11-21-Code.Stable_2',
+    );
+    expect(gateway.remotes.connect).not.toHaveBeenCalled();
+  });
   it('keeps confirmed row artwork when another remote window opens or closes', async () => {
     // Deliver the same initial visibility notification a WebView sends for
     // each newly observed row. Previously all rows were observed again.
@@ -198,7 +436,7 @@ describe('Windows Remote launcher', () => {
     };
     replace({
       ...remoteDirectory,
-      commands,
+      backends: backend({ commands }),
       displays: [
         {
           id: 'd-1-3-1',
@@ -228,11 +466,13 @@ describe('Windows Remote launcher', () => {
     const { user, replace, gateway } = await setup();
     replace({
       ...remoteDirectory,
-      commands: {
-        launchers: [],
-        closeApps: { 'app-1-2': 'close-app' },
-        returnControl: 'return-session',
-      },
+      backends: backend({
+        commands: {
+          launchers: [],
+          closeApps: { 'app-1-2': 'close-app' },
+          returnControl: 'return-session',
+        },
+      }),
     });
     const detach = vi
       .spyOn(gateway, 'closeWindow')
@@ -260,18 +500,25 @@ describe('Windows Remote launcher', () => {
       ...remoteDirectory,
       windows: [],
       mappings: [],
-      commands: {
-        launchers: [{ token: 'launch-editor', label: '远端编辑器' }],
-        closeApps: {},
-        returnControl: 'previous-session',
-      },
+      backends: backend({
+        commands: {
+          launchers: [{ token: 'launch-editor', label: '远端编辑器' }],
+          closeApps: {},
+          returnControl: 'previous-session',
+        },
+      }),
     };
     replace(directory);
     await user.keyboard('{Control>}k{/Control}');
     replace({
       ...directory,
       revision: 2,
-      commands: { ...directory.commands, returnControl: 'current-session' },
+      backends: backend({
+        commands: {
+          ...directory.backends[0]!.commands,
+          returnControl: 'current-session',
+        },
+      }),
     });
     expect(
       screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
@@ -287,7 +534,12 @@ describe('Windows Remote launcher', () => {
     const empty = { ...remoteDirectory, windows: [], mappings: [] };
     replace({
       ...empty,
-      commands: { ...empty.commands, returnControl: 'return-empty' },
+      backends: backend({
+        commands: {
+          ...empty.backends[0]!.commands,
+          returnControl: 'return-empty',
+        },
+      }),
     });
     const button = { name: '将会话控制权交还远端电脑' };
     await user.click(screen.getByRole('button', button));
@@ -299,7 +551,12 @@ describe('Windows Remote launcher', () => {
     replace({
       ...remoteDirectory,
       revision: 3,
-      commands: { ...empty.commands, returnControl: 'return-full' },
+      backends: backend({
+        commands: {
+          ...empty.backends[0]!.commands,
+          returnControl: 'return-full',
+        },
+      }),
     });
     await user.type(query(), 'not-in-directory');
     expect(screen.queryByRole('button', button)).toBeNull();
@@ -322,7 +579,7 @@ describe('Windows Remote launcher', () => {
       token: 'm-1-3-9',
       enabled: false,
     };
-    replace({ ...remoteDirectory, microphone });
+    replace({ ...remoteDirectory, backends: backend({ microphone }) });
     const enable = screen.getByRole('button', { name: '开启本机麦克风' });
     expect(setMic).not.toHaveBeenCalled();
     await user.click(enable);
@@ -333,14 +590,14 @@ describe('Windows Remote launcher', () => {
     await act(async () => finish());
     replace({
       ...remoteDirectory,
-      microphone: { ...microphone, enabled: true },
+      backends: backend({ microphone: { ...microphone, enabled: true } }),
     });
     await user.click(screen.getByRole('button', { name: '关闭本机麦克风' }));
     expect(setMic).toHaveBeenLastCalledWith('m-1-3-9', false);
     await act(async () => finish());
     replace({
       ...remoteDirectory,
-      microphone: { ...microphone, targetId: 'other' },
+      backends: backend({ microphone: { ...microphone, targetId: 'other' } }),
     });
     expect(screen.queryByRole('button', { name: '开启本机麦克风' })).toBeNull();
   });
@@ -361,7 +618,12 @@ describe('Windows Remote launcher', () => {
     expect(screen.queryByRole('button', { name: '取回远端剪贴板' })).toBeNull();
     replace({
       ...remoteDirectory,
-      exchange: { targetId: remoteDirectory.windows[0]!.id, token: 'x-1-3-8' },
+      backends: backend({
+        exchange: {
+          targetId: remoteDirectory.windows[0]!.id,
+          token: 'x-1-3-8',
+        },
+      }),
     });
     await user.click(screen.getByRole('button', { name: '取回远端剪贴板' }));
     const operation = start.mock.calls[0]![1];
@@ -452,7 +714,7 @@ describe('Windows Remote launcher', () => {
     expect(screen.getByRole('button', { name: /重新连接/ })).toBeEnabled();
     expect(query()).toHaveFocus();
     await user.keyboard('{Enter}');
-    expect(gateway.reconnectRemote).toHaveBeenCalledOnce();
+    expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('remote-1');
     expect(dismiss).not.toHaveBeenCalled();
   });
 });

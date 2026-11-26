@@ -4,7 +4,18 @@ import type {
   DirectorySnapshot,
   MediaAction,
   Progress,
+  RemoteProfile,
+  RemoteProfileDraft,
 } from './model';
+
+export interface RemoteProfiles {
+  list(): Promise<RemoteProfile[]>;
+  save(draft: RemoteProfileDraft): Promise<RemoteProfile>;
+  remove(id: string): Promise<void>;
+  connect(id: string): Promise<void>;
+  disconnect(id: string): Promise<void>;
+  pickIdentity(): Promise<string | null>;
+}
 
 export interface WindowAssets {
   read(windowId: string, kind: AssetKind): Promise<Artwork>;
@@ -28,9 +39,9 @@ export interface ClientGateway {
   runRemoteCommand?(token: string): Promise<void>;
   readonly environment: 'desktop' | 'browser';
   readonly windowAssets?: WindowAssets;
+  readonly remotes?: RemoteProfiles;
   readonly clipboard?: ClipboardExchange;
   setMicrophone?(token: string, enabled: boolean): Promise<void>;
-  reconnectRemote?(): Promise<void>;
   snapshot(): Promise<DirectorySnapshot>;
   subscribe(
     listener: (snapshot: DirectorySnapshot) => void,

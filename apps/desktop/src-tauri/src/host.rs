@@ -2,10 +2,18 @@ use crate::model::{Directory, Mapping, MediaAction, Progress};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+#[cfg(windows)]
+mod remotes;
+#[cfg(windows)]
+use {
+    crate::remote::{RemoteConfig, RemoteSession},
+    remotes::Remotes,
+};
+
 pub struct Host {
     directory: Mutex<Directory>,
     #[cfg(windows)]
-    remote: std::sync::OnceLock<crate::remote::RemoteSession>,
+    remotes: Mutex<Remotes>,
     #[cfg(windows)]
     preview_refresh_pending: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
@@ -20,7 +28,7 @@ impl Host {
         Self {
             directory: Mutex::new(directory),
             #[cfg(windows)]
-            remote: Default::default(),
+            remotes: Default::default(),
             #[cfg(windows)]
             preview_refresh_pending: Default::default(),
             #[cfg(windows)]
@@ -30,36 +38,102 @@ impl Host {
     }
 
     #[cfg(windows)]
-    pub fn connect(
+    pub(crate) fn check_remote_update(&self, config: &RemoteConfig) -> Result<(), String> {
+        self.remotes.lock().unwrap().check(config)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn install_remote(
         &self,
         app: &AppHandle,
-        config: crate::remote::RemoteConfig,
+        config: RemoteConfig,
+        start: bool,
     ) -> Result<(), String> {
+        let id = config.backend_id.clone();
+        let mut remotes = self.remotes.lock().unwrap();
+        if !remotes.install(config)? {
+            return Ok(());
+        }
+        let result = if start {
+            self.start_remote(app, &mut remotes, &id)
+        } else {
+            Ok(())
+        };
+        if let Err(reason) = &result {
+            let entry = remotes.entry_mut(&id)?;
+            entry.directory = entry.config.directory("offline", reason);
+        }
+        self.publish_remote(app, remotes)?;
+        result
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn connect_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let mut remotes = self.remotes.lock().unwrap();
+        self.start_remote(app, &mut remotes, id)?;
+        self.publish_remote(app, remotes)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn disconnect_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let mut remotes = self.remotes.lock().unwrap();
+        remotes.disconnect(id, false)?;
+        self.publish_remote(app, remotes)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn remove_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let mut remotes = self.remotes.lock().unwrap();
+        remotes.disconnect(id, true)?;
+        self.publish_remote(app, remotes)
+    }
+
+    #[cfg(windows)]
+    fn start_remote(&self, app: &AppHandle, remotes: &mut Remotes, id: &str) -> Result<(), String> {
+        let Some(config) = remotes.check_start(id)? else {
+            return Ok(());
+        };
+        let attempt = remotes.allocate()?;
         let handle = app.clone();
         let assets_handle = app.clone();
-        let session = crate::remote::RemoteSession::new(
+        let backend = id.to_owned();
+        let session = RemoteSession::new(
             config,
+            attempt,
             move |directory| {
                 let host = handle.state::<Host>();
-                if let Err(error) = host.publish_remote(&handle, directory) {
+                let mut registry = host.remotes.lock().unwrap();
+                if registry.observe(&backend, attempt, directory)
+                    && let Err(error) = host.publish_remote(&handle, registry)
+                {
                     diagnostic!("Cannot publish remote directory: {error}");
                 }
             },
             move |window_id, kind| {
+                let host = assets_handle.state::<Host>();
+                if host.route(&window_id).is_err() {
+                    return;
+                }
                 let _ = assets_handle.emit_to("main", "window-asset-changed", (&window_id, kind));
                 crate::shell::invalidate_remote_preview(&assets_handle, window_id.clone(), kind);
                 Self::refresh_mapped_asset(&assets_handle, window_id, kind);
             },
         );
-        self.remote
-            .set(session.clone())
-            .map_err(|_| "客户端已连接。".to_string())?;
-        session.start();
-        Ok(())
+        remotes.begin(id, session)
     }
 
     #[cfg(windows)]
-    fn publish_remote(&self, app: &AppHandle, mut directory: Directory) -> Result<(), String> {
+    fn route<'a>(&self, token: &'a str) -> Result<(RemoteSession, &'a str), String> {
+        self.remotes.lock().unwrap().route(token)
+    }
+
+    #[cfg(windows)]
+    fn publish_remote(
+        &self,
+        app: &AppHandle,
+        registry: std::sync::MutexGuard<'_, Remotes>,
+    ) -> Result<(), String> {
+        let mut directory = registry.aggregate();
         let new_mappings = {
             let mut current = self.directory.lock().map_err(|_| "工作区状态不可用。")?;
             // Remote geometry/focus can change continuously during a drag.
@@ -80,6 +154,9 @@ impl Host {
                 .map_err(|e| e.to_string())?;
             added
         };
+        // Shell/COM may reenter on the main thread. Only directory publication
+        // needs to be ordered across concurrent observers.
+        drop(registry);
         for window in new_mappings {
             for kind in [
                 anyremote_session::WindowAssetKind::Icon,
@@ -172,18 +249,18 @@ impl Host {
             let directory = self.directory.lock().map_err(|_| "工作区状态不可用。")?;
             directory.validate_open(window_id)?;
         }
-        self.remote
-            .get()
-            .ok_or("Windows Remote 未连接。")?
-            .read_asset(window_id, kind)
-            .await
+        let (remote, local) = self.route(window_id)?;
+        remote.read_asset(local, kind).await
     }
 
     #[cfg(windows)]
     pub fn shutdown(&self) {
-        if let Some(remote) = self.remote.get() {
-            remote.shutdown();
-        }
+        let pending = self.remotes.lock().unwrap().close();
+        tauri::async_runtime::block_on(async {
+            for stopped in pending {
+                let _ = stopped.await;
+            }
+        });
     }
 
     pub(crate) fn snapshot(&self) -> Result<Directory, String> {
@@ -217,7 +294,7 @@ impl Host {
     }
 }
 
-fn authorize(view: &WebviewWindow, window_id: Option<&str>) -> Result<(), String> {
+pub(crate) fn authorize(view: &WebviewWindow, window_id: Option<&str>) -> Result<(), String> {
     let label = view.label();
     if label == "main" || window_id.is_some_and(|id| label == format!("mapped-{id}")) {
         Ok(())
@@ -240,11 +317,8 @@ pub async fn set_remote_microphone(
     enabled: bool,
 ) -> Result<(), String> {
     authorize(&view, None)?;
-    host.remote
-        .get()
-        .ok_or("Windows Remote 未连接。")?
-        .set_microphone(token, enabled)
-        .await
+    let (remote, local) = host.route(&token)?;
+    remote.set_microphone(local.into(), enabled).await
 }
 
 #[tauri::command]
@@ -257,11 +331,8 @@ pub async fn exchange_clipboard(
     action: crate::remote::exchange::ExchangeAction,
 ) -> Result<bool, String> {
     authorize(&view, None)?;
-    host.remote
-        .get()
-        .ok_or("Windows Remote 未连接。")?
-        .exchange(view, token, operation, action)
-        .await
+    let (remote, local) = host.route(&token)?;
+    remote.exchange(view, local.into(), operation, action).await
 }
 
 #[tauri::command]
@@ -273,10 +344,8 @@ pub fn cancel_exchange(
     operation: String,
 ) -> Result<(), String> {
     authorize(&view, None)?;
-    host.remote
-        .get()
-        .ok_or("Windows Remote 未连接。")?
-        .cancel_exchange(&token, &operation)
+    let (remote, local) = host.route(&token)?;
+    remote.cancel_exchange(local, &operation)
 }
 
 #[tauri::command]
@@ -300,16 +369,18 @@ pub async fn run_remote_command(
 ) -> Result<(), String> {
     authorize(&view, None)?;
     let snapshot = host.snapshot()?;
-    let commands = &snapshot.commands;
-    if !commands.launchers.iter().any(|l| l.token == token)
-        && !commands.close_apps.values().any(|t| t == &token)
-        && commands.return_control.as_ref() != Some(&token)
-    {
+    if !snapshot.backends.iter().any(|b| {
+        let commands = &b.commands;
+        commands.launchers.iter().any(|l| l.token == token)
+            || commands.close_apps.values().any(|t| t == &token)
+            || commands.return_control.as_ref() == Some(&token)
+    }) {
         return Err("此操作已不再可用。".into());
     }
     #[cfg(windows)]
-    if let Some(remote) = host.remote.get() {
-        return remote.run_command(&token).await;
+    if snapshot.mode == "remote" {
+        let (remote, local) = host.route(&token)?;
+        return remote.run_command(local).await;
     }
     Err("当前连接不提供此操作。".into())
 }
@@ -322,7 +393,6 @@ pub async fn select_remote_display(
     open: bool,
 ) -> Result<(), String> {
     authorize(&view, None)?;
-    let _operation = host.operations.lock().await;
     let snapshot = host.snapshot()?;
     if !snapshot
         .displays
@@ -332,8 +402,9 @@ pub async fn select_remote_display(
         return Err("远端显示器已不可用。".into());
     }
     #[cfg(windows)]
-    if let Some(remote) = host.remote.get() {
-        return remote.select_display(&display_id, open).await;
+    if snapshot.mode == "remote" {
+        let (remote, local) = host.route(&display_id)?;
+        return remote.select_display(local, open).await;
     }
     let _ = open;
     Err("当前连接不提供桌面。".into())
@@ -347,8 +418,7 @@ pub async fn open_mapped_window(
     window_id: String,
 ) -> Result<(), String> {
     authorize(&view, Some(&window_id))?;
-    let _operation = host.operations.lock().await;
-    open_window(app, &host, window_id).await
+    open_window(app, &host, window_id, None).await
 }
 
 #[cfg(windows)]
@@ -358,27 +428,29 @@ pub(crate) async fn open_taskbar_window(
     alive: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
     let host = app.state::<Host>();
-    let _operation = host.operations.lock().await;
-    // A click can queue behind another native operation. Closing the launcher
-    // cancels queued clicks before they begin creating or focusing a mapping.
-    if !alive.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(());
-    }
-    open_window(app.clone(), &host, window_id).await
+    open_window(app.clone(), &host, window_id, Some(alive)).await
 }
 
-/// Callers hold the operation lock; both entry points validate the same targets.
-async fn open_window(app: AppHandle, host: &Host, window_id: String) -> Result<(), String> {
+async fn open_window(
+    app: AppHandle,
+    host: &Host,
+    window_id: String,
+    alive: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let cancelled = || alive.is_some_and(|alive| !alive.load(std::sync::atomic::Ordering::Acquire));
+    if cancelled() {
+        return Ok(());
+    }
     let snapshot = host.snapshot()?;
     let remote = snapshot.validate_open(&window_id)?;
     #[cfg(windows)]
     if snapshot.mode == "remote" {
-        return host
-            .remote
-            .get()
-            .ok_or("连接正在启动。")?
-            .open(&window_id)
-            .await;
+        let (session, local) = host.route(&window_id)?;
+        return session.open(local).await;
+    }
+    let _operation = host.operations.lock().await;
+    if cancelled() {
+        return Ok(());
     }
     let application = snapshot
         .applications
@@ -456,11 +528,12 @@ pub async fn close_mapped_window(
     window_id: String,
 ) -> Result<(), String> {
     authorize(&view, Some(&window_id))?;
-    let _operation = host.operations.lock().await;
     #[cfg(windows)]
-    if let Some(remote) = host.remote.get() {
-        return remote.close(&window_id).await;
+    if host.snapshot()?.mode == "remote" {
+        let (remote, local) = host.route(&window_id)?;
+        return remote.close(local).await;
     }
+    let _operation = host.operations.lock().await;
     if let Some(window) = app.get_webview_window(&format!("mapped-{window_id}")) {
         window.destroy().map_err(|error| error.to_string())?;
     }
@@ -529,20 +602,6 @@ pub async fn set_window_progress(
 pub async fn show_library(app: AppHandle, host: tauri::State<'_, Host>) -> Result<(), String> {
     let _operation = host.operations.lock().await;
     crate::launcher::show(&app)
-}
-
-#[tauri::command]
-pub async fn reconnect_remote(
-    view: WebviewWindow,
-    host: tauri::State<'_, Host>,
-) -> Result<(), String> {
-    authorize(&view, None)?;
-    #[cfg(windows)]
-    if let Some(remote) = host.remote.get() {
-        let _operation = host.operations.lock().await;
-        return remote.reconnect().await;
-    }
-    Err("未配置 Windows Remote 连接。".into())
 }
 
 #[tauri::command]

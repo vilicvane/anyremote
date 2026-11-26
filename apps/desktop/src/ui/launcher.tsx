@@ -32,6 +32,7 @@ import {
 import { AppIcon } from './primitives';
 import type { RunAction } from './window-card';
 import { WindowThumbnail } from './window-thumbnail';
+import { RemoteProfiles } from './remote-profiles';
 import { useWindowAssets } from './use-window-assets';
 import type { VisibleWindowAssets } from '../state/window-assets';
 import './launcher.css';
@@ -61,6 +62,7 @@ function matches(value: string, query: string) {
 
 interface LauncherItem {
   id: string;
+  backendId: string;
   title: string;
   subtitle: string;
   mapped: boolean;
@@ -82,37 +84,68 @@ function launcherItems(snapshot: DirectorySnapshot): LauncherItem[] {
   );
   // APP-only sessions still need a way to hand control back. Use the
   // existing actions panel, including when only a launcher is available.
-  const returnControl = snapshot.commands.returnControl ?? undefined;
-  const appSessionReturn = displays.length ? undefined : returnControl;
-  return [
+  const appSessionReturn = (backendId: string) =>
+    displays.some((display) => display.backendId === backendId)
+      ? undefined
+      : (snapshot.backends.find((backend) => backend.id === backendId)?.commands
+          .returnControl ?? undefined);
+  const items = [
     ...windows.map((entry) => {
-      const token = snapshot.commands.closeApps[entry.application.id];
+      const token = entry.backend.commands.closeApps[entry.application.id];
       return {
         id: entry.window.id,
+        backendId: entry.backend.id,
         title: entry.window.title,
         subtitle: entry.application.name,
         mapped: entry.mapped,
         window: entry,
         closeApp: token,
-        returnControl: appSessionReturn,
+        returnControl: appSessionReturn(entry.backend.id),
       };
     }),
     ...displays.map((display) => ({
       id: display.id,
+      backendId: display.backendId,
       title: displays.length > 1 ? `远端桌面 · ${display.name}` : '远端桌面',
       subtitle: `${display.primary ? '主显示器' : '显示器'} · ${display.width} × ${display.height}`,
       mapped: display.mapped,
-      returnControl,
+      returnControl:
+        snapshot.backends.find((backend) => backend.id === display.backendId)
+          ?.commands.returnControl ?? undefined,
     })),
-    ...snapshot.commands.launchers.map(({ token, label }) => ({
-      id: token,
-      title: label,
-      subtitle: '启动远端应用',
-      mapped: false,
-      launch: true,
-      returnControl: appSessionReturn,
-    })),
+    ...snapshot.backends.flatMap((backend) =>
+      backend.status === 'online'
+        ? backend.commands.launchers.map(({ token, label }) => ({
+            id: token,
+            backendId: backend.id,
+            title: label,
+            subtitle: '启动远端应用',
+            mapped: false,
+            launch: true,
+            returnControl: appSessionReturn(backend.id),
+          }))
+        : [],
+    ),
   ];
+  if (snapshot.mode !== 'remote' || snapshot.backends.length < 2) return items;
+  // Expose the origin only where titles collide across different hosts.
+  const origins = new Map<string, Set<string>>();
+  for (const entry of items) {
+    const hosts = origins.get(entry.title) ?? new Set<string>();
+    hosts.add(entry.backendId);
+    origins.set(entry.title, hosts);
+  }
+  for (const entry of items) {
+    if (origins.get(entry.title)!.size < 2) continue;
+    const backend = snapshot.backends.find((b) => b.id === entry.backendId)!;
+    const name = snapshot.backends.some(
+      (b) => b.id !== backend.id && b.name === backend.name,
+    )
+      ? backend.hostname
+      : backend.name;
+    entry.subtitle += ' · ' + name;
+  }
+  return items;
 }
 
 function ItemIcon({
@@ -160,7 +193,7 @@ function windowActions(
   entry: LauncherItem,
   exchange: boolean,
   transferring: boolean,
-  microphone: DirectorySnapshot['microphone'],
+  microphone: DirectorySnapshot['backends'][number]['microphone'],
 ): LauncherAction[] {
   const actions: LauncherAction[] = [];
   if (entry.mapped)
@@ -248,29 +281,40 @@ export function Launcher({
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [targetId, setTargetId] = useState<string | null>(null);
-  const [transfer, setTransfer] = useState<{
-    token: string;
-    operation: string;
-  } | null>(null);
+  const [remotePage, setRemotePage] = useState<'add' | 'manage' | null>(null);
+  const [transfers, setTransfers] = useState(new Map<string, string>());
   const [notice, setNotice] = useState<{ token: string; text: string } | null>(
     null,
   );
-  const remote = snapshot.mode === 'remote' ? snapshot.backends[0] : undefined;
+  const real = snapshot.mode === 'remote';
+  const profiles = real ? gateway.remotes : undefined;
+  const remote =
+    real && snapshot.backends.length === 1 ? snapshot.backends[0] : undefined;
+  const hasOnline =
+    real && snapshot.backends.some((b) => b.status === 'online');
+  const chooseOffline =
+    !!profiles &&
+    !query &&
+    snapshot.backends.length > 1 &&
+    snapshot.backends.every((b) => b.status === 'offline');
   const reconnect =
-    remote?.status === 'offline'
-      ? gateway.reconnectRemote?.bind(gateway)
+    remote?.status === 'offline' && profiles
+      ? () => profiles.connect(remote.id)
       : undefined;
   const connectionMessage =
     remote && remote.status !== 'online' ? remote.description : undefined;
   const entries = launcherItems(snapshot);
   const visible = entries.filter((entry) =>
-    matches(`${entry.title} ${entry.subtitle}`, query),
+    matches(
+      `${entry.title} ${entry.subtitle} ${real ? (snapshot.backends.find((b) => b.id === entry.backendId)?.name ?? '') : ''}`,
+      query,
+    ),
   );
   const target = entries.find((entry) => entry.id === targetId);
   const selected =
     target ?? visible.find((entry) => entry.id === selectedId) ?? visible[0];
   const assets = useWindowAssets(
-    remote?.status === 'online' ? gateway.windowAssets : undefined,
+    hasOnline && !remotePage ? gateway.windowAssets : undefined,
     resultsRef,
     selected?.window ? selected.id : undefined,
     activationCounter,
@@ -287,17 +331,20 @@ export function Launcher({
   const showPreview =
     snapshot.mode === 'demo' ||
     snapshot.windows.some((window) => window.thumbnail) ||
-    (remote?.status === 'online' &&
-      !!gateway.windowAssets &&
-      snapshot.windows.length > 0);
+    (hasOnline && !!gateway.windowAssets && snapshot.windows.length > 0);
+  const selectedBackend = snapshot.backends.find(
+    (b) => b.id === selected?.backendId,
+  );
   const exchange =
-    snapshot.exchange?.targetId === selected?.id && gateway.clipboard
-      ? snapshot.exchange
+    selectedBackend?.exchange?.targetId === selected?.id && gateway.clipboard
+      ? selectedBackend?.exchange
       : null;
-  const transferring = !!exchange && transfer?.token === exchange.token;
+  const currentTransfer = exchange && transfers.get(exchange.token);
+  const transferring = !!currentTransfer;
   const microphone =
-    snapshot.microphone?.targetId === selected?.id && gateway.setMicrophone
-      ? snapshot.microphone
+    selectedBackend?.microphone?.targetId === selected?.id &&
+    gateway.setMicrophone
+      ? (selectedBackend?.microphone ?? null)
       : null;
   const actions = target
     ? windowActions(target, !!exchange, transferring, microphone)
@@ -311,6 +358,7 @@ export function Launcher({
     setQuery('');
     setSelectedId(null);
     setTargetId(null);
+    setRemotePage(null);
   }
   if (targetId && (!target || !actions.length)) setTargetId(null);
 
@@ -321,6 +369,10 @@ export function Launcher({
     queryRef.current?.focus({ preventScroll: true });
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
   }, [activationCounter]);
+
+  useLayoutEffect(() => {
+    if (!remotePage) queryRef.current?.focus({ preventScroll: true });
+  }, [remotePage]);
 
   useLayoutEffect(() => {
     if (targetId && firstActionId) {
@@ -385,13 +437,13 @@ export function Launcher({
     }
     if (action && action.id !== 'close') {
       const clipboard = gateway.clipboard;
-      const permission = snapshot.exchange;
+      const permission = selectedBackend?.exchange;
       if (!clipboard || !permission || permission.targetId !== entry.id) return;
       const token = permission.token;
       if (action.id === 'cancelExchange') {
-        if (transfer?.token === token) {
-          run(`cancel-${transfer.operation}`, () =>
-            clipboard.cancel(token, transfer.operation),
+        if (currentTransfer) {
+          run(`cancel-${currentTransfer}`, () =>
+            clipboard.cancel(token, currentTransfer),
           );
         }
         return;
@@ -399,7 +451,7 @@ export function Launcher({
       if (transferring) return;
       const operation = crypto.randomUUID();
       const intent = action.id;
-      setTransfer({ token, operation });
+      setTransfers((active) => new Map(active).set(token, operation));
       setNotice(null);
       run(operation, async () => {
         try {
@@ -413,9 +465,12 @@ export function Launcher({
             });
           }
         } finally {
-          setTransfer((active) =>
-            active?.operation === operation ? null : active,
-          );
+          setTransfers((active) => {
+            if (active.get(token) !== operation) return active;
+            const remaining = new Map(active);
+            remaining.delete(token);
+            return remaining;
+          });
         }
       });
       return;
@@ -540,7 +595,15 @@ export function Launcher({
       }
     } else if (event.key === 'Enter' && event.target === queryRef.current) {
       event.preventDefault();
-      if (reconnect) {
+      if (chooseOffline) {
+        setRemotePage('manage');
+        return;
+      }
+      if (!selected && !query && profiles && !snapshot.backends.length) {
+        setRemotePage('add');
+        return;
+      }
+      if (!selected && !query && reconnect) {
         run('reconnect', reconnect);
         return;
       }
@@ -548,6 +611,15 @@ export function Launcher({
     }
   }
 
+  if (remotePage && profiles)
+    return (
+      <RemoteProfiles
+        remotes={profiles}
+        backends={snapshot.backends}
+        startWithForm={remotePage === 'add'}
+        close={() => setRemotePage(null)}
+      />
+    );
   return (
     <main
       ref={rootRef}
@@ -602,6 +674,15 @@ export function Launcher({
             <X aria-hidden="true" />
           </button>
         )}
+        {profiles && snapshot.backends.length > 0 && !chooseOffline && (
+          <button
+            type="button"
+            className="launcher-footer-button remote-manage"
+            onClick={() => setRemotePage('manage')}
+          >
+            管理远端
+          </button>
+        )}
       </div>
       <div
         className="launcher-content"
@@ -640,7 +721,7 @@ export function Launcher({
                   className="launcher-row"
                   role="option"
                   data-remote-window-id={
-                    remote && entry.window ? entry.id : undefined
+                    real && entry.window ? entry.id : undefined
                   }
                   tabIndex={-1}
                   aria-selected={selected?.id === entry.id}
@@ -703,25 +784,56 @@ export function Launcher({
               <div className="launcher-empty">
                 <Search aria-hidden="true" />
                 <span role="status">
-                  {connectionMessage ||
-                    (query ? '没有找到窗口' : '暂无可用窗口')}
+                  {query
+                    ? '没有找到窗口'
+                    : connectionMessage ||
+                      (chooseOffline
+                        ? '所有远端均未连接'
+                        : profiles && !snapshot.backends.length
+                          ? '尚未连接远端'
+                          : '暂无可用窗口')}
                 </span>
-                {!entries.length &&
-                  snapshot.commands.returnControl &&
-                  gateway.runRemoteCommand && (
+                {profiles &&
+                  !query &&
+                  (!snapshot.backends.length || chooseOffline) && (
                     <button
                       type="button"
-                      className="launcher-return"
-                      disabled={pending.has(snapshot.commands.returnControl)}
-                      onClick={() => {
-                        const token = snapshot.commands.returnControl;
-                        if (token && !pending.has(token))
-                          run(token, () => gateway.runRemoteCommand!(token));
-                      }}
+                      className="remote-link"
+                      onClick={() =>
+                        setRemotePage(chooseOffline ? 'manage' : 'add')
+                      }
                     >
-                      将会话控制权交还远端电脑
+                      {chooseOffline ? '管理远端' : '添加远端'}{' '}
+                      <kbd aria-hidden="true">↵</kbd>
                     </button>
                   )}
+                {!query &&
+                  !entries.length &&
+                  gateway.runRemoteCommand &&
+                  snapshot.backends.map((backend) => {
+                    const token = backend.commands.returnControl;
+                    return (
+                      token && (
+                        <button
+                          key={token}
+                          type="button"
+                          className="launcher-return"
+                          disabled={pending.has(token)}
+                          onClick={() => {
+                            if (!pending.has(token))
+                              run(token, () =>
+                                gateway.runRemoteCommand!(token),
+                              );
+                          }}
+                        >
+                          将会话控制权交还
+                          {snapshot.backends.length === 1
+                            ? '远端电脑'
+                            : backend.name}
+                        </button>
+                      )
+                    );
+                  })}
               </div>
             )}
           </div>
@@ -844,21 +956,25 @@ export function Launcher({
           <span>AnyRemote</span>
         </div>
         <div className="launcher-footer-actions">
-          <button
-            type="button"
-            className="launcher-footer-button launcher-primary"
-            disabled={
-              reconnect
-                ? pending.has('reconnect')
-                : !selected || !!target || pending.has(selected.id)
-            }
-            onClick={() =>
-              reconnect ? run('reconnect', reconnect) : execute(selected)
-            }
-          >
-            <span>{reconnect ? '重新连接' : primaryLabel(selected)}</span>
-            <kbd aria-hidden="true">↵</kbd>
-          </button>
+          {(!!selected || (!query && reconnect)) && (
+            <button
+              type="button"
+              className="launcher-footer-button launcher-primary"
+              disabled={
+                reconnect
+                  ? pending.has('reconnect')
+                  : !selected || !!target || pending.has(selected.id)
+              }
+              onClick={() =>
+                reconnect ? run('reconnect', reconnect) : execute(selected)
+              }
+            >
+              <span>
+                {!selected && reconnect ? '重新连接' : primaryLabel(selected)}
+              </span>
+              <kbd aria-hidden="true">↵</kbd>
+            </button>
+          )}
           {(hasActions || target) && (
             <>
               <span className="launcher-divider" aria-hidden="true" />

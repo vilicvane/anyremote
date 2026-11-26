@@ -152,7 +152,10 @@ fn native_surface_drop_requires_consent_and_revocation_dismisses_the_private_dia
             identity: PathBuf::new(),
             software: true,
             backend_id: "private".into(),
+            name: "private".into(),
+            temporary: false,
         },
+        crate::remote::Attempt(1),
         |_| {},
         |_, _| {},
     );

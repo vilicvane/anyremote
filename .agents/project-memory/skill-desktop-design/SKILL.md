@@ -5,9 +5,10 @@ description: AnyRemote 客户端入口设计方向、备选样机与验收约束
 
 # 客户端入口设计记忆
 
-以 [records.md](../records.md) 为权威来源，尤其记录 3、5、28、30–55、62–65。此文件只是快照；新的决定应先更新记录，再同步此快照。
+以 [records.md](../../project-memory/records.md) 为权威来源，尤其记录 3、5、28、30–55、62–65 和 83。新的决定应先更新记录，再同步此快照。
 
 - 入口应简洁克制，仅保留必要交互。产品视觉与交互跨平台，不绑定 Windows；不为已映射状态添加勾。
+- 根据记录 83，首次打开保留搜索入口，空状态提供「添加远端」。各远端配置独立控制启动时是否自动连接。新的用户流程在实现前单独对齐方向。
 - 已认可的卡片网格作为备选，保留 `docs/design/window-grid.fragment.html` 与独立预览。其映射样式为淡色身份栏和稳定细边框；主动作使用整卡悬停反馈，附加按钮使用局部反馈。
 - 当前客户端入口为 Raycast 风格的 Carbon 搜索弹层，已接入 `apps/desktop/src/ui/launcher.tsx`；原独立样机保留在 `docs/design/window-launcher.fragment.html`。用户认可 Carbon 配色并要求落地，不代表整个客户端或全部交互已经定稿。
 - 当前 launcher 配色基线为 Carbon（中性灰与钴蓝），保留浅／深切换。用户已否定上一版冷白／海军蓝方案，不要将 `187f81b` 的配色作为已接受基线。五套官方来源与版本边界见 [36.md](../36.md)；此前 Carbon、Primer、Spectrum 三色对照保留在提交 `276123f` 和已发送的 `anyremote-launcher-palettes.html`。这些是为 AnyRemote 适配的颜色角色，不是照搬官方完整主题。

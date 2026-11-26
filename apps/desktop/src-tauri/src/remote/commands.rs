@@ -1,14 +1,26 @@
-use super::{RemoteSession, app_id};
+use super::{Attempt, RemoteSession, app_id};
 use crate::model::{LaunchEntry, RemoteCommands};
 use anyremote_debug_client::{DesktopAction, EmbeddedDirectory};
 use anyremote_session::{AppState, InputDesktopState, WindowsSessionReason, WindowsSessionState};
+use sha2::{Digest, Sha256};
 
-pub(super) fn project(source: &EmbeddedDirectory, session: u64, connection: u64) -> RemoteCommands {
+// Valid host launcher IDs may contain uppercase, dots and underscores. Renderer
+// tokens use only lowercase ASCII and hyphens, while the command keeps the exact ID.
+pub(super) fn launcher_key(id: &str) -> String {
+    format!("{:x}", Sha256::digest(id.as_bytes()))
+}
+
+pub(super) fn project(
+    source: &EmbeddedDirectory,
+    attempt: Attempt,
+    session: u64,
+    connection: u64,
+) -> RemoteCommands {
     let return_control = source
         .windows_session
         .as_ref()
         .filter(|s| s.state == WindowsSessionState::RemoteAllowed)
-        .map(|s| format!("return-{session}-{connection}-{}", s.revision));
+        .map(|s| attempt.bind(format_args!("return-{session}-{connection}-{}", s.revision)));
     if !source.remote_allowed {
         return RemoteCommands {
             return_control,
@@ -20,7 +32,10 @@ pub(super) fn project(source: &EmbeddedDirectory, session: u64, connection: u64)
             .launchers
             .iter()
             .map(|l| LaunchEntry {
-                token: format!("launch-{session}-{connection}-{}", l.id),
+                token: attempt.bind(format_args!(
+                    "launch-{session}-{connection}-{}",
+                    launcher_key(&l.id)
+                )),
                 label: l.label.clone(),
             })
             .collect(),
@@ -30,8 +45,8 @@ pub(super) fn project(source: &EmbeddedDirectory, session: u64, connection: u64)
             .filter(|a| a.launcher_id.is_some() && a.state != AppState::CloseRequested)
             .map(|a| {
                 (
-                    app_id(session, a.app_id),
-                    format!("close-{session}-{connection}-{}", a.app_id),
+                    attempt.bind(app_id(session, a.app_id)),
+                    attempt.bind(format_args!("close-{session}-{connection}-{}", a.app_id)),
                 )
             })
             .collect(),
@@ -86,7 +101,16 @@ impl RemoteSession {
             .filter(|v| !v.is_empty())
             .ok_or("远端会话已变化。")?;
         let action = match kind {
-            "launch" => DesktopAction::Launch(value.to_owned()),
+            "launch" => DesktopAction::Launch(
+                self.observer
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .launchers
+                    .get(value)
+                    .ok_or("启动项已不可用。")?
+                    .clone(),
+            ),
             "close" => DesktopAction::CloseApp(value.parse().map_err(|_| "应用标识无效。")?),
             "return" => DesktopAction::ReturnLocal(value.parse().map_err(|_| "会话版本无效。")?),
             _ => return Err("未知的远端操作。".into()),

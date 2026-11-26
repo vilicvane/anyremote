@@ -1,0 +1,61 @@
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use tauri::WebviewWindow;
+use windows::{
+    Win32::{
+        Foundation::{ERROR_CANCELLED, HWND},
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+        UI::Shell::{
+            Common::COMDLG_FILTERSPEC, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        },
+    },
+    core::{HRESULT, w},
+};
+
+pub(crate) async fn pick_identity_file(view: WebviewWindow) -> Result<Option<PathBuf>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let owner = view.clone();
+    view.run_on_main_thread(move || {
+        let result = owner
+            .hwnd()
+            .map_err(|_| "连接窗口已关闭。")
+            .and_then(|hwnd| pick(hwnd).map_err(|_| "无法打开身份文件选择窗口。"));
+        let _ = sender.send(result);
+    })
+    .map_err(|_| "无法打开身份文件选择窗口。")?;
+    receiver
+        .await
+        .map_err(|_| "身份文件选择窗口已关闭。")?
+        .map_err(str::to_owned)
+}
+
+fn pick(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
+    // SAFETY: called on Tauri's COM STA, with its own WebviewWindow as dialog
+    // owner. The Shell allocates the returned display name with CoTaskMemAlloc.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("选择客户端身份文件"))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("JSON 身份文件"),
+            pszSpec: w!("*.json"),
+        }])?;
+        if let Err(error) = dialog.Show(Some(owner)) {
+            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(Some(path))
+    }
+}

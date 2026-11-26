@@ -1,0 +1,213 @@
+//! Local connection profiles. The identity stays in the user's chosen file.
+
+#[cfg(windows)]
+mod picker;
+#[cfg(test)]
+mod tests;
+
+#[cfg(windows)]
+pub(crate) use picker::pick_identity_file;
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, BufReader, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Profile {
+    pub id: String,
+    pub name: String,
+    pub address: SocketAddr,
+    pub identity_path: PathBuf,
+    pub auto_connect: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProfileDraft {
+    pub name: String,
+    pub address: String,
+    pub identity_path: PathBuf,
+    #[serde(default = "auto_connect_default")]
+    pub auto_connect: bool,
+}
+
+fn auto_connect_default() -> bool {
+    true
+}
+
+fn validate_identity_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        return Err("请选择本机的 JSON 身份文件。".into());
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
+
+impl ProfileDraft {
+    fn normalize(self, id: String) -> Result<Profile, String> {
+        let name = self.name.trim().to_owned();
+        if !valid_name(&name) {
+            return Err("请填写有效的连接名称。".into());
+        }
+        let address: SocketAddr = self
+            .address
+            .trim()
+            .parse()
+            .ok()
+            .filter(|address: &SocketAddr| address.port() != 0)
+            .ok_or("请输入 IP 地址和非零端口，例如 192.168.1.10:4433。")?;
+        validate_identity_path(&self.identity_path)?;
+        Ok(Profile {
+            id,
+            name,
+            address,
+            identity_path: self.identity_path,
+            auto_connect: self.auto_connect,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedProfiles {
+    profiles: Vec<Profile>,
+}
+
+pub(crate) struct ProfileStore {
+    config_dir: PathBuf,
+    // The single desktop instance shares this store across all Tauri commands.
+    // Hold the lock from loading the current file through its atomic replacement.
+    transaction: Mutex<()>,
+}
+
+impl ProfileStore {
+    pub(crate) fn new(config_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            transaction: Mutex::new(()),
+        }
+    }
+
+    /// A missing config represents an empty directory. An unreadable or malformed
+    /// file must be reported so a later edit cannot erase existing connections.
+    fn read(&self) -> Result<Vec<Profile>, String> {
+        let file = match File::open(self.config_dir.join("profiles.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("无法读取连接配置：{error}")),
+        };
+        let saved: SavedProfiles = serde_json::from_reader(BufReader::new(file))
+            .map_err(|_| "连接配置格式无效，请检查 profiles.json。")?;
+        let mut ids = HashSet::new();
+        for profile in &saved.profiles {
+            if Uuid::try_parse(&profile.id).is_err()
+                || !ids.insert(&profile.id)
+                || !valid_name(&profile.name)
+                || profile.address.port() == 0
+                || validate_identity_path(&profile.identity_path).is_err()
+            {
+                return Err("连接配置包含无效的数据，请检查 profiles.json。".into());
+            }
+        }
+        Ok(saved.profiles)
+    }
+
+    fn write(&self, profiles: Vec<Profile>) -> Result<(), String> {
+        fn persist(dir: &Path, profiles: Vec<Profile>) -> io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let mut temp = NamedTempFile::new_in(dir)?;
+            serde_json::to_writer_pretty(temp.as_file_mut(), &SavedProfiles { profiles })?;
+            temp.write_all(b"\n")?;
+            temp.as_file().sync_all()?;
+            temp.persist(dir.join("profiles.json"))?;
+            Ok(())
+        }
+        persist(&self.config_dir, profiles).map_err(|error| format!("无法保存连接配置：{error}"))
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<Profile>, String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        self.read()
+    }
+
+    pub(crate) fn save(
+        &self,
+        id: Option<&str>,
+        draft: ProfileDraft,
+        validate: impl FnOnce(&Profile) -> Result<(), String>,
+    ) -> Result<Profile, String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        let mut profiles = self.read()?;
+        let index = id
+            .map(|id| {
+                profiles
+                    .iter()
+                    .position(|p| p.id == id)
+                    .ok_or("此连接已被移除。")
+            })
+            .transpose()?;
+        let profile = draft.normalize(
+            id.map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        )?;
+        // An unavailable credential can still be renamed or have auto-connect
+        // switched off. A newly selected credential must be a real file.
+        let same_identity =
+            index.is_some_and(|i| profiles[i].identity_path == profile.identity_path);
+        if !same_identity && !fs::metadata(&profile.identity_path).is_ok_and(|file| file.is_file())
+        {
+            return Err("身份文件不可用，请重新选择。".into());
+        }
+        if profiles.iter().any(|other| {
+            other.id != profile.id
+                && other.address == profile.address
+                && (other.identity_path == profile.identity_path
+                    || same_file::is_same_file(&other.identity_path, &profile.identity_path)
+                        .unwrap_or(false))
+        }) {
+            return Err("该地址和身份文件已存在于连接列表中。".into());
+        }
+        validate(&profile)?;
+        match index {
+            Some(index) => profiles[index] = profile.clone(),
+            None => profiles.push(profile.clone()),
+        }
+        self.write(profiles)?;
+        Ok(profile)
+    }
+
+    pub(crate) fn remove(&self, id: &str) -> Result<(), String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        let mut profiles = self.read()?;
+        let index = profiles
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or("此连接已被移除。")?;
+        profiles.remove(index);
+        self.write(profiles)
+    }
+}

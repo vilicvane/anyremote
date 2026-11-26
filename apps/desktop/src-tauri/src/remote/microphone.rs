@@ -1,4 +1,4 @@
-use super::{Completion, RemoteSession};
+use super::{Attempt, Completion, RemoteSession};
 use crate::model::MicrophoneTarget;
 use anyremote_debug_client::EmbeddedDirectory;
 use anyremote_session::{Attachment, ViewTarget};
@@ -18,6 +18,7 @@ fn authorized(source: &EmbeddedDirectory) -> Option<&Attachment> {
 
 pub(super) fn target(
     source: &EmbeddedDirectory,
+    attempt: Attempt,
     session: u64,
     connection: u64,
 ) -> Option<MicrophoneTarget> {
@@ -27,8 +28,8 @@ pub(super) fn target(
         ViewTarget::Desktop { display_id } => format!("d-{session}-{connection}-{display_id}"),
     };
     Some(MicrophoneTarget {
-        target_id,
-        token: format!("m-{session}-{connection}-{}", attachment.id),
+        target_id: attempt.bind(target_id),
+        token: attempt.bind(format_args!("m-{session}-{connection}-{}", attachment.id)),
         enabled: source.microphone_enabled,
     })
 }

@@ -16,6 +16,10 @@ mod model;
 #[cfg(windows)]
 mod preview_bitmap;
 #[cfg(windows)]
+mod profile_commands;
+#[cfg(windows)]
+mod profiles;
+#[cfg(windows)]
 mod remote;
 mod shell;
 
@@ -24,12 +28,7 @@ use tauri::Manager;
 fn main() {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
-        let config = remote::RemoteConfig::from_env()?;
-        #[cfg(windows)]
-        let directory = match &config {
-            Some(config) => config.initial_directory(),
-            None => model::Directory::demo()?,
-        };
+        let directory = model::Directory::empty_remote();
         #[cfg(not(windows))]
         let directory = model::Directory::demo()?;
         let host = host::Host::new(directory);
@@ -51,8 +50,10 @@ fn main() {
                 shell::initialize_library(&window)?;
                 launcher::initialize(app.handle(), &window)?;
                 #[cfg(windows)]
-                if let Some(config) = config {
-                    app.state::<host::Host>().connect(app.handle(), config)?;
+                {
+                    let profiles = profile_commands::Profiles::new(app.path().app_config_dir()?);
+                    profiles.initialize(app.handle());
+                    app.manage(profiles);
                 }
                 launcher::show(app.handle())?;
                 Ok(())
@@ -75,7 +76,18 @@ fn main() {
                 host::set_window_progress,
                 host::show_library,
                 host::dismiss_launcher,
-                host::reconnect_remote,
+                #[cfg(windows)]
+                profile_commands::list_remote_profiles,
+                #[cfg(windows)]
+                profile_commands::save_remote_profile,
+                #[cfg(windows)]
+                profile_commands::remove_remote_profile,
+                #[cfg(windows)]
+                profile_commands::connect_remote_profile,
+                #[cfg(windows)]
+                profile_commands::disconnect_remote_profile,
+                #[cfg(windows)]
+                profile_commands::pick_remote_identity,
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {

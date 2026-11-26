@@ -14,21 +14,71 @@ use assets::AssetReads;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fmt::Display,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
 
-#[derive(Clone)]
+/// The launcher may see identical wire IDs from different peers or after a restart.
+/// Only a live local connection attempt can resolve its own public tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Attempt(pub u64);
+
+impl Attempt {
+    fn bind(self, local: impl Display) -> String {
+        format!("r{}-{local}", self.0)
+    }
+
+    pub(crate) fn split(token: &str) -> Option<(Self, &str)> {
+        let (scope, local) = token.strip_prefix('r')?.split_once('-')?;
+        let attempt: u64 = scope.parse().ok()?;
+        (attempt > 0
+            && scope.as_bytes().first()?.is_ascii_digit()
+            && !scope.starts_with('0')
+            && !local.is_empty())
+        .then_some((Self(attempt), local))
+    }
+
+    fn window(self, session: u64, connection: u64, window: u64) -> String {
+        self.bind(format_args!("w-{session}-{connection}-{window}"))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RemoteConfig {
-    address: SocketAddr,
+    pub(crate) address: SocketAddr,
     identity: PathBuf,
     software: bool,
-    backend_id: String,
+    pub(crate) backend_id: String,
+    pub(crate) name: String,
+    pub(crate) temporary: bool,
 }
 
 impl RemoteConfig {
+    pub(crate) fn profile(
+        id: String,
+        name: String,
+        address: SocketAddr,
+        identity: PathBuf,
+    ) -> Self {
+        Self {
+            address,
+            identity,
+            software: false,
+            backend_id: id,
+            name,
+            temporary: false,
+        }
+    }
+
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.identity == other.identity
+            && self.software == other.software
+    }
+
     pub(crate) fn from_env() -> Result<Option<Self>, String> {
         let address = std::env::var_os("ANYREMOTE_REMOTE_ADDRESS");
         let identity = std::env::var_os("ANYREMOTE_REMOTE_IDENTITY");
@@ -60,29 +110,25 @@ impl RemoteConfig {
             identity,
             software,
             backend_id,
+            name: "Windows Remote".into(),
+            temporary: true,
         }))
     }
 
-    fn directory(&self, status: &str, description: &str) -> Directory {
+    pub(crate) fn directory(&self, status: &str, description: &str) -> Directory {
         Directory {
-            revision: 0, // Assigned by Host when publishing.
-            mode: "remote".into(),
             backends: vec![Backend {
                 id: self.backend_id.clone(),
-                name: "Windows Remote".into(),
+                name: self.name.clone(),
                 hostname: self.address.to_string(),
                 description: description.into(),
                 status: status.into(),
                 latency_ms: None,
+                commands: Default::default(),
+                exchange: None,
+                microphone: None,
             }],
-            applications: Vec::new(),
-            windows: Vec::new(),
-            displays: Vec::new(),
-            commands: Default::default(),
-            exchange: None,
-            microphone: None,
-            mappings: Vec::new(),
-            media_sessions: Vec::new(),
+            ..Directory::empty_remote()
         }
     }
 
@@ -90,7 +136,7 @@ impl RemoteConfig {
         self.directory("connecting", "正在连接 Windows Remote…")
     }
 
-    fn project(&self, source: &EmbeddedDirectory) -> Directory {
+    fn project(&self, attempt: Attempt, source: &EmbeddedDirectory) -> Directory {
         let (Some(session), Some(connection)) = (source.session_id, source.connection_id) else {
             return self.initial_directory();
         };
@@ -99,7 +145,7 @@ impl RemoteConfig {
         } else {
             self.directory("restricted", commands::session_status(source))
         };
-        directory.commands = commands::project(source, session, connection);
+        directory.backends[0].commands = commands::project(source, attempt, session, connection);
         let mut apps = BTreeMap::new();
         for info in source
             .windows
@@ -116,7 +162,7 @@ impl RemoteConfig {
                         |app| app.label.clone(),
                     );
                 Application {
-                    id: app_id(session, info.app_id),
+                    id: attempt.bind(app_id(session, info.app_id)),
                     backend_id: self.backend_id.clone(),
                     name,
                     kind: "generic".into(),
@@ -127,7 +173,7 @@ impl RemoteConfig {
                     },
                 }
             });
-            let id = format!("w-{session}-{connection}-{}", info.window_id);
+            let id = attempt.window(session, connection, info.window_id);
             if source.remote_allowed
                 && source.attachments.iter().any(|a| {
                     a.connection_id == connection && a.target.window_id() == Some(info.window_id)
@@ -162,17 +208,21 @@ impl RemoteConfig {
                         .mapped_display
                         .map(|id| format!("d-{session}-{connection}-{id}"))
                 });
-            directory.exchange = target_id.map(|target_id| crate::model::ExchangeTarget {
-                target_id,
-                token: format!("x-{session}-{connection}-{attachment}"),
-            });
+            directory.backends[0].exchange =
+                target_id.map(|target_id| crate::model::ExchangeTarget {
+                    target_id: attempt.bind(target_id),
+                    token: attempt.bind(format_args!("x-{session}-{connection}-{attachment}")),
+                });
         }
-        directory.microphone = microphone::target(source, session, connection);
+        directory.backends[0].microphone = microphone::target(source, attempt, session, connection);
         directory.displays = source
             .displays
             .iter()
             .map(|display| RemoteDisplay {
-                id: format!("d-{session}-{connection}-{}", display.display_id),
+                id: attempt.bind(format_args!(
+                    "d-{session}-{connection}-{}",
+                    display.display_id
+                )),
                 backend_id: self.backend_id.clone(),
                 name: display.name.clone(),
                 width: display.bounds[2].abs_diff(display.bounds[0]),
@@ -195,6 +245,7 @@ type Completion = oneshot::Sender<Result<(), String>>;
 struct Observation {
     connection: Option<(u64, u64)>,
     allowed: bool,
+    launchers: BTreeMap<String, String>,
     offline: bool,
     attachments: Vec<Attachment>,
     selected: Option<u64>,
@@ -209,6 +260,8 @@ struct Observation {
 
 struct Observer {
     config: RemoteConfig,
+    attempt: Attempt,
+    retired: std::sync::atomic::AtomicBool,
     runtime: std::sync::Weak<Mutex<Runtime>>,
     observed: Mutex<Observation>,
     publish: Box<dyn Fn(Directory) + Send + Sync>,
@@ -219,10 +272,14 @@ impl Observer {
     fn disconnected(&self, reason: &str) {
         {
             let mut observed = self.observed.lock().unwrap();
+            if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             observed.connection = None;
             observed.attachments.clear();
             observed.selected = None;
             observed.allowed = false;
+            observed.launchers.clear();
             observed.exchange_attachment = None;
             observed.file_drop.update(None);
             observed.transfer = None;
@@ -241,10 +298,15 @@ impl Observer {
     }
 
     fn event(self: &Arc<Self>, event: EmbeddedEvent) {
+        if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         match event {
             EmbeddedEvent::Directory(source) => {
                 let mut observed = self.observed.lock().unwrap();
-                if observed.offline && !source.connected {
+                if self.retired.load(std::sync::atomic::Ordering::Acquire)
+                    || (observed.offline && !source.connected)
+                {
                     return;
                 }
                 observed.offline = false;
@@ -253,6 +315,11 @@ impl Observer {
                     .zip(source.connection_id)
                     .filter(|_| source.connected);
                 observed.allowed = source.remote_allowed;
+                observed.launchers = source
+                    .launchers
+                    .iter()
+                    .map(|item| (commands::launcher_key(&item.id), item.id.clone()))
+                    .collect();
                 observed.attachments.clone_from(&source.attachments);
                 observed.selected = source.selected_attachment;
                 if observed.exchange_attachment != source.exchange_attachment
@@ -277,7 +344,7 @@ impl Observer {
                 if drop_changed {
                     file_drop::refresh(drop_key);
                 }
-                (self.publish)(self.config.project(&source));
+                (self.publish)(self.config.project(self.attempt, &source));
             }
             EmbeddedEvent::Reply { id, result } => {
                 let mut observed = self.observed.lock().unwrap();
@@ -318,7 +385,7 @@ impl Observer {
                         && read.kind == asset.kind()
                     {
                         crate::shell::apply_remote_viewer_asset(
-                            &format!("w-{session}-{connection_id}-{window_id}"),
+                            &self.attempt.window(session, connection_id, window_id),
                             &asset,
                         );
                         Ok(Arc::new(asset))
@@ -339,9 +406,9 @@ impl Observer {
                         .filter(|(_, current)| state.allowed && *current == connection_id)
                 };
                 if let Some((session, connection)) = connection {
-                    crate::shell::request_remote_attention(&format!(
-                        "w-{session}-{connection}-{window_id}"
-                    ));
+                    crate::shell::request_remote_attention(
+                        &self.attempt.window(session, connection, window_id),
+                    );
                 }
             }
             EmbeddedEvent::WindowAssetChanged {
@@ -362,7 +429,7 @@ impl Observer {
                     connection
                 };
                 if let Some((session, current)) = connection {
-                    (self.invalidate)(format!("w-{session}-{current}-{window_id}"), kind);
+                    (self.invalidate)(self.attempt.window(session, current, window_id), kind);
                 }
             }
             EmbeddedEvent::Presenting {
@@ -385,7 +452,7 @@ impl Observer {
                         hwnd,
                         &self.config.backend_id,
                         &app_id(session, application),
-                        Some(&format!("w-{session}-{connection}-{window_id}")),
+                        Some(&self.attempt.window(session, connection, window_id)),
                     )
                 {
                     diagnostic!("Cannot group remote viewer: {error}");
@@ -436,12 +503,15 @@ struct Runtime {
 impl RemoteSession {
     pub(crate) fn new(
         config: RemoteConfig,
+        attempt: Attempt,
         publish: impl Fn(Directory) + Send + Sync + 'static,
         invalidate: impl Fn(String, WindowAssetKind) + Send + Sync + 'static,
     ) -> Self {
         let runtime = Arc::new(Mutex::default());
         let observer = Arc::new(Observer {
             config,
+            attempt,
+            retired: Default::default(),
             runtime: Arc::downgrade(&runtime),
             observed: Mutex::new(Observation::default()),
             publish: Box::new(publish),
@@ -456,25 +526,19 @@ impl RemoteSession {
         }
     }
 
-    pub(crate) fn start(&self) {
-        // Identity loading and graphics initialization can block. Keep them off
-        // the launcher thread so it can paint the initial connection state.
-        let session = self.clone();
-        tauri::async_runtime::spawn_blocking(move || session.connect(false));
+    pub(crate) fn attempt(&self) -> Attempt {
+        self.observer.attempt
     }
 
-    fn connect(&self, retry: bool) -> Result<(), String> {
-        let mut runtime = self.runtime.lock().unwrap();
-        if runtime.shutdown {
-            return Err("客户端已退出。".into());
+    /// Called by the endpoint's lifecycle queue, off the UI and observer threads.
+    pub(crate) fn start(&self) {
+        if self
+            .observer
+            .retired
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
         }
-        if retry && !self.observer.observed.lock().unwrap().offline {
-            return Ok(());
-        }
-        // Drop joins the previous window/network owner before another may publish.
-        drop(runtime.client.take());
-        self.observer.observed.lock().unwrap().offline = false;
-        (self.observer.publish)(self.observer.config.initial_directory());
         let events = self.observer.clone();
         let config = &self.observer.config;
         match EmbeddedClient::start(
@@ -484,28 +548,35 @@ impl RemoteSession {
             move |event| events.event(event),
         ) {
             Ok(embedded) => {
-                runtime.client = Some(embedded);
-                Ok(())
+                let mut runtime = self.runtime.lock().unwrap();
+                if !runtime.shutdown {
+                    runtime.client = Some(embedded);
+                }
+                // Drop the mutex before joining a viewer retired during startup.
+                drop(runtime);
             }
             Err(_) => {
                 let reason = "Windows Remote 初始化失败，请检查客户端身份文件和图形设备后重试。";
                 self.observer.disconnected(reason);
-                Err(reason.into())
             }
         }
     }
 
-    pub(crate) async fn reconnect(&self) -> Result<(), String> {
-        let session = self.clone();
-        tauri::async_runtime::spawn_blocking(move || session.connect(true))
-            .await
-            .map_err(|error| error.to_string())?
-    }
-
-    pub(crate) fn shutdown(&self) {
-        let mut runtime = self.runtime.lock().unwrap();
-        runtime.shutdown = true;
-        drop(runtime.client.take());
+    /// Invalidate all senders synchronously; the endpoint queue joins the viewer
+    /// off-thread before opening a replacement (even after delete and re-add).
+    pub(crate) fn retire(&self) -> Option<EmbeddedClient> {
+        self.observer
+            .retired
+            .store(true, std::sync::atomic::Ordering::Release);
+        let client = {
+            let mut runtime = self.runtime.lock().unwrap();
+            runtime.shutdown = true;
+            runtime.client.take()
+        };
+        let mut observed = self.observer.observed.lock().unwrap();
+        observed.file_drop.update(None);
+        *observed = Observation::default();
+        client
     }
 
     fn mapping_target(&self, id: &str, namespace: &str) -> Result<((u64, u64), u64), String> {
@@ -638,103 +709,4 @@ impl RemoteSession {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use anyremote_session::{Geometry, WindowInfo};
-
-    #[test]
-    fn projected_ids_keep_host_precision_and_only_independent_windows_are_candidates() {
-        let config = RemoteConfig {
-            address: "127.0.0.1:47990".parse().unwrap(),
-            identity: PathBuf::new(),
-            software: true,
-            backend_id: "windows".into(),
-        };
-        let window = WindowInfo {
-            window_id: u64::MAX,
-            app_id: u64::MAX - 1,
-            role: WindowRole::Independent,
-            parent_window_id: None,
-            title: "Workspace".into(),
-            process_id: 42,
-            dpi: 96,
-            monitor_dpi: 144,
-            frame: None,
-            mode: None,
-            geometry: Geometry {
-                position_revision: 1,
-                layout_revision: 1,
-                input_revision: 1,
-                window: [0, 0, 100, 100],
-                client: [1, 10, 99, 99],
-                capture_origin: [0, 0],
-            },
-            visible: true,
-            enabled: true,
-            minimized: false,
-            foreground: false,
-        };
-        let owned = WindowInfo {
-            window_id: 9,
-            role: WindowRole::Owned,
-            parent_window_id: Some(window.window_id),
-            ..window.clone()
-        };
-        let mut source = EmbeddedDirectory {
-            desktop_ready_revision: Some(1),
-            input_desktop: Some((1, anyremote_session::InputDesktopState::DefaultActive)),
-            launchers: Vec::new(),
-            windows_session: None,
-            attachments: vec![Attachment {
-                id: 7,
-                connection_id: 21,
-                target: anyremote_session::ViewTarget::Window {
-                    app_id: window.app_id,
-                    window_id: window.window_id,
-                },
-            }],
-            selected_attachment: Some(7),
-            session_id: Some(11),
-            connection_id: Some(21),
-            connected: true,
-            remote_allowed: true,
-            apps: vec![],
-            windows: vec![window, owned],
-            displays: vec![anyremote_session::DisplayInfo {
-                display_id: u64::MAX,
-                name: "Test display".into(),
-                revision: 1,
-                bounds: [-1280, 0, 0, 720],
-                dpi: 144,
-                primary: false,
-            }],
-            mapped_display: None,
-            exchange_attachment: None,
-            microphone_attachment: None,
-            microphone_enabled: false,
-            mapped_window: Some(u64::MAX),
-        };
-        let result = config.project(&source);
-        assert_eq!(result.windows.len(), 1);
-        assert_eq!(result.displays[0].id, "d-11-21-18446744073709551615");
-        assert_eq!(result.displays[0].width, 1280);
-        assert_eq!(result.applications.len(), 1);
-        assert_eq!(result.applications[0].name, "Windows 进程 42");
-        assert_eq!(result.windows[0].id, "w-11-21-18446744073709551615");
-        assert_eq!(result.mappings[0].window_id, result.windows[0].id);
-        assert!(result.microphone.is_none());
-        source.microphone_attachment = Some(7);
-        source.microphone_enabled = true;
-        let projected = config
-            .project(&source)
-            .microphone
-            .expect("selected microphone");
-        assert_eq!(projected.token, "m-11-21-7");
-        assert_eq!(projected.target_id, result.windows[0].id);
-        assert!(projected.enabled);
-        source.selected_attachment = None;
-        assert!(config.project(&source).microphone.is_none());
-        source.connection_id = Some(22);
-        assert_ne!(config.project(&source).windows[0].id, result.windows[0].id);
-    }
-}
+pub(crate) mod tests;

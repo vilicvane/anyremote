@@ -1,0 +1,145 @@
+use super::*;
+use crate::remote::tests::snapshot;
+
+fn config(id: &str, port: u16) -> RemoteConfig {
+    RemoteConfig::profile(
+        id.into(),
+        format!("Host {id}"),
+        ([127, 0, 0, 1], port).into(),
+        format!("{id}.json").into(),
+    )
+}
+
+fn session(config: &RemoteConfig, attempt: Attempt) -> RemoteSession {
+    RemoteSession::new(config.clone(), attempt, |_| {}, |_, _| {})
+}
+
+fn register(remotes: &mut Remotes, config: &RemoteConfig) -> Attempt {
+    assert!(remotes.install(config.clone()).unwrap());
+    let attempt = remotes.allocate().unwrap();
+    let entry = remotes.entry_mut(&config.backend_id).unwrap();
+    entry.session = Some(session(config, attempt));
+    entry.directory = config.initial_directory();
+    attempt
+}
+
+fn tokens(directory: &Directory) -> Vec<&str> {
+    let backend = &directory.backends[0];
+    let app = &directory.applications[0].id;
+    let window = &directory.windows[0].id;
+    assert_eq!(*app, directory.windows[0].application_id);
+    assert_eq!(*window, directory.mappings[0].window_id);
+    assert_eq!(*window, backend.exchange.as_ref().unwrap().target_id);
+    assert_eq!(*window, backend.microphone.as_ref().unwrap().target_id);
+    vec![
+        app,
+        window,
+        &directory.displays[0].id,
+        &backend.commands.launchers[0].token,
+        &backend.commands.close_apps[app],
+        backend.commands.return_control.as_deref().unwrap(),
+        &backend.exchange.as_ref().unwrap().token,
+        &backend.microphone.as_ref().unwrap().token,
+    ]
+}
+
+#[test]
+fn simultaneous_identical_wire_ids_stay_separate_across_updates_offline_and_readd() {
+    let mut remotes = Remotes::default();
+    let a = config("first", 4001);
+    let b = config("second", 4002);
+    let first = register(&mut remotes, &a);
+    let second = register(&mut remotes, &b);
+    let da = snapshot(&a, first);
+    let db = snapshot(&b, second);
+    assert!(remotes.observe("second", second, db.clone()));
+    assert!(remotes.observe("first", first, da.clone()));
+    assert!(!remotes.observe("first", first, da.clone()));
+    assert_eq!(
+        remotes.aggregate().windows,
+        [da.windows[0].clone(), db.windows[0].clone()]
+    );
+    for (left, right) in tokens(&da).into_iter().zip(tokens(&db)) {
+        let (a, a_local) = remotes.route(left).unwrap();
+        let (b, b_local) = remotes.route(right).unwrap();
+        assert_ne!(left, right);
+        assert!(
+            left.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        );
+        assert_eq!((a.attempt(), b.attempt()), (first, second));
+        assert_eq!(a_local, b_local);
+    }
+    assert!(remotes.observe("first", first, a.directory("offline", "失去连接")));
+    assert!(!remotes.observe("first", first, da.clone()));
+    assert_eq!(remotes.aggregate().windows, db.windows);
+    assert!(tokens(&da).into_iter().all(|id| remotes.route(id).is_err()));
+    assert!(tokens(&db).into_iter().all(|id| remotes.route(id).is_ok()));
+
+    remotes.disconnect("first", true).unwrap();
+    let replacement = register(&mut remotes, &a);
+    assert_ne!(first, replacement);
+    assert!(!remotes.observe("first", first, da.clone()));
+    assert!(remotes.observe("first", replacement, snapshot(&a, replacement)));
+    assert!(tokens(&da).into_iter().all(|id| remotes.route(id).is_err()));
+    assert!(tokens(&db).into_iter().all(|id| remotes.route(id).is_ok()));
+}
+
+#[test]
+fn saving_same_address_keeps_live_environment_connection_and_guards_endpoint_edits() {
+    let mut remotes = Remotes::default();
+    let mut temporary = config("env", 4001);
+    temporary.temporary = true;
+    let generation = register(&mut remotes, &temporary);
+    let a = config("saved", 4001);
+    assert!(remotes.install(a.clone()).unwrap());
+    assert!(remotes.check_start("saved").is_err());
+    assert!(remotes.check_start("env").unwrap().is_none());
+    assert!(remotes.observe("env", generation, snapshot(&temporary, generation)));
+    assert!(remotes.install(config("other", 4002)).unwrap());
+    assert!(remotes.check_start("other").unwrap().is_some());
+    assert!(remotes.check(&config("env", 4003)).is_err());
+    // Renames of a live saved profile also survive subsequent publications.
+    let generation_b = register(&mut remotes, &config("other", 4002));
+    let mut changed = config("other", 4002);
+    changed.name = "New name".into();
+    remotes.install(changed.clone()).unwrap();
+    remotes.observe(
+        "other",
+        generation_b,
+        snapshot(&config("other", 4002), generation_b),
+    );
+    assert_eq!(
+        remotes.entry("other").unwrap().directory.backends[0].name,
+        "New name"
+    );
+    remotes.disconnect("env", false).unwrap();
+    assert!(remotes.check_start("saved").unwrap().is_some());
+    remotes.install(a).unwrap();
+    assert!(remotes.entry("env").is_err());
+    assert!(!remotes.install(temporary).unwrap());
+}
+
+#[test]
+fn only_last_queued_start_survives_rapid_change_at_one_endpoint() {
+    let c = config("host", 4001);
+    let (_, stopped) = oneshot::channel();
+    let worker = Worker {
+        pending: Arc::new(Mutex::new(Some(Transition::default()))),
+        stopped,
+    };
+    for n in 1..=16 {
+        assert!(worker.replace(&mut Transition {
+            retired: None,
+            next: Some(session(&c, Attempt(n)))
+        }));
+    }
+    let work = worker.pending.lock().unwrap().take().unwrap();
+    assert_eq!(work.next.unwrap().attempt(), Attempt(16));
+    let mut later = Transition {
+        retired: None,
+        next: Some(session(&c, Attempt(17))),
+    };
+    assert!(!worker.replace(&mut later));
+    assert_eq!(later.next.unwrap().attempt(), Attempt(17));
+}

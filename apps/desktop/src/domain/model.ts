@@ -1,6 +1,17 @@
 import { z } from 'zod';
 
 const id = z.string().regex(/^[a-z0-9-]+$/);
+// Configured launcher IDs also allow uppercase letters, periods and underscores.
+const launcherToken = z.string().regex(/^[A-Za-z0-9._-]+$/);
+export const remoteProfileSchema = z.object({
+  id,
+  name: z.string(),
+  address: z.string(),
+  identityPath: z.string(),
+  autoConnect: z.boolean(),
+});
+export type RemoteProfile = z.infer<typeof remoteProfileSchema>;
+export type RemoteProfileDraft = Omit<RemoteProfile, 'id'> & { id?: string };
 export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),
   value: z.number().int().min(0).max(100),
@@ -12,6 +23,18 @@ const backendSchema = z.object({
   description: z.string(),
   status: z.enum(['connecting', 'online', 'restricted', 'offline']),
   latencyMs: z.number().nonnegative().nullable(),
+  commands: z
+    .object({
+      launchers: z.array(z.object({ token: launcherToken, label: z.string() })),
+      closeApps: z.record(id, id),
+      returnControl: id.nullable(),
+    })
+    .default({ launchers: [], closeApps: {}, returnControl: null }),
+  exchange: z.object({ targetId: id, token: id }).nullable().default(null),
+  microphone: z
+    .object({ targetId: id, token: id, enabled: z.boolean() })
+    .nullable()
+    .default(null),
 });
 const applicationSchema = z.object({
   id,
@@ -79,18 +102,6 @@ export const snapshotSchema = z.object({
   backends: z.array(backendSchema),
   applications: z.array(applicationSchema),
   windows: z.array(windowSchema),
-  commands: z
-    .object({
-      launchers: z.array(z.object({ token: id, label: z.string() })),
-      closeApps: z.record(id, id),
-      returnControl: id.nullable(),
-    })
-    .default({ launchers: [], closeApps: {}, returnControl: null }),
-  exchange: z.object({ targetId: id, token: id }).nullable().default(null),
-  microphone: z
-    .object({ targetId: id, token: id, enabled: z.boolean() })
-    .nullable()
-    .default(null),
   displays: z
     .array(
       z.object({

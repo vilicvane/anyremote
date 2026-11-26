@@ -11,10 +11,6 @@ pub struct Directory {
     pub windows: Vec<RemoteWindow>,
     #[serde(default)]
     pub displays: Vec<RemoteDisplay>,
-    #[serde(default)]
-    pub commands: RemoteCommands,
-    pub exchange: Option<ExchangeTarget>,
-    pub microphone: Option<MicrophoneTarget>,
     pub media_sessions: Vec<MediaSession>,
     pub mappings: Vec<Mapping>,
 }
@@ -69,6 +65,10 @@ pub struct Backend {
     pub description: String,
     pub status: String,
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub commands: RemoteCommands,
+    pub exchange: Option<ExchangeTarget>,
+    pub microphone: Option<MicrophoneTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -157,6 +157,21 @@ pub struct Mapping {
 }
 
 impl Directory {
+    #[cfg(windows)]
+    pub fn empty_remote() -> Self {
+        Self {
+            revision: 0,
+            mode: "remote".into(),
+            backends: Vec::new(),
+            applications: Vec::new(),
+            windows: Vec::new(),
+            displays: Vec::new(),
+            media_sessions: Vec::new(),
+            mappings: Vec::new(),
+        }
+    }
+
+    #[cfg(any(test, not(windows)))]
     pub fn demo() -> Result<Self, serde_json::Error> {
         serde_json::from_str(include_str!("../../src/demo/workspace.json"))
     }
