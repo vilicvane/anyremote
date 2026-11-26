@@ -60,6 +60,10 @@ impl Modes {
         self.dirty || self.pending()
     }
 
+    pub(super) fn preserve_external(&mut self) {
+        self.external = true;
+    }
+
     pub(super) fn before_update(&mut self, target: &TrackedWindow, may_rebase: bool) -> Result<()> {
         ensure!(!self.pending(), "native mode observation is pending");
         let current = mode_native::inspect(target)?;
@@ -259,6 +263,30 @@ impl Runtime {
 }
 
 impl Source {
+    pub(super) fn record_viewport_settled(&mut self, owned_resize: bool) -> Result<()> {
+        if owned_resize {
+            return self.record_viewport_applied();
+        }
+        ensure!(
+            !self.resize.busy() && !self.modes.pending(),
+            "native placement write conflicts with natural viewport observation"
+        );
+        let observed = mode_native::inspect(&self.target)?;
+        let native_mode_owned = observed.matches_display_restoration(&self.modes.managed);
+        match self
+            .placement
+            .record_unwritten_mode(&observed, native_mode_owned)?
+        {
+            ResizePreparation::Prepared => self.modes.record_owned(observed),
+            ResizePreparation::PreservedExternal => {
+                // This frame reports the APP's geometry; it does not make that
+                // geometry ours to undo during later detach or mode cleanup.
+                self.modes.preserve_external();
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn record_viewport_applied(&mut self) -> Result<()> {
         ensure!(
             !self.modes.pending(),

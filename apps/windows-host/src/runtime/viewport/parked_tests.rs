@@ -230,6 +230,8 @@ fn resized(source: &mut Source, ui: &Ui, index: usize, size: [u32; 2]) {
 
 #[path = "mode_tests.rs"]
 mod mode_tests;
+#[path = "unwritten_tests.rs"]
+mod unwritten_tests;
 #[path = "work_area_tests.rs"]
 mod work_area_tests;
 

@@ -53,6 +53,15 @@ pub(crate) enum RestoreStatus {
     Closed,
 }
 
+/// Preparing a resize does not itself write. A stable placement that no longer
+/// belongs to this transaction can still be captured, but must not be resized
+/// or later restored to this lease's old rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResizePreparation {
+    Prepared,
+    PreservedExternal,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Display {
     device: [u16; 32],
@@ -224,6 +233,9 @@ struct PlacementModel {
     original: Observation,
     managed: Observation,
     preserve_external: bool,
+    /// Once this request has preserved an unowned placement, later samples in
+    /// the same request cannot claim it again. Only begin_update starts anew.
+    unwritten_external: bool,
     translated: bool,
     phase: Phase,
     resize: Option<PendingResize>,
@@ -250,6 +262,7 @@ impl PlacementModel {
             original,
             managed: original,
             preserve_external: false,
+            unwritten_external: false,
             translated: false,
             phase: Phase::Managed,
             resize: None,
@@ -282,10 +295,18 @@ impl PlacementModel {
             current.normal(),
             "viewport window is no longer visible and non-minimized"
         );
+        if self.unwritten_external {
+            // This is a new explicit transaction. The old scale marker could
+            // not attribute any geometry and cannot grant this request rights.
+            // The independent display controller still owns actual hint/restore
+            // confirmation; clearing this marker does not clear that obligation.
+            self.scale = None;
+        }
+        self.unwritten_external = false;
         Ok(())
     }
 
-    fn begin_scale(&mut self, current: Observation, dpi: u32) -> Result<()> {
+    fn begin_scale(&mut self, current: Observation, dpi: u32) -> Result<ResizePreparation> {
         ensure!(
             matches!(self.phase, Phase::Managed),
             "placement restoration already began"
@@ -298,18 +319,46 @@ impl PlacementModel {
             dpi > 0 && current.normal(),
             "invalid source scale preparation"
         );
-        ensure!(
-            current.ownership_matches(self.managed),
-            "source placement changed before scale submission"
-        );
+        let prepared = self.observe_unwritten(current, true)?;
+        if prepared == ResizePreparation::PreservedExternal {
+            return Ok(prepared);
+        }
         self.scale = Some(PendingScale {
             before: current,
             dpi,
         });
-        Ok(())
+        Ok(ResizePreparation::Prepared)
     }
 
-    fn prepare_resize(&mut self, current: Observation, size: [u32; 2]) -> Result<()> {
+    fn prepare_resize(
+        &mut self,
+        current: Observation,
+        size: [u32; 2],
+    ) -> Result<ResizePreparation> {
+        ensure!(
+            size.iter().all(|axis| (64..=8192).contains(axis)),
+            "invalid physical client extent"
+        );
+        let prepared = self.observe_unwritten(current, true)?;
+        if prepared == ResizePreparation::PreservedExternal {
+            return Ok(prepared);
+        }
+        self.resize = Some(PendingResize {
+            before: current,
+            size,
+            completion: ResizeCompletion::Pending,
+            measured: None,
+            submitted: None,
+            work_area: None,
+        });
+        Ok(ResizePreparation::Prepared)
+    }
+
+    fn observe_unwritten(
+        &mut self,
+        current: Observation,
+        native_mode_owned: bool,
+    ) -> Result<ResizePreparation> {
         ensure!(
             matches!(self.phase, Phase::Managed),
             "placement restoration already began"
@@ -319,28 +368,62 @@ impl PlacementModel {
             "previous native resize is still being observed"
         );
         ensure!(
-            size.iter().all(|axis| (64..=8192).contains(axis)),
-            "invalid physical client extent"
+            current.normal(),
+            "viewport window is no longer visible and non-minimized"
         );
+        if self.unwritten_external {
+            return Ok(ResizePreparation::PreservedExternal);
+        }
         // A scale can settle before the requested client resize. Adopt only the
         // exact target display/DPI and unchanged anchor/state, keeping original.
-        if self.scale.is_some_and(|scale| scale.matches(current)) {
+        if native_mode_owned && self.scale.is_some_and(|scale| scale.matches(current)) {
             self.managed = current;
             self.scale = None;
         }
-        ensure!(
-            current.normal() && current.ownership_matches(self.managed),
-            "source placement changed before resize submission"
-        );
-        self.resize = Some(PendingResize {
-            before: current,
-            size,
-            completion: ResizeCompletion::Pending,
-            measured: None,
-            submitted: None,
-            work_area: None,
-        });
-        Ok(())
+        if !native_mode_owned || !current.ownership_matches(self.managed) {
+            // A stable sample is not a transient read failure. Neither an APP's
+            // response to DPI nor an external move can be attributed from these
+            // snapshots alone. Preserve it without replacing the old baseline or
+            // claiming that a resize happened. Display rollback remains owned by
+            // the controller, including any still-unconfirmed scale intent.
+            self.preserve_external = true;
+            self.unwritten_external = true;
+            let rect = |r: Rect| [r.left, r.top, r.right, r.bottom];
+            let state = |o: Observation| [o.visible, o.minimized, o.maximized];
+            crate::diagnostic!(
+                "unwritten viewport placement preserved: outer {:?}->{:?}; client {:?}->{:?}; HWND/monitor DPI {:?}->{:?}; position/layout {:?}->{:?}; same_device={}; same_bounds/work={:?}; state {:?}->{:?}; scale_target={:?}; native_mode_owned={native_mode_owned}",
+                rect(self.managed.geometry.window),
+                rect(current.geometry.window),
+                rect(self.managed.geometry.client),
+                rect(current.geometry.client),
+                [self.managed.geometry.dpi, self.managed.display.dpi],
+                [current.geometry.dpi, current.display.dpi],
+                [self.managed.position_revision, self.managed.layout_revision],
+                [current.position_revision, current.layout_revision],
+                self.managed.display.device == current.display.device,
+                [
+                    self.managed.bounds == current.bounds,
+                    self.managed.work == current.work
+                ],
+                state(self.managed),
+                state(current),
+                self.scale.map(|scale| scale.dpi)
+            );
+            return Ok(ResizePreparation::PreservedExternal);
+        }
+        Ok(ResizePreparation::Prepared)
+    }
+
+    fn record_unwritten(
+        &mut self,
+        current: Observation,
+        native_mode_owned: bool,
+    ) -> Result<ResizePreparation> {
+        let prepared = self.observe_unwritten(current, native_mode_owned)?;
+        if prepared == ResizePreparation::Prepared {
+            self.record_applied(current)?;
+        }
+        Ok(prepared)
     }
 
     fn resize_completed(
@@ -358,6 +441,10 @@ impl PlacementModel {
         ensure!(
             matches!(self.phase, Phase::Managed),
             "placement restoration already began"
+        );
+        ensure!(
+            !self.unwritten_external,
+            "unwritten external placement cannot be recorded as our write"
         );
         if let Some(resize) = self.resize {
             ensure!(
@@ -442,14 +529,16 @@ impl PlacementModel {
                     }
                     self.resize = None;
                 }
+                if self.preserve_external {
+                    return self.finish(RestoreStatus::PreservedExternal);
+                }
                 if let Some(scale) = self.scale.take() {
                     if scale.matches(current) {
                         // WM_DPICHANGED may have completed before record_applied.
                         // This only owns the same anchor on the exact target display
                         // at the requested DPI; it never adopts an external move.
                         self.managed = current;
-                    } else if !self.preserve_external
-                        && scale.before.ownership_matches(self.managed)
+                    } else if scale.before.ownership_matches(self.managed)
                         && scale.can_recover_previous(current, self.original, self.translated)
                     {
                         self.phase = Phase::ScaleRollback {
@@ -462,10 +551,7 @@ impl PlacementModel {
                 // Geometric revisions reject an observed A->B->A change. Input
                 // revisions also cover focus and delayed same-shape WinEvents;
                 // those do not relinquish placement ownership.
-                if self.preserve_external
-                    || !current.ownership_matches(self.managed)
-                    || !current.normal()
-                {
+                if !current.ownership_matches(self.managed) || !current.normal() {
                     return self.finish(RestoreStatus::PreservedExternal);
                 }
                 self.phase = Phase::Frozen(current);
@@ -672,7 +758,7 @@ impl PlacementLease {
     /// Before submitting a scale hint, retain its original anchor and exact
     /// display identity. An uncertain setter failure must keep this marker and
     /// the caller's display-restoration obligation. This is not a DPI success.
-    pub(crate) fn begin_scale(&mut self, expected_dpi: u32) -> Result<()> {
+    pub(super) fn begin_scale(&mut self, expected_dpi: u32) -> Result<ResizePreparation> {
         self.model.begin_scale(observe(&self.target)?, expected_dpi)
     }
 
@@ -702,12 +788,19 @@ impl PlacementLease {
     /// reported, cleanup cannot restore placement ahead of the pending write.
     #[cfg(test)]
     pub(crate) fn prepare_resize(&mut self, size: [u32; 2]) -> Result<()> {
-        self.model.prepare_resize(observe(&self.target)?, size)
+        ensure!(
+            self.model.prepare_resize(observe(&self.target)?, size)? == ResizePreparation::Prepared,
+            "test resize lost placement ownership"
+        );
+        Ok(())
     }
 
     /// Bind a planned move/size to this same retained root and work area before
     /// queueing. The worker revalidates this immutable plan before native entry.
-    pub(super) fn prepare_resize_plan(&mut self, plan: &crate::native::ResizePlan) -> Result<()> {
+    pub(super) fn prepare_resize_plan(
+        &mut self,
+        plan: &crate::native::ResizePlan,
+    ) -> Result<ResizePreparation> {
         let before = self.target.snapshot()?;
         ensure!(plan.matches_before(&before), ControlError::StateChanged);
         ensure!(
@@ -728,12 +821,15 @@ impl PlacementLease {
                 && current.work == plan.area.work,
             "viewport placement sample changed before preparation"
         );
-        self.model.prepare_resize(current, plan.requested)?;
+        let prepared = self.model.prepare_resize(current, plan.requested)?;
+        if prepared == ResizePreparation::PreservedExternal {
+            return Ok(prepared);
+        }
         let resize = self.model.resize.as_mut().expect("prepared resize");
         resize.size = plan.client;
         resize.submitted = Some(plan.outer);
         resize.work_area = Some([plan.area.bounds, plan.area.work]);
-        Ok(())
+        Ok(ResizePreparation::Prepared)
     }
 
     pub(super) fn resize_plan_completed(&mut self, applied: super::viewport_resize::ResizeReceipt) {
@@ -780,6 +876,26 @@ impl PlacementLease {
             ControlError::StateChanged
         );
         self.model.record_applied(current)
+    }
+
+    /// Finish a request for which no resize entered native execution (including
+    /// fixed, maximized and no-op roots). A readback is not proof of our write:
+    /// preserve an unowned placement instead of adopting it as managed geometry.
+    pub(super) fn record_unwritten_mode(
+        &mut self,
+        measured: &super::window_mode::native::Observation,
+        native_mode_owned: bool,
+    ) -> Result<ResizePreparation> {
+        ensure!(
+            measured.matches_snapshot(&self.target.snapshot()?),
+            ControlError::StateChanged
+        );
+        let current = observe(&self.target)?;
+        ensure!(
+            measured.matches_snapshot(&self.target.snapshot()?),
+            ControlError::StateChanged
+        );
+        self.model.record_unwritten(current, native_mode_owned)
     }
 
     pub(crate) fn freeze_restore(
@@ -982,6 +1098,8 @@ fn from_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod prewrite;
 
     fn original() -> Observation {
         Observation {

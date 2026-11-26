@@ -1,7 +1,7 @@
 //! A viewport owns the source placement until detach. Keep cleanup, the OS's
 //! asynchronous display change, and the first new capture on the native actor.
 use super::{
-    viewport_placement::{PlacementLease, RestoreStatus},
+    viewport_placement::{PlacementLease, ResizePreparation, RestoreStatus},
     *,
 };
 use crate::remote_display::{Controller, DisplayPool, EpochEnded};
@@ -18,9 +18,16 @@ enum Stage {
     Cleanup,
     // None preserves the source monitor. Some is the exact native DPI whose
     // observation is required, including when it differs from the client DPI.
-    Display(Option<u32>),
+    Display {
+        target_dpi: Option<u32>,
+        preserve_natural: bool,
+    },
     Resizing(Option<u32>, u32),
-    Settle(Option<u32>, u32),
+    Settle {
+        target_dpi: Option<u32>,
+        monitor_dpi: u32,
+        owned_resize: bool,
+    },
     Frame {
         target_dpi: Option<u32>,
         floor: u64,
@@ -52,6 +59,13 @@ struct Source {
     modes: modes::Modes,
     retiring: bool,
     frozen: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeStart {
+    Submitted,
+    Unchanged,
+    PreservedExternal,
 }
 
 #[derive(Default)]
@@ -268,9 +282,16 @@ impl Runtime {
                 self.configure_viewport_display(request)
             }
             Stage::Cleanup => self.configure_viewport_display(request),
-            Stage::Display(target) => self.size_viewport(request, target),
+            Stage::Display {
+                target_dpi,
+                preserve_natural,
+            } => self.size_viewport(request, target_dpi, preserve_natural),
             Stage::Resizing(target, dpi) => self.finish_viewport_resize(request, target, dpi),
-            Stage::Settle(target, dpi) => self.settle_viewport(request, target, dpi),
+            Stage::Settle {
+                target_dpi,
+                monitor_dpi,
+                owned_resize,
+            } => self.settle_viewport(request, target_dpi, monitor_dpi, owned_resize),
             Stage::Frame { .. } => Ok(()),
         }
     }
@@ -294,8 +315,10 @@ impl Runtime {
             Some(viewport_resize::Completion::Finished(Err(error))) => {
                 // The setter can report a tracker race only before it calls
                 // SetWindowPos. Refresh the target before attempting admission again.
-                self.viewport.request.as_mut().expect("live request").stage =
-                    Stage::Display(target_dpi);
+                self.viewport.request.as_mut().expect("live request").stage = Stage::Display {
+                    target_dpi,
+                    preserve_natural: false,
+                };
                 return Err(error);
             }
             Some(viewport_resize::Completion::Finished(Ok(_))) => {}
@@ -303,8 +326,11 @@ impl Runtime {
                 result: Err(error), ..
             }) => {
                 if error.is::<native::ResizeNotApplied>() {
-                    self.viewport.request.as_mut().expect("live request").stage =
-                        Stage::Display(target_dpi);
+                    let pending = self.viewport.request.as_mut().expect("live request");
+                    pending.stage = Stage::Display {
+                        target_dpi,
+                        preserve_natural: false,
+                    };
                     return Err(error.downcast::<native::ResizeNotApplied>().unwrap().0);
                 }
                 return Err(error);
@@ -319,10 +345,13 @@ impl Runtime {
                 );
             }
         }
-        self.viewport.request.as_mut().expect("live request").stage =
-            Stage::Settle(target_dpi, dpi);
+        self.viewport.request.as_mut().expect("live request").stage = Stage::Settle {
+            target_dpi,
+            monitor_dpi: dpi,
+            owned_resize: true,
+        };
         self.observed = 0;
-        self.settle_viewport(request, target_dpi, dpi)
+        self.settle_viewport(request, target_dpi, dpi, true)
     }
 
     fn configure_viewport_display(&mut self, request: Request) -> Result<()> {
@@ -351,13 +380,20 @@ impl Runtime {
             source.display.is_none() && !source.route.owns_connector(),
         )?;
         source.placement.begin_update()?;
-        let target_dpi =
+        let (target_dpi, preserve_natural) =
             if let (Some(display), Some(requested)) = (&mut source.display, request.dpi) {
                 let current = display.observe(&self.authority, Some(target))?;
                 let selected = display.select_dpi(requested, current);
+                let mut preserve_natural = false;
                 if let Some(dpi) = selected.filter(|dpi| *dpi != current) {
-                    source.placement.begin_scale(dpi)?;
-                    if let Err(error) = display.request_dpi(&self.authority, dpi) {
+                    if source.begin_viewport_scale(dpi)? == ResizePreparation::PreservedExternal {
+                        preserve_natural = true;
+                    } else if let Err(error) = source
+                        .display
+                        .as_mut()
+                        .expect("retained display")
+                        .request_dpi(&self.authority, dpi)
+                    {
                         // A tracker race can only originate in the pre-IOCTL
                         // sample. Preserve the intent on uncertain device errors.
                         if transient_observation(&error) {
@@ -366,19 +402,30 @@ impl Runtime {
                         return Err(error);
                     }
                 }
-                selected
+                (
+                    if preserve_natural { None } else { selected },
+                    preserve_natural,
+                )
             } else {
-                None
+                (None, false)
             };
         self.viewport
             .request
             .as_mut()
             .context("viewport retired during display configuration")?
-            .stage = Stage::Display(target_dpi);
-        self.size_viewport(request, target_dpi)
+            .stage = Stage::Display {
+            target_dpi,
+            preserve_natural,
+        };
+        self.size_viewport(request, target_dpi, preserve_natural)
     }
 
-    fn size_viewport(&mut self, request: Request, target_dpi: Option<u32>) -> Result<()> {
+    fn size_viewport(
+        &mut self,
+        request: Request,
+        target_dpi: Option<u32>,
+        preserve_natural: bool,
+    ) -> Result<()> {
         if self.observation_recovery.is_some() {
             return Ok(());
         }
@@ -416,26 +463,18 @@ impl Runtime {
         let size = request.dpi.map_or(request.size, |dpi| {
             physical_extent(request.size, monitor_dpi, dpi)
         });
-        if let Some(size) = viewport_resize_size(
-            &snapshot,
-            crate::window_frame::read(&source.target, &snapshot, monitor_dpi),
-            size,
-            request.initial_fixed,
-        ) {
+        if !preserve_natural
+            && let Some(size) = viewport_resize_size(
+                &snapshot,
+                crate::window_frame::read(&source.target, &snapshot, monitor_dpi),
+                size,
+                request.initial_fixed,
+            )
+        {
             let plan = native::ResizePlan::new(&snapshot, size, area)?;
-            if !plan.is_noop() {
-                let transition = source.placement.resize_dpi_transition();
-                source.placement.prepare_resize_plan(&plan)?;
-                if let Err(error) =
-                    source
-                        .resize
-                        .submit(&source.target, plan, transition, request.deadline)
-                {
-                    source.placement.cancel_resize();
-                    return Err(error);
-                }
-                self.viewport.request.as_mut().expect("live request").stage =
-                    Stage::Resizing(target_dpi, monitor_dpi);
+            if source.start_viewport_resize(plan, request.deadline)? == ResizeStart::Submitted {
+                let pending = self.viewport.request.as_mut().expect("live request");
+                pending.stage = Stage::Resizing(target_dpi, monitor_dpi);
                 return Ok(());
             }
         }
@@ -445,9 +484,13 @@ impl Runtime {
             .request
             .as_mut()
             .context("viewport retired during resize")?
-            .stage = Stage::Settle(target_dpi, monitor_dpi);
+            .stage = Stage::Settle {
+            target_dpi,
+            monitor_dpi,
+            owned_resize: false,
+        };
         self.observed = 0;
-        self.settle_viewport(request, target_dpi, monitor_dpi)
+        self.settle_viewport(request, target_dpi, monitor_dpi, false)
     }
 
     fn settle_viewport(
@@ -455,6 +498,7 @@ impl Runtime {
         request: Request,
         target_dpi: Option<u32>,
         monitor_dpi: u32,
+        owned_resize: bool,
     ) -> Result<()> {
         self.require_observed()?;
         self.state
@@ -464,7 +508,7 @@ impl Runtime {
             .source
             .as_mut()
             .context("viewport source retired")?;
-        source.record_viewport_applied()?;
+        source.record_viewport_settled(owned_resize)?;
         // Refresh even for pure DPI changes with identical client bounds.
         let floor = self.window_capture_barrier(request.connection, request.attachment)?;
         self.viewport
@@ -516,7 +560,12 @@ impl Runtime {
                 anyhow::bail!("expected an APP frame");
             };
             let snapshot = source.target.snapshot()?;
-            let actual = native::monitor_dpi(&source.target)?;
+            let actual = match &mut source.display {
+                // A preserved scale request still owns this connector. Never
+                // accept a same-DPI frame from a different display path/epoch.
+                Some(display) => display.observe(&self.authority, Some(&source.target))?,
+                None => native::monitor_dpi(&source.target)?,
+            };
             let observed = crate::window_stream::geometry(&snapshot, geometry.capture_origin);
             ensure!(
                 *window_id == source.target.id().value(),
@@ -629,6 +678,37 @@ impl Runtime {
 }
 
 impl Source {
+    fn begin_viewport_scale(&mut self, dpi: u32) -> Result<ResizePreparation> {
+        let prepared = self.placement.begin_scale(dpi)?;
+        if prepared == ResizePreparation::PreservedExternal {
+            self.modes.preserve_external();
+        }
+        Ok(prepared)
+    }
+
+    fn start_viewport_resize(
+        &mut self,
+        plan: native::ResizePlan,
+        deadline: Instant,
+    ) -> Result<ResizeStart> {
+        let transition = self.placement.resize_dpi_transition();
+        if self.placement.prepare_resize_plan(&plan)? == ResizePreparation::PreservedExternal {
+            self.modes.preserve_external();
+            return Ok(ResizeStart::PreservedExternal);
+        }
+        // Even a no-op must verify the earlier placement owner before settling.
+        // Cancel only this newly prepared marker: no native write was queued.
+        if plan.is_noop() {
+            self.placement.cancel_resize();
+            return Ok(ResizeStart::Unchanged);
+        }
+        if let Err(error) = self.resize.submit(&self.target, plan, transition, deadline) {
+            self.placement.cancel_resize();
+            return Err(error);
+        }
+        Ok(ResizeStart::Submitted)
+    }
+
     fn cleanup(&mut self, authority: &Authority) -> CleanupResult {
         match self.restore(authority) {
             Ok(
