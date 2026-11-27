@@ -139,6 +139,31 @@ mod tests {
     use crate::test_support::{header, surfaces};
 
     #[test]
+    fn press_coordinates_stay_signed_at_fractional_scale_and_reject_unrepresentable_motion() {
+        let origin = PressOrigin {
+            screen: [-1600, -200],
+            image: [8, 5],
+            pixels: [200, 120],
+            extent: [300, 180],
+        };
+        assert_eq!(origin.point(origin.screen), Some(origin.image));
+        assert_eq!(origin.point([-1630, -245]), Some([-12, -25]));
+        assert_eq!(origin.point([-1585, -182]), Some([18, 17]));
+        let degenerate = PressOrigin {
+            extent: [0, 180],
+            ..origin
+        };
+        assert_eq!(degenerate.point(origin.screen), None);
+        let extreme = PressOrigin {
+            screen: [i32::MIN, 0],
+            pixels: [u32::MAX, 1],
+            extent: [1, 1],
+            ..origin
+        };
+        assert_eq!(extreme.point([i32::MAX, 0]), None);
+    }
+
+    #[test]
     fn held_motion_reaches_the_last_legal_pixel_and_up_releases_there() {
         let frame = header(1, 1);
         let mut drag = Drag::default();
