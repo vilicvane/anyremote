@@ -35,18 +35,26 @@ fn anchored_client_point(
     })
 }
 
-fn native_loop(target: &TrackedWindow, snapshot: &WindowSnapshot) -> Option<GUITHREADINFO> {
+fn native_loop(
+    target: &TrackedWindow,
+    snapshot: &WindowSnapshot,
+) -> std::result::Result<GUITHREADINFO, &'static str> {
     let mut gui = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: the retained target supplies the thread identity. Only the caller's
     // initialized structure is written; no message enters the source process.
-    (unsafe { GetGUIThreadInfo(snapshot.thread_id, &mut gui) }.is_ok()
-        && gui.flags.contains(GUI_INMOVESIZE)
-        && gui.hwndMoveSize == target.hwnd()
-        && target.validate().is_ok())
-    .then_some(gui)
+    unsafe { GetGUIThreadInfo(snapshot.thread_id, &mut gui) }
+        .map_err(|_| "GUI thread unavailable")?;
+    if !gui.flags.contains(GUI_INMOVESIZE) {
+        return Err("no native move/size loop");
+    }
+    if gui.hwndMoveSize != target.hwnd() {
+        return Err("another window owns the move/size loop");
+    }
+    target.validate().map_err(|_| "root identity changed")?;
+    Ok(gui)
 }
 
 /// A composed frame can contain an owned popup alongside the root. Only
@@ -145,7 +153,7 @@ impl Press {
         {
             return None;
         }
-        let gui = native_loop(&view.target, current)?;
+        let gui = native_loop(&view.target, current).ok()?;
         self.motion
             .observe(&self.original, current, self.observe_resize)
             .map(|motion| (motion, gui.hwndCapture))
@@ -743,7 +751,7 @@ impl Runtime {
                 && !current.maximized,
             "source drag target changed"
         );
-        let gui = native_loop(&view.target, &current);
+        let gui = native_loop(&view.target, &current).ok();
         if gui.is_some() {
             press.motion = press
                 .motion

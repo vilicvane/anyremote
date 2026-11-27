@@ -84,6 +84,39 @@ impl Pending {
         true
     }
 
+    fn queue_move(
+        &mut self,
+        connection: u64,
+        request: &InputRequest,
+        unchanged: bool,
+        now: Instant,
+    ) -> std::result::Result<(), &'static str> {
+        if now >= self.deadline {
+            return Err("held motion deadline expired");
+        }
+        if !unchanged {
+            return Err("held motion scope changed");
+        }
+        if self.scope.matches(connection, request) {
+            if self.has_release() {
+                return Err("held motion arrived after left up");
+            }
+            return self
+                .push(request.clone())
+                .then_some(())
+                .ok_or("held motion queue full");
+        }
+        Err(match &request.command {
+            InputCommand::Release => "explicit input release",
+            InputCommand::PointerMove { .. } if request.observe_root_drag.is_none() => {
+                "unbound move preceded pending motion"
+            }
+            InputCommand::PointerMove { .. } => "move does not match pending mapping",
+            _ if is_left_up(request) => "left up could not follow pending root motion",
+            _ => "other input preceded pending motion",
+        })
+    }
+
     fn has_release(&self) -> bool {
         self.requests.back().is_some_and(is_left_up)
     }
@@ -155,6 +188,24 @@ fn is_left_up(request: &InputRequest) -> bool {
             ..
         }
     )
+}
+
+fn command_kind(command: &InputCommand) -> &'static str {
+    match command {
+        InputCommand::PointerMove { .. } => "move",
+        InputCommand::Button {
+            button: anyremote_session::Button::Left,
+            down: false,
+            ..
+        } => "left_up",
+        InputCommand::Button { down: false, .. } => "other_button_up",
+        InputCommand::Button { down: true, .. } => "button_down",
+        InputCommand::BeginClick { .. } => "begin_click",
+        InputCommand::Release => "release",
+        InputCommand::Keyboard { .. } => "keyboard",
+        InputCommand::Text { .. } => "text",
+        InputCommand::Wheel { .. } => "wheel",
+    }
 }
 
 #[derive(Debug)]
@@ -347,7 +398,22 @@ impl Runtime {
                 return;
             }
             if self.queue_root_release_if(connection, request, |rt, scope| {
-                rt.live_held_scope().as_ref() == Some(scope) && rt.root_has_move_capture()
+                let admitted = if rt.live_held_scope().as_ref() == Some(scope) {
+                    rt.root_move_capture()
+                } else {
+                    Err("held input scope changed")
+                };
+                if let Err(reason) = admitted {
+                    crate::diagnostic!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "held_release_not_queued", "connection_id": connection,
+                            "attachment": request.attachment, "request_id": request.id,
+                            "hit_request_id": scope.hit, "reason": reason,
+                        })
+                    );
+                }
+                admitted.is_ok()
             }) {
                 // Inside the root's own system move/size loop, keep the real UP
                 // behind the actual movement. The original deadline still applies.
@@ -375,21 +441,27 @@ impl Runtime {
                 .is_some_and(|pending| pending.queue_release(connection, request))
     }
 
-    fn root_has_move_capture(&self) -> bool {
-        let Some(press) = &self.hit_tests.drag.active else {
-            return false;
-        };
-        let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
-            return false;
-        };
+    fn root_move_capture(&self) -> std::result::Result<(), &'static str> {
+        let press = self.hit_tests.drag.active.as_ref().ok_or("press ended")?;
+        let view = self
+            .active
+            .as_ref()
+            .and_then(|a| a.view.window().ok())
+            .ok_or("window detached")?;
         // The window can still be moving while we decide whether to queue the
         // UP. Only the original root's live GUI routing matters at this point.
-        view.target.id() == press.original.id
-            && native_loop(&view.target, &press.original).is_some_and(|gui| {
-                // SAFETY: Read-only foreground query on this controller's desktop.
-                gui.hwndCapture == view.target.hwnd()
-                    && unsafe { GetForegroundWindow() } == view.target.hwnd()
-            })
+        if view.target.id() != press.original.id {
+            return Err("pressed root replaced");
+        }
+        let gui = native_loop(&view.target, &press.original)?;
+        if gui.hwndCapture != view.target.hwnd() {
+            return Err("root does not hold pointer capture");
+        }
+        // SAFETY: Read-only foreground query on this controller's desktop.
+        if unsafe { GetForegroundWindow() } != view.target.hwnd() {
+            return Err("root lost foreground");
+        }
+        Ok(())
     }
 
     // The two callbacks separate retained ownership and the single attempt.
@@ -416,28 +488,27 @@ impl Runtime {
                 );
                 return;
             }
-            let same = unchanged && pending.scope.matches(connection, request);
-            let expired = Instant::now() >= pending.deadline;
-            if same
-                && !expired
-                && self
-                    .hit_tests
-                    .drag
-                    .pending
-                    .as_mut()
-                    .unwrap()
-                    .push(request.clone())
-            {
+            let pending = self.hit_tests.drag.pending.as_mut().unwrap();
+            let now = Instant::now();
+            let Err(reason) = pending.queue_move(connection, request, unchanged, now) else {
                 return;
-            }
+            };
             // A normal UP ignores its coordinates. After abandoning motion it
             // could commit a drop at the previous cursor position.
             let cancel = owns && !matches!(request.command, InputCommand::Release);
-            self.cancel_held_moves(
-                Some(connection),
-                Some(request.attachment),
-                "held motion superseded or queue expired",
+            crate::diagnostic!(
+                "{}",
+                serde_json::json!({
+                    "event": "held_motion_interrupted", "connection_id": connection,
+                    "attachment": request.attachment, "request_id": request.id,
+                    "first_request_id": pending.requests.front().map(|r| r.id),
+                    "pending_hit": pending.scope.hit, "incoming_hit": request.observe_root_drag,
+                    "incoming": command_kind(&request.command), "state": reason,
+                    "same_scope": unchanged, "owns_press": owns, "count": pending.requests.len(),
+                    "time_left_us": pending.deadline.saturating_duration_since(now).as_micros() as u64,
+                })
             );
+            self.cancel_held_moves(Some(connection), Some(request.attachment), reason);
             if cancel {
                 let cleanup = self.release_view();
                 self.record_drag_input(connection, request, false);
@@ -500,7 +571,7 @@ impl Runtime {
 
     pub(in crate::runtime) fn advance_held_moves(&mut self) {
         self.advance_held_moves_with(Self::live_held_scope, |rt, connection, request| {
-            if is_left_up(request) && !rt.root_has_move_capture() {
+            if is_left_up(request) && rt.root_move_capture().is_err() {
                 let cleanup = rt.release_view();
                 rt.reject_queued_input(
                     connection,

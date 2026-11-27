@@ -52,6 +52,47 @@ fn left_up(scope: &Scope) -> InputRequest {
     request
 }
 
+#[test]
+fn a_queue_interruption_identifies_the_incoming_sample_and_the_actual_deadline() {
+    with_pending(|runtime, _, scope, _| {
+        let pending = runtime.hit_tests.drag.pending.as_mut().unwrap();
+        let before = pending.deadline - Duration::from_millis(900);
+        let mut request = motion(scope, 101);
+        let conn = scope.connection;
+        assert_eq!(pending.queue_move(conn, &request, true, before), Ok(()));
+        assert_eq!(
+            pending.queue_move(conn, &request, false, before),
+            Err("held motion scope changed")
+        );
+        request.observe_root_drag = None;
+        assert_eq!(
+            pending.queue_move(conn, &request, true, before),
+            Err("unbound move preceded pending motion")
+        );
+        assert_eq!(
+            pending.queue_move(conn, &left_up(scope), true, before),
+            Err("left up could not follow pending root motion")
+        );
+        request.command = InputCommand::Release;
+        assert_eq!(
+            pending.queue_move(conn, &request, true, before),
+            Err("explicit input release")
+        );
+        assert_eq!(
+            pending.queue_move(conn, &request, true, pending.deadline),
+            Err("held motion deadline expired")
+        );
+        assert_eq!(
+            pending
+                .requests
+                .iter()
+                .map(|r| r.id.get())
+                .collect::<Vec<_>>(),
+            [100, 101]
+        );
+    });
+}
+
 fn queue_up(runtime: &mut Runtime, target: &TrackedWindow, scope: &Scope) {
     assert!(
         runtime.queue_root_release_if(scope.connection, &left_up(scope), |_, pending| {
