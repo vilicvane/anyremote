@@ -25,6 +25,7 @@ mod desktop_input;
 mod gesture;
 #[cfg(test)]
 mod held_move_tests;
+mod root_motion;
 pub(crate) mod system_drag;
 use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
@@ -62,6 +63,12 @@ pub enum HeldPointerBounds {
     /// Clamp ordinary movement to the client. System drag/drop uses the original
     /// point and requires it to be inside the authorized window.
     OrdinaryClient,
+}
+
+#[derive(Clone, Copy)]
+enum MotionBounds {
+    Held(HeldPointerBounds),
+    NativeMoveSize { move_grip: Option<ClientPoint> },
 }
 
 /// Result of one attempt to move the pointer during an owned left-button press.
@@ -574,7 +581,13 @@ impl InputController {
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
         let result = self
-            .prepare_pointer_move(epoch, geometry, point, false, HeldPointerBounds::Exact)
+            .prepare_pointer_move(
+                epoch,
+                geometry,
+                point,
+                false,
+                MotionBounds::Held(HeldPointerBounds::Exact),
+            )
             .and_then(|motion| self.inject_pointer_motion(motion.ok_or(Error::StateChanged)?));
         result.map(|_| ()).map_err(|error| self.fail(error))
     }
@@ -635,6 +648,40 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
         bounds: HeldPointerBounds,
+    ) -> Result<Option<ScreenPoint>, ControlError> {
+        self.try_held_move(epoch, geometry, point, MotionBounds::Held(bounds))
+    }
+
+    /// Moves the held pointer for a native root window move or resize, reporting
+    /// the submitted screen pixel. A confirmed root move/size loop stops at the
+    /// reachable display edge and can continue when the pointer moves back.
+    /// For a verified translation, pass the original grip in client coordinates
+    /// to keep the client area in its monitor's work area. An oversized axis can
+    /// pan between its two edges. Pass `None` for an undecided loop or resize.
+    /// Other capture routes validate the original, unprojected point as in
+    /// [`HeldPointerBounds::Exact`]. Ownership, observation waits and cleanup
+    /// follow [`Self::try_move_held_pointer_with_receipt`].
+    pub fn try_move_held_window_on_screen(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        move_grip: Option<ClientPoint>,
+    ) -> Result<Option<ScreenPoint>, ControlError> {
+        self.try_held_move(
+            epoch,
+            geometry,
+            point,
+            MotionBounds::NativeMoveSize { move_grip },
+        )
+    }
+
+    fn try_held_move(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        bounds: MotionBounds,
     ) -> Result<Option<ScreenPoint>, ControlError> {
         self.check_epoch(epoch)?;
         let original = self.pointer_targets.iter().any(|(button, target)| {
@@ -910,7 +957,7 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
         wait_for_observation: bool,
-        bounds: HeldPointerBounds,
+        bounds: MotionBounds,
     ) -> Result<Option<PreparedMotion>, Error> {
         let Some(current) =
             observed_move_geometry(self.pointer_geometry(geometry), wait_for_observation)?
@@ -965,8 +1012,14 @@ impl InputController {
         Ok(())
     }
     fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
-        self.pointer_route(0, current, point, false, HeldPointerBounds::Exact)
-            .map(|_| ())
+        self.pointer_route(
+            0,
+            current,
+            point,
+            false,
+            MotionBounds::Held(HeldPointerBounds::Exact),
+        )
+        .map(|_| ())
     }
     fn pointer_route(
         &self,
@@ -974,13 +1027,11 @@ impl InputController {
         current: &WindowSnapshot,
         point: POINT,
         allow_system: bool,
-        bounds: HeldPointerBounds,
+        bounds: MotionBounds,
     ) -> Result<(system_drag::Route, POINT), Error> {
         let _dpi = DpiScope::new()?;
-        let captures = [
-            gui_info(current.thread_id)?.hwndCapture,
-            gui_info(0)?.hwndCapture,
-        ];
+        let source_gui = gui_info(current.thread_id)?;
+        let captures = [source_gui.hwndCapture, gui_info(0)?.hwndCapture];
         let route = system_drag::capture_route(captures, |capture| {
             self.keyboard.backend().contains_native(capture)
         })?;
@@ -989,7 +1040,22 @@ impl InputController {
             .borrow()
             .as_ref()
             .is_some_and(system_drag::Drag::handed_off);
-        let point = routed_motion_point(route, handed_off, current.client, point, bounds)?;
+        let ordinary = match bounds {
+            MotionBounds::Held(bounds) => bounds,
+            MotionBounds::NativeMoveSize { move_grip } => {
+                if !handed_off
+                    && route == system_drag::CaptureRoute::Scoped
+                    && root_motion::captured(current.hwnd, &source_gui, captures)
+                {
+                    return Ok((
+                        system_drag::Route::Ready,
+                        root_motion::reachable(point, current, move_grip)?,
+                    ));
+                }
+                HeldPointerBounds::Exact
+            }
+        };
+        let point = routed_motion_point(route, handed_off, current.client, point, ordinary)?;
         if let system_drag::CaptureRoute::System(capture) = route {
             if !allow_system || !self.only_left_owned() {
                 return Err(Error::OutsideTarget);

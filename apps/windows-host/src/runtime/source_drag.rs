@@ -812,17 +812,23 @@ impl Runtime {
             )
             .map_err(deferred::prewrite_error)?;
         // Keep the original intent through the controller's actual capture
-        // decision. Only ordinary routing may clamp; a system handoff must not
-        // turn an outside destination into an authorized edge drop.
-        let bounds = if press.observe_resize && root_captured {
-            anyremote_windows_control::HeldPointerBounds::Exact
+        // decision. A system handoff must not inherit a fitted window position.
+        let translating = matches!(press.motion, Motion::Translating);
+        let delivered = if root_captured && (translating || press.observe_resize) {
+            let grip = translating
+                .then(|| anchored_client_point(press.anchor, q.point, q.point, original.client))
+                .transpose()?;
+            view.input
+                .try_move_held_window_on_screen(*epoch, &current, p, grip)?
         } else {
-            anyremote_windows_control::HeldPointerBounds::OrdinaryClient
+            view.input.try_move_held_pointer_with_receipt(
+                *epoch,
+                &current,
+                p,
+                anyremote_windows_control::HeldPointerBounds::OrdinaryClient,
+            )?
         };
-        match view
-            .input
-            .try_move_held_pointer_with_receipt(*epoch, &current, p, bounds)?
-        {
+        match delivered {
             Some(delivered) => {
                 press.submitted = Some(Submitted::applied(&current, delivered));
                 Ok(())

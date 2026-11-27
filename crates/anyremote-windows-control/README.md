@@ -213,6 +213,14 @@ A caller that tracks window translation can compare this point with the
 original press and the window's observed bounds. Windows can snap a window or
 the application can handle the drag itself, so the window still needs observing.
 
+For a root window in a native move/size loop, `try_move_held_window_on_screen`
+can report the reachable screen pixel at a display edge. Once translation is
+observed, pass the original grip relative to the client area. This keeps a
+fitting client area inside its monitor's work area. An oversized client can
+pan between its edges. Use `None` while the gesture is undecided or resizing.
+These adjustments require the pressed root to hold capture in the native
+move/size loop. Data drags keep the original destination.
+
 Coordinates use physical client pixels. Button DOWN and wheel operations submit
 their position in the same native record, without waiting for an earlier cursor
 move. Button UP uses the current position resulting from preceding ordered moves
