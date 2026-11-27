@@ -798,7 +798,9 @@ impl Runtime {
             .as_ref()
             .is_some_and(|g| g.hwndCapture == view.target.hwnd());
         let p = anchored_client_point(press.anchor, *point, q.point, current.client)?;
-        view.stream
+        let translating = matches!(press.motion, Motion::Translating);
+        let location_check = view
+            .stream
             .drag_scene(
                 *mapping_id,
                 &current,
@@ -809,12 +811,18 @@ impl Runtime {
                         || root_captured
                             && resize::capture_keeps_mapping(original, earlier, &current)
                 },
+                root_captured
+                    && translating
+                    && original.position_revision < current.position_revision,
             )
             .map_err(deferred::prewrite_error)?;
         // Keep the original intent through the controller's actual capture
         // decision. A system handoff must not inherit a fitted window position.
-        let translating = matches!(press.motion, Motion::Translating);
-        let delivered = if root_captured && (translating || press.observe_resize) {
+        let delivered = if let Some(presented) = location_check {
+            let grip = anchored_client_point(press.anchor, q.point, q.point, original.client)?;
+            view.input
+                .try_continue_captured_translation(*epoch, presented, &current, p, grip)?
+        } else if root_captured && (translating || press.observe_resize) {
             let grip = translating
                 .then(|| anchored_client_point(press.anchor, q.point, q.point, original.client))
                 .transpose()?;

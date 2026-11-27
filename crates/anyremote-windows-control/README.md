@@ -221,6 +221,14 @@ pan between its edges. Use `None` while the gesture is undecided or resizing.
 These adjustments require the pressed root to hold capture in the native
 move/size loop. Data drags keep the original destination.
 
+During translation the application can reach a new position before the
+tracker receives its location notification. If the presented and live
+snapshots describe that same intermediate placement, pass both to
+`try_continue_captured_translation` with the original grip. The controller
+checks the intervening notifications, the held press and native capture at
+submission. A change of receiver ends this path. A caller should preserve the
+original deadline and MOVE/UP order on an unsubmitted observation wait.
+
 Coordinates use physical client pixels. Button DOWN and wheel operations submit
 their position in the same native record, without waiting for an earlier cursor
 move. Button UP uses the current position resulting from preceding ordered moves

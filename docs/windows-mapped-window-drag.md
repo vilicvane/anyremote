@@ -253,6 +253,20 @@ Host `4569a7a` 在成功投递鼠标移动时保留实际提交给 Windows 的�
 - 同一配对向第二个标签右边界外 3 像素快拖时，客户端在物理松手前已失去这个映射。远端指针停在标签中心，采样结束时已持续按住超过 20 秒，Windows 的拖动窗口仍持有捕获。源 Terminal 根窗存活；稍后原测试窗重新成为前台且位于原落点时，实验机在原地单独抬起左键，捕获释放，同一个双标签窗口可以再次映射。这是实验机现场恢复，自动向后来经过指针的窗口补发松手仍会改变投放对象。[两端轨迹、窗口身份与恢复记录](../artifacts/mapped-pointer-20261127/tab-visual-client-past-bf5e264299c6/)
 
 在同一台 VIEW2 上直接向原生 Terminal 输入鼠标移动作对照，慢拖到第二个标签的右半部会换序，拖过右边界的一次操作则拆出了第二个真实根窗。随后在映射的换序路径上，以 Windows Graphics Capture 分别开启和关闭 `IncludeSecondaryWindows` 捕获同一原窗。两路各收到 32 帧，按住时两路都只有原栏和空位，而同一手势的源桌面上可见拖动中的标签。验收时要在松手前同时取源桌面、原窗捕获和客户端的画面，另行核对释放与下一次输入。[原生换序](../artifacts/mapped-pointer-20261127/tab-visual-source-inner-1b272ccad5cc/phases.png) · [原生拆窗](../artifacts/mapped-pointer-20261127/tab-visual-source-past-18088674c705/phases.png) · [两种窗口捕获的同位置画面](../artifacts/held-text-motion-20261128/tab-strip-wgc-01/inner-02/inspect.png)
+### 拖窗后的点击与系统通知
+
+在普通双机配对上，从同一处标题栏拖动 12 步，合计向左 270、向下 132 像素。旧 Host 把 Terminal 客户区左边移到了屏幕外 140 像素。映射仍画出完整标签，点击第一个标签中心时，其源屏幕坐标为 −12，选中项没有变化。点击同一个标签还留在屏内的部分则成功切换。在已取得前台的同一窗口，Host `498cb82` 将客户区左边停在屏幕坐标 0，纵向仍走完 132 像素，两端位移一致，松手后的点击成功。[旧版轨迹](../artifacts/mapped-interaction-20261128/current-trial.json) · [同一标签的可点击部分](../artifacts/mapped-interaction-20261128/click-visible.json) · [屏幕边缘的双机对照](../artifacts/mapped-interaction-20261128/constrained-focused-trial.json)
+
+ID4 的另一轮把指针请求推进到屏幕坐标 −18。旧版拒绝了这一步并取消按下，源窗随即回弹。在 `6bf6d4f` 上同一根窗仍持有按键与捕获，沿边继续移动、转回屏内、松手。随后在新画面上点击第一个标签，源窗口确认选中了它，分离时捕获和按键都已释放。已经位于屏外的任意窗口仍须单独验证。[旧版拒绝](../artifacts/drag-surface-20261128/run-21a9c705b4ad/results/events.jsonl) · [沿边移动、返回及下一次点击](../artifacts/drag-surface-20261128/run-80d0d4d2dd4a/results/events.jsonl)
+
+屏幕内有独立的中断路径。在同版双机的无边框 WinForms 窗口尝试向右下拖动 (+137, +65) 时，映射停在 (+68, +32)，源窗回到原位。第 117 号移动使用的画面与实测窗口位置修订都是 7，布局修订都是 1，输入修订从 224 变成 225。其后同一窗口实收左击、右击和一格滚轮。该次日志没有记录触发修订的事件类型。ID4 的 Terminal 对照记录到了窗口移动后送达的根窗位置通知（`EVENT_OBJECT_LOCATIONCHANGE`，对象为窗口自身）；测试这一时序要同时记录呈现的几何、源窗口实测位置、原生捕获和通知。[WinForms 双机回执](../artifacts/mapped-interaction-20261128/mouse-native-6bf.json) · [ID4 通知和位置采样](../artifacts/drag-surface-20261128/run-a5c5b7c06015/results/host.stderr.log) · [Windows 事件定义](https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants)
+
+在相同 WinForms 夹具上，加上通知记录后的三次操作都走完了 (+137, +65)。记录显示同一源窗口自身发出了位置通知，窗口快照与通知的到达顺序可交错；原失败请求没有这层记录。回归另固定一帧已经移动到中途的画面，验证只收到该根窗位置通知时能否继续，并以失去捕获和其他原生状态变化作对照。[WinForms 根窗口通知](../artifacts/mapped-interaction-20261128/pad-observation.jsonl)
+
+### 单窗口里的浮动标签
+
+ID4 同窗换序时，系统拖放接收窗口处于隐藏状态，位置在指针移动过程中保持不变。此时外部观测进程取得的系统光标和拖动图像列表都为空，同一观测器可以读到它自己启动的原生图像列表。直接对隐藏接收窗口创建 Windows Graphics Capture 返回 `E_INVALIDARG`；同一操作中源 Terminal 的窗口捕获收到两帧。另一次用 DWM 注册该接收窗口的缩略图成功，系统报告 200×110，实际检查的上方 200×72 区域显示灰色通用窗口图标。完整桌面映射可见原生浮动标签；单窗口映射沿用应用实际输出的标签栏像素，原生浮动图像的单独来源仍待确认。[同窗换序与原生对照](../artifacts/drag-surface-20261128/run-46ec73c527b9/results/events.jsonl) · [窗口捕获结果](../artifacts/drag-surface-20261128/run-a01f042ea7b8/results/pixel-status.txt) · [缩略图实拍](../artifacts/drag-surface-20261128/run-5e9bddcdea88/results/thumb-Magenta.png)
+
 ### 换序后的键盘输入
 
 在普通双机配对上，用两个标签分别读取自己控制台的输入。每次在映射窗口输入

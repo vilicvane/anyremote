@@ -109,6 +109,22 @@ impl WindowSnapshot {
             && self.layout_revision == other.layout_revision
             && Shape::from(self) == Shape::from(other)
     }
+
+    pub(crate) fn same_captured_placement(&self, other: &Self) -> bool {
+        let eligible =
+            |s: &Self| s.foreground && s.visible && s.enabled && !s.minimized && !s.maximized;
+        eligible(self)
+            && eligible(other)
+            && self.hwnd == other.hwnd
+            && self.pid == other.pid
+            && self.thread_id == other.thread_id
+            && self.owner == other.owner
+            && self.layout_matches(other)
+            && self.window == other.window
+            && self.client == other.client
+            && self.position_revision == other.position_revision
+            && self.input_revision < other.input_revision
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +184,7 @@ impl Drop for Desktop {
 }
 
 pub(crate) struct Observation {
+    capture_floor: u64,
     pub(crate) revision: u64,
     pub(crate) closed: bool,
     pub(crate) lost: bool,
@@ -177,6 +194,22 @@ pub(crate) struct Observation {
 struct Registration {
     lease: Weak<Lease>,
     events: Arc<AtomicU64>,
+    // Earliest input stamp from which only root location hints may be bridged.
+    location_floor: u64,
+}
+
+impl Registration {
+    fn only_location_events(
+        &self,
+        from: u64,
+        through: u64,
+        capture_floor: u64,
+    ) -> Result<bool, Error> {
+        if self.events.load(Ordering::Acquire) != through {
+            return Err(Error::StateChanged);
+        }
+        Ok(from < through && self.location_floor.max(capture_floor) <= from)
+    }
 }
 
 impl Observation {
@@ -187,7 +220,7 @@ impl Observation {
         }
     }
 
-    fn observe(&mut self, hwnd: usize, global: bool) {
+    fn observe_event(&mut self, hwnd: usize, global: bool, kind: u32) {
         if self.closed {
             return;
         }
@@ -197,12 +230,25 @@ impl Observation {
         };
         self.revision = next;
         if global {
-            for registration in self.windows.values() {
+            for registration in self.windows.values_mut() {
                 registration.events.store(next, Ordering::Release);
+                registration.location_floor = next;
             }
-        } else if let Some(registration) = self.windows.get(&hwnd) {
+        } else if let Some(registration) = self.windows.get_mut(&hwnd) {
             registration.events.store(next, Ordering::Release);
+            if kind != EVENT_OBJECT_LOCATIONCHANGE {
+                registration.location_floor = next;
+            }
+        } else if hwnd == 0 && kind != 0 {
+            // Menu and capture transitions normally only wake observers. They
+            // also break continuity for a MOVE relying on an earlier capture.
+            self.capture_floor = next;
         }
+    }
+
+    #[cfg(test)]
+    fn observe(&mut self, hwnd: usize, global: bool) {
+        self.observe_event(hwnd, global, 0);
     }
 }
 
@@ -242,8 +288,12 @@ impl Shared {
 
     /// Signaling the event is nonblocking; no user callbacks run under the lock.
     pub(crate) fn observe(&self, hwnd: usize, global: bool) {
+        self.observe_event(hwnd, global, 0);
+    }
+
+    pub(crate) fn observe_event(&self, hwnd: usize, global: bool, kind: u32) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.observe(hwnd, global);
+        state.observe_event(hwnd, global, kind);
         self.notify();
     }
 }
@@ -302,6 +352,7 @@ impl WindowTracker {
             drag: Default::default(),
             drag_interest: Default::default(),
             state: Mutex::new(Observation {
+                capture_floor: 1,
                 revision: 1,
                 closed: false,
                 lost: false,
@@ -441,6 +492,7 @@ impl WindowTracker {
                 Registration {
                     lease: Arc::downgrade(&lease),
                     events: lease.events.clone(),
+                    location_floor: revision,
                 },
             );
         }
@@ -526,6 +578,20 @@ impl Drop for WindowTracker {
 pub struct TrackedWindow(Arc<Lease>);
 
 impl TrackedWindow {
+    pub(crate) fn only_location_events(&self, from: u64, through: u64) -> Result<bool, Error> {
+        let state = self
+            .0
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        check_state(&state)?;
+        let registration = state.windows.get(&self.0.hwnd).ok_or(Error::StaleTarget)?;
+        if !Arc::ptr_eq(&registration.events, &self.0.events) {
+            return Err(Error::StaleTarget);
+        }
+        registration.only_location_events(from, through, state.capture_floor)
+    }
     pub(crate) fn observe_drag_actions(
         &self,
         desktop: &crate::desktop::Desktop,
@@ -753,6 +819,10 @@ impl TrackedWindow {
                 .checked_add(1)
                 .ok_or(Error::ObservationLost)?;
             self.0.events.store(state.revision, Ordering::Release);
+            let revision = state.revision;
+            if let Some(entry) = state.windows.get_mut(&self.0.hwnd) {
+                entry.location_floor = revision;
+            }
             self.0.shared.notify();
         }
         snapshot.input_revision = self.0.events.load(Ordering::Acquire);
@@ -996,12 +1066,14 @@ mod tests {
                     Registration {
                         lease: Weak::new(),
                         events,
+                        location_floor: 1,
                     },
                 )
             })
             .collect();
         (
             Observation {
+                capture_floor: 1,
                 revision: 1,
                 closed: false,
                 lost: false,
@@ -1024,6 +1096,53 @@ mod tests {
         state.observe(99, false);
         assert_eq!(first.load(Ordering::Acquire), 3);
         assert_eq!(second.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn only_location_hints_on_the_retained_root_bridge_a_frame_during_translation() {
+        for barrier in [
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_CAPTUREEND,
+            EVENT_SYSTEM_MENUSTART,
+            EVENT_OBJECT_STATECHANGE,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_SYSTEM_MOVESIZEEND,
+        ] {
+            let (mut state, _, _) = observation();
+            let emit = |state: &mut Observation, kind, hwnd| {
+                let (target, global) =
+                    crate::watch::event_scope(kind, hwnd, OBJID_WINDOW.0, 0).unwrap();
+                state.observe_event(target, global, kind);
+                state.revision
+            };
+            let first = emit(&mut state, EVENT_OBJECT_LOCATIONCHANGE, 10);
+            emit(&mut state, EVENT_OBJECT_LOCATIONCHANGE, 20);
+            let second = emit(&mut state, EVENT_OBJECT_LOCATIONCHANGE, 10);
+            assert!(
+                state.windows[&10]
+                    .only_location_events(1, second, state.capture_floor)
+                    .unwrap()
+            );
+            assert!(matches!(
+                state.windows[&10].only_location_events(1, first, state.capture_floor),
+                Err(Error::StateChanged)
+            ));
+            emit(&mut state, barrier, 10);
+            let next = emit(&mut state, EVENT_OBJECT_LOCATIONCHANGE, 10);
+            assert!(
+                !state.windows[&10]
+                    .only_location_events(second, next, state.capture_floor)
+                    .unwrap(),
+                "event {barrier}"
+            );
+            let later = emit(&mut state, EVENT_OBJECT_LOCATIONCHANGE, 10);
+            assert!(
+                state.windows[&10]
+                    .only_location_events(next, later, state.capture_floor)
+                    .unwrap()
+            );
+        }
     }
 
     #[test]
@@ -1197,5 +1316,30 @@ mod tests {
         moved = original.clone();
         moved.id = WindowId(2);
         assert!(!original.layout_matches(&moved));
+    }
+
+    #[test]
+    fn captured_translation_requires_the_exact_intermediate_placement() {
+        let mut frame = snapshot();
+        frame.foreground = true;
+        frame.position_revision = 7;
+        frame.input_revision = 224;
+        let mut live = frame.clone();
+        live.input_revision = 225;
+        assert!(frame.same_captured_placement(&live));
+        assert!(!live.same_captured_placement(&frame));
+        for change in [
+            |s: &mut WindowSnapshot| s.position_revision += 2,
+            |s: &mut WindowSnapshot| s.layout_revision += 2,
+            |s: &mut WindowSnapshot| s.client.top += 1,
+            |s: &mut WindowSnapshot| s.window.right += 1,
+            |s: &mut WindowSnapshot| s.foreground = false,
+            |s: &mut WindowSnapshot| s.owner = Some(HWND(2 as _)),
+            |s: &mut WindowSnapshot| s.id = WindowId(2),
+        ] {
+            let mut changed = live.clone();
+            change(&mut changed);
+            assert!(!frame.same_captured_placement(&changed));
+        }
     }
 }

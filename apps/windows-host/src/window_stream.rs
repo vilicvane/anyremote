@@ -309,6 +309,8 @@ impl WindowStream {
     /// is anchored at DOWN and revalidated by the input controller directly
     /// against the live window. In a composed scene both the presented point
     /// and the native destination must belong to the original root.
+    /// Return the presented snapshot when only the controller's stricter
+    /// captured-translation check can admit this MOVE.
     pub fn drag_scene(
         &self,
         mapping_id: u64,
@@ -316,7 +318,8 @@ impl WindowStream {
         point: ClientPoint,
         check_root: impl FnOnce([i32; 2]) -> Result<()>,
         native_change: impl FnOnce(&WindowSnapshot) -> bool,
-    ) -> Result<()> {
+        captured_translation: bool,
+    ) -> Result<Option<&WindowSnapshot>> {
         let visible = self.visible();
         let m = self
             .mappings
@@ -369,8 +372,9 @@ impl WindowStream {
             old.foreground && old.enabled && old.visible && !old.minimized && !old.maximized,
             "held motion was presented for an ineligible root"
         );
+        let location_check = !same_input(old, now) && !native_change(old);
         ensure!(
-            same_input(old, now) || native_change(old),
+            !location_check || captured_translation,
             "held motion mapping changed (input {}->{}, position {}->{}, layout {}->{})",
             old.input_revision,
             now.input_revision,
@@ -382,7 +386,7 @@ impl WindowStream {
         if !same_input(now, &self.root.snapshot()?) {
             return Err(anyremote_windows_control::Error::StateChanged.into());
         }
-        Ok(())
+        Ok(location_check.then_some(old))
     }
 }
 

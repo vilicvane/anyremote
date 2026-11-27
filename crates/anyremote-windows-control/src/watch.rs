@@ -49,7 +49,7 @@ unsafe extern "system" fn event(
                 time,
             });
         if let Some((target, global)) = event_scope(event, hwnd.0 as usize, object, child) {
-            shared.observe(target, global);
+            shared.observe_event(target, global, event);
         } else if drag {
             // Advance the consumable observer revision without touching any
             // window's input/layout revision. Reading/defer never self-wakes.
