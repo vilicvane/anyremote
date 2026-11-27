@@ -244,3 +244,10 @@ Host `4569a7a` 在成功投递鼠标移动时保留实际提交给 Windows 的�
 工作站使用的普通客户端 `afeb5db` 与 Host `4569a7a` 重做上述两次拖动，四边位移、松手和后续点击均通过。普通客户端与旧 Host `8bdf82f` 也在空闲测试配对上完成了打开已有窗口、首帧后转焦和关闭映射。[普通包拖拽回执](../artifacts/mapped-pointer-20261127/centered-4569a7a-normal.json) · [新客户端与旧 Host 的对照](../artifacts/mapped-pointer-20261127/mixed-workstation-versions.json)
 
 工作站切换时，旧 Host 通过原配对返回的 `Status` 中附件数为 0，输入租约仍是 `Releasing(5)`。新客户端自动重连后能列出原有窗口，但打开已有文本窗口时，Host 报告鼠标捕获已越过原输入范围，前一窗口的输入清理尚未完成。检查此类问题时，应同时核对新映射和旧输入租约。[只读租约](../artifacts/mapped-pointer-20261127/workstation-afeb-lease.json) · [原测试窗口的打开回执](../artifacts/mapped-pointer-20261127/workstation-afeb-oldhost/workstation-smoke.json)
+
+### Terminal 标签换序时的画面和松手
+
+用有两个可区分标签的原生 Terminal，同时记录源桌面和映射窗口的标签栏。按住第一个标签，经过第二个标签中心，在其右半部停一下再松手。另测快速经过右边界的路径。用两端实测客户区换算指针位置，记录按住期间的两处画面、松手后的标签顺序，以及下一次能否打开原有窗口。
+
+- UI2 客户端 `afeb5db` 与 VIEW2 Host `4569a7a` 均使用正式包。在 96 DPI、一比一显示时，指针停在第二个标签宽度的 72% 处。源桌面可见跟随指针的标签，映射里只看见留在原栏中的内容。松手后两端都由 A、B 变为 B、A，原窗位置保持不变，按键和捕获均已释放。过程截图左右分别来自源桌面和映射窗口，不能据此单独认定拖影由哪个 HWND 提供。[按下、悬停和松手的并排画面](../artifacts/mapped-pointer-20261127/tab-visual-client-inner-57316d368507/phases.png)
+- 同一配对向第二个标签右边界外 3 像素快拖时，客户端在物理松手前已失去这个映射。远端指针停在标签中心，采样结束时已持续按住超过 20 秒，Windows 的拖动窗口仍持有捕获。源 Terminal 根窗存活；稍后原测试窗重新成为前台且位于原落点时，实验机在原地单独抬起左键，捕获释放，同一个双标签窗口可以再次映射。这是实验机现场恢复，自动向后来经过指针的窗口补发松手仍会改变投放对象。[两端轨迹、窗口身份与恢复记录](../artifacts/mapped-pointer-20261127/tab-visual-client-past-bf5e264299c6/)
