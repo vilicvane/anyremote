@@ -51,8 +51,62 @@ pub struct ScreenPoint {
 
 struct PreparedMotion {
     input: MOUSEINPUT,
-    point: POINT,
+    destination: MotionDestination,
     window: WindowId,
+}
+
+struct MotionDestination {
+    point: POINT,
+    translation_revision: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct TranslationHistory {
+    first: u64,
+    latest: u64,
+}
+
+impl TranslationHistory {
+    fn submitted(previous: Option<Self>, revision: u64) -> Self {
+        Self {
+            first: previous.map_or(revision, |p| p.first),
+            latest: revision,
+        }
+    }
+
+    fn check_from(self, frame: u64, live: u64) -> Result<u64, Error> {
+        if self.first <= frame && frame < live && self.latest <= live {
+            Ok(frame.min(self.latest))
+        } else {
+            Err(Error::StaleGeometry)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapturedFrame<'a> {
+    presented: &'a WindowSnapshot,
+    history: Option<TranslationHistory>,
+}
+
+impl CapturedFrame<'_> {
+    fn check_from(self, current: &WindowSnapshot) -> Result<u64, Error> {
+        if !self
+            .presented
+            .same_captured_placement(current, self.history.map(|h| h.first))
+        {
+            return Err(Error::StaleGeometry);
+        }
+        let frame = self.presented.input_revision;
+        if self.presented.position_revision == current.position_revision {
+            return Ok(frame);
+        }
+        // The presented frame and the latest actual captured MOVE must belong
+        // to the same uninterrupted interval, in either arrival order.
+        self.history
+            .ok_or(Error::StaleGeometry)?
+            .check_from(frame, current.input_revision)
+    }
 }
 
 /// Coordinate policy for a held movement after validating its native receiver.
@@ -70,7 +124,7 @@ enum MotionBounds<'a> {
     Held(HeldPointerBounds),
     NativeMoveSize {
         move_grip: Option<ClientPoint>,
-        location_frame: Option<&'a WindowSnapshot>,
+        location_frame: Option<CapturedFrame<'a>>,
     },
 }
 
@@ -211,7 +265,8 @@ impl Drop for Recovery {
 
 #[derive(Clone)]
 enum PointerTarget {
-    Window(TrackedWindow),
+    // Only successful MOVEs in this DOWN's native translation carry history.
+    Window(TrackedWindow, Option<TranslationHistory>),
     Desktop(PointerOrigin),
 }
 
@@ -407,7 +462,7 @@ impl InputController {
 
     fn held_on_primary(&self) -> bool {
         let keys = self.keyboard.state();
-        let [(Button::Left, PointerTarget::Window(origin))] = self.pointer_targets.as_slice()
+        let [(Button::Left, PointerTarget::Window(origin, _))] = self.pointer_targets.as_slice()
         else {
             return false;
         };
@@ -530,7 +585,7 @@ impl InputController {
                 },
             )?;
             self.pointer_targets
-                .push((button, PointerTarget::Window(target)));
+                .push((button, PointerTarget::Window(target, None)));
             if let Some(drag) = &mut drag {
                 drag.committed();
             }
@@ -704,7 +759,47 @@ impl InputController {
             point,
             MotionBounds::NativeMoveSize {
                 move_grip: Some(grip),
-                location_frame: Some(presented),
+                location_frame: Some(CapturedFrame {
+                    presented,
+                    history: None,
+                }),
+            },
+        )
+    }
+
+    /// Continues a held native window translation, including a return to the
+    /// exact rectangle of a presented frame after intervening translations.
+    /// A revisited frame must come from this press after a MOVE was submitted
+    /// under the root's native move capture. The layout and input eligibility
+    /// must have remained stable. Capture, menu and non-location events since
+    /// the frame invalidate it. The destination is rechecked against live capture.
+    /// Other semantics follow [`Self::try_continue_captured_translation`].
+    pub fn try_translate_from_captured_frame(
+        &mut self,
+        epoch: u64,
+        presented: &WindowSnapshot,
+        current: &WindowSnapshot,
+        point: ClientPoint,
+        grip: ClientPoint,
+    ) -> Result<Option<ScreenPoint>, ControlError> {
+        let history = self
+            .pointer_targets
+            .iter()
+            .find_map(|(button, target)| match target {
+                PointerTarget::Window(root, start)
+                    if *button == Button::Left && root.id() == current.id =>
+                {
+                    *start
+                }
+                _ => None,
+            });
+        self.try_held_move(
+            epoch,
+            current,
+            point,
+            MotionBounds::NativeMoveSize {
+                move_grip: Some(grip),
+                location_frame: Some(CapturedFrame { presented, history }),
             },
         )
     }
@@ -719,7 +814,7 @@ impl InputController {
         self.check_epoch(epoch)?;
         let original = self.pointer_targets.iter().any(|(button, target)| {
             *button == Button::Left
-                && matches!(target, PointerTarget::Window(root) if root.id() == geometry.id)
+                && matches!(target, PointerTarget::Window(root, _) if root.id() == geometry.id)
         });
         if !original || !self.only_left_owned() {
             return Err(ControlError {
@@ -779,7 +874,7 @@ impl InputController {
             )?;
             if let Some((_, target)) = prepared {
                 self.pointer_targets
-                    .push((button, PointerTarget::Window(target)));
+                    .push((button, PointerTarget::Window(target, None)));
             } else if !self.buttons.contains(button) {
                 self.pointer_targets.retain(|(owned, _)| *owned != button);
             }
@@ -998,15 +1093,13 @@ impl InputController {
             return Ok(None);
         };
         if let MotionBounds::NativeMoveSize {
-            location_frame: Some(presented),
+            location_frame: Some(frame),
             ..
         } = bounds
         {
-            if !presented.same_captured_placement(&current) {
-                return Err(Error::StaleGeometry);
-            }
+            let from = frame.check_from(&current)?;
             let root = self.keyboard.backend().find(current.id)?;
-            match root.only_location_events(presented.input_revision, current.input_revision) {
+            match root.only_location_events(from, current.input_revision) {
                 Ok(true) => {}
                 Ok(false) => return Err(Error::StaleGeometry),
                 Err(Error::StateChanged) => return Ok(None),
@@ -1014,25 +1107,36 @@ impl InputController {
             }
         }
         let requested = screen_point(&current, point)?;
-        let (route, point) = self.pointer_route(epoch, &current, requested, true, bounds)?;
-        match route {
-            system_drag::Route::Ready => Ok(Some(PreparedMotion {
-                input: absolute_motion(point)?,
-                point,
-                window: current.id,
-            })),
-            system_drag::Route::AwaitingEvidence => Ok(None),
-        }
+        let Some(destination) = self.pointer_route(epoch, &current, requested, true, bounds)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedMotion {
+            input: absolute_motion(destination.point)?,
+            destination,
+            window: current.id,
+        }))
     }
 
-    fn inject_pointer_motion(&self, prepared: PreparedMotion) -> Result<ScreenPoint, Error> {
+    fn inject_pointer_motion(&mut self, prepared: PreparedMotion) -> Result<ScreenPoint, Error> {
         inject_mouse(prepared.input)?;
+        let MotionDestination {
+            point,
+            translation_revision,
+        } = prepared.destination;
+        if let [(Button::Left, PointerTarget::Window(root, history))] =
+            self.pointer_targets.as_mut_slice()
+            && root.id() == prepared.window
+        {
+            *history = translation_revision
+                .map(|revision| TranslationHistory::submitted(*history, revision));
+        }
         if let Some(drag) = self.system_drag.borrow_mut().as_mut() {
-            drag.moved(prepared.window, prepared.point);
+            drag.moved(prepared.window, point);
         }
         Ok(ScreenPoint {
-            x: prepared.point.x,
-            y: prepared.point.y,
+            x: point.x,
+            y: point.y,
         })
     }
 
@@ -1077,7 +1181,7 @@ impl InputController {
         point: POINT,
         allow_system: bool,
         bounds: MotionBounds<'_>,
-    ) -> Result<(system_drag::Route, POINT), Error> {
+    ) -> Result<Option<MotionDestination>, Error> {
         let _dpi = DpiScope::new()?;
         let source_gui = gui_info(current.thread_id)?;
         let captures = [source_gui.hwndCapture, gui_info(0)?.hwndCapture];
@@ -1099,10 +1203,10 @@ impl InputController {
                     && route == system_drag::CaptureRoute::Scoped
                     && root_motion::captured(current.hwnd, &source_gui, captures)
                 {
-                    return Ok((
-                        system_drag::Route::Ready,
-                        root_motion::reachable(point, current, move_grip)?,
-                    ));
+                    return Ok(Some(MotionDestination {
+                        point: root_motion::reachable(point, current, move_grip)?,
+                        translation_revision: move_grip.map(|_| current.input_revision),
+                    }));
                 }
                 if location_frame.is_some() {
                     return Err(Error::OutsideTarget);
@@ -1111,6 +1215,10 @@ impl InputController {
             }
         };
         let point = routed_motion_point(route, handed_off, current.client, point, ordinary)?;
+        let destination = MotionDestination {
+            point,
+            translation_revision: None,
+        };
         if let system_drag::CaptureRoute::System(capture) = route {
             if !allow_system || !self.only_left_owned() {
                 return Err(Error::OutsideTarget);
@@ -1121,10 +1229,10 @@ impl InputController {
                 .as_mut()
                 .ok_or(Error::OutsideTarget)?
                 .route(epoch, current, capture, point)
-                .map(|route| (route, point));
+                .map(|route| (route == system_drag::Route::Ready).then_some(destination));
         }
         if !self.buttons.is_empty() && route == system_drag::CaptureRoute::Scoped {
-            return Ok((system_drag::Route::Ready, point));
+            return Ok(Some(destination));
         }
         if !current.client.contains(point.x, point.y) {
             return Err(Error::OutsideTarget);
@@ -1132,7 +1240,7 @@ impl InputController {
         // SAFETY: Hit test of a value coordinate, without sending window messages.
         let hit = unsafe { WindowFromPoint(point) };
         if belongs(current.hwnd, hit) {
-            Ok((system_drag::Route::Ready, point))
+            Ok(Some(destination))
         } else {
             Err(Error::OutsideTarget)
         }
@@ -1160,7 +1268,7 @@ impl InputController {
             .iter()
             .find_map(|(owned, target)| {
                 if *owned == button
-                    && let PointerTarget::Window(target) = target
+                    && let PointerTarget::Window(target, _) = target
                 {
                     return Some(target);
                 }
@@ -1317,7 +1425,7 @@ fn cancel_pointer(
             .iter()
             .map(|origin| match origin {
                 PointerTarget::Desktop(origin) => origin.clone(),
-                PointerTarget::Window(_) => unreachable!("one controller has one input grant"),
+                PointerTarget::Window(..) => unreachable!("one controller has one input grant"),
             })
             .collect::<Vec<_>>();
         gesture.cancel(&origins)?;
@@ -1350,7 +1458,7 @@ fn cancel_pointer(
     // Without current capture, the DOWN may still be in the native queue. Keep
     // the existing bounded WM_CANCELMODE precaution for each actual DOWN target.
     for target in origins {
-        let PointerTarget::Window(target) = target else {
+        let PointerTarget::Window(target, _) = target else {
             unreachable!("one controller has one input grant")
         };
         if !cancelled.contains(&target.id()) {
@@ -1740,6 +1848,18 @@ fn normalize(value: i32, origin: i32, extent: i32) -> Result<i32, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returned_frame_and_last_submitted_move_must_share_the_observed_interval() {
+        let first = TranslationHistory::submitted(None, 2200);
+        assert_eq!(first.check_from(2213, 2263).unwrap(), 2200);
+        let later = TranslationHistory::submitted(Some(first), 2258);
+        assert_eq!(later.check_from(2213, 2263).unwrap(), 2213);
+        assert!(later.check_from(2199, 2263).is_err());
+        assert!(later.check_from(2213, 2257).is_err());
+        let new_press = TranslationHistory::submitted(None, 2264);
+        assert!(new_press.check_from(2213, 2265).is_err());
+    }
     #[test]
     fn absolute_coordinates_land_in_the_requested_signed_screen_pixel() {
         for extent in [1, 1920, 3840, 50000, 65536] {

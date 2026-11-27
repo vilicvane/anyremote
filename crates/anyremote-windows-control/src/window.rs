@@ -109,7 +109,11 @@ impl WindowSnapshot {
             && Shape::from(self) == Shape::from(other)
     }
 
-    pub(crate) fn same_captured_placement(&self, other: &Self) -> bool {
+    pub(crate) fn same_captured_placement(
+        &self,
+        other: &Self,
+        translation_start: Option<u64>,
+    ) -> bool {
         let eligible =
             |s: &Self| s.foreground && s.visible && s.enabled && !s.minimized && !s.maximized;
         eligible(self)
@@ -121,7 +125,12 @@ impl WindowSnapshot {
             && self.layout_matches(other)
             && self.window == other.window
             && self.client == other.client
-            && self.position_revision == other.position_revision
+            && (self.position_revision == other.position_revision
+                || translation_start.is_some_and(|start| start <= self.input_revision)
+                    && other
+                        .position_revision
+                        .checked_sub(self.position_revision)
+                        .is_some_and(|steps| steps >= 2))
             && self.input_revision < other.input_revision
     }
 }
@@ -193,7 +202,7 @@ pub(crate) struct Observation {
 struct Registration {
     lease: Weak<Lease>,
     events: Arc<AtomicU64>,
-    // Earliest input stamp from which only root location hints may be bridged.
+    // Latest input stamp that was neither a root location hint nor a measured translation.
     location_floor: u64,
 }
 
@@ -212,6 +221,70 @@ impl Registration {
 }
 
 impl Observation {
+    fn record_sample(
+        &mut self,
+        snapshot: &mut WindowSnapshot,
+        previous: Option<&WindowSnapshot>,
+        events: &AtomicU64,
+    ) -> Result<bool, Error> {
+        let mut moved = false;
+        let mut other_change = false;
+        if let Some(previous) = previous {
+            snapshot.position_revision = previous.position_revision;
+            snapshot.layout_revision = previous.layout_revision;
+            if (
+                snapshot.window.left,
+                snapshot.window.top,
+                snapshot.client.left,
+                snapshot.client.top,
+            ) != (
+                previous.window.left,
+                previous.window.top,
+                previous.client.left,
+                previous.client.top,
+            ) {
+                snapshot.position_revision = snapshot
+                    .position_revision
+                    .checked_add(1)
+                    .ok_or(Error::ObservationLost)?;
+                moved = true;
+            }
+            if Shape::from(&*snapshot) != Shape::from(previous) {
+                snapshot.layout_revision = snapshot
+                    .layout_revision
+                    .checked_add(1)
+                    .ok_or(Error::ObservationLost)?;
+                other_change = true;
+            }
+            other_change |= (
+                snapshot.visible,
+                snapshot.enabled,
+                snapshot.minimized,
+                snapshot.maximized,
+                snapshot.foreground,
+                snapshot.owner,
+            ) != (
+                previous.visible,
+                previous.enabled,
+                previous.minimized,
+                previous.maximized,
+                previous.foreground,
+                previous.owner,
+            );
+        }
+        if moved || other_change {
+            self.revision = self.revision.checked_add(1).ok_or(Error::ObservationLost)?;
+            events.store(self.revision, Ordering::Release);
+            let revision = self.revision;
+            if other_change && let Some(entry) = self.windows.get_mut(&(snapshot.hwnd.0 as usize)) {
+                entry.location_floor = revision;
+            }
+        }
+        snapshot.input_revision = events.load(Ordering::Acquire);
+        snapshot.revision = self.revision;
+        Ok(moved || other_change)
+    }
+
     fn wake_cleanup(&mut self) {
         match self.revision.checked_add(1) {
             Some(next) => self.revision = next,
@@ -768,64 +841,9 @@ impl TrackedWindow {
         if before != self.0.events.load(Ordering::Acquire) {
             return Err(Error::StateChanged);
         }
-        let mut changed = false;
-        if let Some(previous) = previous.as_ref() {
-            snapshot.position_revision = previous.position_revision;
-            snapshot.layout_revision = previous.layout_revision;
-            if (
-                snapshot.window.left,
-                snapshot.window.top,
-                snapshot.client.left,
-                snapshot.client.top,
-            ) != (
-                previous.window.left,
-                previous.window.top,
-                previous.client.left,
-                previous.client.top,
-            ) {
-                snapshot.position_revision = snapshot
-                    .position_revision
-                    .checked_add(1)
-                    .ok_or(Error::ObservationLost)?;
-                changed = true;
-            }
-            if Shape::from(&snapshot) != Shape::from(previous) {
-                snapshot.layout_revision = snapshot
-                    .layout_revision
-                    .checked_add(1)
-                    .ok_or(Error::ObservationLost)?;
-                changed = true;
-            }
-            changed |= (
-                snapshot.visible,
-                snapshot.enabled,
-                snapshot.minimized,
-                snapshot.maximized,
-                snapshot.foreground,
-                snapshot.owner,
-            ) != (
-                previous.visible,
-                previous.enabled,
-                previous.minimized,
-                previous.maximized,
-                previous.foreground,
-                previous.owner,
-            );
-        }
-        if changed {
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .ok_or(Error::ObservationLost)?;
-            self.0.events.store(state.revision, Ordering::Release);
-            let revision = state.revision;
-            if let Some(entry) = state.windows.get_mut(&self.0.hwnd) {
-                entry.location_floor = revision;
-            }
+        if state.record_sample(&mut snapshot, previous.as_ref(), &self.0.events)? {
             self.0.shared.notify();
         }
-        snapshot.input_revision = self.0.events.load(Ordering::Acquire);
-        snapshot.revision = state.revision;
         *previous = Some(snapshot.clone());
         Ok(snapshot)
     }
@@ -1305,8 +1323,8 @@ mod tests {
         frame.input_revision = 224;
         let mut live = frame.clone();
         live.input_revision = 225;
-        assert!(frame.same_captured_placement(&live));
-        assert!(!live.same_captured_placement(&frame));
+        assert!(frame.same_captured_placement(&live, None));
+        assert!(!live.same_captured_placement(&frame, None));
         for change in [
             |s: &mut WindowSnapshot| s.position_revision += 2,
             |s: &mut WindowSnapshot| s.layout_revision += 2,
@@ -1318,7 +1336,65 @@ mod tests {
         ] {
             let mut changed = live.clone();
             change(&mut changed);
-            assert!(!frame.same_captured_placement(&changed));
+            assert!(!frame.same_captured_placement(&changed, None));
+        }
+    }
+
+    #[test]
+    fn revisiting_a_position_requires_this_press_and_only_translations_since_the_frame() {
+        let changes: &[fn(&mut WindowSnapshot)] = &[
+            |_| {},
+            |s| s.enabled = false,
+            |s| s.foreground = false,
+            |s| s.owner = Some(HWND(20 as _)),
+            |s| s.visible = false,
+            |s| s.minimized = true,
+            |s| s.maximized = true,
+            |s| s.dpi = 144,
+            |s| s.client.bottom -= 1,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let (mut state, events, _) = observation();
+            let mut frame = snapshot();
+            frame.hwnd = HWND(10 as _);
+            frame.foreground = true;
+            state.observe_event(10, false, EVENT_OBJECT_LOCATIONCHANGE);
+            state.record_sample(&mut frame, None, &events).unwrap();
+            let mut away = frame.clone();
+            for r in [&mut away.client, &mut away.window] {
+                r.left += 48;
+                r.right += 48;
+            }
+            change(&mut away);
+            assert!(
+                state
+                    .record_sample(&mut away, Some(&frame), &events)
+                    .unwrap()
+            );
+            let mut returned = frame.clone();
+            assert!(
+                state
+                    .record_sample(&mut returned, Some(&away), &events)
+                    .unwrap()
+            );
+            assert_eq!(returned.position_revision, frame.position_revision + 2);
+            assert!(!frame.same_captured_placement(&returned, None));
+            assert!(!frame.same_captured_placement(&returned, Some(frame.input_revision + 1)));
+            let only_translation = state.windows[&10]
+                .only_location_events(
+                    frame.input_revision,
+                    returned.input_revision,
+                    state.capture_floor,
+                )
+                .unwrap();
+            assert_eq!(only_translation, i == 0);
+            assert_eq!(
+                frame.same_captured_placement(&returned, Some(frame.input_revision))
+                    && only_translation,
+                i == 0
+            );
+            // Ordinary input still sees the intervening native changes even on a pure round trip.
+            assert!(returned.input_revision > frame.input_revision);
         }
     }
 }

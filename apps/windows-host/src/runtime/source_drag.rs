@@ -821,7 +821,7 @@ impl Runtime {
         let delivered = if let Some(presented) = location_check {
             let grip = anchored_client_point(press.anchor, q.point, q.point, original.client)?;
             view.input
-                .try_continue_captured_translation(*epoch, presented, &current, p, grip)?
+                .try_translate_from_captured_frame(*epoch, presented, &current, p, grip)?
         } else if root_captured && (translating || press.observe_resize) {
             let grip = translating
                 .then(|| anchored_client_point(press.anchor, q.point, q.point, original.client))
