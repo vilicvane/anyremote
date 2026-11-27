@@ -1,27 +1,23 @@
 //! No application launch, HWND, UI or live Start Menu modification. Native
 //! fixtures use a unique ordinary directory and an unrelated private HKCU key.
 use super::*;
-use std::{
-    os::windows::ffi::OsStrExt,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{os::windows::ffi::OsStrExt, path::Path};
 use windows::{
     Win32::System::{Com::*, Registry::*},
     core::{Interface, PCWSTR},
 };
 
+// Both namespaces outlive a test invocation after an interrupted run. A fresh
+// GUID also keeps concurrent fixtures distinct on the same Windows clock tick.
+fn fixture_id() -> u128 {
+    // SAFETY: CoCreateGuid writes only the GUID returned by the binding.
+    unsafe { CoCreateGuid() }.unwrap().to_u128()
+}
+
 struct Files(PathBuf);
 impl Files {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "anyremote-discovery-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = std::env::temp_dir().join(format!("anyremote-discovery-{:032x}", fixture_id()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -51,16 +47,10 @@ struct RegistryFixture {
 }
 impl RegistryFixture {
     fn new() -> Self {
-        let text = format!(
-            "Software\\AnyRemoteTests\\Installed-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let text = format!("Software\\AnyRemoteTests\\Installed-{:032x}", fixture_id());
         let path = wide(text.as_ref());
         let mut key = HKEY::default();
+        let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
         // SAFETY: creates a unique test key, never touches registered App Paths.
         unsafe {
             RegCreateKeyExW(
@@ -72,11 +62,12 @@ impl RegistryFixture {
                 KEY_ALL_ACCESS,
                 None,
                 &mut key,
-                None,
+                Some(&mut disposition),
             )
             .ok()
             .unwrap();
         }
+        assert_eq!(disposition, REG_CREATED_NEW_KEY);
         Self { path, key }
     }
     fn value(&self, name: &str, text: &str, kind: REG_VALUE_TYPE) {
