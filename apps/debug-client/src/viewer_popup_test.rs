@@ -44,6 +44,7 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
         fullscreen::check_on_private_desktop();
         retire_during_native_gesture();
         cancel_native_resize_after_dpi_change();
+        captured_drag_across_two_mappings();
         exercise();
         return;
     }
@@ -81,6 +82,119 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
     unsafe { CloseDesktop(HDESK(private as *mut _)).unwrap() };
     assert_eq!(waited, WAIT_OBJECT_0, "private desktop child timed out");
     assert!(status.success(), "private desktop child failed ({status})");
+}
+
+fn captured_drag_across_two_mappings() {
+    let a = Viewer::new(true, true).unwrap();
+    let b = Viewer::new(true, true).unwrap();
+    let frame_a = test_support::header(11, 1);
+    let mut frame_b = test_support::header(22, 1);
+    frame_b.attachment = frame_a.attachment + 1;
+    let work = work_area(a.hwnd).unwrap();
+    for (viewer, frame, offset) in [(&a, &frame_a, 0), (&b, &frame_b, 300)] {
+        viewer
+            .set_picture(frame, viewer.source_crop(frame), None)
+            .unwrap();
+        // SAFETY: both windows belong to this thread's non-input desktop.
+        unsafe {
+            SetWindowPos(
+                viewer.hwnd,
+                None,
+                work.left + 20 + offset,
+                work.top + 20,
+                180,
+                180,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+        }
+    }
+    let size = b.size().unwrap();
+    let center = [(size[0] / 2) as i32, (size[1] / 2) as i32];
+    let expected = b.source_crop(&frame_b).point(center, size).unwrap();
+    let mut b_screen = POINT {
+        x: center[0],
+        y: center[1],
+    };
+    // SAFETY: send mouse messages only to A. The test never moves the system
+    // cursor. B is resolved by its actual stacking, HWND and presented crop.
+    unsafe {
+        assert!(ClientToScreen(b.surface, &mut b_screen).as_bool());
+        let send = |p: POINT| {
+            let mut local = p;
+            assert!(ScreenToClient(a.surface, &mut local).as_bool());
+            let xy = (local.x as u16 as usize) | ((local.y as u16 as usize) << 16);
+            SendMessageW(
+                a.surface,
+                WM_MOUSEMOVE,
+                Some(WPARAM(1)),
+                Some(LPARAM(xy as isize)),
+            );
+        };
+        drain();
+        SetCapture(a.surface);
+        assert_eq!(GetCapture(), a.surface);
+        send(b_screen);
+        send(POINT {
+            x: work.left + 250,
+            y: b_screen.y,
+        });
+        send(b_screen);
+        let mut disabled = frame_b.clone();
+        disabled.mapping_id += 1;
+        test_support::surfaces(&mut disabled)[0].enabled = false;
+        b.set_picture(&disabled, b.source_crop(&disabled), None)
+            .unwrap();
+        send(b_screen);
+        let mut desktop = frame_b.clone();
+        desktop.mapping_id += 2;
+        desktop.mapping = anyremote_session::media::ViewMapping::Desktop {
+            display_id: 1,
+            revision: 1,
+            bounds: [0, 0, 100, 100],
+            dpi: 96,
+        };
+        b.set_picture(&desktop, b.source_crop(&desktop), None)
+            .unwrap();
+        send(b_screen);
+        ReleaseCapture().unwrap();
+    }
+    let points: Vec<_> = drain()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Move(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(points.len(), 5);
+    let landing = anyremote_session::MappedPointerPoint {
+        attachment: frame_b.attachment,
+        mapping_id: frame_b.mapping_id,
+        point: expected,
+    };
+    assert_eq!(
+        points.iter().map(|p| p.landing).collect::<Vec<_>>(),
+        [Some(landing), None, Some(landing), None, None]
+    );
+    assert!(points.iter().all(
+        |p| p.route == Some((frame_a.attachment, frame_a.mapping_id))
+            && p.in_frame(&frame_a).is_none()
+            && p.signed_in_frame(&frame_a).is_some()
+    ));
+    // The UI loop can dispatch DOWN and UP before remote arbitration runs.
+    // The source route is initialized from the actual DOWN, even after capture
+    // is gone. A later viewer can never inherit the physical displacement.
+    let _scope = a.state.enter();
+    let start = SurfacePoint::capture(a.surface, [12, 14], WPARAM(1), true);
+    let origin = start.origin.unwrap();
+    let hit = anyremote_session::RequestId::new(41).unwrap();
+    let press = a.observe_drag(hit, 9, 1, origin, &frame_a).unwrap();
+    let screen = [b_screen.x, b_screen.y];
+    assert_eq!(
+        press.original_point(9, Some(screen)),
+        Some((hit, origin.point(screen).unwrap()))
+    );
+    assert!(press.original_point(10, Some(screen)).is_none());
 }
 
 fn retire_during_native_gesture() {

@@ -164,6 +164,7 @@ fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Resul
     let wire: KeyboardEvent = native.clone().into();
     assert_eq!(anyremote_input::KeyboardEvent::from(wire.clone()), native);
     let mut request = InputRequest {
+        gesture: None,
         observe_root_drag: None,
         observe_root_resize: false,
         id: RequestId::new(1).unwrap(),
@@ -197,6 +198,7 @@ fn wire_keeps_full_raw_repeat_and_rejects_invalid_transitions() -> anyhow::Resul
 #[test]
 fn begin_click_preserves_reset_identity_and_the_actual_button() -> anyhow::Result<()> {
     let request = InputRequest {
+        gesture: None,
         observe_root_drag: None,
         observe_root_resize: false,
         id: RequestId::new(91).unwrap(),

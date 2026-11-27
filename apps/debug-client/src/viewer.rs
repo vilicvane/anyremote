@@ -140,60 +140,17 @@ struct MappedView {
     last_viewport: Option<LocalViewport>,
 }
 
-#[derive(Clone, Copy)]
 struct Picture {
     attachment: u64,
     mapping: u64,
+    size: [u32; 2],
+    scene: anyremote_session::media::ViewMapping,
     crop: Crop,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SurfacePoint {
-    route: Option<(u64, u64)>,
-    point: Option<[i32; 2]>,
-    signed: Option<[i32; 2]>,
-    pub press: u64,
-    pub screen: Option<[i32; 2]>,
-}
-
-impl SurfacePoint {
-    fn capture(hwnd: HWND, local: [i32; 2]) -> Self {
-        let picture = current().presented.get();
-        let extent = client_extent(hwnd).ok();
-        let point = picture.and_then(|p| {
-            let size = extent?;
-            p.crop
-                .point(local, size)
-                .or_else(|| popup::image_point(local, p.crop, size))
-        });
-        let mut screen = POINT {
-            x: local[0],
-            y: local[1],
-        };
-        // SAFETY: resolve the physical screen position at dispatch, before a
-        // later remote frame can reposition the receiving native window.
-        let screen = unsafe { ClientToScreen(hwnd, &mut screen) }
-            .as_bool()
-            .then_some([screen.x, screen.y]);
-        Self {
-            screen,
-            press: current().left_press.get().map_or(0, |(press, _)| press),
-            route: picture.map(|p| (p.attachment, p.mapping)),
-            point,
-            signed: point.or_else(|| picture.and_then(|p| p.crop.signed_point(local, extent?))),
-        }
-    }
-    pub fn in_frame(self, frame: &VideoHeader) -> Option<[i32; 2]> {
-        (self.route == Some((frame.attachment, frame.mapping_id)))
-            .then_some(self.point)
-            .flatten()
-    }
-    pub fn signed_in_frame(self, frame: &VideoHeader) -> Option<[i32; 2]> {
-        (self.route == Some((frame.attachment, frame.mapping_id)))
-            .then_some(self.signed)
-            .flatten()
-    }
-}
+#[path = "viewer_pointer.rs"]
+mod pointer;
+pub(crate) use pointer::SurfacePoint;
 
 fn client_extent(hwnd: HWND) -> Result<[u32; 2]> {
     let mut rect = RECT::default();
@@ -211,7 +168,8 @@ fn layout_picture(hwnd: HWND) {
         {
             let size = current()
                 .presented
-                .get()
+                .borrow()
+                .as_ref()
                 .map_or(client, |picture| viewport::fit(picture.crop.size, client));
             let _ = MoveWindow(
                 surface,
@@ -274,8 +232,10 @@ pub(crate) fn enqueue(event: Event) {
             *latest = *current;
             return;
         }
-        if matches!(event, Event::Move(_))
-            && matches!(events.back(), Some((id, Event::Move(_))) if *id == owner)
+        if let Event::Move(next) = &event
+            && let Some((id, Event::Move(previous))) = events.back()
+            && *id == owner
+            && previous.can_replace_hover(next)
         {
             events.pop_back();
         }
@@ -336,7 +296,12 @@ unsafe extern "system" fn surface_proc(
             }
             return LRESULT(0);
         }
-        WM_MOUSEMOVE => enqueue(Event::Move(SurfacePoint::capture(hwnd, point(lparam)))),
+        WM_MOUSEMOVE => enqueue(Event::Move(SurfacePoint::capture(
+            hwnd,
+            point(lparam),
+            wparam,
+            false,
+        ))),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let down = matches!(
@@ -355,6 +320,11 @@ unsafe extern "system" fn surface_proc(
                 if down {
                     let _ = SetFocus(Some(hwnd));
                     SetCapture(hwnd);
+                    if current().contact.get() == 0 {
+                        let id = current().next_press.get().wrapping_add(1).max(1);
+                        current().next_press.set(id);
+                        current().contact.set(id);
+                    }
                     if button == Button::Left
                         && crate::hit_test::solo_left(
                             wparam.0,
@@ -366,8 +336,7 @@ unsafe extern "system" fn surface_proc(
                         current().chorded_press.set(false);
                         let [x, y] = point(lparam);
                         let mut screen = POINT { x, y };
-                        let press = current().next_press.get().wrapping_add(1).max(1);
-                        current().next_press.set(press);
+                        let press = current().contact.get();
                         current().left_press.set(
                             ClientToScreen(hwnd, &mut screen)
                                 .as_bool()
@@ -387,12 +356,15 @@ unsafe extern "system" fn surface_proc(
                 }
             }
             enqueue(Event::Button(
-                SurfacePoint::capture(hwnd, point(lparam)),
+                SurfacePoint::capture(hwnd, point(lparam), wparam, down),
                 button,
                 down,
             ));
             if !down && button == Button::Left {
                 current().left_press.set(None);
+            }
+            if !down && wparam.0 & 0x73 == 0 {
+                current().contact.set(0);
             }
             return LRESULT(1);
         }
@@ -402,7 +374,7 @@ unsafe extern "system" fn surface_proc(
             // SAFETY: Windows supplies physical screen coordinates; the thread is PMv2.
             if unsafe { ScreenToClient(hwnd, &mut local) }.as_bool() {
                 enqueue(Event::Wheel(
-                    SurfacePoint::capture(hwnd, [local.x, local.y]),
+                    SurfacePoint::capture(hwnd, [local.x, local.y], wparam, false),
                     (wparam.0 >> 16) as i16,
                     message == WM_MOUSEHWHEEL,
                 ));
@@ -410,10 +382,12 @@ unsafe extern "system" fn surface_proc(
         }
         WM_SETFOCUS => enqueue(Event::Focus(true)),
         WM_KILLFOCUS => {
+            current().contact.set(0);
             current().left_press.set(None);
             enqueue(Event::Focus(false));
         }
         WM_CANCELMODE | WM_CAPTURECHANGED if !current().releasing_capture.get() => {
+            current().contact.set(0);
             current().left_press.set(None);
             enqueue(Event::CaptureLost);
         }
@@ -524,6 +498,7 @@ unsafe extern "system" fn window_proc(
                         ) {
                             enqueue(Event::FrameGesture(press, GestureOutcome::Started));
                             current().left_press.set(None);
+                            current().contact.set(0);
                             current().releasing_capture.set(true);
                             let _ = ReleaseCapture();
                             current().releasing_capture.set(false);
@@ -852,6 +827,7 @@ impl Viewer {
                 None,
             )?
         };
+        viewer.state.primary.set(viewer.surface);
         if mapped_only {
             // SAFETY: the hidden video child and its parent are on this thread.
             unsafe {
@@ -927,12 +903,25 @@ impl Viewer {
         popup: Option<Popup>,
     ) -> Result<()> {
         let _scope = self.state.enter();
-        let old = self.state.presented.replace(Some(Picture {
-            attachment: header.attachment,
-            mapping: header.mapping_id,
-            crop,
-        }));
-        if self.state.mapped_only.get() && old.map(|p| p.crop.size) != Some(crop.size) {
+        let old_size = {
+            let mut current = self.state.presented.borrow_mut();
+            let old_size = current.as_ref().map(|p| p.crop.size);
+            if let Some(p) = current.as_mut()
+                && (p.attachment, p.mapping) == (header.attachment, header.mapping_id)
+            {
+                p.crop = crop;
+            } else {
+                *current = Some(Picture {
+                    attachment: header.attachment,
+                    mapping: header.mapping_id,
+                    size: header.size,
+                    scene: header.mapping.clone(),
+                    crop,
+                });
+            }
+            old_size
+        };
+        if self.state.mapped_only.get() && old_size != Some(crop.size) {
             layout_picture(self.hwnd);
         }
         popup::update(self.hwnd, self.surface, crop, popup)
@@ -983,7 +972,7 @@ impl Viewer {
         let work = work_area(self.hwnd)?;
         let [w, h] = outer_for_client(self.hwnd, work, dpi, extent)?;
         self.state.mapped_view.set(mapping);
-        self.state.presented.set(None);
+        self.state.presented.take();
         self.state.exact_video_resize.set(true);
         let result = (|| -> Result<()> {
             // SAFETY: position only the new mapping within its chosen monitor's work area.
@@ -1200,9 +1189,10 @@ impl Viewer {
         let _scope = self.state.enter();
         popup::clear();
         self.state.left_press.set(None);
+        self.state.contact.set(0);
         self.state.frame_gesture.set(None);
         self.state.mapped_view.set(None);
-        self.state.presented.set(None);
+        self.state.presented.take();
         // SAFETY: the viewer owns its top-level window on this GUI thread.
         unsafe {
             if self.state.modal_depth.get() != 0 {
@@ -1227,6 +1217,7 @@ impl Viewer {
     pub fn cancel_frame_gesture(&self) {
         self.state.frame_gesture.set(None);
         self.state.left_press.set(None);
+        self.state.contact.set(0);
         // SAFETY: release only capture held by our own video surface. This is
         // an intentional cancellation, including at a viewport transition.
         unsafe {
@@ -1262,7 +1253,7 @@ impl Viewer {
     pub fn clear_surface(&self) {
         let _scope = self.state.enter();
         popup::clear();
-        self.state.presented.set(None);
+        self.state.presented.take();
         self.state.surface_empty.set(true);
         // SAFETY: the old swapchain has been dropped; redraw only our child window.
         unsafe {

@@ -5,6 +5,7 @@ use anyremote_text::{Context, Failure, FailureKind, Operation, Reply, Surroundin
 
 fn input(command: TextCommand) -> InputRequest {
     InputRequest {
+        gesture: None,
         observe_root_drag: None,
         observe_root_resize: false,
         id: RequestId::new(1).unwrap(),

@@ -94,6 +94,7 @@ fn motion(scope: &Scope, id: u64) -> InputRequest {
     InputRequest {
         id: RequestId::new(id).unwrap(),
         attachment: scope.attachment,
+        gesture: None,
         observe_root_drag: Some(scope.hit),
         observe_root_resize: false,
         command: InputCommand::PointerMove {
@@ -115,6 +116,47 @@ fn replies(events: &mut mpsc::Receiver<Outbound>) -> Vec<(u64, bool)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn unadvertised_gesture_cannot_fall_through_to_ordinary_input() {
+    run(|| {
+        let (mut runtime, _peer, mut events, attachment) = broker_runtime(false, false);
+        let connection = *runtime.clients.keys().next().unwrap();
+        let press = RequestId::new(101).unwrap();
+        let request = InputRequest {
+            id: press,
+            attachment,
+            gesture: Some(anyremote_session::PointerGestureSample {
+                press,
+                over: Some(anyremote_session::MappedPointerPoint {
+                    attachment,
+                    mapping_id: 3,
+                    point: [0, 0],
+                }),
+            }),
+            observe_root_drag: None,
+            observe_root_resize: false,
+            command: InputCommand::BeginClick {
+                sequence: 1,
+                epoch: 2,
+                mapping_id: 3,
+                point: [0, 0],
+                button: anyremote_session::Button::Left,
+            },
+        };
+        request.validate().unwrap();
+        runtime.input(connection, &request);
+        assert!(
+            matches!(events.try_recv(), Ok(Outbound::Input(ServerEvent::InputResult {
+            request_id, outcome: InputOutcome::Rejected { error }, state: None, cleanup: None, ..
+        })) if request_id == press && error.message == "mapped pointer gestures were not negotiated")
+        );
+        assert!(
+            runtime.hit_tests.drag.active.is_none() && runtime.hit_tests.drag.pending.is_none()
+        );
+        assert!(events.try_recv().is_err());
+    });
 }
 
 /// Records a commit only after a successful real read. Acceptance here is a

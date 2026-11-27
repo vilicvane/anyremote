@@ -9,8 +9,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
     AppInfo, Attachment, CleanupResult, Command, ControlRequest, DisplayInfo, InputCommand,
-    InputOutcome, InputRequest, LauncherInfo, LeaseState, RequestId, ServerEvent, TextCommand,
-    ViewInfo, ViewTarget, WindowInfo, WindowsSessionInfo,
+    InputOutcome, InputRequest, LauncherInfo, LeaseState, MappedPointerPoint, PointerGestureSample,
+    RequestId, ServerEvent, TextCommand, ViewInfo, ViewTarget, WindowInfo, WindowsSessionInfo,
 };
 use serde_json::{Value, json};
 use std::{
@@ -98,6 +98,13 @@ struct Pending {
     started: Instant,
 }
 
+enum InputBinding {
+    None,
+    Root(RequestId),
+    Begin(MappedPointerPoint),
+    Gesture(PointerGestureSample),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingInput {
     Other,
@@ -138,6 +145,7 @@ pub(crate) struct ClientCore {
     pub app_audio: bool,
     pub app_audio_opus10: bool,
     pub window_mode_control: bool,
+    pub mapped_pointer_gestures: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -204,6 +212,7 @@ impl ClientCore {
             app_audio: false,
             app_audio_opus10: false,
             window_mode_control: false,
+            mapped_pointer_gestures: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -463,14 +472,43 @@ impl ClientCore {
         Ok(wire.get())
     }
     pub fn send_input(&mut self, ids: Vec<u64>, command: InputCommand, now: Instant) -> Result<()> {
-        self.send_bound_input(ids, command, None, now).map(|_| ())
+        self.submit_input(ids, command, InputBinding::None, now)
+            .map(|_| ())
     }
 
     pub fn send_bound_input(
         &mut self,
         ids: Vec<u64>,
         command: InputCommand,
-        observe_root_drag: Option<RequestId>,
+        hit: Option<RequestId>,
+        now: Instant,
+    ) -> Result<RequestId> {
+        self.submit_input(
+            ids,
+            command,
+            hit.map_or(InputBinding::None, InputBinding::Root),
+            now,
+        )
+    }
+
+    pub fn continue_pointer(
+        &mut self,
+        command: InputCommand,
+        sample: PointerGestureSample,
+        now: Instant,
+    ) -> Result<RequestId> {
+        ensure!(
+            self.mapped_pointer_gestures,
+            "mapped pointer gestures unavailable"
+        );
+        self.submit_input(vec![0], command, InputBinding::Gesture(sample), now)
+    }
+
+    fn submit_input(
+        &mut self,
+        ids: Vec<u64>,
+        command: InputCommand,
+        binding: InputBinding,
         now: Instant,
     ) -> Result<RequestId> {
         if !matches!(
@@ -504,7 +542,7 @@ impl ClientCore {
                 PendingInput::Reset
             }
             InputCommand::PointerMove { .. }
-                if observe_root_drag.is_none()
+                if matches!(binding, InputBinding::None)
                     && self.input.synchronized()
                     && !self.input.has_pressed_buttons() =>
             {
@@ -515,7 +553,20 @@ impl ClientCore {
         self.log(
             json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command.diagnostic()}),
         );
+        let (observe_root_drag, gesture) = match binding {
+            InputBinding::None => (None, None),
+            InputBinding::Root(hit) => (Some(hit), None),
+            InputBinding::Begin(over) => (
+                None,
+                Some(PointerGestureSample {
+                    press: wire,
+                    over: Some(over),
+                }),
+            ),
+            InputBinding::Gesture(sample) => (None, Some(sample)),
+        };
         self.effects.push(Effect::Input(InputRequest {
+            gesture,
             observe_root_drag,
             observe_root_resize: observe_root_drag.is_some()
                 && matches!(
@@ -717,6 +768,61 @@ impl ClientCore {
         button: anyremote_input::Button,
         now: Instant,
     ) -> Result<()> {
+        self.activation_click(id, header, point, button, InputBinding::None, now)
+            .map(|_| ())
+    }
+
+    pub fn start_pointer(
+        &mut self,
+        header: &anyremote_session::media::VideoHeader,
+        over: MappedPointerPoint,
+        button: anyremote_input::Button,
+        now: Instant,
+    ) -> Result<RequestId> {
+        ensure!(
+            self.mapped_pointer_gestures && !self.is_desktop(),
+            "mapped pointer gestures unavailable"
+        );
+        self.require_remote()?;
+        ensure!(
+            !self.input_view_changing(),
+            "view selection is awaiting native cleanup"
+        );
+        ensure!(
+            self.attached()? == over.attachment
+                && over.attachment == header.attachment
+                && over.mapping_id == header.mapping_id
+                && crate::input_gate::in_view(over.point, header.size, &header.mapping),
+            "gesture DOWN no longer belongs to the visible source"
+        );
+        let point = over.point;
+        if self.input.synchronized() && !self.input.arming() && self.foreground() {
+            let command = self
+                .input
+                .pointer(
+                    header.mapping_id,
+                    crate::input_state::Pointer::Button {
+                        point,
+                        button,
+                        down: true,
+                    },
+                )
+                .context("cannot start pointer gesture")?;
+            self.submit_input(vec![0], command, InputBinding::Begin(over), now)
+        } else {
+            self.activation_click(0, header, point, button, InputBinding::Begin(over), now)
+        }
+    }
+
+    fn activation_click(
+        &mut self,
+        id: u64,
+        header: &anyremote_session::media::VideoHeader,
+        point: [i32; 2],
+        button: anyremote_input::Button,
+        binding: InputBinding,
+        now: Instant,
+    ) -> Result<RequestId> {
         self.require_remote()?;
         let attachment = self.attached()?;
         ensure!(
@@ -740,7 +846,7 @@ impl ClientCore {
                 "queued input invalidated by activation click",
             );
         }
-        self.send_input(
+        let press = self.submit_input(
             vec![id],
             InputCommand::BeginClick {
                 sequence,
@@ -749,10 +855,11 @@ impl ClientCore {
                 point,
                 button: button.into(),
             },
+            binding,
             now,
         )?;
         self.control(0, Command::RequestKeyframe { attachment }, now)?;
-        Ok(())
+        Ok(press)
     }
 
     pub fn activate(&mut self, id: u64, mapping: u64, now: Instant) -> Result<()> {
@@ -931,6 +1038,7 @@ impl ClientCore {
         self.app_audio = false;
         self.app_audio_opus10 = false;
         self.window_mode_control = false;
+        self.mapped_pointer_gestures = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1240,6 +1348,7 @@ impl ClientCore {
                 app_audio,
                 app_audio_opus10,
                 window_mode_control,
+                mapped_pointer_gestures,
                 desktop_text,
                 microphone,
                 ..
@@ -1248,6 +1357,7 @@ impl ClientCore {
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;
                 self.window_mode_control = *window_mode_control;
+                self.mapped_pointer_gestures = *mapped_pointer_gestures;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

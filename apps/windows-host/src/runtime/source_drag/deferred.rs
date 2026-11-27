@@ -290,6 +290,15 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn input(&mut self, connection: u64, request: &InputRequest) {
+        if request.gesture.is_some() {
+            self.reject_held_move(
+                connection,
+                request,
+                "mapped pointer gestures were not negotiated",
+                None,
+            );
+            return;
+        }
         if let Some(pending) = &self.hit_tests.drag.pending
             && pending.scope.connection == connection
             && pending.scope.attachment == request.attachment

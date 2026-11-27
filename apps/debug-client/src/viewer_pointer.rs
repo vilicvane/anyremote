@@ -1,0 +1,120 @@
+//! A captured mouse message and the surface under the pointer can belong to
+//! different windows. Resolve both at dispatch, while their images are current.
+use super::{Crop, client_extent, current, popup, state};
+use crate::drag::PressOrigin;
+use anyremote_session::{MappedPointerPoint, media::VideoHeader};
+use windows::Win32::{
+    Foundation::{HWND, POINT, WPARAM},
+    Graphics::Gdi::{ClientToScreen, ScreenToClient},
+    UI::WindowsAndMessaging::WindowFromPoint,
+};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SurfacePoint {
+    pub(super) route: Option<(u64, u64)>,
+    pub(super) point: Option<[i32; 2]>,
+    pub(super) signed: Option<[i32; 2]>,
+    pub press: u64,
+    pub contact: u64,
+    pub screen: Option<[i32; 2]>,
+    /// The real, visible destination on this session's viewer thread. An
+    /// unrelated local window, another remote or a letterbox has no landing.
+    pub landing: Option<MappedPointerPoint>,
+    pub origin: Option<PressOrigin>,
+    pub(super) buttons: usize,
+}
+
+fn image_point(crop: Crop, local: [i32; 2], size: [u32; 2]) -> Option<[i32; 2]> {
+    crop.point(local, size)
+        .or_else(|| popup::image_point(local, crop, size))
+}
+
+fn landing(screen: POINT) -> Option<MappedPointerPoint> {
+    // SAFETY: hit-test without changing capture, focus or the pointer position.
+    let hit = unsafe { WindowFromPoint(screen) };
+    let owner = state::registered(hit)?;
+    let primary = owner.primary.get();
+    if hit != primary && !owner.popup.is_surface(hit) {
+        return None;
+    }
+    let mut p = screen;
+    // SAFETY: the registered primary is owned by this thread. All Win32
+    // conversions use the same physical screen space as the capture sample.
+    unsafe { ScreenToClient(primary, &mut p) }
+        .as_bool()
+        .then_some(())?;
+    let _scope = owner.enter();
+    let extent = client_extent(primary).ok()?;
+    let presented = owner.presented.borrow();
+    let picture = presented.as_ref()?;
+    let (_, _, surfaces) = picture.scene.window()?;
+    let point = image_point(picture.crop, [p.x, p.y], extent)?;
+    if !crate::input_gate::in_client(point, picture.size, surfaces) {
+        return None;
+    }
+    Some(MappedPointerPoint {
+        attachment: picture.attachment,
+        mapping_id: picture.mapping,
+        point,
+    })
+}
+
+impl SurfacePoint {
+    pub(super) fn capture(hwnd: HWND, local: [i32; 2], keys: WPARAM, down: bool) -> Self {
+        let owner = current();
+        let (route, crop) = owner.presented.borrow().as_ref().map_or((None, None), |p| {
+            (Some((p.attachment, p.mapping)), Some(p.crop))
+        });
+        let extent = client_extent(hwnd).ok();
+        let point = crop.and_then(|c| image_point(c, local, extent?));
+        let mut screen = POINT {
+            x: local[0],
+            y: local[1],
+        };
+        // SAFETY: hwnd is the owned surface that received this mouse message.
+        let screen = unsafe { ClientToScreen(hwnd, &mut screen) }
+            .as_bool()
+            .then_some(screen);
+        let origin = match (down, screen, point, crop, extent) {
+            (true, Some(p), Some(image), Some(crop), Some(extent)) if !extent.contains(&0) => {
+                Some(PressOrigin {
+                    screen: [p.x, p.y],
+                    image,
+                    pixels: crop.size,
+                    extent,
+                })
+            }
+            _ => None,
+        };
+        Self {
+            screen: screen.map(|p| [p.x, p.y]),
+            origin,
+            landing: screen.and_then(landing),
+            buttons: keys.0 & 0x73, // MK_LBUTTON, RBUTTON, MBUTTON and the two X buttons
+            press: owner.left_press.get().map_or(0, |(press, _)| press),
+            contact: owner.contact.get(),
+            route,
+            point,
+            signed: point.or_else(|| crop?.signed_point(local, extent?)),
+        }
+    }
+    pub(super) fn can_replace_hover(&self, next: &Self) -> bool {
+        let surface = |p: &Self| p.landing.map(|h| (h.attachment, h.mapping_id));
+        self.buttons == 0
+            && next.buttons == 0
+            && self.contact == 0
+            && next.contact == 0
+            && self.route == next.route
+            && surface(self) == surface(next)
+    }
+    pub fn in_frame(self, frame: &VideoHeader) -> Option<[i32; 2]> {
+        (self.route == Some((frame.attachment, frame.mapping_id)))
+            .then_some(self.point)
+            .flatten()
+    }
+    pub fn signed_in_frame(self, frame: &VideoHeader) -> Option<[i32; 2]> {
+        (self.route == Some((frame.attachment, frame.mapping_id)))
+            .then_some(self.signed)
+            .flatten()
+    }
+}

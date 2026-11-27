@@ -167,6 +167,117 @@ pub(super) fn reset(core: &mut ClientCore) -> (RequestId, u64, u64) {
 }
 
 #[test]
+fn mapped_pointer_keeps_the_press_origin_across_destinations_and_on_release() {
+    use crate::input_state::Pointer;
+    use anyremote_input::Button;
+
+    let now = Instant::now();
+    let mut core = active();
+    let frame = header(7, 1);
+    let a = MappedPointerPoint {
+        attachment: 10,
+        mapping_id: 7,
+        point: [9, 20],
+    };
+    let b = MappedPointerPoint {
+        attachment: 11,
+        mapping_id: 38,
+        point: [13, 6],
+    };
+    assert!(core.start_pointer(&frame, a, Button::Left, now).is_err());
+    assert!(!core.input.has_pressed_buttons());
+    assert!(core.take_effects().is_empty());
+
+    core.mapped_pointer_gestures = true;
+    assert!(core.start_pointer(&frame, b, Button::Left, now).is_err());
+    let press = core.start_pointer(&frame, a, Button::Left, now).unwrap();
+    let epoch = core.input.epoch();
+    let release = MappedPointerPoint {
+        point: [9, 12],
+        ..b
+    };
+    let samples = [
+        ([-110, 24], Some(b), None),
+        ([-86, 23], None, None),
+        ([-110, 24], Some(b), None),
+        ([-114, 30], Some(release), Some((Button::Left, false))),
+    ];
+    for (point, over, change) in samples {
+        let pointer = match change {
+            Some((button, down)) => Pointer::Button {
+                point,
+                button,
+                down,
+            },
+            None => Pointer::Move(point),
+        };
+        let cmd = core.input.pointer(a.mapping_id, pointer).unwrap();
+        core.continue_pointer(cmd, PointerGestureSample { press, over }, now)
+            .unwrap();
+    }
+    assert!(!core.input.has_pressed_buttons());
+    let sent: Vec<_> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Input(request) => Some(request),
+            Effect::Control(request) => {
+                assert!(matches!(
+                    request.command,
+                    Command::RequestKeyframe { attachment: 10 }
+                ));
+                None
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 5);
+    assert_eq!(sent[0].id, press);
+    for (req, (point, over)) in sent.iter().zip(
+        std::iter::once((a.point, Some(a))).chain(samples.map(|(point, over, _)| (point, over))),
+    ) {
+        req.validate().unwrap();
+        assert_eq!(req.attachment, a.attachment);
+        assert_eq!(req.gesture, Some(PointerGestureSample { press, over }));
+        assert_eq!(
+            (req.observe_root_drag, req.observe_root_resize),
+            (None, false)
+        );
+        let (actual, mapping, epoch_sent) = match req.command {
+            InputCommand::BeginClick {
+                point,
+                mapping_id,
+                epoch,
+                ..
+            }
+            | InputCommand::PointerMove {
+                point,
+                mapping_id,
+                epoch,
+            }
+            | InputCommand::Button {
+                point,
+                mapping_id,
+                epoch,
+                ..
+            } => (point, mapping_id, epoch),
+            _ => panic!("unexpected input"),
+        };
+        assert_eq!((actual, mapping, epoch_sent), (point, a.mapping_id, epoch));
+    }
+    assert!(matches!(
+        sent.last().unwrap().command,
+        InputCommand::Button { down: false, .. }
+    ));
+    let next = core.start_pointer(&frame, a, Button::Right, now).unwrap();
+    assert!(next > sent.last().unwrap().id);
+    core.on_disconnected("fixture ended").unwrap();
+    assert!(!core.mapped_pointer_gestures);
+    assert!(!core.input.has_pressed_buttons());
+    assert!(core.start_pointer(&frame, a, Button::Left, now).is_err());
+}
+
+#[test]
 fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release() {
     use crate::input_state::Pointer;
     use anyremote_input::Button;

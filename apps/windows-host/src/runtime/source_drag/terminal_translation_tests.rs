@@ -473,6 +473,7 @@ fn terminal_receipt_obeys_existing_failed_up_new_press_and_hit_invalidation() {
         let up = InputRequest {
             id: RequestId::new(19).unwrap(),
             attachment: 11,
+            gesture: None,
             observe_root_drag: None,
             observe_root_resize: false,
             command: InputCommand::Button {

@@ -485,6 +485,7 @@ fn runtime_late_broker_release_and_changed_publish_completed_live_lease() {
         runtime.message(Message::Input {
             connection,
             request: InputRequest {
+                gesture: None,
                 observe_root_drag: None,
                 observe_root_resize: false,
                 id: RequestId::new(500).unwrap(),
@@ -577,6 +578,7 @@ fn runtime_late_broker_release_and_changed_publish_completed_live_lease() {
             runtime.message(Message::Input {
                 connection,
                 request: InputRequest {
+                    gesture: None,
                     observe_root_drag: None,
                     observe_root_resize: false,
                     id: RequestId::new(501).unwrap(),
@@ -665,6 +667,7 @@ fn runtime_adopts_helper_cleanup_and_publishes_completion_without_another_releas
     runtime.message(Message::Input {
         connection,
         request: InputRequest {
+            gesture: None,
             observe_root_drag: None,
             observe_root_resize: false,
             id: RequestId::new(600).unwrap(),
@@ -806,6 +809,7 @@ fn explicit_broker_release_reobserves_once_without_a_notice_driven_retry_loop() 
     runtime.message(Message::Input {
         connection,
         request: InputRequest {
+            gesture: None,
             observe_root_drag: None,
             observe_root_resize: false,
             id: RequestId::new(601).unwrap(),
@@ -1194,6 +1198,7 @@ fn runtime_displaced_input_routes_do_not_republish_release_or_available_leases()
             runtime.message(Message::Input {
                 connection,
                 request: InputRequest {
+                    gesture: None,
                     observe_root_drag: None,
                     observe_root_resize: false,
                     id: RequestId::new(id).unwrap(),
@@ -1310,6 +1315,7 @@ fn runtime_async_release_completion_is_published_before_reply_and_queued_reset()
         runtime.message(Message::Input {
             connection,
             request: InputRequest {
+                gesture: None,
                 observe_root_drag: None,
                 observe_root_resize: false,
                 id: RequestId::new(id).unwrap(),
@@ -1451,6 +1457,7 @@ fn runtime_release_reply_uses_latest_cleanup_from_the_same_broker_drain() {
     runtime.message(Message::Input {
         connection,
         request: InputRequest {
+            gesture: None,
             observe_root_drag: None,
             observe_root_resize: false,
             id: RequestId::new(720).unwrap(),
@@ -1555,6 +1562,7 @@ fn runtime_release_reply_retains_combined_text_cleanup_after_helper_completion()
     runtime.message(Message::Input {
         connection,
         request: InputRequest {
+            gesture: None,
             observe_root_drag: None,
             observe_root_resize: false,
             id: RequestId::new(730).unwrap(),

@@ -4,6 +4,29 @@ use crate::input_gate::{hit_surface, in_view};
 use anyremote_input::Button;
 use anyremote_session::media::{VideoHeader, ViewMapping};
 
+/// Image-space basis of a physical DOWN. A queued move can arrive after the
+/// viewer has moved, painted a newer frame, or already dispatched button-up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PressOrigin {
+    pub screen: [i32; 2],
+    pub image: [i32; 2],
+    pub pixels: [u32; 2],
+    pub extent: [u32; 2],
+}
+
+impl PressOrigin {
+    pub fn point(self, screen: [i32; 2]) -> Option<[i32; 2]> {
+        let axis = |i: usize| {
+            let delta = i64::from(screen[i]) - i64::from(self.screen[i]);
+            let offset = delta
+                .checked_mul(i64::from(self.pixels[i]))?
+                .checked_div(i64::from(self.extent[i]))?;
+            i32::try_from(i64::from(self.image[i]).checked_add(offset)?).ok()
+        };
+        Some([axis(0)?, axis(1)?])
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Target {
     attachment: u64,

@@ -207,6 +207,10 @@ fn validate_hit_test(
         attachment != 0 && mapping_id != 0 && window_id != 0,
         "invalid hit-test target"
     );
+    validate_image_point(point)
+}
+
+fn validate_image_point(point: [i32; 2]) -> anyhow::Result<()> {
     anyhow::ensure!(
         point.into_iter().all(|v| (0..16384).contains(&v)),
         "hit outside maximum image extent"
@@ -240,9 +244,54 @@ impl WindowInfo {
 }
 
 impl InputRequest {
+    fn validate_pointer_gesture(&self, sample: super::PointerGestureSample) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.observe_root_drag.is_none() && !self.observe_root_resize,
+            "gesture samples cannot reuse an earlier hit-test offer"
+        );
+        if let Some(over) = sample.over {
+            anyhow::ensure!(
+                over.attachment != 0 && over.mapping_id != 0,
+                "invalid destination mapping"
+            );
+            validate_image_point(over.point)?;
+        }
+        match self.command {
+            InputCommand::Button { .. } | InputCommand::PointerMove { .. }
+                if sample.press < self.id => {}
+            InputCommand::BeginClick {
+                mapping_id, point, ..
+            }
+            | InputCommand::Button {
+                mapping_id,
+                point,
+                down: true,
+                ..
+            } => {
+                anyhow::ensure!(
+                    sample.press == self.id
+                        && sample.over
+                            == Some(super::MappedPointerPoint {
+                                attachment: self.attachment,
+                                mapping_id,
+                                point,
+                            }),
+                    "gesture DOWN must start on the presented origin"
+                );
+            }
+            _ => anyhow::bail!(
+                "gesture requires an initial DOWN or a later button or motion on its press"
+            ),
+        }
+        Ok(())
+    }
+
     /// Bounds raw input without replacing the receiver's epoch/ownership checks.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.attachment != 0, "attachment must be nonzero");
+        if let Some(sample) = self.gesture {
+            self.validate_pointer_gesture(sample)?;
+        }
         if let Some(hit) = self.observe_root_drag {
             anyhow::ensure!(
                 hit < self.id

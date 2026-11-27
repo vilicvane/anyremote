@@ -716,6 +716,7 @@ impl Runtime {
                             // A managed-run proof binding this Host to an existing
                             // foreground editor is required before advertising this.
                             desktop_text: false,
+                            mapped_pointer_gestures: false,
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,

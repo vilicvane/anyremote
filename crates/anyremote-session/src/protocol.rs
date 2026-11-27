@@ -416,10 +416,32 @@ impl Command {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedPointerPoint {
+    pub attachment: u64,
+    pub mapping_id: u64,
+    /// Pixel in this attachment's presented image.
+    pub point: [i32; 2],
+}
+
+/// One observed destination for an ordered physical press on the input stream.
+/// The enclosing command always retains the origin attachment, epoch, mapping
+/// and signed position in the original press image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerGestureSample {
+    /// ID of the DOWN request, including on that request itself.
+    pub press: RequestId,
+    /// `None` explicitly means the pointer is outside all eligible mappings.
+    pub over: Option<MappedPointerPoint>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputRequest {
     pub id: RequestId,
     pub attachment: u64,
+    /// Sent only after Welcome advertises `mapped_pointer_gestures`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<PointerGestureSample>,
     /// Opt in on left DOWN using an eligible WindowHitTest offer. Following tagged
     /// PointerMove coordinates are in that press's original image space. Input
     /// remains with the source until the ordinary button UP.
@@ -804,6 +826,9 @@ pub enum ServerEvent {
         /// Supports OpenDesktop for a previously authorized ordinary APP.
         #[serde(default, skip_serializing_if = "is_false")]
         desktop_text: bool,
+        /// Accepts press-bound destination samples for ordinary mapped windows.
+        #[serde(default, skip_serializing_if = "is_false")]
+        mapped_pointer_gestures: bool,
     },
     Windows {
         request_id: RequestId,

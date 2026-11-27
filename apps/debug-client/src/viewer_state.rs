@@ -17,10 +17,11 @@ use windows::Win32::{
 #[derive(Default)]
 pub(crate) struct NativeState {
     pub(super) id: u64,
+    pub(super) primary: Cell<HWND>,
     pub(super) mapped_only: Cell<bool>,
     pub(super) desktop: Cell<DesktopMode>,
     pub(super) resume_minimized: Cell<bool>,
-    pub(super) presented: Cell<Option<Picture>>,
+    pub(super) presented: RefCell<Option<Picture>>,
     pub(super) mapped_view: Cell<Option<MappedView>>,
     pub(super) frame: Cell<Option<anyremote_session::WindowFrame>>,
     pub(super) window_mode: Cell<Option<anyremote_session::WindowMode>>,
@@ -31,6 +32,7 @@ pub(crate) struct NativeState {
     pub(super) modal_depth: Cell<u32>,
     pub(super) chorded_press: Cell<bool>,
     pub(super) next_press: Cell<u64>,
+    pub(super) contact: Cell<u64>,
     pub(super) left_press: Cell<Option<(u64, [i32; 2])>>,
     pub(super) frame_gesture: Cell<Option<FrameGesture>>,
     pub(super) popup: popup::State,
@@ -70,10 +72,12 @@ impl Drop for Scope {
     }
 }
 
+pub(super) fn registered(hwnd: HWND) -> Option<Rc<NativeState>> {
+    WINDOWS.with_borrow(|windows| windows.get(&(hwnd.0 as usize)).and_then(Weak::upgrade))
+}
+
 pub(crate) fn enter_window(hwnd: HWND) -> Scope {
-    let registered =
-        WINDOWS.with_borrow(|windows| windows.get(&(hwnd.0 as usize)).and_then(Weak::upgrade));
-    registered.unwrap_or_else(current).enter()
+    registered(hwnd).unwrap_or_else(current).enter()
 }
 
 pub(super) fn dispatch_scope(hwnd: HWND, msg: u32) -> Scope {

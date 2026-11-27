@@ -12,6 +12,10 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
+    PrimaryDown {
+        press: u64,
+        origin: crate::drag::PressOrigin,
+    },
     Pointer(Pointer, u64),
     /// Screen coordinates remain valid past the previous image edge. The
     /// ordinary route only forwards a move when it has a new mapped point.
@@ -64,7 +68,6 @@ pub(crate) struct HitTest {
     pub following: VecDeque<Input>,
     pub chord: bool,
     pub released: bool,
-    pub waiting_native: bool,
 }
 
 impl HitTest {
@@ -86,7 +89,6 @@ impl HitTest {
             following: VecDeque::new(),
             chord: false,
             released: false,
-            waiting_native: false,
         }
     }
 
@@ -391,7 +393,6 @@ mod tests {
         ));
         let ctrl = Input::Key(RawKey::from_win32_message(0x100, 0xa2, 0x001d0001).unwrap());
         let mut late = query(Instant::now());
-        late.waiting_native = true;
         assert!(late.push(ctrl));
         assert!(late.chord);
         let mut separate = query(Instant::now());

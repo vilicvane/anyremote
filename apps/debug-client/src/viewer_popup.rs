@@ -23,6 +23,10 @@ pub(super) struct State {
     scene: RefCell<Option<Rc<Scene>>>,
 }
 impl State {
+    pub(super) fn is_surface(&self, hwnd: HWND) -> bool {
+        self.window.get() == hwnd && self.scene.borrow().is_some()
+    }
+
     fn scene(&self) -> Option<Rc<Scene>> {
         self.scene.borrow().clone()
     }

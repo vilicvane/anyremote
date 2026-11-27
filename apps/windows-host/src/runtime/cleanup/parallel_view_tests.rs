@@ -145,6 +145,7 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
         .unwrap()
         .input_epoch_floor = 7;
     let reset = |sequence, epoch| InputRequest {
+        gesture: None,
         observe_root_drag: None,
         observe_root_resize: false,
         id: RequestId::new(115).unwrap(),

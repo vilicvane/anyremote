@@ -1,6 +1,5 @@
-//! A physical primary-button press can start on a parked HWND before the
-//! server has selected its attachment. A second physical click may arrive
-//! during the same round trip. Both belong to that HWND and the original scene.
+//! Buffer the native input that selected a parked viewer while its own
+//! attachment is being activated. Replay only against the same presented scene.
 use super::{Event, SurfacePoint};
 use crate::{
     input_gate::{hit_surface, in_view},
@@ -13,61 +12,49 @@ use std::time::{Duration, Instant};
 pub(crate) struct SelectionPress {
     frame: VideoHeader,
     target: u64,
-    first: Stroke,
-    second: Option<Stroke>,
+    mapped: bool,
+    contact: u64,
+    contacts: usize,
+    held: Vec<Button>,
+    events: Vec<Event>,
     expires: Instant,
 }
 
-struct Stroke {
-    down: SurfacePoint,
-    motion: Option<SurfacePoint>,
-    up: Option<SurfacePoint>,
-}
-
-impl Stroke {
-    fn new(down: SurfacePoint) -> Self {
-        Self {
-            down,
-            motion: None,
-            up: None,
-        }
-    }
-
-    fn events(self, route: (u64, u64)) -> impl Iterator<Item = Event> {
-        let point = |p: SurfacePoint| SurfacePoint {
-            route: Some(route),
-            ..p
-        };
-        [
-            Some(Event::Button(point(self.down), Button::Left, true)),
-            self.motion.map(|p| Event::Move(point(p))),
-            self.up
-                .map(|p| Event::Button(point(p), Button::Left, false)),
-        ]
-        .into_iter()
-        .flatten()
-    }
-}
-
 fn target(point: SurfacePoint, frame: &VideoHeader) -> Option<u64> {
-    // A nonzero press ID identifies an unmodified left DOWN on this viewer.
     let pixel = point.in_frame(frame)?;
-    if point.press == 0 || !in_view(pixel, frame.size, &frame.mapping) {
+    if !in_view(pixel, frame.size, &frame.mapping) {
         return None;
     }
     let (_, _, surfaces) = frame.mapping.window()?;
     Some(hit_surface(pixel, frame.size, surfaces)?.window_id)
 }
 
+fn contact(p: SurfacePoint, mapped: bool) -> u64 {
+    if mapped { p.contact } else { p.press }
+}
+
 impl SelectionPress {
-    pub fn start(point: SurfacePoint, frame: &VideoHeader, now: Instant) -> Option<Self> {
+    pub fn start(
+        point: SurfacePoint,
+        button: Button,
+        mapped: bool,
+        frame: &VideoHeader,
+        now: Instant,
+    ) -> Option<Self> {
+        let contact = contact(point, mapped);
+        if contact == 0 || (!mapped && button != Button::Left) {
+            return None;
+        }
         Some(Self {
-            target: target(point, frame)?,
             frame: frame.clone(),
-            first: Stroke::new(point),
-            second: None,
-            // Never deliver a click long after the user made it, even if the
-            // selection protocol is still waiting on an unrelated cleanup.
+            target: target(point, frame)?,
+            mapped,
+            contact,
+            contacts: 1,
+            held: vec![button],
+            events: vec![Event::Button(point, button, true)],
+            // Native selection may be waiting for an unrelated cleanup. Never
+            // inject an old press when the user later returns to this HWND.
             expires: now + Duration::from_millis(500),
         })
     }
@@ -81,45 +68,57 @@ impl SelectionPress {
             && same_mapping(&self.frame.mapping, &frame.mapping)
     }
 
-    /// Admit at most two successive primary presses on the same source surface.
-    /// Focus loss, chords, or a changed scene invalidate the buffered input.
     pub fn observe(&mut self, event: &Event, frame: &VideoHeader, now: Instant) -> bool {
-        if !self.matches(frame, now) {
+        if !self.matches(frame, now) || self.events.len() >= super::MAX_EVENTS {
             return false;
         }
-        if let Event::Button(p, Button::Left, true) = *event {
-            if self.first.up.is_none()
-                || self.second.is_some()
-                || p.press == self.first.down.press
-                || target(p, frame) != Some(self.target)
-            {
-                return false;
+        let recorded = match *event {
+            Event::Focus(true) => return true,
+            Event::Move(_) if self.held.is_empty() => return true,
+            Event::Move(p) if self.same_contact(p, frame) => Event::Move(p),
+            Event::Wheel(p, delta, horizontal) if self.mapped && self.same_contact(p, frame) => {
+                Event::Wheel(p, delta, horizontal)
             }
-            self.second = Some(Stroke::new(p));
-            return true;
-        }
-        let stroke = self.second.as_mut().unwrap_or(&mut self.first);
-        match *event {
-            Event::Focus(true) => true,
-            Event::Move(_) if stroke.up.is_some() => true,
-            Event::Move(p) | Event::Button(p, Button::Left, false)
-                if stroke.up.is_none()
-                    && p.press == stroke.down.press
-                    && p.signed_in_frame(frame).is_some() =>
-            {
-                if matches!(event, Event::Move(_)) {
-                    stroke.motion = Some(p);
-                } else {
-                    stroke.up = Some(p);
+            Event::Key(key) if self.mapped => Event::Key(key),
+            Event::Button(p, button, down) => {
+                if down && self.held.is_empty() {
+                    let next = contact(p, self.mapped);
+                    if (!self.mapped && (button != Button::Left || self.contacts >= 2))
+                        || next == 0
+                        || next == self.contact
+                        || target(p, frame) != Some(self.target)
+                    {
+                        return false;
+                    }
+                    self.contact = next;
+                    self.contacts += 1;
+                } else if !self.same_contact(p, frame) || (down && !self.mapped) {
+                    return false;
                 }
-                true
+                if down == self.held.contains(&button) {
+                    return false;
+                }
+                if down {
+                    self.held.push(button);
+                } else {
+                    self.held.retain(|b| *b != button);
+                }
+                Event::Button(p, button, down)
             }
-            _ => false,
-        }
+            _ => return false,
+        };
+        self.events.push(recorded);
+        true
     }
 
-    /// Coordinates were resolved against the actual original pixels. Only
-    /// advance the frame ID when the same surface geometry is still presented.
+    fn same_contact(&self, p: SurfacePoint, frame: &VideoHeader) -> bool {
+        !self.held.is_empty()
+            && contact(p, self.mapped) == self.contact
+            && p.signed_in_frame(frame).is_some()
+    }
+
+    /// Only the original surface may advance to an equivalent presentation.
+    /// Preserve other mappings' actual IDs and explicit gaps at dispatch time.
     pub fn events(
         self,
         frame: &VideoHeader,
@@ -129,12 +128,17 @@ impl SelectionPress {
             return None;
         }
         let route = (frame.attachment, frame.mapping_id);
-        Some(
-            [Some(self.first), self.second]
-                .into_iter()
-                .flatten()
-                .flat_map(move |s| s.events(route)),
-        )
+        Some(self.events.into_iter().map(move |mut event| {
+            if let Event::Button(p, ..) | Event::Move(p) | Event::Wheel(p, ..) = &mut event {
+                if let Some(over) = &mut p.landing
+                    && p.route == Some((over.attachment, over.mapping_id))
+                {
+                    over.mapping_id = route.1;
+                }
+                p.route = Some(route);
+            }
+            event
+        }))
     }
 }
 
@@ -159,11 +163,12 @@ mod tests {
             point: Some([x, 25]),
             signed: Some([x, 25]),
             press,
+            ..Default::default()
         };
         let button = |p, down| Event::Button(p, Button::Left, down);
         let first = point(10, 20);
         let second = point(11, 21);
-        let started = || SelectionPress::start(first, &painted, now).unwrap();
+        let started = || SelectionPress::start(first, Button::Left, false, &painted, now).unwrap();
         let once = || {
             let mut press = started();
             assert!(press.observe(&button(first, false), &painted, now));
@@ -207,6 +212,65 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_secondary_button_drag_preserves_chords_and_the_other_mappings_identity() {
+        let now = Instant::now();
+        let frame = header(2, 3);
+        let next_frame = header(3, 4);
+        let origin = anyremote_session::MappedPointerPoint {
+            attachment: frame.attachment,
+            mapping_id: 2,
+            point: [15, 25],
+        };
+        let target = anyremote_session::MappedPointerPoint {
+            attachment: 42,
+            mapping_id: 17,
+            point: [0, 14],
+        };
+        let p = SurfacePoint {
+            contact: 4,
+            route: Some((frame.attachment, 2)),
+            point: Some(origin.point),
+            signed: Some(origin.point),
+            landing: Some(origin),
+            ..Default::default()
+        };
+        let b = SurfacePoint {
+            signed: Some([-55, 15]),
+            point: None,
+            landing: Some(target),
+            ..p
+        };
+        let mut press = SelectionPress::start(p, Button::Right, true, &frame, now).unwrap();
+        for event in [
+            Event::Move(b),
+            Event::Button(b, Button::Left, true),
+            Event::Button(b, Button::Right, false),
+            Event::Button(p, Button::Left, false),
+        ] {
+            assert!(press.observe(&event, &frame, now));
+        }
+        let replay: Vec<_> = press.events(&next_frame, now).unwrap().collect();
+        let [
+            Event::Button(d, Button::Right, true),
+            Event::Move(m),
+            Event::Button(l, Button::Left, true),
+            Event::Button(r, Button::Right, false),
+            Event::Button(u, Button::Left, false),
+        ] = replay.as_slice()
+        else {
+            panic!("wrong physical transition order")
+        };
+        assert_eq!([m, l, r].map(|p| p.landing), [Some(target); 3]);
+        assert_eq!(
+            [d, u].map(|p| p.landing),
+            [Some(anyremote_session::MappedPointerPoint {
+                mapping_id: 3,
+                ..origin
+            }); 2]
+        );
+    }
+
+    #[test]
     fn fresh_selection_preserves_one_real_press_across_frames_of_the_same_scene() {
         let now = Instant::now();
         let first = header(7, 11);
@@ -217,10 +281,14 @@ mod tests {
             point: Some([x, 25]),
             signed: Some([x, 25]),
             press: 68,
+            ..Default::default()
         };
-        let start = || SelectionPress::start(point(7, 20), &first, now).unwrap();
+        let start =
+            || SelectionPress::start(point(7, 20), Button::Left, false, &first, now).unwrap();
         let mut press = start();
-        assert!(press.observe(&Event::Move(point(9, 21)), &later, now));
+        for x in [81, 21, 81] {
+            assert!(press.observe(&Event::Move(point(9, x)), &later, now));
+        }
         assert!(press.observe(
             &Event::Button(point(9, 22), Button::Left, false),
             &later,
@@ -228,8 +296,8 @@ mod tests {
         ));
         let events: Vec<_> = press.events(&later, now).unwrap().collect();
         assert!(
-            matches!(&events[..], [Event::Button(d, Button::Left, true), Event::Move(m), Event::Button(u, Button::Left, false)]
-            if [d,m,u].map(|p| p.in_frame(&later)) == [Some([20,25]),Some([21,25]),Some([22,25])])
+            matches!(&events[..], [Event::Button(d, Button::Left, true), Event::Move(a), Event::Move(b), Event::Move(c), Event::Button(u, Button::Left, false)]
+            if [d,a,b,c,u].map(|p| p.in_frame(&later)) == [20,81,21,81,22].map(|x| Some([x,25])))
         );
         assert!(!start().observe(&Event::CaptureLost, &later, now));
         assert!(!start().observe(&Event::Focus(false), &later, now));

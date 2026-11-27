@@ -140,6 +140,7 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
         let up = InputRequest {
             id: RequestId::new(19).unwrap(),
             attachment: 11,
+            gesture: None,
             observe_root_drag: None,
             observe_root_resize: false,
             command: InputCommand::Button {

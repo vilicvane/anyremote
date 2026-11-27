@@ -394,6 +394,10 @@ impl InputState {
         Ok(true)
     }
 
+    pub fn has_unsent_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn prepare(&mut self) -> Result<Option<(Vec<u64>, InputCommand)>> {
         if self.keys.is_empty() {
             return Ok(None);

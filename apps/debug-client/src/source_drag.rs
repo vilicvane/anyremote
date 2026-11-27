@@ -47,8 +47,7 @@ pub(crate) struct SourceDrag {
     hit: RequestId,
     press: u64,
     pub epoch: u64,
-    screen_down: [i32; 2],
-    image_down: [i32; 2],
+    origin: crate::drag::PressOrigin,
     attachment: u64,
     window: u64,
     source: Geometry,
@@ -56,8 +55,7 @@ pub(crate) struct SourceDrag {
     last_local: [i32; 4],
     monitor: HMONITOR,
     dpi: u32,
-    crop: [u32; 2],
-    surface: [u32; 2],
+
     confirmed: BTreeMap<u64, Mark>,
     applied: u64,
     moved: bool,
@@ -85,9 +83,12 @@ impl Motion {
     }
 }
 impl SourceDrag {
+    pub fn moved_to(&mut self, point: [i32; 2]) {
+        self.moved |= point != self.origin.image;
+    }
     pub fn queue(&mut self, point: [i32; 2]) {
         if self.release_deadline.is_none() {
-            self.moved |= point != self.image_down;
+            self.moved_to(point);
             self.motion.pending = Some(point);
         }
     }
@@ -129,15 +130,7 @@ impl SourceDrag {
         if press != self.press || self.release_deadline.is_some() {
             return None;
         }
-        let p = screen?;
-        let axis = |i: usize| {
-            let d = i64::from(p[i]) - i64::from(self.screen_down[i]);
-            let offset = d
-                .checked_mul(i64::from(self.crop[i]))?
-                .checked_div(i64::from(self.surface[i]))?;
-            i32::try_from(i64::from(self.image_down[i]).checked_add(offset)?).ok()
-        };
-        Some((self.hit, [axis(0)?, axis(1)?]))
+        Some((self.hit, self.origin.point(screen?)?))
     }
 
     /// A source move or resize measured while held can arrive after button-up.
@@ -209,8 +202,8 @@ impl SourceDrag {
             let axis = i % 2;
             let delta = i64::from(new[i]) - i64::from(self.source.window[i]);
             let scaled = delta
-                .checked_mul(i64::from(self.surface[axis]))?
-                .checked_div(i64::from(self.crop[axis]))?;
+                .checked_mul(i64::from(self.origin.extent[axis]))?
+                .checked_div(i64::from(self.origin.pixels[axis]))?;
             i32::try_from(i64::from(self.local[i]).checked_add(scaled)?).ok()
         };
         let bounds = [edge(0)?, edge(1)?, edge(2)?, edge(3)?];
@@ -233,6 +226,22 @@ impl SourceDrag {
         if header.attachment != self.attachment || edges(geometry) != edges(&self.source) {
             return Follow::End;
         }
+        // A pure translation does not change a single pixel in this surface's
+        // coordinate system. The Host has already measured its position. A
+        // static app may never paint another frame for this move.
+        if let Some((&id, mark)) = self.confirmed.last_key_value()
+            && id > self.applied.max(header.mapping_id)
+            && mark.change == Change::Move
+            && mark.size == header.size
+            && geometry.layout_revision == self.source.layout_revision
+            && size(geometry.window) == size(self.source.window)
+            && Crop::for_frame(header, true).size == self.origin.pixels
+        {
+            let to = mark.geometry.window;
+            self.applied = id;
+            self.confirmed.clear();
+            return self.destination(to).map_or(Follow::End, Follow::Apply);
+        }
         if header.mapping_id <= self.applied {
             return Follow::Wait;
         }
@@ -244,7 +253,8 @@ impl SourceDrag {
         };
         if mark.geometry != *geometry
             || mark.size != header.size
-            || (mark.change == Change::Move && Crop::for_frame(header, true).size != self.crop)
+            || (mark.change == Change::Move
+                && Crop::for_frame(header, true).size != self.origin.pixels)
         {
             return Follow::End;
         }
@@ -331,28 +341,25 @@ impl Viewer {
         hit: RequestId,
         press: u64,
         epoch: u64,
-        image_down: [i32; 2],
+        origin: crate::drag::PressOrigin,
         header: &VideoHeader,
     ) -> Option<SourceDrag> {
         let (window, _, _) = header.mapping.window()?;
         let geometry = root(&header.mapping, window)?;
-        if self.native_press(press) != NativePress::Held {
-            return None;
-        }
         let local = outer(self.hwnd)?;
-        let (_, screen_down) = self.state.left_press.get()?;
         let (monitor, dpi) = display(self.hwnd);
-        let crop = self.source_crop(header).size;
-        let surface = self.size().ok()?;
-        if monitor.0.is_null() || dpi == 0 || crop.contains(&0) || surface.contains(&0) {
+        if monitor.0.is_null()
+            || dpi == 0
+            || self.source_crop(header).size != origin.pixels
+            || self.size().ok()? != origin.extent
+        {
             return None;
         }
         Some(SourceDrag {
             hit,
             press,
             epoch,
-            screen_down,
-            image_down,
+            origin,
             attachment: header.attachment,
             window,
             source: geometry.clone(),
@@ -360,8 +367,6 @@ impl Viewer {
             last_local: local,
             monitor,
             dpi,
-            crop,
-            surface,
             confirmed: BTreeMap::new(),
             applied: header.mapping_id,
             moved: false,
@@ -503,8 +508,12 @@ mod tests {
             hit: RequestId::new(2).unwrap(),
             press: 10,
             epoch: 4,
-            screen_down: [-550, 72],
-            image_down: [18, 24],
+            origin: crate::drag::PressOrigin {
+                screen: [-550, 72],
+                image: [18, 24],
+                pixels: [100, 100],
+                extent: [150, 150],
+            },
             attachment: 10,
             window: 20,
             source,
@@ -512,8 +521,6 @@ mod tests {
             last_local: [30, 10, 194, 192],
             monitor: HMONITOR::default(),
             dpi: 144,
-            crop: [100, 100],
-            surface: [150, 150],
             confirmed: BTreeMap::new(),
             applied: 0,
             moved: false,
@@ -704,6 +711,37 @@ mod tests {
         assert!(d.confirmed.is_empty());
         d.observe(&marked(&last, &d));
         assert!(matches!(d.frame(&last),Follow::Apply(r) if r==d.local));
+    }
+
+    #[test]
+    fn static_pixels_follow_a_confirmed_translation_once_while_resizes_wait_for_their_pixels() {
+        let mut d = drag();
+        let old = crate::test_support::header(1, 1);
+        let mut moved = old.clone();
+        moved.mapping_id = 9;
+        let g = crate::test_support::geometry(&mut moved);
+        g.window = [-10, 20, 90, 120];
+        g.client = g.window;
+        g.capture_origin = [-10, 20];
+        g.position_revision += 1;
+        let g = g.clone();
+        crate::test_support::surfaces(&mut moved)[0].geometry = g;
+        let mut mark = marked(&moved, &d);
+        if let ServerEvent::Mapping {
+            root_drag,
+            root_resize,
+            ..
+        } = &mut mark
+        {
+            *root_drag = root_resize.take();
+        }
+        d.observe(&mark);
+        assert!(matches!(d.frame(&old), Follow::Apply([15, 40, 179, 222])));
+        assert!(matches!(d.frame(&moved), Follow::Wait));
+        let changed = frame(10, [-10, 20, 110, 120]);
+        d.observe(&marked(&changed, &d));
+        assert!(matches!(d.frame(&moved), Follow::Wait));
+        assert!(matches!(d.frame(&changed), Follow::Apply(_)));
     }
 
     #[test]

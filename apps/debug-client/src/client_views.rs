@@ -60,6 +60,21 @@ impl Views {
         }
     }
 
+    pub(super) fn landing_view<'a>(
+        &'a self,
+        current: &'a ViewSlot,
+        attachment: u64,
+    ) -> Option<&'a ViewSlot> {
+        if self.close_requests.contains(&attachment) {
+            return None;
+        }
+        if current.attachment == Some(attachment) {
+            Some(current)
+        } else {
+            self.parked.get(&attachment)
+        }
+    }
+
     pub fn is_surface(&self, hwnd: HWND) -> bool {
         self.parked
             .values()
@@ -166,6 +181,11 @@ impl Client {
     }
 
     fn follow_foreground(&mut self) {
+        // A target may take foreground while handling a native drag. Local
+        // focus must remain with the capture owner until its physical UP.
+        if matches!(self.pointer_route, PointerRoute::Mapped(_)) {
+            return;
+        }
         let local = self.focused_mapping();
         let settled = local.is_some()
             && self.core.input.synchronized()
@@ -368,7 +388,10 @@ impl Client {
                 self.views.follow = ForegroundFollow::default();
                 self.view.modes.lost_focus();
             }
-            if self.view.capture_selection_press(&event, false) {
+            if self
+                .view
+                .capture_selection_press(&event, false, self.core.mapped_pointer_gestures)
+            {
                 return Ok(());
             }
             if self.observer.is_some() && matches!(event, viewer::Event::Close) {
@@ -389,7 +412,11 @@ impl Client {
         };
         let selecting =
             self.views.focus_request == Some(id) || self.views.native_selection == Some(id);
-        if view.capture_selection_press(&event, selecting && self.core.remote_allowed()) {
+        if view.capture_selection_press(
+            &event,
+            selecting && self.core.remote_allowed(),
+            self.core.mapped_pointer_gestures,
+        ) {
             return Ok(());
         }
         match event {
@@ -446,7 +473,7 @@ impl Client {
             .expect("checked pending selection");
         if let Some(events) = press.events(frame, now) {
             for event in events {
-                self.native_pointer(event)?;
+                self.native(event)?;
             }
         }
         Ok(())
@@ -542,7 +569,12 @@ impl Client {
 }
 
 impl ViewSlot {
-    fn capture_selection_press(&mut self, event: &viewer::Event, selecting: bool) -> bool {
+    fn capture_selection_press(
+        &mut self,
+        event: &viewer::Event,
+        selecting: bool,
+        mapped: bool,
+    ) -> bool {
         if let Some(press) = self.selection_press.as_mut() {
             if self.viewer.has_input_focus()
                 && self
@@ -550,15 +582,22 @@ impl ViewSlot {
                     .header()
                     .is_some_and(|frame| press.observe(event, frame, Instant::now()))
             {
-                return matches!(event, viewer::Event::Button(..) | viewer::Event::Move(_));
+                return matches!(
+                    event,
+                    viewer::Event::Button(..)
+                        | viewer::Event::Move(_)
+                        | viewer::Event::Key(_)
+                        | viewer::Event::Wheel(..)
+                );
             }
             self.selection_press = None;
         } else if selecting
             && self.viewer.has_input_focus()
-            && let viewer::Event::Button(point, Button::Left, true) = event
+            && let viewer::Event::Button(point, button, true) = event
             && let Some(frame) = self.video.header()
         {
-            self.selection_press = viewer::SelectionPress::start(*point, frame, Instant::now());
+            self.selection_press =
+                viewer::SelectionPress::start(*point, *button, mapped, frame, Instant::now());
             return self.selection_press.is_some();
         }
         false

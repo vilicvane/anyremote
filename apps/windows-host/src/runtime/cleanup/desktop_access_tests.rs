@@ -306,6 +306,7 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
         runtime.message(Message::Input {
             connection,
             request: InputRequest {
+                gesture: None,
                 observe_root_drag: None,
                 observe_root_resize: false,
                 id: RequestId::new(902).unwrap(),
