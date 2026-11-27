@@ -213,6 +213,18 @@ impl Client {
     }
 
     pub(super) fn physical_input(&mut self, input: PhysicalInput) -> Result<()> {
+        if let Some(release) = &mut self.released_input {
+            if self
+                .view
+                .video
+                .header()
+                .is_none_or(|h| !release.push(input, h))
+            {
+                self.cancel_pointer_gesture();
+                self.core.release(Instant::now())?;
+            }
+            return Ok(());
+        }
         if let PointerRoute::Hit { test, .. } | PointerRoute::Native(test) = &mut self.pointer_route
         {
             if !test.push(input) {
@@ -307,22 +319,33 @@ impl Client {
             };
             return Ok(());
         }
-        self.forward_pointer(&header, pointer)?;
-        // Release the real button immediately. Only its measured final geometry
-        // may still be in transit after native capture ends.
-        if release && let Some(drag) = self.pointer_route.source() {
-            if drag.release(press, Instant::now()) {
-                // The matching frame may already be on screen while physical
-                // button-up is waiting in the native message queue.
-                self.follow_source_drag();
+        if release
+            && matches!(self.pointer_route, PointerRoute::Source { .. })
+            && self.core.input.synchronized()
+            && !self.core.input.arming()
+        {
+            let now = Instant::now();
+            if let Some(id) = self.submit_pointer(0, pointer)?
+                && let Some(drag) = self.pointer_route.source()
+            {
+                self.released_input = Some(crate::hit_test::ReleaseOrder::new(
+                    id, drag.epoch, &header, now,
+                ));
+                if drag.release(press, now) {
+                    self.follow_source_drag();
+                } else {
+                    self.pointer_route = PointerRoute::Direct;
+                }
             } else {
                 self.pointer_route = PointerRoute::Direct;
             }
+            return Ok(());
         }
-        Ok(())
+        self.forward_pointer(&header, pointer)
     }
 
     pub(super) fn cancel_pointer_gesture(&mut self) {
+        self.released_input = None;
         self.mapped_input.clear();
         self.pointer_route = PointerRoute::Direct;
         self.view.selection_press = None;
@@ -495,6 +518,13 @@ impl Client {
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
+        if self
+            .released_input
+            .as_mut()
+            .is_some_and(|r| !r.observe(event))
+        {
+            self.cancel_pointer_gesture();
+        }
         if let PointerRoute::Mapped(active) = &mut self.pointer_route
             && let Some(projection) = &mut active.projection
         {
@@ -526,6 +556,7 @@ impl Client {
 
     pub(super) fn check_pointer_route(&mut self) -> Result<()> {
         self.drain_mapped_input()?;
+        self.drain_after_release()?;
         if matches!(&self.pointer_route, PointerRoute::Source { press, .. }
             if press.release_deadline().is_some_and(|end| Instant::now() >= end))
         {
@@ -543,6 +574,66 @@ impl Client {
         }) {
             self.cancel_pointer_gesture();
             self.core.release(Instant::now())?;
+        }
+        Ok(())
+    }
+
+    fn drain_after_release(&mut self) -> Result<()> {
+        let Some(r) = &self.released_input else {
+            return Ok(());
+        };
+        let valid = self.core.remote_allowed()
+            && self.core.input.focused()
+            && self.core.input.synchronized()
+            && self.core.input.epoch() == r.epoch
+            && !self.core.switching.busy()
+            && self.view.attachment == Some(r.frame.attachment);
+        if !valid || Instant::now() >= r.deadline {
+            if valid && r.accepted && r.following.is_empty() {
+                self.released_input = None;
+            } else {
+                self.cancel_pointer_gesture();
+                self.core.release(Instant::now())?;
+            }
+            return Ok(());
+        }
+        if !r.accepted || r.following.is_empty() || !self.input_geometry_ready() {
+            return Ok(());
+        }
+        let Some(header) = self.view.video.header() else {
+            return Ok(());
+        };
+        let Some((root, geometry, _)) = header.mapping.window() else {
+            return Ok(());
+        };
+        if !self.core.windows.iter().any(|w| {
+            w.window_id == root
+                && w.visible
+                && w.enabled
+                && !w.minimized
+                && w.geometry.layout_revision == geometry.layout_revision
+                && w.geometry.position_revision == geometry.position_revision
+                && w.geometry.client == geometry.client
+                && w.geometry.window == geometry.window
+        }) {
+            return Ok(());
+        }
+        if r.following
+            .iter()
+            .any(|input| !r.same_point(*input, header))
+        {
+            self.cancel_pointer_gesture();
+            self.core.release(Instant::now())?;
+            return Ok(());
+        }
+        self.follow_source_drag();
+        let following = self
+            .released_input
+            .take()
+            .expect("validated release")
+            .following;
+        for input in following {
+            self.physical_input(input)?;
         }
         Ok(())
     }

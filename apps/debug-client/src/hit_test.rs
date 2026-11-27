@@ -70,6 +70,105 @@ pub(crate) struct HitTest {
     pub released: bool,
 }
 
+/// A hit test uses the control stream and can overtake UP on the input stream.
+/// Keep subsequent physical input in order until the original UP was accepted.
+/// Stored points refer to pixels the user saw; a translated view can reuse them
+/// only when the same surface still presents the same client-relative point.
+pub(crate) struct ReleaseOrder {
+    request: anyremote_session::RequestId,
+    pub epoch: u64,
+    pub frame: VideoHeader,
+    pub deadline: Instant,
+    pub accepted: bool,
+    pub following: VecDeque<Input>,
+}
+
+impl ReleaseOrder {
+    pub fn new(
+        request: anyremote_session::RequestId,
+        epoch: u64,
+        frame: &VideoHeader,
+        now: Instant,
+    ) -> Self {
+        Self {
+            request,
+            epoch,
+            frame: frame.clone(),
+            deadline: now + Duration::from_secs(2),
+            accepted: false,
+            following: VecDeque::new(),
+        }
+    }
+
+    pub fn observe(&mut self, event: &ServerEvent) -> bool {
+        if let ServerEvent::InputResult {
+            request_id,
+            attachment,
+            outcome,
+            state,
+            cleanup,
+            ..
+        } = event
+            && *request_id == self.request
+            && *attachment == self.frame.attachment
+        {
+            self.accepted = matches!(outcome, anyremote_session::InputOutcome::Accepted)
+                && cleanup.is_none()
+                && state.as_ref().is_some_and(|s| {
+                    s.keyboard.synchronized
+                        && s.keyboard.epoch == self.epoch
+                        && !s.buttons.contains(&anyremote_session::Button::Left)
+                });
+            return self.accepted;
+        }
+        true
+    }
+
+    pub fn same_point(&self, input: Input, current: &VideoHeader) -> bool {
+        let Some((root, old, _)) = self.frame.mapping.window() else {
+            return false;
+        };
+        let Some((now_root, now, _)) = current.mapping.window() else {
+            return false;
+        };
+        if self.frame.attachment != current.attachment
+            || self.frame.size != current.size
+            || root != now_root
+            || old.layout_revision != now.layout_revision
+        {
+            return false;
+        }
+        let point = match input {
+            Input::PrimaryDown { origin, .. } => origin.image,
+            Input::Pointer(
+                Pointer::Move(p)
+                | Pointer::Wheel { point: p, .. }
+                | Pointer::Button { point: p, .. },
+                _,
+            ) => p,
+            Input::Motion { point: Some(p), .. } => p,
+            Input::Motion { point: None, .. } | Input::Key(_) => return true,
+        };
+        let at = |frame: &VideoHeader| {
+            let s = crate::input_gate::hit_surface(point, frame.size, frame.mapping.surfaces())?;
+            let g = &s.geometry;
+            let local = [0, 1].map(|i| {
+                i64::from(g.capture_origin[i]) + i64::from(point[i]) - i64::from(g.client[i])
+            });
+            Some((s.window_id, s.enabled, g.layout_revision, local))
+        };
+        at(&self.frame) == at(current)
+    }
+
+    pub fn push(&mut self, input: Input, current: &VideoHeader) -> bool {
+        if self.following.len() >= 128 || !self.same_point(input, current) {
+            return false;
+        }
+        self.following.push_back(input);
+        true
+    }
+}
+
 impl HitTest {
     pub fn new(
         request: u64,
@@ -399,6 +498,52 @@ mod tests {
         assert!(separate.push(button(41, false)));
         assert!(separate.push(ctrl));
         assert!(separate.released && !separate.chord);
+    }
+
+    #[test]
+    fn a_new_press_waits_for_its_predecessors_release_and_preserves_the_clicked_pixel() {
+        let first = header(1, 1);
+        let id = RequestId::new(17).unwrap();
+        let mut order = ReleaseOrder::new(id, 9, &first, Instant::now());
+        let result = |request_id, down| ServerEvent::InputResult {
+            attachment: first.attachment,
+            request_id,
+            sequence: None,
+            outcome: anyremote_session::InputOutcome::Accepted,
+            cleanup: None,
+            state: Some(anyremote_session::InputSnapshot {
+                keyboard: anyremote_session::KeyboardState {
+                    epoch: 9,
+                    synchronized: true,
+                    pressed: vec![],
+                },
+                buttons: if down {
+                    vec![anyremote_session::Button::Left]
+                } else {
+                    vec![]
+                },
+            }),
+        };
+        assert!(order.push(button(42, true), &first));
+        assert!(order.push(button(42, false), &first));
+        assert!(order.observe(&result(RequestId::new(18).unwrap(), false)));
+        assert!(!order.accepted);
+        assert!(!order.observe(&result(id, true)));
+        assert!(order.observe(&result(id, false)));
+        assert!(order.accepted);
+        let mut moved = header(2, 2);
+        let g = crate::test_support::geometry(&mut moved);
+        g.client = [44, 22, 144, 122];
+        g.window = g.client;
+        g.capture_origin = [44, 22];
+        g.position_revision += 1;
+        let translated = g.clone();
+        surfaces(&mut moved)[0].geometry = translated;
+        assert!(order.following.iter().all(|e| order.same_point(*e, &moved)));
+        let mut cover = surfaces(&mut moved)[0].clone();
+        cover.window_id += 1;
+        surfaces(&mut moved).insert(0, cover);
+        assert!(!order.same_point(button(42, true), &moved));
     }
 
     #[test]

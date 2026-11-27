@@ -359,6 +359,22 @@ impl NativePress {
 }
 
 impl Viewer {
+    fn newer_surface_press(&self, previous: u64) -> bool {
+        // WndProc can have dispatched the next physical click before the
+        // preceding network UP settles. Both observations concern this one
+        // focused surface. Only already confirmed translation may follow it.
+        // SAFETY: all User32 calls query scalar state on the owning viewer thread.
+        unsafe {
+            self.state.next_press.get() > previous
+                && GetFocus() == self.surface
+                && GetForegroundWindow() == self.hwnd
+                && !IsZoomed(self.hwnd).as_bool()
+                && !IsIconic(self.hwnd).as_bool()
+                && self.state.modal_depth.get() == 0
+                && matches!(GetCapture(), h if h.0.is_null() || h == self.surface)
+        }
+    }
+
     fn native_press(&self, press: u64) -> NativePress {
         let state = &self.state;
         // SAFETY: the viewer's STA owns the HWND, child and native input queue.
@@ -438,6 +454,7 @@ impl Viewer {
         {
             return false;
         }
+        let newer = self.newer_surface_press(drag.press);
         match (
             drag.release_deadline.is_some(),
             self.native_press(drag.press),
@@ -446,12 +463,18 @@ impl Viewer {
             // The physical button may already be up before WM_LBUTTONUP is dispatched,
             // or before the client consumes that event. Wait without writing the HWND.
             (false, NativePress::AwaitingButtonUp | NativePress::Released) => return true,
+            // Physical events can already be in our queue. While held we
+            // cannot project either gesture on this evidence. After UP the
+            // old press may update placement without granting any input.
+            (false, NativePress::Lost) if newer => return true,
+            (true, NativePress::Lost) if newer => (),
             _ => return false,
         }
         match drag.frame(header) {
             Follow::Wait => true,
             Follow::End => false,
             Follow::Apply(to) if to == drag.last_local => true,
+            Follow::Apply(to) if newer && size(to) != size(drag.last_local) => false,
             Follow::Apply(to) => {
                 if !self.apply_source_bounds(
                     drag.attachment,

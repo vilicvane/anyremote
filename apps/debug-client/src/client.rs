@@ -138,6 +138,7 @@ struct Client {
     desktop_picture: Option<(u64, u64)>,
     reported_attachment: Option<u64>,
     pointer_route: PointerRoute,
+    released_input: Option<crate::hit_test::ReleaseOrder>,
     mapped_input: pointer::MappedInput,
     viewport: ViewportState,
     restoration: Option<viewport_state::Restoration>,
@@ -1126,17 +1127,28 @@ impl Client {
         Ok(header.mapping_id)
     }
     fn pointer(&mut self, id: u64, pointer: Pointer) -> Result<()> {
+        self.submit_pointer(id, pointer).map(|_| ())
+    }
+
+    fn submit_pointer(
+        &mut self,
+        id: u64,
+        pointer: Pointer,
+    ) -> Result<Option<anyremote_session::RequestId>> {
         let (point, release) = match pointer {
             Pointer::Move(p) | Pointer::Wheel { point: p, .. } => (p, false),
             Pointer::Button { point, down, .. } => (point, !down),
         };
         let mapping = self.pointer_context(point, release)?;
         if let Some(command) = self.core.input.pointer(mapping, pointer) {
-            self.core.send_input(vec![id], command, Instant::now())?;
+            return self
+                .core
+                .send_bound_input(vec![id], command, None, Instant::now())
+                .map(Some);
         } else if id != 0 {
             self.emit(json!({"event":"input_ignored","id":id,"epoch":self.core.input.epoch()}))?;
         }
-        Ok(())
+        Ok(None)
     }
     /// JSON and toolbar/list intents enter this same dispatcher. Local focus is
     /// deliberately a separate native intent; Focus requests remote activation.
@@ -2065,6 +2077,7 @@ fn run_viewer(
         desktop_picture: None,
         reported_attachment: None,
         pointer_route: PointerRoute::Direct,
+        released_input: None,
         mapped_input: Default::default(),
         viewport: ViewportState::default(),
         restoration: None,
@@ -2241,6 +2254,10 @@ impl ViewerPump {
             client.view.video.deadline(),
             client.core.input.deadline(),
             client.pointer_route.deadline(),
+            client
+                .released_input
+                .as_ref()
+                .map(|release| release.deadline),
         ]
         .into_iter()
         .flatten()
