@@ -6,10 +6,9 @@ use super::*;
 mod lifetime;
 
 fn isolated(name: &str) -> bool {
-    // These fixtures need a coherent catalog of the active Default desktop for
-    // the real input controller. Another selection fixture creating/destroying
-    // windows on that desktop can invalidate it even across child processes.
-    // Hold the parent-side guard until its child exits with both windows closed.
+    // The real input controller requires the active Default desktop. Retain the
+    // existing parent-side guard across each child's complete HWND lifetime;
+    // successful selection still observes that desktop through production code.
     static SELECTION_DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _desktop = SELECTION_DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     native_test_desktop::isolated(&format!("{}::{name}", module_path!()))
@@ -27,18 +26,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_catalog_observation(true)
-    }
-
-    fn with_catalog_observation(observe_catalog: bool) -> Self {
-        // Full selection admission needs a coherent Default desktop catalog.
-        // Bound its two setup observations together, before any request starts.
-        // The expiry-only case retains the same native resources without this
-        // unrelated readiness prerequisite or any fabricated observation seal.
-        let setup_deadline = Instant::now() + Duration::from_secs(15);
+        // Build actual granted roots and attachments, without requiring the
+        // unrelated Default desktop to become quiescent before the request.
+        // Successful deferred selection performs its own real catalog admission
+        // after text cleanup; cancellation and failure paths do not need it.
         let apartment = native::Apartment::new().unwrap();
         let windows = [Window::new(), Window::new()];
-        let (mut host, peer, mut events, _) = broker_runtime(false, false);
+        let (mut host, peer, events, _) = broker_runtime(false, false);
         host.input_broker.take();
         drop(peer);
         host.state = SessionState::new(1).unwrap();
@@ -53,9 +47,6 @@ impl Fixture {
             .map(|window| host.tracker.track(window.0).unwrap());
         for target in &targets {
             host.catalog.authorize(target.clone(), false).unwrap();
-        }
-        if observe_catalog {
-            settle(&mut host, &mut events, setup_deadline);
         }
         for (index, target) in targets.iter().enumerate() {
             host.attach_window(
@@ -80,10 +71,19 @@ impl Fixture {
             _windows: windows,
             _apartment: apartment,
         };
-        if observe_catalog {
-            settle(&mut fixture.host, &mut fixture.events, setup_deadline);
-        }
         assert!(fixture.host.ordinary_desktop_ready());
+        assert_eq!(fixture.host.observed, 0);
+        assert!(fixture.host.announced.is_empty());
+        assert_eq!(fixture.host.catalog.members.len(), 2);
+        for target in &fixture.targets {
+            target.validate().unwrap();
+            let member = &fixture.host.catalog.members[&target.id().value()];
+            assert_eq!(member.target.id(), target.id());
+            assert_eq!(member.role, WindowRole::Independent);
+        }
+        assert_eq!(fixture.host.state.snapshot().attachments.len(), 2);
+        assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+        assert!(fixture.host.parallel.parked.contains_key(&2));
         fixture.drain();
         fixture
     }
@@ -121,6 +121,24 @@ impl Fixture {
         self.host.advance_view_selection();
     }
 
+    fn assert_catalog_admitted(&self) {
+        // Assert the successful selection's real observation, without imposing
+        // a later global revision equality that a new WinEvent can invalidate.
+        assert_ne!(self.host.observed, 0);
+        assert!(self.host.catalog_fault.is_none());
+        assert!(self.host.observation_recovery.is_none());
+        assert_eq!(self.host.announced.len(), 2);
+        for target in &self.targets {
+            target.validate().unwrap();
+            let member = &self.host.catalog.members[&target.id().value()];
+            let announced = &self.host.announced[&target.id().value()];
+            assert_eq!(member.target.id(), target.id());
+            assert_eq!(announced.window_id, target.id().value());
+            assert_eq!(announced.app_id, member.app_id);
+            assert_eq!(announced.role, WindowRole::Independent);
+        }
+    }
+
     fn assert_unactivated(&self) {
         assert!(self.host.activation.is_none());
         for target in &self.targets {
@@ -142,39 +160,6 @@ impl Drop for Fixture {
             .text
             .set_cleanup_observation_for_test(1, CleanupResult::Complete);
         self.host.disconnect(self.connection);
-    }
-}
-
-fn settle(host: &mut Runtime, events: &mut mpsc::Receiver<Outbound>, deadline: Instant) {
-    loop {
-        // SAFETY: dispatch only messages for this exact test thread. Its two
-        // own windows stay hidden; there is no input injection or activation.
-        unsafe {
-            let mut message = MSG::default();
-            for _ in 0..64 {
-                if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                    break;
-                }
-                DispatchMessageW(&message);
-            }
-        }
-        host.observe();
-        while events.try_recv().is_ok() {}
-        if host.catalog_fault.is_none()
-            && host.observation_recovery.is_none()
-            && host.observed == host.tracker.revision()
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "catalog did not settle: fault={:?}, recovery={}, observed={}, tracker={}",
-            host.catalog_fault,
-            host.observation_recovery.is_some(),
-            host.observed,
-            host.tracker.revision()
-        );
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -250,6 +235,7 @@ fn selection_waits_for_actual_text_complete_and_replies_once_without_input_or_ac
     let done = fixture.drain();
     assert_eq!(selections(&done), [(500, 2)]);
     assert!(errors(&done, 500).is_empty());
+    fixture.assert_catalog_admitted();
     assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 2);
     assert_eq!(fixture.host.state.snapshot().lease, LeaseState::Available);
     assert_eq!(
@@ -345,10 +331,19 @@ fn explicit_selection_of_current_view_cancels_the_waiting_switch() {
     let mut fixture = Fixture::new();
     fixture.releasing(crate::text::pending_cleanup());
     fixture.select(503, 2).unwrap();
+    assert!(fixture.host.view_selection_deadline().is_some());
+    let waiting = fixture.drain();
+    assert!(selections(&waiting).is_empty() && errors(&waiting, 503).is_empty());
     fixture.select(504, 1).unwrap();
     let selected = fixture.drain();
     assert_eq!(selections(&selected), [(504, 1)]);
     assert_eq!(errors(&selected, 503), [ErrorCode::Busy]);
+    assert!(fixture.host.view_selection_deadline().is_none());
+    assert_eq!(
+        fixture.host.state.snapshot().lease,
+        LeaseState::Releasing { attachment: 1 }
+    );
+    assert_eq!(fixture.host.observed, 0);
     fixture.complete();
     for _ in 0..3 {
         fixture.host.advance_view_selection();
@@ -390,23 +385,7 @@ fn expired_selection_fails_once_without_later_switch_or_restoring_input_lease() 
     if isolated("expired_selection_fails_once_without_later_switch_or_restoring_input_lease") {
         return;
     }
-    // Timeout retires an already pending request before directory admission.
-    // Keep real root grants, attachments and the native input controller, but
-    // do not require the unrelated whole Default desktop to become quiescent.
-    // Other selection tests still exercise actual catalog sealing and admission.
-    let mut fixture = Fixture::with_catalog_observation(false);
-    assert_eq!(fixture.host.observed, 0);
-    assert!(fixture.host.announced.is_empty());
-    assert_eq!(fixture.host.catalog.members.len(), 2);
-    for target in &fixture.targets {
-        target.validate().unwrap();
-        assert_eq!(
-            fixture.host.catalog.members[&target.id().value()]
-                .target
-                .id(),
-            target.id()
-        );
-    }
+    let mut fixture = Fixture::new();
     fixture.releasing(crate::text::pending_cleanup());
     fixture.select(506, 2).unwrap();
     assert!(fixture.host.view_selection_deadline().is_some());
