@@ -1269,7 +1269,7 @@ impl Runtime {
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
-        self.measure_released_resize(connection, request);
+        self.measure_released_motion(connection, request);
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
             let release_only = matches!(
@@ -1396,6 +1396,9 @@ impl Runtime {
         })();
         if self.held_prewrite_pending(held.as_ref(), &result) {
             return false;
+        }
+        if let Err(error) = &result {
+            self.report_drag_failure(connection, request, error);
         }
         // A failed motion must not leave an owned UP able to complete a
         // gesture at a point which the user's pointer already left.

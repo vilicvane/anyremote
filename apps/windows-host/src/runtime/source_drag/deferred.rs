@@ -82,6 +82,17 @@ impl Pending {
     fn ready(&self, sealed: Option<u64>) -> bool {
         sealed.is_some_and(|revision| revision != self.after_observation)
     }
+
+    fn diagnostic(&self, state: &str) {
+        crate::diagnostic!(
+            "{}",
+            serde_json::json!({
+                "event": "held_motion_queue", "connection_id": self.scope.connection,
+                "attachment": self.scope.attachment, "first_request_id": self.requests.front().map(|r| r.id),
+                "count": self.requests.len(), "state": state,
+            })
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -96,10 +107,19 @@ impl std::error::Error for ProvenNoWrite {}
 pub(super) fn prewrite_read<T>(
     read: impl FnOnce() -> std::result::Result<T, anyremote_windows_control::Error>,
 ) -> Result<T> {
-    read().map_err(|error| match error {
-        anyremote_windows_control::Error::StateChanged => ProvenNoWrite.into(),
-        other => other.into(),
-    })
+    read().map_err(|error| prewrite_error(error.into()))
+}
+
+// Only for reads which finished before the native input controller was called.
+pub(super) fn prewrite_error(error: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        error.downcast_ref(),
+        Some(anyremote_windows_control::Error::StateChanged)
+    ) {
+        ProvenNoWrite.into()
+    } else {
+        error
+    }
 }
 
 impl Runtime {
@@ -324,6 +344,11 @@ impl Runtime {
         };
         let unchanged = scope(self).as_ref() == Some(&pending.scope);
         if !unchanged || Instant::now() >= pending.deadline {
+            pending.diagnostic(if unchanged {
+                "expired"
+            } else {
+                "scope changed"
+            });
             let cleanup = (unchanged || self.owns_original_press(&pending.scope))
                 .then(|| self.release_view());
             for request in pending.requests {
@@ -344,12 +369,18 @@ impl Runtime {
             self.hit_tests.drag.pending = Some(pending);
             return;
         }
+        pending.diagnostic("resuming after observation");
         // At most CAPACITY moves. Native messages/authority and other clients
         // retain their normal actor turn; arrivals cannot extend this deadline.
         while let Some(request) = pending.requests.pop_front() {
             let unchanged = scope(self).as_ref() == Some(&pending.scope);
             if !unchanged || Instant::now() >= pending.deadline {
                 pending.requests.push_front(request);
+                pending.diagnostic(if unchanged {
+                    "expired"
+                } else {
+                    "scope changed"
+                });
                 let cleanup = (unchanged || self.owns_original_press(&pending.scope))
                     .then(|| self.release_view());
                 for request in pending.requests {
@@ -382,6 +413,7 @@ impl Runtime {
                 && attachment.is_none_or(|id| id == p.scope.attachment)
         }) && let Some(pending) = self.hit_tests.drag.pending.take()
         {
+            pending.diagnostic(reason);
             for request in pending.requests {
                 self.reject_held_move(pending.scope.connection, &request, reason, None);
             }

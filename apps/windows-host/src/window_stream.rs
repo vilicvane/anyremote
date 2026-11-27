@@ -313,25 +313,41 @@ impl WindowStream {
         mapping_id: u64,
         now: &WindowSnapshot,
         native_change: impl FnOnce(&WindowSnapshot) -> bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let visible = self.visible();
-        let Some(m) = self.mappings.iter().find(|m| m.id == mapping_id) else {
-            return Ok(false);
-        };
+        let m = self
+            .mappings
+            .iter()
+            .find(|m| m.id == mapping_id)
+            .context("held motion mapping is no longer retained")?;
         let [old] = m.snapshots.as_slice() else {
-            return Ok(false);
+            anyhow::bail!("held motion mapping has multiple or missing surfaces");
         };
-        Ok(visible.len() == 1
-            && visible[0].target.id() == self.root.id()
-            && old.id == self.root.id()
-            && now.id == old.id
-            && old.foreground
-            && old.enabled
-            && old.visible
-            && !old.minimized
-            && !old.maximized
-            && (same_input(old, now) || native_change(old))
-            && same_input(now, &self.root.snapshot()?))
+        ensure!(
+            visible.len() == 1
+                && visible[0].target.id() == self.root.id()
+                && old.id == self.root.id()
+                && now.id == old.id,
+            "held motion root or visible surfaces changed"
+        );
+        ensure!(
+            old.foreground && old.enabled && old.visible && !old.minimized && !old.maximized,
+            "held motion was presented for an ineligible root"
+        );
+        ensure!(
+            same_input(old, now) || native_change(old),
+            "held motion mapping changed (input {}->{}, position {}->{}, layout {}->{})",
+            old.input_revision,
+            now.input_revision,
+            old.position_revision,
+            now.position_revision,
+            old.layout_revision,
+            now.layout_revision
+        );
+        if !same_input(now, &self.root.snapshot()?) {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        Ok(())
     }
 }
 

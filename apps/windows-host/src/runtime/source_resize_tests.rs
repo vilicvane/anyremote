@@ -118,10 +118,316 @@ fn release(measured: WindowSnapshot, at: Instant) -> Released {
             window: measured.id.value(),
             point: [10, 10],
         },
+        up: RequestId::new(19).unwrap(),
         epoch: 17,
+        motion: Motion::Translating,
         measured,
         at,
     }
+}
+
+#[test]
+fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
+    samples(|measured, _| {
+        let now = Instant::now();
+        let keys = anyremote_input::KeyboardState {
+            epoch: 17,
+            synchronized: true,
+            pressed: Vec::new(),
+        };
+        let up = InputRequest {
+            id: RequestId::new(19).unwrap(),
+            attachment: 11,
+            observe_root_drag: None,
+            observe_root_resize: false,
+            command: InputCommand::Button {
+                epoch: 17,
+                mapping_id: 13,
+                point: [10, 10],
+                button: anyremote_session::Button::Left,
+                down: false,
+            },
+        };
+        let mut hover = up.clone();
+        hover.id = RequestId::new(20).unwrap();
+        hover.command = InputCommand::PointerMove {
+            epoch: 17,
+            mapping_id: 13,
+            point: [12, 11],
+        };
+        let mut state = State {
+            released: Some(release(measured.clone(), now)),
+            ..Default::default()
+        };
+        assert!(state.prepare_release(7, &hover).is_none());
+        assert!(state.prepare_release(8, &up).is_none());
+        state.record_released_input(8, &up, false, None);
+        let mut foreign = up.clone();
+        foreign.attachment += 1;
+        state.record_released_input(7, &foreign, false, None);
+        let mut stale = up.clone();
+        stale.id = RequestId::new(18).unwrap();
+        if let InputCommand::Button { epoch, .. } = &mut stale.command {
+            *epoch -= 1;
+        }
+        state.record_released_input(7, &stale, false, Some((&keys, false)));
+        for applied in [true, false] {
+            state.record_released_input(7, &hover, applied, Some((&keys, false)));
+            assert!(state.released.is_some(), "pure hover consumed the receipt");
+        }
+        state.record_released_input(7, &up, true, Some((&keys, false)));
+        assert_eq!(state.released.as_ref().unwrap().at, now);
+        let frame = crate::window_stream::geometry(&measured, [0, 0]);
+        assert_eq!(
+            state.take_released_tags(&measured, &frame, now, &keys, false),
+            Some((Some(RequestId::new(9).unwrap()), None))
+        );
+
+        // A real new operation or actual controller cleanup must still end the
+        // old proof. Failed new input which left the controller intact cannot.
+        let mut down = up.clone();
+        down.id = RequestId::new(21).unwrap();
+        if let InputCommand::Button { down, .. } = &mut down.command {
+            *down = true;
+        }
+        state.released = Some(release(measured.clone(), now));
+        state.record_released_input(7, &down, false, Some((&keys, false)));
+        assert!(state.released.is_some());
+        state.record_released_input(7, &down, true, Some((&keys, true)));
+        assert!(state.released.is_none(), "new pressed operation");
+        for changed in [
+            None,
+            Some((false, 17, false)),
+            Some((true, 18, false)),
+            Some((true, 17, true)),
+        ] {
+            state.released = Some(release(measured.clone(), now));
+            let altered = changed.map(|(synchronized, epoch, left)| {
+                (
+                    anyremote_input::KeyboardState {
+                        synchronized,
+                        epoch,
+                        pressed: Vec::new(),
+                    },
+                    left,
+                )
+            });
+            state.record_released_input(
+                7,
+                &hover,
+                false,
+                altered.as_ref().map(|(keys, left)| (keys, *left)),
+            );
+            assert!(state.released.is_none(), "cleanup/epoch/held: {changed:?}");
+        }
+        state.released = Some(release(measured.clone(), now));
+        state.record_released_input(7, &up, false, Some((&keys, false)));
+        assert!(state.released.is_none(), "failed exact UP");
+        let mut wheel = hover;
+        wheel.command = InputCommand::Wheel {
+            epoch: 17,
+            mapping_id: 13,
+            point: [10, 10],
+            delta: 120,
+            horizontal: false,
+        };
+        state.released = Some(release(measured.clone(), now));
+        state.record_released_input(7, &wheel, true, Some((&keys, false)));
+        assert!(state.released.is_none(), "new successful operation");
+
+        // Measurement is scoped to the actual retained press, before any read.
+        state.released = Some(release(measured.clone(), now));
+        state.active = Some(Press {
+            query: state.released.as_ref().unwrap().query,
+            original: measured,
+            anchor: [10, 10],
+            epoch: 17,
+            observe_resize: false,
+            motion: Motion::Translating,
+        });
+        assert!(state.prepare_release(8, &up).is_none());
+        assert!(state.prepare_release(7, &foreign).is_none());
+        assert!(state.prepare_release(7, &stale).is_none());
+        assert!(state.released.is_some());
+        assert!(state.prepare_release(7, &up).is_some());
+        assert!(state.released.is_none());
+    });
+}
+
+#[test]
+fn measured_translation_after_fast_up_tags_only_the_exact_final_frame_once() {
+    samples(|original, other| {
+        // Physical +44,+22 was measured before UP; no frame for that position
+        // has yet been delivered. The observed root loop is modeled here, not
+        // entered on the private non-input desktop.
+        let mut measured = resized(&original, [44, 22, 44, 22], 0);
+        measured.position_revision += 1;
+        measured.input_revision += 1;
+        let motion = Motion::Undecided
+            .observe(&original, &measured, false)
+            .unwrap();
+        assert_eq!(motion, Motion::Translating);
+        let now = Instant::now();
+        let keys = anyremote_input::KeyboardState {
+            epoch: 17,
+            synchronized: true,
+            pressed: Vec::new(),
+        };
+        let frame = crate::window_stream::geometry(&measured, [0, 0]);
+        let stale_frame = crate::window_stream::geometry(&original, [0, 0]);
+        let mut state = State {
+            released: Some(release(measured.clone(), now)),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.take_released_tags(&measured, &stale_frame, now, &keys, false),
+            None
+        );
+        assert!(
+            state.released.is_some(),
+            "old queued frame consumed the valid receipt"
+        );
+        assert_eq!(
+            state.take_released_tags(
+                &measured,
+                &frame,
+                now + Duration::from_millis(1),
+                &keys,
+                false
+            ),
+            Some((Some(RequestId::new(9).unwrap()), None))
+        );
+        assert_eq!(
+            state.take_released_tags(
+                &measured,
+                &frame,
+                now + Duration::from_millis(2),
+                &keys,
+                false
+            ),
+            None
+        );
+
+        let released = release(measured.clone(), now);
+        assert_eq!(
+            released.tags(&measured, now, &keys, true),
+            None,
+            "still held"
+        );
+        let mut wrong = keys.clone();
+        wrong.synchronized = false;
+        assert_eq!(
+            released.tags(&measured, now, &wrong, false),
+            None,
+            "cleanup invalidated synchronization"
+        );
+        wrong = keys.clone();
+        wrong.epoch += 1;
+        assert_eq!(
+            released.tags(&measured, now, &wrong, false),
+            None,
+            "another press"
+        );
+        assert_eq!(
+            released.tags(&original, now, &keys, false),
+            None,
+            "old frame"
+        );
+        assert_eq!(
+            released.tags(&other, now, &keys, false),
+            None,
+            "another strong root"
+        );
+        assert_eq!(
+            released.tags(
+                &measured,
+                now + Duration::from_secs(1) + Duration::from_nanos(1),
+                &keys,
+                false
+            ),
+            None
+        );
+
+        // A later displacement, including an equal-geometry position ABA, is
+        // outside this receipt. Never infer it from the final pointer request.
+        let mut after = measured.clone();
+        after.window = shifted(after.window, [3, 2, 3, 2]);
+        after.client = shifted(after.client, [3, 2, 3, 2]);
+        assert_eq!(released.tags(&after, now, &keys, false), None);
+        after = measured.clone();
+        after.position_revision += 2;
+        assert_eq!(released.tags(&after, now, &keys, false), None);
+        state.released = Some(release(measured.clone(), now));
+        assert_eq!(
+            state.take_released_tags(&after, &stale_frame, now, &keys, false),
+            None
+        );
+        assert!(
+            state.released.is_none(),
+            "native change must end receipt even when frame is stale"
+        );
+        assert_eq!(
+            state.take_released_tags(&measured, &frame, now, &keys, false),
+            None,
+            "returning geometry cannot re-arm an ended receipt"
+        );
+        state.released = Some(release(measured.clone(), now));
+        after = measured.clone();
+        after.foreground = false;
+        assert_eq!(
+            state.take_released_tags(&after, &stale_frame, now, &keys, false),
+            None
+        );
+        assert!(
+            state.released.is_none(),
+            "known focus loss must end the receipt"
+        );
+        state.released = Some(release(measured.clone(), now));
+        state.clear_released();
+        assert_eq!(
+            state.take_released_tags(&measured, &frame, now, &keys, false),
+            None,
+            "cancelled gesture"
+        );
+    });
+}
+
+#[test]
+fn released_resize_and_translation_tags_are_mutually_exclusive() {
+    samples(|original, _| {
+        let measured = resized(&original, [0, -20, 30, 0], 1);
+        let now = Instant::now();
+        let keys = anyremote_input::KeyboardState {
+            epoch: 17,
+            synchronized: true,
+            pressed: Vec::new(),
+        };
+        let frame = crate::window_stream::geometry(&measured, [0, 0]);
+        let mut released = release(measured.clone(), now);
+        released.motion = Motion::Undecided
+            .observe(&original, &measured, true)
+            .unwrap();
+        assert!(matches!(released.motion, Motion::Resizing(_)));
+        let mut state = State {
+            released: Some(released),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.take_released_tags(&measured, &frame, now, &keys, false),
+            Some((None, Some(RequestId::new(9).unwrap())))
+        );
+        assert_eq!(
+            state.take_released_tags(&measured, &frame, now, &keys, false),
+            None
+        );
+        let mut unmeasured = release(original.clone(), now);
+        unmeasured.motion = Motion::Undecided;
+        assert_eq!(
+            unmeasured.tags(&original, now, &keys, false),
+            None,
+            "no observed motion"
+        );
+    });
 }
 
 #[test]
@@ -343,3 +649,6 @@ fn replacement_window_cannot_complete_the_old_release_even_at_identical_geometry
         assert!(!released.matches(&sample, at));
     });
 }
+
+#[path = "source_capture_tests.rs"]
+mod capture;

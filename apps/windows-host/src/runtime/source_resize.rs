@@ -76,6 +76,31 @@ fn same_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
         && insets(original.window, original.client) == insets(sample.window, sample.client)
 }
 
+/// Geometry evidence for a press which entered its root's native loop before
+/// moving an edge. The caller must separately prove the same held press, native
+/// move/size loop and capture on this exact root; this grants no input by itself.
+pub(super) fn capture_keeps_mapping(
+    original: &WindowSnapshot,
+    earlier: &WindowSnapshot,
+    current: &WindowSnapshot,
+) -> bool {
+    let unchanged = |sample: &WindowSnapshot| {
+        same_frame(original, sample)
+            && sample.hwnd == original.hwnd
+            && sample.pid == original.pid
+            && sample.thread_id == original.thread_id
+            && sample.window == original.window
+            && sample.client == original.client
+            && sample.position_revision == original.position_revision
+            && sample.layout_revision == original.layout_revision
+    };
+    unchanged(original)
+        && unchanged(earlier)
+        && unchanged(current)
+        && original.input_revision <= earlier.input_revision
+        && earlier.input_revision <= current.input_revision
+}
+
 impl Motion {
     /// Called only for a validated root currently in its own system loop.
     pub(super) fn observe(

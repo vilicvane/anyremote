@@ -1,7 +1,7 @@
 //! Only report what the remote root actually did. A client-area press and
 //! all of its input remain owned by the target APP, including a tab tear-out.
 use super::*;
-use anyremote_session::media::ViewMapping;
+use anyremote_session::{Geometry, media::ViewMapping};
 use anyremote_windows_control::WindowSnapshot;
 use windows::Win32::UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo};
 #[path = "source_resize.rs"]
@@ -53,7 +53,9 @@ impl Press {
 
 struct Released {
     query: Query,
+    up: RequestId,
     epoch: u64,
+    motion: Motion,
     measured: WindowSnapshot,
     at: Instant,
 }
@@ -74,6 +76,30 @@ impl Released {
             && !current.minimized
             && !current.maximized
     }
+
+    /// A successful UP must have ended button ownership without losing the
+    /// input epoch. Never turn cleanup, a failed UP or a new press into proof
+    /// of the old gesture's final frame. Each receipt identifies only one kind.
+    fn tags(
+        &self,
+        current: &WindowSnapshot,
+        now: Instant,
+        keys: &anyremote_input::KeyboardState,
+        owns_left: bool,
+    ) -> Option<(Option<RequestId>, Option<RequestId>)> {
+        if !keys.synchronized
+            || keys.epoch != self.epoch
+            || owns_left
+            || !self.matches(current, now)
+        {
+            return None;
+        }
+        match self.motion {
+            Motion::Translating => Some((Some(self.query.request), None)),
+            Motion::Resizing(_) => Some((None, Some(self.query.request))),
+            Motion::Undecided => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -88,17 +114,8 @@ impl State {
     pub(super) fn clear_released(&mut self) {
         self.released = None;
     }
-}
 
-impl Runtime {
-    /// The native UP is independent of video delivery. Save at most one
-    /// measured resize still owned by the pressed root just before release.
-    pub(in crate::runtime) fn measure_released_resize(
-        &mut self,
-        connection: u64,
-        req: &InputRequest,
-    ) {
-        self.hit_tests.drag.released = None;
+    fn prepare_release(&mut self, connection: u64, req: &InputRequest) -> Option<&Press> {
         let InputCommand::Button {
             down: false,
             button: anyremote_session::Button::Left,
@@ -106,20 +123,126 @@ impl Runtime {
             ..
         } = req.command
         else {
-            return;
+            return None;
         };
-        let Some(press) = self.hit_tests.drag.active.as_ref() else {
-            return;
-        };
-        if !press.observe_resize
+        let press = self.active.as_ref()?;
+        if req.validate().is_err()
             || press.epoch != epoch
             || press.query.connection != connection
             || press.query.attachment != req.attachment
-            || self.viewport.busy()
-            || !self.authority.allowed()
+            || req
+                .observe_root_drag
+                .is_some_and(|hit| hit != press.query.request)
         {
+            return None;
+        }
+        self.released = None;
+        Some(press)
+    }
+
+    fn record_released_input(
+        &mut self,
+        connection: u64,
+        req: &InputRequest,
+        applied: bool,
+        input: Option<(&anyremote_input::KeyboardState, bool)>,
+    ) {
+        let Some(last) = &self.released else {
+            return;
+        };
+        if connection != last.query.connection || req.attachment != last.query.attachment {
             return;
         }
+        let still_released = input.is_some_and(|(keys, owns_left)| {
+            keys.synchronized && keys.epoch == last.epoch && !owns_left
+        });
+        let measured_up = req.id == last.up
+            && matches!(req.command, InputCommand::Button {
+                epoch, button: anyremote_session::Button::Left, down: false, ..
+            } if epoch == last.epoch);
+        let hover = req.observe_root_drag.is_none()
+            && matches!(req.command, InputCommand::PointerMove { epoch, .. } if epoch == last.epoch);
+        if !still_released || measured_up && !applied || applied && !measured_up && !hover {
+            // Actual cleanup/epoch changes always end the proof. A failed
+            // unrelated request cannot do so merely by reaching this callback;
+            // ordinary post-UP hover also leaves the measured final frame due.
+            self.released = None;
+        }
+    }
+
+    fn take_released_tags(
+        &mut self,
+        current: &WindowSnapshot,
+        frame: &Geometry,
+        now: Instant,
+        keys: &anyremote_input::KeyboardState,
+        owns_left: bool,
+    ) -> Option<(Option<RequestId>, Option<RequestId>)> {
+        let tags = self.released.as_ref()?.tags(current, now, keys, owns_left);
+        if tags.is_none() {
+            // A changed native root, focus, epoch or release state ends the
+            // proof. A later return to the old shape cannot re-arm it.
+            self.released = None;
+            return None;
+        }
+        if *frame != crate::window_stream::geometry(current, frame.capture_origin) {
+            // A frame queued before UP is not a new native observation. Keep
+            // the still-valid receipt for the first matching frame, without
+            // extending its original deadline or delaying the button UP.
+            return None;
+        }
+        self.released = None;
+        tags
+    }
+}
+
+impl Runtime {
+    pub(in crate::runtime) fn report_drag_failure(
+        &self,
+        connection: u64,
+        request: &InputRequest,
+        error: &anyhow::Error,
+    ) {
+        let InputCommand::PointerMove {
+            mapping_id, epoch, ..
+        } = request.command
+        else {
+            return;
+        };
+        if let Some(press) = &self.hit_tests.drag.active
+            && press.query.connection == connection
+            && press.query.attachment == request.attachment
+            && request.observe_root_drag == Some(press.query.request)
+            && epoch == press.epoch
+        {
+            // record_drag_input clears this press after the failure. Log the
+            // first cause without reading another HWND or recording the point.
+            crate::diagnostic!(
+                "{}",
+                serde_json::json!({
+                    "event": "held_motion_rejected", "connection_id": connection,
+                    "attachment": request.attachment, "request_id": request.id,
+                    "hit_request_id": press.query.request, "mapping_id": mapping_id,
+                    "error": error.to_string(),
+                })
+            );
+        }
+    }
+
+    /// The native UP is independent of video delivery. Save at most one
+    /// measured translation or resize still owned by the pressed root just
+    /// before release. Later, unmeasured movement cannot be claimed by a frame.
+    pub(in crate::runtime) fn measure_released_motion(
+        &mut self,
+        connection: u64,
+        req: &InputRequest,
+    ) {
+        if self.viewport.busy() || !self.authority.allowed() {
+            return;
+        }
+        let Some(press) = self.hit_tests.drag.prepare_release(connection, req) else {
+            return;
+        };
         let Some(active) = self
             .active
             .as_ref()
@@ -133,10 +256,14 @@ impl Runtime {
         let Ok(current) = view.target.snapshot() else {
             return;
         };
-        if matches!(press.observed(view, &current), Some(Motion::Resizing(_))) {
+        if let Some(motion @ (Motion::Translating | Motion::Resizing(_))) =
+            press.observed(view, &current)
+        {
             self.hit_tests.drag.released = Some(Released {
                 query: press.query,
-                epoch,
+                up: req.id,
+                epoch: press.epoch,
+                motion,
                 measured: current,
                 at: Instant::now(),
             });
@@ -149,10 +276,30 @@ impl Runtime {
         req: &InputRequest,
         applied: bool,
     ) {
-        let state = &mut self.hit_tests.drag;
-        if !applied {
-            state.released = None;
+        if self.hit_tests.drag.released.as_ref().is_some_and(|last| {
+            last.query.connection == connection && last.query.attachment == req.attachment
+        }) {
+            let input = self
+                .active
+                .as_ref()
+                .filter(|active| {
+                    active.identity.id == req.attachment
+                        && active.identity.connection_id == connection
+                })
+                .map(|active| {
+                    (
+                        active.view.keyboard_state(),
+                        active.view.owns_button(anyremote_input::Button::Left),
+                    )
+                });
+            self.hit_tests.drag.record_released_input(
+                connection,
+                req,
+                applied,
+                input.as_ref().map(|(keys, left)| (keys, *left)),
+            );
         }
+        let state = &mut self.hit_tests.drag;
         if state.active.as_ref().is_some_and(|p| {
             p.query.connection == connection && p.query.attachment == req.attachment
         }) && (!applied || !matches!(req.command, InputCommand::PointerMove { .. }))
@@ -248,16 +395,16 @@ impl Runtime {
         let Ok(current) = view.target.snapshot() else {
             return;
         };
-        if !current.foreground
-            || !current.visible
-            || !current.enabled
-            || current.minimized
-            || current.maximized
-            || *geometry != crate::window_stream::geometry(&current, geometry.capture_origin)
-        {
-            return;
-        }
         if let Some(press) = &mut state.active {
+            if !current.foreground
+                || !current.visible
+                || !current.enabled
+                || current.minimized
+                || current.maximized
+                || *geometry != crate::window_stream::geometry(&current, geometry.capture_origin)
+            {
+                return;
+            }
             if let Some(motion) = press.observed(view, &current) {
                 press.motion = motion;
                 if matches!(motion, Motion::Resizing(_)) {
@@ -266,14 +413,17 @@ impl Runtime {
                     *root_drag = Some(q.request);
                 }
             }
-        } else if let Some(last) = state.released.take() {
+        } else {
             let keys = view.input.keyboard_state();
-            if keys.synchronized
-                && keys.epoch == last.epoch
-                && !view.input.owns_button(anyremote_input::Button::Left)
-                && last.matches(&current, Instant::now())
-            {
-                *root_resize = Some(q.request);
+            if let Some((drag, resize)) = state.take_released_tags(
+                &current,
+                geometry,
+                Instant::now(),
+                &keys,
+                view.input.owns_button(anyremote_input::Button::Left),
+            ) {
+                *root_drag = drag;
+                *root_resize = resize;
             }
         }
     }
@@ -337,22 +487,21 @@ impl Runtime {
         }
         // Only accept a bounded, actually published scene with this single root.
         // Even a retained capture cannot turn the move into input on another surface.
-        ensure!(
-            view.stream
-                .drag_scene(*mapping_id, &current, |earlier| gui.is_some()
-                    && press.motion.admits(original, earlier, &current))?,
-            "source drag scene changed"
-        );
+        let root_captured = gui
+            .as_ref()
+            .is_some_and(|g| g.hwndCapture == view.target.hwnd());
+        view.stream
+            .drag_scene(*mapping_id, &current, |earlier| {
+                gui.is_some() && press.motion.admits(original, earlier, &current)
+                    || root_captured && resize::capture_keeps_mapping(original, earlier, &current)
+            })
+            .map_err(deferred::prewrite_error)?;
         let axis = |i: usize, lo: i32, hi: i32| -> Result<i32> {
             ensure!(hi > lo, "empty drag area");
             let desired = i64::from(press.anchor[i]) + i64::from(point[i]) - i64::from(q.point[i]);
             // Expanding an edge can take the next pixel outside its old client.
             // InputController rechecks scope/capture at the actual injection.
-            let destination = if press.observe_resize
-                && gui
-                    .as_ref()
-                    .is_some_and(|g| g.hwndCapture == view.target.hwnd())
-            {
+            let destination = if press.observe_resize && root_captured {
                 desired
             } else {
                 desired.clamp(i64::from(lo), i64::from(hi) - 1)
