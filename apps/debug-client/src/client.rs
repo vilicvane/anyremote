@@ -252,19 +252,14 @@ impl Client {
                 }
             }
         }
-        let placement = self.ime.editor().and(placement);
-        let desktop = self.core.is_desktop();
-        let admitted = !desktop || (target.is_some() && placement.is_some());
-        if desktop {
-            crate::native_ime::physical_only(self.view.viewer.surface_hwnd(), !admitted);
-        }
+        let editor = self.ime.local_editor(target, placement);
         crate::native_ime::sync(
             self.view.viewer.surface_hwnd(),
-            self.ime.editor().filter(|_| admitted),
-            self.ime.context().filter(|_| admitted),
+            editor,
+            self.ime.context(),
             placement,
         );
-        if self.ime_unavailable && self.ime.editor().is_some() {
+        if self.ime_unavailable && editor.is_some() {
             self.ime_unavailable = false;
             self.refresh_mapping_title()?;
         }
@@ -317,10 +312,7 @@ impl Client {
             self.recovering_picture = false;
             self.ime_unavailable = false;
             self.desktop_picture = None;
-            crate::native_ime::physical_only(
-                self.view.viewer.surface_hwnd(),
-                matches!(current, Some(SelectionTarget::Desktop(_))),
-            );
+            crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
         }
         if self.shown != current || refocus || self.directory_dirty {
             if let Some(window) = current

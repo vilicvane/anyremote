@@ -225,6 +225,57 @@ fn denied_activation_uses_its_own_geometry_without_window_push() {
 }
 
 #[test]
+fn denied_focus_waits_for_a_real_click_even_after_a_new_frame_arrives() {
+    let now = Instant::now();
+    let mut input = InputState::default();
+    input.focus(true);
+    input.invalidate().unwrap();
+    input.activate(1, 10, 1, now);
+    input
+        .activation(1, ActivationOutcome::NotForeground, 20, 2)
+        .unwrap();
+    let mut frame = header(2, 2);
+    crate::test_support::surfaces(&mut frame)[0].foreground = false;
+    let windows = [crate::test_support::window(false, 2)];
+    input
+        .queue_pointer(&frame, Pointer::Move([30, 30]))
+        .unwrap();
+    assert!(
+        input
+            .poll(Some(&frame), false, &windows, now)
+            .unwrap()
+            .is_empty()
+    );
+    input.queue_pointer(&frame, down()).unwrap();
+    input.queue_pointer(&frame, up()).unwrap();
+    assert!(matches!(
+        &input.poll(Some(&frame), false, &windows, now).unwrap()[..],
+        [PointerEffect::BeginClick {
+            point: [30, 30],
+            button: Button::Left
+        }]
+    ));
+    let (sequence, _) = input.begin_click(&frame, 20, Button::Left, now).unwrap();
+    input
+        .snapshot(Some(sequence), &state(input.epoch(), true))
+        .unwrap();
+    assert!(matches!(
+        &input.poll(Some(&frame), false, &windows, now).unwrap()[..],
+        [PointerEffect::Send(InputCommand::Button {
+            down: false,
+            button: anyremote_session::Button::Left,
+            ..
+        })]
+    ));
+    assert!(
+        input
+            .poll(Some(&frame), false, &windows, now)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn accepted_begin_click_up_does_not_wait_for_another_frame_or_foreground() {
     let mut input = begin_activation();
     input

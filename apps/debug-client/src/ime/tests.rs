@@ -56,6 +56,52 @@ fn preedit(text: &str) -> Edit {
     })
 }
 #[test]
+fn local_ime_needs_a_writable_current_target_and_desktop_placement() {
+    let caret = Some(ImePlacement {
+        caret: [8, 8, 8, 24],
+        document: [0, 0, 100, 100],
+    });
+    for desktop_revision in [None, Some(7)] {
+        let target = Target {
+            desktop_revision,
+            ..TARGET
+        };
+        let mut ime = Ime::default();
+        let cmd = ime.next(Some(target), AUTH, Some(1)).unwrap();
+        ime.sent(1, &cmd);
+        assert!(ime.local_editor(Some(target), caret).is_none());
+        ime.server(&reply(
+            1,
+            Context {
+                can_insert: false,
+                ..snapshot(false)
+            },
+        ));
+        assert!(ime.local_editor(Some(target), caret).is_none());
+        // The same HWND can gain a writable, insert-only field.
+        ime.observe(
+            &Context {
+                revision: 2,
+                ..snapshot(false)
+            },
+            None,
+        );
+        let editor = ime.local_editor(Some(target), caret).unwrap();
+        assert!(!editor.native_composition);
+        assert_eq!(
+            ime.local_editor(Some(target), None).is_some(),
+            desktop_revision.is_none()
+        );
+        assert!(ime.local_editor(None, caret).is_none());
+        let other = Target {
+            window: target.window + 1,
+            ..target
+        };
+        assert!(ime.local_editor(Some(other), caret).is_none());
+    }
+}
+
+#[test]
 fn serializes_preedit_coalescing_and_partial_commits_without_replaying_text() {
     let (mut ime, editor) = open(true);
     ime.enqueue(editor, Edit::Start);

@@ -128,6 +128,17 @@ impl Ime {
         })
     }
 
+    pub fn local_editor(
+        &self,
+        target: Option<Target>,
+        placement: Option<ImePlacement>,
+    ) -> Option<Editor> {
+        self.editor().filter(|editor| {
+            Some(editor.target) == target
+                && (editor.target.desktop_revision.is_none() || placement.is_some())
+        })
+    }
+
     pub fn context(&self) -> Option<&Context> {
         self.editor()?;
         self.context.as_ref()

@@ -829,6 +829,8 @@ impl Viewer {
         };
         viewer.state.primary.set(viewer.surface);
         if mapped_only {
+            // A parked or newly created mapping has no remote text lease yet.
+            crate::native_ime::sync(viewer.surface, None, None, None);
             // SAFETY: the hidden video child and its parent are on this thread.
             unsafe {
                 SendMessageW(hwnd, WM_SIZE, None, None);

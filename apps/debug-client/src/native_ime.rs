@@ -12,6 +12,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
 };
+#[cfg(test)]
+pub(crate) use tests::check_mapped_keyboard_fallback;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::ClientToScreen,
@@ -43,7 +45,7 @@ struct Local {
 pub(crate) struct SurfaceState {
     local: RefCell<Local>,
     dispatch: Cell<Option<(u32, usize, isize, bool)>>,
-    desktop_context: Cell<Option<HIMC>>,
+    suspended_context: Cell<Option<HIMC>>,
 }
 
 fn read_local<T>(f: impl FnOnce(&Local) -> T) -> T {
@@ -53,28 +55,27 @@ fn write_local<T>(f: impl FnOnce(&mut Local) -> T) -> T {
     f(&mut viewer::surface_context().ime.local.borrow_mut())
 }
 
-/// Unbind the local IMM context while the desktop has no verified editor.
-pub(crate) fn physical_only(hwnd: HWND, physical: bool) {
-    let _scope = viewer::enter_window(hwnd);
+/// Unbind local IMM while this surface has no verified editor.
+fn physical_only(hwnd: HWND, physical: bool) {
     if physical
         == viewer::surface_context()
             .ime
-            .desktop_context
+            .suspended_context
             .get()
             .is_some()
     {
         return;
     }
     if physical {
-        sync(hwnd, None, None, None);
+        update_document(hwnd, None, None, None);
         // SAFETY: the viewer owns this HWND on the current GUI thread. Save
         // its exact prior association; the borrowed HIMC is never destroyed.
         let previous = unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
         viewer::surface_context()
             .ime
-            .desktop_context
+            .suspended_context
             .set(Some(previous));
-    } else if let Some(previous) = viewer::surface_context().ime.desktop_context.take() {
+    } else if let Some(previous) = viewer::surface_context().ime.suspended_context.take() {
         // SAFETY: restore the original association to the same live surface.
         unsafe { ImmAssociateContext(hwnd, previous) };
     }
@@ -219,11 +220,19 @@ pub(crate) fn sync(
     // Native focus notifications can be in flight while the protocol queue
     // drains. Never repopulate an unfocused window's local document cache.
     // SAFETY: this queries the focus of the surface's owning thread.
-    let (editor, context, placement) = if unsafe { GetFocus() } == hwnd {
-        (editor, context, placement)
-    } else {
-        (None, None, None)
-    };
+    let editor = editor.filter(|_| unsafe { GetFocus() } == hwnd);
+    physical_only(hwnd, editor.is_none());
+    if editor.is_some() {
+        update_document(hwnd, editor, context, placement);
+    }
+}
+
+fn update_document(
+    hwnd: HWND,
+    editor: Option<Editor>,
+    context: Option<&Context>,
+    placement: Option<ImePlacement>,
+) {
     let (cancel_old, place, scopes) = write_local(|state| {
         let old = state.editor;
         let changed = old != editor;
@@ -282,7 +291,7 @@ fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
     let tag = key_tag(vk, flags);
     let physical = viewer::surface_context()
         .ime
-        .desktop_context
+        .suspended_context
         .get()
         .is_some();
     let local = !physical
@@ -314,7 +323,7 @@ pub(crate) fn dispatch(message: &MSG) {
     let _scope = viewer::enter_window(message.hwnd);
     if viewer::surface_context()
         .ime
-        .desktop_context
+        .suspended_context
         .get()
         .is_some()
     {
@@ -387,7 +396,7 @@ fn character(editor: Editor, unit: u16, ime_char: bool) {
 pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     if viewer::surface_context()
         .ime
-        .desktop_context
+        .suspended_context
         .get()
         .is_some()
     {
@@ -424,7 +433,8 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             None
         }
         WM_IME_SETCONTEXT if w.0 == 0 => {
-            sync(hwnd, None, None, None);
+            // ImmAssociateContext itself can deliver this message synchronously.
+            update_document(hwnd, None, None, None);
             None
         }
         WM_IME_SETCONTEXT if editor.is_some_and(|e| e.native_composition) => {

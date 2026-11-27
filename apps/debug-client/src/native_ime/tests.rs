@@ -41,6 +41,57 @@ fn editor() -> Editor {
     ime.editor().unwrap()
 }
 
+// Called on the viewer suite's private Windows desktop.
+pub(crate) fn check_mapped_keyboard_fallback() {
+    let view = viewer::Viewer::new(false, true).unwrap();
+    view.show_mapping();
+    view.focus_surface().unwrap();
+    let hwnd = view.surface_hwnd();
+    assert!(InputContext::get(hwnd).is_none());
+    sync(hwnd, Some(editor()), Some(&Context::default()), None);
+    let association = InputContext::get(hwnd).map(|c| c.1);
+    sync(hwnd, None, None, None);
+    assert!(InputContext::get(hwnd).is_none());
+    viewer::drain_routed();
+
+    let key = |message, flags| {
+        dispatch(&MSG {
+            hwnd,
+            message,
+            wParam: WPARAM(usize::from(b'Q')),
+            lParam: LPARAM(flags),
+            ..Default::default()
+        });
+    };
+    key(WM_KEYDOWN, 0x0010_0001);
+    // The editor comes back while Q is held.
+    sync(hwnd, Some(editor()), Some(&Context::default()), None);
+    assert_eq!(InputContext::get(hwnd).map(|c| c.1), association);
+    key(WM_KEYDOWN, 0x4010_0002);
+    key(WM_KEYUP, 0xc010_0001u32 as i32 as isize);
+    let keys: Vec<_> = viewer::drain_routed()
+        .into_iter()
+        .filter_map(|(id, event)| match event {
+            Event::Key(key) if id == view.id() => Some((
+                key.key.virtual_key,
+                key.key.scan_code,
+                key.down,
+                key.repeat_count,
+            )),
+            Event::Ime(..) | Event::ImeUnavailable => panic!("raw key entered the text service"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (0x51, 0x10, true, 1),
+            (0x51, 0x10, true, 2),
+            (0x51, 0x10, false, 1)
+        ]
+    );
+}
+
 #[test]
 fn result_echoes_and_surrogates_are_delivered_exactly_once() {
     let editor = editor();
@@ -191,11 +242,14 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     drop(input);
     // The physical key's UP keeps its original owner across either transition.
     assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
-    physical_only(hwnd, true);
+    sync(hwnd, None, None, None);
     assert!(InputContext::get(hwnd).is_none());
     assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags));
+    let q_scan = 0x100001;
+    assert!(!key_route(hwnd, WM_KEYDOWN, b'Q' as usize, q_scan));
+    assert!(!key_route(hwnd, WM_KEYUP, b'Q' as usize, q_scan));
     assert!(!key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
-    physical_only(hwnd, true);
+    sync(hwnd, None, None, None);
     physical_only(hwnd, false);
     assert!(!key_route(hwnd, WM_KEYUP, 0xe5, flags));
     assert_eq!(InputContext::get(hwnd).unwrap().1, original);

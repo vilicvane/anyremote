@@ -45,6 +45,7 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
         retire_during_native_gesture();
         cancel_native_resize_after_dpi_change();
         captured_drag_across_two_mappings();
+        crate::native_ime::check_mapped_keyboard_fallback();
         exercise();
         return;
     }
