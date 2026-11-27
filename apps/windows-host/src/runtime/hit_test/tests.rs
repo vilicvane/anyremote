@@ -57,6 +57,16 @@ struct Window {
     state: Box<State>,
 }
 
+fn disable_fixture_thread_ime() {
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+    }
+    // SAFETY: called on each private fixture UI thread before its first HWND.
+    // These hit tests use no text. An implicit IME can retain this desktop.
+    assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+}
+
 impl Window {
     fn new(parent: Option<HWND>, rect: [i32; 4], hit: i32) -> Self {
         static CLASS: OnceLock<()> = OnceLock::new();
@@ -104,6 +114,7 @@ impl Window {
     }
 
     fn root() -> Self {
+        disable_fixture_thread_ime();
         Self::new(None, [100, 100, 500, 300], HTCAPTION as i32)
     }
 }
@@ -286,6 +297,7 @@ fn other_thread_child_and_unrelated_occluder_do_not_offer_root_drag() {
         let child = thread::spawn(move || {
             // SAFETY: fresh thread uses only the retained private desktop.
             unsafe { SetThreadDesktop(HDESK(desktop as *mut _)).unwrap() };
+            disable_fixture_thread_ime();
             let _pixels = native::PhysicalPixels::new().unwrap();
             let child = Window::new(
                 Some(HWND(parent as *mut _)),

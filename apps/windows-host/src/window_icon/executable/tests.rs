@@ -4,11 +4,13 @@ use std::{
     fs::{File, OpenOptions},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
-    System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW},
+    System::{
+        Com::CoCreateGuid,
+        LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW},
+    },
     UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON},
 };
 use windows::core::PCWSTR;
@@ -16,14 +18,10 @@ use windows::core::PCWSTR;
 struct Files(PathBuf);
 impl Files {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "anyremote-icon-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // Several fixtures can start on the same Windows clock tick.
+        // SAFETY: the binding returns the newly generated GUID by value.
+        let id = unsafe { CoCreateGuid() }.unwrap().to_u128();
+        let path = std::env::temp_dir().join(format!("anyremote-icon-{id:032x}"));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -111,7 +109,8 @@ fn configured_pe_resource_returns_real_top_down_pixels_and_bounded_sizes() {
     let files = Files::new();
     let path = files.image("configured.exe", true);
     for edge in [16, 32, 48, MAX_EDGE] {
-        let icon = read_executable(&path, edge).unwrap().unwrap();
+        let icon = resource_pixels(&path, edge)
+            .unwrap_or_else(|error| panic!("configured {edge}px icon: {error:#}"));
         assert_eq!(
             (icon.width, icon.height, icon.rgba.len()),
             (edge, edge, (edge * edge * 4) as usize)

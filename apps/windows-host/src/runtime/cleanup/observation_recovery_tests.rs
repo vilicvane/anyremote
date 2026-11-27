@@ -7,12 +7,16 @@ use std::cell::Cell;
 
 fn seal(fixture: &mut Fixture) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let previous = fixture.host.observation_generation;
     loop {
         let wake = fixture.host.tracker.revision();
         fixture
             .host
             .observe_with_gesture(|tracker| Ok(tracker.discover()?), |_, _| true);
-        if fixture.host.check_observed().is_ok() {
+        // A completed native catalog is the recovery milestone. An unrelated
+        // desktop event can immediately make it too old for a new input write.
+        if fixture.host.observation_generation != previous {
+            fixture.assert_catalog_admitted();
             return;
         }
         assert!(fixture.host.catalog_fault.is_none());
@@ -105,7 +109,6 @@ fn unpublished_native_race_preserves_bound_resources_but_not_new_write_admission
     }
     seal(&mut fixture);
     assert!(fixture.host.observation_recovery.is_none());
-    assert!(fixture.host.check_observed().is_ok());
     assert!(fixture.host.observed > committed);
     assert_eq!(
         fixture.host.state.snapshot().lease,

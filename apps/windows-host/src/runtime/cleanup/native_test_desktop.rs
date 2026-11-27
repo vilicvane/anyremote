@@ -11,6 +11,7 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0},
         System::{
+            Com::CoCreateGuid,
             StationsAndDesktops::{
                 CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW,
                 DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetThreadDesktop,
@@ -38,17 +39,14 @@ pub(in crate::runtime) struct TestDesktop {
 /// does not assume that such a thread can migrate back with SetThreadDesktop.
 /// Actual thread exit, followed by CloseDesktop, is the cleanup boundary.
 pub(crate) fn run(body: impl FnOnce() + Send + 'static) {
-    let name: Vec<_> = format!(
-        "AnyRemote-Native-Thread-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
+    // CreateDesktopW can open an existing desktop of the same name. Parallel
+    // test threads on the same clock tick must receive different desktops.
+    // SAFETY: CoCreateGuid returns a value and retains no caller resources.
+    let id = unsafe { CoCreateGuid() }.unwrap().to_u128();
+    let name: Vec<_> = format!("AnyRemote-Native-Thread-{id:032x}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     // SAFETY: new private desktop, expressly without DESKTOP_SWITCHDESKTOP.
     // The caller keeps its handle until the only fixture UI thread has exited.
     let owned = unsafe {
