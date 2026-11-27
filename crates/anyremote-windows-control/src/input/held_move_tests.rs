@@ -93,3 +93,122 @@ fn submission_success_or_failure_is_reported_once_and_never_becomes_pending() {
         );
     }
 }
+
+fn client_area() -> crate::Rect {
+    crate::Rect {
+        left: -200,
+        top: -100,
+        right: 100,
+        bottom: 200,
+    }
+}
+
+#[test]
+fn system_route_rejects_original_outside_intent_without_submission() {
+    let client = client_area();
+    let route = system_drag::CaptureRoute::System(HWND::default());
+    for (x, y) in [(-201, 50), (100, 50), (0, -101), (0, 200), (130, 240)] {
+        for bounds in [MotionBounds::Exact, MotionBounds::OrdinaryClient] {
+            let prepared = routed_motion_point(route, false, client, POINT { x, y }, bounds);
+            let calls = Cell::new(0);
+            let result = submit_held_move(prepared.map(Some), |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            assert!(matches!(result, Err(Error::OutsideTarget)));
+            assert_eq!(
+                calls.get(),
+                0,
+                "outside intent must not become an edge MOVE"
+            );
+        }
+    }
+    // Both inclusive negative edges and the final in-client pixel remain exact.
+    for (x, y) in [(-200, -100), (99, 199)] {
+        let prepared = routed_motion_point(
+            route,
+            false,
+            client,
+            POINT { x, y },
+            MotionBounds::OrdinaryClient,
+        );
+        let calls = Cell::new(0);
+        let result = submit_held_move(prepared.map(Some), |point| {
+            assert_eq!((point.x, point.y), (x, y));
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(result, Ok(HeldPointerMove::Applied)));
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[test]
+fn ordinary_clamping_and_exact_native_resize_remain_distinct() {
+    let client = client_area();
+    for route in [
+        system_drag::CaptureRoute::None,
+        system_drag::CaptureRoute::Scoped,
+    ] {
+        for (requested, expected) in [
+            ((-201, 50), (-200, 50)),
+            ((100, 50), (99, 50)),
+            ((0, -101), (0, -100)),
+            ((0, 200), (0, 199)),
+            ((130, 240), (99, 199)),
+            ((-100, 30), (-100, 30)),
+        ] {
+            let raw = POINT {
+                x: requested.0,
+                y: requested.1,
+            };
+            let clamped =
+                routed_motion_point(route, false, client, raw, MotionBounds::OrdinaryClient)
+                    .unwrap();
+            assert_eq!((clamped.x, clamped.y), expected);
+            let exact =
+                routed_motion_point(route, false, client, raw, MotionBounds::Exact).unwrap();
+            assert_eq!((exact.x, exact.y), requested);
+        }
+    }
+    // Exact outside positions are subsequently authorized only by real scoped
+    // capture; this helper alone does not grant outside-client input.
+}
+
+#[test]
+fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_handoff() {
+    let client = client_area();
+    let requested = POINT { x: 120, y: 50 };
+    let ordinary = routed_motion_point(
+        system_drag::CaptureRoute::Scoped,
+        false,
+        client,
+        requested,
+        MotionBounds::OrdinaryClient,
+    )
+    .unwrap();
+    assert_eq!((ordinary.x, ordinary.y), (99, 50));
+    // The actual capture decision supplies System, not a previously sampled
+    // ordinary route. The same raw intent cannot inherit the earlier fallback.
+    assert!(matches!(
+        routed_motion_point(
+            system_drag::CaptureRoute::System(HWND::default()),
+            false,
+            client,
+            requested,
+            MotionBounds::OrdinaryClient,
+        ),
+        Err(Error::OutsideTarget)
+    ));
+    for route in [
+        system_drag::CaptureRoute::None,
+        system_drag::CaptureRoute::Scoped,
+    ] {
+        for bounds in [MotionBounds::Exact, MotionBounds::OrdinaryClient] {
+            assert!(matches!(
+                routed_motion_point(route, true, client, POINT { x: 0, y: 0 }, bounds),
+                Err(Error::OutsideTarget)
+            ));
+        }
+    }
+}

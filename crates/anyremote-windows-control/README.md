@@ -189,9 +189,15 @@ connection or window identifier.
 For an ongoing left-button drag, `try_move_held_pointer` requires the same
 keyboard epoch and original pressed window. `HeldPointerMove::Applied` means
 Windows accepted the movement. `AwaitingObservation` leaves the press owned
-and the movement unsubmitted. On a tracker wake, revalidate the gesture and
+and the movement unsubmitted. Read the tracker revision before the attempt so
+a change during the call can wake the waiter. Revalidate the gesture and
 compute the point again from the newly observed window. Keep an absolute
 deadline and preserve input order. Cancel on loss of ownership or expiry.
+
+Use `try_move_held_pointer_within_client` when ordinary movements should stop
+at the client edge. Pass the original pointer location. If the Windows drag
+service takes over, the controller checks that original location and rejects a
+move outside the window before it can become a drop at the edge.
 
 Coordinates use physical client pixels. Button DOWN and wheel operations submit
 their position in the same native record, without waiting for an earlier cursor

@@ -10,8 +10,27 @@ use resize::Motion;
 #[path = "source_drag/deferred.rs"]
 mod deferred;
 #[cfg(test)]
+#[path = "source_drag/point_tests.rs"]
+mod point_tests;
+#[cfg(test)]
 #[path = "source_resize_tests.rs"]
 mod tests;
+
+fn anchored_client_point(
+    anchor: [i32; 2],
+    point: [i32; 2],
+    down: [i32; 2],
+    client: anyremote_windows_control::Rect,
+) -> Result<anyremote_windows_control::ClientPoint> {
+    let axis = |i: usize, lo: i32| -> Result<i32> {
+        let desired = i64::from(anchor[i]) + i64::from(point[i]) - i64::from(down[i]);
+        Ok(i32::try_from(desired - i64::from(lo))?)
+    };
+    Ok(anyremote_windows_control::ClientPoint {
+        x: axis(0, client.left)?,
+        y: axis(1, client.top)?,
+    })
+}
 
 fn native_loop(target: &TrackedWindow, snapshot: &WindowSnapshot) -> Option<GUITHREADINFO> {
     let mut gui = GUITHREADINFO {
@@ -496,23 +515,17 @@ impl Runtime {
                     || root_captured && resize::capture_keeps_mapping(original, earlier, &current)
             })
             .map_err(deferred::prewrite_error)?;
-        let axis = |i: usize, lo: i32, hi: i32| -> Result<i32> {
-            ensure!(hi > lo, "empty drag area");
-            let desired = i64::from(press.anchor[i]) + i64::from(point[i]) - i64::from(q.point[i]);
-            // Expanding an edge can take the next pixel outside its old client.
-            // InputController rechecks scope/capture at the actual injection.
-            let destination = if press.observe_resize && root_captured {
-                desired
-            } else {
-                desired.clamp(i64::from(lo), i64::from(hi) - 1)
-            };
-            Ok(i32::try_from(destination - i64::from(lo))?)
+        let p = anchored_client_point(press.anchor, *point, q.point, current.client)?;
+        // Keep the original intent through the controller's actual capture
+        // decision. Only ordinary routing may clamp; a system handoff must not
+        // turn an outside destination into an authorized edge drop.
+        let result = if press.observe_resize && root_captured {
+            view.input.try_move_held_pointer(*epoch, &current, p)
+        } else {
+            view.input
+                .try_move_held_pointer_within_client(*epoch, &current, p)
         };
-        let p = anyremote_windows_control::ClientPoint {
-            x: axis(0, current.client.left, current.client.right)?,
-            y: axis(1, current.client.top, current.client.bottom)?,
-        };
-        match view.input.try_move_held_pointer(*epoch, &current, p)? {
+        match result? {
             anyremote_windows_control::HeldPointerMove::Applied => Ok(()),
             anyremote_windows_control::HeldPointerMove::AwaitingObservation => {
                 Err(deferred::awaiting_observation())

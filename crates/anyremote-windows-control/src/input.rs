@@ -54,6 +54,12 @@ struct PreparedMotion {
     window: WindowId,
 }
 
+#[derive(Clone, Copy)]
+enum MotionBounds {
+    Exact,
+    OrdinaryClient,
+}
+
 /// Result of one attempt to move the pointer during an owned left-button press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -486,7 +492,7 @@ impl InputController {
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
         let result = self
-            .prepare_pointer_move(epoch, geometry, point, false)
+            .prepare_pointer_move(epoch, geometry, point, false, MotionBounds::Exact)
             .and_then(|motion| self.inject_pointer_motion(motion.ok_or(Error::StateChanged)?));
         result.map_err(|error| self.fail(error))
     }
@@ -506,6 +512,34 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
     ) -> Result<HeldPointerMove, ControlError> {
+        self.try_held_motion(epoch, geometry, point, MotionBounds::Exact)
+    }
+
+    /// Attempts a held movement, clamping ordinary routing to the client area.
+    ///
+    /// Pass the user's original, unclamped client point. The controller selects
+    /// the destination from fresh geometry and the actual capture route. A
+    /// witnessed system drag must accept that original point inside the root;
+    /// an outside intent is rejected, never converted to a drop at its edge.
+    /// Native root resizing which needs outside-client positions should use
+    /// [`Self::try_move_held_pointer`] instead. Observation waits and cleanup
+    /// have the same semantics as that method.
+    pub fn try_move_held_pointer_within_client(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+    ) -> Result<HeldPointerMove, ControlError> {
+        self.try_held_motion(epoch, geometry, point, MotionBounds::OrdinaryClient)
+    }
+
+    fn try_held_motion(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        bounds: MotionBounds,
+    ) -> Result<HeldPointerMove, ControlError> {
         self.check_epoch(epoch)?;
         let original = self.pointer_targets.iter().any(|(button, target)| {
             *button == Button::Left
@@ -518,7 +552,7 @@ impl InputController {
             });
         }
         let result = submit_held_move(
-            self.prepare_pointer_move(epoch, geometry, point, true),
+            self.prepare_pointer_move(epoch, geometry, point, true, bounds),
             |motion| self.inject_pointer_motion(motion),
         );
         result.map_err(|error| self.fail(error))
@@ -780,14 +814,16 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
         wait_for_observation: bool,
+        bounds: MotionBounds,
     ) -> Result<Option<PreparedMotion>, Error> {
         let Some(current) =
             observed_move_geometry(self.pointer_geometry(geometry), wait_for_observation)?
         else {
             return Ok(None);
         };
-        let point = screen_point(&current, point)?;
-        match self.pointer_route(epoch, &current, point, true)? {
+        let requested = screen_point(&current, point)?;
+        let (route, point) = self.pointer_route(epoch, &current, requested, true, bounds)?;
+        match route {
             system_drag::Route::Ready => Ok(Some(PreparedMotion {
                 input: absolute_motion(point)?,
                 point,
@@ -830,7 +866,8 @@ impl InputController {
         Ok(())
     }
     fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
-        self.pointer_route(0, current, point, false).map(|_| ())
+        self.pointer_route(0, current, point, false, MotionBounds::Exact)
+            .map(|_| ())
     }
     fn pointer_route(
         &self,
@@ -838,7 +875,8 @@ impl InputController {
         current: &WindowSnapshot,
         point: POINT,
         allow_system: bool,
-    ) -> Result<system_drag::Route, Error> {
+        bounds: MotionBounds,
+    ) -> Result<(system_drag::Route, POINT), Error> {
         let _dpi = DpiScope::new()?;
         let captures = [
             gui_info(current.thread_id)?.hwndCapture,
@@ -847,6 +885,12 @@ impl InputController {
         let route = system_drag::capture_route(captures, |capture| {
             self.keyboard.backend().contains_native(capture)
         })?;
+        let handed_off = self
+            .system_drag
+            .borrow()
+            .as_ref()
+            .is_some_and(system_drag::Drag::handed_off);
+        let point = routed_motion_point(route, handed_off, current.client, point, bounds)?;
         if let system_drag::CaptureRoute::System(capture) = route {
             if !allow_system || !self.only_left_owned() {
                 return Err(Error::OutsideTarget);
@@ -856,20 +900,11 @@ impl InputController {
                 .borrow_mut()
                 .as_mut()
                 .ok_or(Error::OutsideTarget)?
-                .route(epoch, current, capture, point);
-        }
-        if self
-            .system_drag
-            .borrow()
-            .as_ref()
-            .is_some_and(system_drag::Drag::handed_off)
-        {
-            // A system handoff cannot silently become a new ordinary gesture.
-            // Only its original owned UP has a separately checked completion.
-            return Err(Error::OutsideTarget);
+                .route(epoch, current, capture, point)
+                .map(|route| (route, point));
         }
         if !self.buttons.is_empty() && route == system_drag::CaptureRoute::Scoped {
-            return Ok(system_drag::Route::Ready);
+            return Ok((system_drag::Route::Ready, point));
         }
         if !current.client.contains(point.x, point.y) {
             return Err(Error::OutsideTarget);
@@ -877,7 +912,7 @@ impl InputController {
         // SAFETY: Hit test of a value coordinate, without sending window messages.
         let hit = unsafe { WindowFromPoint(point) };
         if belongs(current.hwnd, hit) {
-            Ok(system_drag::Route::Ready)
+            Ok((system_drag::Route::Ready, point))
         } else {
             Err(Error::OutsideTarget)
         }
@@ -962,6 +997,40 @@ impl InputController {
             system_drag::CaptureRoute::None | system_drag::CaptureRoute::Scoped => {
                 drag.complete(epoch, &current, cursor)
             }
+        }
+    }
+}
+
+fn routed_motion_point(
+    route: system_drag::CaptureRoute,
+    handed_off: bool,
+    client: crate::Rect,
+    requested: POINT,
+    bounds: MotionBounds,
+) -> Result<POINT, Error> {
+    if matches!(route, system_drag::CaptureRoute::System(_)) {
+        // Check the original intent before any clamping or receiver binding.
+        // The system route also checks actual cursor, foreground and hit scope.
+        return client
+            .contains(requested.x, requested.y)
+            .then_some(requested)
+            .ok_or(Error::OutsideTarget);
+    }
+    if handed_off {
+        // Completed handoffs have a separate owned-UP path; a changed capture
+        // must never downgrade a pending system MOVE to ordinary clamping.
+        return Err(Error::OutsideTarget);
+    }
+    match bounds {
+        MotionBounds::Exact => Ok(requested),
+        MotionBounds::OrdinaryClient => {
+            if client.right <= client.left || client.bottom <= client.top {
+                return Err(Error::OutsideTarget);
+            }
+            Ok(POINT {
+                x: requested.x.clamp(client.left, client.right - 1),
+                y: requested.y.clamp(client.top, client.bottom - 1),
+            })
         }
     }
 }

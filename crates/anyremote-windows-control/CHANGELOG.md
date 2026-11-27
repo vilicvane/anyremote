@@ -4,7 +4,8 @@
 
 - Add `InputController::try_move_held_pointer` to distinguish a submitted
   movement from a held gesture awaiting a fresh window observation.
-
+- Add `try_move_held_pointer_within_client` for clients that constrain ordinary
+  motion while retaining the intended drop location across a system handoff.
 - Add event-driven monitor lifetimes, topology snapshots and explicit selected-monitor
   desktop input sharing the existing coordinated keyboard/button owner and quarantine.
 - Retire display identities after delivered topology notifications, including equal-geometry
