@@ -252,6 +252,71 @@ fn only_cleaned_activation_resets_can_create_focus_recovery() {
 }
 
 #[test]
+fn rejected_mapped_press_cannot_replay_or_cancel_the_next_physical_click() {
+    use crate::input_state::Pointer;
+    use anyremote_input::Button;
+
+    let mut core = super::tests::active();
+    core.mapped_pointer_gestures = true;
+    let now = Instant::now();
+    let first = header(7, 1);
+    let mut over = MappedPointerPoint {
+        attachment: first.attachment,
+        mapping_id: first.mapping_id,
+        point: [20, 20],
+    };
+    let press = core.start_pointer(&first, over, Button::Left, now).unwrap();
+    let up = core
+        .input
+        .pointer(
+            first.mapping_id,
+            Pointer::Button {
+                point: over.point,
+                button: Button::Left,
+                down: false,
+            },
+        )
+        .unwrap();
+    let release = core
+        .continue_pointer(
+            up,
+            PointerGestureSample {
+                press,
+                over: Some(over),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(take_input(&mut core).len(), 2);
+
+    core.server(rejected(press, Some(CleanupResult::Complete)), now)
+        .unwrap();
+    let next = header(8, 2);
+    core.resume_input(Some(&next), now).unwrap();
+    assert!(take_input(&mut core).is_empty());
+    assert!(!core.input.has_pressed_buttons());
+
+    over.mapping_id = next.mapping_id;
+    let new_press = core.start_pointer(&next, over, Button::Left, now).unwrap();
+    let sent = take_input(&mut core);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].gesture,
+        Some(PointerGestureSample {
+            press: new_press,
+            over: Some(over)
+        })
+    );
+    // UP was already in flight when the Host rejected its DOWN.
+    let epoch = core.input.epoch();
+    core.server(rejected(release, Some(CleanupResult::Complete)), now)
+        .unwrap();
+    assert!(take_input(&mut core).is_empty());
+    assert_eq!(core.input.epoch(), epoch);
+    assert!(core.input.owns_button(Button::Left));
+}
+
+#[test]
 fn recovery_timeout_is_observable_and_does_not_emit_reset() {
     let now = Instant::now();
     let mut core = super::tests::active();
