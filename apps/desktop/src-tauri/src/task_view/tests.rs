@@ -71,7 +71,7 @@ impl Desktops for Fake {
         }
         Ok(())
     }
-    fn switch(&self, id: Uuid) -> Result<(), String> {
+    fn switch(&self, id: Uuid, _: Uuid) -> Result<(), String> {
         self.switches.borrow_mut().push(id);
         if self.reject_switch.get() {
             return Err("Switch denied".into());
