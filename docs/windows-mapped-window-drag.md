@@ -240,3 +240,7 @@ if ($LASTEXITCODE) { throw 'Fixture build failed' }
 **一次移动就越过客户区上沿。** 在 Host `c6656f6` 上，两次先把同一个源窗恢复到工作区中央的 (180, 150)–(1309, 785)，再从同一空白标题栏像素 (1023, 171) 按下。向左下只移动一次 (−44, +22) 后松手，源窗和映射都平移了 (−44, +22)。向左上只移动一次 (−44, −22)，落点比源客户区上沿高一像素，源窗平移 (−44, −21)，本地窗口停在原处。这一轮绑定的按下、移动和松手均被接受，后续点击选中了新标签。这个用例可以分别检查 Windows 实际收到的坐标、Host 报告的原窗位置及客户端最终外框。把源窗贴近显示器上沿会引入另一种行为，实测 Windows 将源窗最大化，本地窗口也取得相同的最大化矩形。[向内单次移动](../artifacts/mapped-pointer-20261127/term-repeat-e0944680e7ee.json) · [向外单次移动](../artifacts/mapped-pointer-20261127/term-repeat-e933cb820418.json) · [贴屏幕上沿的对照](../artifacts/mapped-pointer-20261127/term-repeat-ddbc84011a4d.json)
 
 Host `4569a7a` 在成功投递鼠标移动时保留实际提交给 Windows 的坐标，用这个坐标关联松手后观测到的原窗平移。沿用上述客户端、起点和单次移动轨迹，向外请求 (−44, −22) 时，Windows 源窗和本地映射的四边都实际平移了 (−44, −21)。向内请求 (−44, +22) 时，两端均平移 (−44, +22)。两次松手后远端按键和捕获均已释放，再点击另一标签均能切换。[双机回执](../artifacts/mapped-pointer-20261127/centered-4569a7a.json)
+
+工作站使用的普通客户端 `afeb5db` 与 Host `4569a7a` 重做上述两次拖动，四边位移、松手和后续点击均通过。普通客户端与旧 Host `8bdf82f` 也在空闲测试配对上完成了打开已有窗口、首帧后转焦和关闭映射。[普通包拖拽回执](../artifacts/mapped-pointer-20261127/centered-4569a7a-normal.json) · [新客户端与旧 Host 的对照](../artifacts/mapped-pointer-20261127/mixed-workstation-versions.json)
+
+工作站切换时，旧 Host 通过原配对返回的 `Status` 中附件数为 0，输入租约仍是 `Releasing(5)`。新客户端自动重连后能列出原有窗口，但打开已有文本窗口时，Host 报告鼠标捕获已越过原输入范围，前一窗口的输入清理尚未完成。检查此类问题时，应同时核对新映射和旧输入租约。[只读租约](../artifacts/mapped-pointer-20261127/workstation-afeb-lease.json) · [原测试窗口的打开回执](../artifacts/mapped-pointer-20261127/workstation-afeb-oldhost/workstation-smoke.json)
