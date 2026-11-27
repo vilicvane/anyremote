@@ -118,7 +118,11 @@ export class DesktopGateway implements ClientGateway {
   }
 
   async selectDisplay(displayId: string, open: boolean) {
-    await invoke('select_remote_display', { displayId, open });
+    const receipt = await invoke<string | null>('select_remote_display', {
+      displayId,
+      open,
+    });
+    if (receipt) return this.presentedWindow(receipt);
   }
 
   async controlMedia(sessionId: string, action: MediaAction) {

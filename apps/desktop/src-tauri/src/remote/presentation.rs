@@ -5,26 +5,76 @@ use tokio::sync::{OwnedMutexGuard, watch};
 
 /// A local launcher completion, valid only for the viewport that actually presented.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PresentedWindow {
-    pub(crate) window_id: String,
-    pub(crate) attachment: u64,
+pub(crate) struct PresentedView {
+    pub(crate) target_id: String,
+    attachment: u64,
+    grant: Grant,
     generation: u64,
 }
 
-impl PresentedWindow {
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
+/// Native IDs have separate namespaces; a display and a window may share an ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Target {
+    Window(u64),
+    Display(u64),
+}
+
+impl Target {
+    pub(super) fn token(self, attempt: Attempt, session: u64, connection: u64) -> String {
+        match self {
+            Self::Window(id) => attempt.window(session, connection, id),
+            Self::Display(id) => attempt.bind(format_args!("d-{session}-{connection}-{id}")),
+        }
+    }
+
+    pub(super) fn matches(self, target: anyremote_session::ViewTarget) -> bool {
+        match self {
+            Self::Window(id) => target.window_id() == Some(id),
+            Self::Display(display_id) => {
+                target == anyremote_session::ViewTarget::Desktop { display_id }
+            }
+        }
+    }
+
+    fn available(self, source: &EmbeddedDirectory) -> bool {
+        match self {
+            Self::Window(id) => source.windows.iter().any(|w| {
+                w.window_id == id
+                    && w.role == anyremote_session::WindowRole::Independent
+                    && (w.visible || w.minimized)
+            }),
+            Self::Display(id) => source.displays.iter().any(|d| d.display_id == id),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Window(_) => "远端窗口",
+            Self::Display(_) => "远端桌面",
+        }
     }
 }
 
-struct Frame {
-    window: u64,
-    generation: u64,
-    state: WindowPresentation,
+pub(super) struct Frame {
+    pub(super) target: Target,
+    pub(super) generation: u64,
+    pub(super) display_revision: Option<u64>,
+    pub(super) state: WindowPresentation,
+}
+
+impl Frame {
+    fn current(&self, revisions: &BTreeMap<u64, u64>) -> bool {
+        match self.target {
+            Target::Window(_) => true,
+            Target::Display(id) => revisions
+                .get(&id)
+                .is_some_and(|rev| Some(*rev) == self.display_revision),
+        }
+    }
 }
 
 struct Opening {
-    window: u64,
+    target: Target,
     attachment: Option<u64>,
     created: bool,
     grant: Option<Grant>,
@@ -40,9 +90,7 @@ impl Opening {
                 && state.connection == Some(session)
                 && self.grant.is_none_or(|grant| grant == state.launch.grant)
                 && state.attachments.iter().any(|a| {
-                    a.id == id
-                        && a.connection_id == session.1
-                        && a.target.window_id() == Some(self.window)
+                    a.id == id && a.connection_id == session.1 && self.target.matches(a.target)
                 })
         })
     }
@@ -58,19 +106,20 @@ impl Opening {
 #[derive(Default)]
 pub(super) struct Observation {
     frames: BTreeMap<u64, Frame>,
+    display_revisions: BTreeMap<u64, u64>,
     opening: Option<Opening>,
 }
 
 impl Observation {
     fn begin(
         &mut self,
-        window: u64,
+        target: Target,
         attachment: Option<u64>,
         grant: Option<Grant>,
     ) -> watch::Receiver<()> {
         let (changed, rx) = watch::channel(());
         self.opening = Some(Opening {
-            window,
+            target,
             attachment,
             created: false,
             grant,
@@ -80,11 +129,11 @@ impl Observation {
         rx
     }
 
-    pub(super) fn creating(&mut self, window: u64) {
+    pub(super) fn creating(&mut self, target: Target) {
         if let Some(open) = self
             .opening
             .as_mut()
-            .filter(|o| o.window == window && o.attachment.is_none())
+            .filter(|o| o.target == target && o.attachment.is_none())
         {
             open.created = true;
         }
@@ -92,6 +141,7 @@ impl Observation {
 
     pub(super) fn invalidate(&mut self, reason: &str) {
         self.frames.clear();
+        self.display_revisions.clear();
         if let Some(open) = self.opening.as_mut() {
             open.created = false;
             open.fail(reason);
@@ -101,71 +151,80 @@ impl Observation {
     pub(super) fn directory(
         &mut self,
         source: &EmbeddedDirectory,
-        connection_changed: bool,
+        previous_selection: Option<u64>,
+        authority_changed: bool,
         grant: Grant,
     ) {
-        if connection_changed || !source.connected || !source.remote_allowed {
+        if authority_changed || !source.connected || !source.remote_allowed {
             self.invalidate("远端连接或授权已变化。");
-            return;
+            if !source.connected || !source.remote_allowed {
+                return;
+            }
         }
-        let find = |window| {
+        self.display_revisions = source
+            .displays
+            .iter()
+            .map(|d| (d.display_id, d.revision))
+            .collect();
+        let find = |target: Target| {
             source
                 .attachments
                 .iter()
-                .find(|a| {
-                    Some(a.connection_id) == source.connection_id
-                        && a.target.window_id() == Some(window)
-                })
+                .find(|a| Some(a.connection_id) == source.connection_id && target.matches(a.target))
                 .map(|a| a.id)
         };
         self.frames
-            .retain(|attachment, frame| match find(frame.window) {
+            .retain(|attachment, frame| match find(frame.target) {
                 Some(id) => id == *attachment,
                 // Initialization may announce its viewport before publishing the
                 // attachment directory. Only the directory can bind a launch to it.
                 None => self
                     .opening
                     .as_ref()
-                    .is_some_and(|o| o.attachment.is_none() && o.window == frame.window),
+                    .is_some_and(|o| o.attachment.is_none() && o.target == frame.target),
             });
         if let Some(open) = self.opening.as_mut() {
             if open.grant.is_some_and(|g| g != grant) {
                 open.created = false;
                 open.fail("远端启动授权已变化。");
-            } else if !source.windows.iter().any(|w| {
-                w.window_id == open.window
-                    && w.role == anyremote_session::WindowRole::Independent
-                    && (w.visible || w.minimized)
-            }) {
-                open.fail("远端窗口已关闭或不可用。");
+            } else if !open.target.available(source) {
+                open.fail(format!("{}已关闭或不可用。", open.target.label()));
             } else if let Some(bound) = open.attachment {
-                if find(open.window) != Some(bound) {
-                    open.fail("远端窗口映射已关闭。");
+                if find(open.target) != Some(bound) {
+                    open.fail(format!("{}映射已关闭。", open.target.label()));
+                } else if previous_selection == Some(bound)
+                    && source.selected_attachment != previous_selection
+                {
+                    open.fail("已切换到其他映射。");
                 }
             } else {
-                open.attachment = find(open.window);
+                open.attachment = find(open.target);
                 if let Some(frame) = open.attachment.and_then(|id| self.frames.get(&id))
+                    && frame.target == open.target
+                    && frame.current(&self.display_revisions)
                     && let WindowPresentation::Failed(reason) = &frame.state
                 {
-                    open.fail(format!("远端窗口未能显示画面：{reason}"));
+                    open.fail(format!("{}未能显示画面：{reason}", open.target.label()));
                 }
             }
             open.changed.send_replace(());
         }
     }
 
-    pub(super) fn event(
-        &mut self,
-        window: u64,
-        attachment: u64,
-        generation: u64,
-        state: WindowPresentation,
-        admitted: bool,
-    ) {
+    pub(super) fn event(&mut self, attachment: u64, frame: Frame, admitted: bool) {
+        let target = frame.target;
+        if let Target::Display(display) = target
+            && self
+                .display_revisions
+                .get(&display)
+                .is_none_or(|current| frame.display_revision < Some(*current))
+        {
+            return;
+        }
         let open = self
             .opening
             .as_mut()
-            .filter(|o| o.window == window && o.attachment.is_none_or(|id| id == attachment));
+            .filter(|o| o.target == target && o.attachment.is_none_or(|id| id == attachment));
         if !admitted
             && !open
                 .as_ref()
@@ -174,13 +233,13 @@ impl Observation {
             return;
         }
         if self.frames.get(&attachment).is_some_and(|f| {
-            f.window != window
-                || f.generation > generation
-                || (f.generation == generation
-                    && (f.state == state
+            f.target != target
+                || f.generation > frame.generation
+                || (f.generation == frame.generation
+                    && (f.state == frame.state
                         || matches!(f.state, WindowPresentation::Failed(_))
                         || matches!(
-                            (&f.state, &state),
+                            (&f.state, &frame.state),
                             (
                                 WindowPresentation::Ready { .. },
                                 WindowPresentation::Pending
@@ -190,25 +249,22 @@ impl Observation {
             return;
         }
         if let Some(open) = open.filter(|o| o.attachment == Some(attachment)) {
-            if let WindowPresentation::Failed(reason) = &state {
-                open.fail(format!("远端窗口未能显示画面：{reason}"));
+            if frame.current(&self.display_revisions)
+                && let WindowPresentation::Failed(reason) = &frame.state
+            {
+                open.fail(format!("{}未能显示画面：{reason}", open.target.label()));
             }
             open.changed.send_replace(());
         }
-        self.frames.insert(
-            attachment,
-            Frame {
-                window,
-                generation,
-                state,
-            },
-        );
+        self.frames.insert(attachment, frame);
     }
 
-    fn ready(&self, window: u64, attachment: u64) -> Option<u64> {
+    fn ready(&self, target: Target, attachment: u64) -> Option<u64> {
         self.frames.get(&attachment).and_then(|frame| {
-            (frame.window == window && matches!(frame.state, WindowPresentation::Ready { .. }))
-                .then_some(frame.generation)
+            (frame.target == target
+                && frame.current(&self.display_revisions)
+                && matches!(frame.state, WindowPresentation::Ready { .. }))
+            .then_some(frame.generation)
         })
     }
 
@@ -219,11 +275,16 @@ impl Observation {
         }
         let attachment = open.attachment.filter(|id| selected == Some(*id))?;
         if let Some(frame) = self.frames.get(&attachment)
+            && frame.target == open.target
+            && frame.current(&self.display_revisions)
             && let WindowPresentation::Failed(reason) = &frame.state
         {
-            return Some(Err(format!("远端窗口未能显示画面：{reason}")));
+            return Some(Err(format!(
+                "{}未能显示画面：{reason}",
+                open.target.label()
+            )));
         }
-        self.ready(open.window, attachment)
+        self.ready(open.target, attachment)
             .map(|generation| Ok((attachment, generation)))
     }
 }
@@ -231,53 +292,56 @@ impl Observation {
 impl RemoteSession {
     pub(crate) async fn focus_presented(
         &self,
-        presented: &PresentedWindow,
+        presented: &PresentedView,
         guard: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<(), String> {
-        if !self.is_presented(presented) {
-            return Err("窗口画面已变化。".into());
-        }
-        let (_, local) = Attempt::split(&presented.window_id).ok_or("远端窗口已变化。")?;
-        let (session, window) = self.mapping_target(local, "w")?;
-        self.mapping_step(session, None, |client, id| {
-            client.focus_presented(
+        let (session, target) = self.presented_target(presented).ok_or("画面已变化。")?;
+        self.mapping_step(session, Some(presented.grant), |client, id| match target {
+            Target::Window(window) => client.focus_presented(
                 id,
                 session.1,
                 window,
                 presented.attachment,
-                presented.generation(),
+                presented.generation,
                 guard,
-            )
+            ),
+            Target::Display(display) => client.focus_presented_display(
+                id,
+                session,
+                display,
+                presented.attachment,
+                presented.generation,
+                guard,
+            ),
         })
         .await
     }
-    pub(crate) fn is_presented(&self, presented: &PresentedWindow) -> bool {
+
+    fn presented_target(&self, presented: &PresentedView) -> Option<((u64, u64), Target)> {
         let state = self.observer.observed.lock().unwrap();
-        let Some((session, connection)) = state.connection.filter(|_| state.allowed) else {
-            return false;
-        };
-        let Some(frame) = state.presentation.frames.get(&presented.attachment) else {
-            return false;
-        };
-        state.selected == Some(presented.attachment)
-            && self.attempt().window(session, connection, frame.window) == presented.window_id
-            && state.presentation.ready(frame.window, presented.attachment)
-                == Some(presented.generation)
+        let (session, connection) = state.connection.filter(|_| state.allowed)?;
+        let frame = state.presentation.frames.get(&presented.attachment)?;
+        (state.selected == Some(presented.attachment)
+            && state.launch.grant == presented.grant
+            && frame.target.token(self.attempt(), session, connection) == presented.target_id
+            && state.presentation.ready(frame.target, presented.attachment)
+                == Some(presented.generation))
+        .then_some(((session, connection), frame.target))
     }
 
     pub(super) async fn open_target(
         &self,
         operation: OwnedMutexGuard<()>,
         session: (u64, u64),
-        window: u64,
+        target: Target,
         grant: Option<Grant>,
-    ) -> Result<PresentedWindow, String> {
+    ) -> Result<PresentedView, String> {
         let this = self.clone();
         // A WebView can disappear while Attach is on the wire. Keep ownership
         // of the serialized transaction through its response and any cleanup.
         tokio::spawn(async move {
             let _operation = operation;
-            this.present_target(session, window, grant).await
+            this.present_target(session, target, grant).await
         })
         .await
         .map_err(|_| "窗口映射操作已中断。".to_owned())?
@@ -286,10 +350,10 @@ impl RemoteSession {
     async fn present_target(
         &self,
         session: (u64, u64),
-        window: u64,
+        target: Target,
         grant: Option<Grant>,
-    ) -> Result<PresentedWindow, String> {
-        let mut changed = {
+    ) -> Result<PresentedView, String> {
+        let (mut changed, grant) = {
             let mut state = self.observer.observed.lock().unwrap();
             if state.connection != Some(session)
                 || !state.allowed
@@ -300,11 +364,24 @@ impl RemoteSession {
             let attachment = state
                 .attachments
                 .iter()
-                .find(|a| a.connection_id == session.1 && a.target.window_id() == Some(window))
+                .find(|a| a.connection_id == session.1 && target.matches(a.target))
                 .map(|a| a.id);
-            state.presentation.begin(window, attachment, grant)
+            let grant = state.launch.grant;
+            if let Target::Display(display) = target
+                && !state.presentation.display_revisions.contains_key(&display)
+            {
+                return Err("远端显示器已不可用。".into());
+            }
+            (
+                state.presentation.begin(target, attachment, Some(grant)),
+                grant,
+            )
         };
-        let result = match self.select_window_target(session, window, grant).await {
+        let selected = match target {
+            Target::Window(window) => self.select_window_target(session, window, grant).await,
+            Target::Display(display) => self.select_display_target(session, display, grant).await,
+        };
+        let result = match selected {
             Err(error) => Err(error),
             Ok(()) => {
                 // The SDK bounds control requests separately. An attachment may
@@ -324,11 +401,19 @@ impl RemoteSession {
                     }
                 })
                 .await
-                .unwrap_or_else(|_| Err("等待远端窗口首帧超时。".to_owned()))
+                .unwrap_or_else(|_| Err(format!("等待{}首帧超时。", target.label())))
             }
         };
         let (result, cleanup) = {
             let mut state = self.observer.observed.lock().unwrap();
+            // A directory or frame can advance between waking and releasing the
+            // operation. Never return a receipt for a viewport that just retired.
+            let result = result.and_then(|_| {
+                state
+                    .presentation
+                    .result(state.selected)
+                    .unwrap_or_else(|| Err("画面已变化，请重试。".into()))
+            });
             let Some(open) = state.presentation.opening.take() else {
                 return Err("Windows Remote 已关闭。".into());
             };
@@ -341,21 +426,22 @@ impl RemoteSession {
             // Only detach this invocation's new view. Both the source process
             // and previously open local views belong to the user.
             if let Err(error) = self
-                .mapping_step(session, grant, |client, id| {
+                .mapping_step(session, Some(grant), |client, id| {
                     client.close_view(id, session.1, attachment)
                 })
                 .await
             {
                 diagnostic!("Cannot release the failed window attachment {attachment}: {error}");
                 if let Err(reason) = &result
-                    && self.window_attachment(session.1, window) == Some(attachment)
+                    && self.target_attachment(session.1, target) == Some(attachment)
                 {
                     return Err(format!("{reason} 未能关闭本次映射。"));
                 }
             }
         }
-        result.map(|(attachment, generation)| PresentedWindow {
-            window_id: self.attempt().window(session.0, session.1, window),
+        result.map(|(attachment, generation)| PresentedView {
+            target_id: target.token(self.attempt(), session.0, session.1),
+            grant,
             attachment,
             generation,
         })
@@ -363,202 +449,4 @@ impl RemoteSession {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::remote::tests::source;
-
-    #[test]
-    fn delayed_ready_from_a_previous_connection_cannot_activate_a_reused_window_or_attachment() {
-        use crate::remote::{EmbeddedEvent, RemoteConfig};
-        let config = RemoteConfig::profile(
-            "test".into(),
-            "Test".into(),
-            "127.0.0.1:1".parse().unwrap(),
-            Default::default(),
-        );
-        let remote = RemoteSession::new(config, Attempt(3), |_| {}, |_, _| {});
-        let first = source();
-        let window = first.windows[0].window_id;
-        let event = |connection, generation, state| EmbeddedEvent::WindowPresentation {
-            session_id: 11,
-            connection_id: connection,
-            attachment: 7,
-            window_id: window,
-            generation,
-            state,
-        };
-        remote
-            .observer
-            .event(EmbeddedEvent::Directory(Box::new(first)));
-        let presented = PresentedWindow {
-            window_id: Attempt(3).window(11, 21, window),
-            attachment: 7,
-            generation: 8,
-        };
-        remote
-            .observer
-            .event(event(21, 8, WindowPresentation::Ready { mapping_id: 3 }));
-        assert!(remote.is_presented(&presented));
-        remote
-            .observer
-            .event(event(21, 9, WindowPresentation::Pending));
-        assert!(!remote.is_presented(&presented));
-        let mut next = source();
-        next.connection_id = Some(22);
-        next.attachments[0].connection_id = 22;
-        remote
-            .observer
-            .event(EmbeddedEvent::Directory(Box::new(next)));
-        let new = PresentedWindow {
-            window_id: Attempt(3).window(11, 22, window),
-            ..presented.clone()
-        };
-        remote
-            .observer
-            .event(event(21, 8, WindowPresentation::Ready { mapping_id: 3 }));
-        assert!(!remote.is_presented(&new));
-        remote
-            .observer
-            .event(event(22, 8, WindowPresentation::Ready { mapping_id: 1 }));
-        assert!(remote.is_presented(&new));
-        assert!(!remote.is_presented(&presented));
-    }
-
-    #[test]
-    fn only_current_selected_attachment_and_viewport_can_complete_an_open() {
-        let mut frames = Observation::default();
-        let source = source();
-        let w = source.windows[0].window_id;
-        let _watch = frames.begin(w, None, None);
-        frames.event(w, 6, 80, WindowPresentation::Ready { mapping_id: 1 }, false);
-        frames.event(w, 7, 1, WindowPresentation::Pending, false);
-        assert!(frames.result(Some(6)).is_none());
-        frames.directory(&source, false, Grant::from_directory(&source));
-        assert!(frames.result(Some(7)).is_none());
-        frames.event(w, 6, 81, WindowPresentation::Failed("old".into()), false);
-        frames.event(
-            w - 1,
-            7,
-            99,
-            WindowPresentation::Ready { mapping_id: 1 },
-            false,
-        );
-        frames.event(w, 7, 2, WindowPresentation::Pending, true);
-        frames.event(w, 7, 1, WindowPresentation::Ready { mapping_id: 1 }, true);
-        assert!(frames.result(Some(7)).is_none());
-        frames.event(w, 7, 2, WindowPresentation::Ready { mapping_id: 2 }, true);
-        assert!(frames.result(None).is_none());
-        assert_eq!(frames.result(Some(7)), Some(Ok((7, 2))));
-        // A new open / refocus can see an earlier real frame without waiting
-        // for another update from a static window.
-        frames.opening.take();
-        let _again = frames.begin(w, Some(7), None);
-        assert_eq!(frames.result(Some(7)), Some(Ok((7, 2))));
-    }
-
-    #[test]
-    fn first_correlated_failure_survives_retirement_and_rejects_late_frames() {
-        let mut source = source();
-        let w = source.windows[0].window_id;
-        let mut frames = Observation::default();
-        let _watch = frames.begin(w, None, None);
-        frames.directory(&source, false, Grant::from_directory(&source));
-        frames.event(
-            w,
-            7,
-            1,
-            WindowPresentation::Failed("viewport declined".into()),
-            true,
-        );
-        source.attachments.clear();
-        frames.directory(&source, false, Grant::from_directory(&source));
-        frames.event(w, 7, 1, WindowPresentation::Ready { mapping_id: 2 }, false);
-        assert!(
-            frames
-                .result(None)
-                .unwrap()
-                .unwrap_err()
-                .contains("viewport declined")
-        );
-        assert_eq!(frames.ready(w, 7), None);
-        frames.invalidate("connection ended");
-        assert_eq!(frames.ready(w, 7), None);
-    }
-
-    #[test]
-    fn refocusing_a_retained_view_can_render_a_new_viewport_after_an_older_failure() {
-        let source = source();
-        let window = source.windows[0].window_id;
-        let mut frames = Observation::default();
-        frames.event(
-            window,
-            7,
-            1,
-            WindowPresentation::Failed("old viewport".into()),
-            true,
-        );
-        let _watch = frames.begin(window, Some(7), None);
-        frames.directory(&source, false, Grant::from_directory(&source));
-        frames.event(window, 7, 2, WindowPresentation::Pending, true);
-        assert!(frames.result(Some(7)).is_none());
-        frames.event(
-            window,
-            7,
-            2,
-            WindowPresentation::Ready { mapping_id: 4 },
-            true,
-        );
-        assert_eq!(frames.result(Some(7)), Some(Ok((7, 2))));
-    }
-
-    #[test]
-    fn a_revoked_grant_or_disappearing_window_cannot_complete_with_cached_pixels() {
-        let mut source = source();
-        let w = source.windows[0].window_id;
-        let mut frames = Observation::default();
-        frames.event(w, 7, 1, WindowPresentation::Ready { mapping_id: 1 }, true);
-        let _watch = frames.begin(w, Some(7), Some(Grant::from_directory(&source)));
-        source.input_desktop = Some((88, anyremote_session::InputDesktopState::DefaultActive));
-        frames.directory(&source, false, Grant::from_directory(&source));
-        assert!(frames.result(Some(7)).unwrap().is_err());
-        let _watch = frames.begin(w, Some(7), None);
-        source.windows.clear();
-        frames.directory(&source, false, Grant::from_directory(&source));
-        assert!(frames.result(Some(7)).unwrap().is_err());
-        source.remote_allowed = false;
-        frames.directory(&source, false, Grant::from_directory(&source));
-        assert_eq!(frames.ready(w, 7), None);
-    }
-
-    #[test]
-    fn cleanup_owns_only_the_new_live_attachment_on_its_original_connection() {
-        let source = source();
-        let w = source.windows[0].window_id;
-        let mut state = super::super::Observation {
-            connection: Some((11, 21)),
-            allowed: true,
-            attachments: source.attachments.clone(),
-            ..Default::default()
-        };
-        let _watch = state.presentation.begin(w, Some(7), None);
-        assert_eq!(
-            state
-                .presentation
-                .opening
-                .as_ref()
-                .unwrap()
-                .owned_attachment(&state, (11, 21)),
-            None
-        );
-        let _watch = state.presentation.begin(w, None, None);
-        state.presentation.creating(w);
-        state
-            .presentation
-            .directory(&source, false, Grant::from_directory(&source));
-        let ours = state.presentation.opening.take().unwrap();
-        assert_eq!(ours.owned_attachment(&state, (11, 21)), Some(7));
-        assert_eq!(ours.owned_attachment(&state, (11, 22)), None);
-        state.attachments[0].id = 8;
-        assert_eq!(ours.owned_attachment(&state, (11, 21)), None);
-    }
-}
+mod tests;

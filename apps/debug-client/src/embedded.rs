@@ -51,12 +51,12 @@ pub struct EmbeddedDirectory {
     pub microphone_enabled: bool,
 }
 
-/// Local presentation of a window attachment after negotiating its viewport.
+/// Local presentation of an APP viewport or a remote monitor's current geometry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WindowPresentation {
     /// A fresh viewport or restoration is waiting for a confirmed picture.
     Pending,
-    /// The viewer successfully presented a frame admitted by the Host's mapping floor.
+    /// The viewer presented a frame admitted by the APP viewport or monitor geometry.
     Ready { mapping_id: u64 },
     /// The viewport or attachment could not provide that picture.
     Failed(String),
@@ -117,6 +117,18 @@ pub enum EmbeddedEvent {
         connection_id: u64,
         attachment: u64,
         window_id: u64,
+        generation: u64,
+        state: WindowPresentation,
+    },
+    /// Picture availability for this monitor's exact catalog geometry. `revision`
+    /// identifies the Host geometry. `generation` identifies this local readiness
+    /// interval, including if a stale frame replaced a picture at the same revision.
+    DisplayPresentation {
+        session_id: u64,
+        connection_id: u64,
+        attachment: u64,
+        display_id: u64,
+        revision: u64,
         generation: u64,
         state: WindowPresentation,
     },
@@ -227,16 +239,67 @@ impl EmbeddedClient {
         generation: u64,
         should_focus: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<()> {
+        self.focus_target(
+            id,
+            (None, connection_id),
+            SelectionTarget::Window(window_id),
+            attachment,
+            generation,
+            should_focus,
+        )
+    }
+
+    /// Activate the selected monitor only if its current geometry is still on
+    /// screen and the caller still owns the initiating interaction.
+    /// Pass the `(session_id, connection_id)` and `generation` from its Ready event.
+    pub fn focus_presented_display(
+        &self,
+        id: u64,
+        session: (u64, u64),
+        display_id: u64,
+        attachment: u64,
+        generation: u64,
+        should_focus: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<()> {
+        self.focus_target(
+            id,
+            (Some(session.0), session.1),
+            SelectionTarget::Desktop(display_id),
+            attachment,
+            generation,
+            should_focus,
+        )
+    }
+
+    fn focus_target(
+        &self,
+        id: u64,
+        session: (Option<u64>, u64),
+        target: SelectionTarget,
+        attachment: u64,
+        generation: u64,
+        should_focus: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<()> {
+        let (session_id, connection_id) = session;
         ensure!(
-            id != 0 && connection_id != 0 && window_id != 0 && attachment != 0,
+            id != 0
+                && session_id != Some(0)
+                && connection_id != 0
+                && attachment != 0
+                && generation != 0
+                && !matches!(
+                    target,
+                    SelectionTarget::Desktop(0) | SelectionTarget::Window(0)
+                ),
             "invalid presentation identity"
         );
         self.events
             .sender
             .try_send(Incoming::FocusPresented {
                 id,
+                session_id,
                 connection_id,
-                window_id,
+                target,
                 attachment,
                 generation,
                 should_focus: Box::new(should_focus),
@@ -454,8 +517,8 @@ impl EmbeddedClient {
         Self::start_viewer(address, identity, software, false, observer)
     }
 
-    /// Start an embedded viewer whose APP windows open in the background after their
-    /// first presented frame. The launcher may then call `focus_presented`.
+    /// Start an embedded viewer whose explicitly opened APPs and displays first
+    /// appear in the background. The launcher transfers focus after presentation.
     pub fn start_for_launcher(
         address: SocketAddr,
         identity: PathBuf,

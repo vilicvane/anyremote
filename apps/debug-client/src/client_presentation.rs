@@ -2,13 +2,12 @@
 //! decoded sample, and a presented frame arrive independently.
 use super::*;
 use crate::WindowPresentation;
-use anyremote_session::{Attachment, RetirementReason};
+use anyremote_session::{Attachment, DisplayInfo, RetirementReason, ViewTarget};
 use viewport_state::FrameFloor;
 
 struct Observer {
     session: u64,
-    connection: u64,
-    target: viewport_state::Target,
+    attachment: Attachment,
     notify: Rc<dyn Fn(EmbeddedEvent)>,
 }
 
@@ -16,6 +15,7 @@ struct Observer {
 pub(super) struct Picture {
     observer: Option<Observer>,
     generation: u64,
+    display_revision: Option<u64>,
     wire: Option<u64>,
     floor: Option<FrameFloor>,
     state: Option<WindowPresentation>,
@@ -25,13 +25,9 @@ pub(super) struct Picture {
 impl Picture {
     pub fn new(session: u64, attachment: &Attachment, notify: Rc<dyn Fn(EmbeddedEvent)>) -> Self {
         Self {
-            observer: attachment.target.window_id().map(|root| Observer {
+            observer: Some(Observer {
                 session,
-                connection: attachment.connection_id,
-                target: viewport_state::Target {
-                    attachment: attachment.id,
-                    root,
-                },
+                attachment: attachment.clone(),
                 notify,
             }),
             ..Self::default()
@@ -41,15 +37,35 @@ impl Picture {
     fn publish(&mut self, state: WindowPresentation) {
         if let Some(observer) = &self.observer {
             self.state = Some(state.clone());
-            (observer.notify)(EmbeddedEvent::WindowPresentation {
-                session_id: observer.session,
-                connection_id: observer.connection,
-                attachment: observer.target.attachment,
-                window_id: observer.target.root,
-                generation: self.generation,
-                state,
+            let attachment = &observer.attachment;
+            (observer.notify)(match attachment.target {
+                ViewTarget::Window { window_id, .. } => EmbeddedEvent::WindowPresentation {
+                    session_id: observer.session,
+                    connection_id: attachment.connection_id,
+                    attachment: attachment.id,
+                    window_id,
+                    generation: self.generation,
+                    state,
+                },
+                ViewTarget::Desktop { display_id } => EmbeddedEvent::DisplayPresentation {
+                    session_id: observer.session,
+                    connection_id: attachment.connection_id,
+                    attachment: attachment.id,
+                    display_id,
+                    revision: self.display_revision.expect("display geometry is bound"),
+                    generation: self.generation,
+                    state,
+                },
             });
         }
+    }
+
+    fn window(&self) -> Option<viewport_state::Target> {
+        let attachment = &self.observer.as_ref()?.attachment;
+        Some(viewport_state::Target {
+            attachment: attachment.id,
+            root: attachment.target.window_id()?,
+        })
     }
 
     fn begin(&mut self) {
@@ -66,7 +82,7 @@ impl Picture {
     /// viewport request, including when the viewer was previously parked.
     pub fn prepare(&mut self) {
         if !self.retired
-            && self.observer.is_some()
+            && self.window().is_some()
             && (self.state != Some(WindowPresentation::Pending)
                 || self.wire.is_some()
                 || self.floor.is_some())
@@ -76,7 +92,7 @@ impl Picture {
     }
 
     pub fn sent(&mut self, wire: u64) {
-        if self.retired || self.observer.is_none() {
+        if self.retired || self.window().is_none() {
             return;
         }
         if self.wire.is_some()
@@ -95,14 +111,15 @@ impl Picture {
         if self.retired {
             return;
         }
-        let target = observer.target;
+        let id = observer.attachment.id;
         if let ServerEvent::AttachmentRetired {
             attachment, reason, ..
         } = event
-            && *attachment == target.attachment
+            && *attachment == id
         {
             self.fail(match reason {
-                RetirementReason::SourceClosed => "远端窗口已关闭。",
+                RetirementReason::SourceClosed if self.window().is_some() => "远端窗口已关闭。",
+                RetirementReason::SourceClosed => "远端显示器已断开。",
                 RetirementReason::Failure(failure) => &failure.message,
             });
             self.retired = true;
@@ -112,11 +129,14 @@ impl Picture {
             attachment: Some(attachment),
             error,
         } = event
-            && *attachment == target.attachment
+            && *attachment == id
         {
             self.fail(&error.message);
             return;
         }
+        let Some(target) = self.window() else {
+            return;
+        };
         if self.state != Some(WindowPresentation::Pending)
             || self.wire.is_none()
             || event.request_id().map(|id| id.get()) != self.wire
@@ -144,6 +164,11 @@ impl Picture {
         if self.observer.is_none() || matches!(self.state, Some(WindowPresentation::Failed(_))) {
             return;
         }
+        if self.window().is_none() && self.display_revision.is_none() {
+            // No monitor revision has been bound yet. The attach reply or
+            // directory removal reports a failure that predates this binding.
+            return;
+        }
         if self.state != Some(WindowPresentation::Pending) {
             self.begin();
         }
@@ -153,6 +178,55 @@ impl Picture {
 
     pub fn ready_generation(&self) -> Option<u64> {
         matches!(self.state, Some(WindowPresentation::Ready { .. })).then_some(self.generation)
+    }
+
+    /// Reconcile the image already presented in this HWND with the monitor
+    /// catalog. The capture and topology notifications can arrive in either order.
+    pub fn display(
+        &mut self,
+        display: &DisplayInfo,
+        header: Option<&VideoHeader>,
+        newly_presented: bool,
+    ) -> bool {
+        let Some(observer) = &self.observer else {
+            return false;
+        };
+        if self.retired
+            || observer.attachment.target
+                != (ViewTarget::Desktop {
+                    display_id: display.display_id,
+                })
+        {
+            return false;
+        }
+        let mapping = crate::embedded::desktop_picture(
+            &observer.attachment,
+            header,
+            std::slice::from_ref(display),
+        )
+        .and_then(|_| header.map(|h| h.mapping_id));
+        if self.display_revision != Some(display.revision)
+            || (mapping.is_none() && self.ready_generation().is_some())
+            || (mapping.is_some() && newly_presented && self.can_retry())
+        {
+            self.display_revision = Some(display.revision);
+            self.begin();
+        }
+        if let Some(mapping_id) = mapping
+            && self.state == Some(WindowPresentation::Pending)
+        {
+            self.publish(WindowPresentation::Ready { mapping_id });
+            return true;
+        }
+        false
+    }
+
+    pub fn ready_display(&self, current: Option<(u64, u64)>) -> bool {
+        self.display_revision
+            .zip(self.observer.as_ref())
+            .is_some_and(|(revision, o)| {
+                self.ready_generation().is_some() && current == Some((o.attachment.id, revision))
+            })
     }
 
     pub fn awaiting_initial_viewport(&self) -> bool {
@@ -185,10 +259,7 @@ impl Picture {
     /// and existing presented header match its confirmed layout.
     pub fn reuse(&mut self, floor: FrameFloor, frame: &VideoHeader) -> bool {
         if !self.retired
-            && self
-                .observer
-                .as_ref()
-                .is_some_and(|o| o.target == floor.target)
+            && self.window() == Some(floor.target)
             && !matches!(self.state, Some(WindowPresentation::Ready { .. }))
             && self.wire.is_none()
             && floor.admits(frame)
@@ -272,6 +343,118 @@ mod tests {
             reason: RetirementReason::SourceClosed,
             cleanup: CleanupResult::Complete,
         }
+    }
+
+    #[test]
+    fn desktop_receipts_follow_the_presented_monitor_geometry_in_either_arrival_order() {
+        let display = DisplayInfo {
+            display_id: 20,
+            name: "Secondary".into(),
+            revision: 4,
+            bounds: [-100, 0, 0, 100],
+            dpi: 144,
+            primary: false,
+        };
+        let attachment = Attachment {
+            id: 10,
+            connection_id: 2,
+            target: ViewTarget::Desktop { display_id: 20 },
+        };
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = events.clone();
+        let mut picture = Picture::new(
+            7,
+            &attachment,
+            Rc::new(move |e| {
+                let EmbeddedEvent::DisplayPresentation {
+                    session_id,
+                    connection_id,
+                    attachment,
+                    display_id,
+                    revision,
+                    generation,
+                    state,
+                } = e
+                else {
+                    panic!("unexpected APP event")
+                };
+                assert_eq!(
+                    (session_id, connection_id, attachment, display_id),
+                    (7, 2, 10, 20)
+                );
+                observed.borrow_mut().push((revision, generation, state));
+            }),
+        );
+        let image = |d: &DisplayInfo| {
+            let mut h = header(31, 1);
+            h.mapping = anyremote_session::media::ViewMapping::Desktop {
+                display_id: d.display_id,
+                revision: d.revision,
+                bounds: d.bounds,
+                dpi: d.dpi,
+            };
+            h
+        };
+        let first = image(&display);
+        assert!(!picture.display(&display, None, false));
+        for bad in [
+            VideoHeader {
+                attachment: 99,
+                ..first.clone()
+            },
+            image(&DisplayInfo {
+                display_id: 99,
+                ..display.clone()
+            }),
+            image(&DisplayInfo {
+                bounds: [0, 0, 100, 100],
+                ..display.clone()
+            }),
+            image(&DisplayInfo {
+                dpi: 96,
+                ..display.clone()
+            }),
+            header(31, 1),
+        ] {
+            assert!(!picture.display(&display, Some(&bad), true));
+        }
+        assert!(picture.display(&display, Some(&first), true));
+        assert!(picture.ready_display(Some((10, 4))));
+        assert!(!picture.ready_display(Some((99, 4))));
+        assert!(!picture.ready_display(Some((10, 5))));
+        let next = DisplayInfo {
+            revision: 5,
+            ..display.clone()
+        };
+        let newer = image(&next);
+        // The HWND now shows a new geometry, but the catalog still describes the old one.
+        assert!(!picture.display(&display, Some(&newer), true));
+        assert_eq!(picture.ready_generation(), None);
+        assert!(picture.display(&next, Some(&newer), false));
+        // A late old frame invalidates the receipt even for the same catalog revision.
+        assert!(!picture.display(&next, Some(&first), true));
+        assert!(picture.display(&next, Some(&newer), true));
+        assert!(!picture.display(&next, Some(&newer), true));
+        assert_eq!(picture.ready_generation(), Some(4));
+        picture.observe(&retired(99));
+        picture.observe(&retired(10));
+        assert!(!picture.display(&next, Some(&newer), true));
+        assert_eq!(picture.ready_generation(), None);
+        use WindowPresentation::{Failed, Pending, Ready};
+        assert_eq!(
+            *events.borrow(),
+            [
+                (4, 1, Pending),
+                (4, 1, Ready { mapping_id: 31 }),
+                (4, 2, Pending),
+                (5, 3, Pending),
+                (5, 3, Ready { mapping_id: 31 }),
+                (5, 4, Pending),
+                (5, 4, Ready { mapping_id: 31 }),
+                (5, 5, Pending),
+                (5, 5, Failed("远端显示器已断开。".into())),
+            ]
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ type Reply<T> = oneshot::Sender<Result<T, String>>;
 
 /// The connection survives Windows switching away from, then back to, the
 /// interactive desktop. A launch waiting on the first grant must stay retired.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Grant {
     generation: u64,
     desktop_revision: u64,
@@ -282,7 +282,7 @@ impl RemoteSession {
         &self,
         local: &str,
         target: LaunchTarget,
-    ) -> Result<super::PresentedWindow, String> {
+    ) -> Result<super::PresentedView, String> {
         let (session, grant, id, reply) = {
             let runtime = self.runtime.lock().unwrap();
             let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
@@ -341,9 +341,14 @@ impl RemoteSession {
                 .ok_or("应用已启动，其窗口已关闭。")?
                 .window
         };
-        self.open_target(operation, session, window, Some(grant))
-            .await
-            .map_err(|error| format!("应用已启动，打开窗口失败：{error}"))
+        self.open_target(
+            operation,
+            session,
+            super::Target::Window(window),
+            Some(grant),
+        )
+        .await
+        .map_err(|error| format!("应用已启动，打开窗口失败：{error}"))
     }
 }
 

@@ -17,7 +17,7 @@ struct OpenReceipt {
     #[cfg(windows)]
     activation: u64,
     #[cfg(windows)]
-    target: crate::remote::PresentedWindow,
+    target: crate::remote::PresentedView,
 }
 
 impl OpenReceipt {
@@ -31,7 +31,7 @@ impl OpenReceipt {
         host: &Host,
         current: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<(), String> {
-        let (remote, _) = host.route(&self.target.window_id)?;
+        let (remote, _) = host.route(&self.target.target_id)?;
         let activation = self.activation;
         remote
             .focus_presented(&self.target, move || {
@@ -468,7 +468,7 @@ pub async fn select_remote_display(
     host: tauri::State<'_, Host>,
     display_id: String,
     open: bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     authorize(&view, None)?;
     let snapshot = host.snapshot()?;
     if !snapshot
@@ -480,8 +480,13 @@ pub async fn select_remote_display(
     }
     #[cfg(windows)]
     if snapshot.mode == "remote" {
+        let activation = crate::launcher::activation();
         let (remote, local) = host.route(&display_id)?;
-        return remote.select_display(local, open).await;
+        return remote
+            .select_display(local, open)
+            .await?
+            .map(|target| OpenReceipt { activation, target }.encode())
+            .transpose();
     }
     let _ = open;
     Err("当前连接不提供桌面。".into())

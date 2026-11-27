@@ -524,16 +524,15 @@ export function Launcher({
       return;
     }
 
+    if (!action) {
+      openResult(entry.id, intent, () => gateway.selectDisplay(entry.id, true));
+      return;
+    }
     run(entry.id, async () => {
-      if (!action) {
-        await gateway.selectDisplay(entry.id, true);
-        if (intent === interaction.current) await onDismiss();
-      } else {
-        if (entry.window) await gateway.closeWindow(entry.id);
-        else await gateway.selectDisplay(entry.id, false);
-        if (intent === interaction.current) {
-          setTargetId((current) => (current === entry.id ? null : current));
-        }
+      if (entry.window) await gateway.closeWindow(entry.id);
+      else await gateway.selectDisplay(entry.id, false);
+      if (intent === interaction.current) {
+        setTargetId((current) => (current === entry.id ? null : current));
       }
     });
   }
@@ -1071,8 +1070,10 @@ export function Launcher({
                   ? '重新连接'
                   : selected?.launch && pending.has(selected.id)
                     ? '正在启动…'
-                    : selected?.window && !target && pending.has(selected.id)
-                      ? '正在映射…'
+                    : selected && !target && pending.has(selected.id)
+                      ? selected.window
+                        ? '正在映射…'
+                        : '正在打开桌面…'
                       : primaryLabel(selected)}
               </span>
               <kbd aria-hidden="true">↵</kbd>

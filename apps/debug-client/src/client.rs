@@ -415,9 +415,17 @@ impl Client {
                 .and_then(|id| self.core.displays.iter().find(|d| d.display_id == id))
             {
                 if self.shown != current && !self.view.configured {
-                    self.view.viewer.configure_desktop(display)?;
+                    self.view
+                        .viewer
+                        .configure_desktop(display)
+                        .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
                     self.view.configured = true;
                 }
+                // A topology notification can follow the actual presentation.
+                let ready = self
+                    .view
+                    .picture
+                    .display(display, self.view.video.header(), false);
                 self.picture_title(&format!("远程桌面 · {}", display.name))?;
                 if self.shown != current || refocus {
                     observer(EmbeddedEvent::PresentingDisplay {
@@ -425,6 +433,9 @@ impl Client {
                         hwnd: self.view.viewer.hwnd().0 as isize,
                     });
                     self.show_selected();
+                }
+                if ready && self.defer_window_focus {
+                    self.view.viewer.show_background_if_hidden();
                 }
             } else if self.shown.is_some() {
                 self.view.viewer.hide_mapping();
@@ -752,6 +763,26 @@ impl Client {
         }
         if update.presented {
             self.view.viewer.surface_presented();
+            if let Some(display) = self
+                .core
+                .attachment
+                .as_ref()
+                .filter(|a| {
+                    self.core.remote_allowed()
+                        && self.core.connection_id == Some(a.connection_id)
+                        && self.view.attachment == Some(a.id)
+                        && !self.core.switching.busy()
+                })
+                .and_then(|a| SelectionTarget::from(a.target).display())
+                .and_then(|id| self.core.displays.iter().find(|d| d.display_id == id))
+                && self
+                    .view
+                    .picture
+                    .display(display, self.view.video.header(), true)
+                && self.defer_window_focus
+            {
+                self.view.viewer.show_background_if_hidden();
+            }
             self.follow_source_drag();
             self.resume_viewport()?;
             if self.observer.is_some()
@@ -1398,8 +1429,9 @@ impl Client {
         match incoming {
             Incoming::FocusPresented {
                 id,
+                session_id,
                 connection_id,
-                window_id,
+                target,
                 attachment,
                 generation,
                 should_focus,
@@ -1407,12 +1439,22 @@ impl Client {
                 let result = if !should_focus() {
                     Ok(())
                 } else if self.core.remote_allowed()
+                    && session_id.is_none_or(|s| self.core.session == Some(s))
                     && self.core.connection_id == Some(connection_id)
                     && self.core.attachment.as_ref().is_some_and(|a| {
-                        a.id == attachment && a.target.window_id() == Some(window_id)
+                        a.id == attachment
+                            && a.connection_id == connection_id
+                            && SelectionTarget::from(a.target) == target
                     })
                     && self.view.attachment == Some(attachment)
                     && self.view.picture.ready_generation() == Some(generation)
+                    && (target.window().is_some()
+                        || (!self.core.switching.busy()
+                            && !self.core.input_view_changing()
+                            && self
+                                .view
+                                .picture
+                                .ready_display(self.current_desktop_picture())))
                 {
                     self.view.viewer.show_mapping();
                     Ok(())

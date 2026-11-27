@@ -25,8 +25,9 @@ pub enum Outgoing {
 pub enum Incoming {
     FocusPresented {
         id: u64,
+        session_id: Option<u64>,
         connection_id: u64,
-        window_id: u64,
+        target: crate::attachment_switch::SelectionTarget,
         attachment: u64,
         generation: u64,
         should_focus: Box<dyn FnOnce() -> bool + Send>,

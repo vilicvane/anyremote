@@ -13,7 +13,8 @@ use crate::model::{
 use anyremote_debug_client::{EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent};
 use anyremote_session::{Attachment, WindowAssetKind, WindowRole};
 use assets::{AssetReads, AssetTarget};
-pub(crate) use presentation::PresentedWindow;
+pub(crate) use presentation::PresentedView;
+use presentation::Target;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -240,10 +241,7 @@ impl RemoteConfig {
             .displays
             .iter()
             .map(|display| RemoteDisplay {
-                id: attempt.bind(format_args!(
-                    "d-{session}-{connection}-{}",
-                    display.display_id
-                )),
+                id: Target::Display(display.display_id).token(attempt, session, connection),
                 backend_id: self.backend_id.clone(),
                 name: display.name.clone(),
                 width: display.bounds[2].abs_diff(display.bounds[0]),
@@ -305,6 +303,24 @@ impl Observation {
 }
 
 impl Observer {
+    fn presentation(
+        &self,
+        session: u64,
+        connection: u64,
+        attachment: u64,
+        frame: presentation::Frame,
+    ) {
+        let mut observed = self.observed.lock().unwrap();
+        if observed.allowed && observed.connection == Some((session, connection)) {
+            let admitted = observed.attachments.iter().any(|a| {
+                a.connection_id == connection
+                    && a.id == attachment
+                    && frame.target.matches(a.target)
+            });
+            observed.presentation.event(attachment, frame, admitted);
+        }
+    }
+
     fn disconnected(&self, reason: &str) {
         {
             let mut observed = self.observed.lock().unwrap();
@@ -355,10 +371,15 @@ impl Observer {
                     .filter(|_| source.connected);
                 let grant = launch::Grant::from_directory(&source);
                 let connection_changed = connection != observed.connection;
-                observed
-                    .presentation
-                    .directory(&source, connection_changed, grant);
-                if connection_changed || grant != observed.launch.grant {
+                let authority_changed = connection_changed || grant != observed.launch.grant;
+                let previous_selection = observed.selected;
+                observed.presentation.directory(
+                    &source,
+                    previous_selection,
+                    authority_changed,
+                    grant,
+                );
+                if authority_changed {
                     observed.reads.clear();
                 }
                 if let Some(pending) = observed.pending.take_if(|p| {
@@ -417,19 +438,36 @@ impl Observer {
                 window_id,
                 generation,
                 state,
-            } => {
-                let mut observed = self.observed.lock().unwrap();
-                if observed.allowed && observed.connection == Some((session_id, connection_id)) {
-                    let admitted = observed.attachments.iter().any(|a| {
-                        a.connection_id == connection_id
-                            && a.id == attachment
-                            && a.target.window_id() == Some(window_id)
-                    });
-                    observed
-                        .presentation
-                        .event(window_id, attachment, generation, state, admitted);
-                }
-            }
+            } => self.presentation(
+                session_id,
+                connection_id,
+                attachment,
+                presentation::Frame {
+                    target: Target::Window(window_id),
+                    generation,
+                    display_revision: None,
+                    state,
+                },
+            ),
+            EmbeddedEvent::DisplayPresentation {
+                session_id,
+                connection_id,
+                attachment,
+                display_id,
+                revision,
+                generation,
+                state,
+            } => self.presentation(
+                session_id,
+                connection_id,
+                attachment,
+                presentation::Frame {
+                    target: Target::Display(display_id),
+                    generation,
+                    display_revision: Some(revision),
+                    state,
+                },
+            ),
             EmbeddedEvent::Reply { id, result } => {
                 let mut observed = self.observed.lock().unwrap();
                 if let Err(reason) = &result {
@@ -710,25 +748,26 @@ impl RemoteSession {
         Ok(((session, connection), target))
     }
 
-    fn window_attachment(&self, connection: u64, window: u64) -> Option<u64> {
+    fn target_attachment(&self, connection: u64, target: Target) -> Option<u64> {
         self.observer
             .observed
             .lock()
             .unwrap()
             .attachments
             .iter()
-            .find(|a| a.connection_id == connection && a.target.window_id() == Some(window))
+            .find(|a| a.connection_id == connection && target.matches(a.target))
             .map(|a| a.id)
     }
 
-    pub(crate) async fn open(&self, id: &str) -> Result<PresentedWindow, String> {
+    pub(crate) async fn open(&self, id: &str) -> Result<PresentedView, String> {
         let operation = self
             .mapping_operation
             .clone()
             .try_lock_owned()
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, window) = self.mapping_target(id, "w")?;
-        self.open_target(operation, session, window, None).await
+        self.open_target(operation, session, Target::Window(window), None)
+            .await
     }
 
     /// Caller serializes the attachment change with `mapping_operation`.
@@ -736,7 +775,7 @@ impl RemoteSession {
         &self,
         session: (u64, u64),
         window: u64,
-        grant: Option<launch::Grant>,
+        grant: launch::Grant,
     ) -> Result<(), String> {
         let (in_desktop, already_open) = {
             let mut state = self.observer.observed.lock().unwrap();
@@ -749,27 +788,27 @@ impl RemoteSession {
             let desktop = targets().any(|a| a.target.window_id().is_none());
             let existing = targets().any(|a| a.target.window_id() == Some(window));
             if !existing {
-                state.presentation.creating(window);
+                state.presentation.creating(Target::Window(window));
             }
             (desktop, existing)
         };
         if in_desktop {
             return self
-                .mapping_step(session, grant, |c, id| {
+                .mapping_step(session, Some(grant), |c, id| {
                     c.select(id, session.1, EmbeddedIntent::Open(window))
                 })
                 .await;
         }
         if !already_open {
-            self.mapping_step(session, grant, |c, id| {
+            self.mapping_step(session, Some(grant), |c, id| {
                 c.open_window_view(id, session.1, window)
             })
             .await?;
         }
         let attachment = self
-            .window_attachment(session.1, window)
+            .target_attachment(session.1, Target::Window(window))
             .ok_or("远端窗口映射已关闭。")?;
-        self.mapping_step(session, grant, |c, id| {
+        self.mapping_step(session, Some(grant), |c, id| {
             c.select_view(id, session.1, attachment)
         })
         .await
@@ -782,7 +821,7 @@ impl RemoteSession {
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, window) = self.mapping_target(id, "w")?;
         let attachment = self
-            .window_attachment(session.1, window)
+            .target_attachment(session.1, Target::Window(window))
             .ok_or("远端窗口映射已关闭。")?;
         self.mapping_step(session, None, |c, id| {
             c.close_view(id, session.1, attachment)
@@ -790,40 +829,65 @@ impl RemoteSession {
         .await
     }
 
-    pub(crate) async fn select_display(&self, id: &str, open: bool) -> Result<(), String> {
-        let _operation = self
+    pub(crate) async fn select_display(
+        &self,
+        id: &str,
+        open: bool,
+    ) -> Result<Option<PresentedView>, String> {
+        let operation = self
             .mapping_operation
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, display) = self.mapping_target(id, "d")?;
         if open {
-            let parked: Vec<_> = {
-                let observed = self.observer.observed.lock().unwrap();
-                observed
-                    .attachments
-                    .iter()
-                    .filter(|a| {
-                        a.connection_id == session.1
-                            && a.target.window_id().is_some()
-                            && Some(a.id) != observed.selected
-                    })
-                    .map(|a| a.id)
-                    .collect()
-            };
-            for attachment in parked {
-                self.mapping_step(session, None, |c, id| {
-                    c.close_view(id, session.1, attachment)
-                })
-                .await?;
-            }
+            return self
+                .open_target(operation, session, Target::Display(display), None)
+                .await
+                .map(Some);
         }
-        let intent = if open {
-            EmbeddedIntent::OpenDisplay(display)
-        } else {
-            EmbeddedIntent::CloseDisplay(display)
+        self.mapping_step(session, None, |c, id| {
+            c.select(id, session.1, EmbeddedIntent::CloseDisplay(display))
+        })
+        .await?;
+        Ok(None)
+    }
+
+    async fn select_display_target(
+        &self,
+        session: (u64, u64),
+        display: u64,
+        grant: launch::Grant,
+    ) -> Result<(), String> {
+        let parked: Vec<_> = {
+            let observed = self.observer.observed.lock().unwrap();
+            observed
+                .attachments
+                .iter()
+                .filter(|a| {
+                    a.connection_id == session.1
+                        && a.target.window_id().is_some()
+                        && Some(a.id) != observed.selected
+                })
+                .map(|a| a.id)
+                .collect()
         };
-        self.mapping_step(session, None, |c, id| c.select(id, session.1, intent))
-            .await
+        for attachment in parked {
+            self.mapping_step(session, Some(grant), |c, id| {
+                c.close_view(id, session.1, attachment)
+            })
+            .await?;
+        }
+        self.observer
+            .observed
+            .lock()
+            .unwrap()
+            .presentation
+            .creating(Target::Display(display));
+        self.mapping_step(session, Some(grant), |c, id| {
+            c.select(id, session.1, EmbeddedIntent::OpenDisplay(display))
+        })
+        .await
     }
 
     async fn mapping_step<E: std::fmt::Display>(

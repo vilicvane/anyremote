@@ -940,8 +940,15 @@ describe('Windows Remote launcher', () => {
 
   it('opens the selected remote display and closes the same view from its actions', async () => {
     const { user, replace, gateway, dismiss } = await setup();
-    const select = vi
-      .spyOn(gateway, 'selectDisplay')
+    const select = vi.spyOn(gateway as ClientGateway, 'selectDisplay');
+    const focus = vi.fn(async () => {});
+    let present!: () => void;
+    select
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          present = () => resolve({ focus });
+        }),
+      )
       .mockResolvedValue(undefined);
     const display = {
       id: 'd-1-3-4',
@@ -957,10 +964,18 @@ describe('Windows Remote launcher', () => {
     expect(screen.getAllByRole('option')).toHaveLength(1);
     await user.keyboard('{Enter}');
     expect(select).toHaveBeenCalledWith(display.id, true);
-    await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
+    expect(
+      screen.getByRole('button', { name: '正在打开桌面…' }),
+    ).toBeDisabled();
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    expect(query()).toHaveValue('桌面');
+    await act(async () => present());
+    expect(focus).toHaveBeenCalledOnce();
     replace({ ...remoteDirectory, displays: [{ ...display, mapped: true }] });
     await user.keyboard('{Control>}k{/Control}{Enter}');
     expect(select).toHaveBeenLastCalledWith(display.id, false);
+    expect(dismiss).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 

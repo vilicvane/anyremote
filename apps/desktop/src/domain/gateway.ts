@@ -63,7 +63,7 @@ export interface ClientGateway {
   ): Promise<() => void>;
   openWindow(windowId: string): Promise<OpenedWindow | void>;
   closeWindow(windowId: string): Promise<void>;
-  selectDisplay(displayId: string, open: boolean): Promise<void>;
+  selectDisplay(displayId: string, open: boolean): Promise<OpenedWindow | void>;
   controlMedia(sessionId: string, action: MediaAction): Promise<void>;
   setProgress(windowId: string, progress: Progress): Promise<void>;
   showLibrary(): Promise<void>;

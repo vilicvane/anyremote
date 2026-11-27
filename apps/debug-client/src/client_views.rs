@@ -201,9 +201,10 @@ impl Client {
     }
 
     pub(super) fn show_selected(&mut self) {
-        if self.defer_window_focus && !self.core.is_desktop() {
+        if self.defer_window_focus && !(self.core.is_desktop() && self.view.background_once) {
             // The launcher transfers focus explicitly after the first frame, provided
-            // its initiating click is still current. Retained views keep their Z order.
+            // its initiating click is still current. An automatic desktop restore
+            // keeps its previous passive behavior and never asks for launcher focus.
             return;
         }
         if std::mem::take(&mut self.view.background_once)
@@ -276,13 +277,19 @@ impl Client {
                 }
                 continue;
             }
-            let picture = presentation::Picture::new(
+            let mut picture = presentation::Picture::new(
                 self.core
                     .session
                     .context("mapped window session has ended")?,
                 attachment,
                 self.observer.clone().expect("embedded viewer"),
             );
+            if let Some(display) = SelectionTarget::from(attachment.target)
+                .display()
+                .and_then(|id| self.core.displays.iter().find(|d| d.display_id == id))
+            {
+                picture.display(display, None, false);
+            }
             let mut view = self.views.create(attachment, picture)?;
             view.background_once = self.views.resume.is_reopening(attachment.target);
             if Some(attachment.id) != next
@@ -503,6 +510,11 @@ impl Client {
             else {
                 continue;
             };
+            if attachment.target.window_id().is_none() && !view.configured {
+                // The desktop's first frame belongs on its configured monitor
+                // surface. Keep early media queued until selection sizes the HWND.
+                continue;
+            }
             let update = view
                 .video
                 .tick(Some(attachment), &view.viewer, view.parked_presentation)
