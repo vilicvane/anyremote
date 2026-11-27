@@ -255,3 +255,7 @@
 --- 8c675d6 ---
 
 93. [user] 后续支持从客户端入口启动需要管理员权限的远端应用。在「remote 1」选择 `Memory Diagnostics Tool` 并启动，目前返回 `0x800702E4`（The requested operation requires elevation）。[agent] 实现前对齐远端 UAC 交互。验收覆盖用户确认后继续映射本次启动的窗口，以及取消后保留原搜索和选择。
+
+--- 751c4d8 ---
+
+94. [user] 后续前端在合适的交互中加入 transition 或过场动画。[agent] 优先考虑搜索页与远端管理页之间的切换、预览和操作面板的切换。键盘选中和焦点交接即时生效，动效遵循系统的减少动态效果偏好。
