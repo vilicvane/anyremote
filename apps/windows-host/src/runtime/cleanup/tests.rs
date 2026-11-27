@@ -36,6 +36,39 @@ mod closed_stderr;
 #[path = "viewport_acceptance.rs"]
 mod viewport_acceptance;
 
+fn selections(events: &[ServerEvent]) -> Vec<(u64, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::ViewSelected {
+                request_id,
+                attachment,
+            } => Some((request_id.get(), *attachment)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drive_pending_selection(host: &mut Runtime) {
+    // Follow the actor's observe -> advance order, preserving the single request
+    // and its original deadline even when discovery needs another native event.
+    while let Some(deadline) = host.view_selection_deadline() {
+        let wake = host.tracker.revision();
+        host.observe();
+        host.advance_view_selection();
+        if host.view_selection_deadline().is_none() {
+            break;
+        }
+        let next = host
+            .observation_recovery
+            .as_ref()
+            .map_or(deadline, |recovery| recovery.next.min(deadline));
+        host.tracker
+            .wait_for_change(wake, Some(next.saturating_duration_since(Instant::now())))
+            .unwrap();
+    }
+}
+
 fn pending() -> CleanupResult {
     CleanupResult::Pending {
         error: Runtime::failure(ErrorCode::CleanupPending, "capture remains active"),

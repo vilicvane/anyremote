@@ -201,8 +201,8 @@ fn old_view_mode_and_activation_are_rejected_without_superseding_selection() {
         fixture.host.advance_view_selection();
     }
     let completed = fixture.drain();
+    assert!(errors(&completed, 613).is_empty(), "{completed:?}");
     assert_eq!(selections(&completed), [(613, 2)]);
-    assert!(errors(&completed, 613).is_empty());
     fixture.assert_catalog_admitted();
     assert_eq!(fixture.host.state.snapshot().lease, LeaseState::Available);
     fixture.assert_unactivated();

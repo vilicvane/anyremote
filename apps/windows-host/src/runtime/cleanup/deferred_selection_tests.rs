@@ -128,25 +128,7 @@ impl Fixture {
     }
 
     fn advance_until_terminal(&mut self) {
-        // Drive the actor's observe -> advance order only while its original
-        // request remains pending. Never resubmit SelectView or restart a budget.
-        while let Some(deadline) = self.host.view_selection_deadline() {
-            let wake = self.host.tracker.revision();
-            self.host.observe();
-            self.host.advance_view_selection();
-            if self.host.view_selection_deadline().is_none() {
-                break;
-            }
-            let next = self
-                .host
-                .observation_recovery
-                .as_ref()
-                .map_or(deadline, |recovery| recovery.next.min(deadline));
-            self.host
-                .tracker
-                .wait_for_change(wake, Some(next.saturating_duration_since(Instant::now())))
-                .unwrap();
-        }
+        drive_pending_selection(&mut self.host);
     }
 
     fn assert_catalog_admitted(&self) {
@@ -189,19 +171,6 @@ impl Drop for Fixture {
             .set_cleanup_observation_for_test(1, CleanupResult::Complete);
         self.host.disconnect(self.connection);
     }
-}
-
-fn selections(events: &[ServerEvent]) -> Vec<(u64, u64)> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            ServerEvent::ViewSelected {
-                request_id,
-                attachment,
-            } => Some((request_id.get(), *attachment)),
-            _ => None,
-        })
-        .collect()
 }
 
 fn errors(events: &[ServerEvent], request: u64) -> Vec<ErrorCode> {

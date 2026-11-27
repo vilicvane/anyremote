@@ -11,7 +11,7 @@ pub(super) struct Pending {
     desktop_revision: u64,
     authority_revision: u64,
     deadline: Instant,
-    after_observation: Option<u64>,
+    after_generation: Option<u64>,
 }
 
 impl Runtime {
@@ -45,7 +45,7 @@ impl Runtime {
             // Bound the reply even if the adapter loses its terminal event.
             // Expiry leaves the original keyboard and text cleanup in force.
             deadline: Instant::now() + Duration::from_secs(5),
-            after_observation: None,
+            after_generation: None,
         });
         true
     }
@@ -254,31 +254,27 @@ impl Runtime {
                     && text == CleanupResult::Complete
                     && self.text.owner().is_none() =>
             {
-                if let Some(after) = p.after_observation {
+                if let Some(after) = p.after_generation {
                     self.selection_targets(p)?;
                     // The actor observes before advancing selection. Raw hints
                     // and unrelated media wakes cannot retry this admission;
                     // require a newer, successfully committed complete catalog.
-                    if self.observed <= after
-                        || self.observation_recovery.is_some()
-                        || self.observed != self.tracker.revision()
-                        || self.observed_desktop_revision != self.desktop_catalog_revision()
-                    {
+                    if self.observation_generation == after || self.check_observed().is_err() {
                         return Ok(false);
                     }
                 }
                 if let Err(error) = observe(self) {
                     // observe() can release input or retire either attachment.
-                    // Retain only this exact request after a successful catalog
-                    // commit overtaken by another native hint; never revive an
-                    // errored/retired scope or extend its original deadline.
+                    // A native hint may interrupt discovery or overtake its commit.
+                    // Wait for the next completed catalog, even if recovery seals
+                    // the same tracker revision. The original deadline still applies.
                     if matches!(
                         error.downcast_ref(),
                         Some(anyremote_windows_control::Error::StateChanged)
                     ) && self.parallel.pending_selection == Some(p)
                         && self.catalog_fault.is_none()
-                        && self.observation_recovery.is_none()
-                        && self.observed < self.tracker.revision()
+                        && (self.observation_recovery.is_some()
+                            || self.observed < self.tracker.revision())
                         && self.observed_desktop_revision == self.desktop_catalog_revision()
                     {
                         self.selection_scope(p)?;
@@ -291,7 +287,7 @@ impl Runtime {
                                 .pending_selection
                                 .as_mut()
                                 .expect("same pending selection")
-                                .after_observation = Some(self.observed);
+                                .after_generation = Some(self.observation_generation);
                             return Ok(false);
                         }
                     }

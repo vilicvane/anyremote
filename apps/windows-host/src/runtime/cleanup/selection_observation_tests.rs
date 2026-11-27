@@ -81,6 +81,46 @@ fn real_native_hint_defers_one_selection_until_a_new_committed_observation() {
     assert!(selections(&later).is_empty() && errors(&later, 620).is_empty());
 }
 
+#[test]
+fn incomplete_first_observation_keeps_the_original_selection_until_catalog_commit() {
+    if isolated(
+        "observation::incomplete_first_observation_keeps_the_original_selection_until_catalog_commit",
+    ) {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    fixture.releasing(crate::text::pending_cleanup());
+    fixture.select(623, 2).unwrap();
+    let deadline = fixture.host.view_selection_deadline().unwrap();
+    let generation = fixture.host.observation_generation;
+    fixture
+        .host
+        .text
+        .set_cleanup_observation_for_test(1, CleanupResult::Complete);
+    fixture.host.advance_view_selection_with(|host| {
+        host.observe_with(|_| Err(anyremote_windows_control::Error::StateChanged.into()));
+        assert!(host.observation_recovery.is_some());
+        host.check_observed()
+    });
+    assert_eq!(fixture.host.view_selection_deadline(), Some(deadline));
+    assert_eq!(fixture.host.observation_generation, generation);
+    assert_eq!(fixture.host.state.snapshot().lease, LeaseState::Available);
+    fixture
+        .host
+        .advance_view_selection_with(|_| panic!("retried without a catalog commit"));
+    let waiting = fixture.drain();
+    assert!(selections(&waiting).is_empty() && errors(&waiting, 623).is_empty());
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+
+    fixture.advance_until_terminal();
+    let events = fixture.drain();
+    assert!(errors(&events, 623).is_empty(), "{events:?}");
+    assert_eq!(selections(&events), [(623, 2)]);
+    assert_ne!(fixture.host.observation_generation, generation);
+    fixture.assert_catalog_admitted();
+    fixture.assert_unactivated();
+}
+
 #[derive(Clone, Copy, Debug)]
 enum End {
     Revoke,

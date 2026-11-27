@@ -401,10 +401,13 @@ fn selection_waiting_on_text_already_cancels_pending_audio_without_switching_vie
         .host
         .text
         .set_cleanup_observation_for_test(1, CleanupResult::Complete);
-    fixture.host.advance_view_selection();
+    drive_pending_selection(&mut fixture.host);
     fixture.host.advance_audio();
+    let completed = fixture.drain();
+    assert!(errors(&completed, 731).is_empty(), "{completed:?}");
+    assert_eq!(selections(&completed), [(731, 2)]);
     assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 2);
-    assert!(starts(&fixture.drain()).is_empty());
+    assert!(starts(&completed).is_empty());
     fixture.assert_hidden();
 }
 
