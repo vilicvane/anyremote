@@ -138,17 +138,76 @@
 }
 
 .launcher-results {
-  padding: 0 8px 8px;
+  padding: 6px 8px 8px;
+}
+
+.launcher-group + .launcher-group {
+  margin-top: 6px;
+  border-top: 1px solid var(--launcher-line);
+}
+
+.launcher-group-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 3px 5px 3px 12px;
+  color: var(--launcher-muted);
+}
+
+.launcher-group-name,
+.remote-menu-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.launcher-group-name {
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.launcher-group-status {
+  flex: none;
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.launcher-group-menu,
+.remote-menu-more {
+  display: grid;
+  flex: 0 0 30px;
+  place-items: center;
+  height: 28px;
+  border-radius: 5px;
+  color: var(--launcher-muted);
+}
+
+.launcher-group-menu {
+  margin-inline-start: auto;
+}
+
+.launcher-group-menu:hover,
+.remote-menu-more:hover,
+.launcher-group-menu[aria-expanded='true'] {
+  background: var(--launcher-selected);
+  color: var(--launcher-text);
 }
 
 .launcher-main:has(.launcher-empty) {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
 }
 
 .launcher-results:has(.launcher-empty) {
-  display: grid;
-  min-height: 0;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.launcher-results > .launcher-empty {
+  flex: 1;
 }
 
 .launcher-preview,
@@ -477,6 +536,30 @@
   background: var(--launcher-selected);
 }
 
+.remote-menu-title {
+  flex: none;
+  margin: 0 7px 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.remote-menu-display {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.remote-menu-display > .launcher-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.remote-menu-display + .remote-menu-commands {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--launcher-line);
+}
+
 .launcher-action > svg {
   width: 16px;
   height: 16px;
@@ -622,6 +705,11 @@
 }
 
 @media (pointer: coarse) {
+  .launcher-group-menu,
+  .remote-menu-more {
+    flex-basis: 44px;
+    height: 44px;
+  }
   .launcher-footer-button,
   .launcher-action {
     min-height: 44px;

@@ -63,16 +63,16 @@ pub fn initialize(
         _ => {}
     });
 
-    let open = MenuItem::with_id(app, "open-launcher", "打开 AnyRemote", true, None::<&str>)?;
+    let map = MenuItem::with_id(app, "map-remote-app", "映射远端应用…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 AnyRemote", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = Menu::with_items(app, &[&map, &quit])?;
     TrayIconBuilder::with_id("anyremote")
         .icon(crate::icons::brand())
         .tooltip("AnyRemote")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open-launcher" => show_or_report(app),
+            "map-remote-app" => show_or_report(app),
             "quit" => app.exit(0),
             _ => {}
         })

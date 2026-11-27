@@ -59,7 +59,7 @@ export function useWindowAssets(
 
   useEffect(() => {
     const root = list.current;
-    const options = root?.querySelector('[role="listbox"]');
+    const options = root?.querySelector('.launcher-results');
     if (!source || !browsing || !root || !options) return;
     const visible = new Set<HTMLElement>();
     const rows = () => {
@@ -94,8 +94,7 @@ export function useWindowAssets(
         if (!live) return;
         for (const entry of entries) {
           const row = entry.target;
-          if (!(row instanceof HTMLElement) || row.parentElement !== options)
-            continue;
+          if (!(row instanceof HTMLElement) || !options.contains(row)) continue;
           if (entry.isIntersecting) visible.add(row);
           else visible.delete(row);
         }
@@ -103,9 +102,10 @@ export function useWindowAssets(
       },
       { root },
     );
-    const observeRow = (row: Node) => {
-      if (row instanceof HTMLElement && row.parentElement === options)
-        observer.observe(row);
+    const visitRows = (node: Node, visit: (row: HTMLElement) => void) => {
+      if (!(node instanceof HTMLElement)) return;
+      if (node.matches('[role="option"]')) visit(node);
+      else node.querySelectorAll<HTMLElement>('[role="option"]').forEach(visit);
     };
     const changes = new MutationObserver((records) => {
       let dirty = false;
@@ -118,14 +118,19 @@ export function useWindowAssets(
             dirty = true;
           continue;
         }
-        if (record.target !== options) continue;
-        record.removedNodes.forEach((row) => {
-          if (row instanceof HTMLElement && row.parentElement !== options) {
-            observer.unobserve(row);
-            if (visible.delete(row)) dirty = true;
-          }
-        });
-        record.addedNodes.forEach(observeRow);
+        record.removedNodes.forEach((node) =>
+          visitRows(node, (row) => {
+            if (!options.contains(row)) {
+              observer.unobserve(row);
+              if (visible.delete(row)) dirty = true;
+            }
+          }),
+        );
+        record.addedNodes.forEach((node) =>
+          visitRows(node, (row) => {
+            if (options.contains(row)) observer.observe(row);
+          }),
+        );
       }
       if (dirty) update();
     });
@@ -138,7 +143,9 @@ export function useWindowAssets(
         'data-remote-fallback-icon-id',
       ],
     });
-    options.childNodes.forEach(observeRow);
+    options
+      .querySelectorAll<HTMLElement>('[role="option"]')
+      .forEach((row) => observer.observe(row));
     document.addEventListener('visibilitychange', update);
     return () => {
       live = false;

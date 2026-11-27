@@ -32,101 +32,91 @@ export interface LauncherItem {
 }
 
 type AppCandidate = Backend['commands']['launchers'][number];
+type Display = DirectorySnapshot['displays'][number];
 
 export function remoteLabel(backend: Backend, remotes: readonly Backend[]) {
   return remotes.some(
     (other) => other.id !== backend.id && other.name === backend.name,
   )
-    ? backend.hostname
+    ? backend.name + ' · ' + backend.hostname
     : backend.name;
 }
 
-export function launcherItems(
+export function displayItem(display: Display, backend: Backend): LauncherItem {
+  return {
+    id: display.id,
+    backendId: backend.id,
+    title: display.name,
+    subtitle: `${display.primary ? '主显示器' : '显示器'} · ${display.width} × ${display.height}`,
+    mapped: display.mapped,
+    returnControl: backend.commands.returnControl ?? undefined,
+  };
+}
+
+export function launcherGroups(
   snapshot: DirectorySnapshot,
   discovered: ReadonlyMap<string, readonly AppCandidate[]>,
-): LauncherItem[] {
-  const windows = windowEntries(snapshot).filter(
-    (entry) => entry.backend.status === 'online',
-  );
-  const displays = snapshot.displays.filter((display) =>
-    snapshot.backends.some(
-      (backend) =>
-        backend.id === display.backendId && backend.status === 'online',
-    ),
-  );
-  // APP-only sessions still need a way to hand control back. Use the
-  // existing actions panel, including when only a launcher is available.
-  const appSessionReturn = (backendId: string) =>
-    displays.some((display) => display.backendId === backendId)
+) {
+  const windows = windowEntries(snapshot);
+  return snapshot.backends.map((backend) => {
+    const displays =
+      backend.status === 'online'
+        ? snapshot.displays.filter(
+            (display) => display.backendId === backend.id,
+          )
+        : [];
+    const items: LauncherItem[] = [];
+    const group = {
+      backend,
+      label: remoteLabel(backend, snapshot.backends),
+      displays,
+      items,
+    };
+    if (backend.status !== 'online') return group;
+
+    // APP-only sessions also expose the control handoff in their item actions.
+    const returnControl = displays.length
       ? undefined
-      : (snapshot.backends.find((backend) => backend.id === backendId)?.commands
-          .returnControl ?? undefined);
-  const items: LauncherItem[] = [
-    ...windows.map((entry) => {
-      const token = entry.backend.commands.closeApps[entry.application.id];
-      return {
+      : (backend.commands.returnControl ?? undefined);
+    for (const entry of windows) {
+      if (entry.backend.id !== backend.id) continue;
+      items.push({
         id: entry.window.id,
-        backendId: entry.backend.id,
+        backendId: backend.id,
         title: entry.window.title,
         subtitle: entry.application.name,
         mapped: entry.mapped,
         window: entry,
         iconId: entry.window.id,
-        closeApp: token,
-        returnControl: appSessionReturn(entry.backend.id),
-      };
-    }),
-    ...displays.map((display) => ({
-      id: display.id,
-      backendId: display.backendId,
-      title: displays.length > 1 ? `远端桌面 · ${display.name}` : '远端桌面',
-      subtitle: `${display.primary ? '主显示器' : '显示器'} · ${display.width} × ${display.height}`,
-      mapped: display.mapped,
-      returnControl:
-        snapshot.backends.find((backend) => backend.id === display.backendId)
-          ?.commands.returnControl ?? undefined,
-    })),
-    ...snapshot.backends.flatMap((backend): LauncherItem[] => {
-      if (backend.status !== 'online') return [];
-      const scope = backend.commands.launchScope ?? null;
-      const results = (scope && discovered.get(scope)) || [];
-      const matches = new Set(results.map((candidate) => candidate.token));
-      const candidates = new Map<string, AppCandidate>();
-      for (const candidate of [...backend.commands.launchers, ...results]) {
-        if (!candidates.has(candidate.token))
-          candidates.set(candidate.token, candidate);
-      }
-      return Array.from(candidates.values(), ({ token, label }) => {
-        const iconWindowId = backend.commands.launcherWindows?.[token];
-        return {
-          id: scope ? `${scope}:${token}` : token,
-          backendId: backend.id,
-          title: label,
-          subtitle: '启动远端应用 · ' + remoteLabel(backend, snapshot.backends),
-          mapped: false,
-          matchedByRemote: matches.has(token),
-          launch: { scope, target: { kind: 'launcher', token } },
-          iconId: iconWindowId ?? token,
-          fallbackIconId: iconWindowId ? token : undefined,
-          returnControl: appSessionReturn(backend.id),
-        };
+        closeApp: backend.commands.closeApps[entry.application.id],
+        returnControl,
       });
-    }),
-  ];
-  if (snapshot.mode !== 'remote' || snapshot.backends.length < 2) return items;
-  // Window and display titles need an origin when shared across hosts.
-  const origins = new Map<string, Set<string>>();
-  for (const entry of items) {
-    const hosts = origins.get(entry.title) ?? new Set<string>();
-    hosts.add(entry.backendId);
-    origins.set(entry.title, hosts);
-  }
-  for (const entry of items) {
-    if (entry.launch || origins.get(entry.title)!.size < 2) continue;
-    const backend = snapshot.backends.find((b) => b.id === entry.backendId)!;
-    entry.subtitle += ' · ' + remoteLabel(backend, snapshot.backends);
-  }
-  return items;
+    }
+    const scope = backend.commands.launchScope ?? null;
+    const results = (scope && discovered.get(scope)) || [];
+    const matched = new Set(results.map((candidate) => candidate.token));
+    const candidates = new Map<string, AppCandidate>();
+    for (const candidate of [...backend.commands.launchers, ...results]) {
+      if (!candidates.has(candidate.token))
+        candidates.set(candidate.token, candidate);
+    }
+    for (const { token, label } of candidates.values()) {
+      const iconWindowId = backend.commands.launcherWindows?.[token];
+      items.push({
+        id: `${scope ?? backend.id}:${token}`,
+        backendId: backend.id,
+        title: label,
+        subtitle: '启动远端应用',
+        mapped: false,
+        matchedByRemote: matched.has(token),
+        launch: { scope, target: { kind: 'launcher', token } },
+        iconId: iconWindowId ?? token,
+        fallbackIconId: iconWindowId ? token : undefined,
+        returnControl,
+      });
+    }
+    return group;
+  });
 }
 
 export function pathLaunchItems(

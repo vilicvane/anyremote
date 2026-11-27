@@ -114,6 +114,10 @@ function query() {
   return screen.getByRole('combobox', { name: '搜索窗口或应用' });
 }
 
+function groupMenu(name = 'Windows Remote') {
+  return screen.getByRole('button', { name: name + '的远端菜单' });
+}
+
 async function setupAppSearch() {
   const harness = await setup();
   const search = vi
@@ -225,7 +229,12 @@ describe('remote application launch', () => {
     const options = screen.getAllByRole('option');
     expect(options).toHaveLength(3);
     expect(options[0]).toHaveAccessibleName(/会议记录.*聚焦窗口/);
-    expect(options[1]).toHaveAccessibleName(/启动远端应用 · 工作站/);
+    expect(
+      within(screen.getByRole('listbox', { name: '工作站' })).getAllByRole(
+        'option',
+      ),
+    ).toEqual(options.slice(0, 2));
+    expect(options[1]).toHaveAccessibleName(/启动远端应用/);
     await user.click(options[2]!);
     expect(launch).toHaveBeenCalledExactlyOnceWith('scope-2', {
       kind: 'launcher',
@@ -385,6 +394,87 @@ class VisibleRowObserver {
 }
 
 describe('Windows Remote launcher', () => {
+  it('keeps empty remote menus reachable and navigates only matching results across groups', async () => {
+    const { replace, user, directory } = await setupAppSearch();
+    const state = directory(['办公室', '家里', '笔记本']);
+    state.backends[0]!.commands.launchers = [
+      { token: 'start-one', label: '编辑器' },
+    ];
+    state.backends[1]!.commands.launchers = [
+      { token: 'start-two', label: '画图' },
+    ];
+    state.backends[2]!.status = 'connecting';
+    replace(state);
+    expect(
+      screen
+        .getAllByRole('region')
+        .map((group) => group.getAttribute('aria-labelledby'))
+        .filter(Boolean),
+    ).toHaveLength(3);
+    const empty = screen.getByRole('region', { name: '笔记本' });
+    expect(within(empty).queryByRole('listbox')).toBeNull();
+    expect(within(empty).getByText('正在连接')).toBeVisible();
+    await user.keyboard('{ArrowDown}{ArrowDown}');
+    const secondGroup = screen.getByRole('listbox', { name: '家里' });
+    const item = within(secondGroup).getByRole('option', { selected: true });
+    expect(item).toHaveAccessibleName(/画图/);
+    expect(query()).toHaveAttribute('aria-activedescendant', item.id);
+    await user.click(groupMenu('笔记本'));
+    expect(screen.getByRole('dialog', { name: '笔记本' })).toBeVisible();
+    await user.keyboard('{Escape}');
+    expect(groupMenu('笔记本')).toHaveFocus();
+    expect(item).toHaveAttribute('aria-selected', 'true');
+    await user.type(query(), '画图');
+    expect(groupMenu('家里')).toBeVisible();
+    expect(screen.queryByRole('region', { name: '办公室' })).toBeNull();
+    expect(screen.queryByRole('region', { name: '笔记本' })).toBeNull();
+    await user.clear(query());
+    expect(groupMenu('笔记本')).toBeVisible();
+  });
+
+  it('keeps a pending desktop in the background after returning to the group or choosing another monitor', async () => {
+    const { replace, user, gateway, dismiss } = await setup();
+    let present!: () => void;
+    const focus = vi.fn(async () => {});
+    const select = vi
+      .spyOn(gateway as ClientGateway, 'selectDisplay')
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            present = () => resolve({ focus });
+          }),
+      );
+    const display = {
+      id: 'first',
+      backendId: 'remote-1',
+      name: 'Studio',
+      width: 1920,
+      height: 1080,
+      primary: true,
+      mapped: false,
+    };
+    replace({
+      ...remoteDirectory,
+      displays: [
+        display,
+        { ...display, id: 'second', name: 'Portrait', primary: false },
+      ],
+    });
+    await user.click(groupMenu());
+    await user.keyboard('{Enter}{ArrowDown}');
+    expect(select).toHaveBeenCalledExactlyOnceWith('first', true);
+    expect(
+      screen.getByRole('button', { name: /打开桌面.*Portrait/ }),
+    ).toHaveFocus();
+    await act(async () => present());
+    expect(focus).not.toHaveBeenCalled();
+    await user.keyboard('{Enter}{Escape}');
+    expect(select).toHaveBeenLastCalledWith('second', true);
+    await act(async () => present());
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+    expect(groupMenu()).toHaveFocus();
+  });
   it('enters a regular window before opening a form and rejects a late navigation after Win+R', async () => {
     const { replace, gateway, user, activate } = await setup();
     replace({ ...remoteDirectory, windows: [], backends: [] });
@@ -546,7 +636,9 @@ describe('Windows Remote launcher', () => {
       mappings: [],
       backends: [one!, { ...one!, id: 'session-only', name: '临时远端' }],
     });
-    expect(screen.getByText('所有远端均未连接')).toBeInTheDocument();
+    expect(groupMenu('工作站')).toBeVisible();
+    expect(groupMenu('临时远端')).toBeVisible();
+    expect(screen.queryByRole('option')).toBeNull();
     await user.keyboard('{Enter}');
     expect(screen.queryByRole('button', { name: '编辑 临时远端' })).toBeNull();
     await user.click(screen.getByRole('button', { name: '连接 临时远端' }));
@@ -598,11 +690,15 @@ describe('Windows Remote launcher', () => {
     };
     replace(base);
     expect(
-      screen.getByRole('option', { name: /记事本，启动远端应用 · 工作站/ }),
+      within(screen.getByRole('listbox', { name: '工作站' })).getByRole(
+        'option',
+        { name: /记事本，启动远端应用/ },
+      ),
     ).toBeInTheDocument();
-    const b = screen.getByRole('option', {
-      name: /记事本，启动远端应用 · 书房/,
-    });
+    const b = within(screen.getByRole('listbox', { name: '书房' })).getByRole(
+      'option',
+      { name: /记事本，启动远端应用/ },
+    );
     await user.click(b);
     expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
       'r2-launch-11-21-Code.Stable_2',
@@ -759,7 +855,7 @@ describe('Windows Remote launcher', () => {
     fireEvent.contextMenu(screen.getByRole('option', { name: /会议记录/ }));
     await user.click(screen.getByRole('button', { name: '请求关闭远端应用' }));
     expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('close-1-3-2');
-    fireEvent.contextMenu(screen.getByRole('option', { name: /远端桌面/ }));
+    await user.click(groupMenu());
     await user.click(
       screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
     );
@@ -845,12 +941,14 @@ describe('Windows Remote launcher', () => {
       }),
     });
     const button = { name: '将会话控制权交还远端电脑' };
+    await user.click(groupMenu());
     await user.click(screen.getByRole('button', button));
     expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
       'return-empty',
     );
     replace({ ...empty, revision: 2 });
     expect(screen.queryByRole('button', button)).toBeNull();
+    await user.keyboard('{Escape}');
     replace({
       ...remoteDirectory,
       revision: 3,
@@ -960,23 +1058,30 @@ describe('Windows Remote launcher', () => {
       mapped: false,
     };
     replace({ ...remoteDirectory, displays: [display] });
-    await user.type(query(), '桌面');
-    expect(screen.getAllByRole('option')).toHaveLength(1);
+    await user.type(query(), '会议');
+    expect(screen.queryByRole('option', { name: /Studio/ })).toBeNull();
+    await user.click(groupMenu());
+    expect(screen.getByRole('button', { name: '打开桌面' })).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(select).toHaveBeenCalledWith(display.id, true);
-    expect(
-      screen.getByRole('button', { name: '正在打开桌面…' }),
-    ).toBeDisabled();
+    expect(screen.getByRole('button', { name: '打开桌面' })).toHaveAttribute(
+      'aria-busy',
+      'true',
+    );
     expect(dismiss).not.toHaveBeenCalled();
     expect(focus).not.toHaveBeenCalled();
-    expect(query()).toHaveValue('桌面');
+    expect(query()).toHaveValue('会议');
     await act(async () => present());
     expect(focus).toHaveBeenCalledOnce();
     replace({ ...remoteDirectory, displays: [{ ...display, mapped: true }] });
-    await user.keyboard('{Control>}k{/Control}{Enter}');
+    await user.click(screen.getByRole('button', { name: '桌面操作' }));
+    await user.click(screen.getByRole('button', { name: '关闭映射' }));
     expect(select).toHaveBeenLastCalledWith(display.id, false);
     expect(dismiss).not.toHaveBeenCalled();
-    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('dialog', { name: '窗口操作' })).toBeNull();
+    expect(
+      screen.getByRole('dialog', { name: 'Windows Remote' }),
+    ).toBeVisible();
   });
 
   it('uses the full list width without thumbnails and restores it after window actions', async () => {
@@ -1026,9 +1131,11 @@ describe('Windows Remote launcher', () => {
       windows: [],
       mappings: [],
     });
-    expect(
-      within(screen.getByRole('listbox')).getByRole('status'),
-    ).toHaveTextContent('与远端的连接已断开。');
+    expect(groupMenu()).toBeVisible();
+    expect(screen.getByText('离线')).toHaveAttribute(
+      'title',
+      '与远端的连接已断开。',
+    );
     expect(screen.getByRole('button', { name: /重新连接/ })).toBeEnabled();
     expect(query()).toHaveFocus();
     await user.keyboard('{Enter}');
@@ -1080,7 +1187,7 @@ describe('Carbon launcher', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     await user.clear(query());
     await user.type(query(), 'unavailable-window');
-    expect(preview().querySelector('img')).toBeNull();
+    expect(screen.queryByRole('region', { name: '窗口预览' })).toBeNull();
     await user.keyboard('{Enter}{Control>}k{/Control}');
     expect(execute).not.toHaveBeenCalled();
   });
@@ -1105,9 +1212,7 @@ describe('Carbon launcher', () => {
   it('restores query, selection and scroll after operations before clearing and dismissing', async () => {
     const { user, dismiss } = await setup(['music-main']);
     await user.type(query(), '媒体播放器');
-    const scroller = screen.getByRole('listbox', {
-      name: '窗口',
-    }).parentElement!;
+    const scroller = screen.getByRole('listbox').closest('.launcher-main')!;
     scroller.scrollTop = 70;
     await user.keyboard('{Control>}k{/Control}');
     const panel = screen.getByRole('dialog', { name: '窗口操作' });
@@ -1256,7 +1361,7 @@ describe('Carbon launcher', () => {
     });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveFocus();
-    expect(preview().querySelector('img')).toBeNull();
+    expect(screen.queryByRole('region', { name: '窗口预览' })).toBeNull();
     await user.keyboard('{Enter}{Control>}k{/Control}');
     expect(execute).not.toHaveBeenCalled();
   });

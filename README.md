@@ -4,6 +4,8 @@
 
 `main` 是正式开发分支。Windows 桌面客户端可连接已授权的 Host，搜索远端窗口并在本机打开交互映射。底层 Rust crates 采用 MIT 许可证，尚未发布到 crates.io。
 
+产品需求和设计决定统一记录在[项目需求记录](.agents/project-memory/records.md)。较大的需求在对应条目下维护分期和验收进度。
+
 | 包 | 能力 |
 | --- | --- |
 | [anyremote-windows-graphics](crates/anyremote-windows-graphics/) | 共享 D3D11 设备、自有图像、GPU 颜色转换与透明度处理 |
