@@ -287,6 +287,10 @@ ID4 的另一轮把指针请求推进到屏幕坐标 −18。旧版拒绝了这�
 
 在 ID4 的 Windows Terminal 里，按住同一个测试窗口，送出移动让它离开位置 6，再回到与位置 6 完全相同的矩形。窗口实际经过三个位置版本 6、7、8。下一次移动引用位置 6 时的画面，旧版 `eaada6f` 在发送前拒绝；`e13d2d9` 接受，随后松手并成功点击标签 A。另一次在折返后发出原窗口的状态变化通知，`e13d2d9` 拒绝了同样的旧画面。三轮结束时 Windows 均报告左键已抬起、鼠标捕获已释放。[三轮正式包与原始事件对照](../artifacts/drag-surface-20261128/translation-return-01/native-comparison.json)
 
+UI2 与 VIEW2 使用同一版本的正式客户端和 Host。8 轮长拖每轮按住左键约 2.6 秒，经过 165 个指针位置，中途折返回起点，最终向右 137、向下 65 个像素。各轮均在松手后立即发送左击、右击和一格滚轮。源窗口实收全部操作，两端窗口的最终位置一致；客户端在松手后 0.3、0.8、1.5 和 2.5 秒的四次位置采样均已到位。长拖期间两次本地外框位置更新之间的最大间隔为 61–79 毫秒。另 3 轮短拖和 3 轮普通速度的拖动也通过。[逐轮回执](../artifacts/mapped-interaction-20261128/final13-checks.json) · [松手后位置采样示例](../artifacts/mapped-interaction-20261128/final13-pace-4-after-up.csv)
+
+另做一次长拖后，在同一客户端桌面打开独立的 WinForms 窗口。该窗口实收左、右键的按下和抬起各一次，滚轮增量为 120；操作前后映射线程均无鼠标捕获或系统移动循环。真实 Terminal 在两次标签换序前后，五个阶段均由选中标签收到预期的英文、退格和回车，后续连续点击 A、B、A 均切换到对应标签。[本机鼠标回执](../artifacts/mapped-interaction-20261128/final13-local-local.json) · [Terminal 收键](../artifacts/mapped-interaction-20261128/final13-terminal.json) · [标签切换](../artifacts/mapped-interaction-20261128/final13-terminal-clicks.json)
+
 UI2 和 VIEW2 随后使用同一提交的正式客户端和 Host 连做 3 轮短拖、3 轮普通拖动和 8 轮长拖。每次长拖有 165 个采样点，从起点到 (+137, +65)，折返起点，再拖到 (+137, +65)。8 轮的源窗口和本地窗口都到达终点；松手后在约 0.3、0.8、1.5、2.5 秒测量本地窗口，每次都仍在终点。长拖期间，本地窗口相邻位置变化之间最长的采样间隔为 61–79 毫秒。14 轮中紧随拖动的左右键和滚轮均由源应用记录。[双机结果](../artifacts/mapped-interaction-20261128/final13-checks.json) · [第八轮松手后的位置](../artifacts/mapped-interaction-20261128/final13-pace-8-after-up.csv)
 
 ### 单窗口里的浮动标签
