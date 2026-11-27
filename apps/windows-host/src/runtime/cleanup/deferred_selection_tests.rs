@@ -27,10 +27,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        // The selected and parked windows must both belong to a coherent
-        // Default desktop catalog. Other native tests can keep it changing
-        // for several seconds at startup. Bound both observations together,
-        // before starting any request or its production cleanup deadline.
+        Self::with_catalog_observation(true)
+    }
+
+    fn with_catalog_observation(observe_catalog: bool) -> Self {
+        // Full selection admission needs a coherent Default desktop catalog.
+        // Bound its two setup observations together, before any request starts.
+        // The expiry-only case retains the same native resources without this
+        // unrelated readiness prerequisite or any fabricated observation seal.
         let setup_deadline = Instant::now() + Duration::from_secs(15);
         let apartment = native::Apartment::new().unwrap();
         let windows = [Window::new(), Window::new()];
@@ -50,7 +54,9 @@ impl Fixture {
         for target in &targets {
             host.catalog.authorize(target.clone(), false).unwrap();
         }
-        settle(&mut host, &mut events, setup_deadline);
+        if observe_catalog {
+            settle(&mut host, &mut events, setup_deadline);
+        }
         for (index, target) in targets.iter().enumerate() {
             host.attach_window(
                 connection,
@@ -74,7 +80,9 @@ impl Fixture {
             _windows: windows,
             _apartment: apartment,
         };
-        settle(&mut fixture.host, &mut fixture.events, setup_deadline);
+        if observe_catalog {
+            settle(&mut fixture.host, &mut fixture.events, setup_deadline);
+        }
         assert!(fixture.host.ordinary_desktop_ready());
         fixture.drain();
         fixture
@@ -382,9 +390,37 @@ fn expired_selection_fails_once_without_later_switch_or_restoring_input_lease() 
     if isolated("expired_selection_fails_once_without_later_switch_or_restoring_input_lease") {
         return;
     }
-    let mut fixture = Fixture::new();
+    // Timeout retires an already pending request before directory admission.
+    // Keep real root grants, attachments and the native input controller, but
+    // do not require the unrelated whole Default desktop to become quiescent.
+    // Other selection tests still exercise actual catalog sealing and admission.
+    let mut fixture = Fixture::with_catalog_observation(false);
+    assert_eq!(fixture.host.observed, 0);
+    assert!(fixture.host.announced.is_empty());
+    assert_eq!(fixture.host.catalog.members.len(), 2);
+    for target in &fixture.targets {
+        target.validate().unwrap();
+        assert_eq!(
+            fixture.host.catalog.members[&target.id().value()]
+                .target
+                .id(),
+            target.id()
+        );
+    }
     fixture.releasing(crate::text::pending_cleanup());
     fixture.select(506, 2).unwrap();
+    assert!(fixture.host.view_selection_deadline().is_some());
+    assert_eq!(
+        fixture.host.state.snapshot().lease,
+        LeaseState::Releasing { attachment: 1 }
+    );
+    let before = fixture
+        .host
+        .active
+        .as_ref()
+        .unwrap()
+        .input_snapshot()
+        .unwrap();
     assert!(errors(&fixture.drain(), 506).is_empty());
     fixture.host.expire_view_selection_for_test();
     for _ in 0..3 {
@@ -394,6 +430,16 @@ fn expired_selection_fails_once_without_later_switch_or_restoring_input_lease() 
     assert_eq!(errors(&expired, 506), [ErrorCode::CleanupPending]);
     assert!(selections(&expired).is_empty());
     assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    assert_eq!(
+        fixture
+            .host
+            .active
+            .as_ref()
+            .unwrap()
+            .input_snapshot()
+            .unwrap(),
+        before
+    );
     assert_eq!(
         fixture.host.state.snapshot().lease,
         LeaseState::Releasing { attachment: 1 }
