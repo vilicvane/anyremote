@@ -1437,11 +1437,9 @@ impl Client {
                 target,
                 attachment,
                 generation,
-                should_focus,
+                focus,
             } => {
-                let result = if !should_focus() {
-                    Ok(())
-                } else if self.core.remote_allowed()
+                let ready = self.core.remote_allowed()
                     && session_id.is_none_or(|s| self.core.session == Some(s))
                     && self.core.connection_id == Some(connection_id)
                     && self.core.attachment.as_ref().is_some_and(|a| {
@@ -1457,13 +1455,25 @@ impl Client {
                             && self
                                 .view
                                 .picture
-                                .ready_display(self.current_desktop_picture())))
-                {
-                    self.view.viewer.show_mapping();
-                    Ok(())
-                } else {
-                    Err("窗口或画面已变化，请重新选择。".into())
+                                .ready_display(self.current_desktop_picture())));
+                let anchor = match &focus {
+                    crate::embedded::FocusAction::Display(display) => Some(display.anchor),
+                    crate::embedded::FocusAction::Window(_) => None,
                 };
+                let result = focus
+                    .activate(ready, self.view.viewer.hwnd().0 as isize)
+                    .and_then(|activate| {
+                        if activate {
+                            if let Some(anchor) = anchor {
+                                self.view
+                                    .viewer
+                                    .enter_desktop_fullscreen(anchor)
+                                    .map_err(|e| format!("无法全屏显示远程桌面：{e}"))?;
+                            }
+                            self.view.viewer.show_mapping();
+                        }
+                        Ok(())
+                    });
                 if let Some(observer) = &self.observer {
                     observer(EmbeddedEvent::Reply { id, result });
                 }

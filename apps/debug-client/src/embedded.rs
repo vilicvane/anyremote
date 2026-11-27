@@ -226,6 +226,47 @@ pub struct EmbeddedClient {
     worker: Option<thread::JoinHandle<Result<()>>>,
 }
 
+/// Local Shell handoff for an explicitly selected remote display. The callback
+/// runs on the viewer's GUI thread with a borrowed HWND, after frame validation.
+pub struct DisplayFocus {
+    /// Borrowed launcher HWND on the local monitor selected for fullscreen.
+    pub anchor: isize,
+    pub is_current: Box<dyn Fn() -> bool + Send>,
+    pub enter: EnterDisplay,
+}
+
+/// Returns false when the user leaves during the handoff. The predicate can be
+/// checked again before asking the local shell to change desktops.
+pub type EnterDisplay = Box<dyn FnOnce(isize, &dyn Fn() -> bool) -> Result<bool, String> + Send>;
+
+pub(crate) enum FocusAction {
+    Window(Box<dyn FnOnce() -> bool + Send>),
+    Display(DisplayFocus),
+}
+
+impl FocusAction {
+    pub(crate) fn activate(self, ready: bool, hwnd: isize) -> Result<bool, String> {
+        match self {
+            Self::Window(check) => focus_current(check(), ready),
+            Self::Display(display) => {
+                if focus_current((display.is_current)(), ready)? {
+                    (display.enter)(hwnd, display.is_current.as_ref())
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+}
+
+fn focus_current(current: bool, ready: bool) -> Result<bool, String> {
+    if current && !ready {
+        Err("窗口或画面已变化，请重新选择。".into())
+    } else {
+        Ok(current)
+    }
+}
+
 impl EmbeddedClient {
     /// Bring a presented APP window forward if the initiating interaction is still current.
     /// The predicate runs on the viewer's GUI thread immediately before activation.
@@ -245,7 +286,7 @@ impl EmbeddedClient {
             SelectionTarget::Window(window_id),
             attachment,
             generation,
-            should_focus,
+            FocusAction::Window(Box::new(should_focus)),
         )
     }
 
@@ -259,7 +300,7 @@ impl EmbeddedClient {
         display_id: u64,
         attachment: u64,
         generation: u64,
-        should_focus: impl FnOnce() -> bool + Send + 'static,
+        focus: DisplayFocus,
     ) -> Result<()> {
         self.focus_target(
             id,
@@ -267,7 +308,7 @@ impl EmbeddedClient {
             SelectionTarget::Desktop(display_id),
             attachment,
             generation,
-            should_focus,
+            FocusAction::Display(focus),
         )
     }
 
@@ -278,7 +319,7 @@ impl EmbeddedClient {
         target: SelectionTarget,
         attachment: u64,
         generation: u64,
-        should_focus: impl FnOnce() -> bool + Send + 'static,
+        focus: FocusAction,
     ) -> Result<()> {
         let (session_id, connection_id) = session;
         ensure!(
@@ -302,7 +343,7 @@ impl EmbeddedClient {
                 target,
                 attachment,
                 generation,
-                should_focus: Box::new(should_focus),
+                focus,
             })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();
@@ -597,6 +638,25 @@ impl Drop for EmbeddedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_handoff_requires_the_selected_picture_and_a_current_click() {
+        let focus = |current: bool, expect_enter: bool| {
+            FocusAction::Display(DisplayFocus {
+                anchor: 40,
+                is_current: Box::new(move || current),
+                enter: Box::new(move |hwnd, still_current| {
+                    assert!(expect_enter && still_current());
+                    assert_eq!(hwnd, 70);
+                    Ok(true)
+                }),
+            })
+        };
+        assert_eq!(focus(false, false).activate(true, 70), Ok(false));
+        assert_eq!(focus(false, false).activate(false, 70), Ok(false));
+        assert!(focus(true, false).activate(false, 70).is_err());
+        assert_eq!(focus(true, true).activate(true, 70), Ok(true));
+    }
     use crate::test_support::{header, window};
     use crate::viewport_state::ViewportState;
     use anyremote_session::ViewTarget;

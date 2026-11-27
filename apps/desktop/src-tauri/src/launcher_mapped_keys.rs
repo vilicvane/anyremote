@@ -1,6 +1,5 @@
-//! Keep the launcher's Win+R, including its Win prefix, on the client. Ordinary
-//! chords are delivered to the video surface as soon as their other key or
-//! mouse button identifies them. Every HWND on this thread shares one focus.
+//! Keep launcher and desktop-switch shortcuts local. Forward a deferred prefix
+//! to the video surface as soon as an ordinary key or mouse action identifies it.
 use std::cell::Cell;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -11,13 +10,19 @@ use windows::Win32::{
     },
 };
 
+#[path = "launcher_desktop_switch.rs"]
+mod desktop_switch;
+pub(super) fn observe_desktop_switch(root: HWND, time: u32, sides: [bool; 4]) {
+    desktop_switch::observe(root, time, sides);
+}
+
 const SUBCLASS: usize = 0x4157;
 thread_local! {
     static KEYS: Cell<(HWND, Prefix)> = Cell::new((HWND::default(), Prefix::default()));
 }
 
 #[derive(Clone, Copy)]
-struct Message(u32, WPARAM, LPARAM);
+struct Message(u32, WPARAM, LPARAM, u32);
 
 #[derive(Clone, Copy)]
 struct Held {
@@ -27,16 +32,12 @@ struct Held {
 }
 
 impl Held {
-    fn key(self) -> usize {
-        self.first.1.0
-    }
-
     fn replay(self, hwnd: HWND) {
-        let Message(message, key, flags) = self.first;
+        let Message(message, key, flags, _) = self.first;
         // SAFETY: only called inside the video surface's subclass, with the
         // original message kind, key and lParam from this same focused HWND.
         unsafe { DefSubclassProc(hwnd, message, key, flags) };
-        if let Some(Message(message, key, flags)) = self.repeat {
+        if let Some(Message(message, key, flags, _)) = self.repeat {
             let mut remaining = self.repeats;
             while remaining > 0 {
                 let n = remaining.min(u64::from(u16::MAX));
@@ -51,30 +52,50 @@ impl Held {
 
 #[derive(Clone, Copy, Default)]
 struct Prefix {
-    held: [Option<Held>; 2],
+    held: [Option<Held>; 4],
     consumed: u8,
     delivered: u8,
+    reserved: u8,
+    arrows: u8,
 }
 
-fn win_bit(key: usize) -> u8 {
-    if key == usize::from(VK_LWIN.0) {
-        1
-    } else if key == usize::from(VK_RWIN.0) {
-        2
-    } else {
-        0
+impl Message {
+    fn modifier(self) -> u8 {
+        match self.1.0 {
+            0x5b => 1,
+            0x5c => 2, // VK_LWIN, VK_RWIN
+            0xa2 => 4,
+            0xa3 => 8, // VK_LCONTROL, VK_RCONTROL
+            0x11 if self.2.0 & (1 << 24) != 0 => 8,
+            0x11 => 4, // WM_KEY* normally supplies generic VK_CONTROL
+            _ => 0,
+        }
+    }
+
+    fn arrow(self) -> u8 {
+        match self.1.0 {
+            0x25 => 1,
+            0x27 => 2,
+            _ => 0,
+        }
     }
 }
 
 impl Prefix {
-    fn cancel(&mut self) {
-        for held in std::mem::take(&mut self.held).into_iter().flatten() {
-            self.consumed |= win_bit(held.key());
+    fn cancel_launcher_prefix(&mut self) {
+        for slot in &mut self.held {
+            if let Some(held) = *slot
+                && held.first.modifier() & 3 != 0
+            {
+                self.consumed |= held.first.modifier();
+                self.reserved &= !held.first.modifier();
+                *slot = None;
+            }
         }
     }
 
     fn defer(&mut self, message: Message) {
-        let bit = win_bit(message.1.0);
+        let bit = message.modifier();
         if self.consumed & bit != 0 {
             return;
         }
@@ -82,35 +103,166 @@ impl Prefix {
             .held
             .iter_mut()
             .flatten()
-            .find(|k| k.key() == message.1.0)
+            .find(|k| k.first.modifier() == bit)
         {
             key.repeat = Some(message);
             key.repeats = key.repeats.saturating_add(u64::from(message.2.0 as u16));
-        } else if let Some(slot) = self.held.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(Held {
-                first: message,
-                repeat: None,
-                repeats: 0,
-            });
+        } else {
+            // A local chord can release an earlier side while keeping a later
+            // one. Compact before appending to retain physical DOWN order.
+            let mut present = self.held.into_iter().flatten();
+            self.held = std::array::from_fn(|_| present.next());
+            if let Some(slot) = self.held.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(Held {
+                    first: message,
+                    repeat: None,
+                    repeats: 0,
+                });
+            }
         }
     }
 
-    fn flush(&mut self) -> [Option<Held>; 2] {
-        let pending = std::mem::take(&mut self.held);
-        for held in pending.iter().flatten() {
-            self.delivered |= win_bit(held.key());
+    fn flush(&mut self, keep: u8) -> [Option<Held>; 4] {
+        let mut pending = [None; 4];
+        for (out, slot) in pending.iter_mut().zip(&mut self.held) {
+            if let Some(held) = *slot
+                && held.first.modifier() & keep == 0
+            {
+                self.delivered |= held.first.modifier();
+                self.reserved &= !held.first.modifier();
+                *out = slot.take();
+            }
         }
         pending
     }
+
+    fn reserve(&mut self, mut claimed: impl FnMut(u8, u32) -> bool) {
+        for held in self.held.iter().flatten() {
+            let bit = held.first.modifier();
+            if claimed(bit, held.first.3) {
+                self.reserved |= bit;
+            }
+        }
+    }
+
+    // None suppresses this window message only. Physical events always remain
+    // available to Explorer, which may take both arrow events for itself.
+    fn route(
+        &mut self,
+        input: Message,
+        mode: KeyMode,
+        now: Modifiers,
+        mask: bool,
+        claimed: impl FnMut(u8, u32) -> bool,
+    ) -> Option<[Option<Held>; 4]> {
+        let down = matches!(input.0, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let up = matches!(input.0, WM_KEYUP | WM_SYSKEYUP);
+        let bit = if up || down {
+            input.modifier() & if mode.desktop { 15 } else { 3 }
+        } else {
+            0
+        };
+        let arrow = if mode.desktop && (up || down) {
+            input.arrow()
+        } else {
+            0
+        };
+        let repeat = input.2.0 & (1 << 30) != 0;
+        if mask {
+            self.cancel_launcher_prefix();
+            return None;
+        }
+        if self.consumed & bit != 0 {
+            if up {
+                self.consumed &= !bit;
+            }
+            return None;
+        }
+        let pending = self
+            .held
+            .iter()
+            .flatten()
+            .fold(0, |m, k| m | k.first.modifier());
+        if mode.desktop && (up || down) {
+            if arrow != 0 && down && now.win && now.control && !now.alt_shift {
+                self.reserve(|_, _| true);
+                return None;
+            }
+            if arrow != 0 && (up || repeat) && self.arrows & arrow == 0 {
+                return None;
+            }
+            if bit != 0 && (up || repeat) && (pending | self.delivered) & bit == 0 {
+                return None; // A different focus owned the original DOWN.
+            }
+            if up && bit != 0 {
+                if !mode.hook && pending & 3 != 0 && pending & 12 != 0 {
+                    // Shell may consume the arrow even if hook startup failed.
+                    self.reserve(|_, _| true);
+                } else {
+                    self.reserve(claimed);
+                }
+                if self.reserved & bit != 0 {
+                    let slot = self
+                        .held
+                        .iter_mut()
+                        .find(|h| h.is_some_and(|k| k.first.modifier() == bit));
+                    if let Some(slot) = slot {
+                        *slot = None;
+                    }
+                    self.reserved &= !bit;
+                    return None;
+                }
+            }
+        }
+        if down
+            && bit != 0
+            && self.delivered & bit == 0
+            && !now.alt_shift
+            && (mode.desktop || mode.hook && !now.control)
+        {
+            self.defer(input);
+            return None;
+        }
+        // A modifier release does not turn the unused remainder of a local
+        // chord into a remote modifier tap. A subsequent real command can use it.
+        let saved = self.flush(if up && bit != 0 { self.reserved } else { 0 });
+        if down {
+            self.delivered |= bit;
+            self.arrows |= arrow;
+        }
+        if up {
+            self.delivered &= !bit;
+            self.arrows &= !arrow;
+        }
+        Some(saved)
+    }
 }
 
-pub(super) fn install(root: HWND) -> windows::core::Result<()> {
+#[derive(Clone, Copy)]
+struct KeyMode {
+    desktop: bool,
+    hook: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    win: bool,
+    control: bool,
+    alt_shift: bool,
+}
+
+pub(super) fn install(root: HWND, desktop: bool) -> windows::core::Result<()> {
     // SAFETY: Presenting runs on the owning GUI thread. Each mapped root has
     // one video child.
     let surface = unsafe { GetWindow(root, GW_CHILD) }?;
     // SAFETY: the same thread owns the video child. Rebinding the same
     // subclass ID is idempotent and carries no borrowed callback data.
-    unsafe { SetWindowSubclass(surface, Some(surface_proc), SUBCLASS, 0) }.ok()
+    unsafe { SetWindowSubclass(surface, Some(surface_proc), SUBCLASS, usize::from(desktop)) }
+        .ok()?;
+    if desktop_switch::bind(root, surface, desktop) && KEYS.get().0 == surface {
+        KEYS.set((HWND::default(), Prefix::default()));
+    }
+    Ok(())
 }
 
 unsafe extern "system" fn surface_proc(
@@ -119,10 +271,13 @@ unsafe extern "system" fn surface_proc(
     key: WPARAM,
     flags: LPARAM,
     id: usize,
-    _: usize,
+    desktop: usize,
 ) -> LRESULT {
     let (owner, mut prefix) = KEYS.get();
     if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
+        if desktop != 0 {
+            desktop_switch::reset(hwnd, msg == WM_NCDESTROY);
+        }
         if hwnd == owner {
             KEYS.set((HWND::default(), Prefix::default()));
         }
@@ -150,40 +305,43 @@ unsafe extern "system" fn surface_proc(
             if owner != hwnd {
                 prefix = Prefix::default();
             }
-            let bit = win_bit(key.0);
             // SAFETY: this is the extra info of the current input message.
             let mask = key_event
                 && key.0 == 0xff
                 && unsafe { GetMessageExtraInfo() }.0 as usize == super::hotkey::MASK_TAG;
-            if mask {
-                prefix.cancel();
-            } else if down
-                && bit != 0
-                && prefix.delivered & bit == 0
-                && super::hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire)
-                && ![VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(|modifier| {
-                    // SAFETY: GetKeyState observes modifiers at message time.
-                    unsafe { GetKeyState(i32::from(modifier.0)) < 0 }
-                })
-            {
-                prefix.defer(Message(msg, key, flags));
-            } else if key_event && bit != 0 && prefix.consumed & bit != 0 {
-                prefix.consumed &= !bit;
-            } else {
-                let pending = prefix.flush();
-                if key_event && !down {
-                    prefix.delivered &= !bit;
-                } else if down {
-                    prefix.delivered |= bit;
-                }
-                KEYS.set((hwnd, prefix));
+            let mode = KeyMode {
+                desktop: desktop != 0,
+                hook: super::hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire),
+            };
+            // SAFETY: GetKeyState and GetMessageTime refer to the current GUI message.
+            let (now, time) = unsafe {
+                let held = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
+                    GetKeyState(i32::from(vk.0)) < 0
+                };
+                (
+                    Modifiers {
+                        win: held(VK_LWIN) || held(VK_RWIN),
+                        control: held(VK_CONTROL),
+                        alt_shift: held(VK_MENU) || held(VK_SHIFT),
+                    },
+                    GetMessageTime() as u32,
+                )
+            };
+            let routed = prefix.route(
+                Message(msg, key, flags, time),
+                mode,
+                now,
+                mask,
+                |bit, from| desktop_switch::claimed(hwnd, bit, from, time),
+            );
+            KEYS.set((hwnd, prefix));
+            if let Some(pending) = routed {
                 for held in pending.into_iter().flatten() {
                     held.replay(hwnd);
                 }
                 // SAFETY: continue the original input after any saved modifier.
                 return unsafe { DefSubclassProc(hwnd, msg, key, flags) };
             }
-            KEYS.set((hwnd, prefix));
             return LRESULT(0);
         }
     }
@@ -192,40 +350,5 @@ unsafe extern "system" fn surface_proc(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn win(key: usize, flags: isize) -> Message {
-        Message(WM_KEYDOWN, WPARAM(key), LPARAM(flags))
-    }
-
-    #[test]
-    fn tagged_mask_cancels_only_unsent_sides_and_their_repeats() {
-        let mut prefix = Prefix::default();
-        prefix.defer(win(0x5c, 0x15c0001));
-        prefix.flush();
-        prefix.defer(win(0x5b, 0x15b0001));
-        prefix.defer(win(0x5b, 0x415b0002));
-        prefix.cancel();
-        prefix.defer(win(0x5b, 0x415b0001));
-        assert!(prefix.flush().into_iter().all(|key| key.is_none()));
-        assert_eq!(prefix.consumed, 1);
-        assert_eq!(prefix.delivered, 2);
-    }
-
-    #[test]
-    fn ordinary_input_flushes_original_sides_in_order_with_repeat_flags() {
-        let mut prefix = Prefix::default();
-        prefix.defer(win(0x5c, 0x15c0001));
-        prefix.defer(win(0x5b, 0x15b0001));
-        prefix.defer(win(0x5b, 0x415b0002));
-        prefix.defer(win(0x5b, 0x415b0003));
-        let [right, left] = prefix.flush().map(Option::unwrap);
-        assert_eq!((right.key(), right.first.2.0), (0x5c, 0x15c0001));
-        assert_eq!((left.key(), left.first.2.0), (0x5b, 0x15b0001));
-        assert_eq!(left.repeat.unwrap().2.0, 0x415b0003);
-        assert_eq!(left.repeats, 5);
-        assert_eq!(prefix.delivered, 3);
-        assert_eq!(prefix.consumed, 0);
-    }
-}
+#[path = "launcher_mapped_key_tests.rs"]
+mod tests;

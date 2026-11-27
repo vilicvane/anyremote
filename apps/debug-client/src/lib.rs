@@ -51,7 +51,8 @@ pub use core::DesktopAction;
 mod embedded;
 #[cfg(windows)]
 pub use embedded::{
-    EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent, WindowPresentation,
+    DisplayFocus, EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent,
+    WindowPresentation,
 };
 
 #[cfg(any(windows, test))]

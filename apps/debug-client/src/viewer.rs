@@ -23,6 +23,8 @@ use windows::{
 
 #[path = "viewer_frame.rs"]
 mod frame;
+#[path = "viewer_fullscreen.rs"]
+mod fullscreen;
 #[path = "viewer_mode.rs"]
 mod mode;
 #[path = "viewer_popup.rs"]
@@ -594,6 +596,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_SIZE if current().mapped_only.get() => {
             mode::observe(hwnd);
+            if wparam.0 != SIZE_MINIMIZED as usize && current().desktop.get().is_fullscreen() {
+                let _ = fullscreen::refit(hwnd, false);
+            }
             layout_picture(hwnd);
             if wparam.0 != SIZE_MINIMIZED as usize && current().modal_depth.get() == 0 {
                 viewport_changed(hwnd);
@@ -611,6 +616,10 @@ unsafe extern "system" fn window_proc(
                 minimum.ptMinTrackSize.y =
                     ((440 * u64::from(dpi) / 96) as i32).min(work.bottom - work.top);
             }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE if current().desktop.get().is_fullscreen() => {
+            let _ = fullscreen::refit(hwnd, false);
             return LRESULT(0);
         }
         WM_DPICHANGED => {
@@ -930,6 +939,7 @@ impl Viewer {
     }
 
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
+        self.leave_desktop_for_app()?;
         self.sync_source_frame(window)?;
         // SAFETY: top-level HWND belongs to this viewer thread and is PMv2.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
@@ -946,13 +956,20 @@ impl Viewer {
     }
 
     pub fn configure_desktop(&self, display: &DisplayInfo) -> Result<()> {
+        let _scope = self.state.enter();
         self.source_frame.set(None);
+        if self.state.desktop.get().is_fullscreen() {
+            self.clear_surface();
+            return fullscreen::refit(self.hwnd, false);
+        }
         self.update_frame(Some(frame::STANDARD))?;
         // SAFETY: this PMv2 top-level HWND belongs to the viewer thread.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let [left, top, right, bottom] = display.bounds;
         let size = [right.abs_diff(left), bottom.abs_diff(top)];
-        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None)
+        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None)?;
+        self.state.desktop.set(fullscreen::DesktopMode::Windowed);
+        Ok(())
     }
 
     fn configure_extent(
@@ -1127,6 +1144,9 @@ impl Viewer {
     ) -> Result<(Self, bool)> {
         let saved = saved.and_then(mode::restore_position);
         let viewer = Self::create(false, true, saved)?;
+        if app.is_none() {
+            viewer.state.desktop.set(fullscreen::DesktopMode::Windowed);
+        }
         if let Some(position) = saved {
             // SAFETY: use the DPI of the newly created HWND on its actual monitor.
             let dpi = unsafe { GetDpiForWindow(viewer.hwnd) }.max(1);

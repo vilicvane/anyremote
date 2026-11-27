@@ -41,6 +41,7 @@ fn owned_popup_keeps_root_geometry_and_routes_input_on_a_private_desktop() {
         restore_after_monitor_removal();
         native_window_mode_changes();
         deferred_maximize_and_passive_restore();
+        fullscreen::check_on_private_desktop();
         retire_during_native_gesture();
         cancel_native_resize_after_dpi_change();
         exercise();

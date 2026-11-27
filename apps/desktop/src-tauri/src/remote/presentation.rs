@@ -293,7 +293,9 @@ impl RemoteSession {
     pub(crate) async fn focus_presented(
         &self,
         presented: &PresentedView,
-        guard: impl FnOnce() -> bool + Send + 'static,
+        task_view: std::sync::Arc<crate::task_view::TaskView>,
+        origin: isize,
+        guard: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), String> {
         let (session, target) = self.presented_target(presented).ok_or("画面已变化。")?;
         self.mapping_step(session, Some(presented.grant), |client, id| match target {
@@ -305,14 +307,34 @@ impl RemoteSession {
                 presented.generation,
                 guard,
             ),
-            Target::Display(display) => client.focus_presented_display(
-                id,
-                session,
-                display,
-                presented.attachment,
-                presented.generation,
-                guard,
-            ),
+            Target::Display(display) => {
+                let remote = self.observer.config.backend_id.clone();
+                let name = self.observer.config.name.clone();
+                client.focus_presented_display(
+                    id,
+                    session,
+                    display,
+                    presented.attachment,
+                    presented.generation,
+                    anyremote_debug_client::DisplayFocus {
+                        anchor: origin,
+                        is_current: Box::new(guard),
+                        enter: Box::new(move |hwnd, current| {
+                            use crate::task_view::Enter;
+                            let window = windows::Win32::Foundation::HWND(hwnd as _);
+                            match task_view.enter(&remote, &name, window, current) {
+                                Ok(Enter::Switched) => Ok(true),
+                                Ok(Enter::Cancelled) => Ok(false),
+                                Err(error) if error.can_fallback() => {
+                                    diagnostic!("Using fullscreen on the current desktop: {error}");
+                                    Ok(current())
+                                }
+                                Err(error) => Err(format!("无法切换到远端的专用桌面：{error}")),
+                            }
+                        }),
+                    },
+                )
+            }
         })
         .await
     }

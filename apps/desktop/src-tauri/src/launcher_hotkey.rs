@@ -24,13 +24,14 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_R, VK_RWIN, VK_SHIFT,
+            SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_R,
+            VK_RCONTROL, VK_RIGHT, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, MWMO_INPUTAVAILABLE,
-            MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-            QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP,
-            WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, DispatchMessageW, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT, MSG,
+            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+            PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -319,6 +320,22 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
             return unsafe { CallNextHookEx(None, code, word, data) };
         }
         let mask_released = release_pending_mask();
+        if matches!(word.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && (event.vkCode == u32::from(VK_LEFT.0) || event.vkCode == u32::from(VK_RIGHT.0))
+            && !is_down(VK_MENU)
+            && !is_down(VK_SHIFT)
+            && is_down(VK_CONTROL)
+            && (is_down(VK_LWIN) || is_down(VK_RWIN))
+        {
+            let sides = [VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL].map(is_down);
+            // SAFETY: reads the foreground root. This observation never
+            // consumes or synthesizes any part of the native Shell chord.
+            super::mapped_keys::observe_desktop_switch(
+                unsafe { GetForegroundWindow() },
+                event.time,
+                sides,
+            );
+        }
         if event.vkCode == u32::from(VK_R.0) {
             let down = matches!(word.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             // Only R changes during this callback. Other keys' asynchronous
