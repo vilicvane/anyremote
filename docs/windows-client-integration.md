@@ -176,6 +176,20 @@ A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射�
 
 同版客户端仅增加诊断输出后再次复现。Host 已接受按下和两次移动，拒绝接下来的移动时，回复仍有一个按键未释放，清理为 Pending。稍后真实松键到达客户端，此时旧输入代次已经结束，这次松键未再发往 Host。测试分别检查文件是否到达目标和是否释放按键。清理完成本身不足以证明投放成功。[脱敏的输入请求及回执顺序](../artifacts/mapped-pointer-20261127/paired-ole-input-8bdf82f.txt) · [诊断版复现](../artifacts/mapped-pointer-20261127/explorer-pair-0b43f9d2641942558a54202dfb1a1490.json)
 
+工作站配对的 A9457 还出现过一次 Terminal 拖放未结束。旧 Host `8bdf82f` 的映射数已归零，读回的租约仍为 `Releasing { attachment: 5 }`。打开原有文本窗时，Host 明确报告原生鼠标捕获在授权窗口之外。在源登录中观察到左键仍按下，Windows 的 DataExchangeHost 持有捕获。指针停在同一像素时，其下方的 Terminal 顶层窗口已经发生过变化。经操作者明确选择，在原落点只发一次松键；系统接受后，原线程与前台的捕获均清零，原左键抬起，随后两次 Status 均为 Available。此次观察没有数据目标的投放回执。这个现场恢复步骤需要操作者决定落点，不作为断线时的自动恢复行为。[旧租约](../artifacts/mapped-pointer-20261127/workstation-afeb-lease.json) · [原窗被拒时的错误](../artifacts/mapped-pointer-20261127/workstation-afeb-oldhost/workstation-smoke.json) · [松键前后的源端状态](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/authorized-release.json) · [松键后的租约](../artifacts/mapped-pointer-20261127/workstation-lease-after-release.json)
+
+工作站沿用原配对在空闲时切换至 Host `4569a7a`，六个原有源进程保留。在 192 DPI 的 Terminal 映射中，操作者把第一个标签拖向第二个标签右侧，报告中途看不到位置反馈。事后原窗口和同进程另一扇前台窗口各有一个可见标签。两端左键均已抬起，源端鼠标捕获已清零。最后一个被拒的移动到达时，原映射已失去控制权。现有记录无法确定两扇窗口的标签在哪一步发生变化。[升级回执](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/active.json) · [源窗口和标签读回](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/new-stall-strip-01.json) · [最后的移动](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/new-stall-01.json)
+
+**同窗标签换序的回归步骤。** 在一扇测试 Terminal 中建立 A、B 两个可辨认的标签。按住 A，移动到 B 的中点，停留，再移至 B 宽度的 72%，再次停留，最后松开。分别记录两次仍按住时的源桌面标签栏和客户端已呈现的标签栏，核对被拖标签的位置、旁边标签是否让位。松手后读取原窗口中的标签顺序、两端外框、源端按键和捕获，再点击另一标签。另测快速拖放，以及终点刚越过 B 右边缘的路径。按住时的反馈和最终换序各自判定。
+
+在 96 DPI 的 UI2／VIEW2 上，客户端视频与源客户区一比一。慢拖至 B 的 72% 后，A、B 在同一个根窗内换序。按住期间源桌面显示随指针移动的标签，映射中只看到旁边的标签让位。对同一源 HWND 同时开两路原始 Windows Graphics Capture，分别关闭和开启 `IncludeSecondaryWindows`，两路各收到 32 帧；指针位于第二标签中心时，两路均缺少浮动标签。原线程及前台线程均由不可见的系统窗口持有捕获，取样时标签栏上方未发现相交的可见顶层窗口。[两端过程画面](../artifacts/mapped-pointer-20261127/tab-visual-client-inner-57316d368507/phases.png) · [两路原始捕获与原生状态](../artifacts/held-text-motion-20261128/tab-strip-wgc-01/inner-02/rows.jsonl)
+
+快拖至第二标签右缘外 3 像素时，另一次失败出现在指针到达第二标签中点后。客户端已松手，24 秒后源端仍保持左键和系统捕获。原测试 HWND 仍有效，Host 在更新同组窗口的输入范围时报告原生捕获超出范围，随后结束了映射。测试人员等原测试窗回到指针下方后完成释放，原窗口仍可重新映射。此例和工作站事后已无捕获的现场分别记录。[客户端按键与窗口](../artifacts/mapped-pointer-20261127/tab-visual-client-past-bf5e264299c6/client/state.csv) · [同期源端状态](../artifacts/mapped-pointer-20261127/tab-visual-client-past-bf5e264299c6/source/state.csv) · [Host 原始错误](../artifacts/held-text-motion-20261128/tab-strip-wgc-01/bf5-host.log)
+
+另一轮原生同窗换序，针对同一根窗口分别开启和关闭 WGC 的光标捕获。两路各取得 33 和 34 帧。按住时，桌面上的浮动标签在两路窗口画面中都缺失。这个开关不能补回它。单窗口映射仍有旁边标签的让位和松手后的次序，原因排查可以直接比对同一时刻的三张图。[桌面及两路窗口画面对照](../artifacts/held-text-motion-20261128/tab-strip-wgc-01/cursor-05/compare.png)
+
+同一组辅助窗口消失时，Host 会重新检查原窗口是否仍持有这一笔左键拖动。后续移动和松手照常核对目的地。若 Windows 仍在清理旧输入，映射继续显示实际画面，待清理结束才允许接管下一笔输入。另一个窗口接收投放、拖出标签创建新窗和应用间传递数据各有自己的结果，不能用一次同窗换序推断。
+
 #### 窗口状态
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。

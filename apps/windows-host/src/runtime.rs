@@ -1079,6 +1079,10 @@ impl Runtime {
     /// All non-retiring cleanup (focus loss, resize and explicit release) uses
     /// the same lease transition and publishes its actual post-cleanup state.
     fn release_view(&mut self) -> CleanupResult {
+        self.release_view_after(None)
+    }
+
+    fn release_view_after(&mut self, native_error: Option<anyhow::Error>) -> CleanupResult {
         self.cancel_held_moves(None, None, "input ownership is being released");
         if let Some(a) = &self.active {
             self.cancel_microphone_attachment(a.identity.connection_id, a.identity.id);
@@ -1098,7 +1102,7 @@ impl Runtime {
         let previous_input = active.input_snapshot();
         let text = self.text.revoke(active.identity.id);
         let text_complete = matches!(text, CleanupResult::Complete);
-        let cleanup = active.release(&mut self.state, text);
+        let cleanup = active.record_release(&mut self.state, text, native_error);
         if matches!(cleanup, CleanupResult::Pending { .. })
             && self.state.snapshot().lease
                 == (LeaseState::Releasing {
@@ -1373,6 +1377,16 @@ impl Runtime {
                 if self.text.generation(request.attachment).is_some() {
                     self.release_view();
                     anyhow::bail!("remote text cleanup remains pending before keyboard reset");
+                }
+                // A Releasing controller may have retained former family members
+                // for native cleanup. Install the current grant before a new epoch.
+                if self.state.snapshot().lease == LeaseState::Available
+                    && let Some(active) = self.active.as_mut()
+                    && let ViewResources::Window(view) = &mut active.view
+                {
+                    let members = self.catalog.family(view.target.id().value())?;
+                    let targets = members.into_iter().map(|m| m.target).collect::<Vec<_>>();
+                    view.input.set_targets(&targets)?;
                 }
                 self.state.claim_control(connection, request.attachment)?;
             } else {
@@ -1722,6 +1736,17 @@ impl Runtime {
     }
 
     fn refresh_family(&mut self) -> Result<()> {
+        self.refresh_family_with(InputController::set_targets_preserving_root_drag)
+    }
+
+    fn refresh_family_with(
+        &mut self,
+        set_targets: impl FnOnce(
+            &mut InputController,
+            &[TrackedWindow],
+        )
+            -> std::result::Result<(), anyremote_windows_control::ControlError>,
+    ) -> Result<()> {
         let Some(active) = &self.active else {
             return Ok(());
         };
@@ -1750,22 +1775,44 @@ impl Runtime {
         }
         let active = self.active.as_mut().expect("retained attachment");
         let before = active.input_snapshot();
-        active
-            .view
-            .window_mut()?
-            .input
-            .set_targets(&members.iter().map(|m| m.target.clone()).collect::<Vec<_>>())?;
+        // Native cleanup may still need an old popup. The stream always uses
+        // the newly authorized family. No new input can claim a Releasing lease.
+        let mut pending = None;
+        if !matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+            let targets = members.iter().map(|m| m.target.clone()).collect::<Vec<_>>();
+            if let Err(error) = set_targets(&mut active.view.window_mut()?.input, &targets) {
+                if error.cleanup.is_some()
+                    && matches!(
+                        error.cause,
+                        anyremote_windows_control::ControlFailure::Native(
+                            anyremote_windows_control::Error::CleanupPending
+                        )
+                    )
+                {
+                    pending = Some(anyhow::Error::new(error));
+                } else {
+                    return Err(error.into());
+                }
+            }
+        }
         let scope_cleaned =
             before != active.input_snapshot() && !active.view.keyboard_state().synchronized;
-        active.view.window_mut()?.stream.observe(&members)?;
-        let window = active.view.window_mut()?;
+        if pending.is_some() {
+            self.release_view_after(pending);
+        } else if scope_cleaned {
+            self.release_view();
+        }
+        let window = self
+            .active
+            .as_mut()
+            .expect("retained attachment")
+            .view
+            .window_mut()?;
+        window.stream.observe(&members)?;
         // This family was already validated and committed by observe. A second
         // native read here can turn a later WinEvent into unrelated input cleanup.
         window.previous = previous;
         window.family_foreground = foreground;
-        if scope_cleaned {
-            self.release_view();
-        }
         Ok(())
     }
 

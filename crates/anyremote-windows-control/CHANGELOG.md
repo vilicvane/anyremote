@@ -2,6 +2,9 @@
 
 ## 0.1.0
 
+- Add `InputController::set_targets_preserving_root_drag` for applications that
+  refresh a window family during a held drag on its primary window.
+
 - Add `InputController::try_move_held_pointer` to distinguish a submitted
   movement from a held gesture awaiting a fresh window observation.
 - Add `try_move_held_pointer_within_client` for clients that constrain ordinary

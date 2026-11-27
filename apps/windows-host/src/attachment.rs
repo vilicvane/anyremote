@@ -346,8 +346,22 @@ impl ActiveAttachment {
     }
 
     pub fn release(&mut self, state: &mut SessionState, text: CleanupResult) -> CleanupResult {
+        self.record_release(state, text, None)
+    }
+
+    /// A scope reduction may already have attempted the native release. Record
+    /// that result once and let the normal cleanup scheduler resume ownership.
+    pub(crate) fn record_release(
+        &mut self,
+        state: &mut SessionState,
+        text: CleanupResult,
+        native_error: Option<anyhow::Error>,
+    ) -> CleanupResult {
         self.view.trace("input_release_begin");
-        let cleanup = release_lease(state, self.identity.id, text, || self.view.release_all());
+        let cleanup = release_lease(state, self.identity.id, text, || match native_error {
+            Some(error) => Err(error),
+            None => self.view.release_all(),
+        });
         self.view.trace("input_release_end");
         cleanup
     }

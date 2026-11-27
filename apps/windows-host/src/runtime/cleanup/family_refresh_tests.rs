@@ -2,6 +2,74 @@
 //! the real controller has no pressed keys/buttons and all HWNDs remain hidden.
 use super::*;
 
+#[test]
+fn pending_scope_cleanup_keeps_current_and_parked_video_and_blocks_input() {
+    if isolated(
+        "family_refresh::pending_scope_cleanup_keeps_current_and_parked_video_and_blocks_input",
+    ) {
+        return;
+    }
+    use anyremote_windows_control::{CleanupError, ControlError, ControlFailure, Error};
+
+    let mut fixture = Fixture::new();
+    fixture.held(CleanupResult::Complete);
+    fixture
+        .host
+        .refresh_family_with(|_, targets| {
+            assert_eq!(targets.len(), 1);
+            Err(ControlError {
+                cause: ControlFailure::Native(Error::CleanupPending),
+                cleanup: Some(Box::new(CleanupError {
+                    keyboard: None,
+                    pointer: Some(Error::OutsideTarget),
+                })),
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        fixture.host.state.snapshot().lease,
+        LeaseState::Releasing { attachment: 1 }
+    );
+    assert!(
+        fixture
+            .host
+            .state
+            .claim_control(fixture.connection, 1)
+            .is_err()
+    );
+    // A new observation can publish current surfaces while the old controller
+    // retains its native cleanup state. Only the scheduler may retry cleanup.
+    fixture
+        .host
+        .refresh_family_with(|_, _| panic!("retried native cleanup during observation"))
+        .unwrap();
+    fixture.host.refresh_parallel_families().unwrap();
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    assert!(fixture.host.parallel.parked.contains_key(&2));
+    assert_eq!(fixture.host.state.snapshot().attachments.len(), 2);
+    assert!(fixture.drain().iter().all(|event| !matches!(
+        event,
+        ServerEvent::AttachmentRetired { .. } | ServerEvent::Fault { .. }
+    )));
+    // The real hidden fixture has no physical button held.
+    assert_eq!(fixture.host.poll_cleanup(true), CleanupResult::Complete);
+    assert_eq!(fixture.host.state.snapshot().lease, LeaseState::Available);
+    fixture.host.refresh_family().unwrap();
+    let evidence = fixture
+        .host
+        .refresh_family_with(|_, _| {
+            Err(ControlError {
+                cause: ControlFailure::Native(Error::StaleTarget),
+                cleanup: None,
+            })
+        })
+        .unwrap_err();
+    assert!(matches!(
+        evidence.downcast_ref::<ControlError>().unwrap().cause,
+        ControlFailure::Native(Error::StaleTarget)
+    ));
+}
+
 fn owned_popup(fixture: &mut Fixture, index: usize) -> Window {
     let root = &fixture.targets[index];
     // SAFETY: this thread owns the hidden popup and its hidden owner. Neither

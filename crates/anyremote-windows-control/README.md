@@ -177,6 +177,13 @@ the controller. Cancellation follows explicit capture identities and retains the
 original DOWN targets. Closed members do not prevent release, and a reused HWND
 cannot acquire their former authorization. `set_targets` does not infer APP policy.
 
+When tracking transient app windows, use `set_targets_preserving_root_drag(&members)`
+to keep a single accepted left press on the primary window when an unrelated
+member disappears. The controller checks the current cursor, foreground, and
+capture, including the system drag receiver if present. A scope update performs
+no movement or drop. The next MOVE or UP must satisfy its own routing checks.
+If the original press cannot be retained, the usual removal and cleanup rules apply.
+
 Feed ordered keyboard batches from `anyremote_input::Keyboard`. Return the
 request sequence plus `keyboard_state()` to the sender even after an error;
 never acknowledge attempted transitions as accepted. A successful newer reset

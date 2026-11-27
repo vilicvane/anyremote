@@ -89,6 +89,26 @@ impl Drag {
         self.receiver.is_some()
     }
 
+    /// A removed family member must own neither the accepted press nor its
+    /// current route. A pending witness only retains the existing press. MOVE
+    /// and UP must still obtain their own Ready observation before a write.
+    pub(super) fn remains_on_root(
+        &mut self,
+        epoch: u64,
+        current: &WindowSnapshot,
+    ) -> Result<(), Error> {
+        self.scope(epoch, current)?;
+        self.destination(current, self.last_position)?;
+        let captures = [
+            gui_info(current.thread_id)?.hwndCapture,
+            gui_info(0)?.hwndCapture,
+        ];
+        let route = capture_route(captures, |capture| Ok(belongs(current.hwnd, capture)))?;
+        retain_root_press(route, self.handed_off(), |receiver| {
+            self.route(epoch, current, receiver, self.last_position)
+        })
+    }
+
     // Called only after SendInput accepted the exact normalized pixel. This is
     // submitted position ownership, not a claim that the APP processed a MOVE.
     pub(super) fn moved(&mut self, window: WindowId, point: POINT) {
@@ -237,6 +257,18 @@ fn ended_route(
             Err(Error::CleanupPending)
         }
         witness::Observation::Invalid => Err(Error::OutsideTarget),
+    }
+}
+
+fn retain_root_press(
+    capture: CaptureRoute,
+    handed_off: bool,
+    verify: impl FnOnce(HWND) -> Result<Route, Error>,
+) -> Result<(), Error> {
+    match capture {
+        CaptureRoute::System(receiver) => verify(receiver).map(|_| ()),
+        CaptureRoute::Scoped | CaptureRoute::None if handed_off => Err(Error::OutsideTarget),
+        CaptureRoute::Scoped | CaptureRoute::None => Ok(()),
     }
 }
 

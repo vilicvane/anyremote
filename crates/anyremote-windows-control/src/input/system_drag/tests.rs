@@ -5,6 +5,37 @@ fn hwnd(value: usize) -> HWND {
 }
 
 #[test]
+fn family_removal_preserves_only_the_current_root_route() {
+    for capture in [CaptureRoute::None, CaptureRoute::Scoped] {
+        assert!(retain_root_press(capture, false, |_| panic!("no system receiver")).is_ok());
+        assert!(matches!(
+            retain_root_press(capture, true, |_| panic!("lost receiver")),
+            Err(Error::OutsideTarget)
+        ));
+    }
+    let receiver = hwnd(3);
+    for bound in [false, true] {
+        for observed in [Route::Ready, Route::AwaitingEvidence] {
+            let mut reads = 0;
+            retain_root_press(CaptureRoute::System(receiver), bound, |actual| {
+                assert_eq!(actual, receiver);
+                reads += 1;
+                Ok(observed)
+            })
+            .unwrap();
+            assert_eq!(reads, 1);
+            assert_eq!(observed.require_up().is_ok(), observed == Route::Ready);
+        }
+        assert!(matches!(
+            retain_root_press(CaptureRoute::System(receiver), bound, |_| Err(
+                Error::OutsideTarget
+            )),
+            Err(Error::OutsideTarget)
+        ));
+    }
+}
+
+#[test]
 fn ordinary_capture_and_ended_capture_preserve_owned_release_routes() {
     let root = hwnd(1);
     let child = hwnd(2);

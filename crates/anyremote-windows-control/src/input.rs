@@ -318,6 +318,29 @@ impl InputController {
     /// scope remains installed. Cleanup failures retain accepted ownership for retry.
     /// A closed member may be removed; new members must have valid identities.
     pub fn set_targets(&mut self, targets: &[TrackedWindow]) -> Result<(), ControlError> {
+        self.update_targets(targets, false)
+    }
+
+    /// Updates the authorized family during an application interaction. A disappearing
+    /// secondary window can leave a left drag intact when the original press, current
+    /// physical cursor and native route still belong to the retained primary window.
+    /// No other buttons or keys can be held. A system drag receiver must pass the
+    /// same provenance checks as held movement. This method sends no new movement
+    /// or drop. All later input is validated against the replacement scope.
+    ///
+    /// Other removals use the cleanup and error semantics of [`Self::set_targets`].
+    pub fn set_targets_preserving_root_drag(
+        &mut self,
+        targets: &[TrackedWindow],
+    ) -> Result<(), ControlError> {
+        self.update_targets(targets, true)
+    }
+
+    fn update_targets(
+        &mut self,
+        targets: &[TrackedWindow],
+        preserve_root_drag: bool,
+    ) -> Result<(), ControlError> {
         let validated = (|| {
             if targets.is_empty() || targets.len() > 64 {
                 return Err(Error::InvalidTarget("input scope requires 1..=64 windows"));
@@ -359,7 +382,10 @@ impl InputController {
             .borrow()
             .iter()
             .any(|old| !targets.iter().any(|target| target.id() == old.id()));
-        if removed && let Err(cleanup) = self.release_all() {
+        if removed
+            && !(preserve_root_drag && self.held_on_primary())
+            && let Err(cleanup) = self.release_all()
+        {
             return Err(ControlError {
                 cause: ControlFailure::Native(Error::CleanupPending),
                 cleanup: Some(Box::new(cleanup)),
@@ -367,6 +393,36 @@ impl InputController {
         }
         *self.scope.borrow_mut() = targets.to_vec();
         Ok(())
+    }
+
+    fn held_on_primary(&self) -> bool {
+        let keys = self.keyboard.state();
+        let [(Button::Left, PointerTarget::Window(origin))] = self.pointer_targets.as_slice()
+        else {
+            return false;
+        };
+        if !self.only_left_owned()
+            || !keys.synchronized
+            || !keys.pressed.is_empty()
+            || origin.id() != self.target().id()
+        {
+            return false;
+        }
+        let Ok(current) = origin.snapshot() else {
+            return false;
+        };
+        if self
+            .keyboard
+            .backend()
+            .eligible_target(&current, &[])
+            .is_err()
+        {
+            return false;
+        }
+        self.system_drag
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok())
     }
 
     /// Actual accepted keyboard ownership, including incomplete cleanup.
