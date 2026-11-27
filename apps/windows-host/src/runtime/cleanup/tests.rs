@@ -27,6 +27,9 @@ pub(crate) mod native_test_desktop;
 #[path = "parallel_view_tests.rs"]
 mod parallel_view_tests;
 
+#[path = "attach_observation_tests.rs"]
+mod attach_observation_tests;
+
 #[path = "closed_stderr.rs"]
 mod closed_stderr;
 
@@ -290,6 +293,7 @@ fn broker_runtime_with_supervisor(
         tracker: WindowTracker::new().unwrap(),
         catalog: Catalog::default(),
         observed: 0,
+        observation_generation: 0,
         observed_desktop_revision: None,
         announced: HashMap::new(),
         clients: HashMap::from([(
@@ -324,6 +328,7 @@ fn broker_runtime_with_supervisor(
         microphone: crate::microphone::Microphone::new().unwrap(),
         clipboard_exchange: super::super::exchange::Exchanges::new(false),
         observation_recovery: None,
+        pending_attaches: Default::default(),
         catalog_fault: None,
         text: TextHost::new(None),
         applications: Applications::new(None, 0, WAKE, Default::default()).unwrap(),

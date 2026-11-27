@@ -2,7 +2,12 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod attach_preparation;
+pub(super) mod attach_wait;
 mod selection;
+use attach_preparation::PreparedAttach;
+#[cfg(test)]
+pub(super) use attach_preparation::{AttachRead, conflict_once_for_test};
 
 #[cfg(test)]
 mod desktop_catalog_tests;
@@ -24,6 +29,22 @@ pub(super) struct Passive {
 }
 
 impl Passive {
+    #[cfg(test)]
+    pub(in crate::runtime) fn new_for_test(
+        identity: anyremote_session::Attachment,
+        target: TrackedWindow,
+        stream: WindowStream,
+    ) -> Result<Self> {
+        Ok(Self {
+            previous: target.snapshot()?,
+            identity,
+            target,
+            family_foreground: false,
+            stream,
+            epoch_floor: 0,
+        })
+    }
+
     fn park(active: ActiveAttachment) -> Self {
         let ViewResources::Window(window) = active.view else {
             unreachable!("desktop views cannot coexist with parked APP views")
@@ -192,12 +213,28 @@ impl Runtime {
         Ok(())
     }
 
+    /// Direct fixture setup retains the original synchronous result. Network
+    /// requests use attach_wait and share the same preparation/commit methods.
+    #[cfg(test)]
     pub(super) fn attach_window(
         &mut self,
         connection: u64,
         request: RequestId,
         window_id: u64,
     ) -> Result<()> {
+        self.check_window_attach(window_id)?;
+        let target = self.capture_attach(window_id)?;
+        match self.prepare_window_attach(&target)? {
+            AttachRead::Ready(prepared) => {
+                self.commit_window_attach(connection, request, *prepared)
+            }
+            AttachRead::ObservationChanged => {
+                Err(anyremote_windows_control::Error::StateChanged.into())
+            }
+        }
+    }
+
+    fn window_attach_available(&self, window_id: u64) -> Result<()> {
         ensure!(
             self.view_count() < media_routes::MAX_VIEWS,
             "at most four simultaneous APP views are supported"
@@ -225,25 +262,44 @@ impl Runtime {
                     .is_none_or(|broker| broker.borrow().switch_ready()),
             "previous helper binding has not retired"
         );
+        Ok(())
+    }
+
+    /// Existing cleanup is separate from retryable attachment reads. Any error
+    /// here is terminal for the request, even if it contains StateChanged.
+    pub(in crate::runtime) fn check_window_attach(&mut self, window_id: u64) -> Result<()> {
+        self.window_attach_available(window_id)?;
         CleanupPending::check(self.advance_parked_placements(true))?;
         if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
             CleanupPending::check(self.poll_cleanup(true))?;
         }
         ensure!(!self.viewport.busy(), "viewport change is pending");
-        let target = self
-            .catalog
-            .members
-            .get(&window_id)
-            .context("unknown or retired window ID")?
-            .target
-            .clone();
-        let snapshot = target.snapshot()?;
-        let window = self.info(&target, &snapshot)?;
+        Ok(())
+    }
+
+    /// Consumes freshly prepared reads once. No error from this method is a
+    /// retryable read result: controller creation can claim native state.
+    pub(in crate::runtime) fn commit_window_attach(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        prepared: PreparedAttach,
+    ) -> Result<()> {
+        let PreparedAttach {
+            target,
+            snapshot,
+            window,
+            members,
+        } = prepared;
+        let window_id = target.id().value();
+        self.window_attach_available(window_id)?;
+        ensure!(!self.viewport.busy(), "viewport change is pending");
         ensure!(
-            window.role == WindowRole::Independent,
-            "attach the independent ancestor of this surface"
+            !matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }),
+            "previous view cleanup is pending"
         );
-        let members = self.catalog.family(window_id)?;
+        // Commit boundary. Controller/targets, worker and session attachment
+        // ownership below must never be replayed after an observation error.
         let input = if self.view_count() == 0 {
             let mut input = InputController::new(target.clone())?;
             input.set_targets(

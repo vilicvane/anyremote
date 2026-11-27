@@ -113,13 +113,12 @@ impl Runtime {
         self.assets.cancel(None, None);
         self.clear_asset_changes();
         self.clear_attention();
-        self.retire_parallel(
-            None,
-            RetirementReason::Failure(Self::failure(
-                ErrorCode::SessionUnavailable,
-                "Windows session authority was revoked",
-            )),
+        let revoked = Self::failure(
+            ErrorCode::SessionUnavailable,
+            "Windows session authority was revoked",
         );
+        self.cancel_all_window_attaches(revoked.clone());
+        self.retire_parallel(None, RetirementReason::Failure(revoked.clone()));
         // Retire before dispatching another network request. A queued reset or
         // activation can never restore this generation's local authority.
         self.activation = None;
@@ -129,10 +128,7 @@ impl Runtime {
         if let Some(broker) = &self.input_broker {
             broker.borrow_mut().shutdown();
         }
-        self.retire_unsolicited(RetirementReason::Failure(Self::failure(
-            ErrorCode::SessionUnavailable,
-            "Windows session authority was revoked",
-        )));
+        self.retire_unsolicited(RetirementReason::Failure(revoked));
         if let Some(owner) = self.text.owner().cloned() {
             self.text.revoke(owner.id);
         }

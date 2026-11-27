@@ -190,12 +190,14 @@ struct Runtime {
     tracker: WindowTracker,
     catalog: Catalog,
     observed: u64,
+    observation_generation: u64,
     observed_desktop_revision: Option<u64>,
     announced: HashMap<u64, WindowInfo>,
     clients: HashMap<u64, Client>,
     state: SessionState,
     active: Option<ActiveAttachment>,
     parallel: parallel_views::Views,
+    pending_attaches: parallel_views::attach_wait::AttachWait,
     media_routes: media_routes::Routes,
     worker: Rc<RefCell<MediaProcess>>,
     worker_error: Option<Failure>,
@@ -344,6 +346,7 @@ pub(crate) fn run(
             tracker,
             catalog,
             observed: 0,
+            observation_generation: 0,
             observed_desktop_revision: None,
             announced: HashMap::new(),
             clients: HashMap::new(),
@@ -375,6 +378,7 @@ pub(crate) fn run(
                 }
             },
             observation_recovery: None,
+            pending_attaches: Default::default(),
             catalog_fault: None,
             text: TextHost::new(settings.text_service),
             applications,
@@ -499,6 +503,7 @@ pub(crate) fn run(
             runtime.advance_parked_placements(viewport_display_changed);
             runtime.poll_cleanup(viewport_display_changed);
             runtime.confirm_session_cleanup()?;
+            runtime.advance_window_attaches();
             runtime.advance_view_selection();
             runtime.complete_activation();
             runtime.complete_hit_test();
@@ -581,6 +586,7 @@ impl Runtime {
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.view_selection_deadline())
+            .chain(self.window_attach_deadline())
             .chain(self.audio_start_deadline())
             .chain(self.cleanup_recovery.as_ref().and_then(|r| r.next()))
             .chain(self.media_routes.deadline())
@@ -831,6 +837,12 @@ impl Runtime {
             return Ok(());
         }
         if self.desktop_control(connection, request)? {
+            if matches!(request.command, Command::AttachDesktop { .. }) {
+                self.cancel_window_attaches(
+                    connection,
+                    Self::failure(ErrorCode::Busy, "a desktop view was requested"),
+                );
+            }
             return Ok(());
         }
         if let Command::Activate { attachment }
@@ -851,8 +863,7 @@ impl Runtime {
         }
         if matches!(
             request.command,
-            Command::Attach { .. }
-                | Command::SelectView { .. }
+            Command::SelectView { .. }
                 | Command::Activate { .. }
                 | Command::Resize { .. }
                 | Command::WindowHitTest { .. }
@@ -926,7 +937,7 @@ impl Runtime {
                 unreachable!("desktop commands dispatched above")
             }
             Command::Attach { window_id } => {
-                self.attach_window(connection, request.id, window_id)?;
+                self.request_window_attach(connection, request.id, window_id)?;
             }
             Command::SelectView { attachment } => {
                 self.select_view(connection, request.id, attachment)?;
@@ -1218,6 +1229,7 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        self.drop_window_attaches(connection);
         self.cancel_held_moves(Some(connection), None, "connection ended");
         if let Some(observer) = &mut self.attention {
             observer.disconnect(connection);
@@ -1615,6 +1627,8 @@ impl Runtime {
             }
             self.observation_recovery = None;
             self.catalog_fault = None;
+            // The same tracker revision can seal successfully after a failed read.
+            self.observation_generation = self.observation_generation.wrapping_add(1);
             self.refresh_asset_changes();
             self.refresh_attention();
             Ok(())

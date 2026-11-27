@@ -105,6 +105,10 @@ ControlRequest 的实际 JSON 示例：
 
 失败判断依据 `Failure.code`、InputOutcome、CleanupResult 与相应身份，诊断 `message` 只用于展示。跨流通知可能先于其请求回复到达；即使旧视图已移除，也要保留其已知清理事务，直到得到匹配终态。
 
+打开已有窗口时，如果 Host 在读目录或窗口几何期间遇到并发变化，会为原来的 `Attach` 请求等待下一次完整的目录观察，最多一秒。客户端继续等待同一请求的 `Attached` 或 `Error`。Host 在创建输入控制器和媒体视图之前重新核实窗口身份、所属应用以及会话和桌面授权。窗口已关闭或被替换、授权结束、等待超时都会终结该请求。新的窗口打开请求按抵达顺序处理，等待中的窗口与已打开的窗口共用四个视图名额。
+
+UI2／VIEW2 的两端均运行 `c6052b6` 时，先拖宽并分离一扇窗，再单击第二扇窗，在桌面稳定时可以打开。若在第一扇窗还原后让一个无关的测试窗口连续创建、关闭约 423 毫秒，分离后约 32 毫秒单击第二扇窗，客户端只发起了一次打开，收到 `window changed during observation`，没有首帧。两扇原窗仍然存在，全程为 96 DPI。[旧版双机对照](../artifacts/desktop-open-existing-20261127/oldpulse01-results.json) · [点击与打开请求](../artifacts/desktop-open-existing-20261127/oldpulse01-handoff-portrait.json)
+
 入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。目录含窗口元数据，位图和进度通过 `ReadWindowAsset` 按需读取。`WindowAttention { window_id }` 是 Shell 针对当前目录窗口给出的单次提醒提示，历史次数和持续时间未知。
 
 开启 `--desktop` 的 Host 会在普通输入桌面就绪后列出同一 Windows 用户、登录和会话中已打开的普通应用窗口，包括已最小化的窗口。自动发现只纳入 Host 能核实身份的窗口，目标进程的完整性级别须低于 High 且不高于 Host。点选窗口即可通过 `Attach` 建立映射。任务栏、桌面背景、隐藏窗口和被 DWM 隐去的窗口不作候选，菜单与所属弹窗跟随其已纳入的窗口。锁定或切换输入桌面会收回这批自动发现的窗口，普通桌面再次就绪后重新观察。
@@ -216,7 +220,7 @@ UI2 和 ID4 换用 `c6052b6` 正式包后，16 项 Terminal 手势全部通过�
 
 同一提交在本地完成了 Rust 工作流的 15 项检查。Windows 默认并发全量测试通过 1109 项，26 项按原配置忽略；最低 Rust 版本、Ubuntu 测试、严格 Clippy、文档和公共 crate 打包均通过。GitHub 工作流保持停用。英文 Opus 源码审查请求因余额不足返回 403，未取得审查意见。工作站原配对断开并归还输入后，A9457 正常停止 `89c0665`、清理会话并启动这次通过双机验证的 Host。六个原进程的创建时间和 PID 全部保留，新服务继续使用原端口和启动预设。[本地检查](../artifacts/terminal-hit-20261127/local-validation-c6052b6.json) · [双机独立复核](../artifacts/terminal-hit-20261127/paired-c6052b6/run18-acceptance-02.json) · [运行版本和端口](../artifacts/terminal-hit-20261127/workstation-c6052b6/active-readback.json) · [审查请求](../artifacts/terminal-hit-20261127/review-held-c6052b6/review-receipt.json)
 
-升级后的工作站通过原配对列出 13 扇窗口，其中包括原有的六扇测试窗。第一次打开 PID 11880 时看到了 1774×1369 的画面、两个输入框和按钮。关闭本地映射后，该窗口仍在目录。接着第一次打开 PID 11124 时，客户端收到 `window changed during observation`，这次没有建立映射。该条错误同时用于几处读取窗口状态的路径，当前日志无法再细分。[工作站首轮结果](../artifacts/terminal-hit-test-20261127/client-formal-release-18/workstation-smoke.json) · [常驻客户端目录](../artifacts/terminal-hit-test-20261127/client-formal-release-18/workstation-directory.json)
+升级后的工作站通过原配对列出 13 扇窗口，其中包括原有的六扇测试窗。第一次打开 PID 11880 时看到了 1774×1369 的画面、两个输入框和按钮。关闭本地映射后，该窗口仍在目录。接着第一次打开 PID 11124 时，客户端收到 `window changed during observation`，这次没有建立映射。该条错误同时用于几处读取窗口状态的路径，当前日志无法再细分。[工作站首轮结果](../artifacts/terminal-hit-test-20261127/client-formal-release-18/workstation-smoke-initial.json) · [常驻客户端目录](../artifacts/terminal-hit-test-20261127/client-formal-release-18/workstation-directory.json)
 
 在普通用户权限的两台 Windows VM 上，Carbon `467ff1d` 映射了 Host `70ad6d5` 授权的同一个 500×300 客户区。鼠标在自绘移动区域分六步拖动，每步 12×4 像素。源窗口和本地映射都移动了 72×24 像素，源窗口在松键时退出系统移动循环一次。随后在标签区域执行相同手势，源窗口收到一次按下、六次移动、一次松键，创建了一个独立标签窗口。此过程中两个原窗口的位置都保持固定。源窗口计数与客户端逐步实测矩形见 `artifacts/desktop-window-drag-20261123/paired-01.json`。第三方 APP 的自绘标题栏和标签逻辑仍需逐项实测。
 
