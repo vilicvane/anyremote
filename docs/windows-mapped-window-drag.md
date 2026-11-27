@@ -269,6 +269,26 @@ ID4 的另一轮把指针请求推进到屏幕坐标 −18。旧版拒绝了这�
 
 在其中一次紧接松手的左击中，UI2 已收到前一笔松手的成功回执 245，新左击在映射 23 上发起只读命中查询 249。查询失败时，新按下尚未发往源应用；客户端随后呈现了更新的画面。Host 将同一组可交互窗口的旧画面标为 `StaleGeometry`，错误携带原查询和映射窗口的标识。客户端可以等新画面实际显示后再查询该点。映射已退役、窗口成员或前台归属改变、点在另一个窗上，均不能凭此恢复输入。已经送出的鼠标按下沿用原有回执。这条记录解释该次漏点，普通拖动途中回弹仍需独立核对。[连续输入日志](../artifacts/mapped-interaction-20261128/trace-immediate.log)
 
+使用同一提交 `8f2c916` 的正式 Host 和客户端，在 UI2/VIEW2 连续五轮拖动 (+137, +65)、松手后立即左击、右击、滚轮。每轮源应用都记录了完整位移、一次进入和退出系统移窗循环、左键与右键各一次按下和抬起、滚轮 +120。该序列覆盖紧邻松手的下一击。[首轮](../artifacts/mapped-interaction-20261128/joint8f-quick-1.json) · [第五轮](../artifacts/mapped-interaction-20261128/joint8f-quick-5.json)
+
+中途回弹另有实测。用 `8f2c916` 正式 Host 搭配基于 `d744a94` 的诊断客户端，应用窗口回到了起点。附件 8 的移动请求 136 已被接受，当时远端仍记录左键按下。随后 Host 主动报告按键清空、输入失去同步并开始归还控制权，此时客户端仍在同一前台窗口收到物理移动。对文本会话 150 的关闭请求 137 返回“上下文已失效”发生在归还完成之后。定位触发点需结合 Host 的归还路径；单凭这些文本请求的先后次序不能判定原因。[源应用结果](../artifacts/mapped-interaction-20261128/state-immediate-1.json) · [输入与控制权时序](../artifacts/mapped-interaction-20261128/state-events.log)
+
+另一轮在普通 96 DPI 测试窗内连续往返拖动。源窗口原本没有边框。在位置从 (347, 204) 移到 (352, 206) 时，旧 Host 先读取了移动前的外框，再读取到了移动后的客户区。紧接着向 Windows 一次查询两个矩形，两者的左上角都是 (352, 206)。错误采样及随后的恢复把布局版本从 1 推进到 3，Host 因此在左键仍按下时拒绝移动请求 66 并归还输入。应用退回原位，客户端停在偏移 (+42, +20) 的位置。[源端逐次采样](../artifacts/mapped-interaction-20261128/tear-baseline-1-host.log) · [双机轨迹](../artifacts/mapped-interaction-20261128/tear-baseline-1-pace.csv)
+
+`2893bb7` 改用 `GetWindowInfo` 一次读取物理屏幕坐标下的窗口和客户区。原有布局、焦点和输入有效性检查继续使用这一观测。在独立的 192 DPI 测试桌面上，一条线程只平移测试窗口，另一条线程读取实际窗口快照。旧实现的 20 轮中有 2 轮把纯位移记成了布局变化，修正版 20 轮均保持了布局版本。相同夹具另行验证了真正的尺寸变化会推进布局版本及镜像窗口的客户区边界。[回归测试](../crates/anyremote-windows-control/tests/native_windows.rs) · [旧版记录](../artifacts/drag-surface-20261128/layout-race-01/baseline-rounds.json) · [修正版记录](../artifacts/drag-surface-20261128/layout-race-01/fixed-rounds.json)
+
+在 `2893bb7` 正式双机配对上，短拖后紧接的左击、右击和滚轮在源窗口都有记录。165 个采样点的往返拖动仍会中断。其中一次停了 1453 毫秒，Host 拒绝请求 754 时报告指针位置已过期。[短拖后的实际输入](../artifacts/mapped-interaction-20261128/fixed2893-quick-5.json) · [长拖源端日志](../artifacts/mapped-interaction-20261128/fixed2893-pace-1-host.log) · [客户端外框采样](../artifacts/mapped-interaction-20261128/fixed2893-pace-1-pace.csv)
+
+在同一往返轨迹的九轮诊断中，源端一直在成功提交移动，随后却把刚到队首的移动判作超时。例如请求 265 完成后，266 沿用了这一批最初的截止时间。每个等待事件的输入现从各自入队时起计时；后续移动到达不会延长前一笔的期限。松手继续按顺序处理，明确释放控制权会取消未发送的移动。[连续九个附件的源端记录](../artifacts/mapped-interaction-20261128/native-stale2893-9-host.log) · [队列回归](../apps/windows-host/src/runtime/source_drag/deferred/root_release_tests.rs)
+
+修正排队期限后，同一路径的前三轮都在源端和客户端停到 (+137, +65)，最长连续停顿为 77–80 毫秒。第四轮中，窗口第二次经过 (354, 207) 时，客户区和外框与之前的画面完全一致，布局版本仍为 1，位置版本已从 59 走到 80。Host 拒绝了移动请求 626，源应用取消拖动并回到起点，客户端停在 (+49, +23)。这次拒绝发生在校验位置版本时。[拒绝时的两次测量](../artifacts/mapped-interaction-20261128/per-move-4-host.log) · [两端最终位置](../artifacts/mapped-interaction-20261128/per-move-4.json)
+
+`e13d2d9` 在单次左键按住期间记录由原窗口捕获、已实际送出的平移。源窗口折返到先前画面的位置时，Host 会核对画面与最近成功移动之间直至当前的观测。仅有平移和位置通知，且同一窗口仍在接收这笔原生拖动时，才继续发送移动。中途变化的前台、布局和捕获都会使这项依据失效。普通点击和内容拖放各自检查接收窗口。[控制器](../crates/anyremote-windows-control/src/input.rs) · [折返和中途失效回归](../crates/anyremote-windows-control/src/window.rs)
+
+在 ID4 的 Windows Terminal 里，按住同一个测试窗口，送出移动让它离开位置 6，再回到与位置 6 完全相同的矩形。窗口实际经过三个位置版本 6、7、8。下一次移动引用位置 6 时的画面，旧版 `eaada6f` 在发送前拒绝；`e13d2d9` 接受，随后松手并成功点击标签 A。另一次在折返后发出原窗口的状态变化通知，`e13d2d9` 拒绝了同样的旧画面。三轮结束时 Windows 均报告左键已抬起、鼠标捕获已释放。[三轮正式包与原始事件对照](../artifacts/drag-surface-20261128/translation-return-01/native-comparison.json)
+
+UI2 和 VIEW2 随后使用同一提交的正式客户端和 Host 连做 3 轮短拖、3 轮普通拖动和 8 轮长拖。每次长拖有 165 个采样点，从起点到 (+137, +65)，折返起点，再拖到 (+137, +65)。8 轮的源窗口和本地窗口都到达终点；松手后在约 0.3、0.8、1.5、2.5 秒测量本地窗口，每次都仍在终点。长拖期间，本地窗口相邻位置变化之间最长的采样间隔为 61–79 毫秒。14 轮中紧随拖动的左右键和滚轮均由源应用记录。[双机结果](../artifacts/mapped-interaction-20261128/final13-checks.json) · [第八轮松手后的位置](../artifacts/mapped-interaction-20261128/final13-pace-8-after-up.csv)
+
 ### 单窗口里的浮动标签
 
 ID4 同窗换序时，系统拖放接收窗口处于隐藏状态，位置在指针移动过程中保持不变。此时外部观测进程取得的系统光标和拖动图像列表都为空，同一观测器可以读到它自己启动的原生图像列表。直接对隐藏接收窗口创建 Windows Graphics Capture 返回 `E_INVALIDARG`；同一操作中源 Terminal 的窗口捕获收到两帧。另一次用 DWM 注册该接收窗口的缩略图成功，系统报告 200×110，实际检查的上方 200×72 区域显示灰色通用窗口图标。完整桌面映射可见原生浮动标签；单窗口映射沿用应用实际输出的标签栏像素，原生浮动图像的单独来源仍待确认。[同窗换序与原生对照](../artifacts/drag-surface-20261128/run-46ec73c527b9/results/events.jsonl) · [窗口捕获结果](../artifacts/drag-surface-20261128/run-a01f042ea7b8/results/pixel-status.txt) · [缩略图实拍](../artifacts/drag-surface-20261128/run-5e9bddcdea88/results/thumb-Magenta.png)
