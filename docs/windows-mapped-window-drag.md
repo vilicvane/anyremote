@@ -263,6 +263,10 @@ ID4 的另一轮把指针请求推进到屏幕坐标 −18。旧版拒绝了这�
 
 在相同 WinForms 夹具上，加上通知记录后的三次操作都走完了 (+137, +65)。记录显示同一源窗口自身发出了位置通知，窗口快照与通知的到达顺序可交错；原失败请求没有这层记录。回归另固定一帧已经移动到中途的画面，验证只收到该根窗位置通知时能否继续，并以失去捕获和其他原生状态变化作对照。[WinForms 根窗口通知](../artifacts/mapped-interaction-20261128/pad-observation.jsonl)
 
+在 ID4 的两次真实 Terminal 拖窗中，第五步后固定一帧，确认原窗仍在系统移动循环并持有捕获，再人为补发一条该窗口的位置通知。两次的输入修订均为 34→35，位置修订 6、布局修订 1、窗口与客户区四边在通知前后完全一致。用保留的帧发送第六步时，正式包 `6bf6d4f` 拒绝并回弹；`d744a94` 走完 12 步，松手后点击标签 A 生效。将通知换成窗口状态变化，`d744a94` 在同一步拒绝并释放按键与捕获。这一对照证明迟到的位置通知足以触发旧故障，也验证了按通知类型区分的路径。[旧版](../artifacts/drag-surface-20261128/run-09225fc0a849/results/events.jsonl) · [修正版](../artifacts/drag-surface-20261128/run-401715d6a738/results/events.jsonl) · [状态变化对照](../artifacts/drag-surface-20261128/run-3e27a3b6236a/results/events.jsonl)
+
+普通 UI2/VIEW2 使用 `6bf6d4f` 客户端和 `d744a94` Host，WinForms 窗口三轮均实际移动 (+137, +65)，随后左击、右击、滚轮到达源应用。紧接拖窗松手就发下一次左击的两个额外用例仍出现回弹或遗漏左击，Host 没有记录持键移动被拒；这两次结果需要分别沿新按下的路径核对。[常规操作](../artifacts/mapped-interaction-20261128/paired-d744-mouse-3.json) · [紧接松手的第一轮](../artifacts/mapped-interaction-20261128/paired-d744-immediate-1.json) · [第二轮](../artifacts/mapped-interaction-20261128/paired-d744-immediate-2.json)
+
 ### 单窗口里的浮动标签
 
 ID4 同窗换序时，系统拖放接收窗口处于隐藏状态，位置在指针移动过程中保持不变。此时外部观测进程取得的系统光标和拖动图像列表都为空，同一观测器可以读到它自己启动的原生图像列表。直接对隐藏接收窗口创建 Windows Graphics Capture 返回 `E_INVALIDARG`；同一操作中源 Terminal 的窗口捕获收到两帧。另一次用 DWM 注册该接收窗口的缩略图成功，系统报告 200×110，实际检查的上方 200×72 区域显示灰色通用窗口图标。完整桌面映射可见原生浮动标签；单窗口映射沿用应用实际输出的标签栏像素，原生浮动图像的单独来源仍待确认。[同窗换序与原生对照](../artifacts/drag-surface-20261128/run-46ec73c527b9/results/events.jsonl) · [窗口捕获结果](../artifacts/drag-surface-20261128/run-a01f042ea7b8/results/pixel-status.txt) · [缩略图实拍](../artifacts/drag-surface-20261128/run-5e9bddcdea88/results/thumb-Magenta.png)
