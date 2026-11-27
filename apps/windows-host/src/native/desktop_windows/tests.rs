@@ -66,6 +66,16 @@ fn observed(tracker: &WindowTracker) -> (DesktopSnapshot, HashSet<u64>) {
             .discover()
             .map_err(anyhow::Error::from)
             .and_then(|snapshot| {
+                // Discovery can succeed with an overlapping window read recorded
+                // as a gap. These private-desktop fixtures need a complete
+                // sample before asserting both eligible and ineligible roots.
+                if snapshot
+                    .unavailable
+                    .iter()
+                    .any(|gap| matches!(gap.error, Error::StateChanged))
+                {
+                    return Err(Error::StateChanged.into());
+                }
                 let ids = roots(tracker, &snapshot, |_| false)?;
                 for window in &snapshot.windows {
                     if window.target.snapshot()?.input_revision != window.snapshot.input_revision {
@@ -87,7 +97,9 @@ fn observed(tracker: &WindowTracker) -> (DesktopSnapshot, HashSet<u64>) {
                 );
                 // Only a proved overlapping native observation is repeated; no
                 // actions/writes are replayed and no eligibility error is hidden.
-                let _ = tracker.wait_for_change(revision, Some(Duration::from_millis(10)));
+                tracker
+                    .wait_for_change(revision, Some(Duration::from_millis(10)))
+                    .unwrap();
             }
             Err(error) => panic!("ordinary root observation: {error:#}"),
         }
@@ -99,7 +111,16 @@ fn selected(snapshot: &DesktopSnapshot, hwnd: HWND) -> &DiscoveredWindow {
         .windows
         .iter()
         .find(|w| w.target.hwnd() == hwnd)
-        .unwrap()
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture window {hwnd:?} missing; gap: {:?}",
+                snapshot
+                    .unavailable
+                    .iter()
+                    .find(|gap| gap.hwnd == hwnd)
+                    .map(|gap| &gap.error)
+            )
+        })
 }
 
 #[test]

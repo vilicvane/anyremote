@@ -24,7 +24,11 @@ fn owned_popup(fixture: &mut Fixture, index: usize) -> Window {
         .unwrap()
     });
     let target = fixture.host.tracker.track(window.0).unwrap();
-    let snapshot = target.snapshot().unwrap();
+    let snapshot = native_test_desktop::snapshot_before(
+        &fixture.host.tracker,
+        &target,
+        Instant::now() + Duration::from_secs(2),
+    );
     assert_eq!(snapshot.owner, Some(root.hwnd()));
     assert!(!snapshot.visible);
     let app_id = fixture.host.catalog.members[&root.id().value()].app_id;

@@ -1,7 +1,7 @@
 //! Private non-input desktop and exact-child test isolation. Never switches
 //! the input desktop, shows windows, or grants native input authority. Construct
 //! before any UI, and drop after every fixture, tracker and COM apartment.
-use anyremote_windows_control::{TrackedWindow, WindowTracker};
+use anyremote_windows_control::{TrackedWindow, WindowSnapshot, WindowTracker};
 use std::{
     os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Command as ProcessCommand, Stdio},
@@ -185,26 +185,31 @@ enum Marker {
     State,
 }
 
+pub(crate) fn snapshot_before(
+    tracker: &WindowTracker,
+    target: &TrackedWindow,
+    deadline: Instant,
+) -> WindowSnapshot {
+    loop {
+        let observed = tracker.revision();
+        match target.snapshot() {
+            Ok(current) => return current,
+            Err(anyremote_windows_control::Error::StateChanged) => {}
+            Err(error) => panic!("fixture window: {error:?}"),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "fixture window did not settle");
+        tracker.wait_for_change(observed, Some(remaining)).unwrap();
+    }
+}
+
 fn event_marker(tracker: &WindowTracker, marker: &TrackedWindow, kind: Marker) {
     let event = match kind {
         Marker::Location => EVENT_OBJECT_LOCATIONCHANGE,
         Marker::State => EVENT_OBJECT_STATECHANGE,
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    let prior = loop {
-        let observed = tracker.revision();
-        match marker.snapshot() {
-            Ok(current) => break current.input_revision,
-            Err(anyremote_windows_control::Error::StateChanged) => {}
-            Err(error) => panic!("marker identity lost: {error:?}"),
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "own {kind:?} marker could not be sampled"
-        );
-        tracker.wait_for_change(observed, Some(remaining)).unwrap();
-    };
+    let prior = snapshot_before(tracker, marker, deadline).input_revision;
     // SAFETY: notify only the fixture's unchanged hidden marker HWND. watch.rs
     // installs one hook per event type, so the marker uses the same source
     // thread AND event type as the preceding native operation. A successful
