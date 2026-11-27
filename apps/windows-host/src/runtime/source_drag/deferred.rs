@@ -58,17 +58,21 @@ impl Scope {
 pub(super) struct Pending {
     scope: Scope,
     requests: VecDeque<InputRequest>,
+    // Requests received after the physical UP belong to normal input. Hold
+    // them in wire order until the UP finishes, then admit each one afresh.
+    following: VecDeque<InputRequest>,
     deadline: Instant,
     after_observation: u64,
 }
 
 impl Pending {
-    fn new(scope: Scope, request: InputRequest, observed: u64, now: Instant) -> Self {
+    fn new(scope: Scope, request: InputRequest, generation: u64, now: Instant) -> Self {
         Self {
             scope,
             requests: VecDeque::from([request]),
+            following: VecDeque::new(),
             deadline: now + BUDGET,
-            after_observation: observed,
+            after_observation: generation,
         }
     }
 
@@ -99,7 +103,35 @@ impl Pending {
     }
 
     fn ready(&self, sealed: Option<u64>) -> bool {
-        sealed.is_some_and(|revision| revision != self.after_observation)
+        sealed.is_some_and(|generation| generation != self.after_observation)
+    }
+
+    fn push_after_release(&mut self, request: &InputRequest) -> bool {
+        if self.following.len() >= CAPACITY
+            || request.validate().is_err()
+            || request.observe_root_drag == Some(self.scope.hit)
+        {
+            return false;
+        }
+        if is_left_up(request) {
+            let last_left = self.following.iter().rev().find_map(|r| match r.command {
+                InputCommand::Button {
+                    button: anyremote_session::Button::Left,
+                    down,
+                    ..
+                } => Some(down),
+                InputCommand::BeginClick {
+                    button: anyremote_session::Button::Left,
+                    ..
+                } => Some(true),
+                _ => None,
+            });
+            if last_left != Some(true) {
+                return false;
+            }
+        }
+        self.following.push_back(request.clone());
+        true
     }
 
     fn diagnostic(&self, state: &str) {
@@ -291,7 +323,7 @@ impl Runtime {
 
     pub(in crate::runtime) fn input(&mut self, connection: u64, request: &InputRequest) {
         if request.gesture.is_some() {
-            self.reject_held_move(
+            self.reject_queued_input(
                 connection,
                 request,
                 "mapped pointer gestures were not negotiated",
@@ -299,17 +331,19 @@ impl Runtime {
             );
             return;
         }
-        if let Some(pending) = &self.hit_tests.drag.pending
+        if let Some(pending) = &mut self.hit_tests.drag.pending
             && pending.scope.connection == connection
             && pending.scope.attachment == request.attachment
         {
             if pending.has_release() && !matches!(request.command, InputCommand::Release) {
-                self.reject_held_move(
-                    connection,
-                    request,
-                    "waiting for the preceding root gesture to finish",
-                    None,
-                );
+                if !pending.push_after_release(request) {
+                    self.reject_queued_input(
+                        connection,
+                        request,
+                        "invalid or excess input after queued release",
+                        None,
+                    );
+                }
                 return;
             }
             if self.queue_root_release_if(connection, request, |rt, scope| {
@@ -374,7 +408,7 @@ impl Runtime {
             let unchanged = scope(self).as_ref() == Some(&pending.scope);
             let owns = unchanged || self.owns_original_press(&pending.scope);
             if owns && !pending.scope.belongs_to_press(request) {
-                self.reject_held_move(
+                self.reject_queued_input(
                     connection,
                     request,
                     "another press has pending motion",
@@ -407,7 +441,7 @@ impl Runtime {
             if cancel {
                 let cleanup = self.release_view();
                 self.record_drag_input(connection, request, false);
-                self.reject_held_move(
+                self.reject_queued_input(
                     connection,
                     request,
                     "held gesture cancelled before pending motion reached its destination",
@@ -422,7 +456,7 @@ impl Runtime {
             // panic or retargeting the request onto another active press.
             let Some(scope) = scope(self) else {
                 self.record_drag_input(connection, request, false);
-                self.reject_held_move(
+                self.reject_queued_input(
                     connection,
                     request,
                     "held motion scope ended before queueing",
@@ -440,7 +474,7 @@ impl Runtime {
             self.hit_tests.drag.pending = Some(Pending::new(
                 scope,
                 request.clone(),
-                self.observed,
+                self.observation_generation,
                 Instant::now(),
             ));
         }
@@ -468,7 +502,7 @@ impl Runtime {
         self.advance_held_moves_with(Self::live_held_scope, |rt, connection, request| {
             if is_left_up(request) && !rt.root_has_move_capture() {
                 let cleanup = rt.release_view();
-                rt.reject_held_move(
+                rt.reject_queued_input(
                     connection,
                     request,
                     "native root move or resize ended before ordered release",
@@ -497,8 +531,8 @@ impl Runtime {
             });
             let cleanup = (unchanged || self.owns_original_press(&pending.scope))
                 .then(|| self.release_view());
-            for request in pending.requests {
-                self.reject_held_move(
+            for request in pending.requests.into_iter().chain(pending.following) {
+                self.reject_queued_input(
                     pending.scope.connection,
                     &request,
                     "held motion authorization or deadline ended",
@@ -510,7 +544,7 @@ impl Runtime {
         let sealed = (self.observation_recovery.is_none()
             && self.observed == self.tracker.revision()
             && self.observed_desktop_revision == self.desktop_catalog_revision())
-        .then_some(self.observed);
+        .then_some(self.observation_generation);
         if !pending.ready(sealed) {
             self.hit_tests.drag.pending = Some(pending);
             return;
@@ -529,8 +563,8 @@ impl Runtime {
                 });
                 let cleanup = (unchanged || self.owns_original_press(&pending.scope))
                     .then(|| self.release_view());
-                for request in pending.requests {
-                    self.reject_held_move(
+                for request in pending.requests.into_iter().chain(pending.following) {
+                    self.reject_queued_input(
                         pending.scope.connection,
                         &request,
                         "held motion ownership or deadline changed",
@@ -541,9 +575,35 @@ impl Runtime {
             }
             if !attempt(self, pending.scope.connection, &request) {
                 pending.requests.push_front(request);
-                pending.after_observation = self.observed;
+                pending.after_observation = self.observation_generation;
                 self.hit_tests.drag.pending = Some(pending);
                 return;
+            }
+        }
+        // Input following UP has no authority from the old gesture. Only hand
+        // it back to normal dispatch if that button was released in this lease.
+        if pending.following.is_empty() {
+            return;
+        }
+        let connection = pending.scope.connection;
+        let released = self.active.as_ref().is_some_and(|a| {
+            let keys = a.view.keyboard_state();
+            a.identity.connection_id == connection
+                && a.identity.id == pending.scope.attachment
+                && keys.synchronized
+                && keys.epoch == pending.scope.input.keyboard.epoch
+                && !a.view.owns_button(anyremote_input::Button::Left)
+        });
+        for request in pending.following {
+            if released {
+                self.input(connection, &request);
+            } else {
+                self.reject_queued_input(
+                    connection,
+                    &request,
+                    "preceding button release did not complete",
+                    None,
+                );
             }
         }
     }
@@ -560,19 +620,35 @@ impl Runtime {
         }) && let Some(pending) = self.hit_tests.drag.pending.take()
         {
             pending.diagnostic(reason);
-            for request in pending.requests {
-                self.reject_held_move(pending.scope.connection, &request, reason, None);
+            for request in pending.requests.into_iter().chain(pending.following) {
+                self.reject_queued_input(pending.scope.connection, &request, reason, None);
             }
         }
     }
 
-    fn reject_held_move(
+    fn reject_queued_input(
         &mut self,
         connection: u64,
         request: &InputRequest,
         reason: &str,
         cleanup: Option<CleanupResult>,
     ) {
+        if matches!(request.command, InputCommand::Text { .. }) {
+            self.input_event(
+                connection,
+                ServerEvent::TextResult {
+                    request_id: request.id,
+                    attachment: request.attachment,
+                    generation: self.text.generation(request.attachment),
+                    outcome: Err(crate::text::failure(
+                        anyremote_text::FailureKind::Busy,
+                        reason,
+                    )),
+                    cleanup: None,
+                },
+            );
+            return;
+        }
         let state = self
             .active
             .as_ref()

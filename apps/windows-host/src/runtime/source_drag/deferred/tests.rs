@@ -329,7 +329,7 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
             let mut pending = Pending::new(
                 scope.clone(),
                 motion(&scope, 100),
-                runtime.observed,
+                runtime.observation_generation,
                 Instant::now(),
             );
             for id in 101..100 + CAPACITY as u64 {
@@ -390,7 +390,7 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
         runtime.hit_tests.drag.pending = Some(Pending::new(
             scope.clone(),
             motion(&scope, 43),
-            runtime.observed,
+            runtime.observation_generation,
             Instant::now(),
         ));
         assert_eq!(
@@ -403,7 +403,7 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
         runtime.hit_tests.drag.pending = Some(Pending::new(
             scope.clone(),
             motion(&scope, 44),
-            runtime.observed,
+            runtime.observation_generation,
             Instant::now(),
         ));
         runtime.disconnect(scope.connection);
@@ -471,7 +471,7 @@ fn a_terminal_controller_error_is_never_replayed_even_if_it_says_state_changed()
         let mut pending = Pending::new(
             scope.clone(),
             motion(&scope, 71),
-            runtime.observed,
+            runtime.observation_generation,
             Instant::now(),
         );
         assert!(pending.push(motion(&scope, 72)));
@@ -513,7 +513,12 @@ fn fixed_deadline_capacity_and_changed_scope_never_replay_old_moves() {
         seal(&mut runtime);
         let scope = scope(&runtime, &target);
         let now = Instant::now();
-        let mut pending = Pending::new(scope.clone(), motion(&scope, 51), runtime.observed, now);
+        let mut pending = Pending::new(
+            scope.clone(),
+            motion(&scope, 51),
+            runtime.observation_generation,
+            now,
+        );
         for id in 52..51 + CAPACITY as u64 {
             assert!(pending.push(motion(&scope, id)));
         }
@@ -531,7 +536,7 @@ fn fixed_deadline_capacity_and_changed_scope_never_replay_old_moves() {
         runtime.hit_tests.drag.pending = Some(Pending::new(
             scope.clone(),
             motion(&scope, 52),
-            runtime.observed,
+            runtime.observation_generation,
             Instant::now(),
         ));
         runtime.advance_held_moves_with(
@@ -543,7 +548,7 @@ fn fixed_deadline_capacity_and_changed_scope_never_replay_old_moves() {
         runtime.hit_tests.drag.pending = Some(Pending::new(
             scope.clone(),
             motion(&scope, 53),
-            runtime.observed,
+            runtime.observation_generation,
             Instant::now(),
         ));
         drop(window);

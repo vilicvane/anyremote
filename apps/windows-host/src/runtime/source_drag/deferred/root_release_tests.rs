@@ -66,6 +66,91 @@ fn next_seal(runtime: &mut Runtime, target: &TrackedWindow) {
 }
 
 #[test]
+fn recovery_at_the_same_tracker_revision_resumes_the_ordered_move_and_up() {
+    with_pending(|runtime, target, scope, events| {
+        queue_up(runtime, target, scope);
+        let revision = runtime.tracker.revision();
+        let generation = runtime.observation_generation;
+        runtime.observation_recovery = Some(ObservationRecovery::new(Instant::now()));
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("incomplete observation admitted input"),
+        );
+        seal(runtime);
+        assert_eq!(runtime.observed, revision);
+        assert_ne!(runtime.observation_generation, generation);
+        let mut delivered = Vec::new();
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |_, _, request| {
+                delivered.push(request.id.get());
+                true
+            },
+        );
+        assert_eq!(delivered, [100, 200]);
+        assert!(runtime.hit_tests.drag.pending.is_none());
+        assert!(replies(events).is_empty());
+    });
+}
+
+#[test]
+fn input_after_up_waits_in_order_and_cancellation_completes_each_request_once() {
+    with_pending(|runtime, target, scope, events| {
+        queue_up(runtime, target, scope);
+        let mut text = motion(scope, 201);
+        text.observe_root_drag = None;
+        text.command = InputCommand::Text {
+            epoch: scope.input.keyboard.epoch,
+            command: anyremote_session::TextCommand::Open {
+                window_id: scope.window,
+            },
+        };
+        let mut hover = motion(scope, 202);
+        hover.observe_root_drag = None;
+        let mut down = left_up(scope);
+        down.id = RequestId::new(203).unwrap();
+        if let InputCommand::Button { down: pressed, .. } = &mut down.command {
+            *pressed = true;
+        }
+        let mut up = left_up(scope);
+        up.id = RequestId::new(204).unwrap();
+        for request in [&text, &hover, &down, &up] {
+            runtime.input(scope.connection, request);
+        }
+        assert!(events.try_recv().is_err());
+        let queued = &runtime.hit_tests.drag.pending.as_ref().unwrap().following;
+        assert_eq!(
+            queued.iter().map(|r| r.id.get()).collect::<Vec<_>>(),
+            [201, 202, 203, 204]
+        );
+        runtime.cancel_held_moves(
+            Some(scope.connection),
+            Some(scope.attachment),
+            "view retired",
+        );
+        for id in [100, 200, 201, 202, 203, 204] {
+            let Outbound::Input(reply) = events.try_recv().unwrap() else {
+                panic!("wrong lane")
+            };
+            match reply {
+                ServerEvent::TextResult {
+                    request_id,
+                    outcome: Err(_),
+                    ..
+                } if id == 201 => assert_eq!(request_id.get(), id),
+                ServerEvent::InputResult {
+                    request_id,
+                    outcome: InputOutcome::Rejected { .. },
+                    ..
+                } if id != 201 => assert_eq!(request_id.get(), id),
+                _ => panic!("unexpected response for request {id}"),
+            }
+        }
+        assert!(events.try_recv().is_err());
+    });
+}
+
+#[test]
 fn full_move_lane_keeps_one_root_up_last_until_a_new_real_seal() {
     with_pending(|runtime, target, scope, events| {
         let deadline = runtime.held_move_deadline();
