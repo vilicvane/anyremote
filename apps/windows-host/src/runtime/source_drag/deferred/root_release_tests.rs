@@ -320,6 +320,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
             epoch: scope.input.keyboard.epoch,
             observe_resize: false,
             motion: Motion::Undecided,
+            submitted: None,
         });
         queue_up(runtime, target, scope);
         next_seal(runtime, target);

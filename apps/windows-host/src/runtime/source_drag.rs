@@ -9,6 +9,9 @@ mod resize;
 use resize::Motion;
 #[path = "source_drag/deferred.rs"]
 mod deferred;
+#[path = "source_drag/terminal_translation.rs"]
+mod terminal_translation;
+use terminal_translation::{Progress, Submitted, TerminalTranslation};
 #[cfg(test)]
 #[path = "source_drag/point_tests.rs"]
 mod point_tests;
@@ -53,10 +56,57 @@ struct Press {
     epoch: u64,
     observe_resize: bool,
     motion: Motion,
+    submitted: Option<Submitted>,
 }
 
 impl Press {
+    fn released(
+        &self,
+        up: RequestId,
+        current: WindowSnapshot,
+        motion: Motion,
+        root_capture: bool,
+        now: Instant,
+    ) -> Option<Released> {
+        let terminal = if root_capture && !matches!(motion, Motion::Resizing(_)) {
+            if self
+                .submitted
+                .as_ref()
+                .is_some_and(|s| s.position_aba(&current))
+            {
+                return None;
+            }
+            self.submitted
+                .as_ref()
+                .and_then(|s| TerminalTranslation::new(self, s, &current))
+        } else {
+            None
+        };
+        if motion == Motion::Undecided && terminal.is_none() {
+            return None;
+        }
+        Some(Released {
+            query: self.query,
+            up,
+            epoch: self.epoch,
+            motion,
+            measured: current,
+            terminal,
+            measured_delivered: false,
+            at: now,
+        })
+    }
+
     fn observed(&self, view: &WindowView, current: &WindowSnapshot) -> Option<Motion> {
+        self.observed_native(view, current)
+            .map(|(motion, _)| motion)
+    }
+
+    fn observed_native(
+        &self,
+        view: &WindowView,
+        current: &WindowSnapshot,
+    ) -> Option<(Motion, bool)> {
         let keys = view.input.keyboard_state();
         if !keys.synchronized
             || keys.epoch != self.epoch
@@ -64,9 +114,10 @@ impl Press {
         {
             return None;
         }
-        native_loop(&view.target, current)?;
+        let gui = native_loop(&view.target, current)?;
         self.motion
             .observe(&self.original, current, self.observe_resize)
+            .map(|motion| (motion, gui.hwndCapture == current.hwnd))
     }
 }
 
@@ -76,15 +127,19 @@ struct Released {
     epoch: u64,
     motion: Motion,
     measured: WindowSnapshot,
+    terminal: Option<TerminalTranslation>,
+    measured_delivered: bool,
     at: Instant,
 }
 
 impl Released {
+    const LIFETIME: Duration = Duration::from_secs(1);
+
     /// A location event can arrive after UP. The capture must still reproduce
     /// the measured lifetime, every edge and both geometry revisions. Expire
     /// passively so a much later frame cannot complete an old local gesture.
     fn matches(&self, current: &WindowSnapshot, now: Instant) -> bool {
-        now.saturating_duration_since(self.at) <= Duration::from_secs(1)
+        now.saturating_duration_since(self.at) <= Self::LIFETIME
             && self.measured.layout_matches(current)
             && self.measured.position_revision == current.position_revision
             && self.measured.window == current.window
@@ -197,6 +252,42 @@ impl State {
         keys: &anyremote_input::KeyboardState,
         owns_left: bool,
     ) -> Option<(Option<RequestId>, Option<RequestId>)> {
+        let released = self.released.as_mut()?;
+        if let Some(terminal) = &mut released.terminal {
+            if !keys.synchronized
+                || keys.epoch != released.epoch
+                || owns_left
+                || now.saturating_duration_since(released.at) > Released::LIFETIME
+            {
+                self.released = None;
+                return None;
+            }
+            match terminal.observe(current) {
+                Progress::Rejected => {
+                    self.released = None;
+                    return None;
+                }
+                Progress::Waiting => {
+                    // Preserve the old contract for an already measured UP
+                    // position (including native limits/snaps), without spending
+                    // the distinct strict endpoint on that intermediate frame.
+                    let tags = released.tags(current, now, keys, owns_left);
+                    if !released.measured_delivered
+                        && tags.is_some()
+                        && *frame == crate::window_stream::geometry(current, frame.capture_origin)
+                    {
+                        released.measured_delivered = true;
+                        return tags;
+                    }
+                    return None;
+                }
+                Progress::Arrived => {
+                    released.measured = current.clone();
+                    released.motion = Motion::Translating;
+                    released.terminal = None;
+                }
+            }
+        }
         let tags = self.released.as_ref()?.tags(current, now, keys, owns_left);
         if tags.is_none() {
             // A changed native root, focus, epoch or release state ends the
@@ -249,8 +340,8 @@ impl Runtime {
     }
 
     /// The native UP is independent of video delivery. Save at most one
-    /// measured translation or resize still owned by the pressed root just
-    /// before release. Later, unmeasured movement cannot be claimed by a frame.
+    /// measured resize or translation, or the strict endpoint of the last
+    /// applied MOVE when its native root loop has not processed that MOVE yet.
     pub(in crate::runtime) fn measure_released_motion(
         &mut self,
         connection: u64,
@@ -275,17 +366,9 @@ impl Runtime {
         let Ok(current) = view.target.snapshot() else {
             return;
         };
-        if let Some(motion @ (Motion::Translating | Motion::Resizing(_))) =
-            press.observed(view, &current)
-        {
-            self.hit_tests.drag.released = Some(Released {
-                query: press.query,
-                up: req.id,
-                epoch: press.epoch,
-                motion,
-                measured: current,
-                at: Instant::now(),
-            });
+        if let Some((motion, root_capture)) = press.observed_native(view, &current) {
+            self.hit_tests.drag.released =
+                press.released(req.id, current, motion, root_capture, Instant::now());
         }
     }
 
@@ -364,6 +447,7 @@ impl Runtime {
                 epoch,
                 observe_resize: req.observe_root_resize,
                 motion: Motion::Undecided,
+                submitted: None,
             });
         }
     }
@@ -526,7 +610,11 @@ impl Runtime {
                 .try_move_held_pointer_within_client(*epoch, &current, p)
         };
         match result? {
-            anyremote_windows_control::HeldPointerMove::Applied => Ok(()),
+            anyremote_windows_control::HeldPointerMove::Applied => {
+                press.submitted =
+                    Submitted::applied(&current, p, press.observe_resize && root_captured);
+                Ok(())
+            }
             anyremote_windows_control::HeldPointerMove::AwaitingObservation => {
                 Err(deferred::awaiting_observation())
             }

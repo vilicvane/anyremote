@@ -122,6 +122,8 @@ fn release(measured: WindowSnapshot, at: Instant) -> Released {
         epoch: 17,
         motion: Motion::Translating,
         measured,
+        terminal: None,
+        measured_delivered: false,
         at,
     }
 }
@@ -244,6 +246,7 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
             epoch: 17,
             observe_resize: false,
             motion: Motion::Translating,
+            submitted: None,
         });
         assert!(state.prepare_release(8, &up).is_none());
         assert!(state.prepare_release(7, &foreign).is_none());
@@ -652,3 +655,6 @@ fn replacement_window_cannot_complete_the_old_release_even_at_identical_geometry
 
 #[path = "source_capture_tests.rs"]
 mod capture;
+
+#[path = "source_drag/terminal_translation_tests.rs"]
+mod terminal;
