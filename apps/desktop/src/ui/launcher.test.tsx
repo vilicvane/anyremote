@@ -394,6 +394,57 @@ class VisibleRowObserver {
 }
 
 describe('Windows Remote launcher', () => {
+  it('keeps each same-title window directly addressable across filtering and directory reordering', async () => {
+    const { replace, gateway, user, directory } = await setupAppSearch();
+    const state = directory(['办公室', '家里']);
+    const app = state.applications[0]!;
+    const first = state.windows[0]!;
+    const secondApp = { ...app, id: 'app-86', name: 'Windows 进程 86' };
+    const otherApp = { ...app, id: 'app-other', backendId: 'remote-2' };
+    const second = { ...first, id: 'w-1-3-20', applicationId: secondApp.id };
+    const other = { ...first, id: 'w-other', applicationId: otherApp.id };
+    state.backends[0]!.commands.launchers = [
+      { token: 'notes', label: first.title },
+    ];
+    const snapshot = {
+      ...state,
+      applications: [app, secondApp, otherApp],
+      windows: [second, other, first],
+      mappings: [],
+    };
+    const open = vi
+      .spyOn(gateway as ClientGateway, 'openWindow')
+      .mockResolvedValue(undefined);
+    replace(snapshot);
+    const options = (remote: string) =>
+      within(screen.getByRole('listbox', { name: remote })).getAllByRole(
+        'option',
+      );
+    const [two, one, launch] = options('办公室');
+    expect(two).toHaveAccessibleName(/会议记录，窗口 2 · Windows 进程 86/);
+    expect(one).toHaveTextContent('窗口 1 · Windows 进程 42');
+    expect(launch).toHaveAccessibleName(/会议记录，启动远端应用/);
+    expect(options('家里')[0]).toHaveAccessibleName(
+      /会议记录，Windows 进程 42/,
+    );
+    await user.click(one!);
+    expect(open).toHaveBeenLastCalledWith(first.id);
+
+    replace({ ...snapshot, windows: [first, second, other] });
+    expect(options('办公室')[1]).toBe(two);
+    await user.click(query());
+    await user.paste('86');
+    expect(screen.getAllByRole('option')).toEqual([two]);
+    expect(two).toHaveTextContent('窗口 2 · Windows 进程 86');
+    await user.keyboard('{Enter}');
+    expect(open.mock.calls).toEqual([[first.id], [second.id]]);
+
+    replace({ ...snapshot, windows: [second, other] });
+    expect(screen.getByRole('option')).toHaveAccessibleName(
+      /会议记录，Windows 进程 86/,
+    );
+  });
+
   it('scrolls to the first result when preceding remote groups are empty', async () => {
     const { replace, user } = await setup();
     const online = remoteDirectory.backends[0]!;

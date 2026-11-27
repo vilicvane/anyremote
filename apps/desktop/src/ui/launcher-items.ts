@@ -34,6 +34,26 @@ export interface LauncherItem {
 type AppCandidate = Backend['commands']['launchers'][number];
 type Display = DirectorySnapshot['displays'][number];
 
+const windowIdOrder = new Intl.Collator('en', { numeric: true });
+
+function sameTitleOrdinals(entries: WindowEntry[]) {
+  const byTitle = new Map<string, string[]>();
+  for (const { window } of entries) {
+    const ids = byTitle.get(window.title);
+    if (ids) ids.push(window.id);
+    else byTitle.set(window.title, [window.id]);
+  }
+
+  const ordinals = new Map<string, number>();
+  for (const ids of byTitle.values()) {
+    if (ids.length < 2) continue;
+    // The directory can reorder foreground and minimized windows between updates.
+    ids.sort(windowIdOrder.compare);
+    ids.forEach((id, index) => ordinals.set(id, index + 1));
+  }
+  return ordinals;
+}
+
 export function remoteLabel(backend: Backend, remotes: readonly Backend[]) {
   return remotes.some(
     (other) => other.id !== backend.id && other.name === backend.name,
@@ -78,13 +98,19 @@ export function launcherGroups(
     const returnControl = displays.length
       ? undefined
       : (backend.commands.returnControl ?? undefined);
-    for (const entry of windows) {
-      if (entry.backend.id !== backend.id) continue;
+    const backendWindows = windows.filter(
+      (entry) => entry.backend.id === backend.id,
+    );
+    const ordinals = sameTitleOrdinals(backendWindows);
+    for (const entry of backendWindows) {
+      const ordinal = ordinals.get(entry.window.id);
       items.push({
         id: entry.window.id,
         backendId: backend.id,
         title: entry.window.title,
-        subtitle: entry.application.name,
+        subtitle: ordinal
+          ? `窗口 ${ordinal} · ${entry.application.name}`
+          : entry.application.name,
         mapped: entry.mapped,
         window: entry,
         iconId: entry.window.id,
