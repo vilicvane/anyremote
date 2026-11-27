@@ -598,6 +598,10 @@ impl Runtime {
     }
     fn require_observed(&mut self) -> Result<()> {
         self.observe();
+        self.check_observed()
+    }
+
+    fn check_observed(&self) -> Result<()> {
         if self.catalog_fault.is_some()
             || self.observation_recovery.is_some()
             || self.observed != self.tracker.revision()

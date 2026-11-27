@@ -1,7 +1,7 @@
 //! An explicit SelectView may outlive the old view's asynchronous text close.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Pending {
     connection: u64,
     request: RequestId,
@@ -11,6 +11,7 @@ pub(super) struct Pending {
     desktop_revision: u64,
     authority_revision: u64,
     deadline: Instant,
+    after_observation: Option<u64>,
 }
 
 impl Runtime {
@@ -44,6 +45,7 @@ impl Runtime {
             // Bound the reply even if the adapter loses its terminal event.
             // Expiry leaves the original keyboard and text cleanup in force.
             deadline: Instant::now() + Duration::from_secs(5),
+            after_observation: None,
         });
         true
     }
@@ -101,33 +103,42 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn advance_view_selection(&mut self) {
+        self.advance_view_selection_with(Self::require_observed);
+    }
+
+    pub(in crate::runtime) fn advance_view_selection_with(
+        &mut self,
+        observe: impl FnOnce(&mut Self) -> Result<()>,
+    ) {
         let Some(p) = self.parallel.pending_selection else {
             return;
         };
-        match self.selection_ready(p) {
+        match self.selection_ready(p, observe) {
             Ok(false) => {}
             Err(error) => self.reject_view_selection(error),
             Ok(true) => {
                 // Directory reconciliation may itself have retired either view
                 // and settled the request. Only the retained request may commit.
-                if self.parallel.pending_selection.take().is_some()
-                    && let Err(error) =
+                if self.parallel.pending_selection == Some(p) {
+                    self.parallel.pending_selection = None;
+                    if let Err(error) =
                         self.finish_view_selection(p.connection, p.request, p.target)
-                {
-                    self.control_event(
-                        p.connection,
-                        ServerEvent::Error {
-                            request_id: p.request,
-                            attachment: Some(p.target),
-                            error: Self::failure(control_error_code(&error), error),
-                        },
-                    );
+                    {
+                        self.control_event(
+                            p.connection,
+                            ServerEvent::Error {
+                                request_id: p.request,
+                                attachment: Some(p.target),
+                                error: Self::failure(control_error_code(&error), error),
+                            },
+                        );
+                    }
                 }
             }
         }
     }
 
-    fn selection_ready(&mut self, p: Pending) -> std::result::Result<bool, Failure> {
+    fn selection_scope(&self, p: Pending) -> std::result::Result<(), Failure> {
         if Instant::now() >= p.deadline {
             return Err(Self::failure(
                 ErrorCode::CleanupPending,
@@ -165,6 +176,59 @@ impl Runtime {
                 "another operation took ownership during selection",
             ));
         }
+        if let Some(failure) = &self.catalog_fault {
+            return Err(failure.clone());
+        }
+        Ok(())
+    }
+
+    fn selection_targets(&self, p: Pending) -> std::result::Result<(), Failure> {
+        let source = self
+            .active
+            .as_ref()
+            .ok_or_else(|| Self::failure(ErrorCode::StaleAttachment, "selected view retired"))?;
+        let source_window = source
+            .view
+            .window()
+            .map_err(|error| Self::failure(ErrorCode::StaleAttachment, error))?;
+        let target = self
+            .parallel
+            .parked
+            .get(&p.target)
+            .ok_or_else(|| Self::failure(ErrorCode::StaleAttachment, "target view retired"))?;
+        for (identity, window) in [
+            (&source.identity, &source_window.target),
+            (&target.identity, &target.target),
+        ] {
+            if identity.target.window_id() != Some(window.id().value())
+                || !self
+                    .catalog
+                    .members
+                    .get(&window.id().value())
+                    .is_some_and(|member| {
+                        member.target.id() == window.id()
+                            && member.role == WindowRole::Independent
+                            && Some(member.app_id) == identity.target.app_id()
+                    })
+            {
+                return Err(Self::failure(
+                    ErrorCode::StaleAttachment,
+                    "selection root left its application",
+                ));
+            }
+            window
+                .validate()
+                .map_err(|error| Self::failure(ErrorCode::SourceClosed, error))?;
+        }
+        Ok(())
+    }
+
+    fn selection_ready(
+        &mut self,
+        p: Pending,
+        observe: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> std::result::Result<bool, Failure> {
+        self.selection_scope(p)?;
         // Read the adapter directly: its state can move from progress to failure
         // without changing the joint recovery scheduler's text-complete bit.
         let text = self.text.cleanup(p.source);
@@ -190,8 +254,50 @@ impl Runtime {
                     && text == CleanupResult::Complete
                     && self.text.owner().is_none() =>
             {
-                self.require_observed()
-                    .map_err(|error| Self::failure(control_error_code(&error), error))?;
+                if let Some(after) = p.after_observation {
+                    self.selection_targets(p)?;
+                    // The actor observes before advancing selection. Raw hints
+                    // and unrelated media wakes cannot retry this admission;
+                    // require a newer, successfully committed complete catalog.
+                    if self.observed <= after
+                        || self.observation_recovery.is_some()
+                        || self.observed != self.tracker.revision()
+                        || self.observed_desktop_revision != self.desktop_catalog_revision()
+                    {
+                        return Ok(false);
+                    }
+                }
+                if let Err(error) = observe(self) {
+                    // observe() can release input or retire either attachment.
+                    // Retain only this exact request after a successful catalog
+                    // commit overtaken by another native hint; never revive an
+                    // errored/retired scope or extend its original deadline.
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(anyremote_windows_control::Error::StateChanged)
+                    ) && self.parallel.pending_selection == Some(p)
+                        && self.catalog_fault.is_none()
+                        && self.observation_recovery.is_none()
+                        && self.observed < self.tracker.revision()
+                        && self.observed_desktop_revision == self.desktop_catalog_revision()
+                    {
+                        self.selection_scope(p)?;
+                        self.selection_targets(p)?;
+                        if self.state.snapshot().lease == LeaseState::Available
+                            && self.text.cleanup(p.source) == CleanupResult::Complete
+                            && self.text.owner().is_none()
+                        {
+                            self.parallel
+                                .pending_selection
+                                .as_mut()
+                                .expect("same pending selection")
+                                .after_observation = Some(self.observed);
+                            return Ok(false);
+                        }
+                    }
+                    return Err(Self::failure(control_error_code(&error), error));
+                }
+                self.selection_scope(p)?;
                 let view = self.parallel.parked.get(&p.target).ok_or_else(|| {
                     Self::failure(
                         ErrorCode::StaleAttachment,

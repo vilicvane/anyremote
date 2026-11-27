@@ -192,7 +192,21 @@ fn event_marker(tracker: &WindowTracker, marker: &TrackedWindow, kind: Marker) {
         Marker::Location => EVENT_OBJECT_LOCATIONCHANGE,
         Marker::State => EVENT_OBJECT_STATECHANGE,
     };
-    let prior = marker.snapshot().unwrap().input_revision;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let prior = loop {
+        let observed = tracker.revision();
+        match marker.snapshot() {
+            Ok(current) => break current.input_revision,
+            Err(anyremote_windows_control::Error::StateChanged) => {}
+            Err(error) => panic!("marker identity lost: {error:?}"),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "own {kind:?} marker could not be sampled"
+        );
+        tracker.wait_for_change(observed, Some(remaining)).unwrap();
+    };
     // SAFETY: notify only the fixture's unchanged hidden marker HWND. watch.rs
     // installs one hook per event type, so the marker uses the same source
     // thread AND event type as the preceding native operation. A successful
@@ -200,7 +214,6 @@ fn event_marker(tracker: &WindowTracker, marker: &TrackedWindow, kind: Marker) {
     // its input revision before the asynchronous hook notification arrives.
     // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook
     unsafe { NotifyWinEvent(event, marker.hwnd(), OBJID_WINDOW.0, 0) };
-    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let observed = tracker.revision();
         match marker.snapshot() {

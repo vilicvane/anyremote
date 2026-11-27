@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "selection_lifetime_tests.rs"]
 mod lifetime;
+#[path = "selection_observation_tests.rs"]
+mod observation;
 
 fn isolated(name: &str) -> bool {
     // The real input controller requires the active Default desktop. Retain the
@@ -121,6 +123,28 @@ impl Fixture {
         self.host.advance_view_selection();
     }
 
+    fn advance_until_terminal(&mut self) {
+        // Drive the actor's observe -> advance order only while its original
+        // request remains pending. Never resubmit SelectView or restart a budget.
+        while let Some(deadline) = self.host.view_selection_deadline() {
+            let wake = self.host.tracker.revision();
+            self.host.observe();
+            self.host.advance_view_selection();
+            if self.host.view_selection_deadline().is_none() {
+                break;
+            }
+            let next = self
+                .host
+                .observation_recovery
+                .as_ref()
+                .map_or(deadline, |recovery| recovery.next.min(deadline));
+            self.host
+                .tracker
+                .wait_for_change(wake, Some(next.saturating_duration_since(Instant::now())))
+                .unwrap();
+        }
+    }
+
     fn assert_catalog_admitted(&self) {
         // Assert the successful selection's real observation, without imposing
         // a later global revision equality that a new WinEvent can invalidate.
@@ -229,6 +253,7 @@ fn selection_waits_for_actual_text_complete_and_replies_once_without_input_or_ac
     );
     fixture.assert_unactivated();
     fixture.complete();
+    fixture.advance_until_terminal();
     for _ in 0..3 {
         fixture.host.advance_view_selection();
     }

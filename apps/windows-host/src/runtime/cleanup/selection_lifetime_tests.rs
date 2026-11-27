@@ -196,6 +196,7 @@ fn old_view_mode_and_activation_are_rejected_without_superseding_selection() {
     fixture.assert_unactivated();
 
     fixture.complete();
+    fixture.advance_until_terminal();
     for _ in 0..3 {
         fixture.host.advance_view_selection();
     }
