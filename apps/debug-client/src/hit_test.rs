@@ -123,6 +123,10 @@ impl ReleaseOrder {
         matches!(self.phase, ReleasePhase::Accepted)
     }
 
+    pub fn finished(&self) -> bool {
+        self.accepted() && self.following.is_empty()
+    }
+
     pub fn observe(&mut self, event: &ServerEvent) -> bool {
         let ServerEvent::InputResult {
             request_id,
@@ -572,6 +576,14 @@ mod tests {
                 },
             }),
         };
+        let mut idle = ReleaseOrder::new(up, vec![], 9, &first, Instant::now());
+        idle.sent(id);
+        assert!(!idle.finished());
+        assert!(idle.observe(&result(moves[0], false)));
+        assert!(!idle.finished());
+        assert!(idle.observe(&result(id, false)));
+        assert!(idle.finished());
+
         assert!(order.push(button(42, true), &first));
         assert!(order.push(button(42, false), &first));
         assert!(order.observe(&result(RequestId::new(18).unwrap(), false)));
@@ -592,6 +604,7 @@ mod tests {
         assert!(!order.observe(&result(id, true)));
         assert!(order.observe(&result(id, false)));
         assert!(order.accepted());
+        assert!(!order.finished());
         let mut moved = header(2, 2);
         let g = crate::test_support::geometry(&mut moved);
         g.client = [44, 22, 144, 122];

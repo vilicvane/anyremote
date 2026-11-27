@@ -590,13 +590,15 @@ impl Client {
             && self.core.input.epoch() == r.epoch
             && !self.core.switching.busy()
             && self.view.attachment == Some(r.frame.attachment);
+        if valid && r.finished() {
+            // Geometry may still follow the released press. Fresh input uses
+            // the frame it arrives on, just as it does when no drag preceded it.
+            self.released_input = None;
+            return Ok(());
+        }
         if !valid || Instant::now() >= r.deadline {
-            if valid && r.accepted() && r.following.is_empty() {
-                self.released_input = None;
-            } else {
-                self.cancel_pointer_gesture();
-                self.core.release(Instant::now())?;
-            }
+            self.cancel_pointer_gesture();
+            self.core.release(Instant::now())?;
             return Ok(());
         }
         if let Some(up) = r.ready_up() {
@@ -618,7 +620,7 @@ impl Client {
             }
             return Ok(());
         }
-        if !r.accepted() || r.following.is_empty() || !self.input_geometry_ready() {
+        if !r.accepted() || !self.input_geometry_ready() {
             return Ok(());
         }
         let Some(header) = self.view.video.header() else {
