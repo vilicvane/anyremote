@@ -1,0 +1,245 @@
+use super::*;
+use crate::WindowTracker;
+use std::time::{Duration, Instant};
+use windows::{
+    Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            StationsAndDesktops::*,
+            Threading::{GetCurrentThreadId, WaitForSingleObject},
+        },
+        UI::{Accessibility::NotifyWinEvent, Input::KeyboardAndMouse::*},
+    },
+    core::{PCWSTR, w},
+};
+
+struct Desktop(HDESK, HDESK);
+impl Desktop {
+    fn new() -> Self {
+        #[link(name = "imm32")]
+        unsafe extern "system" {
+            fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+        }
+        // SAFETY: This fresh test thread creates a never-activated private
+        // desktop; no user input or input-desktop switching occurs.
+        unsafe {
+            let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            let name: Vec<_> = format!(
+                "AnyRemoteDragWitness-{}-{}",
+                std::process::id(),
+                GetCurrentThreadId()
+            )
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+            let desktop = CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                0x10000000,
+                None,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+            // No text input is used. An implicit IME window would keep this
+            // UI thread attached even after its three fixture windows close.
+            assert!(ImmDisableIME(GetCurrentThreadId()).as_bool());
+            Self(original, desktop)
+        }
+    }
+}
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // SAFETY: All windows and tracker threads have ended before this guard.
+        unsafe {
+            SetThreadDesktop(self.0).unwrap();
+            CloseDesktop(self.1).unwrap();
+        }
+    }
+}
+
+struct Window(HWND);
+impl Window {
+    fn new(parent: Option<HWND>) -> Self {
+        // SAFETY: Hidden STATIC windows belong only to this private UI thread.
+        Self(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("drag witness fixture"),
+                if parent.is_some() { WS_CHILD } else { WS_POPUP },
+                0,
+                0,
+                20,
+                20,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+    }
+    fn event(&self, kind: u32) {
+        // SAFETY: Publish this fixture's own accessibility lifecycle through
+        // the real WinEvent API. This is hook delivery coverage, not an OLE test.
+        unsafe { NotifyWinEvent(kind, self.0, OBJID_CLIENT.0, 0) };
+    }
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: This thread created and owns the hidden fixture window.
+        unsafe { DestroyWindow(self.0).unwrap() };
+    }
+}
+
+fn next_tick() {
+    // SAFETY: Read-only tick queries share the native event timestamp domain.
+    let initial = unsafe { GetTickCount() };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // SAFETY: Same read-only query; no thread/message/desktop mutation.
+    while unsafe { GetTickCount() } == initial {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait(witness: &mut Witness, tracker: &WindowTracker, receiver: HWND, expected: Observation) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let observed = witness.observe(1, receiver).unwrap();
+        if observed == expected {
+            return;
+        }
+        assert!(
+            matches!(observed, Observation::Pending | Observation::InTarget)
+                || expected == Observation::Invalid && observed == Observation::Ended
+        );
+        assert!(
+            Instant::now() < deadline,
+            "witness never reached {expected:?}"
+        );
+        // SAFETY: The tracker owns this event throughout the bounded native wait.
+        let wake = unsafe { WaitForSingleObject(tracker.change_event(), 2000) };
+        assert_eq!(wake, WAIT_OBJECT_0);
+    }
+}
+
+#[test]
+fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let root = Window::new(None);
+        let child = Window::new(Some(root.0));
+        let receiver = Window::new(None);
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(root.0).unwrap();
+        let thread = tracked.snapshot().unwrap().thread_id;
+        let mut witness = Witness::arm(tracked.clone(), thread, 1).unwrap();
+        witness.committed(); // No DOWN is injected on this private desktop.
+        let before = tracked.snapshot().unwrap();
+        next_tick();
+        child.event(EVENT_OBJECT_DRAGSTART);
+        // SAFETY: Only this inactive desktop's own window receives capture.
+        unsafe { SetCapture(receiver.0) };
+        child.event(EVENT_OBJECT_DRAGENTER);
+        wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
+        let after = tracked.snapshot().unwrap();
+        assert_eq!(after.input_revision, before.input_revision);
+        assert_eq!(after.layout_revision, before.layout_revision);
+        assert!(after.revision > before.revision);
+        child.event(EVENT_OBJECT_DRAGLEAVE);
+        wait(&mut witness, &tracker, receiver.0, Observation::Pending);
+        child.event(EVENT_OBJECT_DRAGENTER);
+        wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
+        // SAFETY: Releases only this private thread's own capture.
+        unsafe { ReleaseCapture().unwrap() };
+        child.event(EVENT_OBJECT_DRAGCOMPLETE);
+        wait(&mut witness, &tracker, receiver.0, Observation::Ended);
+        child.event(EVENT_OBJECT_DRAGSTART);
+        wait(&mut witness, &tracker, receiver.0, Observation::Invalid);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn another_root_same_thread_and_changed_press_are_never_admitted() {
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let root = Window::new(None);
+        let other = Window::new(None);
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(root.0).unwrap();
+        let thread = tracked.snapshot().unwrap().thread_id;
+        {
+            let mut witness = Witness::arm(tracked.clone(), thread, 1).unwrap();
+            witness.committed();
+            assert_eq!(witness.observe(2, other.0).unwrap(), Observation::Invalid);
+            assert_eq!(witness.observe(1, other.0).unwrap(), Observation::Invalid);
+        }
+        let mut witness = Witness::arm(tracked, thread, 1).unwrap();
+        witness.committed();
+        next_tick();
+        other.event(EVENT_OBJECT_DRAGSTART);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // A wake can describe an earlier fixture-window event. Only the
+            // rejection of the other root establishes the assertion.
+            let revision = tracker.revision();
+            match witness.observe(1, other.0) {
+                Err(Error::OutsideTarget) => break,
+                Ok(Observation::Pending) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "missing foreign root's drag event");
+                    tracker.wait_for_change(revision, Some(remaining)).unwrap();
+                }
+                other => panic!("unexpected witness result for another root: {other:?}"),
+            }
+        }
+        assert_eq!(witness.observe(1, other.0).unwrap(), Observation::Invalid);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_mismatched_capture_record_ends_the_original_witness() {
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let root = Window::new(None);
+        let receiver = Window::new(None);
+        let tracker = WindowTracker::new().unwrap();
+        let root = tracker.track(root.0).unwrap();
+        let thread = root.snapshot().unwrap().thread_id;
+        let mut witness = Witness::arm(root, thread, 1).unwrap();
+        witness.committed();
+        next_tick();
+        // Exercise the callback consumer with a mismatched thread. A native
+        // capture notification's thread field is supplied by Windows.
+        let other = std::thread::spawn(|| {
+            // SAFETY: Reads the calling thread's identifier only.
+            unsafe { GetCurrentThreadId() }
+        })
+        .join()
+        .unwrap();
+        let registry = witness.root.drag_witness_registry();
+        // SAFETY: Reads Windows' monotonic WinEvent clock only.
+        let mut capture = super::event(EVENT_SYSTEM_CAPTURESTART, receiver.0.0 as usize, unsafe {
+            GetTickCount()
+        });
+        capture.thread = other;
+        assert!(registry.record(capture));
+        assert_eq!(
+            witness.observe(1, receiver.0).unwrap(),
+            Observation::Invalid
+        );
+        assert_eq!(
+            witness.observe(1, receiver.0).unwrap(),
+            Observation::Invalid
+        );
+    })
+    .join()
+    .unwrap();
+}

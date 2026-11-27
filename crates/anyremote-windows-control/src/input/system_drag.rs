@@ -1,0 +1,261 @@
+//! A witnessed handoff of one accepted left press to the Windows drag receiver.
+//! No external HWND is tracked, marked, messaged or granted standalone input.
+use super::*;
+
+mod receiver;
+pub(crate) mod witness;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Ready,
+    AwaitingEvidence,
+}
+
+impl Route {
+    pub(super) fn require_up(self) -> Result<(), Error> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::AwaitingEvidence => Err(Error::CleanupPending),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureRoute {
+    None,
+    Scoped,
+    System(HWND),
+}
+
+pub(super) fn capture_route(
+    captures: [HWND; 2],
+    mut authorized: impl FnMut(HWND) -> Result<bool, Error>,
+) -> Result<CaptureRoute, Error> {
+    let mut scoped = false;
+    let mut foreign = None;
+    for capture in captures.into_iter().filter(|hwnd| !hwnd.0.is_null()) {
+        if authorized(capture)? {
+            scoped = true;
+        } else {
+            foreign = Some(capture);
+        }
+    }
+    if let Some(foreign) = foreign {
+        if captures != [foreign, foreign] {
+            return Err(Error::OutsideTarget);
+        }
+        Ok(CaptureRoute::System(foreign))
+    } else if scoped {
+        Ok(CaptureRoute::Scoped)
+    } else {
+        Ok(CaptureRoute::None)
+    }
+}
+
+pub(super) struct Drag {
+    root: TrackedWindow,
+    thread: u32,
+    epoch: u64,
+    witness: witness::Witness,
+    receiver: Option<receiver::Receiver>,
+    confirmed_in_target: bool,
+    last_position: POINT,
+    invalid: bool,
+}
+
+impl Drag {
+    pub(super) fn arm(root: TrackedWindow, thread: u32, epoch: u64, point: POINT) -> Option<Self> {
+        // This optional capability must not turn a valid ordinary click into a
+        // failure. No process/thread handles or HWND markers are created here.
+        let witness = witness::Witness::arm(root.clone(), thread, epoch).ok()?;
+        Some(Self {
+            root,
+            thread,
+            epoch,
+            witness,
+            receiver: None,
+            confirmed_in_target: false,
+            last_position: point,
+            invalid: false,
+        })
+    }
+
+    pub(super) fn committed(&mut self) {
+        self.witness.committed();
+    }
+
+    pub(super) fn handed_off(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    // Called only after SendInput accepted the exact normalized pixel. This is
+    // submitted position ownership, not a claim that the APP processed a MOVE.
+    pub(super) fn moved(&mut self, window: WindowId, point: POINT) {
+        if window != self.root.id() {
+            self.invalid = true;
+        } else {
+            self.last_position = point;
+        }
+    }
+
+    pub(super) fn route(
+        &mut self,
+        epoch: u64,
+        current: &WindowSnapshot,
+        capture: HWND,
+        destination: POINT,
+    ) -> Result<Route, Error> {
+        self.scope(epoch, current)?;
+        self.destination(current, destination)?;
+        if let Some(receiver) = &self.receiver {
+            if receiver.hwnd() != capture {
+                return Err(Error::OutsideTarget);
+            }
+            receiver.validate()?;
+        } else {
+            // The original strong root is retained from DOWN. Only an actual
+            // foreign capture incurs the additional native identity checks.
+            let origin = PointerOrigin::from_hit(self.root.clone(), self.root.hwnd())?;
+            if origin.thread_id() != self.thread {
+                return Err(Error::StaleTarget);
+            }
+            self.receiver = Some(receiver::Receiver::bind(&origin, capture)?);
+        }
+        let observation = self.witness.observe(epoch, capture)?;
+        // Recheck actual native routing after draining event evidence. Event
+        // receipt alone never supplies the current capture or foreground owner.
+        self.receiver.as_ref().unwrap().validate()?;
+        self.destination(current, destination)?;
+        // Retaining a receiver alone is not proof of this press's handoff. Only
+        // a live InTarget observation after both native checks can confirm it.
+        witnessed_route(observation, &mut self.confirmed_in_target)
+    }
+
+    // A completed handoff is not an ordinary capture-free gesture. Permit only
+    // the actual owned UP at its last submitted point in the original root;
+    // subsequent MOVE never silently changes back to an ordinary route.
+    pub(super) fn complete(
+        &mut self,
+        epoch: u64,
+        current: &WindowSnapshot,
+        destination: POINT,
+    ) -> Result<(), Error> {
+        self.scope(epoch, current)?;
+        self.destination(current, destination)?;
+        let receiver = self.receiver.as_ref().ok_or(Error::OutsideTarget)?.hwnd();
+        let observation = self.witness.observe(epoch, receiver)?;
+        let captures = [
+            gui_info(current.thread_id)?.hwndCapture,
+            gui_info(0)?.hwndCapture,
+        ];
+        // SAFETY: Read-only foreground and capture provenance checks. No
+        // message or marker is sent to the former system receiver.
+        let foreground = unsafe { GetForegroundWindow() };
+        ended_route(
+            self.confirmed_in_target,
+            observation,
+            current.hwnd,
+            foreground,
+            captures,
+            |capture| {
+                // SAFETY: Read-only thread query; the retained root is revalidated.
+                Ok(belongs(current.hwnd, capture)
+                    && unsafe { GetWindowThreadProcessId(capture, None) } == self.thread)
+            },
+        )?;
+        self.scope(epoch, current)?;
+        self.destination(current, destination)
+    }
+
+    fn scope(&self, epoch: u64, current: &WindowSnapshot) -> Result<(), Error> {
+        if self.invalid
+            || epoch != self.epoch
+            || current.id != self.root.id()
+            || current.thread_id != self.thread
+        {
+            return Err(Error::StaleInput);
+        }
+        self.root.validate()
+    }
+
+    fn destination(&self, current: &WindowSnapshot, destination: POINT) -> Result<(), Error> {
+        let _dpi = DpiScope::new()?;
+        // SAFETY: A completed receiver can disappear or yield foreground. The
+        // old retained root must still be the actual foreground root.
+        if unsafe { GetForegroundWindow() } != current.hwnd {
+            return Err(Error::NotForeground);
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: Read-only physical cursor query into caller-owned storage.
+        unsafe { GetCursorPos(&mut cursor) }
+            .map_err(|e| Error::native("read system drag cursor", e))?;
+        // SAFETY: Read only the fixed physical left-button state. This does not
+        // identify a concurrent person's same-button press; native ownership
+        // remains cooperative and the witness must still match this gesture.
+        let left_down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
+        if !same_position(cursor, self.last_position, left_down) {
+            return Err(Error::OutsideTarget);
+        }
+        for point in [cursor, destination] {
+            if !current.client.contains(point.x, point.y) {
+                return Err(Error::OutsideTarget);
+            }
+            // SAFETY: Read-only hit test; neither the receiver nor APP is messaged.
+            let hit = unsafe { WindowFromPoint(point) };
+            if !belongs(current.hwnd, hit) {
+                return Err(Error::OutsideTarget);
+            }
+        }
+        self.root.validate()?;
+        Ok(())
+    }
+}
+
+fn ended_route(
+    confirmed_in_target: bool,
+    observation: witness::Observation,
+    root: HWND,
+    foreground: HWND,
+    captures: [HWND; 2],
+    mut same_root: impl FnMut(HWND) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    if !confirmed_in_target {
+        return Err(Error::OutsideTarget);
+    }
+    if foreground != root {
+        return Err(Error::NotForeground);
+    }
+    for capture in captures.into_iter().filter(|capture| !capture.0.is_null()) {
+        if !same_root(capture)? {
+            return Err(Error::OutsideTarget);
+        }
+    }
+    match observation {
+        witness::Observation::Ended => Ok(()),
+        witness::Observation::Pending | witness::Observation::InTarget => {
+            Err(Error::CleanupPending)
+        }
+        witness::Observation::Invalid => Err(Error::OutsideTarget),
+    }
+}
+
+fn witnessed_route(
+    observation: witness::Observation,
+    confirmed: &mut bool,
+) -> Result<Route, Error> {
+    match observation {
+        witness::Observation::InTarget => {
+            *confirmed = true;
+            Ok(Route::Ready)
+        }
+        witness::Observation::Pending => Ok(Route::AwaitingEvidence),
+        witness::Observation::Ended | witness::Observation::Invalid => Err(Error::OutsideTarget),
+    }
+}
+
+fn same_position(current: POINT, submitted: POINT, left_down: bool) -> bool {
+    left_down && current.x == submitted.x && current.y == submitted.y
+}
+
+#[cfg(test)]
+mod tests;

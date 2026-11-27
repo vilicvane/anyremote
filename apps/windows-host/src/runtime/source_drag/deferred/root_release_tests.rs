@@ -1,0 +1,401 @@
+//! The root loop and held button are models. HWND identity, catalog seals,
+//! actor queues and correlated replies are real; these tests send no input.
+use super::*;
+
+fn with_pending(
+    test: impl FnOnce(&mut Runtime, &TrackedWindow, &Scope, &mut mpsc::Receiver<Outbound>)
+    + Send
+    + 'static,
+) {
+    run(move || {
+        let window = Window::new();
+        let (mut runtime, _peer, old_events, _) = broker_runtime(false, false);
+        let target = runtime.tracker.track(window.0).unwrap();
+        runtime.catalog.authorize(target.clone(), false).unwrap();
+        seal(&mut runtime);
+        let scope = scope(&runtime, &target);
+        let (sender, mut events) = mpsc::channel(128);
+        runtime.clients.get_mut(&scope.connection).unwrap().events = sender.into();
+        drop(old_events);
+        runtime.input_with(
+            scope.connection,
+            &motion(&scope, 100),
+            |_| Some(scope.clone()),
+            |rt, _, request| {
+                let reads = Cell::new(0);
+                let commits = RefCell::new(Vec::new());
+                let done = attempt(rt, &scope, request, &reads, &commits, || {
+                    prewrite_read(|| Err(ControlError::StateChanged))
+                });
+                assert!(!done);
+                assert_eq!(reads.get(), 1);
+                assert!(commits.borrow().is_empty());
+                done
+            },
+        );
+        assert!(runtime.hit_tests.drag.pending.is_some());
+        assert!(replies(&mut events).is_empty());
+        test(&mut runtime, &target, &scope, &mut events);
+    });
+}
+
+fn left_up(scope: &Scope) -> InputRequest {
+    let mut request = motion(scope, 200);
+    request.observe_root_drag = None;
+    request.command = InputCommand::Button {
+        epoch: scope.input.keyboard.epoch,
+        mapping_id: scope.mapping_floor,
+        point: [10, 20],
+        button: anyremote_session::Button::Left,
+        down: false,
+    };
+    request
+}
+
+fn queue_up(runtime: &mut Runtime, target: &TrackedWindow, scope: &Scope) {
+    assert!(
+        runtime.queue_root_release_if(scope.connection, &left_up(scope), |_, pending| {
+            target.validate().is_ok() && pending == scope // Modeled same native root loop.
+        })
+    );
+}
+
+fn next_seal(runtime: &mut Runtime, target: &TrackedWindow) {
+    native_test_desktop::state_change_marker(&runtime.tracker, target);
+    seal(runtime);
+}
+
+#[test]
+fn full_move_lane_keeps_one_root_up_last_until_a_new_real_seal() {
+    with_pending(|runtime, target, scope, events| {
+        let deadline = runtime.held_move_deadline();
+        for id in 101..100 + CAPACITY as u64 {
+            runtime.input_with(
+                scope.connection,
+                &motion(scope, id),
+                |_| Some(scope.clone()),
+                |_, _, _| panic!("queued MOVE entered native input"),
+            );
+        }
+        assert_eq!(
+            runtime
+                .hit_tests
+                .drag
+                .pending
+                .as_ref()
+                .unwrap()
+                .requests
+                .len(),
+            CAPACITY
+        );
+        queue_up(runtime, target, scope);
+        assert_eq!(runtime.held_move_deadline(), deadline);
+        assert_eq!(
+            runtime
+                .hit_tests
+                .drag
+                .pending
+                .as_ref()
+                .unwrap()
+                .requests
+                .len(),
+            CAPACITY + 1
+        );
+        assert!(!runtime.queue_root_release_if(scope.connection, &left_up(scope), |_, _| true));
+        let mut duplicate = left_up(scope);
+        duplicate.id = RequestId::new(201).unwrap();
+        runtime.input(scope.connection, &duplicate);
+        runtime.input(scope.connection, &motion(scope, 202));
+        assert_eq!(replies(events), [(201, false), (202, false)]);
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("same seal released root UP"),
+        );
+        native_test_desktop::state_change_marker(&runtime.tracker, target);
+        assert_ne!(runtime.observed, runtime.tracker.revision());
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("unsealed event released root UP"),
+        );
+        seal(runtime);
+        let reads = Cell::new(0);
+        let commits = RefCell::new(Vec::new());
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |rt, _, request| {
+                if is_left_up(request) {
+                    assert_eq!(commits.borrow().len(), CAPACITY, "UP overtook MOVE");
+                }
+                attempt(rt, scope, request, &reads, &commits, || {
+                    prewrite_read(|| target.snapshot())
+                })
+            },
+        );
+        let expected: Vec<_> = (100..100 + CAPACITY as u64).chain([200]).collect();
+        assert_eq!(*commits.borrow(), expected);
+        assert_eq!(
+            replies(events),
+            expected
+                .into_iter()
+                .map(|id| (id, true))
+                .collect::<Vec<_>>()
+        );
+        assert!(runtime.hit_tests.drag.pending.is_none());
+        runtime.advance_held_moves_with(|_| Some(scope.clone()), |_, _, _| panic!("UP replayed"));
+        assert!(replies(events).is_empty());
+    });
+}
+
+#[test]
+fn typed_native_no_write_keeps_the_original_deadline_and_up_behind_moves() {
+    with_pending(|runtime, target, scope, events| {
+        runtime.input_with(
+            scope.connection,
+            &motion(scope, 101),
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("MOVE overtook no-write"),
+        );
+        queue_up(runtime, target, scope);
+        let deadline = runtime.held_move_deadline();
+        next_seal(runtime, target);
+        let reads = Cell::new(0);
+        let commits = RefCell::new(Vec::new());
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |rt, _, request| {
+                assert_eq!(request.id.get(), 100);
+                // The try-move AwaitingObservation result is an explicit no-write,
+                // distinct from a terminal InputController StateChanged error.
+                attempt(rt, scope, request, &reads, &commits, || {
+                    Err(awaiting_observation())
+                })
+            },
+        );
+        assert_eq!(reads.get(), 1);
+        assert!(commits.borrow().is_empty());
+        assert!(replies(events).is_empty());
+        assert_eq!(runtime.held_move_deadline(), deadline);
+        runtime.advance_held_moves_with(|_| Some(scope.clone()), |_, _, _| panic!("no new seal"));
+        next_seal(runtime, target);
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |rt, _, request| {
+                attempt(rt, scope, request, &reads, &commits, || {
+                    prewrite_read(|| target.snapshot())
+                })
+            },
+        );
+        assert_eq!(*commits.borrow(), [100, 101, 200]);
+        assert_eq!(replies(events), [(100, true), (101, true), (200, true)]);
+        assert_eq!(reads.get(), 4);
+    });
+}
+
+#[test]
+fn terminal_slot_requires_same_press_left_up_and_current_root_loop() {
+    with_pending(|runtime, target, scope, events| {
+        let up = left_up(scope);
+        assert!(!runtime.queue_root_release_if(scope.connection, &up, |_, _| false));
+        for changed in 0..6 {
+            let mut request = up.clone();
+            let mut connection = scope.connection;
+            match changed {
+                0 => connection += 1,
+                1 => request.attachment += 1,
+                2 => {
+                    if let InputCommand::Button { epoch, .. } = &mut request.command {
+                        *epoch -= 1;
+                    }
+                }
+                3 => request.observe_root_drag = Some(RequestId::new(99).unwrap()),
+                4 => {
+                    if let InputCommand::Button { button, .. } = &mut request.command {
+                        *button = anyremote_session::Button::Right;
+                    }
+                }
+                _ => {
+                    if let InputCommand::Button { down, .. } = &mut request.command {
+                        *down = true;
+                    }
+                }
+            }
+            assert!(
+                !runtime.queue_root_release_if(connection, &request, |_, _| true),
+                "changed field {changed}"
+            );
+        }
+        assert_eq!(
+            runtime
+                .hit_tests
+                .drag
+                .pending
+                .as_ref()
+                .unwrap()
+                .requests
+                .len(),
+            1
+        );
+        let mut stale = up.clone();
+        if let InputCommand::Button { epoch, .. } = &mut stale.command {
+            *epoch -= 1;
+        }
+        runtime.input_with(
+            scope.connection,
+            &stale,
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("old epoch UP reached controller"),
+        );
+        assert_eq!(replies(events), [(200, false)]);
+        assert!(runtime.hit_tests.drag.pending.is_some());
+        queue_up(runtime, target, scope);
+    });
+}
+
+#[test]
+fn expiry_scope_change_release_and_disconnect_cancel_the_queued_up() {
+    for ended in 0..4 {
+        with_pending(move |runtime, target, scope, events| {
+            queue_up(runtime, target, scope);
+            match ended {
+                0 => {
+                    runtime.hit_tests.drag.pending.as_mut().unwrap().deadline = Instant::now();
+                    runtime.advance_held_moves_with(
+                        |_| Some(scope.clone()),
+                        |_, _, _| panic!("expired UP"),
+                    );
+                }
+                1 => {
+                    let mut changed = scope.clone();
+                    changed.input.keyboard.epoch += 1;
+                    runtime.advance_held_moves_with(
+                        |_| Some(changed.clone()),
+                        |_, _, _| panic!("new scope UP"),
+                    );
+                }
+                2 => {
+                    let mut release = left_up(scope);
+                    release.id = RequestId::new(201).unwrap();
+                    release.command = InputCommand::Release;
+                    let called = Cell::new(0);
+                    runtime.input_with(
+                        scope.connection,
+                        &release,
+                        |_| Some(scope.clone()),
+                        |rt, _, request| {
+                            assert!(rt.hit_tests.drag.pending.is_none());
+                            assert!(matches!(request.command, InputCommand::Release));
+                            called.set(called.get() + 1);
+                            true
+                        },
+                    );
+                    assert_eq!(called.get(), 1);
+                }
+                _ => runtime.disconnect(scope.connection),
+            }
+            assert!(runtime.hit_tests.drag.pending.is_none());
+            assert_eq!(replies(events), [(100, false), (200, false)], "end {ended}");
+            runtime.advance_held_moves_with(
+                |_| Some(scope.clone()),
+                |_, _, _| panic!("cancelled UP replayed"),
+            );
+            assert!(replies(events).is_empty());
+        });
+    }
+}
+
+#[test]
+fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
+    with_pending(|runtime, target, scope, events| {
+        runtime.hit_tests.drag.active = Some(Press {
+            query: Query {
+                connection: scope.connection,
+                request: scope.hit,
+                attachment: scope.attachment,
+                mapping: scope.mapping_floor,
+                window: scope.window,
+                point: [10, 20],
+            },
+            original: target.snapshot().unwrap(),
+            anchor: [10, 20],
+            epoch: scope.input.keyboard.epoch,
+            observe_resize: false,
+            motion: Motion::Undecided,
+        });
+        queue_up(runtime, target, scope);
+        next_seal(runtime, target);
+        let attempts = Cell::new(0);
+        runtime.advance_held_moves_with(
+            |rt| rt.hit_tests.drag.active.as_ref().map(|_| scope.clone()),
+            |rt, connection, request| {
+                assert_eq!(
+                    request.id.get(),
+                    100,
+                    "UP reached input after rejected MOVE"
+                );
+                attempts.set(attempts.get() + 1);
+                // Real input_once rejects the deliberately unattached request
+                // before native input, and clears the modeled Press itself.
+                let done = rt.input_once(connection, request);
+                assert!(done);
+                assert!(rt.hit_tests.drag.active.is_none());
+                done
+            },
+        );
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(replies(events), [(100, false), (200, false)]);
+        assert!(runtime.hit_tests.drag.pending.is_none());
+    });
+}
+
+#[test]
+fn authority_revoked_between_moves_rejects_the_remaining_move_and_up() {
+    with_pending(|runtime, target, scope, events| {
+        runtime.input_with(
+            scope.connection,
+            &motion(scope, 101),
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("MOVE overtook the pending gesture"),
+        );
+        queue_up(runtime, target, scope);
+        next_seal(runtime, target);
+        let authority = runtime.authority.info().revision;
+        let cleanup_lease = runtime.state.snapshot().lease;
+        assert!(matches!(cleanup_lease, LeaseState::Releasing { .. }));
+        let reads = Cell::new(0);
+        let commits = RefCell::new(Vec::new());
+        runtime.advance_held_moves_with(
+            |rt| rt.authority.allowed().then(|| scope.clone()),
+            |rt, _, request| {
+                assert_eq!(request.id.get(), 100, "input entered after revocation");
+                let done = attempt(rt, scope, request, &reads, &commits, || {
+                    prewrite_read(|| target.snapshot())
+                });
+                assert!(done);
+                // The native loop/input remain models, but revocation and its
+                // retirement path are real. This occurs while the actor owns
+                // the local draining FIFO, before its next MOVE or terminal UP.
+                rt.retire_for_shutdown().unwrap();
+                assert!(!rt.authority.allowed());
+                assert!(rt.authority.info().revision > authority);
+                done
+            },
+        );
+        assert_eq!(reads.get(), 1);
+        assert_eq!(*commits.borrow(), [100]);
+        assert_eq!(replies(events), [(100, true), (101, false), (200, false)]);
+        assert!(runtime.hit_tests.drag.pending.is_none());
+        runtime.advance_held_moves_with(
+            |rt| rt.authority.allowed().then(|| scope.clone()),
+            |_, _, _| panic!("revoked input replayed"),
+        );
+        assert!(replies(events).is_empty());
+        // The fixture's inert broker has not confirmed its earlier release.
+        // Cancelling this modeled gesture must not manufacture key cleanup.
+        assert_eq!(runtime.state.snapshot().lease, cleanup_lease);
+        assert!(matches!(
+            runtime.poll_cleanup(false),
+            CleanupResult::Pending { .. }
+        ));
+        assert_eq!(runtime.state.snapshot().lease, cleanup_lease);
+    });
+}

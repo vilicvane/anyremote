@@ -23,6 +23,9 @@ mod cancel_mode;
 mod capture;
 mod desktop_input;
 mod gesture;
+#[cfg(test)]
+mod held_move_tests;
+pub(crate) mod system_drag;
 use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
 use gesture::DesktopGesture;
@@ -43,6 +46,22 @@ pub struct ScreenPoint {
     pub x: i32,
     /// Vertical physical screen coordinate.
     pub y: i32,
+}
+
+struct PreparedMotion {
+    input: MOUSEINPUT,
+    point: POINT,
+    window: WindowId,
+}
+
+/// Result of one attempt to move the pointer during an owned left-button press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum HeldPointerMove {
+    /// Windows accepted the native movement.
+    Applied,
+    /// No movement was submitted. The geometry or capture handoff needs a fresh observation.
+    AwaitingObservation,
 }
 
 /// Independent cleanup results. Keyboard cleanup always proceeds. Mouse UPs
@@ -190,6 +209,7 @@ pub struct InputController {
     // Provenance only. Buttons remains the sole accepted-DOWN state.
     pointer_targets: Vec<(Button, PointerTarget)>,
     gesture: RefCell<DesktopGesture>,
+    system_drag: RefCell<Option<system_drag::Drag>>,
     scope: Rc<RefCell<Vec<TrackedWindow>>>,
     desktop: Desktop,
     // SendInput and the desktop eligibility checks must run on the same UI thread.
@@ -241,6 +261,7 @@ impl InputController {
             buttons: Buttons::default(),
             pointer_targets: Vec::new(),
             gesture: RefCell::default(),
+            system_drag: RefCell::default(),
             scope,
             desktop,
             _thread: PhantomData,
@@ -389,6 +410,18 @@ impl InputController {
             {
                 return Err(Error::StaleGeometry);
             }
+            let mut drag = if button == Button::Left {
+                system_drag::Drag::arm(
+                    target.clone(),
+                    current.thread_id,
+                    epoch,
+                    screen_point(&current, point)?,
+                )
+            } else {
+                None
+            };
+            // Optional event arming does not touch the HWND or yield through an
+            // APP message. Keep the ordinary final physical hit/capture check.
             let motion = self.absolute_mouse(&current, point)?;
             self.buttons.set(
                 button,
@@ -400,6 +433,10 @@ impl InputController {
             )?;
             self.pointer_targets
                 .push((button, PointerTarget::Window(target)));
+            if let Some(drag) = &mut drag {
+                drag.committed();
+            }
+            *self.system_drag.borrow_mut() = drag;
             Ok(())
         })();
         result.map_err(|error| self.fail(error))?;
@@ -449,13 +486,48 @@ impl InputController {
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
         let result = self
-            .pointer_geometry(geometry)
-            .and_then(|current| inject_mouse(self.absolute_mouse(&current, point)?));
+            .prepare_pointer_move(epoch, geometry, point, false)
+            .and_then(|motion| self.inject_pointer_motion(motion.ok_or(Error::StateChanged)?));
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Attempts one movement for the original window's synchronized, held left button.
+    ///
+    /// Unlike [`Self::move_pointer`], this method can report
+    /// [`HeldPointerMove::AwaitingObservation`] before native input submission,
+    /// leaving the press owned. Wait for a tracker change, revalidate the same
+    /// gesture and recompute its client point against the fresh window before
+    /// trying again. Keep the wait bounded and retain the order of moves and UP.
+    /// On loss of the gesture or its deadline, use [`Self::release_all`].
+    /// A native submission error is terminal and uses normal controller cleanup.
+    pub fn try_move_held_pointer(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+    ) -> Result<HeldPointerMove, ControlError> {
+        self.check_epoch(epoch)?;
+        let original = self.pointer_targets.iter().any(|(button, target)| {
+            *button == Button::Left
+                && matches!(target, PointerTarget::Window(root) if root.id() == geometry.id)
+        });
+        if !original || !self.only_left_owned() {
+            return Err(ControlError {
+                cause: ControlFailure::Native(Error::StaleInput),
+                cleanup: None,
+            });
+        }
+        let result = submit_held_move(
+            self.prepare_pointer_move(epoch, geometry, point, true),
+            |motion| self.inject_pointer_motion(motion),
+        );
         result.map_err(|error| self.fail(error))
     }
 
     /// Presses a physical button with its position in one native input record.
-    /// An owned UP checks the original desktop, even after geometry/focus changed.
+    /// An owned UP checks the original desktop and rejects unrecognized capture,
+    /// even after geometry/focus changed. A witnessed system drag may complete
+    /// only at the actual cursor inside its still-authorized original root.
     /// Its point is ignored; preceding ordered moves determine the release position.
     pub fn button(
         &mut self,
@@ -468,13 +540,25 @@ impl InputController {
         self.check_epoch(epoch)?;
         let result = (|| {
             let newly_owned = down && !self.buttons.contains(button);
+            let mut drag = None;
             let prepared = if newly_owned {
                 let current = self.pointer_geometry(geometry)?;
                 let target = self.keyboard.backend().find(geometry.id)?;
+                if button == Button::Left {
+                    drag = system_drag::Drag::arm(
+                        target.clone(),
+                        current.thread_id,
+                        epoch,
+                        screen_point(&current, point)?,
+                    );
+                }
                 Some((self.absolute_mouse(&current, point)?, target))
             } else {
                 None
             };
+            if !down && self.buttons.contains(button) {
+                self.check_button_up(epoch, button)?;
+            }
             self.buttons.set(
                 button,
                 down,
@@ -488,6 +572,12 @@ impl InputController {
                     .push((button, PointerTarget::Window(target)));
             } else if !self.buttons.contains(button) {
                 self.pointer_targets.retain(|(owned, _)| *owned != button);
+            }
+            if let Some(drag) = &mut drag {
+                drag.committed();
+            }
+            if newly_owned || !self.buttons.contains(Button::Left) {
+                *self.system_drag.borrow_mut() = drag;
             }
             Ok(())
         })();
@@ -627,6 +717,8 @@ impl InputController {
         }
     }
     fn release_pointer(&mut self) -> Result<(), Error> {
+        // Cancellation never becomes permission for a normal system drop.
+        self.system_drag.borrow_mut().take();
         if self.buttons.is_empty() {
             return Ok(());
         }
@@ -680,6 +772,39 @@ impl InputController {
         Ok(current)
     }
 
+    // None is an unsubmitted movement waiting for a geometry or capture
+    // observation. Native input and its error handling follow this step.
+    fn prepare_pointer_move(
+        &self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+        wait_for_observation: bool,
+    ) -> Result<Option<PreparedMotion>, Error> {
+        let Some(current) =
+            observed_move_geometry(self.pointer_geometry(geometry), wait_for_observation)?
+        else {
+            return Ok(None);
+        };
+        let point = screen_point(&current, point)?;
+        match self.pointer_route(epoch, &current, point, true)? {
+            system_drag::Route::Ready => Ok(Some(PreparedMotion {
+                input: absolute_motion(point)?,
+                point,
+                window: current.id,
+            })),
+            system_drag::Route::AwaitingEvidence => Ok(None),
+        }
+    }
+
+    fn inject_pointer_motion(&self, prepared: PreparedMotion) -> Result<(), Error> {
+        inject_mouse(prepared.input)?;
+        if let Some(drag) = self.system_drag.borrow_mut().as_mut() {
+            drag.moved(prepared.window, prepared.point);
+        }
+        Ok(())
+    }
+
     fn foreign_click_input(&self, target: &WindowSnapshot) -> Result<(), Error> {
         // A new click carries no keyboard ownership. Even an ordinary foreign
         // key may be used by an application's drag gesture, so reject all held keys.
@@ -705,19 +830,46 @@ impl InputController {
         Ok(())
     }
     fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
+        self.pointer_route(0, current, point, false).map(|_| ())
+    }
+    fn pointer_route(
+        &self,
+        epoch: u64,
+        current: &WindowSnapshot,
+        point: POINT,
+        allow_system: bool,
+    ) -> Result<system_drag::Route, Error> {
         let _dpi = DpiScope::new()?;
-        let mut scoped_capture = false;
-        for thread in [current.thread_id, 0] {
-            let capture = gui_info(thread)?.hwndCapture;
-            if !capture.0.is_null() {
-                if !self.keyboard.backend().contains_native(capture)? {
-                    return Err(Error::OutsideTarget);
-                }
-                scoped_capture = true;
+        let captures = [
+            gui_info(current.thread_id)?.hwndCapture,
+            gui_info(0)?.hwndCapture,
+        ];
+        let route = system_drag::capture_route(captures, |capture| {
+            self.keyboard.backend().contains_native(capture)
+        })?;
+        if let system_drag::CaptureRoute::System(capture) = route {
+            if !allow_system || !self.only_left_owned() {
+                return Err(Error::OutsideTarget);
             }
+            return self
+                .system_drag
+                .borrow_mut()
+                .as_mut()
+                .ok_or(Error::OutsideTarget)?
+                .route(epoch, current, capture, point);
         }
-        if !self.buttons.is_empty() && scoped_capture {
-            return Ok(());
+        if self
+            .system_drag
+            .borrow()
+            .as_ref()
+            .is_some_and(system_drag::Drag::handed_off)
+        {
+            // A system handoff cannot silently become a new ordinary gesture.
+            // Only its original owned UP has a separately checked completion.
+            return Err(Error::OutsideTarget);
+        }
+        if !self.buttons.is_empty() && route == system_drag::CaptureRoute::Scoped {
+            return Ok(system_drag::Route::Ready);
         }
         if !current.client.contains(point.x, point.y) {
             return Err(Error::OutsideTarget);
@@ -725,7 +877,7 @@ impl InputController {
         // SAFETY: Hit test of a value coordinate, without sending window messages.
         let hit = unsafe { WindowFromPoint(point) };
         if belongs(current.hwnd, hit) {
-            Ok(())
+            Ok(system_drag::Route::Ready)
         } else {
             Err(Error::OutsideTarget)
         }
@@ -737,26 +889,103 @@ impl InputController {
     ) -> Result<MOUSEINPUT, Error> {
         let POINT { x, y } = screen_point(current, point)?;
         self.pointer_destination(current, POINT { x, y })?;
-        let _dpi = DpiScope::new()?;
-        // SAFETY: Value-only metrics queried under physical-pixel awareness.
-        let (left, top, width, height) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-        Ok(MOUSEINPUT {
-            dx: normalize(x, left, width)?,
-            dy: normalize(y, top, height)?,
-            dwFlags: MOUSEEVENTF_MOVE
-                | MOUSEEVENTF_ABSOLUTE
-                | MOUSEEVENTF_VIRTUALDESK
-                | MOUSEEVENTF_MOVE_NOCOALESCE,
-            ..Default::default()
-        })
+        absolute_motion(POINT { x, y })
     }
+
+    fn only_left_owned(&self) -> bool {
+        self.buttons.contains(Button::Left)
+            && Button::ALL
+                .into_iter()
+                .all(|button| button == Button::Left || !self.buttons.contains(button))
+    }
+
+    fn check_button_up(&self, epoch: u64, button: Button) -> Result<(), Error> {
+        let target = self
+            .pointer_targets
+            .iter()
+            .find_map(|(owned, target)| {
+                if *owned == button
+                    && let PointerTarget::Window(target) = target
+                {
+                    return Some(target);
+                }
+                None
+            })
+            .ok_or(Error::StaleTarget)?;
+        let source = target.capture_for_cleanup()?.unwrap_or_default();
+        let foreground = gui_info(0)?.hwndCapture;
+        let route = system_drag::capture_route([source, foreground], |capture| {
+            let member = self
+                .scope
+                .borrow()
+                .iter()
+                .find(|member| belongs(member.hwnd(), capture))
+                .cloned();
+            if let Some(member) = member {
+                member.validate_cleanup_identity()?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        let handed_off = self
+            .system_drag
+            .borrow()
+            .as_ref()
+            .is_some_and(system_drag::Drag::handed_off);
+        if !handed_off && !matches!(route, system_drag::CaptureRoute::System(_)) {
+            // Preserve ordinary owned release, including native root capture
+            // outside the client and a capture which has already ended.
+            return Ok(());
+        }
+        if button != Button::Left || !self.only_left_owned() {
+            return Err(Error::OutsideTarget);
+        }
+        let current = target.snapshot()?;
+        self.keyboard
+            .backend()
+            .ensure_target(&self.keyboard.state().pressed)?;
+        self.keyboard
+            .backend()
+            .eligible_target(&current, &self.keyboard.state().pressed)?;
+        let _dpi = DpiScope::new()?;
+        let mut cursor = POINT::default();
+        // SAFETY: Read-only physical position; UP never replays a missing MOVE.
+        unsafe { GetCursorPos(&mut cursor) }
+            .map_err(|e| Error::native("read system drag release point", e))?;
+        let mut drag = self.system_drag.borrow_mut();
+        let drag = drag.as_mut().ok_or(Error::OutsideTarget)?;
+        match route {
+            system_drag::CaptureRoute::System(capture) => {
+                drag.route(epoch, &current, capture, cursor)?.require_up()
+            }
+            system_drag::CaptureRoute::None | system_drag::CaptureRoute::Scoped => {
+                drag.complete(epoch, &current, cursor)
+            }
+        }
+    }
+}
+
+fn absolute_motion(POINT { x, y }: POINT) -> Result<MOUSEINPUT, Error> {
+    let _dpi = DpiScope::new()?;
+    // SAFETY: Value-only metrics queried under physical-pixel awareness.
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    Ok(MOUSEINPUT {
+        dx: normalize(x, left, width)?,
+        dy: normalize(y, top, height)?,
+        dwFlags: MOUSEEVENTF_MOVE
+            | MOUSEEVENTF_ABSOLUTE
+            | MOUSEEVENTF_VIRTUALDESK
+            | MOUSEEVENTF_MOVE_NOCOALESCE,
+        ..Default::default()
+    })
 }
 
 impl Drop for InputController {
@@ -1119,6 +1348,29 @@ fn desktop_menu_owner(target: &WindowSnapshot, info: &GUITHREADINFO) -> bool {
         && !info.hwndMenuOwner.0.is_null()
         && belongs(target.hwnd, info.hwndMenuOwner)
 }
+// Used only for the window geometry read, before checking the capture
+// recipient or submitting native input. Errors from those later stages must
+// never be converted into permission to replay a movement.
+fn observed_move_geometry<T>(
+    sample: Result<T, Error>,
+    wait_for_observation: bool,
+) -> Result<Option<T>, Error> {
+    match sample {
+        Err(Error::StateChanged | Error::StaleGeometry) if wait_for_observation => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+fn submit_held_move<T>(
+    prepared: Result<Option<T>, Error>,
+    inject: impl FnOnce(T) -> Result<(), Error>,
+) -> Result<HeldPointerMove, Error> {
+    match prepared? {
+        Some(motion) => inject(motion).map(|()| HeldPointerMove::Applied),
+        None => Ok(HeldPointerMove::AwaitingObservation),
+    }
+}
+
 fn check_geometry(geometry: &WindowSnapshot, current: &WindowSnapshot) -> Result<(), Error> {
     if geometry.id != current.id
         || geometry.input_revision != current.input_revision

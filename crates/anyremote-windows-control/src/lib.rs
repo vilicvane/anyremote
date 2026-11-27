@@ -34,7 +34,7 @@ pub use geometry::Rect;
 #[cfg(windows)]
 pub use input::{
     CleanupError, ClientPoint, ControlError, ControlFailure, DesktopInputController,
-    InputController, ScreenPoint,
+    HeldPointerMove, InputController, ScreenPoint,
 };
 #[cfg(windows)]
 pub use window::{TrackedWindow, WindowId, WindowSnapshot, WindowTracker};

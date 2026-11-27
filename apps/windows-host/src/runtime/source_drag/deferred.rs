@@ -1,5 +1,6 @@
-//! Retry only a held MOVE which never reached the native input controller.
-//! UP and cancellation never wait for this queue or for another captured frame.
+//! Wait for a fresh observation only when a held MOVE submitted no native input.
+//! In the root's own move/size loop, its user UP can follow those moves in order.
+//! Cancellation takes effect immediately. Neither path waits for video.
 use super::*;
 use std::{collections::VecDeque, fmt};
 
@@ -72,10 +73,28 @@ impl Pending {
     }
 
     fn push(&mut self, request: InputRequest) -> bool {
-        if self.requests.len() == CAPACITY {
+        if self.requests.len() >= CAPACITY || self.has_release() {
             return false;
         }
         self.requests.push_back(request);
+        true
+    }
+
+    fn has_release(&self) -> bool {
+        self.requests.back().is_some_and(is_left_up)
+    }
+
+    fn queue_release(&mut self, connection: u64, request: &InputRequest) -> bool {
+        if self.has_release()
+            || self.scope.connection != connection
+            || self.scope.attachment != request.attachment
+            || !self.scope.belongs_to_press(request)
+            || !is_left_up(request)
+        {
+            return false;
+        }
+        // The terminal UP has its own single slot after the bounded MOVE queue.
+        self.requests.push_back(request.clone());
         true
     }
 
@@ -95,6 +114,17 @@ impl Pending {
     }
 }
 
+fn is_left_up(request: &InputRequest) -> bool {
+    matches!(
+        request.command,
+        InputCommand::Button {
+            button: anyremote_session::Button::Left,
+            down: false,
+            ..
+        }
+    )
+}
+
 #[derive(Debug)]
 struct ProvenNoWrite;
 impl fmt::Display for ProvenNoWrite {
@@ -103,6 +133,10 @@ impl fmt::Display for ProvenNoWrite {
     }
 }
 impl std::error::Error for ProvenNoWrite {}
+
+pub(super) fn awaiting_observation() -> anyhow::Error {
+    ProvenNoWrite.into()
+}
 
 pub(super) fn prewrite_read<T>(
     read: impl FnOnce() -> std::result::Result<T, anyremote_windows_control::Error>,
@@ -221,7 +255,63 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn input(&mut self, connection: u64, request: &InputRequest) {
+        if let Some(pending) = &self.hit_tests.drag.pending
+            && pending.scope.connection == connection
+            && pending.scope.attachment == request.attachment
+        {
+            if pending.has_release() && !matches!(request.command, InputCommand::Release) {
+                self.reject_held_move(
+                    connection,
+                    request,
+                    "waiting for the preceding root gesture to finish",
+                    None,
+                );
+                return;
+            }
+            if self.queue_root_release_if(connection, request, |rt, scope| {
+                rt.live_held_scope().as_ref() == Some(scope) && rt.root_has_move_capture()
+            }) {
+                // Inside the root's own system move/size loop, keep the real UP
+                // behind the actual movement. The original deadline still applies.
+                return;
+            }
+        }
         self.input_with(connection, request, Self::live_held_scope, Self::input_once);
+    }
+
+    fn queue_root_release_if(
+        &mut self,
+        connection: u64,
+        request: &InputRequest,
+        eligible: impl FnOnce(&Self, &Scope) -> bool,
+    ) -> bool {
+        is_left_up(request)
+            && self.hit_tests.drag.pending.as_ref().is_some_and(|pending| {
+                Instant::now() < pending.deadline && eligible(self, &pending.scope)
+            })
+            && self
+                .hit_tests
+                .drag
+                .pending
+                .as_mut()
+                .is_some_and(|pending| pending.queue_release(connection, request))
+    }
+
+    fn root_has_move_capture(&self) -> bool {
+        let Some(press) = &self.hit_tests.drag.active else {
+            return false;
+        };
+        let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
+            return false;
+        };
+        // The window can still be moving while we decide whether to queue the
+        // UP. Only the original root's live GUI routing matters at this point.
+        view.target.id() == press.original.id
+            && native_loop(&view.target, &press.original).is_some_and(|gui| {
+                // SAFETY: Read-only foreground query on this controller's desktop.
+                gui.hwndCapture == view.target.hwnd()
+                    && unsafe { GetForegroundWindow() } == view.target.hwnd()
+            })
     }
 
     // The two callbacks separate retained ownership and the single attempt.
@@ -331,7 +421,19 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn advance_held_moves(&mut self) {
-        self.advance_held_moves_with(Self::live_held_scope, Self::input_once);
+        self.advance_held_moves_with(Self::live_held_scope, |rt, connection, request| {
+            if is_left_up(request) && !rt.root_has_move_capture() {
+                let cleanup = rt.release_view();
+                rt.reject_held_move(
+                    connection,
+                    request,
+                    "native root move or resize ended before ordered release",
+                    Some(cleanup),
+                );
+                return true;
+            }
+            rt.input_once(connection, request)
+        });
     }
 
     fn advance_held_moves_with(

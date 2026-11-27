@@ -1,0 +1,427 @@
+//! Tracks the source, destination and capture lifecycle of one accepted press.
+//!
+//! The hook stores only bounded WinEvent scalars while armed. UIA content,
+//! clipboard data and drag payloads are never queried. The caller separately
+//! validates the keyboard epoch, held left button, geometry and actual receiver.
+
+use crate::{Error, TrackedWindow, input::capture::PointerOrigin};
+use std::sync::{Arc, Mutex, Weak};
+use windows::Win32::{
+    Foundation::HWND, System::SystemInformation::GetTickCount, UI::WindowsAndMessaging::*,
+};
+
+const CAPACITY: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Event {
+    pub(crate) kind: u32,
+    pub(crate) hwnd: usize,
+    pub(crate) object: i32,
+    pub(crate) child: i32,
+    pub(crate) thread: u32,
+    pub(crate) time: u32,
+}
+
+#[derive(Default)]
+struct Inbox {
+    events: [Option<Event>; CAPACITY],
+    len: usize,
+    overflow: bool,
+}
+
+struct Armed {
+    root: usize,
+    thread: u32,
+    receiver: std::sync::atomic::AtomicUsize,
+    inbox: Mutex<Inbox>,
+}
+
+/// One input controller owns a desktop, so a tracker needs only one armed slot.
+#[derive(Default)]
+pub(crate) struct Registry(Mutex<Weak<Armed>>);
+
+impl Registry {
+    fn disarm(&self, armed: &Arc<Armed>) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.ptr_eq(&Arc::downgrade(armed)) {
+            *slot = Weak::new();
+        }
+    }
+
+    fn arm(&self, root: usize, thread: u32) -> Result<Arc<Armed>, Error> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.upgrade().is_some() {
+            return Err(Error::ControllerBusy);
+        }
+        let state = Arc::new(Armed {
+            root,
+            thread,
+            receiver: Default::default(),
+            inbox: Mutex::default(),
+        });
+        *slot = Arc::downgrade(&state);
+        Ok(state)
+    }
+
+    /// Called on the existing WinEvent thread. No native queries or allocations.
+    pub(crate) fn record(&self, event: Event) -> bool {
+        if !matches!(
+            event.kind,
+            EVENT_OBJECT_DRAGSTART
+                | EVENT_OBJECT_DRAGENTER
+                | EVENT_OBJECT_DRAGLEAVE
+                | EVENT_OBJECT_DRAGCANCEL
+                | EVENT_OBJECT_DRAGCOMPLETE
+                | EVENT_OBJECT_DRAGDROPPED
+                | EVENT_SYSTEM_CAPTURESTART
+                | EVENT_SYSTEM_CAPTUREEND
+                | EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_DESKTOPSWITCH
+                | EVENT_OBJECT_DESTROY
+        ) {
+            return false;
+        }
+        let Some(armed) = self.0.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else {
+            return false;
+        };
+        let relevant = match event.kind {
+            // A concurrent source makes it ambiguous which operation a shared
+            // system receiver is servicing, even inside the same desktop.
+            EVENT_OBJECT_DRAGSTART => true,
+            EVENT_OBJECT_DRAGENTER
+            | EVENT_OBJECT_DRAGLEAVE
+            | EVENT_OBJECT_DRAGCANCEL
+            | EVENT_OBJECT_DRAGCOMPLETE
+            | EVENT_OBJECT_DRAGDROPPED => event.thread == armed.thread,
+            EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND => true,
+            EVENT_SYSTEM_FOREGROUND => event.hwnd != armed.root,
+            EVENT_SYSTEM_DESKTOPSWITCH => true,
+            EVENT_OBJECT_DESTROY => {
+                event.hwnd != 0 && event.object == OBJID_WINDOW.0 && event.child == 0
+            }
+            _ => false,
+        };
+        if !relevant {
+            return false;
+        }
+        let mut inbox = armed.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        // A capture can be destroyed between its start and the first live
+        // receiver query. Other windows closing do not consume a press's budget.
+        if event.kind == EVENT_OBJECT_DESTROY
+            && event.hwnd != armed.receiver.load(std::sync::atomic::Ordering::Acquire)
+            && !inbox.events[..inbox.len]
+                .iter()
+                .flatten()
+                .any(|e| e.kind == EVENT_SYSTEM_CAPTURESTART && e.hwnd == event.hwnd)
+        {
+            return false;
+        }
+        let index = inbox.len;
+        if index == CAPACITY {
+            inbox.overflow = true;
+        } else {
+            inbox.events[index] = Some(event);
+            inbox.len += 1;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Observation {
+    /// The committed press can still acquire its source, destination or capture event.
+    Pending,
+    /// Source START, current same-root ENTER and this receiver's capture are witnessed.
+    InTarget,
+    /// A native completion/cancellation/drop or witnessed receiver capture end arrived.
+    Ended,
+    /// Conflicting, stale, overflowed or otherwise ambiguous evidence cannot recover.
+    Invalid,
+}
+
+#[derive(Default)]
+struct Model {
+    started: Option<Event>,
+    entered: Option<Event>,
+    capture: Option<Event>,
+    ended: Option<u32>,
+    invalid: bool,
+}
+
+impl Model {
+    fn observe(&self) -> Observation {
+        if self.invalid {
+            Observation::Invalid
+        } else if self.ended.is_some() {
+            Observation::Ended
+        } else if self.started.is_some() && self.entered.is_some() && self.capture.is_some() {
+            Observation::InTarget
+        } else {
+            Observation::Pending
+        }
+    }
+
+    fn event(&mut self, event: Event, boundary: u32, receiver: usize) {
+        if self.invalid {
+            return;
+        }
+        if let Some(end) = self.ended {
+            if not_before(event.time, end)
+                && matches!(
+                    event.kind,
+                    EVENT_OBJECT_DRAGSTART
+                        | EVENT_SYSTEM_CAPTURESTART
+                        | EVENT_SYSTEM_FOREGROUND
+                        | EVENT_SYSTEM_DESKTOPSWITCH
+                )
+            {
+                self.invalid = true;
+            }
+            return;
+        }
+        // The original child can capture before handoff. Once the system
+        // receiver acquired capture, a newer capture on another window ends it.
+        if event.hwnd != receiver
+            && event.kind == EVENT_SYSTEM_CAPTURESTART
+            && self
+                .capture
+                .is_some_and(|bound| not_before(event.time, bound.time))
+        {
+            self.invalid = true;
+            return;
+        }
+        if matches!(
+            event.kind,
+            EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND | EVENT_OBJECT_DESTROY
+        ) && event.hwnd != receiver
+        {
+            return;
+        }
+        // Strictly newer rejects an already queued previous press, including
+        // the ambiguous same-tick boundary. Wrapping is defined for < 2^31 ms.
+        let elapsed = event.time.wrapping_sub(boundary);
+        if elapsed == 0 || elapsed >= (1 << 31) {
+            self.invalid = true;
+            return;
+        }
+        match event.kind {
+            EVENT_OBJECT_DRAGSTART => {
+                if self.started.is_some()
+                    || self
+                        .capture
+                        .is_some_and(|capture| !not_before(capture.time, event.time))
+                {
+                    self.invalid = true;
+                } else {
+                    self.started = Some(event);
+                }
+            }
+            EVENT_OBJECT_DRAGENTER => {
+                if self
+                    .started
+                    .is_some_and(|start| not_before(event.time, start.time))
+                {
+                    self.entered = Some(event);
+                } else {
+                    self.invalid = true;
+                }
+            }
+            EVENT_OBJECT_DRAGLEAVE => self.entered = None,
+            EVENT_OBJECT_DRAGCANCEL | EVENT_OBJECT_DRAGCOMPLETE | EVENT_OBJECT_DRAGDROPPED => {
+                self.ended = Some(event.time);
+            }
+            EVENT_SYSTEM_CAPTURESTART if event.hwnd == receiver => {
+                // A different thread's capture notification can be delivered
+                // before the source notification. Keep it pending, then check
+                // the native timestamps when START arrives.
+                if self.capture.is_none()
+                    && self
+                        .started
+                        .is_none_or(|start| not_before(event.time, start.time))
+                {
+                    self.capture = Some(event);
+                } else {
+                    self.invalid = true;
+                }
+            }
+            EVENT_SYSTEM_CAPTUREEND | EVENT_OBJECT_DESTROY if event.hwnd == receiver => {
+                self.ended = Some(event.time);
+            }
+            EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH => self.invalid = true,
+            _ => {}
+        }
+    }
+}
+
+fn not_before(time: u32, earlier: u32) -> bool {
+    time.wrapping_sub(earlier) < (1 << 31)
+}
+
+pub(super) struct Witness {
+    root: TrackedWindow,
+    press: u64,
+    boundary: u32,
+    armed: Arc<Armed>,
+    committed: bool,
+    receiver: Option<usize>,
+    receiver_thread: Option<u32>,
+    source: Option<PointerOrigin>,
+    target: Option<PointerOrigin>,
+    model: Model,
+}
+
+impl Witness {
+    /// Prepare immediately before the one accepted DOWN, then commit only after
+    /// native insertion succeeded. Dropping this value disarms the hook slot.
+    pub(super) fn arm(root: TrackedWindow, thread: u32, press: u64) -> Result<Self, Error> {
+        if press == 0 || thread == 0 {
+            return Err(Error::StaleInput);
+        }
+        // SAFETY: Read-only monotonic Windows tick count, same domain as WinEvent time.
+        let boundary = unsafe { GetTickCount() };
+        let armed = root
+            .drag_witness_registry()
+            .arm(root.hwnd().0 as usize, thread)?;
+        Ok(Self {
+            root,
+            press,
+            boundary,
+            armed,
+            committed: false,
+            receiver: None,
+            receiver_thread: None,
+            source: None,
+            target: None,
+            model: Model::default(),
+        })
+    }
+
+    pub(super) fn committed(&mut self) {
+        if self.committed {
+            self.model.invalid = true;
+        }
+        self.committed = true;
+    }
+
+    pub(super) fn observe(&mut self, press: u64, receiver: HWND) -> Result<Observation, Error> {
+        if press != self.press || !self.committed || receiver.0.is_null() {
+            self.model.invalid = true;
+        }
+        let receiver = receiver.0 as usize;
+        if self.receiver.is_some_and(|previous| previous != receiver) {
+            self.model.invalid = true;
+        }
+        self.receiver = Some(receiver);
+        self.armed
+            .receiver
+            .store(receiver, std::sync::atomic::Ordering::Release);
+        if self.receiver_thread.is_none() && !self.model.invalid {
+            // SAFETY: Read-only query of the receiver the caller independently
+            // validates. This binds event provenance, not system image trust.
+            let thread = unsafe { GetWindowThreadProcessId(HWND(receiver as _), None) };
+            if thread == 0 {
+                self.model.invalid = true;
+                return Err(Error::StaleTarget);
+            }
+            self.receiver_thread = Some(thread);
+        }
+        self.root.validate()?;
+        if let Some(source) = &self.source {
+            source.validate_hit()?;
+        }
+        if let Some(target) = &self.target {
+            target.validate_hit()?;
+        }
+        let inbox =
+            std::mem::take(&mut *self.armed.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        self.model.invalid |= inbox.overflow;
+        for event in inbox.events.into_iter().flatten() {
+            if self.model.invalid {
+                break;
+            }
+            if self.model.ended.is_some() {
+                self.model.event(event, self.boundary, receiver);
+                continue;
+            }
+            if !self.matches_capture_thread(event, receiver) {
+                self.model.invalid = true;
+                break;
+            }
+            if matches!(
+                event.kind,
+                EVENT_OBJECT_DRAGSTART
+                    | EVENT_OBJECT_DRAGENTER
+                    | EVENT_OBJECT_DRAGLEAVE
+                    | EVENT_OBJECT_DRAGCANCEL
+                    | EVENT_OBJECT_DRAGCOMPLETE
+                    | EVENT_OBJECT_DRAGDROPPED
+            ) {
+                // This binds only a capture-purpose identity under the existing
+                // authorized strong root. It creates no catalog/input grant.
+                // Reject old/ambiguous events before installing any private
+                // child marker. Provider object IDs are not lifetime IDs (the
+                // observed native START and COMPLETE had different values).
+                if event.time.wrapping_sub(self.boundary) == 0
+                    || event.time.wrapping_sub(self.boundary) >= (1 << 31)
+                {
+                    self.model.invalid = true;
+                    break;
+                }
+                let member = match self.member(event) {
+                    Ok(member) => member,
+                    Err(error) => {
+                        self.model.invalid = true;
+                        return Err(error);
+                    }
+                };
+                match event.kind {
+                    EVENT_OBJECT_DRAGSTART => self.source = Some(member),
+                    EVENT_OBJECT_DRAGENTER => self.target = Some(member),
+                    EVENT_OBJECT_DRAGLEAVE => self.target = None,
+                    _ => {}
+                }
+            }
+            self.model.event(event, self.boundary, receiver);
+        }
+        self.root.validate()?;
+        Ok(self.model.observe())
+    }
+
+    fn matches_capture_thread(&self, event: Event, receiver: usize) -> bool {
+        !matches!(
+            event.kind,
+            EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND
+        ) || event.hwnd != receiver
+            || Some(event.thread) == self.receiver_thread
+    }
+
+    fn member(&mut self, event: Event) -> Result<PointerOrigin, Error> {
+        if event.hwnd == 0 || event.child < 0 || event.thread != self.armed.thread {
+            self.model.invalid = true;
+            return Err(Error::OutsideTarget);
+        }
+        let hwnd = HWND(event.hwnd as _);
+        // SAFETY: Read the current owner before creating any capture-purpose
+        // identity on a child. The origin retains the original thread handle.
+        if unsafe { GetWindowThreadProcessId(hwnd, None) } != self.armed.thread {
+            return Err(Error::OutsideTarget);
+        }
+        let member = PointerOrigin::from_hit(self.root.clone(), hwnd)?;
+        if member.thread_id() != self.armed.thread {
+            self.model.invalid = true;
+            return Err(Error::OutsideTarget);
+        }
+        Ok(member)
+    }
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        // A callback may briefly retain the old buffer after the press ends.
+        // It cannot reserve the slot against a new press or publish to that press.
+        self.root.drag_witness_registry().disarm(&self.armed);
+    }
+}
+
+#[cfg(test)]
+mod tests;

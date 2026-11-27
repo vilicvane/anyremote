@@ -1320,6 +1320,18 @@ impl Runtime {
                 ensure!(complete, "native input cleanup remains pending");
                 return Ok(None);
             }
+            if matches!(request.command, InputCommand::Button { down: false, .. })
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.view, ViewResources::Window(_)))
+                && !self.ordinary_desktop_ready()
+            {
+                // Revocation requests cancellation. A normal UP can commit a drop
+                // in the application, even when it uses the previous frame.
+                cleanup = Some(self.request_input_release());
+                anyhow::bail!("window input authority ended before button release");
+            }
             let resetting = matches!(&request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
                 || matches!(request.command, InputCommand::BeginClick { .. });
             ensure!(

@@ -512,7 +512,11 @@ impl Runtime {
             x: axis(0, current.client.left, current.client.right)?,
             y: axis(1, current.client.top, current.client.bottom)?,
         };
-        view.input.move_pointer(*epoch, &current, p)?;
-        Ok(())
+        match view.input.try_move_held_pointer(*epoch, &current, p)? {
+            anyremote_windows_control::HeldPointerMove::Applied => Ok(()),
+            anyremote_windows_control::HeldPointerMove::AwaitingObservation => {
+                Err(deferred::awaiting_observation())
+            }
+        }
     }
 }

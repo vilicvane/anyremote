@@ -7,6 +7,9 @@ use anyremote_windows_control::Error as ControlError;
 use std::cell::Cell;
 use windows::core::w;
 
+#[path = "root_release_tests.rs"]
+mod root_release;
+
 struct Window(HWND);
 impl Window {
     fn new() -> Self {

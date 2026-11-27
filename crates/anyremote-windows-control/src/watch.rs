@@ -31,17 +31,30 @@ unsafe extern "system" fn event(
     hwnd: HWND,
     object: i32,
     child: i32,
-    _thread: u32,
-    _time: u32,
+    thread: u32,
+    time: u32,
 ) {
-    let Some((target, global)) = event_scope(event, hwnd.0 as usize, object, child) else {
-        return;
-    };
     // Clone and release the TLS borrow before touching shared state. The callback
     // calls neither native query APIs nor application code and does not queue allocations.
     let shared = CONTEXT.with(|context| context.borrow().clone());
     if let Some(shared) = shared {
-        shared.observe(target, global);
+        let drag = shared
+            .drag
+            .record(crate::input::system_drag::witness::Event {
+                kind: event,
+                hwnd: hwnd.0 as usize,
+                object,
+                child,
+                thread,
+                time,
+            });
+        if let Some((target, global)) = event_scope(event, hwnd.0 as usize, object, child) {
+            shared.observe(target, global);
+        } else if drag {
+            // Advance the consumable observer revision without touching any
+            // window's input/layout revision. Reading/defer never self-wakes.
+            shared.observe(0, false);
+        }
     }
 }
 
@@ -51,6 +64,19 @@ pub(crate) fn event_scope(
     object: i32,
     child: i32,
 ) -> Option<(usize, bool)> {
+    if matches!(
+        event,
+        EVENT_OBJECT_DRAGSTART
+            | EVENT_OBJECT_DRAGENTER
+            | EVENT_OBJECT_DRAGLEAVE
+            | EVENT_OBJECT_DRAGCANCEL
+            | EVENT_OBJECT_DRAGCOMPLETE
+            | EVENT_OBJECT_DRAGDROPPED
+    ) {
+        // Only an armed witness consumes drag lifecycle hints. An accessible
+        // object's drag state does not itself change the captured image layout.
+        return None;
+    }
     if matches!(
         event,
         EVENT_SYSTEM_CAPTURESTART
@@ -103,6 +129,12 @@ impl Hooks {
             EVENT_SYSTEM_MINIMIZEEND,
             EVENT_SYSTEM_MOVESIZESTART,
             EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_OBJECT_DRAGSTART,
+            EVENT_OBJECT_DRAGENTER,
+            EVENT_OBJECT_DRAGLEAVE,
+            EVENT_OBJECT_DRAGCANCEL,
+            EVENT_OBJECT_DRAGCOMPLETE,
+            EVENT_OBJECT_DRAGDROPPED,
         ] {
             // SAFETY: Callback is static, executes on this message thread and has
             // TLS state installed until after all hooks have been removed.

@@ -207,6 +207,7 @@ impl Observation {
 }
 
 pub(crate) struct Shared {
+    pub(crate) drag: crate::input::system_drag::witness::Registry,
     pub(crate) state: Mutex<Observation>,
     pub(crate) changed: Condvar,
     changed_event: OwnedHandle,
@@ -297,6 +298,7 @@ impl WindowTracker {
         .chain(Some(0))
         .collect();
         let shared = Arc::new(Shared {
+            drag: Default::default(),
             state: Mutex::new(Observation {
                 revision: 1,
                 closed: false,
@@ -521,6 +523,10 @@ impl Drop for WindowTracker {
 pub struct TrackedWindow(Arc<Lease>);
 
 impl TrackedWindow {
+    pub(crate) fn drag_witness_registry(&self) -> &crate::input::system_drag::witness::Registry {
+        &self.0.shared.drag
+    }
+
     /// A completed cleanup message is a scheduling hint, not a geometry change.
     /// Retained input may need this wake after the ordinary observer has stopped.
     pub(crate) fn wake_cleanup(&self) {

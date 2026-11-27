@@ -166,8 +166,9 @@ disabled primary does not prevent an authorized modal from receiving input.
 Pointers select a scope member by the supplied snapshot's strong identity and
 hit-test that member or its child. A menu can receive input while its authorized
 owner retains foreground/focus. Capture in either the foreground queue or the
-selected target's queue must belong to an explicit member or its descendant.
-Foreign held modifiers/buttons and foreign capture are rejected.
+selected target's queue usually belongs to an explicit member or its descendant.
+The same-window system drag described below is the exception for an owned left
+press. Foreign held modifiers/buttons and unrecognized capture are rejected.
 
 Adding members preserves the current epoch and accepted input. Removing any
 member first releases all input and invalidates the epoch, requiring a new reset.
@@ -185,11 +186,23 @@ stale geometry invalidates synchronization and attempts cleanup. Transport
 ordering and connection identity belong to the caller: an epoch is not a global
 connection or window identifier.
 
+For an ongoing left-button drag, `try_move_held_pointer` requires the same
+keyboard epoch and original pressed window. `HeldPointerMove::Applied` means
+Windows accepted the movement. `AwaitingObservation` leaves the press owned
+and the movement unsubmitted. On a tracker wake, revalidate the gesture and
+compute the point again from the newly observed window. Keep an absolute
+deadline and preserve input order. Cancel on loss of ownership or expiry.
+
 Coordinates use physical client pixels. Button DOWN and wheel operations submit
 their position in the same native record, without waiting for an earlier cursor
 move. Button UP uses the current position resulting from preceding ordered moves
 and ignores stale geometry, so it can release accepted ownership. Outside-client
 moves require an owned button and native capture belonging to an authorized member.
+For a same-window drag handed off to the Windows system drag receiver, ordinary
+MOVE and user-requested UP also check the original press, source drag lifecycle,
+same-window drop target and live capture. The cursor must still be at the last
+position submitted by this controller, and both positions must hit the same
+authorized root. Applications vary in their response to cancellation.
 Keyboard injection preserves scan codes, E0, left/right modifiers and repeats;
 partial insertion records the accepted prefix and never replays the remainder.
 Text/IME and privileged input are separate future capabilities.
