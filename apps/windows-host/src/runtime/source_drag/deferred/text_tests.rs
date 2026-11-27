@@ -42,6 +42,23 @@ fn pending_move_then_text_then_up_use_wire_order_and_independent_text_authority(
             assert!(events.try_recv().is_err());
             assert_eq!(runtime.held_move_deadline(), deadline);
             next_seal(runtime, target);
+            // Publishing the native state marker can notify directory
+            // subscribers before the deferred input is dispatched.
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    Outbound::Control(event) => {
+                        assert!(
+                            matches!(
+                                event,
+                                ServerEvent::WindowChanged { .. }
+                                    | ServerEvent::WindowOpened { .. }
+                            ),
+                            "unexpected control notification: {event:?}"
+                        );
+                    }
+                    Outbound::Input(event) => panic!("input completed before its turn: {event:?}"),
+                }
+            }
             let mut sequence = Vec::new();
             runtime.advance_held_moves_with(
                 |_| Some(scope.clone()),
