@@ -251,3 +251,5 @@ Host `4569a7a` 在成功投递鼠标移动时保留实际提交给 Windows 的�
 
 - UI2 客户端 `afeb5db` 与 VIEW2 Host `4569a7a` 均使用正式包。在 96 DPI、一比一显示时，指针停在第二个标签宽度的 72% 处。源桌面可见跟随指针的标签，映射里只看见留在原栏中的内容。松手后两端都由 A、B 变为 B、A，原窗位置保持不变，按键和捕获均已释放。过程截图左右分别来自源桌面和映射窗口，不能据此单独认定拖影由哪个 HWND 提供。[按下、悬停和松手的并排画面](../artifacts/mapped-pointer-20261127/tab-visual-client-inner-57316d368507/phases.png)
 - 同一配对向第二个标签右边界外 3 像素快拖时，客户端在物理松手前已失去这个映射。远端指针停在标签中心，采样结束时已持续按住超过 20 秒，Windows 的拖动窗口仍持有捕获。源 Terminal 根窗存活；稍后原测试窗重新成为前台且位于原落点时，实验机在原地单独抬起左键，捕获释放，同一个双标签窗口可以再次映射。这是实验机现场恢复，自动向后来经过指针的窗口补发松手仍会改变投放对象。[两端轨迹、窗口身份与恢复记录](../artifacts/mapped-pointer-20261127/tab-visual-client-past-bf5e264299c6/)
+
+在同一台 VIEW2 上直接向原生 Terminal 输入鼠标移动作对照，慢拖到第二个标签的右半部会换序，拖过右边界的一次操作则拆出了第二个真实根窗。随后在映射的换序路径上，以 Windows Graphics Capture 分别开启和关闭 `IncludeSecondaryWindows` 捕获同一原窗。两路各收到 32 帧，按住时两路都只有原栏和空位，而同一手势的源桌面上可见拖动中的标签。验收时要在松手前同时取源桌面、原窗捕获和客户端的画面，另行核对释放与下一次输入。[原生换序](../artifacts/mapped-pointer-20261127/tab-visual-source-inner-1b272ccad5cc/phases.png) · [原生拆窗](../artifacts/mapped-pointer-20261127/tab-visual-source-past-18088674c705/phases.png) · [两种窗口捕获的同位置画面](../artifacts/held-text-motion-20261128/tab-strip-wgc-01/inner-02/inspect.png)
