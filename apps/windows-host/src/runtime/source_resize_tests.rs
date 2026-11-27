@@ -48,8 +48,24 @@ fn snapshot(target: &TrackedWindow) -> WindowSnapshot {
     }
 }
 
-fn samples(test: impl FnOnce(WindowSnapshot, WindowSnapshot) + Send + 'static) {
+fn run(test: impl FnOnce() + Send + 'static) {
     native_test_desktop::run(move || {
+        #[link(name = "imm32")]
+        unsafe extern "system" {
+            fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+        }
+        // SAFETY: opt out only this fresh private UI thread before its first
+        // top-level WM_CREATE. These model tests have no text/input. Implicit
+        // IME helper threads can otherwise retain the desktop after UI exit.
+        assert!(unsafe {
+            ImmDisableIME(windows::Win32::System::Threading::GetCurrentThreadId()).as_bool()
+        });
+        test();
+    });
+}
+
+fn samples(test: impl FnOnce(WindowSnapshot, WindowSnapshot) + Send + 'static) {
+    run(move || {
         let _pixels = native::PhysicalPixels::new().unwrap();
         let first = Window::new();
         let second = Window::new();
@@ -303,7 +319,7 @@ fn released_frame_is_exact_and_expires_without_extending_the_deadline() {
 
 #[test]
 fn replacement_window_cannot_complete_the_old_release_even_at_identical_geometry() {
-    native_test_desktop::run(|| {
+    run(|| {
         let _pixels = native::PhysicalPixels::new().unwrap();
         let tracker = WindowTracker::new().unwrap();
         let first = Window::new();
