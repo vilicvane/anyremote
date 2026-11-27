@@ -119,6 +119,31 @@ $run = Start-Process $binary -ArgumentList ('driver ANYREMOTE-ID4 "' + $trial + 
 if ($run.ExitCode) { throw "Native reference failed ($($run.ExitCode)). Logs in $trial" }
 ```
 
+## 已打开的窗口能否定向接收内容
+
+可以，但需要有人持有这个窗口实际使用的接收接口。2026-11-27 在一个从未切为输入桌面的 Windows 私有桌面上，用两个独立进程做了对照。源进程从自己的 Rich Edit 选区取得真实 `IDataObject`。目标进程先创建多扇正常可用的窗口，随后只为其中一扇公开 COM 接口，并将它绑定到该次创建的 Rich Edit 控件。通过这个接口，目标应用把进入、离开和投放直接交给它持有的原生 `IDropTarget`。整个实验使用固定的 Unicode 文本，没有启动桌面级 `DoDragDrop`。[取得源选区的数据对象](https://learn.microsoft.com/en-us/windows/win32/api/richole/nf-richole-iricheditole-getclipboarddata) · [控件所有者取得接收接口](https://learn.microsoft.com/en-us/windows/win32/api/textserv/nf-textserv-itextservices-txgetdroptarget)
+
+| 对照 | 在目标进程内实际观察到的结果 |
+| --- | --- |
+| 进入获准的 B，创建同进程的新窗覆盖同一落点，再离开 B | B 在悬停时读到了完整测试文本。原有的另一扇窗和新窗都没有收到数据对象，三扇窗均无文字插入。各窗用同一种 Rich Edit 回调分别计数 |
+| 用仍绑定到 B 的接口明确向 B 投放，随后重复投放 | B 原生返回 Copy，只有 B 插入一份正确的文本。重复投放被拒绝。这一步验证接口指向哪扇窗；用户实际拖到未获准的新窗时走上一行的离开流程 |
+| 悬停后撤销授权，原窗仍打开 | 旧接口的投放失败，原文本保持一份。窗口在同一位置销毁、重建并重新授权后，旧接口仍失败；只有重新取得的接口能向新控件投放 |
+| 外部源进程直接向普通 Rich Edit 查询同一接口 | 本机原样的系统控件返回 `E_FAIL`。所属应用在自己的 UI 线程能取到控件接口，并可主动将按窗口寿命绑定的接口提供给别的进程 |
+
+测试通过 `OBJID_NATIVEOM` 让已配合的窗口公开自己的对象。该机制由应用按需实现；`EM_GETOLEINTERFACE` 返回的进程内指针也不能当作任意外部 Host 的通用入口。测试中的授权是本进程对控件的选择，在私有桌面上运行。实际产品还需要把调用者与已配对连接、手势和映射授权绑定，并在传给原生控件之前处理撤权。已经开始的 COM 调用可能重入；撤销后禁止下一次投放，不代表能收回对方先前已读的数据，或能判断一个尚未返回的 Drop 是否提交。[公开窗口自有对象](https://learn.microsoft.com/en-us/windows/win32/winauto/using-objid-nativeom-to-expose-a-native-object-model-interface-for-a-window) · [Rich Edit 的进程边界](https://learn.microsoft.com/en-us/windows/win32/controls/about-text-object-model) · [实测数据回调](https://learn.microsoft.com/en-us/windows/win32/api/richole/nf-richole-iricheditolecallback-queryacceptdata)
+
+这一结果验证了**所有者配合时对既有窗口定向交付文本 Copy**。它不接管第三方已经启动的系统拖放，也不建立原始按下与另一个进程所提供数据对象之间的联系。共享桌面的通用跨窗能力仍保持关闭。后端无需按 Rich Edit 或 Terminal 的类名改变普通输入行为。
+
+在 x64 Visual Studio Developer PowerShell 中，从仓库根目录可独立构建和运行该回归。每轮使用新的私有桌面，两进程自行退出，无需移动鼠标。[完整夹具](../scripts/fixtures/OwnedDropEndpoint.cpp)
+
+```powershell
+$output = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+cl /nologo /std:c++17 /EHsc /W4 /WX /DUNICODE /D_UNICODE scripts/fixtures/OwnedDropEndpoint.cpp user32.lib ole32.lib oleacc.lib uuid.lib "/Fo$output.obj" "/Fe:$output.exe"
+if ($LASTEXITCODE) { throw 'Fixture build failed' }
+& "$output.exe"
+if ($LASTEXITCODE) { throw 'Owned endpoint regression failed' }
+```
+
 ## 实现顺序和验收
 
 1. **先复现“拖不动、卡住”。** 同一版 Windows Terminal、同一 DPI，依次在源桌面和双机映射上做连续操作。不重置会话，覆盖快拖快放、长按、反向、出窗再入、窗外松手，再立刻点击和拖第二次。另用原生文本框测选择、绘图控件测路径。按手势标识记录输入到达、原生投递、捕获交接、外框反馈和松手时间，比较首动延迟与中途最长停顿。日志无需输入内容或文件名。
