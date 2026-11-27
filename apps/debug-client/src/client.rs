@@ -2050,9 +2050,14 @@ impl Client {
         // may still be in transit after native capture ends.
         if release
             && let Some(drag) = &mut self.source_drag
-            && !drag.release(press, Instant::now())
         {
-            self.source_drag = None;
+            if drag.release(press, Instant::now()) {
+                // The matching frame may already be on screen while physical
+                // button-up is waiting in the native message queue.
+                self.follow_source_drag();
+            } else {
+                self.source_drag = None;
+            }
         }
         Ok(())
     }
