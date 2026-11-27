@@ -162,6 +162,8 @@ A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射�
 
 ### APP 映射窗口的尺寸与手势
 
+跨应用的按住移动、同一远端跨窗，以及跨机原生数据拖放的下一阶段行为见[映射窗口拖拽设计草案](windows-mapped-window-drag.md)。本节记录现行实现和实测范围。
+
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
 
 用户操作当前选中的映射时，客户端可发送 `SetWindowMode { attachment, generation, action }`，同一个映射的 `generation` 从正整数开始，逐次递增。`Restore` 遵循 Windows 记住的还原状态，例如最大化后再最小化的窗口可以回到最大化。`ShowNormal` 明确要求回到普通窗口。Host 在原生操作返回并复核源窗口状态后发送 `WindowModeResult`，携带原请求、映射、代次和实测状态。最小化可以在没有新画面时完成。窗口重新可见后，客户端按下文的尺寸流程等待新画面，再接收用户输入。
