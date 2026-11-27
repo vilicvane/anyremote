@@ -325,6 +325,10 @@
   letter-spacing: -0.15px;
 }
 
+.launcher-brand > * {
+  pointer-events: none;
+}
+
 .launcher-footer-button {
   display: flex;
   align-items: center;
