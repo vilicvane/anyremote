@@ -7,6 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, Get
 #[path = "source_resize.rs"]
 mod resize;
 use resize::Motion;
+#[path = "source_drag/deferred.rs"]
+mod deferred;
 #[cfg(test)]
 #[path = "source_resize_tests.rs"]
 mod tests;
@@ -79,6 +81,7 @@ pub(super) struct State {
     pub(super) offered: Option<(Query, WindowSnapshot, [i32; 2])>,
     active: Option<Press>,
     released: Option<Released>,
+    pending: Option<deferred::Pending>,
 }
 
 impl State {
@@ -311,7 +314,7 @@ impl Runtime {
                 && view.input.owns_button(anyremote_input::Button::Left),
             "source no longer owns the press"
         );
-        let current = view.target.snapshot()?;
+        let current = deferred::prewrite_read(|| view.target.snapshot())?;
         ensure!(
             current.foreground
                 && current.visible

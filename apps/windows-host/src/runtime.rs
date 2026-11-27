@@ -490,6 +490,7 @@ pub(crate) fn run(
             runtime.observe_input_desktop(true)?;
             runtime.observe_displays(false);
             runtime.observe();
+            runtime.advance_held_moves();
             runtime.announce_attention();
             runtime.poll_text();
             let viewport_display_changed = runtime.viewport.take_display_change();
@@ -574,6 +575,7 @@ impl Runtime {
             .map(|a| a.deadline)
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
+            .chain(self.held_move_deadline())
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.view_selection_deadline())
@@ -1051,6 +1053,7 @@ impl Runtime {
     /// All non-retiring cleanup (focus loss, resize and explicit release) uses
     /// the same lease transition and publishes its actual post-cleanup state.
     fn release_view(&mut self) -> CleanupResult {
+        self.cancel_held_moves(None, None, "input ownership is being released");
         if let Some(a) = &self.active {
             self.cancel_microphone_attachment(a.identity.connection_id, a.identity.id);
         }
@@ -1143,6 +1146,7 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
+        self.cancel_held_moves(Some(connection), Some(attachment), "attachment retired");
         self.retire_view_selection(connection, attachment);
         self.forget_view_input(attachment);
         self.cancel_audio_attachment(connection, attachment);
@@ -1208,6 +1212,7 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        self.cancel_held_moves(Some(connection), None, "connection ended");
         if let Some(observer) = &mut self.attention {
             observer.disconnect(connection);
         }
@@ -1245,10 +1250,12 @@ impl Runtime {
         );
     }
 
-    fn input(&mut self, connection: u64, request: &InputRequest) {
+    /// False is a proven prewrite observation race, with ownership unchanged.
+    /// No reply/activity/press transition has been emitted in that case.
+    fn input_once(&mut self, connection: u64, request: &InputRequest) -> bool {
         if let InputCommand::Text { epoch, command } = &request.command {
             self.text_input(connection, request, *epoch, command);
-            return;
+            return true;
         }
         if self.active.as_ref().is_some_and(|active| {
             active.identity.id == request.attachment
@@ -1256,8 +1263,9 @@ impl Runtime {
                 && active.broker_input().is_some()
         }) {
             self.broker_input_request(connection, request.clone());
-            return;
+            return true;
         }
+        let held = self.held_motion_scope(connection, request);
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
@@ -1285,7 +1293,8 @@ impl Runtime {
                         "display observation is unavailable"
                     );
                 } else {
-                    self.require_observed()?;
+                    self.require_observed()
+                        .map_err(|error| self.held_observation_error(held.as_ref(), error))?;
                     if let Some(active) = &self.active
                         && let ViewResources::Window(view) = &active.view
                     {
@@ -1385,6 +1394,18 @@ impl Runtime {
                 InputCommand::Release | InputCommand::Text { .. } => unreachable!(),
             }
         })();
+        if self.held_prewrite_pending(held.as_ref(), &result) {
+            return false;
+        }
+        // A failed motion must not leave an owned UP able to complete a
+        // gesture at a point which the user's pointer already left.
+        if result.is_err()
+            && held
+                .as_ref()
+                .is_some_and(|scope| self.owns_original_press(scope))
+        {
+            cleanup = Some(self.release_view());
+        }
         self.record_drag_input(connection, request, result.is_ok());
         let user_activity = match &request.command {
             InputCommand::Keyboard { events, .. } => events
@@ -1446,6 +1467,7 @@ impl Runtime {
         if !cleanup_reported && previous_lease != self.state.snapshot().lease {
             self.lease_changed();
         }
+        true
     }
 
     fn observe(&mut self) {

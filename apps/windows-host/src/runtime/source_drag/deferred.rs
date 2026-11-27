@@ -1,0 +1,431 @@
+//! Retry only a held MOVE which never reached the native input controller.
+//! UP and cancellation never wait for this queue or for another captured frame.
+use super::*;
+use std::{collections::VecDeque, fmt};
+
+#[cfg(test)]
+#[path = "deferred/tests.rs"]
+mod tests;
+
+const CAPACITY: usize = 64;
+const BUDGET: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct Scope {
+    connection: u64,
+    attachment: u64,
+    hit: RequestId,
+    window: u64,
+    app: u64,
+    mapping_floor: u64,
+    authority: u64,
+    desktop: u64,
+    input: anyremote_session::InputSnapshot,
+}
+
+impl Scope {
+    fn belongs_to_press(&self, request: &InputRequest) -> bool {
+        if request.validate().is_err() || request.observe_root_drag.is_some_and(|id| id != self.hit)
+        {
+            return false;
+        }
+        let held = self.input.keyboard.epoch;
+        match &request.command {
+            InputCommand::Button { epoch, .. }
+            | InputCommand::PointerMove { epoch, .. }
+            | InputCommand::Text { epoch, .. }
+            | InputCommand::Wheel { epoch, .. } => *epoch == held,
+            InputCommand::Keyboard { events, .. } => events.iter().all(|e| {
+                matches!(e,
+                anyremote_session::KeyboardEvent::KeyEvent { epoch, .. } if *epoch == held)
+            }),
+            InputCommand::BeginClick { .. } => false,
+            InputCommand::Release => true,
+        }
+    }
+
+    fn matches(&self, connection: u64, request: &InputRequest) -> bool {
+        request.validate().is_ok()
+            && connection == self.connection
+            && request.attachment == self.attachment
+            && request.observe_root_drag == Some(self.hit)
+            && matches!(request.command, InputCommand::PointerMove { epoch, mapping_id, .. }
+                if epoch == self.input.keyboard.epoch && mapping_id >= self.mapping_floor)
+    }
+}
+
+pub(super) struct Pending {
+    scope: Scope,
+    requests: VecDeque<InputRequest>,
+    deadline: Instant,
+    after_observation: u64,
+}
+
+impl Pending {
+    fn new(scope: Scope, request: InputRequest, observed: u64, now: Instant) -> Self {
+        Self {
+            scope,
+            requests: VecDeque::from([request]),
+            deadline: now + BUDGET,
+            after_observation: observed,
+        }
+    }
+
+    fn push(&mut self, request: InputRequest) -> bool {
+        if self.requests.len() == CAPACITY {
+            return false;
+        }
+        self.requests.push_back(request);
+        true
+    }
+
+    fn ready(&self, sealed: Option<u64>) -> bool {
+        sealed.is_some_and(|revision| revision != self.after_observation)
+    }
+}
+
+#[derive(Debug)]
+struct ProvenNoWrite;
+impl fmt::Display for ProvenNoWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("held motion awaits stable prewrite observation")
+    }
+}
+impl std::error::Error for ProvenNoWrite {}
+
+pub(super) fn prewrite_read<T>(
+    read: impl FnOnce() -> std::result::Result<T, anyremote_windows_control::Error>,
+) -> Result<T> {
+    read().map_err(|error| match error {
+        anyremote_windows_control::Error::StateChanged => ProvenNoWrite.into(),
+        other => other.into(),
+    })
+}
+
+impl Runtime {
+    fn live_held_scope(&self) -> Option<Scope> {
+        let press = self.hit_tests.drag.active.as_ref()?;
+        let active = self.active.as_ref()?;
+        let view = active.view.window().ok()?;
+        let member = self.catalog.members.get(&press.query.window)?;
+        let input = active.input_snapshot()?;
+        if !self.authority.allowed()
+            || !self.ordinary_desktop_ready()
+            || self.catalog_fault.is_some()
+            || self.viewport.busy()
+            || self.cleanup_recovery.is_some()
+            || active.identity.id != press.query.attachment
+            || active.identity.connection_id != press.query.connection
+            || active.identity.target.app_id() != Some(member.app_id)
+            || member.role != WindowRole::Independent
+            || member.snapshot.owner != press.original.owner
+            || !member.snapshot.foreground
+            || !member.snapshot.visible
+            || !member.snapshot.enabled
+            || member.snapshot.minimized
+            || member.snapshot.maximized
+            || view.target.id() != press.original.id
+            || member.target.id() != press.original.id
+            || !input.keyboard.synchronized
+            || input.keyboard.epoch != press.epoch
+            || !view.input.owns_button(anyremote_input::Button::Left)
+            || self
+                .state
+                .require_control(press.query.connection, press.query.attachment)
+                .is_err()
+            || view.target.validate().is_err()
+        {
+            return None;
+        }
+        Some(Scope {
+            connection: press.query.connection,
+            attachment: press.query.attachment,
+            hit: press.query.request,
+            window: press.original.id.value(),
+            app: member.app_id,
+            mapping_floor: press.query.mapping,
+            authority: self.authority.info().revision,
+            desktop: self.input_desktop.current().revision,
+            input,
+        })
+    }
+
+    pub(in crate::runtime) fn held_motion_scope(
+        &self,
+        connection: u64,
+        request: &InputRequest,
+    ) -> Option<Scope> {
+        if !matches!(request.command, InputCommand::PointerMove { .. })
+            || request.observe_root_drag.is_none()
+        {
+            return None;
+        }
+        self.live_held_scope()
+            .filter(|scope| scope.matches(connection, request))
+    }
+
+    pub(in crate::runtime) fn held_observation_error(
+        &self,
+        before: Option<&Scope>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        // observe() may have released control, retired the root or removed a
+        // family member. Such cleanup invalidates keyboard synchronization;
+        // never bridge it merely because require_observed returns StateChanged.
+        if error.is::<anyremote_windows_control::Error>()
+            && matches!(
+                error.downcast_ref(),
+                Some(anyremote_windows_control::Error::StateChanged)
+            )
+            && before.is_some_and(|scope| self.live_held_scope().as_ref() == Some(scope))
+        {
+            ProvenNoWrite.into()
+        } else {
+            error
+        }
+    }
+
+    pub(in crate::runtime) fn held_prewrite_pending(
+        &self,
+        before: Option<&Scope>,
+        result: &Result<Option<u64>>,
+    ) -> bool {
+        if before.is_none()
+            || !result
+                .as_ref()
+                .is_err_and(|error| error.is::<ProvenNoWrite>())
+        {
+            return false;
+        }
+        prewrite_pending(before, self.live_held_scope().as_ref(), result)
+    }
+
+    pub(in crate::runtime) fn input(&mut self, connection: u64, request: &InputRequest) {
+        self.input_with(connection, request, Self::live_held_scope, Self::input_once);
+    }
+
+    // The two callbacks separate retained ownership and the single attempt.
+    // Tests can exercise this real actor queue without injecting native input.
+    fn input_with(
+        &mut self,
+        connection: u64,
+        request: &InputRequest,
+        scope: impl Fn(&Self) -> Option<Scope>,
+        mut attempt: impl FnMut(&mut Self, u64, &InputRequest) -> bool,
+    ) {
+        if let Some(pending) = &self.hit_tests.drag.pending
+            && pending.scope.connection == connection
+            && pending.scope.attachment == request.attachment
+        {
+            let unchanged = scope(self).as_ref() == Some(&pending.scope);
+            let owns = unchanged || self.owns_original_press(&pending.scope);
+            if owns && !pending.scope.belongs_to_press(request) {
+                self.reject_held_move(
+                    connection,
+                    request,
+                    "another press has pending motion",
+                    None,
+                );
+                return;
+            }
+            let same = unchanged && pending.scope.matches(connection, request);
+            let expired = Instant::now() >= pending.deadline;
+            if same
+                && !expired
+                && self
+                    .hit_tests
+                    .drag
+                    .pending
+                    .as_mut()
+                    .unwrap()
+                    .push(request.clone())
+            {
+                return;
+            }
+            // A normal UP ignores its coordinates. After abandoning motion it
+            // could commit a drop at the previous cursor position.
+            let cancel = owns && !matches!(request.command, InputCommand::Release);
+            self.cancel_held_moves(
+                Some(connection),
+                Some(request.attachment),
+                "held motion superseded or queue expired",
+            );
+            if cancel {
+                let cleanup = self.release_view();
+                self.record_drag_input(connection, request, false);
+                self.reject_held_move(
+                    connection,
+                    request,
+                    "held gesture cancelled before pending motion reached its destination",
+                    Some(cleanup),
+                );
+                return;
+            }
+        }
+        if !attempt(self, connection, request) {
+            // The target may close between the attempt's final validation and
+            // this native identity read. A known no-write never justifies a
+            // panic or retargeting the request onto another active press.
+            let Some(scope) = scope(self) else {
+                self.record_drag_input(connection, request, false);
+                self.reject_held_move(
+                    connection,
+                    request,
+                    "held motion scope ended before queueing",
+                    None,
+                );
+                return;
+            };
+            crate::diagnostic!(
+                "{}",
+                serde_json::json!({
+                    "event": "held_motion_deferred", "connection_id": connection,
+                    "attachment": request.attachment, "request_id": request.id,
+                })
+            );
+            self.hit_tests.drag.pending = Some(Pending::new(
+                scope,
+                request.clone(),
+                self.observed,
+                Instant::now(),
+            ));
+        }
+    }
+
+    pub(in crate::runtime) fn owns_original_press(&self, scope: &Scope) -> bool {
+        self.hit_tests.drag.active.as_ref().is_some_and(|press| {
+            press.query.request == scope.hit
+                && press.epoch == scope.input.keyboard.epoch
+                && press.query.attachment == scope.attachment
+                && press.query.connection == scope.connection
+        }) && self.active.as_ref().is_some_and(|active| {
+            active.identity.id == scope.attachment
+                && active.identity.connection_id == scope.connection
+                && active.view.keyboard_state().epoch == scope.input.keyboard.epoch
+                && active.view.owns_button(anyremote_input::Button::Left)
+        })
+    }
+
+    pub(in crate::runtime) fn held_move_deadline(&self) -> Option<Instant> {
+        self.hit_tests.drag.pending.as_ref().map(|p| p.deadline)
+    }
+
+    pub(in crate::runtime) fn advance_held_moves(&mut self) {
+        self.advance_held_moves_with(Self::live_held_scope, Self::input_once);
+    }
+
+    fn advance_held_moves_with(
+        &mut self,
+        scope: impl Fn(&Self) -> Option<Scope>,
+        mut attempt: impl FnMut(&mut Self, u64, &InputRequest) -> bool,
+    ) {
+        let Some(mut pending) = self.hit_tests.drag.pending.take() else {
+            return;
+        };
+        let unchanged = scope(self).as_ref() == Some(&pending.scope);
+        if !unchanged || Instant::now() >= pending.deadline {
+            let cleanup = (unchanged || self.owns_original_press(&pending.scope))
+                .then(|| self.release_view());
+            for request in pending.requests {
+                self.reject_held_move(
+                    pending.scope.connection,
+                    &request,
+                    "held motion authorization or deadline ended",
+                    cleanup.clone(),
+                );
+            }
+            return;
+        }
+        let sealed = (self.observation_recovery.is_none()
+            && self.observed == self.tracker.revision()
+            && self.observed_desktop_revision == self.desktop_catalog_revision())
+        .then_some(self.observed);
+        if !pending.ready(sealed) {
+            self.hit_tests.drag.pending = Some(pending);
+            return;
+        }
+        // At most CAPACITY moves. Native messages/authority and other clients
+        // retain their normal actor turn; arrivals cannot extend this deadline.
+        while let Some(request) = pending.requests.pop_front() {
+            let unchanged = scope(self).as_ref() == Some(&pending.scope);
+            if !unchanged || Instant::now() >= pending.deadline {
+                pending.requests.push_front(request);
+                let cleanup = (unchanged || self.owns_original_press(&pending.scope))
+                    .then(|| self.release_view());
+                for request in pending.requests {
+                    self.reject_held_move(
+                        pending.scope.connection,
+                        &request,
+                        "held motion ownership or deadline changed",
+                        cleanup.clone(),
+                    );
+                }
+                return;
+            }
+            if !attempt(self, pending.scope.connection, &request) {
+                pending.requests.push_front(request);
+                pending.after_observation = self.observed;
+                self.hit_tests.drag.pending = Some(pending);
+                return;
+            }
+        }
+    }
+
+    pub(in crate::runtime) fn cancel_held_moves(
+        &mut self,
+        connection: Option<u64>,
+        attachment: Option<u64>,
+        reason: &str,
+    ) {
+        if self.hit_tests.drag.pending.as_ref().is_some_and(|p| {
+            connection.is_none_or(|id| id == p.scope.connection)
+                && attachment.is_none_or(|id| id == p.scope.attachment)
+        }) && let Some(pending) = self.hit_tests.drag.pending.take()
+        {
+            for request in pending.requests {
+                self.reject_held_move(pending.scope.connection, &request, reason, None);
+            }
+        }
+    }
+
+    fn reject_held_move(
+        &mut self,
+        connection: u64,
+        request: &InputRequest,
+        reason: &str,
+        cleanup: Option<CleanupResult>,
+    ) {
+        let state = self
+            .active
+            .as_ref()
+            .filter(|a| {
+                a.identity.connection_id == connection && a.identity.id == request.attachment
+            })
+            .and_then(ActiveAttachment::input_snapshot);
+        self.input_event(
+            connection,
+            ServerEvent::InputResult {
+                request_id: request.id,
+                attachment: request.attachment,
+                sequence: None,
+                outcome: InputOutcome::Rejected {
+                    error: Self::failure(ErrorCode::InputRejected, reason),
+                },
+                state,
+                cleanup,
+            },
+        );
+    }
+}
+
+fn prewrite_pending(
+    before: Option<&Scope>,
+    after: Option<&Scope>,
+    result: &Result<Option<u64>>,
+) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| error.is::<ProvenNoWrite>())
+        && before.is_some()
+        && before == after
+}
