@@ -190,6 +190,10 @@ Host 在松键前测得根窗口的最后一次平移或缩放后，可把这次
 
 对系统接管的同窗标签拖放，ID4 单独使用 `3db32b7` 的公共输入库做了对照。两组都用独立线程接收 Windows 事件。A 组送出第一步移动后，Windows 接管了捕获；第二步等了八秒仍未送出，最终由实验操作者在原标签上原位松键。B 组仅增加原窗口子树的六个 UI Automation 拖放事件订阅。应用随即发出了开始拖动和进入目标的原生通知，12 步移动均送达，一次正常松手使两个标签在原窗口内换位，左键和捕获均已释放。这组试验由独立程序安装订阅。对照记录见 `artifacts/terminal-hit-20261127/controller-native-01/observer-ab-01/result-validation-01.json`。
 
+`ab83d7b` 将这项订阅放入公共输入库。ID4 在原 A 组的同一个 Terminal 窗口上重新运行，测试程序只监听 WinEvent。12 次公共接口移动均返回 `Applied`，一次正常松手后，原来的两个标签从 A、B 换为 B、A，标签身份与窗口位置均保留，左键松开且鼠标捕获已解除。第一次运行在测试窗口尚未取得前台时退出，尚未创建输入控制器。选中该测试窗口后才开始本次手势。此记录覆盖正常松手；系统拖放中途断线时的取消仍需分别验证。[公共接口与原生事件](../artifacts/terminal-hit-20261127/controller-native-01/production-interest-01/attempt-02/events.jsonl)
+
+在两端同用 `5f599be` 正式包时，从 UI2 拖动 ID4 的 Terminal 标签，能在同一扇窗中将 A、B 拖成 B、A，再拖回原顺序。两端窗口的四条边均保持原位，两次手势结束后鼠标都已松开，直接点击也能切换选中的标签。同场普通标题栏拖动一次回到起点，另一次两端都走完了 44×22 像素。两次快速松手时源窗口走完了这段距离，本地分别停在原位和 29×14 像素处。延迟下一次点击的另一轮未产生净位移。[首轮对照](../artifacts/terminal-hit-test-20261127/client-5f599be-09/pair09-summary.json) · [反向换位](../artifacts/terminal-hit-test-20261127/client-5f599be-09/pair09round2-reorder-36fd0c5a79614e0e837a1237dccdbe33-comparison.json)
+
 在普通用户权限的两台 Windows VM 上，Carbon `467ff1d` 映射了 Host `70ad6d5` 授权的同一个 500×300 客户区。鼠标在自绘移动区域分六步拖动，每步 12×4 像素。源窗口和本地映射都移动了 72×24 像素，源窗口在松键时退出系统移动循环一次。随后在标签区域执行相同手势，源窗口收到一次按下、六次移动、一次松键，创建了一个独立标签窗口。此过程中两个原窗口的位置都保持固定。源窗口计数与客户端逐步实测矩形见 `artifacts/desktop-window-drag-20261123/paired-01.json`。第三方 APP 的自绘标题栏和标签逻辑仍需逐项实测。
 
 打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
