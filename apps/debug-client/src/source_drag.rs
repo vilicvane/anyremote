@@ -87,6 +87,17 @@ impl Motion {
     }
 }
 impl SourceDrag {
+    pub fn reobserve(&self, viewer: &Viewer, request: u64, frame: &VideoHeader) -> Option<Self> {
+        let next = viewer.observe_drag(
+            RequestId::new(request)?,
+            self.press,
+            self.epoch,
+            self.origin,
+            frame,
+        )?;
+        (self.monitor == next.monitor && self.dpi == next.dpi).then_some(next)
+    }
+
     pub fn moved_to(&mut self, point: [i32; 2]) {
         self.moved |= point != self.origin.image;
     }

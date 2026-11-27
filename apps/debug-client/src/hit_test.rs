@@ -68,6 +68,14 @@ pub(crate) struct HitTest {
     pub following: VecDeque<Input>,
     pub chord: bool,
     pub released: bool,
+    refresh: Refresh,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    Initial,
+    AwaitingFrame,
+    Reissued,
 }
 
 /// A hit test uses the control stream and can overtake UP on the input stream.
@@ -234,12 +242,84 @@ impl HitTest {
             following: VecDeque::new(),
             chord: false,
             released: false,
+            refresh: Refresh::Initial,
         }
+    }
+
+    /// The press still names the same displayed pixel if every surface moved
+    /// together and the crop, layout, stacking and input ownership stayed put.
+    pub fn translated(&self, next: &VideoHeader) -> bool {
+        let old = &self.frame;
+        let (Some((id, _, before)), Some((root, _, after))) =
+            (old.mapping.window(), next.mapping.window())
+        else {
+            return false;
+        };
+        if next.mapping_id <= old.mapping_id
+            || next.attachment != old.attachment
+            || next.stream_id != old.stream_id
+            || next.generation != old.generation
+            || next.size != old.size
+            || id != root
+            || before.len() != after.len()
+        {
+            return false;
+        }
+        let [x, y] = old.mapping.origin();
+        let [nx, ny] = next.mapping.origin();
+        let delta = [i64::from(nx) - i64::from(x), i64::from(ny) - i64::from(y)];
+        let moved = |a: &[i32], b: &[i32]| {
+            a.iter()
+                .zip(b)
+                .enumerate()
+                .all(|(i, (&u, &v))| i64::from(v) - i64::from(u) == delta[i % 2])
+        };
+        before.iter().zip(after).all(|(a, b)| {
+            a.window_id == b.window_id
+                && a.enabled == b.enabled
+                && a.foreground == b.foreground
+                && a.geometry.layout_revision == b.geometry.layout_revision
+                && moved(&a.geometry.client, &b.geometry.client)
+                && moved(&a.geometry.window, &b.geometry.window)
+                && moved(&a.geometry.capture_origin, &b.geometry.capture_origin)
+        })
+    }
+
+    /// Only an unsent press can reach this state. Keep its original deadline
+    /// and queued transitions while a newer mapping reaches presentation.
+    pub fn await_frame(
+        &mut self,
+        reply: &ServerEvent,
+        current: Option<&VideoHeader>,
+        now: Instant,
+    ) -> bool {
+        let stale = matches!(reply, ServerEvent::Error { request_id, attachment: Some(a), error }
+            if request_id.get() == self.request && *a == self.frame.attachment
+                && error.code == anyremote_session::ErrorCode::StaleGeometry);
+        let moved = self.result(reply).is_some()
+            && current.is_some_and(|h| !self.current(h, now) && self.translated(h));
+        if self.refresh != Refresh::Initial || now >= self.deadline || !(stale || moved) {
+            return false;
+        }
+        self.refresh = Refresh::AwaitingFrame;
+        true
+    }
+
+    pub fn awaiting_frame(&self) -> bool {
+        self.refresh == Refresh::AwaitingFrame
+    }
+
+    pub fn reissued(&mut self, request: u64, frame: &VideoHeader) {
+        self.request = request;
+        self.frame = frame.clone();
+        self.refresh = Refresh::Reissued;
     }
 
     pub fn current(&self, frame: &VideoHeader, now: Instant) -> bool {
         now < self.deadline
             && frame.attachment == self.frame.attachment
+            && frame.stream_id == self.frame.stream_id
+            && frame.generation == self.frame.generation
             && frame.size == self.frame.size
             && same_mapping(&self.frame.mapping, &frame.mapping)
     }
@@ -353,6 +433,60 @@ mod tests {
 
     fn query(now: Instant) -> HitTest {
         HitTest::new(5, 20, [20, 15], 41, &header(8, 1), now)
+    }
+
+    #[test]
+    fn a_stale_read_only_hit_can_follow_a_translation_without_losing_button_up() {
+        let now = Instant::now();
+        let mut test = query(now);
+        let mut next = header(9, 2);
+        let g = crate::test_support::geometry(&mut next);
+        g.position_revision += 1;
+        g.window = [137, 65, 237, 165];
+        g.client = g.window;
+        g.capture_origin = [137, 65];
+        let geometry = g.clone();
+        surfaces(&mut next)[0].geometry = geometry;
+
+        assert!(test.translated(&next));
+        assert!(!test.translated(&test.frame));
+        let mut changed = next.clone();
+        surfaces(&mut changed)[0].geometry.client[2] -= 1;
+        assert!(!test.translated(&changed));
+        let mut popup = next.clone();
+        let extra = surfaces(&mut popup)[0].clone();
+        surfaces(&mut popup).push(extra);
+        assert!(!test.translated(&popup));
+        let mut replaced = next.clone();
+        replaced.generation += 1;
+        assert!(!test.translated(&replaced));
+        let mut obscured = next.clone();
+        let surface = &mut surfaces(&mut obscured)[0];
+        surface.foreground = !surface.foreground;
+        assert!(!test.translated(&obscured));
+
+        let deadline = test.deadline;
+        let stale = |attachment, code| ServerEvent::Error {
+            request_id: RequestId::new(5).unwrap(),
+            attachment,
+            error: anyremote_session::Failure {
+                code,
+                message: "lookup rejected".into(),
+            },
+        };
+        use anyremote_session::ErrorCode;
+        assert!(!test.await_frame(&reply(), Some(&header(8, 1)), now));
+        assert!(!test.await_frame(&stale(None, ErrorCode::StaleGeometry), None, now));
+        assert!(!test.await_frame(&stale(Some(10), ErrorCode::InvalidRequest), None, now));
+        assert!(test.await_frame(&stale(Some(10), ErrorCode::StaleGeometry), None, now));
+        assert!(test.push(button(41, false)));
+        test.reissued(6, &next);
+        assert!(!test.await_frame(&reply(), Some(&next), now));
+        assert!(test.current(&next, now));
+        assert_eq!(test.deadline, deadline);
+        assert!(test.released);
+        assert_eq!(test.following.len(), 1);
+        assert!(test.result(&reply()).is_none());
     }
     fn reply() -> ServerEvent {
         ServerEvent::WindowHitTest {

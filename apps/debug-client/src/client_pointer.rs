@@ -298,16 +298,7 @@ impl Client {
                 .is_some_and(|s| s.window_id == root && s.enabled)
         {
             let now = Instant::now();
-            let request = self.core.control(
-                0,
-                Control::WindowHitTest {
-                    attachment: header.attachment,
-                    mapping_id: header.mapping_id,
-                    window_id: root,
-                    point,
-                },
-                now,
-            )?;
+            let request = self.query_hit(&header, root, point)?;
             let source = anyremote_session::RequestId::new(request).and_then(|hit| {
                 self.view
                     .viewer
@@ -355,14 +346,32 @@ impl Client {
         self.view.viewer.cancel_frame_gesture();
     }
 
+    fn query_hit(&mut self, frame: &VideoHeader, window: u64, point: [i32; 2]) -> Result<u64> {
+        self.core.control(
+            0,
+            Control::WindowHitTest {
+                attachment: frame.attachment,
+                mapping_id: frame.mapping_id,
+                window_id: window,
+                point,
+            },
+            Instant::now(),
+        )
+    }
+
     fn hit_frame(&self, test: &HitTest) -> Option<VideoHeader> {
+        let header = self.eligible_hit_frame(test)?;
+        test.current(header, Instant::now()).then(|| header.clone())
+    }
+
+    fn eligible_hit_frame(&self, test: &HitTest) -> Option<&VideoHeader> {
         let header = self.view.video.header()?;
         if !self.input_geometry_ready()
             || !self.core.remote_allowed()
             || !self.core.input.focused()
             || !self.view.viewer.has_input_focus()
             || self.core.switching.busy()
-            || !test.current(header, Instant::now())
+            || Instant::now() >= test.deadline
             || !self
                 .core
                 .attachment
@@ -384,7 +393,7 @@ impl Client {
                     && w.geometry.window == geometry.window
                     && w.geometry.client == geometry.client
             })
-            .then(|| header.clone())
+            .then_some(header)
     }
 
     pub(super) fn hit_reply(&mut self, event: &ServerEvent) -> Result<()> {
@@ -393,9 +402,17 @@ impl Client {
         {
             return Ok(());
         }
-        let PointerRoute::Hit { test, source } = std::mem::take(&mut self.pointer_route) else {
+        let PointerRoute::Hit { mut test, source } = std::mem::take(&mut self.pointer_route) else {
             unreachable!("matched pending hit test")
         };
+        if source
+            .as_ref()
+            .is_some_and(|s| s.epoch == self.core.input.epoch())
+            && test.await_frame(event, self.view.video.header(), Instant::now())
+        {
+            self.pointer_route = PointerRoute::Hit { test, source };
+            return Ok(());
+        }
         let Some((header, hit)) = self.hit_frame(&test).zip(test.result(event)) else {
             self.cancel_pointer_gesture();
             if let ServerEvent::Error { error, .. } = event {
@@ -564,18 +581,50 @@ impl Client {
         {
             self.pointer_route = PointerRoute::Direct;
         }
+        let pending_query = matches!(
+            &self.pointer_route,
+            PointerRoute::Hit {
+                source: Some(_),
+                ..
+            }
+        );
         if self.pointer_route.waiting().is_some_and(|test| {
             !self.core.remote_allowed()
                 || !self.core.input.focused()
                 || self.core.switching.busy()
-                || self
-                    .view
-                    .video
-                    .header()
-                    .is_none_or(|h| !test.current(h, Instant::now()))
+                || Instant::now() >= test.deadline
+                || self.view.video.header().is_none_or(|h| {
+                    !(test.current(h, Instant::now()) || (pending_query && test.translated(h)))
+                })
         }) {
             self.cancel_pointer_gesture();
             self.core.release(Instant::now())?;
+        }
+        if let PointerRoute::Hit {
+            test,
+            source: Some(source),
+        } = &self.pointer_route
+            && test.awaiting_frame()
+            && source.epoch == self.core.input.epoch()
+            && let Some(frame) = self
+                .eligible_hit_frame(test)
+                .filter(|h| test.translated(h))
+                .cloned()
+        {
+            let request = self.query_hit(&frame, test.window, test.point)?;
+            let PointerRoute::Hit {
+                test,
+                source: Some(source),
+            } = &mut self.pointer_route
+            else {
+                unreachable!("query issued for a pending source press")
+            };
+            let Some(next) = source.reobserve(&self.view.viewer, request, &frame) else {
+                self.cancel_pointer_gesture();
+                return self.core.release(Instant::now());
+            };
+            **source = next;
+            test.reissued(request, &frame);
         }
         Ok(())
     }
