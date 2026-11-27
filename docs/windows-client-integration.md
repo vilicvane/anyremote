@@ -166,6 +166,8 @@ A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射�
 
 在 UI2 的 AnyRemote Windows 客户端（`3e6c1e2`）通过现有输入路径映射 VIEW2 的原生编辑框，实际拖选第 3 到第 10 个字符。源控件通过 `EM_GETSEL` 返回选区 `[2, 10)`，本地松手后鼠标捕获为空。测试恢复了原选区并核对正文。此回执覆盖普通配对中的单窗口拖选，跨窗口投放仍待两端验证。[双机拖选回执](../artifacts/mapped-pointer-20261127/ordinary-selection-0c55d04059e84ce7bdbf7a86ac19ad12.json)
 
+同一普通配对上的客户端 `ea4c2fc` 映射自绘标题栏测试窗，通过首帧后实际拖动。本地映射和源 HWND 均向右移动 72、向下移动 24 个物理像素，源端进入和退出系统移动循环各一次，松手后左键已释放。随后关闭映射并恢复源窗位置。[双机外框回读](../artifacts/mapped-pointer-20261127/ordinary-root.json) · [现存应用原生拖放与授权边界](windows-mapped-window-drag.md#已打开的-windows-资源管理器)
+
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
 
 用户操作当前选中的映射时，客户端可发送 `SetWindowMode { attachment, generation, action }`，同一个映射的 `generation` 从正整数开始，逐次递增。`Restore` 遵循 Windows 记住的还原状态，例如最大化后再最小化的窗口可以回到最大化。`ShowNormal` 明确要求回到普通窗口。Host 在原生操作返回并复核源窗口状态后发送 `WindowModeResult`，携带原请求、映射、代次和实测状态。最小化可以在没有新画面时完成。窗口重新可见后，客户端按下文的尺寸流程等待新画面，再接收用户输入。

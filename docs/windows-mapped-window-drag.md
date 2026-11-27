@@ -144,6 +144,37 @@ if ($LASTEXITCODE) { throw 'Fixture build failed' }
 if ($LASTEXITCODE) { throw 'Owned endpoint regression failed' }
 ```
 
+## 已打开的 Windows 资源管理器
+
+在普通用户的测试桌面 VIEW2，分别打开源目录与空目标目录。鼠标从源窗口拖出测试文件，按住 Ctrl 移到目标区域，松开左键。中间测试窗通过 `RegisterDragDrop` 接收资源管理器发起的真实 OLE 操作，将数据对象、屏幕坐标、按键状态和允许的效果原样转给目标视图。目标视图通过当前目录、已打开的顶层 HWND 和视图 HWND 确认身份，再从活动 `IShellView` 查询 `IDropTarget`。应用无需改造。测试期间源和目标都在同一台机器。[原生夹具](../scripts/fixtures/ExplorerNativeDrag.cpp) · [Windows Shell 视图接口](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ishellview)
+
+| 对照 | 实际结果 |
+| --- | --- |
+| 两轮从资源管理器实际拖文件，保持 Ctrl 到目标返回 | 每轮各一次 Enter、一次 Drop。进入时 Ctrl 和左键均按下，投放时只剩 Ctrl。原生效果为 Copy，源文件保留，目标文件 SHA-256 与源文件一致，最后左键和 Ctrl 都已释放 |
+| Enter 后关闭原目标视图，重新打开同一目录 | 原视图的子 HWND 已销毁。旧接口的下一次 DragOver 返回 `RPC_E_DISCONNECTED`，新窗口没有收到本次投放，目标目录未出现该次测试文件 |
+| 提早释放 Ctrl | 此次 Drop 到达目标时 Ctrl 已松开。文件转移到目标目录且源文件消失，Drop 返回的效果值为零。应保留应用实际看到的修饰键顺序；最终效果和数据落地可分别记录 |
+
+对同一视图调用 `GetItemObject(SVGIO_BACKGROUND, IID_IDropTarget)` 返回 `E_NOINTERFACE`，而直接查询视图成功。目录对象自身也能接收文件，但目录路径和文件夹对象均不能证明眼前的窗口仍是原目标。[Shell 视图的 GetItemObject](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellview-getitemobject) · [Shell 文件夹对象的 GetUIObjectOf](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellfolder-getuiobjectof)
+
+这个实验验证了已经打开的应用可以提供真实拖放对象，且特定的现存视图可以定向接收。测试窗只占用受控落点。源应用进入全桌面拖放循环后、指针进入测试窗前，以及指针移出测试窗后，Windows 仍可向别的目标交付对象。源对象的原生回调也不携带 AnyRemote 的按下标识。该实验不为共享桌面的通用跨窗能力提供授权依据。
+
+### 复验
+
+在具备交互桌面的专用 Windows 测试机上，把机器名传给脚本。它会打开和关闭两扇新的资源管理器窗口，操作鼠标与 Ctrl，并在临时目录中保留受测文件及回执。构建可使用 x64 Visual Studio Developer PowerShell。运行入口会核对两个窗口的身份，以及复制后两份文件的散列。[测试入口](../scripts/Test-ExplorerNativeDrag.ps1)
+
+```powershell
+$output = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+cl /nologo /std:c++17 /EHsc /MT /W4 /WX /DUNICODE /D_UNICODE scripts/fixtures/ExplorerNativeDrag.cpp user32.lib ole32.lib oleaut32.lib shell32.lib uuid.lib uiautomationcore.lib "/Fo$output.obj" "/Fe:$output.exe"
+if ($LASTEXITCODE) { throw 'Fixture build failed' }
+./scripts/Test-ExplorerNativeDrag.ps1 -ExpectedComputer 'ANYREMOTE-VIEW2' -Fixture "$output.exe"
+```
+
+### 现有窗口的隔离边界
+
+在另一组测试中，源与接收窗已经存在，属于同一进程的同一 GUI 线程。把该进程加入启用 `JOB_OBJECT_UILIMIT_HANDLES` 的作业，回读限制值和作业成员均正确，对接收 HWND 调用 `UserHandleGrantAccess(..., FALSE)` 也返回成功。指针停在原位，接收窗覆盖该像素后仍在 DragEnter 中读到了测试正文，松手后无投放。对普通版本与限制作业版本各做了一次；两次按键和捕获均已释放。Windows 作业的 USER 句柄限制无法隔开这一进程中的两扇窗。[Windows 作业 UI 限制](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_ui_restrictions)
+
+另用两个未切换到前台的 Win32 输入桌面核验已有窗口的归属。拥有活 HWND 的原线程切换目标桌面返回 `ERROR_BUSY`（170），原 HWND 仍在原桌面。销毁后可在另一桌面创建新 HWND。这条 API 可以用来安排新窗口的初始桌面，不能用来透明搬迁用户已打开的窗口。[SetThreadDesktop](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop)
+
 ## 实现顺序和验收
 
 1. **先复现“拖不动、卡住”。** 同一版 Windows Terminal、同一 DPI，依次在源桌面和双机映射上做连续操作。不重置会话，覆盖快拖快放、长按、反向、出窗再入、窗外松手，再立刻点击和拖第二次。另用原生文本框测选择、绘图控件测路径。按手势标识记录输入到达、原生投递、捕获交接、外框反馈和松手时间，比较首动延迟与中途最长停顿。日志无需输入内容或文件名。
