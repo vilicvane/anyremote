@@ -1127,28 +1127,17 @@ impl Client {
         Ok(header.mapping_id)
     }
     fn pointer(&mut self, id: u64, pointer: Pointer) -> Result<()> {
-        self.submit_pointer(id, pointer).map(|_| ())
-    }
-
-    fn submit_pointer(
-        &mut self,
-        id: u64,
-        pointer: Pointer,
-    ) -> Result<Option<anyremote_session::RequestId>> {
         let (point, release) = match pointer {
             Pointer::Move(p) | Pointer::Wheel { point: p, .. } => (p, false),
             Pointer::Button { point, down, .. } => (point, !down),
         };
         let mapping = self.pointer_context(point, release)?;
         if let Some(command) = self.core.input.pointer(mapping, pointer) {
-            return self
-                .core
-                .send_bound_input(vec![id], command, None, Instant::now())
-                .map(Some);
+            self.core.send_input(vec![id], command, Instant::now())?;
         } else if id != 0 {
             self.emit(json!({"event":"input_ignored","id":id,"epoch":self.core.input.epoch()}))?;
         }
-        Ok(None)
+        Ok(())
     }
     /// JSON and toolbar/list intents enter this same dispatcher. Local focus is
     /// deliberately a separate native intent; Focus requests remote activation.

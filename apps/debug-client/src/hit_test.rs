@@ -75,33 +75,56 @@ pub(crate) struct HitTest {
 /// Stored points refer to pixels the user saw; a translated view can reuse them
 /// only when the same surface still presents the same client-relative point.
 pub(crate) struct ReleaseOrder {
-    request: anyremote_session::RequestId,
+    phase: ReleasePhase,
     pub epoch: u64,
     pub frame: VideoHeader,
     pub deadline: Instant,
-    pub accepted: bool,
     pub following: VecDeque<Input>,
+}
+
+enum ReleasePhase {
+    Moving {
+        pending: Vec<anyremote_session::RequestId>,
+        up: Pointer,
+    },
+    Sent(anyremote_session::RequestId),
+    Accepted,
 }
 
 impl ReleaseOrder {
     pub fn new(
-        request: anyremote_session::RequestId,
+        up: Pointer,
+        pending: Vec<anyremote_session::RequestId>,
         epoch: u64,
         frame: &VideoHeader,
         now: Instant,
     ) -> Self {
         Self {
-            request,
+            phase: ReleasePhase::Moving { pending, up },
             epoch,
             frame: frame.clone(),
             deadline: now + Duration::from_secs(2),
-            accepted: false,
             following: VecDeque::new(),
         }
     }
 
+    pub fn ready_up(&self) -> Option<Pointer> {
+        match &self.phase {
+            ReleasePhase::Moving { pending, up } if pending.is_empty() => Some(*up),
+            _ => None,
+        }
+    }
+
+    pub fn sent(&mut self, request: anyremote_session::RequestId) {
+        self.phase = ReleasePhase::Sent(request);
+    }
+
+    pub fn accepted(&self) -> bool {
+        matches!(self.phase, ReleasePhase::Accepted)
+    }
+
     pub fn observe(&mut self, event: &ServerEvent) -> bool {
-        if let ServerEvent::InputResult {
+        let ServerEvent::InputResult {
             request_id,
             attachment,
             outcome,
@@ -109,17 +132,36 @@ impl ReleaseOrder {
             cleanup,
             ..
         } = event
-            && *request_id == self.request
-            && *attachment == self.frame.attachment
-        {
-            self.accepted = matches!(outcome, anyremote_session::InputOutcome::Accepted)
-                && cleanup.is_none()
-                && state.as_ref().is_some_and(|s| {
-                    s.keyboard.synchronized
-                        && s.keyboard.epoch == self.epoch
-                        && !s.buttons.contains(&anyremote_session::Button::Left)
-                });
-            return self.accepted;
+        else {
+            return true;
+        };
+        if *attachment != self.frame.attachment {
+            return true;
+        }
+        let accepted = matches!(outcome, anyremote_session::InputOutcome::Accepted)
+            && cleanup.is_none()
+            && state
+                .as_ref()
+                .is_some_and(|s| s.keyboard.synchronized && s.keyboard.epoch == self.epoch);
+        let down = state
+            .as_ref()
+            .is_some_and(|s| s.buttons.contains(&anyremote_session::Button::Left));
+        match &mut self.phase {
+            ReleasePhase::Moving { pending, .. } => {
+                if let Some(index) = pending.iter().position(|id| id == request_id) {
+                    if !accepted || !down {
+                        return false;
+                    }
+                    pending.swap_remove(index);
+                }
+            }
+            ReleasePhase::Sent(id) if id == request_id => {
+                if !accepted || down {
+                    return false;
+                }
+                self.phase = ReleasePhase::Accepted;
+            }
+            _ => {}
         }
         true
     }
@@ -504,7 +546,13 @@ mod tests {
     fn a_new_press_waits_for_its_predecessors_release_and_preserves_the_clicked_pixel() {
         let first = header(1, 1);
         let id = RequestId::new(17).unwrap();
-        let mut order = ReleaseOrder::new(id, 9, &first, Instant::now());
+        let up = Pointer::Button {
+            point: [10, 12],
+            button: Button::Left,
+            down: false,
+        };
+        let moves = [RequestId::new(14).unwrap(), RequestId::new(15).unwrap()];
+        let mut order = ReleaseOrder::new(up, moves.to_vec(), 9, &first, Instant::now());
         let result = |request_id, down| ServerEvent::InputResult {
             attachment: first.attachment,
             request_id,
@@ -527,10 +575,23 @@ mod tests {
         assert!(order.push(button(42, true), &first));
         assert!(order.push(button(42, false), &first));
         assert!(order.observe(&result(RequestId::new(18).unwrap(), false)));
-        assert!(!order.accepted);
+        assert!(!order.accepted());
+        assert!(order.observe(&result(moves[1], true)));
+        assert!(order.ready_up().is_none());
+        assert!(order.observe(&result(moves[0], true)));
+        assert!(matches!(
+            order.ready_up(),
+            Some(Pointer::Button {
+                down: false,
+                point: [10, 12],
+                ..
+            })
+        ));
+        order.sent(id);
+        assert!(order.ready_up().is_none());
         assert!(!order.observe(&result(id, true)));
         assert!(order.observe(&result(id, false)));
-        assert!(order.accepted);
+        assert!(order.accepted());
         let mut moved = header(2, 2);
         let g = crate::test_support::geometry(&mut moved);
         g.client = [44, 22, 144, 122];

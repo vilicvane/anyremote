@@ -105,6 +105,9 @@ impl SourceDrag {
     pub fn sent(&mut self, id: RequestId) {
         self.motion.inflight.push(id);
     }
+    pub fn outstanding_motion(&mut self) -> Vec<RequestId> {
+        std::mem::take(&mut self.motion.inflight)
+    }
     pub fn acknowledged(&mut self, event: &ServerEvent) -> Option<bool> {
         let ServerEvent::InputResult {
             attachment,

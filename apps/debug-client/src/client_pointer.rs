@@ -325,11 +325,13 @@ impl Client {
             && !self.core.input.arming()
         {
             let now = Instant::now();
-            if let Some(id) = self.submit_pointer(0, pointer)?
-                && let Some(drag) = self.pointer_route.source()
-            {
+            if let Some(drag) = self.pointer_route.source() {
                 self.released_input = Some(crate::hit_test::ReleaseOrder::new(
-                    id, drag.epoch, &header, now,
+                    pointer,
+                    drag.outstanding_motion(),
+                    drag.epoch,
+                    &header,
+                    now,
                 ));
                 if drag.release(press, now) {
                     self.follow_source_drag();
@@ -339,7 +341,7 @@ impl Client {
             } else {
                 self.pointer_route = PointerRoute::Direct;
             }
-            return Ok(());
+            return self.drain_after_release();
         }
         self.forward_pointer(&header, pointer)
     }
@@ -589,7 +591,7 @@ impl Client {
             && !self.core.switching.busy()
             && self.view.attachment == Some(r.frame.attachment);
         if !valid || Instant::now() >= r.deadline {
-            if valid && r.accepted && r.following.is_empty() {
+            if valid && r.accepted() && r.following.is_empty() {
                 self.released_input = None;
             } else {
                 self.cancel_pointer_gesture();
@@ -597,7 +599,26 @@ impl Client {
             }
             return Ok(());
         }
-        if !r.accepted || r.following.is_empty() || !self.input_geometry_ready() {
+        if let Some(up) = r.ready_up() {
+            // The previous MOVE may have been admitted but deferred by the
+            // Host. Submit UP once the final coordinates actually went to
+            // Windows. No picture or subsequent physical press is required.
+            let command = self.core.input.pointer(r.frame.mapping_id, up);
+            if let Some(command) = command {
+                let request = self
+                    .core
+                    .send_bound_input(vec![0], command, None, Instant::now())?;
+                self.released_input
+                    .as_mut()
+                    .expect("pending release")
+                    .sent(request);
+            } else {
+                self.cancel_pointer_gesture();
+                self.core.release(Instant::now())?;
+            }
+            return Ok(());
+        }
+        if !r.accepted() || r.following.is_empty() || !self.input_geometry_ready() {
             return Ok(());
         }
         let Some(header) = self.view.video.header() else {
