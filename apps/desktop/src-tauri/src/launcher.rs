@@ -67,7 +67,7 @@ pub fn initialize(
     let quit = MenuItem::with_id(app, "quit", "退出 AnyRemote", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
     TrayIconBuilder::with_id("anyremote")
-        .icon(crate::icons::application("anyremote"))
+        .icon(crate::icons::brand())
         .tooltip("AnyRemote")
         .menu(&menu)
         .show_menu_on_left_click(false)

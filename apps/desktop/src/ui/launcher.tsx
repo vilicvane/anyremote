@@ -20,7 +20,6 @@ import {
   MicOff,
   Monitor,
   MonitorUp,
-  PanelsTopLeft,
   Search,
   X,
   type LucideIcon,
@@ -1043,7 +1042,7 @@ export function Launcher({
       </div>
       <footer className="launcher-footer">
         <div className="launcher-brand" data-tauri-drag-region>
-          <PanelsTopLeft aria-hidden="true" />
+          <img src="/mark.svg" width="17" height="17" alt="" />
           <span>AnyRemote</span>
         </div>
         <div className="launcher-footer-actions">

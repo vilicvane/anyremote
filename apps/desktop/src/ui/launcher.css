@@ -325,12 +325,6 @@
   letter-spacing: -0.15px;
 }
 
-.launcher-brand svg {
-  width: 17px;
-  height: 17px;
-  color: var(--launcher-accent);
-}
-
 .launcher-footer-button {
   display: flex;
   align-items: center;

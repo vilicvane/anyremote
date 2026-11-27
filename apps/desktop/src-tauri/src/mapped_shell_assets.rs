@@ -114,7 +114,9 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>) -> Result<()> {
             created_message,
             key: Default::default(),
             icon: Default::default(),
-            fallback: Rc::new(Icon::from_image(&crate::icons::fallback())?),
+            fallback: Rc::new(Icon::from_image(
+                &crate::icons::mapped(&crate::icons::fallback()).expect("embedded fallback icon"),
+            )?),
             taskbar: Default::default(),
             progress: Cell::new(None),
         });
@@ -172,11 +174,16 @@ pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
         return Ok(());
     };
     match asset {
-        WindowAsset::Icon(bitmap) => mapped.set_icon(Some(Rc::new(Icon::from_rgba(
-            bitmap.width,
-            bitmap.height,
-            &bitmap.rgba,
-        )?))),
+        WindowAsset::Icon(bitmap) => {
+            let source = tauri::image::Image::new(&bitmap.rgba, bitmap.width, bitmap.height);
+            let image = crate::icons::mapped(&source).ok_or_else(|| {
+                Error::new(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                    "Invalid remote icon",
+                )
+            })?;
+            mapped.set_icon(Some(Rc::new(Icon::from_image(&image)?)));
+        }
         WindowAsset::Unavailable(WindowAssetKind::Icon) => mapped.set_icon(None),
         WindowAsset::TaskbarProgress(progress) => {
             mapped.progress.set(Some(*progress));
