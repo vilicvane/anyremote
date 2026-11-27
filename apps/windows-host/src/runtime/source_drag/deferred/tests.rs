@@ -333,7 +333,7 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
                 Instant::now(),
             );
             for id in 101..100 + CAPACITY as u64 {
-                assert!(pending.push(motion(&scope, id)));
+                assert!(pending.push(motion(&scope, id), Instant::now()));
             }
             runtime.hit_tests.drag.pending = Some(pending);
             let mut release = motion(&scope, 42);
@@ -474,7 +474,7 @@ fn a_terminal_controller_error_is_never_replayed_even_if_it_says_state_changed()
             runtime.observation_generation,
             Instant::now(),
         );
-        assert!(pending.push(motion(&scope, 72)));
+        assert!(pending.push(motion(&scope, 72), Instant::now()));
         runtime.hit_tests.drag.pending = Some(pending);
         native_test_desktop::state_change_marker(&runtime.tracker, &target);
         seal(&mut runtime);
@@ -520,15 +520,15 @@ fn fixed_deadline_capacity_and_changed_scope_never_replay_old_moves() {
             now,
         );
         for id in 52..51 + CAPACITY as u64 {
-            assert!(pending.push(motion(&scope, id)));
+            assert!(pending.push(motion(&scope, id), Instant::now()));
         }
-        assert!(!pending.push(motion(&scope, 200)));
+        assert!(!pending.push(motion(&scope, 200), Instant::now()));
         assert_eq!(pending.requests.len(), CAPACITY);
-        assert_eq!(pending.deadline, now + BUDGET);
+        assert_eq!(pending.deadline(), now + BUDGET);
         // Only one rejected event is needed here; queue capacity itself is
         // proved above without overflowing the fixture's small event channel.
         pending.requests.truncate(1);
-        pending.deadline = Instant::now();
+        pending.requests.front_mut().unwrap().deadline = Instant::now();
         runtime.hit_tests.drag.pending = Some(pending);
         runtime.advance_held_moves_with(|_| Some(scope.clone()), |_, _, _| panic!("expired write"));
         assert!(runtime.hit_tests.drag.pending.is_none());

@@ -56,10 +56,46 @@ fn left_up(scope: &Scope) -> InputRequest {
 }
 
 #[test]
+fn a_long_drag_expires_only_input_that_has_actually_waited_the_full_budget() {
+    with_pending(|runtime, target, scope, _| {
+        let first_deadline = runtime.held_move_deadline().unwrap();
+        let second_received = first_deadline - BUDGET / 2;
+        let pending = runtime.hit_tests.drag.pending.as_mut().unwrap();
+        pending
+            .queue_move(scope.connection, &motion(scope, 101), true, second_received)
+            .unwrap();
+        assert_eq!(pending.deadline(), first_deadline);
+
+        native_test_desktop::state_change_marker(&runtime.tracker, target);
+        seal(runtime);
+        let mut attempts = Vec::new();
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |_, _, request| {
+                attempts.push(request.id.get());
+                request.id.get() == 100
+            },
+        );
+        assert_eq!(attempts, [100, 101]);
+        let pending = runtime.hit_tests.drag.pending.as_mut().unwrap();
+        let second_deadline = second_received + BUDGET;
+        assert_eq!(pending.deadline(), second_deadline);
+        assert_eq!(
+            pending.queue_move(scope.connection, &motion(scope, 102), true, first_deadline),
+            Ok(())
+        );
+        assert_eq!(
+            pending.queue_move(scope.connection, &motion(scope, 103), true, second_deadline),
+            Err("held motion deadline expired")
+        );
+    });
+}
+
+#[test]
 fn a_queue_interruption_identifies_the_incoming_sample_and_the_actual_deadline() {
     with_pending(|runtime, _, scope, _| {
         let pending = runtime.hit_tests.drag.pending.as_mut().unwrap();
-        let before = pending.deadline - Duration::from_millis(900);
+        let before = pending.deadline() - Duration::from_millis(900);
         let mut request = motion(scope, 101);
         let conn = scope.connection;
         assert_eq!(pending.queue_move(conn, &request, true, before), Ok(()));
@@ -82,14 +118,14 @@ fn a_queue_interruption_identifies_the_incoming_sample_and_the_actual_deadline()
             Err("explicit input release")
         );
         assert_eq!(
-            pending.queue_move(conn, &request, true, pending.deadline),
+            pending.queue_move(conn, &request, true, pending.deadline()),
             Err("held motion deadline expired")
         );
         assert_eq!(
             pending
                 .requests
                 .iter()
-                .map(|r| r.id.get())
+                .map(|r| r.request.id.get())
                 .collect::<Vec<_>>(),
             [100, 101]
         );
@@ -387,7 +423,16 @@ fn expiry_scope_change_release_and_disconnect_cancel_the_queued_up() {
             queue_up(runtime, target, scope);
             match ended {
                 0 => {
-                    runtime.hit_tests.drag.pending.as_mut().unwrap().deadline = Instant::now();
+                    runtime
+                        .hit_tests
+                        .drag
+                        .pending
+                        .as_mut()
+                        .unwrap()
+                        .requests
+                        .front_mut()
+                        .unwrap()
+                        .deadline = Instant::now();
                     runtime.advance_held_moves_with(
                         |_| Some(scope.clone()),
                         |_, _, _| panic!("expired UP"),

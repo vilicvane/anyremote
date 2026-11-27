@@ -133,8 +133,8 @@ fn text_cleanup_rechecks_its_own_generation_and_cannot_discard_held_motion() {
         queue_up(runtime, target, scope);
         let pending = runtime.hit_tests.drag.pending.as_ref().unwrap();
         assert_eq!(pending.requests.len(), CAPACITY + 3);
-        assert_eq!(pending.requests[1].id.get(), 102);
-        assert_eq!(pending.requests[2].id.get(), 104);
+        assert_eq!(pending.requests[1].request.id.get(), 102);
+        assert_eq!(pending.requests[2].request.id.get(), 104);
         assert!(pending.has_release());
         // Cancellation completes the independently queued text request once;
         // the pointer's UP and MOVEs remain unsubmitted.

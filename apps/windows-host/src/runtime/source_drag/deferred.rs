@@ -56,13 +56,26 @@ impl Scope {
     }
 }
 
+struct QueuedInput {
+    request: InputRequest,
+    deadline: Instant,
+}
+
+impl QueuedInput {
+    fn new(request: InputRequest, received: Instant) -> Self {
+        Self {
+            request,
+            deadline: received + BUDGET,
+        }
+    }
+}
+
 pub(super) struct Pending {
     scope: Scope,
-    requests: VecDeque<InputRequest>,
+    requests: VecDeque<QueuedInput>,
     // Requests received after the physical UP belong to normal input. Hold
     // them in wire order until the UP finishes, then admit each one afresh.
     following: VecDeque<InputRequest>,
-    deadline: Instant,
     after_observation: u64,
 }
 
@@ -78,27 +91,35 @@ impl Pending {
     fn new(scope: Scope, request: InputRequest, generation: u64, now: Instant) -> Self {
         Self {
             scope,
-            requests: VecDeque::from([request]),
+            requests: VecDeque::from([QueuedInput::new(request, now)]),
             following: VecDeque::new(),
-            deadline: now + BUDGET,
             after_observation: generation,
         }
     }
 
-    fn push(&mut self, request: InputRequest) -> bool {
+    // A pending queue always contains its unsubmitted head. Following input
+    // cannot postpone that request, and completed input cannot expire its successors.
+    fn deadline(&self) -> Instant {
+        self.requests
+            .front()
+            .expect("pending input has a head")
+            .deadline
+    }
+
+    fn push(&mut self, request: InputRequest, received: Instant) -> bool {
         // A text request and its Close never consume a MOVE or terminal UP slot.
         if self.has_release()
             || self.requests.len() >= CAPACITY
                 && self
                     .requests
                     .iter()
-                    .filter(|r| matches!(r.command, InputCommand::PointerMove { .. }))
+                    .filter(|r| matches!(r.request.command, InputCommand::PointerMove { .. }))
                     .count()
                     >= CAPACITY
         {
             return false;
         }
-        self.requests.push_back(request);
+        self.requests.push_back(QueuedInput::new(request, received));
         true
     }
 
@@ -113,12 +134,13 @@ impl Pending {
         let has_text = self
             .requests
             .iter()
-            .any(|r| matches!(r.command, InputCommand::Text { .. }));
+            .any(|r| matches!(r.request.command, InputCommand::Text { .. }));
         let close = matches!(command, Close { .. });
         if close && !has_text {
             return PendingText::DispatchClose;
         }
-        if Instant::now() >= self.deadline {
+        let now = Instant::now();
+        if now >= self.deadline() {
             return PendingText::Busy;
         }
         let admitted = if close {
@@ -127,7 +149,7 @@ impl Pending {
             request.validate().is_ok()
                 && !self.requests.iter().any(|r| {
                     matches!(
-                        r.command,
+                        r.request.command,
                         InputCommand::Text {
                             command: Close { .. },
                             ..
@@ -140,7 +162,8 @@ impl Pending {
         if !admitted {
             return PendingText::Busy;
         }
-        self.requests.push_back(request.clone());
+        self.requests
+            .push_back(QueuedInput::new(request.clone(), now));
         PendingText::Queued
     }
 
@@ -151,7 +174,7 @@ impl Pending {
         unchanged: bool,
         now: Instant,
     ) -> std::result::Result<(), &'static str> {
-        if now >= self.deadline {
+        if now >= self.deadline() {
             return Err("held motion deadline expired");
         }
         if !unchanged {
@@ -162,7 +185,7 @@ impl Pending {
                 return Err("held motion arrived after left up");
             }
             return self
-                .push(request.clone())
+                .push(request.clone(), now)
                 .then_some(())
                 .ok_or("held motion queue full");
         }
@@ -178,7 +201,9 @@ impl Pending {
     }
 
     fn has_release(&self) -> bool {
-        self.requests.back().is_some_and(is_left_up)
+        self.requests
+            .back()
+            .is_some_and(|queued| is_left_up(&queued.request))
     }
 
     fn queue_release(&mut self, connection: u64, request: &InputRequest) -> bool {
@@ -191,7 +216,8 @@ impl Pending {
             return false;
         }
         // The terminal UP has its own single slot after the bounded MOVE queue.
-        self.requests.push_back(request.clone());
+        self.requests
+            .push_back(QueuedInput::new(request.clone(), Instant::now()));
         true
     }
 
@@ -232,7 +258,7 @@ impl Pending {
             "{}",
             serde_json::json!({
                 "event": "held_motion_queue", "connection_id": self.scope.connection,
-                "attachment": self.scope.attachment, "first_request_id": self.requests.front().map(|r| r.id),
+                "attachment": self.scope.attachment, "first_request_id": self.requests.front().map(|r| r.request.id),
                 "count": self.requests.len(), "state": state,
             })
         );
@@ -524,7 +550,7 @@ impl Runtime {
     ) -> bool {
         is_left_up(request)
             && self.hit_tests.drag.pending.as_ref().is_some_and(|pending| {
-                Instant::now() < pending.deadline && eligible(self, &pending.scope)
+                Instant::now() < pending.deadline() && eligible(self, &pending.scope)
             })
             && self
                 .hit_tests
@@ -594,11 +620,11 @@ impl Runtime {
                 serde_json::json!({
                     "event": "held_motion_interrupted", "connection_id": connection,
                     "attachment": request.attachment, "request_id": request.id,
-                    "first_request_id": pending.requests.front().map(|r| r.id),
+                    "first_request_id": pending.requests.front().map(|r| r.request.id),
                     "pending_hit": pending.scope.hit, "incoming_hit": request.observe_root_drag,
                     "incoming": command_kind(&request.command), "state": reason,
                     "same_scope": unchanged, "owns_press": owns, "count": pending.requests.len(),
-                    "time_left_us": pending.deadline.saturating_duration_since(now).as_micros() as u64,
+                    "time_left_us": pending.deadline().saturating_duration_since(now).as_micros() as u64,
                 })
             );
             self.cancel_held_moves(Some(connection), Some(request.attachment), reason);
@@ -659,7 +685,7 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn held_move_deadline(&self) -> Option<Instant> {
-        self.hit_tests.drag.pending.as_ref().map(|p| p.deadline)
+        self.hit_tests.drag.pending.as_ref().map(Pending::deadline)
     }
 
     pub(in crate::runtime) fn advance_held_moves(&mut self) {
@@ -687,7 +713,7 @@ impl Runtime {
             return;
         };
         let unchanged = scope(self).as_ref() == Some(&pending.scope);
-        if !unchanged || Instant::now() >= pending.deadline {
+        if !unchanged || Instant::now() >= pending.deadline() {
             pending.diagnostic(if unchanged {
                 "expired"
             } else {
@@ -695,14 +721,11 @@ impl Runtime {
             });
             let cleanup = (unchanged || self.owns_original_press(&pending.scope))
                 .then(|| self.release_view());
-            for request in pending.requests.into_iter().chain(pending.following) {
-                self.reject_queued_input(
-                    pending.scope.connection,
-                    &request,
-                    "held motion authorization or deadline ended",
-                    cleanup.clone(),
-                );
-            }
+            self.reject_pending_input(
+                pending,
+                "held motion authorization or deadline ended",
+                cleanup,
+            );
             return;
         }
         let sealed = (self.observation_recovery.is_none()
@@ -716,10 +739,10 @@ impl Runtime {
         pending.diagnostic("resuming after observation");
         // At most CAPACITY moves. Native messages/authority and other clients
         // retain their normal actor turn; arrivals cannot extend this deadline.
-        while let Some(request) = pending.requests.pop_front() {
+        while let Some(queued) = pending.requests.pop_front() {
             let unchanged = scope(self).as_ref() == Some(&pending.scope);
-            if !unchanged || Instant::now() >= pending.deadline {
-                pending.requests.push_front(request);
+            if !unchanged || Instant::now() >= queued.deadline {
+                pending.requests.push_front(queued);
                 pending.diagnostic(if unchanged {
                     "expired"
                 } else {
@@ -727,18 +750,15 @@ impl Runtime {
                 });
                 let cleanup = (unchanged || self.owns_original_press(&pending.scope))
                     .then(|| self.release_view());
-                for request in pending.requests.into_iter().chain(pending.following) {
-                    self.reject_queued_input(
-                        pending.scope.connection,
-                        &request,
-                        "held motion ownership or deadline changed",
-                        cleanup.clone(),
-                    );
-                }
+                self.reject_pending_input(
+                    pending,
+                    "held motion ownership or deadline changed",
+                    cleanup,
+                );
                 return;
             }
-            if !attempt(self, pending.scope.connection, &request) {
-                pending.requests.push_front(request);
+            if !attempt(self, pending.scope.connection, &queued.request) {
+                pending.requests.push_front(queued);
                 pending.after_observation = self.observation_generation;
                 self.hit_tests.drag.pending = Some(pending);
                 return;
@@ -784,9 +804,23 @@ impl Runtime {
         }) && let Some(pending) = self.hit_tests.drag.pending.take()
         {
             pending.diagnostic(reason);
-            for request in pending.requests.into_iter().chain(pending.following) {
-                self.reject_queued_input(pending.scope.connection, &request, reason, None);
-            }
+            self.reject_pending_input(pending, reason, None);
+        }
+    }
+
+    fn reject_pending_input(
+        &mut self,
+        pending: Pending,
+        reason: &str,
+        cleanup: Option<CleanupResult>,
+    ) {
+        for request in pending
+            .requests
+            .into_iter()
+            .map(|q| q.request)
+            .chain(pending.following)
+        {
+            self.reject_queued_input(pending.scope.connection, &request, reason, cleanup.clone());
         }
     }
 
