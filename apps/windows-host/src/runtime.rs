@@ -1903,6 +1903,7 @@ impl Runtime {
 fn control_error_attachment(command: &Command) -> Option<u64> {
     match command {
         Command::SelectView { attachment }
+        | Command::WindowHitTest { attachment, .. }
         | Command::StartAppAudio { attachment, .. }
         | Command::SetWindowMode { attachment, .. } => Some(*attachment),
         _ => None,

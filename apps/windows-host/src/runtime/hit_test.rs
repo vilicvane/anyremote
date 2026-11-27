@@ -84,11 +84,7 @@ impl Runtime {
         let active = self.active.as_ref().context("attachment retired")?;
         ensure!(active.identity.id == query.attachment, "attachment changed");
         let view = active.view.window()?;
-        let (snapshot, local) = view.stream.pointer(query.mapping, query.point)?;
-        ensure!(
-            snapshot.id == view.target.id(),
-            "an owned surface covers the root"
-        );
+        let (snapshot, local) = view.stream.hit_point(query.mapping, query.point)?;
         let x = snapshot
             .client
             .left

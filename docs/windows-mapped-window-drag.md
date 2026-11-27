@@ -267,6 +267,8 @@ ID4 的另一轮把指针请求推进到屏幕坐标 −18。旧版拒绝了这�
 
 普通 UI2/VIEW2 使用 `6bf6d4f` 客户端和 `d744a94` Host，WinForms 窗口三轮均实际移动 (+137, +65)，随后左击、右击、滚轮到达源应用。紧接拖窗松手就发下一次左击的两个额外用例仍出现回弹或遗漏左击，Host 没有记录持键移动被拒；这两次结果需要分别沿新按下的路径核对。[常规操作](../artifacts/mapped-interaction-20261128/paired-d744-mouse-3.json) · [紧接松手的第一轮](../artifacts/mapped-interaction-20261128/paired-d744-immediate-1.json) · [第二轮](../artifacts/mapped-interaction-20261128/paired-d744-immediate-2.json)
 
+在其中一次紧接松手的左击中，UI2 已收到前一笔松手的成功回执 245，新左击在映射 23 上发起只读命中查询 249。查询失败时，新按下尚未发往源应用；客户端随后呈现了更新的画面。Host 将同一组可交互窗口的旧画面标为 `StaleGeometry`，错误携带原查询和映射窗口的标识。客户端可以等新画面实际显示后再查询该点。映射已退役、窗口成员或前台归属改变、点在另一个窗上，均不能凭此恢复输入。已经送出的鼠标按下沿用原有回执。这条记录解释该次漏点，普通拖动途中回弹仍需独立核对。[连续输入日志](../artifacts/mapped-interaction-20261128/trace-immediate.log)
+
 ### 单窗口里的浮动标签
 
 ID4 同窗换序时，系统拖放接收窗口处于隐藏状态，位置在指针移动过程中保持不变。此时外部观测进程取得的系统光标和拖动图像列表都为空，同一观测器可以读到它自己启动的原生图像列表。直接对隐藏接收窗口创建 Windows Graphics Capture 返回 `E_INVALIDARG`；同一操作中源 Terminal 的窗口捕获收到两帧。另一次用 DWM 注册该接收窗口的缩略图成功，系统报告 200×110，实际检查的上方 200×72 区域显示灰色通用窗口图标。完整桌面映射可见原生浮动标签；单窗口映射沿用应用实际输出的标签栏像素，原生浮动图像的单独来源仍待确认。[同窗换序与原生对照](../artifacts/drag-surface-20261128/run-46ec73c527b9/results/events.jsonl) · [窗口捕获结果](../artifacts/drag-surface-20261128/run-a01f042ea7b8/results/pixel-status.txt) · [缩略图实拍](../artifacts/drag-surface-20261128/run-5e9bddcdea88/results/thumb-Magenta.png)

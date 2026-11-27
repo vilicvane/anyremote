@@ -21,6 +21,32 @@ struct Mapping {
     origin: [i32; 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MappingState {
+    Current,
+    ChangedFrame,
+    ChangedTarget,
+}
+
+impl MappingState {
+    fn member(old: &WindowSnapshot, live: &WindowSnapshot) -> Self {
+        if old.id != live.id
+            || old.owner != live.owner
+            || old.foreground != live.foreground
+            || old.visible != live.visible
+            || old.enabled != live.enabled
+            || old.minimized != live.minimized
+            || old.maximized != live.maximized
+        {
+            Self::ChangedTarget
+        } else if same_input(old, live) {
+            Self::Current
+        } else {
+            Self::ChangedFrame
+        }
+    }
+}
+
 pub(crate) struct WindowStream {
     identity: Attachment,
     root: TrackedWindow,
@@ -163,19 +189,23 @@ impl WindowStream {
             .collect()
     }
 
-    fn current(&self, snapshots: &[WindowSnapshot]) -> Result<bool> {
+    fn mapping_state(&self, snapshots: &[WindowSnapshot]) -> Result<MappingState> {
         let members = self.visible();
         if snapshots.len() != members.len() {
-            return Ok(false);
+            return Ok(MappingState::ChangedTarget);
         }
+        let mut state = MappingState::Current;
         for (snapshot, member) in snapshots.iter().zip(members) {
-            if snapshot.id != member.target.id()
-                || !same_input(snapshot, &member.target.snapshot()?)
-            {
-                return Ok(false);
+            if snapshot.id != member.target.id() {
+                return Ok(MappingState::ChangedTarget);
+            }
+            match MappingState::member(snapshot, &member.target.snapshot()?) {
+                MappingState::Current => {}
+                MappingState::ChangedFrame => state = MappingState::ChangedFrame,
+                MappingState::ChangedTarget => return Ok(MappingState::ChangedTarget),
             }
         }
-        Ok(true)
+        Ok(state)
     }
 
     pub fn complete(
@@ -215,7 +245,7 @@ impl WindowStream {
         let SceneSource::WindowFamily { surfaces: specs } = &self.scene.source else {
             unreachable!()
         };
-        let valid = self.current(&snapshots)?
+        let valid = self.mapping_state(&snapshots)? == MappingState::Current
             && *window_id == self.root.id().value()
             && wire_surfaces.len() == snapshots.len()
             && wire_surfaces
@@ -273,15 +303,30 @@ impl WindowStream {
         mapping_id: u64,
         point: [i32; 2],
     ) -> Result<(WindowSnapshot, ClientPoint)> {
+        self.mapped_point(mapping_id, point, None)
+    }
+
+    /// A read-only hit can be queried again on a newly presented frame.
+    /// Only distinguish a stale frame for the same eligible surface family.
+    pub fn hit_point(
+        &self,
+        mapping_id: u64,
+        point: [i32; 2],
+    ) -> Result<(WindowSnapshot, ClientPoint)> {
+        self.mapped_point(mapping_id, point, Some(self.root.id()))
+    }
+
+    fn mapped_point(
+        &self,
+        mapping_id: u64,
+        point: [i32; 2],
+        hit_root: Option<anyremote_windows_control::WindowId>,
+    ) -> Result<(WindowSnapshot, ClientPoint)> {
         let mapping = self
             .mappings
             .iter()
             .find(|m| m.id == mapping_id)
             .context("mapping is retired or was never published")?;
-        ensure!(
-            self.current(&mapping.snapshots)?,
-            "window family changed since the presented mapping"
-        );
         let screen = [
             i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
             i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
@@ -295,6 +340,17 @@ impl WindowStream {
             snapshot.enabled && snapshot.client.contains(screen[0], screen[1]),
             "topmost surface is disabled or pointer is in its nonclient area"
         );
+        if let Some(root) = hit_root {
+            ensure!(snapshot.id == root, "an owned surface covers the root");
+        }
+        match self.mapping_state(&mapping.snapshots)? {
+            MappingState::Current => {}
+            MappingState::ChangedFrame if hit_root.is_some() => {
+                return Err(anyremote_windows_control::Error::StaleGeometry)
+                    .context("window frame changed before hit testing the presented point");
+            }
+            _ => bail!("window family changed since the presented mapping"),
+        }
         Ok((
             snapshot.clone(),
             translate_point(
