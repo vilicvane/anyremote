@@ -120,7 +120,7 @@ internal static class NativeDragRouting
                 AllowDrop = true;
                 DragEnter += delegate(object s, DragEventArgs e) {
                     bool offered = e.Data.GetDataPresent(DataFormats.UnicodeText, false);
-                    if (Trial() == "hover-read-reject") {
+                    if (Trial() == "hover-read-reject" || Trial() == "late-start-read") {
                         over = false;
                         bool read = offered && Token.Equals(e.Data.GetData(DataFormats.UnicodeText, false));
                         e.Effect = DragDropEffects.None;
@@ -173,6 +173,10 @@ internal static class NativeDragRouting
                     if (Trial() == "capture" && p.X < 0 && GetCapture() == Handle && (m.WParam.ToInt64() & 1) != 0)
                         Log("negative-x-while-held");
                     if (Trial() != "capture" && Math.Abs(p.X - start.X) >= 6) {
+                        if (Trial().StartsWith("late-start",StringComparison.Ordinal)) {
+                            Check(p.X < 0 && GetCapture() == Handle, "late OLE must begin in the captured out-of-window MOVE");
+                            Log("capture-to-ole-at-" + p.X + "-" + p.Y);
+                        }
                         dragging = true; pressed = false;
                         Check(GetCapture() == Handle && ReleaseCapture(), "source initial capture changed");
                         var offer = new DataObject(); offer.SetData(DataFormats.UnicodeText, false, Token);
@@ -281,7 +285,8 @@ internal static class NativeDragRouting
             IntPtr hs = Handle("sibling");
             Check(a.Id != b.Id && a.Id != neutral.Id && b.Id != neutral.Id, "independent processes required");
             var pa = PointIn("A", 0); var pb = PointIn("B", 0); var pn = PointIn("blank", 0);
-            foreach (string trial in new[]{"capture","leave","return","overlap-leave","overlap-return","hover-read-reject","uncaptured-cross","uncaptured-sibling"}) {
+            foreach (string trial in new[]{"capture","leave","return","overlap-leave","overlap-return","hover-read-reject",
+                "late-start-read","late-start-refuse","uncaptured-cross","uncaptured-sibling"}) {
                 File.WriteAllText(PathFor("trial.txt"), trial);
                 // Use distinct DOWN pixels for the two queue-routing controls.
                 if (trial == "uncaptured-cross") pa = PointIn("A", 30);
@@ -308,6 +313,26 @@ internal static class NativeDragRouting
                     continue;
                 }
                 Wait(delegate {return Once("A", trial, "down-captured") && Capture(ha) == ha;}, "source capture");
+                if (trial.StartsWith("late-start",StringComparison.Ordinal)) {
+                    bool shield = trial == "late-start-refuse";
+                    Guard(pb,hb,b);
+                    if (shield) PlaceRefusal(hn,neutral,new Rectangle(pb.X-12,pb.Y-12,24,24));
+                    IntPtr dest = shield ? hn : hb; Process destProcess = shield ? neutral : b;
+                    Move(pb,dest,destProcess);
+                    Wait(delegate {return Once("A",trial,"ole-start") && (shield ?
+                        Once("blank",trial,"refuse-enter") : Once("B",trial,"read-text-before-rejection"));},
+                        "OLE handoff while handling the first MOVE outside A");
+                    Check(GetForegroundWindow() == ha && Cursor.Position == pb, "handoff changed foreground or pointer");
+                    Button(false,pb,dest,destProcess); sentDown = false;
+                    Wait(delegate {return Once("A",trial,"event-fence") && Once("A",trial,"ole-return-None") &&
+                        Released(ha,hb,hn);}, "native release after handoff");
+                    Check(Count("B",trial,"enter") == 0 && Count("B",trial,"enter-rejected") == 0 &&
+                        Count("B",trial,"read-text-before-rejection") == (shield ? 0 : 1) &&
+                        Count("B",trial,"drop-text") == 0 && Count("B",trial,"drop-invalid") == 0, "unexpected data routing");
+                    if (shield) PlaceRefusal(hn,neutral,Area("blank"));
+                    Log("passed-no-held-no-capture");
+                    continue;
+                }
                 Point end; IntPtr at; Process owner;
                 if (trial == "capture") {
                     Move(pb, hb, b);
