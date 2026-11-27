@@ -9,6 +9,8 @@ use anyremote_session::{WindowViewportMode, media::ViewMapping};
 mod modes;
 mod parked;
 mod routing;
+#[cfg(test)]
+mod test_observation;
 
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
