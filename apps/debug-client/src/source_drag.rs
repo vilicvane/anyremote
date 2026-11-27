@@ -140,17 +140,16 @@ impl SourceDrag {
         Some((self.hit, [axis(0)?, axis(1)?]))
     }
 
-    /// An acknowledged resize geometry can still be in the encoder or control
-    /// stream at UP. This tail can only update the HWND and never forwards input.
+    /// A source move or resize measured while held can arrive after button-up.
+    /// Keep matching control marks and presented frames without sending input.
     pub fn release(&mut self, press: u64, now: Instant) -> bool {
         if self.press != press
             || self.release_deadline.is_some()
-            || !(self.moved || self.confirmed.values().any(|m| m.change == Change::Resize))
+            || (!self.moved && self.confirmed.is_empty())
         {
             return false;
         }
         self.motion.pending = None;
-        self.confirmed.retain(|_, m| m.change == Change::Resize);
         self.release_deadline = Some(now + Duration::from_secs(2));
         true
     }
@@ -183,7 +182,6 @@ impl SourceDrag {
         let change = match (root_drag, root_resize) {
             (Some(id), None)
                 if *id == self.hit
-                    && self.release_deadline.is_none()
                     && geometry.layout_revision == self.source.layout_revision
                     && size(geometry.window) == size(self.source.window) =>
             {
@@ -706,6 +704,49 @@ mod tests {
         assert!(d.confirmed.is_empty());
         d.observe(&marked(&last, &d));
         assert!(matches!(d.frame(&last),Follow::Apply(r) if r==d.local));
+    }
+
+    #[test]
+    fn released_move_follows_its_presented_position_in_either_delivery_order() {
+        for mark_before_up in [false, true] {
+            let mut d = drag();
+            let mut last = crate::test_support::header(7, 2);
+            let ViewMapping::Window {
+                geometry, surfaces, ..
+            } = &mut last.mapping
+            else {
+                unreachable!()
+            };
+            geometry.window = [44, 22, 144, 122];
+            geometry.client = geometry.window;
+            geometry.capture_origin = [44, 22];
+            geometry.position_revision += 1;
+            surfaces[0].geometry = geometry.clone();
+            let mark = |hit| ServerEvent::Mapping {
+                root_drag: hit,
+                root_resize: None,
+                attachment: last.attachment,
+                mapping_id: last.mapping_id,
+                mapping: last.mapping.clone(),
+                size: last.size,
+            };
+            d.queue([62, 46]);
+            if mark_before_up {
+                d.observe(&mark(Some(d.hit)));
+            }
+            assert!(d.release(d.press, Instant::now()));
+            if !mark_before_up {
+                d.observe(&mark(None));
+                d.observe(&mark(RequestId::new(99)));
+                assert!(matches!(d.frame(&last), Follow::Wait));
+                d.observe(&mark(Some(d.hit)));
+            }
+            assert!(matches!(d.frame(&last), Follow::Apply([96, 43, 260, 225])));
+            d.observe(&mark(Some(d.hit)));
+            assert!(matches!(d.frame(&last), Follow::Wait));
+            d.queue([63, 47]);
+            assert!(d.next(true).is_none());
+        }
     }
 
     #[test]
