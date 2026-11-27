@@ -2,6 +2,7 @@
 //! These private-desktop tests exercise the production Source transaction;
 //! they do not substitute an idle worker for a successful WGC frame.
 use super::*;
+use crate::runtime::viewport::test_observation::observe_restore;
 
 fn start(source: &mut Source, size: [u32; 2]) -> (ResizeStart, native::ResizePlan) {
     let deadline = Instant::now() + BUDGET;
@@ -68,7 +69,7 @@ fn external_change_before_scale_keeps_natural_geometry_without_a_scale_marker() 
         assert!(!source.resize.busy());
         observe(|| source.record_viewport_settled(false));
         assert_eq!(
-            observe(|| source.restore(&host.authority)),
+            observe_restore(|| source.restore(&host.authority)),
             RestoreStatus::PreservedExternal
         );
         assert_eq!(snapshot(&target).window, external.window);
@@ -126,7 +127,7 @@ fn stable_prewrite_change_preserves_natural_geometry_and_allows_the_next_request
                 external
             };
             assert_eq!(
-                observe(|| source.restore(&host.authority)),
+                observe_restore(|| source.restore(&host.authority)),
                 RestoreStatus::PreservedExternal
             );
             let after = snapshot(&target);
@@ -171,7 +172,7 @@ fn noop_and_natural_size_settlement_do_not_claim_an_external_change() {
             observe(|| source.record_viewport_settled(false));
             assert!(!source.resize.busy());
             assert_eq!(
-                observe(|| source.restore(&host.authority)),
+                observe_restore(|| source.restore(&host.authority)),
                 RestoreStatus::PreservedExternal
             );
             assert_eq!(snapshot(&target).window, external.window);
@@ -214,7 +215,7 @@ fn submitted_resize_never_falls_back_to_unwritten_settlement() {
         });
         assert!(failure.to_string().contains("source placement changed"));
         assert_eq!(
-            observe(|| source.restore(&host.authority)),
+            observe_restore(|| source.restore(&host.authority)),
             RestoreStatus::PreservedExternal
         );
         assert_eq!(snapshot(&target).window, external.window);
