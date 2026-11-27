@@ -28,9 +28,9 @@ mod hotkey;
 mod mapped_keys;
 
 #[cfg(windows)]
-pub(crate) fn bind_mapped_shortcut(hwnd: windows::Win32::Foundation::HWND) {
-    if hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire)
-        && let Err(error) = mapped_keys::install(hwnd)
+pub(crate) fn bind_mapped_shortcut(hwnd: windows::Win32::Foundation::HWND, desktop: bool) {
+    if (desktop || hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire))
+        && let Err(error) = mapped_keys::install(hwnd, desktop)
     {
         diagnostic!("Cannot bind the launcher shortcut to the mapped window: {error}");
     }

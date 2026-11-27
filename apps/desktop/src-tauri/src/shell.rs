@@ -38,7 +38,7 @@ pub fn identify_remote_viewer(
     window_key: Option<&str>,
 ) -> Result<(), String> {
     let hwnd = ::windows::Win32::Foundation::HWND(hwnd as _);
-    crate::launcher::bind_mapped_shortcut(hwnd);
+    crate::launcher::bind_mapped_shortcut(hwnd, application_id == "desktop");
     let identity = windows::application_id(backend_id, application_id);
     windows::install(hwnd, &identity, true)
         .map_err(|e| format!("无法设置远端窗口任务栏身份：{e}"))?;

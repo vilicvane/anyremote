@@ -30,7 +30,7 @@ pub enum Incoming {
         target: crate::attachment_switch::SelectionTarget,
         attachment: u64,
         generation: u64,
-        should_focus: Box<dyn FnOnce() -> bool + Send>,
+        focus: crate::embedded::FocusAction,
     },
     DesktopAction {
         id: u64,

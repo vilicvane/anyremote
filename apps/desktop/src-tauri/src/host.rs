@@ -29,14 +29,25 @@ impl OpenReceipt {
     async fn focus(
         self,
         host: &Host,
-        current: impl FnOnce() -> bool + Send + 'static,
+        app: &AppHandle,
+        origin: isize,
+        current: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), String> {
         let (remote, _) = host.route(&self.target.target_id)?;
         let activation = self.activation;
         remote
-            .focus_presented(&self.target, move || {
-                crate::launcher::activation() == activation && current()
-            })
+            .focus_presented(
+                &self.target,
+                app.state::<std::sync::Arc<crate::task_view::TaskView>>()
+                    .inner()
+                    .clone(),
+                origin,
+                move || {
+                    crate::launcher::activation() == activation
+                        && crate::launcher::foreground() == origin
+                        && current()
+                },
+            )
             .await
     }
 }
@@ -51,9 +62,7 @@ pub async fn focus_presented_window(
     authorize(&view, None)?;
     let result: OpenReceipt = serde_json::from_str(&receipt).map_err(|_| "窗口打开请求已失效。")?;
     let entry = view.hwnd().map_err(|e| e.to_string())?.0 as isize;
-    result
-        .focus(&host, move || crate::launcher::foreground() == entry)
-        .await
+    result.focus(&host, view.app_handle(), entry, || true).await
 }
 
 pub struct Host {
@@ -516,10 +525,8 @@ pub(crate) async fn open_taskbar_window(
     let host = app.state::<Host>();
     if let Some(receipt) = open_window(app.clone(), &host, window_id, Some(&alive)).await? {
         receipt
-            .focus(&host, move || {
-                origin != 0
-                    && alive.load(std::sync::atomic::Ordering::Acquire)
-                    && crate::launcher::foreground() == origin
+            .focus(&host, &app, origin, move || {
+                origin != 0 && alive.load(std::sync::atomic::Ordering::Acquire)
             })
             .await?;
     }

@@ -22,6 +22,8 @@ mod profiles;
 #[cfg(windows)]
 mod remote;
 mod shell;
+#[cfg(windows)]
+mod task_view;
 
 use tauri::Manager;
 
@@ -51,7 +53,11 @@ fn main() {
                 launcher::initialize(app.handle(), &window)?;
                 #[cfg(windows)]
                 {
-                    let profiles = profile_commands::Profiles::new(app.path().app_config_dir()?);
+                    let config_dir = app.path().app_config_dir()?;
+                    app.manage(std::sync::Arc::new(task_view::TaskView::new(
+                        config_dir.clone(),
+                    )));
+                    let profiles = profile_commands::Profiles::new(config_dir);
                     profiles.initialize(app.handle());
                     app.manage(profiles);
                 }

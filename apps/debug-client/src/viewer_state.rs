@@ -1,6 +1,6 @@
 //! Each root, video child and owned popup share one GUI-thread context. Nested
 //! User32 callbacks can dispatch to a different mapping before returning.
-use super::{FrameGesture, MappedView, Picture, popup};
+use super::{FrameGesture, MappedView, Picture, fullscreen::DesktopMode, popup};
 use crate::native_ime;
 use anyhow::{Result, ensure};
 use std::{
@@ -18,6 +18,7 @@ use windows::Win32::{
 pub(crate) struct NativeState {
     pub(super) id: u64,
     pub(super) mapped_only: Cell<bool>,
+    pub(super) desktop: Cell<DesktopMode>,
     pub(super) resume_minimized: Cell<bool>,
     pub(super) presented: Cell<Option<Picture>>,
     pub(super) mapped_view: Cell<Option<MappedView>>,
