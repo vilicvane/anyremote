@@ -212,6 +212,12 @@ UI2 使用原样客户端、ID4 使用内存记录版 Host 时，在两次失败
 
 只在取消输入时记录数据的另一轮实验也重现了提前松键。第一次从旁边的窗口切回后，四次拖动均通过。第二次切回后的首拖中，客户端一直按着左键走完十二步；Host 在命中 217 的左键仍按下时遇到同一种目录读取冲突，主动取消手势，操作系统确认写入了一次左键抬起。两端窗口都留在起点。[Host 取消与操作系统回执](../artifacts/terminal-hit-test-20261127/candidate-16/final/host.stderr.log) · [两端动作记录](../artifacts/terminal-hit-test-20261127/client-12061aa-cancellation-17/gestures.json)
 
+UI2 和 ID4 换用 `c6052b6` 正式包后，16 项 Terminal 手势全部通过。两次都先把旁边的窗口切到前台，再从客户端打开原窗口。两次首拖和六次快速松手，两端窗口均向右移 44、向下移 22 像素；六次松手后再点另一标签都成功。把标签向右拖动换位再向左拖回，两端外框保持原位。拖动顶边的不同位置时，源窗口和映射窗口的高度变化一致，依次为 +57、−38、拖回原高度和 −40 像素；旁边标签区域的同高度落点保持原尺寸。关闭本地映射后，原窗口和两个标签均保留，左键已松开。系统接管标签拖放期间突然断线的取消行为仍待验证。[16 项手势及两端实测外框](../artifacts/terminal-hit-test-20261127/client-formal-release-18/gestures.json) · [分离后的源窗口](../artifacts/terminal-hit-test-20261127/client-formal-release-18/source-preserved.json)
+
+同一提交在本地完成了 Rust 工作流的 15 项检查。Windows 默认并发全量测试通过 1109 项，26 项按原配置忽略；最低 Rust 版本、Ubuntu 测试、严格 Clippy、文档和公共 crate 打包均通过。GitHub 工作流保持停用。英文 Opus 源码审查请求因余额不足返回 403，未取得审查意见。工作站原配对断开并归还输入后，A9457 正常停止 `89c0665`、清理会话并启动这次通过双机验证的 Host。六个原进程的创建时间和 PID 全部保留，新服务继续使用原端口和启动预设。[本地检查](../artifacts/terminal-hit-20261127/local-validation-c6052b6.json) · [双机独立复核](../artifacts/terminal-hit-20261127/paired-c6052b6/run18-acceptance-02.json) · [运行版本和端口](../artifacts/terminal-hit-20261127/workstation-c6052b6/active-readback.json) · [审查请求](../artifacts/terminal-hit-20261127/review-held-c6052b6/review-receipt.json)
+
+升级后的工作站通过原配对列出 13 扇窗口，其中包括原有的六扇测试窗。第一次打开 PID 11880 时看到了 1774×1369 的画面、两个输入框和按钮。关闭本地映射后，该窗口仍在目录。接着第一次打开 PID 11124 时，客户端收到 `window changed during observation`，这次没有建立映射。该条错误同时用于几处读取窗口状态的路径，当前日志无法再细分。[工作站首轮结果](../artifacts/terminal-hit-test-20261127/client-formal-release-18/workstation-smoke.json) · [常驻客户端目录](../artifacts/terminal-hit-test-20261127/client-formal-release-18/workstation-directory.json)
+
 在普通用户权限的两台 Windows VM 上，Carbon `467ff1d` 映射了 Host `70ad6d5` 授权的同一个 500×300 客户区。鼠标在自绘移动区域分六步拖动，每步 12×4 像素。源窗口和本地映射都移动了 72×24 像素，源窗口在松键时退出系统移动循环一次。随后在标签区域执行相同手势，源窗口收到一次按下、六次移动、一次松键，创建了一个独立标签窗口。此过程中两个原窗口的位置都保持固定。源窗口计数与客户端逐步实测矩形见 `artifacts/desktop-window-drag-20261123/paired-01.json`。第三方 APP 的自绘标题栏和标签逻辑仍需逐项实测。
 
 打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
