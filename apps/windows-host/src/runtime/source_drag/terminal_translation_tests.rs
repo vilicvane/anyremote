@@ -1,7 +1,7 @@
 //! Geometry changes are explicit model inputs on real private HWND identities.
 //! No native input, foreground operation or move/size loop is performed here.
 use super::*;
-use anyremote_windows_control::ClientPoint;
+use anyremote_windows_control::ScreenPoint;
 
 fn press(original: &WindowSnapshot) -> Press {
     Press {
@@ -27,13 +27,11 @@ fn translated(original: &WindowSnapshot, x: i32, y: i32, revision: u64) -> Windo
 fn submitted(p: &Press, sample: &WindowSnapshot, delta: [i32; 2]) -> Submitted {
     Submitted::applied(
         sample,
-        ClientPoint {
-            x: p.anchor[0] + delta[0] - sample.client.left,
-            y: p.anchor[1] + delta[1] - sample.client.top,
+        ScreenPoint {
+            x: p.anchor[0] + delta[0],
+            y: p.anchor[1] + delta[1],
         },
-        false,
     )
-    .unwrap()
 }
 
 fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant) -> State {
@@ -339,21 +337,54 @@ fn final_endpoint_rejects_external_geometry_aba_and_frame_authority_changes() {
 }
 
 #[test]
-fn terminal_translation_needs_unclamped_applied_point_and_original_press_lifetime() {
+fn one_move_clamped_to_the_top_edge_follows_only_the_observed_21_pixel_translation() {
+    samples(|original, _| {
+        let now = Instant::now();
+        let mut p = press(&original);
+        p.anchor[1] = original.client.top + 21;
+        let sent = Submitted::applied(
+            &original,
+            ScreenPoint {
+                x: p.anchor[0] - 44,
+                y: original.client.top,
+            },
+        );
+        for (delta_y, accepted) in [(-21, true), (-22, false)] {
+            let mut state = pending(&p, &sent, original.clone(), now);
+            let end = translated(&original, -44, delta_y, 1);
+            let frame = crate::window_stream::geometry(&end, [0, 0]);
+            assert_eq!(
+                state.take_released_tags(&end, &frame, now, &keys(), false),
+                accepted.then_some((Some(p.query.request), None))
+            );
+        }
+    });
+}
+
+#[test]
+fn terminal_translation_uses_the_submitted_screen_point_and_original_press_lifetime() {
     samples(|original, other| {
         let now = Instant::now();
         let p = press(&original);
         for point in [
-            ClientPoint { x: -1, y: 50 },
-            ClientPoint {
-                x: original.client.width() as i32,
-                y: 50,
+            ScreenPoint {
+                x: original.client.left - 1,
+                y: p.anchor[1],
+            },
+            ScreenPoint {
+                x: original.client.right,
+                y: p.anchor[1],
+            },
+            // The pointer requested a pixel above the client. Windows was
+            // actually sent its top edge, as in the one-sample Terminal drag.
+            ScreenPoint {
+                x: p.anchor[0] - 44,
+                y: original.client.top,
             },
         ] {
-            assert!(Submitted::applied(&original, point, false).is_none());
-            let exact = Submitted::applied(&original, point, true).unwrap();
+            let exact = Submitted::applied(&original, point);
             let mut state = pending(&p, &exact, original.clone(), now);
-            let end = translated(&original, point.x - 50, point.y - 50, 1);
+            let end = translated(&original, point.x - p.anchor[0], point.y - p.anchor[1], 1);
             let frame = crate::window_stream::geometry(&end, [0, 0]);
             assert_eq!(
                 state.take_released_tags(&end, &frame, now, &keys(), false),

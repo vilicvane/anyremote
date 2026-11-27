@@ -1,33 +1,20 @@
 //! A final translation is accepted only at the endpoint of an applied MOVE.
 //! This does not infer resizing, snapping or a system drag/drop destination.
 use super::*;
-use anyremote_windows_control::{ClientPoint, Rect};
+use anyremote_windows_control::{Rect, ScreenPoint};
 
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Submitted {
     sample: WindowSnapshot,
-    point: [i32; 2],
+    point: ScreenPoint,
 }
 
 impl Submitted {
-    pub(super) fn applied(
-        sample: &WindowSnapshot,
-        point: ClientPoint,
-        exact: bool,
-    ) -> Option<Self> {
-        // Successful input required this same geometry. Only an original point
-        // inside the client needs no routing-dependent clamping; the public
-        // result does not report which fallback point was chosen outside it.
-        // The exact variant promises the unmodified point, including outside.
-        let x = i32::try_from(i64::from(sample.client.left) + i64::from(point.x)).ok()?;
-        let y = i32::try_from(i64::from(sample.client.top) + i64::from(point.y)).ok()?;
-        if !exact && !sample.client.contains(x, y) {
-            return None;
-        }
-        Some(Self {
+    pub(super) fn applied(sample: &WindowSnapshot, point: ScreenPoint) -> Self {
+        Self {
             sample: sample.clone(),
-            point: [x, y],
-        })
+            point,
+        }
     }
 
     pub(super) fn position_aba(&self, current: &WindowSnapshot) -> bool {
@@ -80,8 +67,8 @@ impl TerminalTranslation {
             return None;
         }
         let delta = [
-            i64::from(submitted.point[0]) - i64::from(press.anchor[0]),
-            i64::from(submitted.point[1]) - i64::from(press.anchor[1]),
+            i64::from(submitted.point.x) - i64::from(press.anchor[0]),
+            i64::from(submitted.point.y) - i64::from(press.anchor[1]),
         ];
         let old = press.original.window;
         let goal = Rect {

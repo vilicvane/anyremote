@@ -199,6 +199,13 @@ at the client edge. Pass the original pointer location. If the Windows drag
 service takes over, the controller checks that original location and rejects a
 move outside the window before it can become a drop at the edge.
 
+`try_move_held_pointer_with_receipt` accepts either coordinate policy through
+`HeldPointerBounds`. A successful submission returns the physical screen point
+used to construct that input record, including any ordinary-client adjustment.
+A caller that tracks window translation can compare this point with the
+original press and the window's observed bounds. Windows can snap a window or
+the application can handle the drag itself, so the window still needs observing.
+
 Coordinates use physical client pixels. Button DOWN and wheel operations submit
 their position in the same native record, without waiting for an earlier cursor
 move. Button UP uses the current position resulting from preceding ordered moves

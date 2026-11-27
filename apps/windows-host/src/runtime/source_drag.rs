@@ -814,21 +814,20 @@ impl Runtime {
         // Keep the original intent through the controller's actual capture
         // decision. Only ordinary routing may clamp; a system handoff must not
         // turn an outside destination into an authorized edge drop.
-        let result = if press.observe_resize && root_captured {
-            view.input.try_move_held_pointer(*epoch, &current, p)
+        let bounds = if press.observe_resize && root_captured {
+            anyremote_windows_control::HeldPointerBounds::Exact
         } else {
-            view.input
-                .try_move_held_pointer_within_client(*epoch, &current, p)
+            anyremote_windows_control::HeldPointerBounds::OrdinaryClient
         };
-        match result? {
-            anyremote_windows_control::HeldPointerMove::Applied => {
-                press.submitted =
-                    Submitted::applied(&current, p, press.observe_resize && root_captured);
+        match view
+            .input
+            .try_move_held_pointer_with_receipt(*epoch, &current, p, bounds)?
+        {
+            Some(delivered) => {
+                press.submitted = Some(Submitted::applied(&current, delivered));
                 Ok(())
             }
-            anyremote_windows_control::HeldPointerMove::AwaitingObservation => {
-                Err(deferred::awaiting_observation())
-            }
+            None => Err(deferred::awaiting_observation()),
         }
     }
 }

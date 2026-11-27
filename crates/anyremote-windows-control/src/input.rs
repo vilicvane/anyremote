@@ -54,9 +54,13 @@ struct PreparedMotion {
     window: WindowId,
 }
 
-#[derive(Clone, Copy)]
-enum MotionBounds {
+/// Coordinate policy for a held movement after validating its native receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPointerBounds {
+    /// Submit the original point. Positions outside the client require owned capture.
     Exact,
+    /// Clamp ordinary movement to the client. System drag/drop uses the original
+    /// point and requires it to be inside the authorized window.
     OrdinaryClient,
 }
 
@@ -68,6 +72,16 @@ pub enum HeldPointerMove {
     Applied,
     /// No movement was submitted. The geometry or capture handoff needs a fresh observation.
     AwaitingObservation,
+}
+
+impl HeldPointerMove {
+    fn from_submission(point: Option<ScreenPoint>) -> Self {
+        if point.is_some() {
+            Self::Applied
+        } else {
+            Self::AwaitingObservation
+        }
+    }
 }
 
 /// Independent cleanup results. Keyboard cleanup always proceeds. Mouse UPs
@@ -504,9 +518,9 @@ impl InputController {
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
         let result = self
-            .prepare_pointer_move(epoch, geometry, point, false, MotionBounds::Exact)
+            .prepare_pointer_move(epoch, geometry, point, false, HeldPointerBounds::Exact)
             .and_then(|motion| self.inject_pointer_motion(motion.ok_or(Error::StateChanged)?));
-        result.map_err(|error| self.fail(error))
+        result.map(|_| ()).map_err(|error| self.fail(error))
     }
 
     /// Attempts one movement for the original window's synchronized, held left button.
@@ -524,7 +538,8 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
     ) -> Result<HeldPointerMove, ControlError> {
-        self.try_held_motion(epoch, geometry, point, MotionBounds::Exact)
+        self.try_move_held_pointer_with_receipt(epoch, geometry, point, HeldPointerBounds::Exact)
+            .map(HeldPointerMove::from_submission)
     }
 
     /// Attempts a held movement, clamping ordinary routing to the client area.
@@ -542,16 +557,29 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
     ) -> Result<HeldPointerMove, ControlError> {
-        self.try_held_motion(epoch, geometry, point, MotionBounds::OrdinaryClient)
+        self.try_move_held_pointer_with_receipt(
+            epoch,
+            geometry,
+            point,
+            HeldPointerBounds::OrdinaryClient,
+        )
+        .map(HeldPointerMove::from_submission)
     }
 
-    fn try_held_motion(
+    /// Attempts one held movement and reports the routed physical screen point
+    /// used to construct the input accepted by Windows. The receiving APP may
+    /// process that movement later. Observe the window separately for its result.
+    ///
+    /// `Ok(None)` means no input was submitted. Retain the same press and deadline
+    /// and follow the observation rules in [`Self::try_move_held_pointer`].
+    /// An error follows the ordinary controller cleanup path.
+    pub fn try_move_held_pointer_with_receipt(
         &mut self,
         epoch: u64,
         geometry: &WindowSnapshot,
         point: ClientPoint,
-        bounds: MotionBounds,
-    ) -> Result<HeldPointerMove, ControlError> {
+        bounds: HeldPointerBounds,
+    ) -> Result<Option<ScreenPoint>, ControlError> {
         self.check_epoch(epoch)?;
         let original = self.pointer_targets.iter().any(|(button, target)| {
             *button == Button::Left
@@ -826,7 +854,7 @@ impl InputController {
         geometry: &WindowSnapshot,
         point: ClientPoint,
         wait_for_observation: bool,
-        bounds: MotionBounds,
+        bounds: HeldPointerBounds,
     ) -> Result<Option<PreparedMotion>, Error> {
         let Some(current) =
             observed_move_geometry(self.pointer_geometry(geometry), wait_for_observation)?
@@ -845,12 +873,15 @@ impl InputController {
         }
     }
 
-    fn inject_pointer_motion(&self, prepared: PreparedMotion) -> Result<(), Error> {
+    fn inject_pointer_motion(&self, prepared: PreparedMotion) -> Result<ScreenPoint, Error> {
         inject_mouse(prepared.input)?;
         if let Some(drag) = self.system_drag.borrow_mut().as_mut() {
             drag.moved(prepared.window, prepared.point);
         }
-        Ok(())
+        Ok(ScreenPoint {
+            x: prepared.point.x,
+            y: prepared.point.y,
+        })
     }
 
     fn foreign_click_input(&self, target: &WindowSnapshot) -> Result<(), Error> {
@@ -878,7 +909,7 @@ impl InputController {
         Ok(())
     }
     fn pointer_destination(&self, current: &WindowSnapshot, point: POINT) -> Result<(), Error> {
-        self.pointer_route(0, current, point, false, MotionBounds::Exact)
+        self.pointer_route(0, current, point, false, HeldPointerBounds::Exact)
             .map(|_| ())
     }
     fn pointer_route(
@@ -887,7 +918,7 @@ impl InputController {
         current: &WindowSnapshot,
         point: POINT,
         allow_system: bool,
-        bounds: MotionBounds,
+        bounds: HeldPointerBounds,
     ) -> Result<(system_drag::Route, POINT), Error> {
         let _dpi = DpiScope::new()?;
         let captures = [
@@ -1018,7 +1049,7 @@ fn routed_motion_point(
     handed_off: bool,
     client: crate::Rect,
     requested: POINT,
-    bounds: MotionBounds,
+    bounds: HeldPointerBounds,
 ) -> Result<POINT, Error> {
     if matches!(route, system_drag::CaptureRoute::System(_)) {
         // Check the original intent before any clamping or receiver binding.
@@ -1034,8 +1065,8 @@ fn routed_motion_point(
         return Err(Error::OutsideTarget);
     }
     match bounds {
-        MotionBounds::Exact => Ok(requested),
-        MotionBounds::OrdinaryClient => {
+        HeldPointerBounds::Exact => Ok(requested),
+        HeldPointerBounds::OrdinaryClient => {
             if client.right <= client.left || client.bottom <= client.top {
                 return Err(Error::OutsideTarget);
             }
@@ -1442,14 +1473,11 @@ fn observed_move_geometry<T>(
     }
 }
 
-fn submit_held_move<T>(
+fn submit_held_move<T, R>(
     prepared: Result<Option<T>, Error>,
-    inject: impl FnOnce(T) -> Result<(), Error>,
-) -> Result<HeldPointerMove, Error> {
-    match prepared? {
-        Some(motion) => inject(motion).map(|()| HeldPointerMove::Applied),
-        None => Ok(HeldPointerMove::AwaitingObservation),
-    }
+    inject: impl FnOnce(T) -> Result<R, Error>,
+) -> Result<Option<R>, Error> {
+    prepared?.map(inject).transpose()
 }
 
 fn check_geometry(geometry: &WindowSnapshot, current: &WindowSnapshot) -> Result<(), Error> {

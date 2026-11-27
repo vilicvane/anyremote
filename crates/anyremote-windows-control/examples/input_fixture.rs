@@ -4,8 +4,8 @@
 mod native {
     use anyremote_input::{Button, KeyIdentity, KeyboardEvent, ReceiveFailure};
     use anyremote_windows_control::{
-        ClientPoint, ControlFailure, Error, HeldPointerMove, InputController, TrackedWindow,
-        WindowSnapshot, WindowTracker,
+        ClientPoint, ControlFailure, Error, HeldPointerBounds, InputController, ScreenPoint,
+        TrackedWindow, WindowSnapshot, WindowTracker,
     };
     use std::{
         cell::Cell,
@@ -641,8 +641,19 @@ mod native {
             }
             // Capture acquired by this accepted DOWN must not retire otherwise
             // unchanged geometry during the same drag gesture.
-            if input.try_move_held_pointer(3, &geometry, point)? != HeldPointerMove::Applied {
-                return Err("owned capture unexpectedly invalidated the fixture geometry".into());
+            let submitted = input.try_move_held_pointer_with_receipt(
+                3,
+                &geometry,
+                point,
+                HeldPointerBounds::Exact,
+            )?;
+            if submitted
+                != Some(ScreenPoint {
+                    x: geometry.client.left + point.x,
+                    y: geometry.client.top + point.y,
+                })
+            {
+                return Err("owned capture did not submit the expected screen point".into());
             }
             input.keyboard(6, &[KeyboardEvent::KeyboardReset { epoch: 4 }])?;
             wait_receipt([2, 2, 1, 1])?;

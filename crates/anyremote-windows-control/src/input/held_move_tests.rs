@@ -12,7 +12,7 @@ fn only_opted_in_geometry_observation_can_wait_without_submission() {
             calls.set(calls.get() + 1);
             Ok(())
         });
-        assert!(matches!(result, Ok(HeldPointerMove::AwaitingObservation)));
+        assert!(matches!(result, Ok(None)));
         assert_eq!(calls.get(), 0);
     }
     for error in [Error::StateChanged, Error::StaleGeometry] {
@@ -55,7 +55,7 @@ fn ended_root_foreign_capture_and_authority_errors_are_not_observation_waits() {
     // the geometry-only classifier and must remain terminal, without injection.
     for error in [Error::StateChanged, Error::StaleGeometry] {
         let kind = std::mem::discriminant(&error);
-        let result = submit_held_move::<u32>(Err(error), |_| {
+        let result = submit_held_move::<u32, ()>(Err(error), |_| {
             panic!("failed capture preparation must not submit")
         });
         assert_eq!(std::mem::discriminant(&result.unwrap_err()), kind);
@@ -70,7 +70,7 @@ fn submission_success_or_failure_is_reported_once_and_never_becomes_pending() {
         calls.set(calls.get() + 1);
         Ok(())
     });
-    assert!(matches!(result, Ok(HeldPointerMove::Applied)));
+    assert!(matches!(result, Ok(Some(()))));
     assert_eq!(calls.get(), 1);
 
     for error in [
@@ -83,7 +83,7 @@ fn submission_success_or_failure_is_reported_once_and_never_becomes_pending() {
         let result = submit_held_move(Ok(Some(41)), |value| {
             assert_eq!(value, 41);
             calls.set(calls.get() + 1);
-            Err(error)
+            Err::<(), _>(error)
         });
         assert_eq!(std::mem::discriminant(&result.unwrap_err()), kind);
         assert_eq!(
@@ -108,7 +108,7 @@ fn system_route_rejects_original_outside_intent_without_submission() {
     let client = client_area();
     let route = system_drag::CaptureRoute::System(HWND::default());
     for (x, y) in [(-201, 50), (100, 50), (0, -101), (0, 200), (130, 240)] {
-        for bounds in [MotionBounds::Exact, MotionBounds::OrdinaryClient] {
+        for bounds in [HeldPointerBounds::Exact, HeldPointerBounds::OrdinaryClient] {
             let prepared = routed_motion_point(route, false, client, POINT { x, y }, bounds);
             let calls = Cell::new(0);
             let result = submit_held_move(prepared.map(Some), |_| {
@@ -130,7 +130,7 @@ fn system_route_rejects_original_outside_intent_without_submission() {
             false,
             client,
             POINT { x, y },
-            MotionBounds::OrdinaryClient,
+            HeldPointerBounds::OrdinaryClient,
         );
         let calls = Cell::new(0);
         let result = submit_held_move(prepared.map(Some), |point| {
@@ -138,7 +138,7 @@ fn system_route_rejects_original_outside_intent_without_submission() {
             calls.set(calls.get() + 1);
             Ok(())
         });
-        assert!(matches!(result, Ok(HeldPointerMove::Applied)));
+        assert!(matches!(result, Ok(Some(()))));
         assert_eq!(calls.get(), 1);
     }
 }
@@ -163,11 +163,29 @@ fn ordinary_clamping_and_exact_native_resize_remain_distinct() {
                 y: requested.1,
             };
             let clamped =
-                routed_motion_point(route, false, client, raw, MotionBounds::OrdinaryClient)
+                routed_motion_point(route, false, client, raw, HeldPointerBounds::OrdinaryClient)
                     .unwrap();
             assert_eq!((clamped.x, clamped.y), expected);
+            let receipt = submit_held_move(Ok(Some(clamped)), |point| {
+                Ok(ScreenPoint {
+                    x: point.x,
+                    y: point.y,
+                })
+            })
+            .unwrap();
+            assert_eq!(
+                receipt,
+                Some(ScreenPoint {
+                    x: expected.0,
+                    y: expected.1
+                })
+            );
+            assert_eq!(
+                HeldPointerMove::from_submission(receipt),
+                HeldPointerMove::Applied
+            );
             let exact =
-                routed_motion_point(route, false, client, raw, MotionBounds::Exact).unwrap();
+                routed_motion_point(route, false, client, raw, HeldPointerBounds::Exact).unwrap();
             assert_eq!((exact.x, exact.y), requested);
         }
     }
@@ -184,7 +202,7 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
         false,
         client,
         requested,
-        MotionBounds::OrdinaryClient,
+        HeldPointerBounds::OrdinaryClient,
     )
     .unwrap();
     assert_eq!((ordinary.x, ordinary.y), (99, 50));
@@ -196,7 +214,7 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
             false,
             client,
             requested,
-            MotionBounds::OrdinaryClient,
+            HeldPointerBounds::OrdinaryClient,
         ),
         Err(Error::OutsideTarget)
     ));
@@ -204,7 +222,7 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
         system_drag::CaptureRoute::None,
         system_drag::CaptureRoute::Scoped,
     ] {
-        for bounds in [MotionBounds::Exact, MotionBounds::OrdinaryClient] {
+        for bounds in [HeldPointerBounds::Exact, HeldPointerBounds::OrdinaryClient] {
             assert!(matches!(
                 routed_motion_point(route, true, client, POINT { x: 0, y: 0 }, bounds),
                 Err(Error::OutsideTarget)
