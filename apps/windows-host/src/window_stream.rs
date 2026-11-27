@@ -5,7 +5,7 @@ use crate::{
     media_process::MediaProcess,
     native,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use anyremote_session::{
     Attachment, Geometry, ServerEvent,
     media::{VideoFrame, ViewMapping},
@@ -314,7 +314,7 @@ impl WindowStream {
         mapping_id: u64,
         now: &WindowSnapshot,
         point: ClientPoint,
-        on_root: impl FnOnce([i32; 2]) -> bool,
+        check_root: impl FnOnce([i32; 2]) -> Result<()>,
         native_change: impl FnOnce(&WindowSnapshot) -> bool,
     ) -> Result<()> {
         let visible = self.visible();
@@ -346,15 +346,24 @@ impl WindowStream {
                 ])
             };
             let [x, y] = project(old)?;
-            ensure!(
-                old.client.contains(x, y)
-                    && m.snapshots
-                        .iter()
-                        .find(|s| s.window.contains(x, y))
-                        .is_some_and(|s| s.id == old.id)
-                    && on_root(project(now)?),
-                "held motion crosses another surface"
-            );
+            let presented = m.snapshots.iter().find(|s| s.window.contains(x, y));
+            let client_hit = old.client.contains(x, y);
+            // Diagnose both sides of this comparison from this admission. The
+            // receiver and the surface painted at the destination can differ.
+            let native = check_root(project(now)?);
+            if !client_hit || presented.is_none_or(|s| s.id != old.id) || native.is_err() {
+                bail!(
+                    "held motion crosses another surface (presented_client={client_hit}, presented_surface={}, native={})",
+                    match presented {
+                        Some(s) if s.id == old.id => "root",
+                        Some(_) => "other",
+                        None => "none",
+                    },
+                    native
+                        .err()
+                        .map_or_else(|| "root".to_string(), |err| err.to_string())
+                );
+            }
         }
         ensure!(
             old.foreground && old.enabled && old.visible && !old.minimized && !old.maximized,

@@ -59,28 +59,59 @@ fn native_loop(
 
 /// A composed frame can contain an owned popup alongside the root. Only
 /// continue the root's press at a point actually routed to it or its child.
-fn point_on_root(target: &TrackedWindow, current: &WindowSnapshot, screen: [i32; 2]) -> bool {
+fn check_point_on_root(
+    target: &TrackedWindow,
+    current: &WindowSnapshot,
+    screen: [i32; 2],
+) -> Result<()> {
+    #[derive(Debug, PartialEq)]
+    enum Relation {
+        None,
+        Root,
+        Child,
+        Other,
+    }
     let hwnd = target.hwnd();
     let [x, y] = screen;
-    let target_or_child = |candidate| {
+    let relation = |candidate: HWND| {
+        if candidate.0.is_null() {
+            Relation::None
+        } else if candidate == hwnd {
+            Relation::Root
+        }
         // SAFETY: value-only relationship check on the input desktop.
-        candidate == hwnd || unsafe { IsChild(hwnd, candidate).as_bool() }
+        else if unsafe { IsChild(hwnd, candidate).as_bool() } {
+            Relation::Child
+        } else {
+            Relation::Other
+        }
     };
-    let Ok(_dpi) = native::PhysicalPixels::new() else {
-        return false;
-    };
-    if !current.client.contains(x, y) || !target_or_child(window_at_pixel(hwnd, POINT { x, y })) {
-        return false;
-    }
-    [current.thread_id, 0].into_iter().all(|thread| {
+    let _dpi = native::PhysicalPixels::new()?;
+    let hit = relation(window_at_pixel(hwnd, POINT { x, y }));
+    let capture = |thread| -> Result<_> {
         let mut gui = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
         // SAFETY: read only the capture on the target and foreground queues.
-        unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_ok()
-            && (gui.hwndCapture.0.is_null() || target_or_child(gui.hwndCapture))
-    }) && target.validate().is_ok()
+        unsafe { GetGUIThreadInfo(thread, &mut gui) }?;
+        Ok((
+            relation(gui.hwndCapture),
+            gui.flags.contains(GUI_INMOVESIZE) && gui.hwndMoveSize == hwnd,
+        ))
+    };
+    let (source, root_loop) = capture(current.thread_id)?;
+    let (foreground, _) = capture(0)?;
+    let inside = current.client.contains(x, y);
+    ensure!(
+        inside
+            && matches!(hit, Relation::Root | Relation::Child)
+            && source != Relation::Other
+            && foreground != Relation::Other,
+        "client={inside},hit={hit:?},capture={source:?}/{foreground:?},root_loop={root_loop}"
+    );
+    target.validate()?;
+    Ok(())
 }
 
 struct Press {
@@ -772,7 +803,7 @@ impl Runtime {
                 *mapping_id,
                 &current,
                 p,
-                |screen| point_on_root(&view.target, &current, screen),
+                |screen| check_point_on_root(&view.target, &current, screen),
                 |earlier| {
                     gui.is_some() && press.motion.admits(original, earlier, &current)
                         || root_captured
