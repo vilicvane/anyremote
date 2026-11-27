@@ -162,7 +162,9 @@ A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射�
 
 ### APP 映射窗口的尺寸与手势
 
-跨应用的按住移动、同一远端跨窗，以及跨机原生数据拖放的下一阶段行为见[映射窗口拖拽设计草案](windows-mapped-window-drag.md)。本节记录现行实现和实测范围。
+客户端从 `3e6c1e2` 起可协商 `Welcome.mapped_pointer_gestures`。按下、移动和松开使用同一手势 ID、有符号的源坐标，以及每个事件发生时指针下的映射和像素。移出所有可用映射时落点为空。源窗口的捕获和落点窗口的身份分别记录。Host 在能持续约束原生接收方之前保持该能力关闭。原生对照覆盖了鼠标静止时目标窗口变化、目标在悬停时取数，以及松手前的实际捕获交接。[跨窗口行为与可运行的原生对照](windows-mapped-window-drag.md)
+
+在 UI2 的 AnyRemote Windows 客户端（`3e6c1e2`）通过现有输入路径映射 VIEW2 的原生编辑框，实际拖选第 3 到第 10 个字符。源控件通过 `EM_GETSEL` 返回选区 `[2, 10)`，本地松手后鼠标捕获为空。测试恢复了原选区并核对正文。此回执覆盖普通配对中的单窗口拖选，跨窗口投放仍待两端验证。[双机拖选回执](../artifacts/mapped-pointer-20261127/ordinary-selection-0c55d04059e84ce7bdbf7a86ac19ad12.json)
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
 
