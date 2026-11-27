@@ -198,6 +198,12 @@ UI2／VIEW2 使用同一发行版 `476fbc4` 做了三次换序：源窗口弹出
 
 同一提交通过 15 项本地工作流检查后，A9457 在原配对空闲时正常归还旧会话，停止、清理并启动通过上述双机验证的新版。实读运行程序与发行包一致，六个原进程的 PID 和创建时间均保留。工作站两次打开同一原有文本窗口，均呈现 1768×1362 首帧与原控件，两次分离后窗口都留在目录。紧接分离重新打开时有一次提示上次操作仍在清理，在同一行重试后出图。最终目录在线、附件为零、输入可用。GitHub 工作流按约定保持停用，Opus 源码审查因余额不足未取得意见。[本地检查](../artifacts/held-text-motion-20261128/switch-476fbc4/local-checks.json) · [新服务及原进程](../artifacts/held-text-motion-20261128/switch-476fbc4/readback/active.json) · [工作站两次开窗](../artifacts/mapped-pointer-20261127/workstation-476fbc4/workstation-smoke.json) · [最终输入状态](../artifacts/mapped-pointer-20261127/workstation-476fbc4/final-lease.json) · [审查请求](../artifacts/terminal-hit-20261127/review-held-476fbc4/review-receipt.json)
 
+**标签换位后的键盘回归。** 在两个测试标签中分别运行记录按键的程序。先让 B 收到 `k`，再将 A 拖到 B 右侧。松手后的第一个请求直接发送物理键 L，中间没有再次点击、激活或重置键盘。核对 A 收到小写 `l`、B 没有收到，再发送 M、点击正文、输入 N、数字、退格和回车。最后切回 B 打一个字母，确认下一次输入也进入正确标签。各标签应记录实际键名、字符码和修饰键，Host 的输入确认只能证明该请求被接受。
+
+在独立 ID4 的正式 Host `476fbc4` 上，三轮完成同窗换位。松手后的焦点属于原 Terminal，左键已抬起、捕获为空。快拖后，A 实收 `l`、`m`、`n`、`1`、退格和回车，B 先收到 `k`，切回后收到 `b`。此检查通过来宾本地配对发送物理键。客户端本地输入法另有中英文布局对照。[运行步骤及断言](../artifacts/terminal-post-drop-20261128/README.md) · [停留后松手](../artifacts/terminal-post-drop-20261128/run-5ccd126a40e8/verified.json) · [快拖后切换标签](../artifacts/terminal-post-drop-20261128/run-b130c44f75f8/verified.json) · [真实客户端连续输入五阶段](windows-mapped-window-drag.md#换序后的键盘输入)
+
+另一次快拖后，原窗只剩 B，前台换了窗口。B 收到了紧邻松手的 L，稍后向原映射发送 M 时，Host 报告该映射已经失去输入权。对照实验绕过 AnyRemote，直接在同一台机器把 A 拖到 B 宽度的 72%。一次原窗换序成功，第一个 L 仍由 B 收到，随后的 M 进入 A；另一次极短的原生手势中，A 移到了新的前台窗口，B 留在原窗。两次都已释放左键和捕获。诊断时应核实松手后的实际窗口、选中标签和每个键的接收者。[旧映射失去输入权](../artifacts/terminal-post-drop-20261128/run-e77f5d30bd03/results/events.jsonl) · [原生同窗换位](../artifacts/terminal-post-drop-20261128/run-dfff1ad2b55c/native-result.json) · [原生拆窗](../artifacts/terminal-post-drop-20261128/run-99eeb4443d39/native-result.json)
+
 #### 窗口状态
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
