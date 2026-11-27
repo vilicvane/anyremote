@@ -62,6 +62,7 @@ pub(crate) struct SourceDrag {
     applied: u64,
     position_revision: u64,
     translation: Option<Geometry>,
+    system_move_size: bool,
     moved: bool,
     release_deadline: Option<Instant>,
     motion: Motion,
@@ -156,7 +157,7 @@ impl SourceDrag {
     pub fn release(&mut self, press: u64, now: Instant) -> bool {
         if self.press != press
             || self.release_deadline.is_some()
-            || (!self.moved && self.confirmed.is_empty())
+            || (!self.moved && !self.system_move_size)
         {
             return false;
         }
@@ -167,6 +168,12 @@ impl SourceDrag {
 
     pub fn release_deadline(&self) -> Option<Instant> {
         self.release_deadline
+    }
+
+    /// Only a source-confirmed system move/size loop takes the press away from
+    /// client-area editing. Geometry may continue to arrive after physical UP.
+    pub fn moving_window(&self) -> bool {
+        self.system_move_size && self.release_deadline.is_none()
     }
 
     pub fn observe(&mut self, event: &ServerEvent) {
@@ -192,6 +199,7 @@ impl SourceDrag {
                     .as_ref()
                     .is_none_or(|last| last.position_revision < g.position_revision)
             {
+                self.system_move_size = true;
                 self.translation = Some(g.clone());
             }
             return;
@@ -227,6 +235,7 @@ impl SourceDrag {
             (None, Some(id)) if *id == self.hit => Change::Resize,
             _ => return,
         };
+        self.system_move_size = true;
         self.confirmed.insert(
             *mapping_id,
             Mark {
@@ -448,6 +457,7 @@ impl Viewer {
             applied: header.mapping_id,
             position_revision: geometry.position_revision,
             translation: None,
+            system_move_size: false,
             moved: false,
             release_deadline: None,
             motion: Motion::default(),
@@ -611,6 +621,7 @@ mod tests {
             applied: 0,
             position_revision: 0,
             translation: None,
+            system_move_size: false,
             moved: false,
             release_deadline: None,
             motion: Motion::default(),
@@ -723,6 +734,7 @@ mod tests {
         let unrelated = event(RequestId::new(99).unwrap());
         let actual = event(d.hit);
         d.observe(&unrelated);
+        assert!(!d.moving_window());
         assert!(matches!(d.frame(&old), Follow::Wait));
         d.observe(&actual);
         assert!(matches!(d.frame(&old), Follow::Apply([96, 43, 260, 225])));
@@ -738,6 +750,9 @@ mod tests {
         assert!(matches!(d.frame(&old), Follow::Wait));
         d.observe(&actual);
         assert!(matches!(d.frame(&old), Follow::Wait));
+        assert!(d.moving_window());
+        assert!(d.release(d.press, Instant::now()));
+        assert!(!d.moving_window());
     }
 
     #[test]
@@ -754,6 +769,7 @@ mod tests {
             *root_drag = Some(d.hit);
         }
         d.observe(&ambiguous);
+        assert!(!d.moving_window());
         assert!(matches!(d.frame(&h), Follow::Wait));
         let mut reject = |header: &VideoHeader| {
             d.observe(&marked(header, &d));
@@ -775,6 +791,7 @@ mod tests {
         variant(|surfaces| surfaces[0].enabled = false);
         variant(|surfaces| surfaces.push(surfaces[0].clone()));
         d.observe(&marked(&h, &d));
+        assert!(d.moving_window());
         let mut wrong_size = h;
         wrong_size.size[0] -= 1;
         assert!(matches!(d.frame(&wrong_size), Follow::End));

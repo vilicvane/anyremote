@@ -191,7 +191,7 @@ impl Client {
             if !self.core.input.focused()
                 || !self.core.input.synchronized()
                 || self.core.input.arming()
-                || self.pointer_route.waiting().is_some()
+                || !self.pointer_route.allows_text_input()
                 || !self.input_geometry_ready()
                 || frame.attachment != attachment
             {

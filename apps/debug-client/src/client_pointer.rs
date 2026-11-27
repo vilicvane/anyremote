@@ -23,6 +23,20 @@ pub(super) enum PointerRoute {
     },
 }
 impl PointerRoute {
+    /// A pending hit can change focus. Once Windows takes the press for a
+    /// system move/size, defer editor discovery until UP, across all frames.
+    pub(super) fn allows_text_input(&self) -> bool {
+        match self {
+            Self::Direct => true,
+            Self::Hit { .. } | Self::Native(_) => false,
+            Self::Source { press, .. } => !press.moving_window(),
+            Self::Mapped(active) => active
+                .projection
+                .as_ref()
+                .is_none_or(|press| !press.moving_window()),
+        }
+    }
+
     pub(super) fn waiting(&self) -> Option<&HitTest> {
         match self {
             Self::Hit { test, .. } | Self::Native(test) => Some(test),
