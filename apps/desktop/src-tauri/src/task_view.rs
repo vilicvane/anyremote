@@ -1,6 +1,7 @@
 //! An explicit launcher action can place its own full-screen viewer on a Task View
 //! desktop. Persist only GUIDs returned by creation. Names belong to the user after
 //! creation, and desktop indices can change whenever the user reorders Task View.
+mod worker;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -8,6 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Mutex, TryLockError},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -22,7 +24,8 @@ use windows::{
         UI::{
             Shell::{IVirtualDesktopManager, VirtualDesktopManager},
             WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+                GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+                IsWindowVisible,
             },
         },
     },
@@ -63,7 +66,7 @@ trait Desktops {
     fn create(&self) -> Result<Uuid, String>;
     fn name(&self, id: Uuid, name: &str) -> Result<(), String>;
     fn place(&self, id: Uuid) -> Result<(), String>;
-    fn switch(&self, id: Uuid) -> Result<(), String>;
+    fn switch(&self, id: Uuid, origin: Uuid) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -75,6 +78,7 @@ struct Bindings {
 pub(crate) struct TaskView {
     directory: PathBuf,
     bindings: Mutex<Option<Bindings>>,
+    worker: worker::Worker,
 }
 
 impl TaskView {
@@ -82,6 +86,7 @@ impl TaskView {
         Self {
             directory: config_dir,
             bindings: Mutex::default(),
+            worker: worker::Worker::default(),
         }
     }
 
@@ -94,6 +99,10 @@ impl TaskView {
         hwnd: HWND,
         current_intent: &dyn Fn() -> bool,
     ) -> Result<Enter, Error> {
+        // SAFETY: remember the initiating foreground window for the worker's
+        // final check; no handle ownership or keyboard input crosses threads.
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        let activation = crate::launcher::activation();
         if !current_intent() {
             return Ok(Enter::Cancelled);
         }
@@ -112,7 +121,16 @@ impl TaskView {
             reason: format!("无法连接 Windows 任务视图：{e}"),
             can_fallback: visibly_uncloaked(hwnd),
         })?;
-        let shell = Shell { hwnd, manager };
+        let shell = Shell {
+            hwnd,
+            manager,
+            foreground,
+            activation,
+            worker: &self.worker,
+            // One interactive request has a shared deadline, including lookup,
+            // desktop creation and activation during Explorer recovery.
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
         let error = |reason| Error {
             reason,
             can_fallback: shell.on_current(),
@@ -216,7 +234,7 @@ impl TaskView {
             return Ok(Enter::Cancelled);
         }
         if origin != target
-            && let Err(reason) = shell.switch(target)
+            && let Err(reason) = shell.switch(target, origin)
         {
             // RPC failure can be delivered after Explorer performed the action.
             // Verify its outcome before deciding the viewer needs a fallback.
@@ -304,15 +322,18 @@ impl Bindings {
     }
 }
 
-struct Shell {
+struct Shell<'a> {
     hwnd: HWND,
     manager: IVirtualDesktopManager,
+    foreground: isize,
+    activation: u64,
+    worker: &'a worker::Worker,
+    deadline: Instant,
 }
 
-impl Desktops for Shell {
+impl Desktops for Shell<'_> {
     fn current(&self) -> Result<Uuid, String> {
-        desktop_id(winvd::get_current_desktop())
-            .map_err(|e| format!("无法读取当前任务视图桌面：{e:?}"))
+        self.worker.call(self.deadline, |_| current_desktop())
     }
     fn window(&self) -> Result<Uuid, String> {
         // SAFETY: the caller owns the top-level HWND; this is a read-only query.
@@ -326,17 +347,26 @@ impl Desktops for Shell {
             .map_or_else(|_| visibly_uncloaked(self.hwnd), |here| here.as_bool())
     }
     fn list(&self) -> Result<Vec<Uuid>, String> {
-        winvd::get_desktops()
-            .and_then(|ds| ds.into_iter().map(|d| desktop_id(Ok(d))).collect())
-            .map_err(|e| format!("无法列出任务视图桌面：{e:?}"))
+        self.worker.call(self.deadline, |_| {
+            winvd::get_desktops()
+                .and_then(|ds| ds.into_iter().map(|d| desktop_id(Ok(d))).collect())
+                .map_err(|e| format!("无法列出任务视图桌面：{e:?}"))
+        })
     }
     fn create(&self) -> Result<Uuid, String> {
-        desktop_id(winvd::create_desktop()).map_err(|e| format!("无法创建任务视图桌面：{e:?}"))
+        self.worker.call(self.deadline, |request| {
+            request.check()?;
+            desktop_id(winvd::create_desktop()).map_err(|e| format!("无法创建任务视图桌面：{e:?}"))
+        })
     }
     fn name(&self, id: Uuid, name: &str) -> Result<(), String> {
-        winvd::get_desktop(winvd_core::GUID::from_u128(id.as_u128()))
-            .set_name(name)
-            .map_err(|e| format!("{e:?}"))
+        let name = name.to_owned();
+        self.worker.call(self.deadline, move |request| {
+            request.check()?;
+            winvd::get_desktop(winvd_core::GUID::from_u128(id.as_u128()))
+                .set_name(&name)
+                .map_err(|e| format!("{e:?}"))
+        })
     }
     fn place(&self, id: Uuid) -> Result<(), String> {
         // SAFETY: this public API applies only to our top-level HWND. The GUID
@@ -347,14 +377,33 @@ impl Desktops for Shell {
         }
         .map_err(|e| format!("无法移动远程桌面窗口：{e}"))
     }
-    fn switch(&self, id: Uuid) -> Result<(), String> {
-        winvd::switch_desktop(winvd_core::GUID::from_u128(id.as_u128()))
-            .map_err(|e| format!("无法切换到任务视图桌面：{e:?}"))
+    fn switch(&self, id: Uuid, origin: Uuid) -> Result<(), String> {
+        let foreground = self.foreground;
+        let activation = self.activation;
+        self.worker.call(self.deadline, move |permit| {
+            if current_desktop()? != origin {
+                return Err("当前任务视图已变化。".into());
+            }
+            // SAFETY: this only observes the interactive foreground. The GUI
+            // keeps ownership of both the launcher and the viewer HWND.
+            if unsafe { GetForegroundWindow() }.0 as isize != foreground
+                || crate::launcher::activation() != activation
+            {
+                return Err("当前前台窗口已变化。".into());
+            }
+            permit.check()?;
+            winvd::switch_desktop(winvd_core::GUID::from_u128(id.as_u128()))
+                .map_err(|e| format!("无法切换到任务视图桌面：{e:?}"))
+        })
     }
 }
 
 fn desktop_id(desktop: winvd::Result<winvd::Desktop>) -> winvd::Result<Uuid> {
     Ok(Uuid::from_u128(desktop?.get_id()?.to_u128()))
+}
+
+fn current_desktop() -> Result<Uuid, String> {
+    desktop_id(winvd::get_current_desktop()).map_err(|e| format!("无法读取当前任务视图桌面：{e:?}"))
 }
 
 fn owned_viewer(hwnd: HWND) -> bool {
