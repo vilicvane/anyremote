@@ -232,16 +232,26 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
     let _apartment = apartment_with_empty_quarantine();
     let _dpi = native::PhysicalPixels::new().unwrap();
     for interruption in [DesktopState::Unknown, DesktopState::DefaultActive] {
-        let (mut runtime, mut peer, mut events, attachment) = broker_runtime(true, false);
+        let (mut runtime, mut peer, _initial_events, attachment) = broker_runtime(true, false);
         let connection = runtime.active.as_ref().unwrap().identity.connection_id;
         let old_revision = runtime.input_desktop.current().revision;
-        drain(&mut events);
+        // Regaining the desktop grant can republish the entire real catalog.
+        // Give it the same independent budget as the network service. A single
+        // 16-slot fixture channel can lose the replies this test must observe.
+        let (events, mut control, mut input) = crate::network::outbox::channel();
+        runtime.clients.get_mut(&connection).unwrap().events = events;
+        let mut received_events = || {
+            std::iter::from_fn(|| control.try_recv().ok())
+                .chain(std::iter::from_fn(|| input.try_recv().ok()))
+                .map(|delivery| delivery.event)
+                .collect::<Vec<_>>()
+        };
         // DefaultActive still creates a fresh hint/revision: this models a
         // coalesced A-B-A switch, not continuity of the old admitted desktop.
         runtime.input_desktop.test_set_state(interruption);
         runtime.observe_input_desktop(true).unwrap();
         runtime.confirm_input_desktop();
-        let mut received = drain(&mut events);
+        let mut received = received_events();
         assert!(runtime.active.is_none());
         assert!(runtime.state.snapshot().attachments.is_empty());
         assert_eq!(runtime.state.snapshot().selected_attachment, None);
@@ -261,14 +271,14 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
             runtime.observe_input_desktop(true).unwrap();
         }
         runtime.confirm_input_desktop();
-        received.extend(drain(&mut events));
+        received.extend(received_events());
         assert!(
             ready(&received).is_empty(),
             "Default observation alone is not cleanup proof"
         );
         complete_retirement(&mut runtime, &mut peer, true);
         runtime.confirm_input_desktop();
-        received.extend(drain(&mut events));
+        received.extend(received_events());
         let revision = runtime.input_desktop.current().revision;
         assert!(revision > old_revision);
         assert_eq!(ready(&received), [revision]);
@@ -313,7 +323,8 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
                 command: Command::SelectView { attachment },
             },
         });
-        let replay = drain(&mut events);
+        let replay = received_events();
+        assert!(runtime.failed_clients.is_empty(), "fixture delivery failed");
         assert!(replay.iter().any(|event| matches!(event,
             ServerEvent::InputResult { request_id, outcome: InputOutcome::Rejected { .. }, state: None, .. }
             if request_id.get() == 902
@@ -331,7 +342,7 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
         );
         assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
         runtime.confirm_input_desktop();
-        assert!(ready(&drain(&mut events)).is_empty());
+        assert!(ready(&received_events()).is_empty());
     }
 }
 

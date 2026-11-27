@@ -249,13 +249,17 @@ impl Fixture {
         reads
     }
     fn take(&mut self, index: usize) -> Vec<ServerEvent> {
-        let allowed = self.targets[0].id().value();
         actor::drain(&mut self.received[index])
             .into_iter()
             .filter_map(|event| match event {
                 ServerEvent::WindowChanged { window } => {
-                    assert_eq!(window.window_id, allowed);
-                    assert_eq!(self.runtime.announced.get(&allowed), Some(&window));
+                    let target = self
+                        .targets
+                        .iter()
+                        .find(|target| target.id().value() == window.window_id)
+                        .expect("directory change must belong to an authorized fixture root");
+                    target.validate().unwrap();
+                    assert_eq!(self.runtime.announced.get(&window.window_id), Some(&window));
                     None
                 }
                 event => Some(event),
@@ -452,6 +456,21 @@ fn actor_ineligible_native_source_retires_deferred_work() {
             if !matches!(change, Change::Closed) {
                 f.runtime.observed = 0;
                 settle(&mut f.runtime);
+            }
+            if matches!(change, Change::Hidden) {
+                f.assert_icons([0, 0]); // Validate the preceding sealed stage before advancing it.
+                // A real hook can invalidate the other authorized root even
+                // while all of its native fields stay unchanged. Seal that
+                // directory observation without another Shell hint or input.
+                let sibling = f.targets[1].id().value();
+                let mut expected = f.runtime.announced[&sibling].clone();
+                let previous = expected.geometry.input_revision;
+                native_test_desktop::location_marker(&f.runtime.tracker, &f.targets[1]);
+                settle(&mut f.runtime);
+                let actual = &f.runtime.announced[&sibling];
+                assert!(actual.geometry.input_revision > previous);
+                expected.geometry.input_revision = actual.geometry.input_revision;
+                assert_eq!(&expected, actual);
             }
             f.no_reads();
             f.assert_icons([0, 0]);
