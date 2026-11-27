@@ -385,6 +385,8 @@ ReturnLocal 的 Returning 不是完成证明，LocalOnly 是网络可见授权�
 
 文本走 input 流，共用当前授权、attachment 和同步 keyboard epoch，但使用独立 TextResult。Open 指向已授权 APP family 中的实际获焦窗口，取得 host 分配的 generation 后才可 Snapshot／Apply／Close。UTF-16 文本模型的 context epoch、composition／transaction ID 和连续 serial 均不同于 keyboard epoch，不能复用编号语义。
 
+若 Host 确认按住鼠标时的一次移动尚未送给 Windows，后到的 Open、Snapshot 或 Apply 会按到达顺序等待，并在执行时通过正常的文本授权检查。等待队列为一条文本操作及其 Close 单独留位，也保留最后一次松手的位置。若没有更早的文本操作或松手在等待，Close 可立即清理指定代次。超出容量的文字请求收到独立的 TextResult，原有鼠标请求仍按同一截止时间处理。双机回归覆盖了快拖中关闭输入法、普通鼠标选区和实际拼音组词提交。[拖拽的双机验收与剩余问题](windows-mapped-window-drag.md#实现顺序和验收) · [Host 排队回归](../apps/windows-host/src/runtime/source_drag/deferred/text_tests.rs)
+
 客户端可接本机输入法和候选 UI，向 APP 发送组词或一次性 insert；默认日志使用 `diagnostic()`，不得记录周边正文、preedit 或提交内容。敏感字段由原生能力与拒绝状态决定，TSF 拒绝不能被呈现为编辑成功，也不授予额外目标权限。TextContext 的 caret 是物理屏幕坐标，必须与同窗口、同版本的实际 surface mapping 匹配后才用于候选定位，不能把未绑定的旧 caret 画到新画面。
 
 Close 可以在输入已失效时清理精确的旧 generation；未知 Apply 结果不得重放。APP 主动结束组词与客户端 Cancel 有不同终态，不能删除 APP 后来保留／修改的正文。完整操作示例与部署见 [远端文本](remote-text.md)。当前 desktop attachment 没有该路由，不能用任意 window ID 绕过 APP 授权。
