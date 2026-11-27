@@ -2,6 +2,7 @@
 //! non-input desktop. No input controller, display scaling, capture, desktop
 //! switch or user's window is involved. Only same-epoch cleanup permission is
 //! supplied explicitly; every target identity and placement operation is native.
+use super::super::test_observation::{BUDGET, observe, pump};
 use super::*;
 use crate::runtime::cleanup::tests::{broker_runtime, native_test_desktop};
 use std::{sync::mpsc as channel, thread};
@@ -12,8 +13,6 @@ use windows::{
     },
     core::w,
 };
-
-const BUDGET: Duration = Duration::from_secs(5);
 
 fn isolated(name: &str) -> bool {
     native_test_desktop::isolated(&format!("runtime::viewport::parked::tests::{name}"))
@@ -164,33 +163,6 @@ impl Drop for Ui {
     fn drop(&mut self) {
         self.commands.take();
         self.thread.take().unwrap().join().unwrap();
-    }
-}
-
-fn pump() {
-    // SAFETY: dispatch only this fixture thread's own queue, bounded per call.
-    unsafe {
-        let mut message = MSG::default();
-        for _ in 0..64 {
-            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                break;
-            }
-            DispatchMessageW(&message);
-        }
-    }
-}
-
-fn observe<T>(mut read: impl FnMut() -> Result<T>) -> T {
-    let deadline = Instant::now() + BUDGET;
-    loop {
-        pump();
-        match read() {
-            Ok(value) => return value,
-            Err(error) if transient_observation(&error) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => panic!("private placement observation: {error:#}"),
-        }
     }
 }
 

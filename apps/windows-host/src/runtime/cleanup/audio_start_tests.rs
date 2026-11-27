@@ -83,9 +83,29 @@ impl Fixture {
     }
 
     fn recovered(&mut self) {
+        self.resume_observation(self.host.tracker.revision());
+    }
+
+    fn resume_observation(&mut self, mut observed: u64) {
         self.host.observation_recovery = None;
-        self.host.observed = self.host.tracker.revision();
-        self.host.advance_audio();
+        loop {
+            self.host.observed = observed;
+            self.host.advance_audio();
+            let Some(deadline) = self.host.audio_start_deadline() else {
+                return;
+            };
+            // A hook can advance the tracker after the substituted observation
+            // was sealed. Resume on that event, retaining the original request
+            // and deadline; a real admission failure already removed the request.
+            observed = self
+                .host
+                .tracker
+                .wait_for_change(
+                    observed,
+                    Some(deadline.saturating_duration_since(Instant::now())),
+                )
+                .unwrap();
+        }
     }
 
     fn request(&mut self, id: u64, command: Command) {
@@ -441,6 +461,54 @@ fn explicitly_requested_passive_neighbor_keeps_its_own_scope_and_cannot_be_stole
         [(750, 2, capture.scope.generation)]
     );
     fixture.host.cancel_audio_connection(fixture.connection);
+    capture.finish();
+    fixture.host.advance_audio();
+    fixture.assert_no_worker();
+    fixture.assert_hidden();
+}
+
+#[test]
+fn a_native_event_after_observation_seal_delays_but_does_not_replace_audio_start() {
+    if isolated("a_native_event_after_observation_seal_delays_but_does_not_replace_audio_start") {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let marker_window = Window::new();
+    let marker = fixture
+        .host
+        .tracker
+        .track(marker_window.0.unwrap())
+        .unwrap();
+    native_test_desktop::location_marker(&fixture.host.tracker, &marker);
+    fixture.start(755, 2);
+    let deadline = fixture.host.audio_start_deadline();
+    fixture.host.observation_recovery = None;
+    let sealed = fixture.host.tracker.revision();
+    fixture.host.observed = sealed;
+    native_test_desktop::location_marker(&fixture.host.tracker, &marker);
+    assert!(fixture.host.tracker.revision() > sealed);
+    fixture.host.advance_audio();
+    assert_eq!(fixture.host.pending_audio_starts.len(), 1);
+    assert_eq!(fixture.host.audio_start_deadline(), deadline);
+    fixture.assert_no_worker();
+    assert!(fixture.drain().is_empty());
+
+    fixture.resume_observation(sealed);
+    let capture = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture.request.get(), 755);
+    assert_eq!(capture.scope.attachment, 2);
+    assert_eq!(capture.target.id(), fixture.targets[1].id());
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    assert!(fixture.starts.try_recv().is_err());
+    capture.ready();
+    fixture.host.advance_audio();
+    assert_eq!(
+        starts(&fixture.drain()),
+        [(755, 2, capture.scope.generation)]
+    );
+    fixture.host.advance_audio();
+    assert!(fixture.drain().is_empty());
+    fixture.host.cancel_audio_all();
     capture.finish();
     fixture.host.advance_audio();
     fixture.assert_no_worker();

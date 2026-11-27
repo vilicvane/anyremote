@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::viewport::test_observation::observe_restore;
 
 fn apply_resize(
     source: &mut Source,
@@ -102,12 +103,7 @@ fn edge_resize_fits_client_and_restores_only_our_placement() {
             } else {
                 original
             };
-            let frozen = observe(|| match source.placement.freeze_restore(|| Ok(true))? {
-                RestoreStatus::Pending(viewport_placement::PendingReason::Observation) => {
-                    Err(anyremote_windows_control::Error::StateChanged.into())
-                }
-                outcome => Ok(outcome),
-            });
+            let frozen = observe_restore(|| source.placement.freeze_restore(|| Ok(true)));
             if external_move {
                 assert_eq!(frozen, RestoreStatus::PreservedExternal);
             } else {
