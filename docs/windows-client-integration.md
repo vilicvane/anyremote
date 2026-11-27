@@ -109,6 +109,12 @@ ControlRequest 的实际 JSON 示例：
 
 UI2／VIEW2 的两端均运行 `c6052b6` 时，先拖宽并分离一扇窗，再单击第二扇窗，在桌面稳定时可以打开。若在第一扇窗还原后让一个无关的测试窗口连续创建、关闭约 423 毫秒，分离后约 32 毫秒单击第二扇窗，客户端只发起了一次打开，收到 `window changed during observation`，没有首帧。两扇原窗仍然存在，全程为 96 DPI。[旧版双机对照](../artifacts/desktop-open-existing-20261127/oldpulse01-results.json) · [点击与打开请求](../artifacts/desktop-open-existing-20261127/oldpulse01-handoff-portrait.json)
 
+两端换用 `8bdf82f` 后，在同一组 96 DPI 窗口上重复对照。桌面稳定时，分离后 53 毫秒单击第二扇窗，271 毫秒看到首帧。在相同的短时目录变化期间，分离后 52 毫秒单击，Host 为连接 2 的原请求 162 等待了一次目录稳定，随后打开原窗口 3。客户端只发出一次打开请求，870 毫秒后呈现了映射 4 的首帧。两个窗口的画面颜色均与各自源窗口匹配，分离后两个原窗口的位置恢复，剩余映射为零。[稳定桌面](../artifacts/desktop-open-existing-20261127/formal01-results.json) · [目录变化、首帧与源窗口核对](../artifacts/desktop-open-existing-20261127/formalpulse01-results.json)
+
+同版 Host 的 8 项开窗回归覆盖目录变化、同一窗口移动、关闭与替换、撤权与断连、排队顺序及创建资源后的失败。Windows 本地完整测试共 1117 项通过、26 项按原配置忽略。全部 15 项本地工作流检查通过，包括最低 Rust 版本 1.88 和 11 个公共 crate 打包。[开窗回归与旧版反例](../artifacts/attach-observation-20261127/source-validation-01.json) · [同版完整检查](../artifacts/terminal-hit-20261127/local-validation-8bdf82f.json)
+
+UI2／VIEW2 两轮共四次打开，均呈现了各自映射的首帧。两机验收后，A9457 成功暂存新包，核对了六个原源进程的身份。暂存时工作站启动器在前台，服务继续运行 `c6052b6`。A9457 上原有两扇窗口的 192 DPI 首帧和源端输入计数留待闲时切换后复验。[四次双机开窗](../artifacts/desktop-open-existing-20261127/acceptance-8bdf82f-01/two-machine-acceptance.json) · [A9457 暂存回执](../artifacts/terminal-hit-20261127/workstation-8bdf82f/stage-confirmed.json)
+
 入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。目录含窗口元数据，位图和进度通过 `ReadWindowAsset` 按需读取。`WindowAttention { window_id }` 是 Shell 针对当前目录窗口给出的单次提醒提示，历史次数和持续时间未知。
 
 开启 `--desktop` 的 Host 会在普通输入桌面就绪后列出同一 Windows 用户、登录和会话中已打开的普通应用窗口，包括已最小化的窗口。自动发现只纳入 Host 能核实身份的窗口，目标进程的完整性级别须低于 High 且不高于 Host。点选窗口即可通过 `Attach` 建立映射。任务栏、桌面背景、隐藏窗口和被 DWM 隐去的窗口不作候选，菜单与所属弹窗跟随其已纳入的窗口。锁定或切换输入桌面会收回这批自动发现的窗口，普通桌面再次就绪后重新观察。
