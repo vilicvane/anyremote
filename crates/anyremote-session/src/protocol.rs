@@ -76,6 +76,14 @@ pub struct TextGeometry {
     pub dpi: u32,
 }
 
+/// Identifies the press whose native move loop produced a directory position.
+/// This is placement feedback only. Pointer input still names a presented mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootTranslation {
+    pub attachment: u64,
+    pub press: RequestId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub window_id: u64,
@@ -984,6 +992,8 @@ pub enum ServerEvent {
     },
     WindowChanged {
         window: WindowInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_translation: Option<RootTranslation>,
     },
     /// A subsequent Shell attention hint for an already announced window.
     /// Nonpersistent: no flash count, duration, clear operation or replay state.

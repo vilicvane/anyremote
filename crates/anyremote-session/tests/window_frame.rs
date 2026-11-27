@@ -68,6 +68,47 @@ fn legacy_window() -> v4::WindowInfo {
     }
 }
 
+#[test]
+fn directory_translation_is_optional_and_visible_only_as_geometry_to_an_old_reader() {
+    #[derive(serde::Deserialize)]
+    enum LegacyEvent {
+        WindowChanged { window: v4::WindowInfo },
+    }
+    let mut legacy = legacy_window();
+    legacy.foreground = true;
+    let plain = serde_json::json!({"WindowChanged": {"window": legacy}});
+    let mut event: ServerEvent = serde_json::from_value(plain).unwrap();
+    assert!(matches!(
+        event,
+        ServerEvent::WindowChanged {
+            root_translation: None,
+            ..
+        }
+    ));
+    let tag = anyremote_session::RootTranslation {
+        attachment: 12,
+        press: RequestId::new(36).unwrap(),
+    };
+    if let ServerEvent::WindowChanged {
+        root_translation, ..
+    } = &mut event
+    {
+        *root_translation = Some(tag);
+    }
+    event.validate().unwrap();
+    let bytes = serde_json::to_vec(&event).unwrap();
+    let LegacyEvent::WindowChanged { window } = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(window, legacy);
+    assert_eq!(
+        serde_json::from_slice::<ServerEvent>(&bytes).unwrap(),
+        event
+    );
+    if let ServerEvent::WindowChanged { window, .. } = &mut event {
+        window.foreground = false;
+    }
+    assert!(event.validate().is_err());
+}
+
 fn window() -> WindowInfo {
     serde_json::from_value(serde_json::to_value(legacy_window()).unwrap()).unwrap()
 }
@@ -166,6 +207,7 @@ fn frame_survives_catalog_change_and_attachment_envelopes() {
             windows: vec![window.clone()],
         },
         ServerEvent::WindowChanged {
+            root_translation: None,
             window: window.clone(),
         },
         ServerEvent::Attached {

@@ -499,7 +499,14 @@ impl Client {
             && let Some(projection) = &mut active.projection
         {
             projection.observe(event);
-            if matches!(event, ServerEvent::Mapping { .. }) {
+            if matches!(
+                event,
+                ServerEvent::Mapping { .. }
+                    | ServerEvent::WindowChanged {
+                        root_translation: Some(_),
+                        ..
+                    }
+            ) {
                 self.follow_source_drag();
             }
         }

@@ -1546,7 +1546,7 @@ impl ClientCore {
             } if current(*attachment) => {
                 self.observed_mapping = self.observed_mapping.max(*mapping_id);
             }
-            ServerEvent::WindowOpened { window } | ServerEvent::WindowChanged { window } => {
+            ServerEvent::WindowOpened { window } | ServerEvent::WindowChanged { window, .. } => {
                 self.update_window(window)
             }
             ServerEvent::Detached {

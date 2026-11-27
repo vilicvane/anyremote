@@ -163,6 +163,12 @@ struct Released {
     at: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementConsumer {
+    Directory,
+    Picture,
+}
+
 impl Released {
     const LIFETIME: Duration = Duration::from_secs(1);
 
@@ -285,7 +291,7 @@ impl State {
             // Actual cleanup/epoch changes always end the proof. A failed
             // unrelated request cannot do so merely by reaching this callback;
             // ordinary post-UP hover also leaves the measured final frame due.
-            self.released = None;
+            self.clear_released();
         }
     }
 
@@ -296,6 +302,25 @@ impl State {
         now: Instant,
         keys: &anyremote_input::KeyboardState,
         owns_left: bool,
+    ) -> Option<(Option<RequestId>, Option<RequestId>)> {
+        self.released_tags(
+            current,
+            frame,
+            now,
+            keys,
+            owns_left,
+            PlacementConsumer::Picture,
+        )
+    }
+
+    fn released_tags(
+        &mut self,
+        current: &WindowSnapshot,
+        frame: &Geometry,
+        now: Instant,
+        keys: &anyremote_input::KeyboardState,
+        owns_left: bool,
+        consumer: PlacementConsumer,
     ) -> Option<(Option<RequestId>, Option<RequestId>)> {
         let released = self.released.as_mut()?;
         if let Some(terminal) = &mut released.terminal {
@@ -317,11 +342,13 @@ impl State {
                     // position (including native limits/snaps), without spending
                     // the distinct strict endpoint on that intermediate frame.
                     let tags = released.tags(current, now, keys, owns_left);
-                    if !released.measured_delivered
+                    if (!released.measured_delivered || consumer == PlacementConsumer::Directory)
                         && tags.is_some()
                         && *frame == crate::window_stream::geometry(current, frame.capture_origin)
                     {
-                        released.measured_delivered = true;
+                        if consumer == PlacementConsumer::Picture {
+                            released.measured_delivered = true;
+                        }
                         return tags;
                     }
                     return None;
@@ -346,12 +373,108 @@ impl State {
             // extending its original deadline or delaying the button UP.
             return None;
         }
-        self.released = None;
+        if consumer == PlacementConsumer::Picture {
+            self.released = None;
+        }
         tags
     }
 }
 
 impl Runtime {
+    /// Annotate a real directory observation for the controller which owns
+    /// the press. Consuming a video mapping and updating placement are independent.
+    pub(in crate::runtime) fn directory_translation(
+        &mut self,
+        connection: u64,
+        window: &anyremote_session::WindowInfo,
+    ) -> Option<anyremote_session::RootTranslation> {
+        let drag = &self.hit_tests.drag;
+        let query = drag
+            .active
+            .as_ref()
+            .map(|p| p.query)
+            .or_else(|| drag.released.as_ref().map(|p| p.query))?;
+        let active = self.active.as_ref()?;
+        if connection != query.connection
+            || query.attachment != active.identity.id
+            || self
+                .state
+                .require_control(connection, query.attachment)
+                .is_err()
+            || query.window != window.window_id
+            || !self.authority.allowed()
+            || !self.ordinary_desktop_ready()
+            || self.viewport.busy()
+            || !window.foreground
+            || !window.enabled
+            || !window.visible
+            || window.minimized
+        {
+            return None;
+        }
+        let view = active.view.window().ok()?;
+        let current = view.target.snapshot().ok()?;
+        if current.id.value() != window.window_id
+            || window.geometry
+                != crate::window_stream::geometry(&current, window.geometry.capture_origin)
+        {
+            return None;
+        }
+        let drag = &mut self.hit_tests.drag;
+        let moving = if let Some(press) = &drag.active {
+            press.observed(view, &current) == Some(Motion::Translating)
+        } else {
+            drag.released_tags(
+                &current,
+                &window.geometry,
+                Instant::now(),
+                &view.input.keyboard_state(),
+                view.input.owns_button(anyremote_input::Button::Left),
+                PlacementConsumer::Directory,
+            )
+            .is_some_and(|(position, _)| position.is_some())
+        };
+        moving.then_some(anyremote_session::RootTranslation {
+            attachment: query.attachment,
+            press: query.request,
+        })
+    }
+
+    /// A short native move may have ended before either the directory or WGC
+    /// announces its last position. Sample it at the release/next-hit boundary.
+    pub(in crate::runtime) fn publish_released_translation(&mut self, connection: u64) {
+        let Some(last) = self.hit_tests.drag.released.as_ref() else {
+            return;
+        };
+        if last.query.connection != connection
+            || Instant::now().saturating_duration_since(last.at) > Released::LIFETIME
+        {
+            return;
+        }
+        let Some(view) = self
+            .active
+            .as_ref()
+            .filter(|a| a.identity.id == last.query.attachment)
+            .and_then(|a| a.view.window().ok())
+        else {
+            return;
+        };
+        let Ok(snapshot) = view.target.snapshot() else {
+            return;
+        };
+        let Ok(window) = self.info(&view.target, &snapshot) else {
+            return;
+        };
+        if let Some(tag) = self.directory_translation(connection, &window) {
+            self.control_event(
+                connection,
+                ServerEvent::WindowChanged {
+                    window,
+                    root_translation: Some(tag),
+                },
+            );
+        }
+    }
     pub(in crate::runtime) fn report_drag_failure(
         &self,
         connection: u64,

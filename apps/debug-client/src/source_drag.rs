@@ -60,6 +60,8 @@ pub(crate) struct SourceDrag {
 
     confirmed: BTreeMap<u64, Mark>,
     applied: u64,
+    position_revision: u64,
+    translation: Option<Geometry>,
     moved: bool,
     release_deadline: Option<Instant>,
     motion: Motion,
@@ -154,6 +156,32 @@ impl SourceDrag {
     }
 
     pub fn observe(&mut self, event: &ServerEvent) {
+        if let ServerEvent::WindowChanged {
+            window,
+            root_translation: Some(tag),
+        } = event
+        {
+            let g = &window.geometry;
+            if tag.press == self.hit
+                && tag.attachment == self.attachment
+                && window.window_id == self.window
+                && window.foreground
+                && window.enabled
+                && window.visible
+                && !window.minimized
+                && g.layout_revision == self.source.layout_revision
+                && size(g.window) == size(self.source.window)
+                && edges(g) == edges(&self.source)
+                && g.position_revision > self.position_revision
+                && self
+                    .translation
+                    .as_ref()
+                    .is_none_or(|last| last.position_revision < g.position_revision)
+            {
+                self.translation = Some(g.clone());
+            }
+            return;
+        }
         let ServerEvent::Mapping {
             root_drag,
             root_resize,
@@ -228,18 +256,31 @@ impl SourceDrag {
         if header.attachment != self.attachment || edges(geometry) != edges(&self.source) {
             return Follow::End;
         }
+        if let Some(g) = self.translation.take()
+            && g.position_revision > self.position_revision
+            && g.position_revision >= geometry.position_revision
+            && g.layout_revision == geometry.layout_revision
+            && Crop::for_frame(header, true).size == self.origin.pixels
+        {
+            self.position_revision = g.position_revision;
+            return self
+                .destination(g.window)
+                .map_or(Follow::End, Follow::Apply);
+        }
         // A pure translation does not change a single pixel in this surface's
         // coordinate system. The Host has already measured its position. A
         // static app may never paint another frame for this move.
         if let Some((&id, mark)) = self.confirmed.last_key_value()
             && id > self.applied.max(header.mapping_id)
             && mark.change == Change::Move
+            && mark.geometry.position_revision >= self.position_revision
             && mark.size == header.size
             && geometry.layout_revision == self.source.layout_revision
             && size(geometry.window) == size(self.source.window)
             && Crop::for_frame(header, true).size == self.origin.pixels
         {
             let to = mark.geometry.window;
+            self.position_revision = mark.geometry.position_revision;
             self.applied = id;
             self.confirmed.clear();
             return self.destination(to).map_or(Follow::End, Follow::Apply);
@@ -261,6 +302,10 @@ impl SourceDrag {
             return Follow::End;
         }
         self.applied = header.mapping_id;
+        if mark.change == Change::Move && mark.geometry.position_revision < self.position_revision {
+            return Follow::Wait;
+        }
+        self.position_revision = self.position_revision.max(mark.geometry.position_revision);
         self.destination(geometry.window)
             .map_or(Follow::End, Follow::Apply)
     }
@@ -371,6 +416,8 @@ impl Viewer {
             dpi,
             confirmed: BTreeMap::new(),
             applied: header.mapping_id,
+            position_revision: geometry.position_revision,
+            translation: None,
             moved: false,
             release_deadline: None,
             motion: Motion::default(),
@@ -525,6 +572,8 @@ mod tests {
             dpi: 144,
             confirmed: BTreeMap::new(),
             applied: 0,
+            position_revision: 0,
+            translation: None,
             moved: false,
             release_deadline: None,
             motion: Motion::default(),
@@ -615,6 +664,43 @@ mod tests {
         assert_eq!(press(false, Some(8), surface), NativePress::Lost);
         assert_eq!(press(true, None, HWND::default()), NativePress::Lost);
         assert_eq!(press(false, None, other), NativePress::Lost);
+    }
+
+    #[test]
+    fn native_translation_precedes_video_and_an_older_frame_cannot_move_the_viewer_back() {
+        let mut d = drag();
+        let old = crate::test_support::header(1, 1);
+        let mut window = crate::test_support::window(true, 1);
+        window.window_id = d.window;
+        window.geometry = d.source.clone();
+        window.geometry.window = [44, 22, 144, 122];
+        window.geometry.client = window.geometry.window;
+        window.geometry.position_revision += 2;
+        let event = |press| ServerEvent::WindowChanged {
+            window: window.clone(),
+            root_translation: Some(anyremote_session::RootTranslation {
+                attachment: d.attachment,
+                press,
+            }),
+        };
+        let unrelated = event(RequestId::new(99).unwrap());
+        let actual = event(d.hit);
+        d.observe(&unrelated);
+        assert!(matches!(d.frame(&old), Follow::Wait));
+        d.observe(&actual);
+        assert!(matches!(d.frame(&old), Follow::Apply([96, 43, 260, 225])));
+        let stale = ServerEvent::Mapping {
+            root_drag: Some(d.hit),
+            root_resize: None,
+            attachment: d.attachment,
+            mapping_id: old.mapping_id,
+            mapping: old.mapping.clone(),
+            size: old.size,
+        };
+        d.observe(&stale);
+        assert!(matches!(d.frame(&old), Follow::Wait));
+        d.observe(&actual);
+        assert!(matches!(d.frame(&old), Follow::Wait));
     }
 
     #[test]

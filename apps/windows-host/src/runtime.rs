@@ -648,7 +648,15 @@ impl Runtime {
     }
     fn broadcast(&mut self, event: ServerEvent) {
         for connection in self.clients.keys().copied().collect::<Vec<_>>() {
-            self.control_event(connection, event.clone());
+            let mut update = event.clone();
+            if let ServerEvent::WindowChanged {
+                window,
+                root_translation,
+            } = &mut update
+            {
+                *root_translation = self.directory_translation(connection, window);
+            }
+            self.control_event(connection, update);
         }
     }
     fn lease_changed(&mut self) {
@@ -1441,6 +1449,18 @@ impl Runtime {
             cleanup = Some(self.release_view());
         }
         self.record_drag_input(connection, request, result.is_ok());
+        if result.is_ok()
+            && matches!(
+                request.command,
+                InputCommand::Button {
+                    button: anyremote_session::Button::Left,
+                    down: false,
+                    ..
+                }
+            )
+        {
+            self.publish_released_translation(connection);
+        }
         let user_activity = match &request.command {
             InputCommand::Keyboard { events, .. } => events
                 .iter()
@@ -1566,6 +1586,7 @@ impl Runtime {
                         window: window.clone(),
                     }),
                     Some(old) if old != window => Some(ServerEvent::WindowChanged {
+                        root_translation: None,
                         window: window.clone(),
                     }),
                     Some(_) => None,
@@ -1795,6 +1816,7 @@ impl Runtime {
                     ActivationOutcome::NotForeground
                 };
                 self.broadcast(ServerEvent::WindowChanged {
+                    root_translation: None,
                     window: window.clone(),
                 });
                 self.control_event(

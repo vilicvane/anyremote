@@ -126,8 +126,8 @@ impl Runtime {
             window,
             point,
         };
+        self.publish_released_translation(connection);
         let work = self.hit_target(query)?;
-        self.hit_tests.drag.clear_released();
         self.hit_tests
             .sender
             .as_ref()

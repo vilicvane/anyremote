@@ -157,7 +157,7 @@ impl Model {
                     .collect();
                 self.known.insert(connection, next);
             }
-            ServerEvent::WindowOpened { window } | ServerEvent::WindowChanged { window } => {
+            ServerEvent::WindowOpened { window } | ServerEvent::WindowChanged { window, .. } => {
                 let known = self.known.entry(connection).or_default();
                 if window.role == WindowRole::Independent
                     && (known.contains_key(&window.window_id) || known.len() < MAX_ROOTS)

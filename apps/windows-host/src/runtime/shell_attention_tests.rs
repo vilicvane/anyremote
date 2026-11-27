@@ -388,7 +388,10 @@ fn redraw_is_discarded_on_epoch_identity_or_directory_retirement() {
     owned.parent_window_id = Some(2);
     for event in [
         ServerEvent::WindowClosed { window_id: 1 },
-        ServerEvent::WindowChanged { window: owned },
+        ServerEvent::WindowChanged {
+            root_translation: None,
+            window: owned,
+        },
         ServerEvent::Windows {
             request_id: RequestId::new(1).unwrap(),
             windows: Vec::new(),

@@ -276,7 +276,7 @@ fn asset_replies(runtime: &Runtime, events: Vec<ServerEvent>, roots: &[u64]) -> 
     events
         .into_iter()
         .filter_map(|event| match event {
-            ServerEvent::WindowChanged { window } => {
+            ServerEvent::WindowChanged { window, .. } => {
                 assert!(
                     roots.contains(&window.window_id),
                     "unrelated change: {window:?}"
@@ -414,7 +414,7 @@ fn applied_source_frame_style() {
             if let Some(changed) = drain(&mut events)
                 .into_iter()
                 .find_map(|event| match event {
-                    ServerEvent::WindowChanged { window }
+                    ServerEvent::WindowChanged { window, .. }
                         if window.window_id == id
                             && window.frame.is_some_and(|f| f.can_maximize == expected) =>
                     {
@@ -558,7 +558,7 @@ fn correlation() {
     complete(&mut runtime, 0);
     let replies = drain(&mut events);
     assert!(replies.iter().any(|event| matches!(event,
-        ServerEvent::WindowChanged { window }
+        ServerEvent::WindowChanged { window, .. }
             if window.window_id == first_id
                 && window.title == "Catalog title changed while assets pending")));
     let replies = asset_replies(&runtime, replies, &[first_id, second_id]);

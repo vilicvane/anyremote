@@ -343,8 +343,14 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
     let mut source = window(true, 2);
     source.geometry = geometry.clone();
     crate::test_support::surfaces(&mut resized)[0].geometry = source.geometry.clone();
-    core.server(ServerEvent::WindowChanged { window: source }, now)
-        .unwrap();
+    core.server(
+        ServerEvent::WindowChanged {
+            root_translation: None,
+            window: source,
+        },
+        now,
+    )
+    .unwrap();
     core.resume_input(Some(&resized), now).unwrap();
     core.server(
         ServerEvent::Mapping {

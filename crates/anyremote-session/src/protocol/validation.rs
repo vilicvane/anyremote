@@ -674,7 +674,25 @@ impl ServerEvent {
                     );
                 }
             }
-            Self::WindowOpened { window } | Self::WindowChanged { window } => window.validate()?,
+            Self::WindowOpened { window } => window.validate()?,
+            Self::WindowChanged {
+                window,
+                root_translation,
+            } => {
+                window.validate()?;
+                if let Some(tag) = root_translation {
+                    anyhow::ensure!(
+                        tag.attachment != 0
+                            && window.role == super::WindowRole::Independent
+                            && window.visible
+                            && window.foreground
+                            && window.enabled
+                            && window.mode != Some(super::WindowMode::Maximized)
+                            && !window.minimized,
+                        "invalid root translation observation"
+                    );
+                }
+            }
             Self::WindowClosed { window_id } | Self::WindowAttention { window_id } => {
                 anyhow::ensure!(*window_id != 0, "window identity must be nonzero")
             }

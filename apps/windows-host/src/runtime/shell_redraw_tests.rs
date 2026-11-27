@@ -82,6 +82,7 @@ fn recovery_never_replays_flash_or_grants_an_old_icon_to_a_new_app() {
     m.delivered(
         7,
         &ServerEvent::WindowChanged {
+            root_translation: None,
             window: replacement,
         },
     );
@@ -252,7 +253,7 @@ impl Fixture {
         actor::drain(&mut self.received[index])
             .into_iter()
             .filter_map(|event| match event {
-                ServerEvent::WindowChanged { window } => {
+                ServerEvent::WindowChanged { window, .. } => {
                     let target = self
                         .targets
                         .iter()
@@ -315,7 +316,7 @@ fn actor_one_failed_read_recovers_for_original_subscribers_without_shell_replay(
             !late_events.is_empty(),
             "the real state change must reach the late directory subscriber"
         );
-        assert!(late_events.iter().all(|event| matches!(event, ServerEvent::WindowChanged { window } if window.window_id == f.targets[0].id().value() && !window.enabled)));
+        assert!(late_events.iter().all(|event| matches!(event, ServerEvent::WindowChanged { window, .. } if window.window_id == f.targets[0].id().value() && !window.enabled)));
         f.no_reads();
         f.assert_icons([0, 0]);
         assert!(actor::drain(&mut received).is_empty());

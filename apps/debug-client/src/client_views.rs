@@ -152,7 +152,9 @@ impl Client {
 
     pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
         let window = match event {
-            ServerEvent::WindowChanged { window } | ServerEvent::WindowOpened { window } => window,
+            ServerEvent::WindowChanged { window, .. } | ServerEvent::WindowOpened { window } => {
+                window
+            }
             _ => return,
         };
         let previous = self

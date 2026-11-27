@@ -119,6 +119,43 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
 }
 
 #[test]
+fn directory_and_picture_share_one_native_trajectory_but_only_the_picture_spends_its_receipt() {
+    samples(|original, _| {
+        let now = Instant::now();
+        let p = press(&original);
+        let sent = submitted(&p, &original, [44, 22]);
+        let end = translated(&original, 44, 22, 2);
+        let observe = |state: &mut State, point: &WindowSnapshot, consumer| {
+            let frame = crate::window_stream::geometry(point, [0, 0]);
+            state.released_tags(point, &frame, now, &keys(), false, consumer)
+        };
+        let mut state = pending(&p, &sent, original.clone(), now);
+        assert_eq!(
+            observe(&mut state, &original, PlacementConsumer::Directory),
+            None
+        );
+        let expected = Some((Some(p.query.request), None));
+        assert_eq!(
+            observe(&mut state, &end, PlacementConsumer::Directory),
+            expected
+        );
+        assert_eq!(
+            observe(&mut state, &end, PlacementConsumer::Picture),
+            expected
+        );
+        assert_eq!(observe(&mut state, &end, PlacementConsumer::Picture), None);
+
+        let mut state = pending(&p, &sent, original.clone(), now);
+        let overshoot = translated(&original, 60, 22, 1);
+        assert_eq!(
+            observe(&mut state, &overshoot, PlacementConsumer::Directory),
+            None
+        );
+        assert_eq!(observe(&mut state, &end, PlacementConsumer::Picture), None);
+    });
+}
+
+#[test]
 fn fast_up_before_first_translation_waits_for_the_applied_endpoint_frame() {
     samples(|original, _| {
         let now = Instant::now();
@@ -504,6 +541,6 @@ fn terminal_receipt_obeys_existing_failed_up_new_press_and_hit_invalidation() {
         assert!(state.released.is_none(), "next press");
         let mut state = pending(&p, &sent, original, now);
         state.clear_released();
-        assert!(state.released.is_none(), "new admitted hit observation");
+        assert!(state.released.is_none(), "retired input scope");
     });
 }
