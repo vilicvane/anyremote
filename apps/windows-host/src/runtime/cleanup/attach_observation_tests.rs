@@ -68,6 +68,33 @@ fn pump() {
     }
 }
 
+fn authorize_own(host: &mut Runtime, marker: &TrackedWindow, target: &TrackedWindow) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    native_test_desktop::location_marker(&host.tracker, marker);
+    loop {
+        let revision = host.tracker.revision();
+        match host.catalog.authorize(target.clone(), false) {
+            Ok(()) => {
+                assert_eq!(
+                    host.catalog.members[&target.id().value()].target.id(),
+                    target.id()
+                );
+                return;
+            }
+            Err(error) if matches!(error.downcast_ref(), Some(Error::StateChanged)) => {}
+            Err(error) => panic!("own fixture grant failed: {error:#}"),
+        }
+        // Creation can still deliver another native hint during authorize's
+        // first, read-only snapshot. Keep the retained strong target and wait
+        // on its tracker; never replay the Attach under test or change its clock.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "own fixture grant did not stabilize");
+        host.tracker
+            .wait_for_change(revision, Some(remaining))
+            .unwrap();
+    }
+}
+
 struct Fixture {
     host: Runtime,
     events: mpsc::Receiver<Outbound>,
@@ -104,7 +131,7 @@ impl Fixture {
             .map(|window| host.tracker.track(window.as_ref().unwrap().0).unwrap());
         let marker = host.tracker.track(marker_window.0).unwrap();
         for target in &targets {
-            host.catalog.authorize(target.clone(), false).unwrap();
+            authorize_own(&mut host, &marker, target);
         }
         native_test_desktop::location_marker(&host.tracker, &marker);
         let passive_worker = host.worker.clone();
@@ -415,7 +442,7 @@ fn pending_attach_never_adopts_a_replacement_or_outlives_its_scope() {
                             .track(replacement.as_ref().unwrap().0)
                             .unwrap();
                         assert_ne!(next.id(), fixture.targets[1].id());
-                        fixture.host.catalog.authorize(next, false).unwrap();
+                        authorize_own(&mut fixture.host, &fixture.marker, &next);
                         // Ordinary wakes deliberately do not resample every
                         // retained HWND. Confirm closure through real discovery
                         // before the cached membership check rejects admission.
@@ -578,11 +605,7 @@ fn distinct_roots_finish_in_original_fifo_order_with_one_resource_each() {
             let extra_window = OwnWindow::new();
             let mut fixture = Fixture::new();
             let extra = fixture.host.tracker.track(extra_window.0).unwrap();
-            fixture
-                .host
-                .catalog
-                .authorize(extra.clone(), false)
-                .unwrap();
+            authorize_own(&mut fixture.host, &fixture.marker, &extra);
             let extra_worker = Rc::new(RefCell::new(MediaProcess::idle_test_worker()));
             fixture
                 .host
@@ -727,11 +750,7 @@ fn a_new_fifo_view_cannot_keep_an_older_pending_intent_alive() {
             let extra_window = OwnWindow::new();
             let mut fixture = Fixture::new();
             let extra = fixture.host.tracker.track(extra_window.0).unwrap();
-            fixture
-                .host
-                .catalog
-                .authorize(extra.clone(), false)
-                .unwrap();
+            authorize_own(&mut fixture.host, &fixture.marker, &extra);
             fixture.native_wake();
             fixture.seal();
             fixture.drain();
