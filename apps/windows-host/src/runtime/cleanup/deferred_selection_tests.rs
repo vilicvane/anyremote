@@ -2,6 +2,8 @@
 //! adapter's cleanup observation is substituted; no TSF, capture or input is sent.
 use super::*;
 
+#[path = "family_refresh_tests.rs"]
+mod family_refresh;
 #[path = "selection_lifetime_tests.rs"]
 mod lifetime;
 #[path = "selection_observation_tests.rs"]

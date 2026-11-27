@@ -1668,18 +1668,19 @@ impl Runtime {
             // a window-family grant. Desktop mappings are checked separately.
             return Ok(());
         };
-        if !self
+        let Some(root) = self
             .catalog
             .members
             .get(&window_id)
-            .is_some_and(|member| member.app_id == app_id && member.role == WindowRole::Independent)
-        {
+            .filter(|member| member.app_id == app_id && member.role == WindowRole::Independent)
+        else {
             self.retire_unsolicited(RetirementReason::Failure(Failure {
                 code: ErrorCode::InvalidRequest,
                 message: "attachment root changed application or window role".into(),
             }));
             return Ok(());
-        }
+        };
+        let previous = root.snapshot.clone();
         let members = self.catalog.family(window_id)?;
         let foreground = members.iter().any(|m| m.snapshot.foreground);
         if active.view.window()?.family_foreground && !foreground {
@@ -1696,7 +1697,9 @@ impl Runtime {
             before != active.input_snapshot() && !active.view.keyboard_state().synchronized;
         active.view.window_mut()?.stream.observe(&members)?;
         let window = active.view.window_mut()?;
-        window.previous = window.target.snapshot()?;
+        // This family was already validated and committed by observe. A second
+        // native read here can turn a later WinEvent into unrelated input cleanup.
+        window.previous = previous;
         window.family_foreground = foreground;
         if scope_cleaned {
             self.release_view();

@@ -443,16 +443,16 @@ impl Runtime {
         let mut closed = Vec::new();
         for (id, view) in &mut self.parallel.parked {
             let window_id = view.target.id().value();
-            if !self.catalog.members.get(&window_id).is_some_and(|member| {
+            let Some(root) = self.catalog.members.get(&window_id).filter(|member| {
                 member.role == WindowRole::Independent
                     && member.app_id == view.identity.target.app_id().unwrap_or(0)
-            }) {
+            }) else {
                 closed.push(*id);
                 continue;
-            }
+            };
             let members = self.catalog.family(window_id)?;
             view.stream.observe(&members)?;
-            view.previous = view.target.snapshot()?;
+            view.previous = root.snapshot.clone();
             view.family_foreground = members.iter().any(|member| member.snapshot.foreground);
         }
         for attachment in closed {
