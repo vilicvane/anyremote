@@ -1,6 +1,6 @@
 # 映射窗口的应用内外拖拽
 
-设计草案。用户已确定的原则是跨应用透传拖拽信息，具体交互由参与拖拽的应用和操作系统决定。下文的实现与验收分期尚待验证。
+设计与验证记录。应用决定这次拖动是选文字、换位置，还是交付数据。下表列出各场景应保留的行为。已在原样资源管理器上验证同窗移动文件，以及向指定视图显式复制或取消；任意现有应用之间的映射拖放仍待解决，特别是接收窗口在松手后变化的情况。
 
 ## 一次拖拽中的位移与内容
 
@@ -55,7 +55,7 @@
 | 松手 | 一次真实的 UP、最终位置及键状态。队列满时仍应能接纳收尾；保不住必要轨迹时显式中止 | 原生投递 UP、捕获结束、数据目标最终完成分别记账。无数据对象的普通拖动在输入收尾后即可结束。目标拒收也能正常松手。画面呈现可稍后完成 |
 | 撤权、断线或应用退出 | 终结旧手势，本机释放属于它的捕获 | 丢弃尚未投递的输入；核实已按下的按钮和原生操作能否清理。无法确认是否已 Drop 或能否安全取消时报告未知或清理中。重连不会重放 DOWN、UP 或 Drop，也不会用 Esc 代替用户的动作 |
 
-这里描述交接语义，字段及能力协商仍属待设计项。现有 v4 的关联命中 ID 只覆盖选择观察根窗的按下，不能代表任意一次按下。跨映射目的地须在双方都支持时启用，否则旧 Host 可能把 B 中的坐标解释成 A 中的坐标。普通同窗输入继续使用现有路径。可以沿用 `Welcome` 提示能力、客户端明确使用该能力的模式；只有选择使用后才向该客户端发送新增事件。Rust 调用方的源码兼容性也需单验，给公开结构新增字段即使有序列化默认值，仍可能影响现有结构体字面量。[现有 v4 输入与能力协商](../crates/anyremote-session/src/protocol.rs)
+v4 已有上述手势身份和落点字段。正式 Windows Host 在 `Welcome` 中将这项能力置为关闭，普通同窗输入继续走原有路径。旧的关联命中 ID 只覆盖选择观察根窗的按下。跨映射目的地须在双方协商后启用，否则旧 Host 可能把 B 中的坐标解释成 A 中的坐标。[v4 输入与能力协商](../crates/anyremote-session/src/protocol.rs) · [Host 的能力通告](../apps/windows-host/src/runtime.rs)
 
 ## 跨 Windows 会话的数据拖放
 
@@ -105,6 +105,16 @@
 这组 WinForms OLE 使用源 UI 线程上的辅助窗口捕获鼠标。它与 A 的子窗、直接 owner、根 owner 检查均不匹配。七次 OLE 操作中，注册在源 GUI 线程的观察器每次都收到 A 释放捕获、辅助窗取得并释放捕获，以及在 OLE 返回后发送的队尾标记；七次均没有收到 `EVENT_OBJECT_DRAGSTART`。Terminal 的实测路径则由另一个系统进程接手，并有源应用的原生拖放事件。同一条凑巧对 Terminal 成立的判据在普通 OLE 中会漏掉真实操作。
 
 拒收窗口的进入回执证明这里有真实数据对象。`DragEnter` 的参数里没有源 HWND，单凭这次回调也无法辨别同线程的哪扇窗发起；同线程可拥有其他未经授权的窗口。实现须分别证明原始按下、实际捕获交接和当前已授权落点。客户端的映射标识不能给远端辅助窗口增加权限。跨机桥的交回、异步 MOVE 和断线终态需另验。[DoDragDrop](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) · [DragEnter](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-idroptarget-dragenter)
+
+2026-11-28 在同一测试机扩展到 13 项原生对照。新增三项都检查真实数据结果及最终的按键和捕获。
+
+| 松手附近的顺序 | 三个独立进程中的结果 |
+| --- | --- |
+| B 已接受悬停。拒收窗遮住 B，在自己的 DragEnter 回调里提交唯一的 UP，确认左键已释放，再露出同一像素下的 B | B 再次进入，随后收到一次正确测试文本。源返回 Copy。整个过程光标停在原像素。只要应用仍在原生拖放循环里，即使在已确认的拒收目标上松手，稍后的目标变化仍会影响投放 |
+| 同一个源为这一笔拖拽单独创建取消标识。B 已接受悬停，驱动程序设置该标识并松手 | 源在自己的 QueryContinueDrag 中取消；B 收到一次 Leave、零次 Drop，源返回 None |
+| 紧接着发起新的拖拽。B 已接受悬停，驱动程序再设置上一笔的取消标识并松手 | 新手势完整交付一次测试文本，源返回 Copy。应用可以在实际提交前识别并取消自己的操作，旧标识也有明确的失效边界 |
+
+因此，支持操作级取消的源可以在数据提交前兑现取消；已发生的悬停取数仍须单独处理。普通现存应用没有对 Host 提供这种取消标识时，拒收窗不能替代它。用系统输入模拟 Esc 也需要知道哪个操作会消费按键。[回归实现](../scripts/fixtures/NativeDragRouting.cs) · [源与目标回调顺序](../artifacts/explorer-gesture-20261128/validation.json)
 
 在独立 Windows 实验机的交互会话中，可从仓库根目录构建并运行该夹具。将示例里的机器名换为实际实验机名。输出使用一个新的目录，每个角色的日志及进程退出码用于复核；测试会在这台实验机移动指针、按下并释放左键。
 
@@ -168,6 +178,40 @@ cl /nologo /std:c++17 /EHsc /MT /W4 /WX /DUNICODE /D_UNICODE scripts/fixtures/Ex
 if ($LASTEXITCODE) { throw 'Fixture build failed' }
 ./scripts/Test-ExplorerNativeDrag.ps1 -ExpectedComputer 'ANYREMOTE-VIEW2' -Fixture "$output.exe"
 ```
+
+### 同一窗口内移动文件及中途取消
+
+在 UI2 → VIEW2 的两端发行包上，资源管理器中同一窗口内的文件应向上移动 28 个物理像素，落到一个子文件夹。Host 拒绝中途的一步，远端还停在起点上方 7 像素，左键保持按下。另一次带发送日志的同版复现确认，客户端随后在本地松手时，原输入租约已失效，那次 UP 没有发到 Host。在这时向远端旧像素补 UP，可能让应用把文件放错位置。[双机复现](windows-client-integration.md#同窗拖放的双机回归) · [发送与回执](../artifacts/mapped-pointer-20261127/paired-ole-input-8bdf82f.txt)
+
+在 ID4 的两个新建测试目录运行同一原生夹具。每次使用不同文件内容。表中 Esc 均为显式提交到系统输入队列的一对按下、抬起事件。
+
+| 操作 | 实际鼠标和内容结果 |
+| --- | --- |
+| 同一窗口从文件拖到上方文件夹再松手 | 位移为 `(0, -28)`。一份文件进入子目录，散列相同，源位置消失，按键和捕获释放 |
+| 同一路径到达文件夹，左键还按着时按 Esc | 捕获在左键抬起前已经结束。源文件保留，子目录为空 |
+| 另一现有视图已收到原生 DragEnter，此时按 Esc | 目标收到一次 Leave、零次 Drop。左键随后释放，源文件保留，目标目录为空。保持 Ctrl 正常松手的对照完成一次实际 Copy |
+| 在光标下放一个明确拒收的目标，分别什么也不做、向原顶层发送 WM_CANCELMODE、向按下时的控件发送 WM_CANCELMODE | 三次目标都收到了 DragEnter 并返回 E_ABORT。两次取消消息都有同步回复。500 毫秒后指针仍在同一像素，原捕获和左键仍在。最后在稳定的拒收位置抬起左键，三次均释放、零 Drop、文件保留 |
+
+可用前述构建命令和同一测试入口分别运行 `-Mode MoveWithinWindow`、`EscapeWithinWindow`、`Escape`、`Copy`、`Refuse`、`CancelRoot` 和 `CancelControl`。脚本独立核对源文件、目标目录和内容散列。[同窗移动](../artifacts/explorer-gesture-20261128/23-MoveWithinWindow.json) · [同窗 Esc](../artifacts/explorer-gesture-20261128/23-EscapeWithinWindow.json) · [跨窗 Esc](../artifacts/explorer-gesture-20261128/23-Escape.json) · [控件取消](../artifacts/explorer-gesture-20261128/23-CancelControl.json)
+
+这组结果给同窗 OLE 的实现留下两个条件。首先，要把原按下绑定到实际发起拖放的源，并核实最后一段轨迹仍通往用户选择的落点。原生观测看到了最初控件交出捕获、同一线程的 OLE 辅助窗取得捕获；这个辅助窗的身份本身没有记录哪一次按下创建了当前数据对象。其次，要分别记录源已取消、原按钮已释放、目标是否已接收内容。用户按 Esc 时可以沿有效手势传递 Esc；断线时，要有只能结束原操作的取消途径。仅凭消息已处理、目标拒收或光标还在原窗，均不足以报告清理完成。[原生捕获事件](../artifacts/explorer-gesture-20261128/native-source-positive.json) · [OLE 拖放循环](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop)
+
+另一次直接从原 `IShellView` 在按下后、拖动开始前两次获取选区数据对象。两次得到同一个 COM 身份；同一 STA 随后从实际 DragEnter 获得的对象却有另一个身份，最终文件仍正确复制。在另一组原地释放对照中，拒收窗保持原位时，底下的视图零 Enter、零 Drop；在回调返回前让出同一像素，两次底下的视图都在左键已抬起后收到 Enter 和 Drop。两次目标目录均为空。这些结果区分了选中的内容、操作使用的对象、目标回调以及最终落盘。[选区与真实拖放对象](../artifacts/explorer-gesture-20261128/13-selection-identity.json) · [稳定拒收窗](../artifacts/explorer-gesture-20261128/12-stable.json) · [同像素接收方变化](../artifacts/explorer-gesture-20261128/12-uncover-repeat.json)
+
+**原样资源管理器能提供一条源视图信号。** 在三扇已打开的视图上调用 `IFolderView2::IsMoveInSameFolder`。其中两扇在同一进程内显示同一个目录，使用不同的顶层窗口和 GUI 线程。按下前和按下后尚未拖动时，三扇都返回 `S_FALSE`。拖动刚开始、指针仍在源窗时，只有实际发起的那扇返回 `S_OK`，跨到目标进入回调时亦然。正常完成后三扇均回到 `S_FALSE`。接入时须区分这两个 HRESULT；两者都满足 `SUCCEEDED`。这个接口也用于剪切粘贴，观察到来源仍需结合本次按下、捕获和实际落点。其他应用需提供各自可验证的来源。[同目录双视图对照](../artifacts/explorer-gesture-20261128/17-same-folder-twin.json) · [Windows Shell 接口语义](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifolderview2-ismoveinsamefolder)
+
+同一视图内拖进子文件夹时，这个信号还会变化。两次到达文件夹后，左键仍按着且 OLE 辅助窗仍持有捕获，此时源视图返回 `S_FALSE`。同一辅助 HWND 在两笔拖动之间存活并被复用。同步向它发送 Esc 按下和抬起均取得回复，捕获仍在；将同一键序列投到它的消息队列，两次都在真正释放左键前结束了捕获，原文件保留。此对照只能证明消息在这些时序下影响了当前拖放；按 HWND 投递没有逐笔的操作身份。后端不能用它自动取消排队时已换成另一笔的操作。[连续两次操作](../artifacts/explorer-gesture-20261128/19-reused-capture.json) · [目标收到 Leave 的对照](../artifacts/explorer-gesture-20261128/18-Escape.json)
+
+用独立线程驱动同一条 28 像素的真实轨迹，观察线程异步读取视图，鼠标无需等查询返回。起点向上约 5 至 17 像素的样本里出现 `S_OK`，随后直到松手都是 `S_FALSE`；同一辅助窗仍捕获鼠标，文件最终确实进了子文件夹。因此不能在每步 MOVE 或 UP 时都要求源视图回答“是”，也不能把一次回答“是”当成之后每一笔都有效。测试入口的 `-Mode SourceView` 另核对两扇视图在按下前、真实 DragEnter 里和松手后的返回值。[不中断轨迹的原生对照](../artifacts/explorer-gesture-20261128/21-moving-observer.json) · [源视图回归](../artifacts/explorer-gesture-20261128/23-SourceView.json)
+
+### 现有资源管理器之间的定向复制
+
+如果用户已明确选择起点视图与接收视图，可以让两扇现有窗口直接参与数据传递。夹具在源视图选择自己的测试文件，通过 `IShellView::GetItemObject(SVGIO_SELECTION)` 取得选区对象，把对象直接交给目标视图的 `IDropTarget`。目标坐标上还盖着另一扇已注册接收拖放的测试窗。全程鼠标停在原处，没有系统级按下、松手或 DoDragDrop。
+
+- `-Mode DirectCopy` 向绑定视图交付一次 Drop，源文件保留，目标文件散列相同，遮挡窗零 Enter、零 Drop。[复制回执](../artifacts/explorer-gesture-20261128/23-DirectCopy.json)
+- `-Mode DirectLeave` 在 DragOver 后对同一视图执行 DragLeave，源文件保留、目标目录为空，遮挡窗也未接收对象。[离开回执](../artifacts/explorer-gesture-20261128/23-DirectLeave.json)
+
+这提供了既有应用的一条接入路线：使用能核实归属的原生源和接收接口，显式传递已经选择的内容。这次验证的格式和效果是同机 Shell 普通文件 Copy。已经由应用启动的鼠标拖放仍有自己的源对象、目标变化和提交时机，不能在中途把选区再复制一遍。
 
 ### 现有窗口的隔离边界
 

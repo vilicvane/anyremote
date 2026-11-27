@@ -101,6 +101,7 @@ internal static class NativeDragRouting
     private sealed class Surface : Form {
         private readonly string which;
         private bool pressed, dragging, over;
+        private EventWaitHandle operationCancel;
         private Point start;
         protected override bool ShowWithoutActivation { get { return which == "blank"; } }
         internal Surface(string which) {
@@ -112,7 +113,22 @@ internal static class NativeDragRouting
             BackColor = which == "A" ? Color.DarkGreen : which == "B" ? Color.DarkBlue : Color.Gray;
             if (which == "blank") {
                 AllowDrop = true;
-                DragEnter += delegate(object s, DragEventArgs e) { e.Effect = DragDropEffects.None; Log("refuse-enter"); };
+                DragEnter += delegate(object s, DragEventArgs e) {
+                    e.Effect = DragDropEffects.None;
+                    Log("refuse-enter");
+                    if (Trial() != "overlap-release-reveal") return;
+                    Point at = Cursor.Position;
+                    Check(at == PointIn("B", 0) && GetForegroundWindow() == NativeDragRouting.Handle("A"),
+                          "unexpected source or release point");
+                    using (var self = Process.GetCurrentProcess()) {
+                        Button(false, at, Handle, self);
+                        Wait(delegate { return !Held(); }, "button released inside refusal callback");
+                        PlaceRefusal(Handle, self, Area("blank"));
+                    }
+                    Check(Cursor.Position == at && WindowFromPoint(at) == NativeDragRouting.Handle("B"),
+                          "accepting fixture not exposed at the release pixel");
+                    Log("released-then-exposed");
+                };
                 DragOver += delegate(object s, DragEventArgs e) { e.Effect = DragDropEffects.None; };
                 DragLeave += delegate { Log("refuse-leave"); };
                 DragDrop += delegate(object s, DragEventArgs e) { e.Effect = DragDropEffects.None; Log("refuse-drop-callback"); };
@@ -146,7 +162,8 @@ internal static class NativeDragRouting
             bool feedback = false;
             GiveFeedback += delegate { if (!feedback) { feedback = true; Log("feedback"); } };
             QueryContinueDrag += delegate(object s, QueryContinueDragEventArgs e) {
-                if (File.Exists(PathFor("abort"))) e.Action = DragAction.Cancel;
+                if (File.Exists(PathFor("abort")) || (operationCancel != null && operationCancel.WaitOne(0)))
+                    e.Action = DragAction.Cancel;
             };
             Shown += delegate { SaveHandle(which, Handle); };
         }
@@ -185,8 +202,20 @@ internal static class NativeDragRouting
                         Check(GetCapture() == Handle && ReleaseCapture(), "source initial capture changed");
                         var offer = new DataObject(); offer.SetData(DataFormats.UnicodeText, false, Token);
                         Log("ole-start");
-                        try { var result = DoDragDrop(offer, DragDropEffects.Copy); Log("ole-return-" + result); }
-                        finally { dragging = false; SourceEvents.Fence(Handle); }
+                        try {
+                            string trial = Trial();
+                            if (trial == "source-cancel" || trial == "stale-source-cancel") {
+                                string name = @"Local\AnyRemoteDragFixture-" + Guid.NewGuid().ToString("N");
+                                operationCancel = new EventWaitHandle(false, EventResetMode.ManualReset, name);
+                                File.WriteAllText(PathFor(trial + ".operation.tmp"), name);
+                                File.Move(PathFor(trial + ".operation.tmp"), PathFor(trial + ".operation"));
+                            }
+                            var result = DoDragDrop(offer, DragDropEffects.Copy);
+                            Log("ole-return-" + result);
+                        } finally {
+                            if (operationCancel != null) { operationCancel.Dispose(); operationCancel = null; }
+                            dragging = false; SourceEvents.Fence(Handle);
+                        }
                     }
                 }
                 if (m.Msg == WindowLeftUp && pressed) {
@@ -281,6 +310,7 @@ internal static class NativeDragRouting
         ownsOutput = true;
         File.WriteAllText(PathFor("trial.txt"), "starting");
         Process a = null, b = null, neutral = null; bool sentDown = false;
+        EventWaitHandle firstOperation = null;
         try {
             foreach (int key in new[]{1,2,4,5,6,16,17,18}) Check(GetAsyncKeyState(key) >= 0, "input already held");
             b = Child("B", machine); IntPtr hb = Handle("B");
@@ -290,7 +320,8 @@ internal static class NativeDragRouting
             Check(a.Id != b.Id && a.Id != neutral.Id && b.Id != neutral.Id, "independent processes required");
             var pa = PointIn("A", 0); var pb = PointIn("B", 0); var pn = PointIn("blank", 0);
             foreach (string trial in new[]{"capture","leave","return","overlap-leave","overlap-return","hover-read-reject",
-                "late-start-read","late-start-refuse","uncaptured-cross","uncaptured-sibling"}) {
+                "late-start-read","late-start-refuse","uncaptured-cross","uncaptured-sibling","overlap-release-reveal",
+                "source-cancel","stale-source-cancel"}) {
                 File.WriteAllText(PathFor("trial.txt"), trial);
                 // Use distinct DOWN pixels for the two queue-routing controls.
                 if (trial == "uncaptured-cross") pa = PointIn("A", 30);
@@ -356,6 +387,24 @@ internal static class NativeDragRouting
                         continue;
                     }
                     Wait(delegate { return Once("B", trial, "enter"); }, "B accepts native drag");
+                    if (trial == "source-cancel" || trial == "stale-source-cancel") {
+                        bool current = trial == "source-cancel";
+                        if (current)
+                            firstOperation = EventWaitHandle.OpenExisting(Read(trial + ".operation"));
+                        else
+                            Check(Read("source-cancel.operation") != Read(trial + ".operation"), "reused native operation");
+                        firstOperation.Set();
+                        Button(false,pb,hb,b); sentDown = false;
+                        string expected = current ? "ole-return-None" : "ole-return-Copy";
+                        Wait(delegate {return Once("A",trial,expected) && Once("A",trial,"event-fence") &&
+                                              Released(ha,hb,hn);}, "operation-bound cancellation result");
+                        Check(Count("B",trial,"drop-text") == (current ? 0 : 1) &&
+                              Count("B",trial,"leave") == (current ? 1 : 0) && Count("B",trial,"drop-invalid") == 0,
+                              "cancellation applied to the wrong drag");
+                        firstOperation.Reset();
+                        Log("passed-no-held-no-capture");
+                        continue;
+                    }
                     IntPtr receiver = Capture(ha); uint receiverPid, sourcePid;
                     uint tid = GetWindowThreadProcessId(receiver, out receiverPid);
                     uint sourceTid = GetWindowThreadProcessId(ha, out sourcePid);
@@ -369,6 +418,18 @@ internal static class NativeDragRouting
                     if (overlap) {
                         Guard(pb,hb,b);
                         PlaceRefusal(hn,neutral,new Rectangle(pb.X-12,pb.Y-12,24,24));
+                        if (trial == "overlap-release-reveal") {
+                            Wait(delegate {return Once("blank",trial,"released-then-exposed");}, "release before reveal");
+                            sentDown = false;
+                            Wait(delegate {return Once("A",trial,"event-fence") && Released(ha,hb,hn);},
+                                 "source finished after reveal");
+                            Check(Once("A",trial,"ole-return-Copy") && Once("B",trial,"drop-text") &&
+                                  Count("B",trial,"enter") == 2 && Once("B",trial,"leave") &&
+                                  Count("blank",trial,"refuse-drop-callback") == 0,
+                                  "unexpected data outcome after release and reveal");
+                            Log("passed-no-held-no-capture");
+                            continue;
+                        }
                         Guard(pb,hn,neutral);
                         // No mouse input between B's Enter and this observation. A native
                         // Drop may depend on a later MOVE, even after the hit window changed.
@@ -408,6 +469,7 @@ internal static class NativeDragRouting
             }
             return 0;
         } finally {
+            if (firstOperation != null) firstOperation.Dispose();
             try {
                 if (sentDown && Held() && neutral != null && !neutral.HasExited && File.Exists(PathFor("blank.ready"))) {
                     File.WriteAllText(PathFor("abort"),"1");
