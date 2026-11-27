@@ -328,6 +328,18 @@ impl ClientCore {
         }
         self.log(json!({"event":"error","id":id,"code":code,"message":message.to_string()}));
     }
+    fn reject_view(&mut self, id: u64, error: &anyremote_session::Failure) {
+        if id != 0 {
+            let message = match error.code {
+                anyremote_session::ErrorCode::CleanupPending => {
+                    "远端尚未完成上一次窗口操作，请稍后重试。"
+                }
+                _ => &error.message,
+            };
+            self.effects
+                .push(Effect::SelectionResult(id, Err(message.to_owned())));
+        }
+    }
     pub fn duplicate(&self, id: u64) -> bool {
         id != 0
             && (self.pending.values().any(|p| p.ids.contains(&id))
@@ -1843,10 +1855,7 @@ impl ClientCore {
             } => {
                 if self.switching.failed(request_id.get()) {
                     if let Some(selection) = self.switching.cancel() {
-                        self.effects.push(Effect::SelectionResult(
-                            selection.id,
-                            Err(error.message.clone()),
-                        ));
+                        self.reject_view(selection.id, error);
                         self.log(json!({"event":"reply","id":selection.id,"wire_id":wire,"message":event}));
                     }
                     if let Some(attachment) = self.attachment.clone() {

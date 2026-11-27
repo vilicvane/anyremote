@@ -222,7 +222,8 @@ impl ClientCore {
                 }
             }
             (_, ServerEvent::Error { error, .. }) => {
-                self.error(id, "view_request", &error.message);
+                self.reject_view(id, error);
+                self.log(json!({"event":"error","id":id,"code":"view_request","message":error.message,"remote_code":error.code}));
                 return Ok(());
             }
             _ => {
@@ -366,13 +367,31 @@ mod tests {
             now,
         )
         .unwrap();
+        let effects = core.take_effects();
+        assert!(effects.iter().any(
+            |effect| matches!(effect, Effect::SelectionResult(33, Err(message))
+            if message == "远端尚未完成上一次窗口操作，请稍后重试。")
+        ));
         assert!(
-            core.take_effects()
+            effects
                 .iter()
-                .any(|e| matches!(e, Effect::SelectionResult(33, Err(_))))
+                .any(|effect| matches!(effect, Effect::Log(value)
+            if value["message"] == "cleanup pending" && value["remote_code"] == "CleanupPending"))
         );
         assert_eq!(core.retained.len(), 2);
         assert_eq!(core.attachment.as_ref().unwrap().id, 10);
         assert!(!core.input_view_changing());
+
+        core.request_view(34, 1, ViewAction::Select(11), now)
+            .unwrap();
+        core.server(
+            ServerEvent::ViewSelected {
+                request_id: RequestId::new(core.wire).unwrap(),
+                attachment: 11,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(core.attachment.as_ref().unwrap().id, 11);
     }
 }

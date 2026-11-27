@@ -570,10 +570,16 @@ h1 {
   color: #b05252;
 }
 .launcher-host ~ .notice {
+  width: max-content;
+  max-width: min(36rem, calc(100vw - 32px));
   color: light-dark(#161616, #f4f4f4);
   background: light-dark(#ffffff, #393939);
   border-color: light-dark(#e0e0e0, #525252);
   overflow-wrap: anywhere;
+}
+.launcher-host ~ .notice > svg,
+.launcher-host ~ .notice > button {
+  flex: none;
 }
 .launcher-host ~ .notice.error {
   color: light-dark(#a2191f, #ffb3b8);
