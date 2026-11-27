@@ -22,11 +22,13 @@ struct Mark {
 }
 
 fn root(mapping: &ViewMapping, window: u64) -> Option<&Geometry> {
-    let (id, geometry, [surface]) = mapping.window()? else {
-        return None;
-    };
+    let (id, geometry, surfaces) = mapping.window()?;
+    let mut matches = surfaces
+        .iter()
+        .filter(|surface| surface.window_id == window);
+    let surface = matches.next()?;
     (id == window
-        && surface.window_id == window
+        && matches.next().is_none()
         && surface.enabled
         && surface.foreground
         && surface.geometry == *geometry)
@@ -616,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_requires_the_same_press_and_one_active_root_surface() {
+    fn resize_requires_the_same_press_and_an_unambiguous_active_root() {
         let mut d = drag();
         let h = frame(7, [-20, 0, 100, 100]);
         let mut unrelated = marked(&h, &d);
@@ -653,6 +655,39 @@ mod tests {
         let mut wrong_size = h;
         wrong_size.size[0] -= 1;
         assert!(matches!(d.frame(&wrong_size), Follow::End));
+    }
+
+    #[test]
+    fn an_owned_popup_in_front_does_not_erase_a_confirmed_root_move() {
+        let mut d = drag();
+        let mut h = frame(7, [10, 20, 110, 120]);
+        let (window, _, _) = h.mapping.window().unwrap();
+        let ViewMapping::Window {
+            geometry, surfaces, ..
+        } = &mut h.mapping
+        else {
+            unreachable!()
+        };
+        geometry.layout_revision = d.source.layout_revision;
+        surfaces[0].geometry = geometry.clone();
+        let mut popup = surfaces[0].clone();
+        popup.window_id = window + 1;
+        popup.foreground = false;
+        popup.geometry.window = [20, 30, 40, 50];
+        popup.geometry.client = popup.geometry.window;
+        surfaces.insert(0, popup);
+        let mut mark = marked(&h, &d);
+        if let ServerEvent::Mapping {
+            root_drag,
+            root_resize,
+            ..
+        } = &mut mark
+        {
+            *root_drag = root_resize.take();
+        }
+        d.observe(&mark);
+        assert!(matches!(d.frame(&h), Follow::Apply([45, 40, 209, 222])));
+        assert!(matches!(d.frame(&h), Follow::Wait));
     }
 
     #[test]

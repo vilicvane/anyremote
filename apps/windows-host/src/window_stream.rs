@@ -307,11 +307,14 @@ impl WindowStream {
 
     /// A continuing press is bound to a single independent root. Its motion
     /// is anchored at DOWN and revalidated by the input controller directly
-    /// against the live window. Popup or layout transitions end this route.
+    /// against the live window. In a composed scene both the presented point
+    /// and the native destination must belong to the original root.
     pub fn drag_scene(
         &self,
         mapping_id: u64,
         now: &WindowSnapshot,
+        point: ClientPoint,
+        on_root: impl FnOnce([i32; 2]) -> bool,
         native_change: impl FnOnce(&WindowSnapshot) -> bool,
     ) -> Result<()> {
         let visible = self.visible();
@@ -320,16 +323,39 @@ impl WindowStream {
             .iter()
             .find(|m| m.id == mapping_id)
             .context("held motion mapping is no longer retained")?;
-        let [old] = m.snapshots.as_slice() else {
-            anyhow::bail!("held motion mapping has multiple or missing surfaces");
-        };
+        let old = m
+            .snapshots
+            .iter()
+            .find(|s| s.id == self.root.id())
+            .context("held motion root is missing from the presented scene")?;
         ensure!(
-            visible.len() == 1
-                && visible[0].target.id() == self.root.id()
-                && old.id == self.root.id()
-                && now.id == old.id,
+            visible.iter().any(|s| s.target.id() == self.root.id()) && now.id == old.id,
             "held motion root or visible surfaces changed"
         );
+        if visible.len() != 1 || m.snapshots.len() != 1 {
+            let project = |s: &WindowSnapshot| -> Result<[i32; 2]> {
+                Ok([
+                    s.client
+                        .left
+                        .checked_add(point.x)
+                        .context("held x overflow")?,
+                    s.client
+                        .top
+                        .checked_add(point.y)
+                        .context("held y overflow")?,
+                ])
+            };
+            let [x, y] = project(old)?;
+            ensure!(
+                old.client.contains(x, y)
+                    && m.snapshots
+                        .iter()
+                        .find(|s| s.window.contains(x, y))
+                        .is_some_and(|s| s.id == old.id)
+                    && on_root(project(now)?),
+                "held motion crosses another surface"
+            );
+        }
         ensure!(
             old.foreground && old.enabled && old.visible && !old.minimized && !old.maximized,
             "held motion was presented for an ineligible root"

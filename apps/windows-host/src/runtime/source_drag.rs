@@ -49,6 +49,32 @@ fn native_loop(target: &TrackedWindow, snapshot: &WindowSnapshot) -> Option<GUIT
     .then_some(gui)
 }
 
+/// A composed frame can contain an owned popup alongside the root. Only
+/// continue the root's press at a point actually routed to it or its child.
+fn point_on_root(target: &TrackedWindow, current: &WindowSnapshot, screen: [i32; 2]) -> bool {
+    let hwnd = target.hwnd();
+    let [x, y] = screen;
+    let target_or_child = |candidate| {
+        // SAFETY: value-only relationship check on the input desktop.
+        candidate == hwnd || unsafe { IsChild(hwnd, candidate).as_bool() }
+    };
+    let Ok(_dpi) = native::PhysicalPixels::new() else {
+        return false;
+    };
+    if !current.client.contains(x, y) || !target_or_child(window_at_pixel(hwnd, POINT { x, y })) {
+        return false;
+    }
+    [current.thread_id, 0].into_iter().all(|thread| {
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: read only the capture on the target and foreground queues.
+        unsafe { GetGUIThreadInfo(thread, &mut gui) }.is_ok()
+            && (gui.hwndCapture.0.is_null() || target_or_child(gui.hwndCapture))
+    }) && target.validate().is_ok()
+}
+
 struct Press {
     query: Query,
     original: WindowSnapshot,
@@ -504,10 +530,9 @@ impl Runtime {
             || *window_id != q.window
             || !self.authority.allowed()
             || self.viewport.busy()
-            || surfaces.len() != 1
-            || surfaces[0].window_id != q.window
-            || !surfaces[0].foreground
-            || !surfaces[0].enabled
+            || !surfaces
+                .iter()
+                .any(|s| s.window_id == q.window && s.foreground && s.enabled)
         {
             return;
         }
@@ -607,18 +632,23 @@ impl Runtime {
                 "source no longer owns the resize"
             );
         }
-        // Only accept a bounded, actually published scene with this single root.
-        // Even a retained capture cannot turn the move into input on another surface.
         let root_captured = gui
             .as_ref()
             .is_some_and(|g| g.hwndCapture == view.target.hwnd());
-        view.stream
-            .drag_scene(*mapping_id, &current, |earlier| {
-                gui.is_some() && press.motion.admits(original, earlier, &current)
-                    || root_captured && resize::capture_keeps_mapping(original, earlier, &current)
-            })
-            .map_err(deferred::prewrite_error)?;
         let p = anchored_client_point(press.anchor, *point, q.point, current.client)?;
+        view.stream
+            .drag_scene(
+                *mapping_id,
+                &current,
+                p,
+                |screen| point_on_root(&view.target, &current, screen),
+                |earlier| {
+                    gui.is_some() && press.motion.admits(original, earlier, &current)
+                        || root_captured
+                            && resize::capture_keeps_mapping(original, earlier, &current)
+                },
+            )
+            .map_err(deferred::prewrite_error)?;
         // Keep the original intent through the controller's actual capture
         // decision. Only ordinary routing may clamp; a system handoff must not
         // turn an outside destination into an authorized edge drop.
