@@ -8,6 +8,8 @@ mod family_refresh;
 mod lifetime;
 #[path = "selection_observation_tests.rs"]
 mod observation;
+#[path = "observation_recovery_tests.rs"]
+mod recovery;
 
 fn isolated(name: &str) -> bool {
     // The real input controller requires the active Default desktop. Retain the

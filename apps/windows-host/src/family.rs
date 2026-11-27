@@ -189,6 +189,26 @@ impl Catalog {
             .is_some_and(|member| self.desktop_apps.values().any(|app| *app == member.app_id))
     }
 
+    /// A managed Job can lose a process before the next window directory is
+    /// published. Check the grant underlying an already admitted root.
+    pub(crate) fn retains_root_grant(
+        &self,
+        app_id: u64,
+        root: &WindowSnapshot,
+        desktop_active: bool,
+    ) -> bool {
+        let window = root.id.value();
+        if let Some(app) = self.applications.get(&app_id) {
+            return app.seeds.contains(&window)
+                || app
+                    .process
+                    .iter()
+                    .chain(app.managed.iter().flatten())
+                    .any(|process| process.pid() == root.pid && process.alive());
+        }
+        desktop_active && self.desktop_apps.get(&window) == Some(&app_id)
+    }
+
     pub fn reserve_managed(&mut self) -> Result<u64> {
         self.next_app = self
             .next_app

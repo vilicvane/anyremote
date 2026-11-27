@@ -62,7 +62,7 @@ fn insets(window: Rect, client: Rect) -> [i64; 4] {
     ]
 }
 
-fn same_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
+pub(super) fn same_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
     original.id == sample.id
         && original.owner == sample.owner
         && original.dpi == sample.dpi

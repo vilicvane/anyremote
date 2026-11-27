@@ -167,12 +167,14 @@ struct Activation {
 struct ObservationRecovery {
     started: Instant,
     next: Instant,
+    cleanup_started: bool,
 }
 impl ObservationRecovery {
     fn new(now: Instant) -> Self {
         Self {
             started: now,
             next: now,
+            cleanup_started: false,
         }
     }
 
@@ -1497,6 +1499,14 @@ impl Runtime {
         &mut self,
         discover: impl FnOnce(&WindowTracker) -> Result<anyremote_windows_control::DesktopSnapshot>,
     ) {
+        self.observe_with_gesture(discover, Self::can_preserve_root_gesture_during_observation);
+    }
+
+    fn observe_with_gesture(
+        &mut self,
+        discover: impl FnOnce(&WindowTracker) -> Result<anyremote_windows_control::DesktopSnapshot>,
+        preserve_gesture: impl FnOnce(&Self, Instant) -> bool,
+    ) {
         let desktop_revision = self.desktop_catalog_revision();
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
@@ -1504,6 +1514,7 @@ impl Runtime {
         {
             return;
         }
+        let mut published = false;
         let result = (|| -> Result<()> {
             let desktop = discover(&self.tracker)?;
             let revision = desktop.revision;
@@ -1547,6 +1558,9 @@ impl Runtime {
                     Some(_) => None,
                 })
                 .collect();
+            // Once the new authority graph is committed, a later failure must
+            // not preserve input using the superseded directory.
+            published = true;
             let changes = self.catalog.apply(observation);
             self.announced = directory;
             self.observed_desktop_revision = desktop_revision;
@@ -1616,18 +1630,30 @@ impl Runtime {
                 )
             ) {
                 let now = Instant::now();
-                let first = self.observation_recovery.is_none();
                 let recovery = self
                     .observation_recovery
                     .get_or_insert_with(|| ObservationRecovery::new(now));
                 if recovery.retry(now) {
+                    let may_preserve = !recovery.cleanup_started
+                        && !published
+                        && matches!(
+                            error.downcast_ref::<anyremote_windows_control::Error>(),
+                            Some(anyremote_windows_control::Error::StateChanged)
+                        );
+                    let preserve = may_preserve && preserve_gesture(self, now);
                     // Keep independently authorized roots' icon hints only
                     // while bounded catalog recovery is actually admitted.
                     // A disappearing unrelated member need not erase them.
                     self.suspend_attention();
                     // A partial enumeration need not have a subsequent WinEvent.
                     // Bounded retry is recovery, never normal input batching.
-                    if first
+                    // Missing new evidence does not revoke a separately proven
+                    // root gesture. Recheck that proof on every failed attempt;
+                    // once cleanup starts, recovery cannot revive the gesture.
+                    let recovery = self.observation_recovery.as_mut().expect("retry admitted");
+                    let release = !preserve && !recovery.cleanup_started;
+                    recovery.cleanup_started |= release;
+                    if release
                         && self
                             .active
                             .as_ref()

@@ -190,6 +190,20 @@ pub(super) struct State {
 }
 
 impl State {
+    /// A hover or an outstanding hit query has no bound gesture to preserve.
+    fn observation_binding(&self, now: Instant) -> Option<(Query, &WindowSnapshot, u64, bool)> {
+        if let Some(press) = &self.active {
+            return Some((press.query, &press.original, press.epoch, true));
+        }
+        let last = self.released.as_ref()?;
+        (now.saturating_duration_since(last.at) <= Released::LIFETIME).then_some((
+            last.query,
+            &last.measured,
+            last.epoch,
+            false,
+        ))
+    }
+
     pub(super) fn clear_released(&mut self) {
         self.released = None;
     }

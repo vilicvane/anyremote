@@ -159,49 +159,84 @@ pub(super) fn prewrite_error(error: anyhow::Error) -> anyhow::Error {
 impl Runtime {
     fn live_held_scope(&self) -> Option<Scope> {
         let press = self.hit_tests.drag.active.as_ref()?;
+        self.root_gesture_scope(press.query, &press.original, press.epoch, true)
+            .map(|(scope, _)| scope)
+    }
+
+    fn root_gesture_scope(
+        &self,
+        query: Query,
+        original: &WindowSnapshot,
+        epoch: u64,
+        left_held: bool,
+    ) -> Option<(Scope, &TrackedWindow)> {
         let active = self.active.as_ref()?;
         let view = active.view.window().ok()?;
-        let member = self.catalog.members.get(&press.query.window)?;
+        let member = self.catalog.members.get(&query.window)?;
         let input = active.input_snapshot()?;
         if !self.authority.allowed()
             || !self.ordinary_desktop_ready()
             || self.catalog_fault.is_some()
             || self.viewport.busy()
             || self.cleanup_recovery.is_some()
-            || active.identity.id != press.query.attachment
-            || active.identity.connection_id != press.query.connection
+            || active.identity.id != query.attachment
+            || active.identity.connection_id != query.connection
             || active.identity.target.app_id() != Some(member.app_id)
             || member.role != WindowRole::Independent
-            || member.snapshot.owner != press.original.owner
+            || member.snapshot.owner != original.owner
             || !member.snapshot.foreground
             || !member.snapshot.visible
             || !member.snapshot.enabled
             || member.snapshot.minimized
             || member.snapshot.maximized
-            || view.target.id() != press.original.id
-            || member.target.id() != press.original.id
+            || view.target.id() != original.id
+            || member.target.id() != original.id
             || !input.keyboard.synchronized
-            || input.keyboard.epoch != press.epoch
-            || !view.input.owns_button(anyremote_input::Button::Left)
+            || input.keyboard.epoch != epoch
+            || view.input.owns_button(anyremote_input::Button::Left) != left_held
             || self
                 .state
-                .require_control(press.query.connection, press.query.attachment)
+                .require_control(query.connection, query.attachment)
                 .is_err()
             || view.target.validate().is_err()
         {
             return None;
         }
-        Some(Scope {
-            connection: press.query.connection,
-            attachment: press.query.attachment,
-            hit: press.query.request,
-            window: press.original.id.value(),
+        let scope = Scope {
+            connection: query.connection,
+            attachment: query.attachment,
+            hit: query.request,
+            window: original.id.value(),
             app: member.app_id,
-            mapping_floor: press.query.mapping,
+            mapping_floor: query.mapping,
             authority: self.authority.info().revision,
             desktop: self.input_desktop.current().revision,
             input,
-        })
+        };
+        Some((scope, &view.target))
+    }
+
+    /// A failed catalog read can leave an existing gesture waiting for its next
+    /// native observation. Input admission and final frame matching still run
+    /// after the catalog has been published.
+    pub(in crate::runtime) fn can_preserve_root_gesture_during_observation(
+        &self,
+        now: Instant,
+    ) -> bool {
+        let Some((query, original, epoch, held)) = self.hit_tests.drag.observation_binding(now)
+        else {
+            return false;
+        };
+        self.root_gesture_scope(query, original, epoch, held)
+            .is_some_and(|(scope, target)| {
+                let desktop = self.desktop_catalog_revision();
+                let desktop_active = desktop.is_some() && desktop == self.observed_desktop_revision;
+                self.catalog
+                    .retains_root_grant(scope.app, original, desktop_active)
+                    && target
+                        .snapshot()
+                        .is_ok_and(|current| resize::same_frame(original, &current))
+            })
     }
 
     pub(in crate::runtime) fn held_motion_scope(

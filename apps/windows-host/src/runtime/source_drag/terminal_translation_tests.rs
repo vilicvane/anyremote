@@ -71,6 +71,54 @@ fn keys() -> anyremote_input::KeyboardState {
 }
 
 #[test]
+fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
+    samples(|original, other| {
+        let now = Instant::now();
+        let mut state = State::default();
+        let p = press(&original);
+        state.offered = Some((p.query, original.clone(), p.anchor));
+        assert!(state.observation_binding(now).is_none());
+
+        state.active = Some(p);
+        let (query, source, epoch, held) = state.observation_binding(now).unwrap();
+        assert_eq!(query.window, original.id.value());
+        assert_eq!(source.id, original.id);
+        assert_eq!(epoch, 17);
+        assert!(held);
+
+        // The real final MOVE can have been accepted while the native outer
+        // rectangle is still one step short at UP.
+        let p = state.active.take().unwrap();
+        let measured = translated(&original, 40, 20, 1);
+        let end = translated(&original, 44, 22, 2);
+        let sent = submitted(&p, &measured, [44, 22]);
+        let mut state = pending(&p, &sent, measured.clone(), now);
+        let (query, retained, epoch, held) = state.observation_binding(now).unwrap();
+        assert_eq!(query.request, p.query.request);
+        assert_eq!(retained.window, measured.window);
+        assert_eq!(epoch, p.epoch);
+        assert!(!held);
+        assert!(resize::same_frame(retained, &end));
+        assert!(!resize::same_frame(retained, &other));
+        let mut unfocused = end.clone();
+        unfocused.foreground = false;
+        assert!(!resize::same_frame(retained, &unfocused));
+        assert!(
+            state
+                .observation_binding(now + Released::LIFETIME + Duration::from_millis(1))
+                .is_none()
+        );
+
+        let frame = crate::window_stream::geometry(&end, [0, 0]);
+        assert_eq!(
+            state.take_released_tags(&end, &frame, now, &keys(), false),
+            Some((Some(p.query.request), None))
+        );
+        assert!(state.observation_binding(now).is_none());
+    });
+}
+
+#[test]
 fn fast_up_before_first_translation_waits_for_the_applied_endpoint_frame() {
     samples(|original, _| {
         let now = Instant::now();
