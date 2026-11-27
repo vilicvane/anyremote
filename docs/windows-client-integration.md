@@ -113,7 +113,11 @@ UI2／VIEW2 的两端均运行 `c6052b6` 时，先拖宽并分离一扇窗，再
 
 同版 Host 的 8 项开窗回归覆盖目录变化、同一窗口移动、关闭与替换、撤权与断连、排队顺序及创建资源后的失败。Windows 本地完整测试共 1117 项通过、26 项按原配置忽略。全部 15 项本地工作流检查通过，包括最低 Rust 版本 1.88 和 11 个公共 crate 打包。[开窗回归与旧版反例](../artifacts/attach-observation-20261127/source-validation-01.json) · [同版完整检查](../artifacts/terminal-hit-20261127/local-validation-8bdf82f.json)
 
-UI2／VIEW2 两轮共四次打开，均呈现了各自映射的首帧。两机验收后，A9457 成功暂存新包，核对了六个原源进程的身份。暂存时工作站启动器在前台，服务继续运行 `c6052b6`。A9457 上原有两扇窗口的 192 DPI 首帧和源端输入计数留待闲时切换后复验。[四次双机开窗](../artifacts/desktop-open-existing-20261127/acceptance-8bdf82f-01/two-machine-acceptance.json) · [A9457 暂存回执](../artifacts/terminal-hit-20261127/workstation-8bdf82f/stage-confirmed.json)
+UI2／VIEW2 两轮共四次打开，均呈现了各自映射的首帧。工作站空闲、客户端正常退出后，A9457 归还旧会话，确认连接数为零，旧 Host 正常退出并完成清理。随后 `8bdf82f` 在原端口 49331 启动，实读的运行文件与双机验收版本一致。六个原源进程的 PID 和创建时间均保留。[四次双机开窗](../artifacts/desktop-open-existing-20261127/acceptance-8bdf82f-01/two-machine-acceptance.json) · [旧会话归还](../artifacts/terminal-hit-20261127/workstation-8bdf82f/Return.json) · [新会话启动](../artifacts/terminal-hit-20261127/workstation-8bdf82f/Start.json) · [运行文件与端口核对](../artifacts/terminal-hit-20261127/workstation-8bdf82f/active-readback.json)
+
+工作站用原配对单击 PID 11880 和 11124 的原窗口，两次都建立了一个映射并呈现首帧。源窗口从 96 DPI 切到 192 DPI，客户区分别为 1774×1369 和 1768×1362，两幅画面均能看见上下输入框和按钮。分离后两个原 HWND、外框位置和 884×681 客户区均恢复，DPI 回到 96。私有桌面的测试点击后，焦点仍停在根窗口，测试程序因此没有发送 F23。恢复常驻后，客户端用原配置自动连接 `remote 1`，显示 13 个窗口条目，包括六扇原测试窗，两个启动预设均在。Host 确认测试连接已释放，当前仅有常驻连接。[工作站画面、焦点与分离读数](../artifacts/desktop-open-existing-20261127/workstation/workstation-smoke.json) · [常驻客户端目录](../artifacts/desktop-open-existing-20261127/workstation/workstation-directory.json) · [Host 连接与六个源进程](../artifacts/terminal-hit-20261127/workstation-8bdf82f/resident-readback.json)
+
+在同版 UI2／VIEW2 的 96 DPI 测试中，通过前台映射依次点击 RichEdit 和 EDIT 控件，各按一次 F23。源窗口的焦点分别落入对应控件，按下和抬起计数从 0/0 增至 1/1、2/2，两次松手后均无按键滞留，映射正常分离。[源焦点、按键计数与分离回执](../artifacts/desktop-open-existing-20261127/workstation/vm-native-input.json)
 
 入口用 `ListWindows` 的首个快照建立候选列表，按 `window_id` 合入 `WindowOpened` 和 `WindowChanged`，收到 `WindowClosed` 时删除对应项。独立且可见或已最小化的窗口可供选择。应用标签可晚于窗口到达。目录含窗口元数据，位图和进度通过 `ReadWindowAsset` 按需读取。`WindowAttention { window_id }` 是 Shell 针对当前目录窗口给出的单次提醒提示，历史次数和持续时间未知。
 
