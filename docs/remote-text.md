@@ -201,3 +201,10 @@ edit grant 的确定性 fixture。已验证持键与预编辑的独立清理，�
 第三方文本控件的编辑锁时序均已覆盖。过程中一次 VM GPU/VMBus 蓝屏发生于新
 TIP 与 fixture 安装之前；独立诊断保存在 `environment/blue-screen/diagnosis.md`，
 未将其算作文本修复成果，也未修改驱动或系统服务。
+
+
+### 映射 Terminal 的本机候选栏
+
+普通双机配对在 96 DPI 使用微软拼音。让映射窗口保持前台，由同一测试进程输入 `nihao`、截取组合中的画面，再按 Esc。在 Windows Terminal 和 RichEdit 两个映射里都看到了本机候选栏。分开启动截图进程会短暂改变前台，导致组合提前结束，因此验收同时检查输入前后前台窗口的身份。[Terminal 实拍](../artifacts/mapped-interaction-20261128/product-candidate.png) · [RichEdit 实拍](../artifacts/mapped-interaction-20261128/rich-ime.png)
+
+工作站报告缺少候选栏时，映射窗口使用 192 DPI，源 Terminal 进程已加载的文本服务 DLL 与当前注册路径不同。这两项差异尚未定位为原因。复验要记录源应用持有的文本上下文、本机映射窗口的实际 DPI，以及组合期间候选栏是否可见。[源进程与注册路径](../artifacts/paired-input-20261128/text-registration-01.json)
