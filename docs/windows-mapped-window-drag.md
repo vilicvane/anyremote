@@ -230,3 +230,5 @@ if ($LASTEXITCODE) { throw 'Fixture build failed' }
 **快拖仍可复现回弹。** UI2、VIEW2 两端均为 `afeb5db`。在双标签 Terminal 的空白标题栏向右下快拖 44×22 像素，松开后约 100 毫秒点另一个标签。先调换标签的三轮、拖动时有其他测试窗口变化的两轮，以及单独快拖的一轮，源窗均从 (17, 24) 移到 (46, 38) 再回到原位。六轮结束时原左键和捕获均已释放，四轮选中了另一个标签。Host 每轮均暂存了移动，随后报告队列被取代或过期。这条日志本身无法区分具体的取消原因。该版本未通过快拖验收。[逐轮回执及窗口轨迹](../artifacts/mapped-pointer-20261127/paired-release-validation.json) · [Host 输入队列](../apps/windows-host/src/runtime/source_drag/deferred.rs)
 
 前五轮另从远端测试进程向 Terminal 的真实顶层窗口各发送 400 次 `WM_NULL`，每轮采样覆盖实际持键时段。每轮第 95 百分位为 0.65–0.74 毫秒，最大单次 56.32 毫秒，均在 100 毫秒内返回。第六轮关闭这项探测也复现了回弹。这里测的是应用处理窗口消息的耗时。判断物理工作站整机是否卡顿，另需同一时段的系统负载或合成帧记录。
+
+**一条实际打断路径。** 在同一配对上，Host `40a5c68` 记录触发队列取消的请求，客户端使用基于 `afeb5db` 的诊断构建，同时记录发送和回执的请求号。连续两次快拖中，第一轮等到窗口位置更新后送达了末段移动。第二轮的第 226 号移动暂存，随后到达的第 227 号请求属于文本服务。此时原按下的授权仍有效，队列还剩 999807 微秒。Host 拒绝了移动，客户端收到拒绝后发出第 228 号释放，源窗口回弹。这一轮只操作了鼠标，诊断记录未采集文本内容或区分文本子命令。[成功的对照](../artifacts/mapped-pointer-20261127/term-repeat-2eed809ca044.json) · [Host 取消原因](../artifacts/mapped-pointer-20261127/term-repeat-9be6fd737aa3.json) · [对应的客户端请求](../artifacts/mapped-pointer-20261127/order-trace-afeb/wire-9be6fd737aa3.log)
