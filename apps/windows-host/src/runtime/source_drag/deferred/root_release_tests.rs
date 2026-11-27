@@ -2,6 +2,9 @@
 //! actor queues and correlated replies are real; these tests send no input.
 use super::*;
 
+#[path = "text_tests.rs"]
+mod text_tests;
+
 fn with_pending(
     test: impl FnOnce(&mut Runtime, &TrackedWindow, &Scope, &mut mpsc::Receiver<Outbound>)
     + Send

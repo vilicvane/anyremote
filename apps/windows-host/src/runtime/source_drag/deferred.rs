@@ -1,6 +1,7 @@
 //! Wait for a fresh observation only when a held MOVE submitted no native input.
 //! In the root's own move/size loop, its user UP can follow those moves in order.
-//! Cancellation takes effect immediately. Neither path waits for video.
+//! Text requests share the input stream and retain their own TSF admission.
+//! Explicit input release cancels the queue immediately.
 use super::*;
 use std::{collections::VecDeque, fmt};
 
@@ -65,6 +66,14 @@ pub(super) struct Pending {
     after_observation: u64,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingText {
+    DispatchClose,
+    Queued,
+    Busy,
+}
+
 impl Pending {
     fn new(scope: Scope, request: InputRequest, generation: u64, now: Instant) -> Self {
         Self {
@@ -77,11 +86,62 @@ impl Pending {
     }
 
     fn push(&mut self, request: InputRequest) -> bool {
-        if self.requests.len() >= CAPACITY || self.has_release() {
+        // A text request and its Close never consume a MOVE or terminal UP slot.
+        if self.has_release()
+            || self.requests.len() >= CAPACITY
+                && self
+                    .requests
+                    .iter()
+                    .filter(|r| matches!(r.command, InputCommand::PointerMove { .. }))
+                    .count()
+                    >= CAPACITY
+        {
             return false;
         }
         self.requests.push_back(request);
         true
+    }
+
+    fn stage_text(
+        &mut self,
+        request: &InputRequest,
+        command: &anyremote_session::TextCommand,
+    ) -> PendingText {
+        use anyremote_session::TextCommand::Close;
+        // One text operation and an optional Close retain their original order.
+        // A Close by itself may retire an in-flight composition immediately.
+        let has_text = self
+            .requests
+            .iter()
+            .any(|r| matches!(r.command, InputCommand::Text { .. }));
+        let close = matches!(command, Close { .. });
+        if close && !has_text {
+            return PendingText::DispatchClose;
+        }
+        if Instant::now() >= self.deadline {
+            return PendingText::Busy;
+        }
+        let admitted = if close {
+            // Cleanup can use an old keyboard epoch. Its generation is checked
+            // by the text handler when it follows the earlier Open or Apply.
+            request.validate().is_ok()
+                && !self.requests.iter().any(|r| {
+                    matches!(
+                        r.command,
+                        InputCommand::Text {
+                            command: Close { .. },
+                            ..
+                        }
+                    )
+                })
+        } else {
+            !has_text && self.scope.belongs_to_press(request)
+        };
+        if !admitted {
+            return PendingText::Busy;
+        }
+        self.requests.push_back(request.clone());
+        PendingText::Queued
     }
 
     fn queue_move(
@@ -203,7 +263,13 @@ fn command_kind(command: &InputCommand) -> &'static str {
         InputCommand::BeginClick { .. } => "begin_click",
         InputCommand::Release => "release",
         InputCommand::Keyboard { .. } => "keyboard",
-        InputCommand::Text { .. } => "text",
+        InputCommand::Text { command, .. } => match command {
+            anyremote_session::TextCommand::Open { .. } => "text_open",
+            anyremote_session::TextCommand::OpenDesktop { .. } => "text_open_desktop",
+            anyremote_session::TextCommand::Snapshot { .. } => "text_snapshot",
+            anyremote_session::TextCommand::Apply { .. } => "text_apply",
+            anyremote_session::TextCommand::Close { .. } => "text_close",
+        },
         InputCommand::Wheel { .. } => "wheel",
     }
 }
@@ -386,6 +452,33 @@ impl Runtime {
             && pending.scope.connection == connection
             && pending.scope.attachment == request.attachment
         {
+            if let InputCommand::Text { epoch, command } = &request.command
+                && !pending.has_release()
+            {
+                let disposition = pending.stage_text(request, command);
+                crate::diagnostic!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "held_motion_text", "connection_id": connection,
+                        "attachment": request.attachment, "request_id": request.id,
+                        "pending_hit": pending.scope.hit, "incoming": command_kind(&request.command),
+                        "state": disposition,
+                    })
+                );
+                match disposition {
+                    PendingText::DispatchClose => {
+                        self.text_input(connection, request, *epoch, command)
+                    }
+                    PendingText::Busy => self.reject_queued_input(
+                        connection,
+                        request,
+                        "text cannot join pending pointer input",
+                        None,
+                    ),
+                    PendingText::Queued => {}
+                }
+                return;
+            }
             if pending.has_release() && !matches!(request.command, InputCommand::Release) {
                 if !pending.push_after_release(request) {
                     self.reject_queued_input(
