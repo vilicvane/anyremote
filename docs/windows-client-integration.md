@@ -178,7 +178,7 @@ A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射�
 
 工作站配对的 A9457 还出现过一次 Terminal 拖放未结束。旧 Host `8bdf82f` 的映射数已归零，读回的租约仍为 `Releasing { attachment: 5 }`。打开原有文本窗时，Host 明确报告原生鼠标捕获在授权窗口之外。在源登录中观察到左键仍按下，Windows 的 DataExchangeHost 持有捕获。指针停在同一像素时，其下方的 Terminal 顶层窗口已经发生过变化。经操作者明确选择，在原落点只发一次松键；系统接受后，原线程与前台的捕获均清零，原左键抬起，随后两次 Status 均为 Available。此次观察没有数据目标的投放回执。这个现场恢复步骤需要操作者决定落点，不作为断线时的自动恢复行为。[旧租约](../artifacts/mapped-pointer-20261127/workstation-afeb-lease.json) · [原窗被拒时的错误](../artifacts/mapped-pointer-20261127/workstation-afeb-oldhost/workstation-smoke.json) · [松键前后的源端状态](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/authorized-release.json) · [松键后的租约](../artifacts/mapped-pointer-20261127/workstation-lease-after-release.json)
 
-工作站沿用原配对在空闲时切换至 Host `4569a7a`，六个原有源进程保留。在 192 DPI 的 Terminal 映射中，操作者把第一个标签拖向第二个标签右侧，报告中途看不到位置反馈。事后原窗口和同进程另一扇前台窗口各有一个可见标签。两端左键均已抬起，源端鼠标捕获已清零。最后一个被拒的移动到达时，原映射已失去控制权。现有记录无法确定两扇窗口的标签在哪一步发生变化。[升级回执](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/active.json) · [源窗口和标签读回](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/new-stall-strip-01.json) · [最后的移动](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/new-stall-01.json)
+工作站沿用原配对在空闲时切换至 Host `4569a7a`，六个原有源进程保留。在 192 DPI 的 Terminal 映射中，操作者把第一个标签拖向第二个标签右侧，报告中途看不到位置反馈。事后抽查的两扇 Terminal 窗口各有一个可见标签。两端左键均已抬起，源端鼠标捕获已清零。最后一个被拒的移动到达时，原映射已失去控制权。启动带控制台的诊断程序会短暂改变前台，记录不足以判断这笔拖动是否拆出了新窗口。[升级回执](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/active.json) · [源窗口和标签读回](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/new-stall-strip-01.json) · [最后的移动](../artifacts/held-text-motion-20261128/switch-4569a7a/readback/new-stall-01.json)
 
 **同窗标签换序的回归步骤。** 在一扇测试 Terminal 中建立 A、B 两个可辨认的标签。按住 A，移动到 B 的中点，停留，再移至 B 宽度的 72%，再次停留，最后松开。分别记录两次仍按住时的源桌面标签栏和客户端已呈现的标签栏，核对被拖标签的位置、旁边标签是否让位。松手后读取原窗口中的标签顺序、两端外框、源端按键和捕获，再点击另一标签。另测快速拖放，以及终点刚越过 B 右边缘的路径。按住时的反馈和最终换序各自判定。
 
@@ -189,6 +189,14 @@ A9457 的开始菜单用 `%windir%\system32\charmap.exe` 指向「字符映射�
 另一轮原生同窗换序，针对同一根窗口分别开启和关闭 WGC 的光标捕获。两路各取得 33 和 34 帧。按住时，桌面上的浮动标签在两路窗口画面中都缺失。这个开关不能补回它。单窗口映射仍有旁边标签的让位和松手后的次序，原因排查可以直接比对同一时刻的三张图。[桌面及两路窗口画面对照](../artifacts/held-text-motion-20261128/tab-strip-wgc-01/cursor-05/compare.png)
 
 同一组辅助窗口消失时，Host 会重新检查原窗口是否仍持有这一笔左键拖动。后续移动和松手照常核对目的地。若 Windows 仍在清理旧输入，映射继续显示实际画面，待清理结束才允许接管下一笔输入。另一个窗口接收投放、拖出标签创建新窗和应用间传递数据各有自己的结果，不能用一次同窗换序推断。
+
+UI2／VIEW2 使用同一发行版 `476fbc4` 做了三次换序：源窗口弹出标签提示后快拖到第二个标签宽度的 72%、快拖至它右缘外 3 像素、慢拖到 72%。三次都把第一个标签移到了第二个标签右侧，原 Terminal 窗口和两端外框保持原位，松手后源端左键和捕获清零。第一轮随即点击另一标签，选中项也正确更新。这三个落点的结果仅适用于此次测试窗口。[两端动作回读](../artifacts/held-text-motion-20261128/switch-476fbc4/two-machine.json)
+
+另用 Windows 桌面窗口管理器（DWM）把同一 Terminal 窗口的实时缩略图显示到第二块测试屏。按住时在两个落点各取一帧：源桌面均有浮动标签，缩略图只显示相邻标签让位。松手后两边都更新为同一次序。使用完整桌面映射重复这条路径，客户端能呈现两个落点的原生拖影。单窗口映射继续呈现实际收到的窗口像素。Windows 允许源应用和投放目标自定义拖影，目前尚未找到能从单窗取得这层原生画面的通用方法。[窗口缩略图和源桌面对照](../artifacts/mapped-pointer-20261127/tab-visual-source-inner-78d115dfb76e/thumb-compare.png) · [完整桌面映射对照](../artifacts/held-text-motion-20261128/tab-strip-display-01/0eeff6fabeca/paired.png) · [Windows 拖放反馈接口](https://learn.microsoft.com/en-us/windows/apps/develop/data/drag-and-drop)
+
+**工作站切换及复验。** 稍后的一笔真实拖放在零映射时仍持有左键。Esc 未确认结束拖放。改用无控制台观察程序后，连续 17 次看到同一 Terminal 在前台且位于原落点。经操作者授权在该点松手一次，随后 16 次读回均为左键抬起、捕获清零。松手前后同一 Terminal 进程都列出七个单标签窗口，其中六个窗口和标签身份均相同，余下一个窗口及其标签身份均已更换。现有数据只能确认总数和身份变化，无法确认最后一个标签的内容。[松手前的状态](../artifacts/held-text-motion-20261128/switch-476fbc4/readback/no-console-eecd396fbef142919f2e240b.txt) · [一次原地松手](../artifacts/held-text-motion-20261128/switch-476fbc4/readback/once-up-ac43ef617e3f46bc904a7e44.txt) · [升级后按窗口核对标签](../artifacts/held-text-motion-20261128/switch-476fbc4/readback/tab-survey-caae04dbb7b84115923c2738.txt)
+
+同一提交通过 15 项本地工作流检查后，A9457 在原配对空闲时正常归还旧会话，停止、清理并启动通过上述双机验证的新版。实读运行程序与发行包一致，六个原进程的 PID 和创建时间均保留。工作站两次打开同一原有文本窗口，均呈现 1768×1362 首帧与原控件，两次分离后窗口都留在目录。紧接分离重新打开时有一次提示上次操作仍在清理，在同一行重试后出图。最终目录在线、附件为零、输入可用。GitHub 工作流按约定保持停用，Opus 源码审查因余额不足未取得意见。[本地检查](../artifacts/held-text-motion-20261128/switch-476fbc4/local-checks.json) · [新服务及原进程](../artifacts/held-text-motion-20261128/switch-476fbc4/readback/active.json) · [工作站两次开窗](../artifacts/mapped-pointer-20261127/workstation-476fbc4/workstation-smoke.json) · [最终输入状态](../artifacts/mapped-pointer-20261127/workstation-476fbc4/final-lease.json) · [审查请求](../artifacts/terminal-hit-20261127/review-held-476fbc4/review-receipt.json)
 
 #### 窗口状态
 
