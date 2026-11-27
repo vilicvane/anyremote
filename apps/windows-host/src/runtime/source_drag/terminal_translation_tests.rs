@@ -48,7 +48,13 @@ fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant)
     };
     let motion = p.motion.observe(&p.original, &before_up, false).unwrap();
     let released = armed
-        .released(RequestId::new(19).unwrap(), before_up, motion, true, now)
+        .released(
+            RequestId::new(19).unwrap(),
+            before_up,
+            motion,
+            p.original.hwnd,
+            now,
+        )
         .unwrap();
     State {
         released: Some(released),
@@ -93,6 +99,52 @@ fn fast_up_before_first_translation_waits_for_the_applied_endpoint_frame() {
         assert!(
             state.released.is_some(),
             "old queued frame consumed final native evidence"
+        );
+        let frame = crate::window_stream::geometry(&end, [0, 0]);
+        assert_eq!(
+            state.take_released_tags(&end, &frame, now, &keys(), false),
+            Some((Some(p.query.request), None))
+        );
+        assert_eq!(
+            state.take_released_tags(&end, &frame, now, &keys(), false),
+            None
+        );
+    });
+}
+
+#[test]
+fn confirmed_root_loop_without_capture_at_up_tags_only_its_endpoint_frame() {
+    samples(|original, other| {
+        let now = Instant::now();
+        let mut p = press(&original);
+        p.submitted = Some(submitted(&p, &original, [44, 22]));
+        let up = RequestId::new(114).unwrap();
+        // The source thread reported INMOVESIZE and this exact root, while
+        // USER32 momentarily reported no capture before the actual button UP.
+        // A different capture recipient cannot provide this terminal proof.
+        assert!(
+            p.released(up, original.clone(), Motion::Undecided, other.hwnd, now)
+                .is_none()
+        );
+        let mut state = State {
+            released: p.released(
+                up,
+                original.clone(),
+                Motion::Undecided,
+                HWND::default(),
+                now,
+            ),
+            ..Default::default()
+        };
+        let start_frame = crate::window_stream::geometry(&original, [0, 0]);
+        assert_eq!(
+            state.take_released_tags(&original, &start_frame, now, &keys(), false),
+            None
+        );
+        let end = translated(&original, 44, 22, 1);
+        assert_eq!(
+            state.take_released_tags(&end, &start_frame, now, &keys(), false),
+            None
         );
         let frame = crate::window_stream::geometry(&end, [0, 0]);
         assert_eq!(
@@ -203,7 +255,7 @@ fn final_endpoint_rejects_external_geometry_aba_and_frame_authority_changes() {
 
 #[test]
 fn terminal_translation_needs_unclamped_applied_point_and_original_press_lifetime() {
-    samples(|original, _| {
+    samples(|original, other| {
         let now = Instant::now();
         let p = press(&original);
         for point in [
@@ -231,7 +283,7 @@ fn terminal_translation_needs_unclamped_applied_point_and_original_press_lifetim
                 RequestId::new(19).unwrap(),
                 original.clone(),
                 Motion::Undecided,
-                true,
+                original.hwnd,
                 now
             )
             .is_none()
@@ -244,7 +296,7 @@ fn terminal_translation_needs_unclamped_applied_point_and_original_press_lifetim
                     RequestId::new(19).unwrap(),
                     original.clone(),
                     Motion::Undecided,
-                    false,
+                    other.hwnd,
                     now
                 )
                 .is_none()
@@ -257,7 +309,7 @@ fn terminal_translation_needs_unclamped_applied_point_and_original_press_lifetim
                     RequestId::new(19).unwrap(),
                     aba,
                     Motion::Translating,
-                    true,
+                    original.hwnd,
                     now
                 )
                 .is_none()

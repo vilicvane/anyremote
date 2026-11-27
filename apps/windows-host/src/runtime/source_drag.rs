@@ -65,10 +65,15 @@ impl Press {
         up: RequestId,
         current: WindowSnapshot,
         motion: Motion,
-        root_capture: bool,
+        capture: HWND,
         now: Instant,
     ) -> Option<Released> {
-        let terminal = if root_capture && !matches!(motion, Motion::Resizing(_)) {
+        // A confirmed root move/size loop can briefly have no capture. This
+        // only attributes a later frame to a MOVE already submitted. Actual
+        // input outside the client still requires the live root capture.
+        let terminal = if (capture.0.is_null() || capture == current.hwnd)
+            && !matches!(motion, Motion::Resizing(_))
+        {
             if self
                 .submitted
                 .as_ref()
@@ -106,7 +111,7 @@ impl Press {
         &self,
         view: &WindowView,
         current: &WindowSnapshot,
-    ) -> Option<(Motion, bool)> {
+    ) -> Option<(Motion, HWND)> {
         let keys = view.input.keyboard_state();
         if !keys.synchronized
             || keys.epoch != self.epoch
@@ -117,7 +122,7 @@ impl Press {
         let gui = native_loop(&view.target, current)?;
         self.motion
             .observe(&self.original, current, self.observe_resize)
-            .map(|motion| (motion, gui.hwndCapture == current.hwnd))
+            .map(|motion| (motion, gui.hwndCapture))
     }
 }
 
@@ -366,9 +371,9 @@ impl Runtime {
         let Ok(current) = view.target.snapshot() else {
             return;
         };
-        if let Some((motion, root_capture)) = press.observed_native(view, &current) {
+        if let Some((motion, capture)) = press.observed_native(view, &current) {
             self.hit_tests.drag.released =
-                press.released(req.id, current, motion, root_capture, Instant::now());
+                press.released(req.id, current, motion, capture, Instant::now());
         }
     }
 

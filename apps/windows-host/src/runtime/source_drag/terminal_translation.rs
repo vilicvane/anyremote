@@ -67,8 +67,8 @@ fn toward(from: i32, current: i32, goal: i32) -> bool {
 }
 
 impl TerminalTranslation {
-    /// The caller has independently proved the original root's native loop
-    /// and root capture while the synchronized original LEFT is still owned.
+    /// The caller has confirmed the original root's native loop while its
+    /// synchronized LEFT is still held and no other window has capture.
     pub(super) fn new(
         press: &Press,
         submitted: &Submitted,
