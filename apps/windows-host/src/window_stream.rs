@@ -259,6 +259,7 @@ impl WindowStream {
         }
         let mapping = ServerEvent::Mapping {
             root_drag: None,
+            root_resize: None,
             attachment: self.identity.id,
             mapping_id,
             mapping: frame.header.mapping.clone(),
@@ -311,7 +312,7 @@ impl WindowStream {
         &self,
         mapping_id: u64,
         now: &WindowSnapshot,
-        in_native_loop: bool,
+        native_change: impl FnOnce(&WindowSnapshot) -> bool,
     ) -> Result<bool> {
         let visible = self.visible();
         let Some(m) = self.mappings.iter().find(|m| m.id == mapping_id) else {
@@ -324,15 +325,12 @@ impl WindowStream {
             && visible[0].target.id() == self.root.id()
             && old.id == self.root.id()
             && now.id == old.id
-            && old.layout_revision == now.layout_revision
             && old.foreground
             && old.enabled
             && old.visible
             && !old.minimized
-            && (same_input(old, now)
-                || (in_native_loop
-                    && old.position_revision != now.position_revision
-                    && old.window != now.window))
+            && !old.maximized
+            && (same_input(old, now) || native_change(old))
             && same_input(now, &self.root.snapshot()?))
     }
 }

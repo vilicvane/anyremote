@@ -1,9 +1,47 @@
-//! Follow an observed movement while the original press remains owned by the
-//! APP. A tab drag that subsequently creates another HWND keeps its real UP.
+//! Follow only the source geometry published for the initiating client-area press.
 use super::*;
-use anyremote_session::{RequestId, ServerEvent};
-use std::collections::BTreeMap;
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect, MonitorFromWindow};
+use anyremote_session::{Geometry, RequestId, ServerEvent, media::ViewMapping};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromRect, MonitorFromWindow,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Move,
+    Resize,
+}
+
+struct Mark {
+    change: Change,
+    geometry: Geometry,
+    size: [u32; 2],
+}
+
+fn root(mapping: &ViewMapping, window: u64) -> Option<&Geometry> {
+    let (id, geometry, [surface]) = mapping.window()? else {
+        return None;
+    };
+    (id == window
+        && surface.window_id == window
+        && surface.enabled
+        && surface.foreground
+        && surface.geometry == *geometry)
+        .then_some(geometry)
+}
+
+fn size(bounds: [i32; 4]) -> Option<[i32; 2]> {
+    let w = bounds[2].checked_sub(bounds[0])?;
+    let h = bounds[3].checked_sub(bounds[1])?;
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+fn edges(g: &Geometry) -> [i64; 4] {
+    std::array::from_fn(|i| i64::from(g.client[i]) - i64::from(g.window[i]))
+}
 
 pub(crate) struct SourceDrag {
     hit: RequestId,
@@ -13,14 +51,17 @@ pub(crate) struct SourceDrag {
     image_down: [i32; 2],
     attachment: u64,
     window: u64,
-    layout: u64,
-    source: [i32; 2],
-    local: [i32; 2],
-    last_local: [i32; 2],
+    source: Geometry,
+    local: [i32; 4],
+    last_local: [i32; 4],
+    monitor: HMONITOR,
     dpi: u32,
     crop: [u32; 2],
     surface: [u32; 2],
-    confirmed: BTreeMap<u64, [i32; 2]>,
+    confirmed: BTreeMap<u64, Mark>,
+    applied: u64,
+    moved: bool,
+    release_deadline: Option<Instant>,
     motion: Motion,
 }
 
@@ -45,9 +86,15 @@ impl Motion {
 }
 impl SourceDrag {
     pub fn queue(&mut self, point: [i32; 2]) {
-        self.motion.pending = Some(point);
+        if self.release_deadline.is_none() {
+            self.moved |= point != self.image_down;
+            self.motion.pending = Some(point);
+        }
     }
     pub fn next(&mut self, terminal: bool) -> Option<(RequestId, [i32; 2])> {
+        if self.release_deadline.is_some() {
+            return None;
+        }
         Some((self.hit, self.motion.next(terminal)?))
     }
     pub fn sent(&mut self, id: RequestId) {
@@ -79,7 +126,7 @@ impl SourceDrag {
         press: u64,
         screen: Option<[i32; 2]>,
     ) -> Option<(RequestId, [i32; 2])> {
-        if press != self.press {
+        if press != self.press || self.release_deadline.is_some() {
             return None;
         }
         let p = screen?;
@@ -92,63 +139,192 @@ impl SourceDrag {
         };
         Some((self.hit, [axis(0)?, axis(1)?]))
     }
+
+    /// An acknowledged resize geometry can still be in the encoder or control
+    /// stream at UP. This tail can only update the HWND and never forwards input.
+    pub fn release(&mut self, press: u64, now: Instant) -> bool {
+        if self.press != press
+            || self.release_deadline.is_some()
+            || !(self.moved || self.confirmed.values().any(|m| m.change == Change::Resize))
+        {
+            return false;
+        }
+        self.motion.pending = None;
+        self.confirmed.retain(|_, m| m.change == Change::Resize);
+        self.release_deadline = Some(now + Duration::from_secs(2));
+        true
+    }
+
+    pub fn release_deadline(&self) -> Option<Instant> {
+        self.release_deadline
+    }
+
     pub fn observe(&mut self, event: &ServerEvent) {
-        if let ServerEvent::Mapping {
-            root_drag: Some(hit),
+        let ServerEvent::Mapping {
+            root_drag,
+            root_resize,
             attachment,
             mapping_id,
             mapping,
-            ..
+            size: image_size,
         } = event
-            && *hit == self.hit
-            && *attachment == self.attachment
-            && let Some((id, geometry, surfaces)) = mapping.window()
-            && id == self.window
-            && geometry.layout_revision == self.layout
-            && surfaces.len() == 1
-            && surfaces[0].foreground
-        {
-            self.confirmed
-                .insert(*mapping_id, [geometry.window[0], geometry.window[1]]);
-            // A faster control stream must not retain an unbounded number of
-            // mappings waiting for the first matching decoded frame.
-            if self.confirmed.len() > 32 {
-                self.confirmed.pop_first();
+        else {
+            return;
+        };
+        if *attachment != self.attachment || *mapping_id <= self.applied {
+            return;
+        }
+        let Some(geometry) = root(mapping, self.window) else {
+            return;
+        };
+        if edges(geometry) != edges(&self.source) {
+            return;
+        }
+        let change = match (root_drag, root_resize) {
+            (Some(id), None)
+                if *id == self.hit
+                    && self.release_deadline.is_none()
+                    && geometry.layout_revision == self.source.layout_revision
+                    && size(geometry.window) == size(self.source.window) =>
+            {
+                Change::Move
             }
+            (None, Some(id)) if *id == self.hit => Change::Resize,
+            _ => return,
+        };
+        self.confirmed.insert(
+            *mapping_id,
+            Mark {
+                change,
+                geometry: geometry.clone(),
+                size: *image_size,
+            },
+        );
+        if self.confirmed.len() > 32 {
+            self.confirmed.pop_first();
         }
     }
 
-    fn destination(&self, new: [i32; 2]) -> Option<[i32; 2]> {
-        let axis = |i: usize| {
-            let delta = i64::from(new[i]) - i64::from(self.source[i]);
+    fn destination(&self, new: [i32; 4]) -> Option<[i32; 4]> {
+        size(new)?;
+        let edge = |i: usize| {
+            let axis = i % 2;
+            let delta = i64::from(new[i]) - i64::from(self.source.window[i]);
             let scaled = delta
-                .checked_mul(i64::from(self.surface[i]))?
-                .checked_div(i64::from(self.crop[i]))?;
+                .checked_mul(i64::from(self.surface[axis]))?
+                .checked_div(i64::from(self.crop[axis]))?;
             i32::try_from(i64::from(self.local[i]).checked_add(scaled)?).ok()
         };
-        Some([axis(0)?, axis(1)?])
+        let bounds = [edge(0)?, edge(1)?, edge(2)?, edge(3)?];
+        size(bounds)?;
+        Some(bounds)
+    }
+}
+
+enum Follow {
+    Wait,
+    Apply([i32; 4]),
+    End,
+}
+
+impl SourceDrag {
+    fn frame(&mut self, header: &VideoHeader) -> Follow {
+        let Some(geometry) = root(&header.mapping, self.window) else {
+            return Follow::End;
+        };
+        if header.attachment != self.attachment || edges(geometry) != edges(&self.source) {
+            return Follow::End;
+        }
+        if header.mapping_id <= self.applied {
+            return Follow::Wait;
+        }
+        self.confirmed.retain(|id, _| *id >= header.mapping_id);
+        let Some(mark) = self.confirmed.remove(&header.mapping_id) else {
+            // The matching control event may still be in flight. Neither its
+            // absence nor a change in the image dimensions authorizes a write.
+            return Follow::Wait;
+        };
+        if mark.geometry != *geometry
+            || mark.size != header.size
+            || (mark.change == Change::Move && Crop::for_frame(header, true).size != self.crop)
+        {
+            return Follow::End;
+        }
+        self.applied = header.mapping_id;
+        self.destination(geometry.window)
+            .map_or(Follow::End, Follow::Apply)
+    }
+}
+
+fn outer(hwnd: HWND) -> Option<[i32; 4]> {
+    let mut rect = RECT::default();
+    // SAFETY: caller supplies the viewer's own top-level window.
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    Some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
+fn display(hwnd: HWND) -> (HMONITOR, u32) {
+    // SAFETY: caller supplies the viewer's live top-level window on its own STA.
+    unsafe {
+        (
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL),
+            GetDpiForWindow(hwnd),
+        )
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum NativePress {
+    Held,
+    AwaitingButtonUp,
+    Released,
+    Lost,
+}
+
+impl NativePress {
+    fn classify(
+        down: bool,
+        pressed: Option<u64>,
+        press: u64,
+        capture: HWND,
+        surface: HWND,
+    ) -> Self {
+        if pressed == Some(press) && capture == surface {
+            if down {
+                Self::Held
+            } else {
+                Self::AwaitingButtonUp
+            }
+        } else if !down && pressed.is_none() && capture.0.is_null() {
+            Self::Released
+        } else {
+            Self::Lost
+        }
     }
 }
 
 impl Viewer {
-    fn live_drag_bounds(&self, press: u64) -> Option<(RECT, u32)> {
-        let _scope = self.state.enter();
-        let mut rect = RECT::default();
-        // SAFETY: all queries run on the STA owning this top-level window and surface.
+    fn native_press(&self, press: u64) -> NativePress {
+        let state = &self.state;
+        // SAFETY: the viewer's STA owns the HWND, child and native input queue.
         unsafe {
-            if current().left_press.get()?.0 != press
-                || current().chorded_press.get()
-                || GetCapture() != self.surface
+            if state.next_press.get() != press
+                || state.chorded_press.get()
                 || GetFocus() != self.surface
                 || GetForegroundWindow() != self.hwnd
-                || GetAsyncKeyState(i32::from(VK_LBUTTON.0)) >= 0
                 || IsZoomed(self.hwnd).as_bool()
                 || IsIconic(self.hwnd).as_bool()
+                || state.modal_depth.get() != 0
             {
-                return None;
+                return NativePress::Lost;
             }
-            GetWindowRect(self.hwnd, &mut rect).ok()?;
-            Some((rect, GetDpiForWindow(self.hwnd)))
+            NativePress::classify(
+                GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
+                state.left_press.get().map(|(id, _)| id),
+                press,
+                GetCapture(),
+                self.surface,
+            )
         }
     }
 
@@ -160,14 +336,19 @@ impl Viewer {
         image_down: [i32; 2],
         header: &VideoHeader,
     ) -> Option<SourceDrag> {
-        let (window, geo, surfaces) = header.mapping.window()?;
-        if surfaces.len() != 1 || !surfaces[0].foreground {
+        let (window, _, _) = header.mapping.window()?;
+        let geometry = root(&header.mapping, window)?;
+        if self.native_press(press) != NativePress::Held {
             return None;
         }
-        let (r, dpi) = self.live_drag_bounds(press)?;
-        let local = [r.left, r.top];
-        let _scope = self.state.enter();
-        let (_, screen_down) = current().left_press.get()?;
+        let local = outer(self.hwnd)?;
+        let (_, screen_down) = self.state.left_press.get()?;
+        let (monitor, dpi) = display(self.hwnd);
+        let crop = self.source_crop(header).size;
+        let surface = self.size().ok()?;
+        if monitor.0.is_null() || dpi == 0 || crop.contains(&0) || surface.contains(&0) {
+            return None;
+        }
         Some(SourceDrag {
             hit,
             press,
@@ -176,85 +357,120 @@ impl Viewer {
             image_down,
             attachment: header.attachment,
             window,
-            layout: geo.layout_revision,
-            source: [geo.window[0], geo.window[1]],
+            source: geometry.clone(),
             local,
             last_local: local,
+            monitor,
             dpi,
-            crop: self.source_crop(header).size,
-            surface: self.size().ok()?,
+            crop,
+            surface,
             confirmed: BTreeMap::new(),
+            applied: header.mapping_id,
+            moved: false,
+            release_deadline: None,
             motion: Motion::default(),
         })
     }
 
-    /// A missed or delayed frame can skip a translation. Every translation is
-    /// anchored to the original two rectangles and cannot accumulate drift.
     pub fn follow_drag(&self, drag: &mut SourceDrag, header: &VideoHeader) -> bool {
-        let Some((r, dpi)) = self.live_drag_bounds(drag.press) else {
-            return false;
-        };
-        let Some((window, geo, surfaces)) = header.mapping.window() else {
-            return false;
-        };
-        if header.attachment != drag.attachment
-            || window != drag.window
-            || surfaces.len() != 1
-            || geo.layout_revision != drag.layout
-            || dpi != drag.dpi
-            || self.source_crop(header).size != drag.crop
-            || self.size().ok() != Some(drag.surface)
-            || [r.left, r.top] != drag.last_local
+        if drag
+            .release_deadline
+            .is_some_and(|end| Instant::now() >= end)
+            || display(self.hwnd) != (drag.monitor, drag.dpi)
+            || outer(self.hwnd) != Some(drag.last_local)
+            || !self
+                .state
+                .mapped_view
+                .get()
+                .is_some_and(|m| m.attachment == drag.attachment)
         {
             return false;
         }
-        let found = drag.confirmed.remove(&header.mapping_id);
-        drag.confirmed.retain(|k, _| *k > header.mapping_id);
-        let Some(source) = found.filter(|s| *s == [geo.window[0], geo.window[1]]) else {
-            return true;
-        };
-        let Some(to) = drag.destination(source) else {
-            return false;
-        };
-        if to == drag.last_local {
-            return true;
+        match (
+            drag.release_deadline.is_some(),
+            self.native_press(drag.press),
+        ) {
+            (false, NativePress::Held) | (true, NativePress::Released) => (),
+            // The physical button may already be up before WM_LBUTTONUP is dispatched,
+            // or before the client consumes that event. Wait without writing the HWND.
+            (false, NativePress::AwaitingButtonUp | NativePress::Released) => return true,
+            _ => return false,
         }
-        let Some(right) = to[0].checked_add(r.right.saturating_sub(r.left)) else {
-            return false;
-        };
-        let Some(bottom) = to[1].checked_add(r.bottom.saturating_sub(r.top)) else {
+        match drag.frame(header) {
+            Follow::Wait => true,
+            Follow::End => false,
+            Follow::Apply(to) if to == drag.last_local => true,
+            Follow::Apply(to) => {
+                if !self.apply_source_bounds(
+                    drag.attachment,
+                    drag.monitor,
+                    drag.dpi,
+                    drag.last_local,
+                    to,
+                ) {
+                    return false;
+                }
+                drag.last_local = to;
+                true
+            }
+        }
+    }
+
+    fn apply_source_bounds(
+        &self,
+        attachment: u64,
+        monitor: HMONITOR,
+        dpi: u32,
+        before: [i32; 4],
+        to: [i32; 4],
+    ) -> bool {
+        let Some([width, height]) = size(to) else {
             return false;
         };
         let bounds = RECT {
             left: to[0],
             top: to[1],
-            right,
-            bottom,
+            right: to[2],
+            bottom: to[3],
         };
-        // SAFETY: restrict the update to this own already-active HWND and its current
-        // monitor. This call changes only position, preserving focus, z-order and size.
+        let resize = size(before) != Some([width, height]);
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if !resize {
+            flags |= SWP_NOSIZE;
+        }
+        // SAFETY: move only this viewer's HWND on its original monitor. User32
+        // dispatches nested WM_SIZE on this thread. Layout of the video child
+        // proceeds normally, but this source write must not negotiate a viewport.
         unsafe {
-            if MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL)
-                != MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL)
-            {
+            if monitor.0.is_null() || MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) != monitor {
                 return false;
             }
-            if SetWindowPos(
-                self.hwnd,
-                None,
-                to[0],
-                to[1],
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-            )
-            .is_err()
+            let previous = self.state.exact_video_resize.replace(true);
+            let result = SetWindowPos(self.hwnd, None, to[0], to[1], width, height, flags);
+            self.state.exact_video_resize.set(previous);
+            if result.is_err()
+                || MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) != monitor
+                || GetDpiForWindow(self.hwnd) != dpi
             {
                 return false;
             }
         }
-        drag.last_local = to;
-        true
+        if resize {
+            let Some(mut view) = self
+                .state
+                .mapped_view
+                .get()
+                .filter(|v| v.attachment == attachment)
+            else {
+                return false;
+            };
+            let Some(viewport) = self.local_viewport(attachment) else {
+                return false;
+            };
+            view.last_viewport = Some(viewport);
+            self.state.mapped_view.set(Some(view));
+        }
+        outer(self.hwnd) == Some(to)
     }
 }
 
@@ -283,6 +499,8 @@ mod tests {
         assert_eq!(state.next(true), None);
     }
     fn drag() -> SourceDrag {
+        let sample = crate::test_support::header(1, 1);
+        let source = sample.mapping.window().unwrap().1.clone();
         SourceDrag {
             hit: RequestId::new(2).unwrap(),
             press: 10,
@@ -291,24 +509,33 @@ mod tests {
             image_down: [18, 24],
             attachment: 10,
             window: 20,
-            layout: 1,
-            source: [-100, 8],
-            local: [30, 10],
-            last_local: [30, 10],
+            source,
+            local: [30, 10, 194, 192],
+            last_local: [30, 10, 194, 192],
+            monitor: HMONITOR::default(),
             dpi: 144,
-            crop: [200, 100],
-            surface: [300, 150],
+            crop: [100, 100],
+            surface: [150, 150],
             confirmed: BTreeMap::new(),
+            applied: 0,
+            moved: false,
+            release_deadline: None,
             motion: Motion::default(),
         }
     }
     #[test]
     fn a_translated_window_cannot_double_the_distance_of_a_held_press() {
         let mut drag = drag();
-        assert_eq!(drag.destination([-80, 28]), Some([60, 40]));
-        drag.last_local = [60, 40];
-        assert_eq!(drag.destination([-60, 48]), Some([90, 70]));
-        assert_eq!(drag.destination([-100, 8]), Some([30, 10]));
+        assert_eq!(
+            drag.destination([20, 20, 120, 120]),
+            Some([60, 40, 224, 222])
+        );
+        drag.last_local = [60, 40, 224, 222];
+        assert_eq!(
+            drag.destination([40, 40, 140, 140]),
+            Some([90, 70, 254, 252])
+        );
+        assert_eq!(drag.destination([0, 0, 100, 100]), Some(drag.local));
         assert_eq!(
             drag.original_point(10, Some([-490, 132])),
             Some((drag.hit, [58, 64]))
@@ -323,6 +550,7 @@ mod tests {
             attachment,
             mapping_id: id,
             root_drag: hit,
+            root_resize: None,
             mapping: mapped.mapping.clone(),
             size: mapped.size,
         };
@@ -334,6 +562,194 @@ mod tests {
         }
         assert_eq!(drag.confirmed.len(), 32);
         assert!(!drag.confirmed.contains_key(&33));
-        assert_eq!(drag.confirmed.get(&65), Some(&[0, 0]));
+        assert_eq!(drag.confirmed[&65].geometry.window, [0, 0, 100, 100]);
+    }
+
+    fn frame(id: u64, rect: [i32; 4]) -> VideoHeader {
+        let mut h = crate::test_support::header(id, 1);
+        let ViewMapping::Window {
+            geometry, surfaces, ..
+        } = &mut h.mapping
+        else {
+            unreachable!()
+        };
+        geometry.window = rect;
+        geometry.client = rect;
+        geometry.layout_revision = id;
+        geometry.capture_origin = [rect[0], rect[1]];
+        surfaces[0].geometry = geometry.clone();
+        h.size = size(rect).unwrap().map(|n| n as u32);
+        h
+    }
+
+    fn marked(h: &VideoHeader, drag: &SourceDrag) -> ServerEvent {
+        ServerEvent::Mapping {
+            attachment: h.attachment,
+            mapping_id: h.mapping_id,
+            root_drag: None,
+            root_resize: Some(drag.hit),
+            mapping: h.mapping.clone(),
+            size: h.size,
+        }
+    }
+
+    #[test]
+    fn only_the_bound_press_can_bridge_the_two_up_deliveries() {
+        let mut handles = [0u8; 2];
+        let surface = HWND(std::ptr::from_mut(&mut handles[0]).cast());
+        let other = HWND(std::ptr::from_mut(&mut handles[1]).cast());
+        let press = |down, held, capture| NativePress::classify(down, held, 7, capture, surface);
+        assert_eq!(press(true, Some(7), surface), NativePress::Held);
+        assert_eq!(
+            press(false, Some(7), surface),
+            NativePress::AwaitingButtonUp
+        );
+        assert_eq!(press(false, None, HWND::default()), NativePress::Released);
+        assert_eq!(press(false, Some(8), surface), NativePress::Lost);
+        assert_eq!(press(true, None, HWND::default()), NativePress::Lost);
+        assert_eq!(press(false, None, other), NativePress::Lost);
+    }
+
+    #[test]
+    fn resize_requires_the_same_press_and_one_active_root_surface() {
+        let mut d = drag();
+        let h = frame(7, [-20, 0, 100, 100]);
+        let mut unrelated = marked(&h, &d);
+        if let ServerEvent::Mapping { root_resize, .. } = &mut unrelated {
+            *root_resize = RequestId::new(99);
+        }
+        d.observe(&unrelated);
+        let mut ambiguous = marked(&h, &d);
+        if let ServerEvent::Mapping { root_drag, .. } = &mut ambiguous {
+            *root_drag = Some(d.hit);
+        }
+        d.observe(&ambiguous);
+        assert!(matches!(d.frame(&h), Follow::Wait));
+        let mut reject = |header: &VideoHeader| {
+            d.observe(&marked(header, &d));
+            assert!(d.confirmed.is_empty());
+            assert!(matches!(d.frame(header), Follow::End));
+        };
+        let mut other_attachment = h.clone();
+        other_attachment.attachment += 1;
+        reject(&other_attachment);
+        let mut variant = |change: fn(&mut Vec<anyremote_session::media::SurfaceMapping>)| {
+            let mut invalid = h.clone();
+            let ViewMapping::Window { surfaces, .. } = &mut invalid.mapping else {
+                unreachable!()
+            };
+            change(surfaces);
+            reject(&invalid);
+        };
+        variant(|surfaces| surfaces[0].foreground = false);
+        variant(|surfaces| surfaces[0].enabled = false);
+        variant(|surfaces| surfaces.push(surfaces[0].clone()));
+        d.observe(&marked(&h, &d));
+        let mut wrong_size = h;
+        wrong_size.size[0] -= 1;
+        assert!(matches!(d.frame(&wrong_size), Follow::End));
+    }
+
+    #[test]
+    fn four_physical_edges_use_the_original_anchor_and_only_matching_presentations() {
+        let mut d = drag();
+        let left = frame(2, [-14, 0, 100, 100]);
+        assert!(matches!(d.frame(&left), Follow::Wait));
+        d.observe(&marked(&left, &d));
+        assert!(matches!(d.frame(&left), Follow::Apply([9, 10, 194, 192])));
+        let right = frame(3, [0, 0, 121, 100]);
+        d.observe(&marked(&right, &d));
+        assert!(matches!(d.frame(&right), Follow::Apply([30, 10, 225, 192])));
+        let top = frame(4, [0, -6, 100, 100]);
+        d.observe(&marked(&top, &d));
+        assert!(matches!(d.frame(&top), Follow::Apply([30, 1, 194, 192])));
+        let bottom = frame(5, [0, 0, 100, 114]);
+        d.observe(&marked(&bottom, &d));
+        assert!(matches!(
+            d.frame(&bottom),
+            Follow::Apply([30, 10, 194, 213])
+        ));
+        d.observe(&marked(&left, &d));
+        assert!(matches!(d.frame(&left), Follow::Wait));
+        let mismatch = frame(6, [2, 2, 120, 120]);
+        d.observe(&marked(&mismatch, &d));
+        assert!(matches!(d.frame(&frame(6, [0, 0, 120, 120])), Follow::End));
+        assert!(d.destination([1, 0, 0, 100]).is_none());
+        assert!(d.destination([0, 0, i32::MAX, i32::MAX]).is_none());
+    }
+
+    #[test]
+    fn short_resize_only_accepts_the_bound_final_geometry_after_up_without_sending_input() {
+        let mut d = drag();
+        let now = Instant::now();
+        assert!(!d.release(d.press, now));
+        d.queue([320, 24]);
+        assert!(!d.release(d.press + 1, now));
+        assert!(d.release(d.press, now));
+        let deadline = d.release_deadline().unwrap();
+        assert!(deadline > now && deadline <= now + Duration::from_secs(2));
+        d.queue([400, 22]);
+        assert!(d.next(true).is_none());
+        assert!(d.original_point(d.press, Some([300, 20])).is_none());
+        let last = frame(9, [0, 0, 100, 100]); // returned to the DOWN dimensions
+        assert!(matches!(d.frame(&last), Follow::Wait));
+        let mut movement = marked(&last, &d);
+        if let ServerEvent::Mapping {
+            root_drag,
+            root_resize,
+            ..
+        } = &mut movement
+        {
+            *root_drag = root_resize.take();
+        }
+        d.observe(&movement);
+        assert!(d.confirmed.is_empty());
+        d.observe(&marked(&last, &d));
+        assert!(matches!(d.frame(&last),Follow::Apply(r) if r==d.local));
+    }
+
+    #[test]
+    fn source_resize_on_an_owned_hwnd_does_not_request_a_viewport_or_reset_input() {
+        let _class = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let source = crate::test_support::window(true, 1);
+        viewer.configure_mapping(10, &source).unwrap();
+        drain();
+        let before = outer(viewer.hwnd).unwrap();
+        let [w, h] = size(before).unwrap();
+        let to = [
+            before[0] - 10,
+            before[1] - 8,
+            before[2] + 21,
+            before[3] + 14,
+        ];
+        // SAFETY: all operations are on this hidden, never-activated test window.
+        unsafe {
+            let monitor = MonitorFromWindow(viewer.hwnd, MONITOR_DEFAULTTONULL);
+            let dpi = GetDpiForWindow(viewer.hwnd);
+            assert!(viewer.apply_source_bounds(10, monitor, dpi, before, to));
+            assert_eq!(outer(viewer.hwnd), Some(to));
+            SendMessageW(viewer.hwnd, WM_SIZE, None, None);
+            assert!(!drain().iter().any(|e| matches!(
+                e,
+                Event::Viewport { .. } | Event::Focus(_) | Event::WindowMode { .. }
+            )));
+            SetWindowPos(
+                viewer.hwnd,
+                None,
+                before[0],
+                before[1],
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+            assert!(
+                drain()
+                    .iter()
+                    .any(|e| matches!(e, Event::Viewport { attachment: 10, .. }))
+            );
+            assert!(!IsWindowVisible(viewer.hwnd).as_bool());
+        }
     }
 }

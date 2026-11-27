@@ -167,6 +167,146 @@ pub(super) fn reset(core: &mut ClientCore) -> (RequestId, u64, u64) {
 }
 
 #[test]
+fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release() {
+    use crate::input_state::Pointer;
+    use anyremote_input::Button;
+
+    let mut core = active();
+    let now = Instant::now();
+    let (reset_id, sequence, epoch) = reset(&mut core);
+    let accepted = |request_id, sequence, buttons| ServerEvent::InputResult {
+        request_id,
+        attachment: 10,
+        sequence,
+        outcome: InputOutcome::Accepted,
+        state: Some(InputSnapshot {
+            buttons,
+            ..state(epoch, true)
+        }),
+        cleanup: None,
+    };
+    core.server(accepted(reset_id, Some(sequence), vec![]), now)
+        .unwrap();
+    let left = Button::Left;
+    let button = |down| Pointer::Button {
+        button: left,
+        down,
+        point: [90, 90],
+    };
+    let hit = id(core
+        .control(
+            0,
+            Command::WindowHitTest {
+                attachment: 10,
+                mapping_id: 1,
+                window_id: 20,
+                point: [90, 90],
+            },
+            now,
+        )
+        .unwrap());
+    core.server(
+        ServerEvent::WindowHitTest {
+            request_id: hit,
+            attachment: 10,
+            mapping_id: 1,
+            window_id: 20,
+            point: [90, 90],
+            hit: anyremote_session::WindowHit::Client,
+            supports_root_drag: true,
+        },
+        now,
+    )
+    .unwrap();
+    let down = core.input.pointer(1, button(true)).unwrap();
+    let down_id = core
+        .send_bound_input(vec![0], down, Some(hit), now)
+        .unwrap();
+
+    let mut resized = header(2, 2);
+    resized.size = [140, 170];
+    let geometry = crate::test_support::geometry(&mut resized);
+    geometry.window = [0, 0, 140, 170];
+    geometry.client = geometry.window;
+    geometry.layout_revision = 2;
+    let mut source = window(true, 2);
+    source.geometry = geometry.clone();
+    crate::test_support::surfaces(&mut resized)[0].geometry = source.geometry.clone();
+    core.server(ServerEvent::WindowChanged { window: source }, now)
+        .unwrap();
+    core.resume_input(Some(&resized), now).unwrap();
+    core.server(
+        ServerEvent::Mapping {
+            attachment: 10,
+            mapping_id: resized.mapping_id,
+            size: resized.size,
+            root_resize: Some(hit),
+            root_drag: None,
+            mapping: resized.mapping,
+        },
+        now,
+    )
+    .unwrap();
+    // Input replies and geometry updates travel independently. A newer scene
+    // arriving before the DOWN reply must not reset or replay the physical press.
+    core.server(accepted(down_id, None, vec![left.into()]), now)
+        .unwrap();
+    assert!(core.input.synchronized() && core.input.owns_button(left));
+    assert_eq!(core.input.epoch(), epoch);
+
+    let point = [108, 112];
+    let motion = core.input.pointer(2, Pointer::Move(point)).unwrap();
+    let motion_id = core
+        .send_bound_input(vec![0], motion, Some(hit), now)
+        .unwrap();
+    let up = core.input.pointer(2, button(false)).unwrap();
+    core.send_input(vec![0], up, now).unwrap();
+    // The last tagged motion can still be in flight when WM_LBUTTONUP arrives.
+    core.server(accepted(motion_id, None, vec![left.into()]), now)
+        .unwrap();
+    assert!(!core.input.owns_button(left));
+    assert!(core.input.pointer(2, button(false)).is_none());
+    let sent: Vec<_> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| {
+            if let Effect::Input(input) = e {
+                Some(input)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let [down, motion, up] = sent.as_slice() else {
+        panic!("unexpected input: {sent:?}");
+    };
+    assert_eq!(
+        (down.observe_root_drag, down.observe_root_resize),
+        (Some(hit), true)
+    );
+    assert_eq!(
+        (motion.observe_root_drag, motion.observe_root_resize),
+        (Some(hit), false)
+    );
+    assert_eq!(
+        (up.observe_root_drag, up.observe_root_resize),
+        (None, false)
+    );
+    assert!(matches!(
+        up.command,
+        InputCommand::Button {
+            mapping_id: 2,
+            button: anyremote_session::Button::Left,
+            down: false,
+            ..
+        }
+    ));
+    for input in &sent {
+        input.validate().unwrap()
+    }
+}
+
+#[test]
 fn rejected_release_is_terminal_and_never_retries_itself() {
     let mut core = active();
     core.release(Instant::now()).unwrap();

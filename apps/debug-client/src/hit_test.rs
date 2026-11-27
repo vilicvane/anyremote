@@ -13,6 +13,13 @@ use std::{
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
     Pointer(Pointer, u64),
+    /// Screen coordinates remain valid past the previous image edge. The
+    /// ordinary route only forwards a move when it has a new mapped point.
+    Motion {
+        screen: [i32; 2],
+        point: Option<[i32; 2]>,
+        press: u64,
+    },
     Key(RawKey),
 }
 
@@ -134,13 +141,33 @@ impl HitTest {
                 _ => {}
             }
         }
-        if matches!(input, Input::Pointer(Pointer::Move(_), _))
-            && matches!(
-                self.following.back(),
-                Some(Input::Pointer(Pointer::Move(_), _))
-            )
-        {
-            self.following.pop_back();
+        match (self.following.back_mut(), input) {
+            (
+                Some(Input::Motion {
+                    screen: previous_screen,
+                    point: previous_point,
+                    press: previous_press,
+                }),
+                Input::Motion {
+                    screen,
+                    point,
+                    press,
+                },
+            ) if *previous_press == press => {
+                *previous_screen = screen;
+                if point.is_some() {
+                    *previous_point = point;
+                }
+                return true;
+            }
+            (
+                Some(Input::Pointer(Pointer::Move(previous), previous_press)),
+                Input::Pointer(Pointer::Move(point), press),
+            ) if *previous_press == press => {
+                *previous = point;
+                return true;
+            }
+            _ => {}
         }
         if self.following.len() >= 32 {
             return false;
@@ -200,6 +227,85 @@ mod tests {
             },
             press,
         )
+    }
+    fn motion(press: u64, x: i32, mapped_x: Option<i32>) -> Input {
+        Input::Motion {
+            screen: [x, -100],
+            point: mapped_x.map(|mapped| [mapped, 15]),
+            press,
+        }
+    }
+    #[test]
+    fn coalesced_motion_keeps_the_raw_position_and_last_ordinary_move() {
+        let mut test = query(Instant::now());
+        for x in 0..100 {
+            assert!(test.push(motion(41, x, Some(x))));
+        }
+        for x in 100..200 {
+            assert!(test.push(motion(41, x, None)));
+        }
+        assert!(matches!(
+            test.following.make_contiguous(),
+            [Input::Motion {
+                screen: [199, -100],
+                point: Some([99, 15]),
+                press: 41
+            }]
+        ));
+        assert!(test.push(motion(41, 90, Some(90))));
+        assert!(matches!(
+            test.following.make_contiguous(),
+            [Input::Motion {
+                screen: [90, -100],
+                point: Some([90, 15]),
+                press: 41
+            }]
+        ));
+    }
+    #[test]
+    fn buffered_motion_stays_on_its_side_of_chords_releases_and_press_changes() {
+        let mut test = query(Instant::now());
+        let ctrl = RawKey::from_win32_message(0x100, 0xa2, 0x001d0001).unwrap();
+        for input in [
+            motion(41, -10, None),
+            Input::Key(ctrl),
+            motion(41, -20, None),
+            button(41, false),
+            motion(0, -30, None),
+            motion(42, -40, None),
+        ] {
+            assert!(test.push(input));
+        }
+        assert!(test.chord && test.released);
+        assert!(matches!(
+            test.following.make_contiguous(),
+            [
+                Input::Motion {
+                    screen: [-10, -100],
+                    press: 41,
+                    ..
+                },
+                Input::Key(_),
+                Input::Motion {
+                    screen: [-20, -100],
+                    press: 41,
+                    ..
+                },
+                Input::Pointer(Pointer::Button { down: false, .. }, 41),
+                Input::Motion {
+                    screen: [-30, -100],
+                    press: 0,
+                    ..
+                },
+                Input::Motion {
+                    screen: [-40, -100],
+                    press: 42,
+                    ..
+                },
+            ]
+        ));
+        assert!(!test.consume_local_press());
+        assert_eq!(test.following.len(), 2);
     }
     #[test]
     fn host_must_echo_the_press_and_painted_scene_must_still_match() {

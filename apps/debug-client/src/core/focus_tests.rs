@@ -77,6 +77,7 @@ fn explicit_stdio_focus_recovers_once_after_cleanup_and_fresh_presented_mapping(
     core.server(
         ServerEvent::Mapping {
             root_drag: None,
+            root_resize: None,
             attachment: 10,
             mapping_id: 4,
             size: old.size,

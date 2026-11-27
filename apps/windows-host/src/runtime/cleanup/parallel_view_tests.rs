@@ -146,6 +146,7 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
         .input_epoch_floor = 7;
     let reset = |sequence, epoch| InputRequest {
         observe_root_drag: None,
+        observe_root_resize: false,
         id: RequestId::new(115).unwrap(),
         attachment: 1,
         command: InputCommand::Keyboard {

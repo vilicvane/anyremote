@@ -481,6 +481,7 @@ fn runtime_late_broker_release_and_changed_publish_completed_live_lease() {
             connection,
             request: InputRequest {
                 observe_root_drag: None,
+                observe_root_resize: false,
                 id: RequestId::new(500).unwrap(),
                 attachment,
                 command: InputCommand::Release,
@@ -572,6 +573,7 @@ fn runtime_late_broker_release_and_changed_publish_completed_live_lease() {
                 connection,
                 request: InputRequest {
                     observe_root_drag: None,
+                    observe_root_resize: false,
                     id: RequestId::new(501).unwrap(),
                     attachment,
                     command: InputCommand::Release,
@@ -659,6 +661,7 @@ fn runtime_adopts_helper_cleanup_and_publishes_completion_without_another_releas
         connection,
         request: InputRequest {
             observe_root_drag: None,
+            observe_root_resize: false,
             id: RequestId::new(600).unwrap(),
             attachment,
             command: InputCommand::Button {
@@ -799,6 +802,7 @@ fn explicit_broker_release_reobserves_once_without_a_notice_driven_retry_loop() 
         connection,
         request: InputRequest {
             observe_root_drag: None,
+            observe_root_resize: false,
             id: RequestId::new(601).unwrap(),
             attachment,
             command: InputCommand::Release,
@@ -1186,6 +1190,7 @@ fn runtime_displaced_input_routes_do_not_republish_release_or_available_leases()
                 connection,
                 request: InputRequest {
                     observe_root_drag: None,
+                    observe_root_resize: false,
                     id: RequestId::new(id).unwrap(),
                     attachment,
                     command,
@@ -1301,6 +1306,7 @@ fn runtime_async_release_completion_is_published_before_reply_and_queued_reset()
             connection,
             request: InputRequest {
                 observe_root_drag: None,
+                observe_root_resize: false,
                 id: RequestId::new(id).unwrap(),
                 attachment,
                 command,
@@ -1441,6 +1447,7 @@ fn runtime_release_reply_uses_latest_cleanup_from_the_same_broker_drain() {
         connection,
         request: InputRequest {
             observe_root_drag: None,
+            observe_root_resize: false,
             id: RequestId::new(720).unwrap(),
             attachment,
             command: InputCommand::Release,
@@ -1544,6 +1551,7 @@ fn runtime_release_reply_retains_combined_text_cleanup_after_helper_completion()
         connection,
         request: InputRequest {
             observe_root_drag: None,
+            observe_root_resize: false,
             id: RequestId::new(730).unwrap(),
             attachment,
             command: InputCommand::Release,

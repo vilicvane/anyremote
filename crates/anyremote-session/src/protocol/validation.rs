@@ -260,6 +260,23 @@ impl InputRequest {
                 "observed drag requires the matching earlier hit and pointer motion or left DOWN"
             );
         }
+        if self.observe_root_resize {
+            anyhow::ensure!(
+                self.observe_root_drag.is_some()
+                    && matches!(
+                        self.command,
+                        InputCommand::BeginClick {
+                            button: super::Button::Left,
+                            ..
+                        } | InputCommand::Button {
+                            button: super::Button::Left,
+                            down: true,
+                            ..
+                        }
+                    ),
+                "observed resize requires an opted-in earlier hit and left DOWN"
+            );
+        }
         match &self.command {
             InputCommand::Text { epoch, command } => {
                 anyhow::ensure!(*epoch != 0, "text requires a nonzero input epoch");
@@ -633,6 +650,7 @@ impl ServerEvent {
                 mapping,
                 size,
                 root_drag,
+                root_resize,
             } => {
                 anyhow::ensure!(
                     *attachment != 0
@@ -641,8 +659,12 @@ impl ServerEvent {
                     "invalid mapping identity or extent"
                 );
                 mapping.validate(*size)?;
-                if root_drag.is_some() {
-                    anyhow::ensure!(mapping.window().is_some_and(|(root,_,surfaces)|matches!(surfaces,[s] if s.window_id==root && s.enabled && s.foreground)), "observed drag requires a single active root");
+                anyhow::ensure!(
+                    root_drag.is_none() || root_resize.is_none(),
+                    "observed move and resize are mutually exclusive"
+                );
+                if root_drag.is_some() || root_resize.is_some() {
+                    anyhow::ensure!(mapping.window().is_some_and(|(root,_,surfaces)|matches!(surfaces,[s] if s.window_id==root && s.enabled && s.foreground)), "observed move or resize requires a single active root");
                 }
             }
             Self::Activation {

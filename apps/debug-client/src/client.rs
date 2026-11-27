@@ -138,6 +138,9 @@ struct Client {
     desktop_picture: Option<(u64, u64)>,
     reported_attachment: Option<u64>,
     hit_test: Option<HitTest>,
+    // Geometry at DOWN, before waiting for the remote hit result. The source
+    // may take this press only after a matching offer on the same scene.
+    hit_drag: Option<crate::viewer::SourceDrag>,
     source_drag: Option<crate::viewer::SourceDrag>,
     viewport: ViewportState,
     restoration: Option<viewport_state::Restoration>,
@@ -1843,28 +1846,6 @@ impl Client {
             .in_frame(header)
             .filter(|p| in_view(*p, header.size, &header.mapping));
         let signed = local.signed_in_frame(header);
-        let tracked_up = matches!(event, viewer::Event::Button(_, Button::Left, false))
-            && self.source_drag.is_some();
-        if matches!(event, viewer::Event::Move(_)) || tracked_up {
-            if let Some(drag) = &mut self.source_drag
-                && let Some((_, point)) = drag.original_point(local.press, local.screen)
-                && self.core.input.owns_button(Button::Left)
-            {
-                drag.queue(point);
-                self.flush_drag_motion(tracked_up)?;
-                if !tracked_up {
-                    return Ok(());
-                }
-            }
-        } else {
-            self.source_drag = None;
-        }
-        if tracked_up {
-            self.source_drag = None;
-        }
-        let Some(header) = self.view.video.header() else {
-            return Ok(());
-        };
         let mut final_move = None;
         let pointer = match event {
             viewer::Event::Move(_) => {
@@ -1873,6 +1854,15 @@ impl Client {
                 } else {
                     visible
                 };
+                if local.press != 0
+                    && let Some(screen) = local.screen
+                {
+                    return self.physical_input(PhysicalInput::Motion {
+                        point,
+                        screen,
+                        press: local.press,
+                    });
+                }
                 let Some(point) = point else { return Ok(()) };
                 Pointer::Move(point)
             }
@@ -1887,7 +1877,7 @@ impl Client {
                 }
             }
             viewer::Event::Button(_, button, false) => {
-                if self.drag.owns(button) && !tracked_up {
+                if self.drag.owns(button) {
                     final_move = signed.and_then(|p| self.drag.motion(header, p));
                 }
                 let Some(point) = self.drag.up(button).or(visible) else {
@@ -1912,7 +1902,22 @@ impl Client {
             }
             _ => unreachable!(),
         };
-        if let Some(p) = final_move {
+        if matches!(
+            pointer,
+            Pointer::Button {
+                button: Button::Left,
+                down: false,
+                ..
+            }
+        ) && local.press != 0
+            && let Some(screen) = local.screen
+        {
+            self.physical_input(PhysicalInput::Motion {
+                point: final_move,
+                screen,
+                press: local.press,
+            })?;
+        } else if let Some(p) = final_move {
             self.physical_input(PhysicalInput::Pointer(Pointer::Move(p), local.press))?;
         }
         self.physical_input(PhysicalInput::Pointer(pointer, local.press))
@@ -1959,9 +1964,6 @@ impl Client {
     }
 
     fn physical_input(&mut self, input: PhysicalInput) -> Result<()> {
-        if matches!(input, PhysicalInput::Key(_)) {
-            self.source_drag = None;
-        }
         if let Some(test) = self.hit_test.as_mut() {
             if !test.push(input) {
                 self.cancel_pointer_gesture();
@@ -1971,6 +1973,7 @@ impl Client {
         }
         let (pointer, press) = match input {
             PhysicalInput::Key(raw) => {
+                self.source_drag = None;
                 return self.key(
                     0,
                     raw,
@@ -1979,11 +1982,39 @@ impl Client {
                         && self.core.foreground(),
                 );
             }
+            PhysicalInput::Motion {
+                screen,
+                point,
+                press,
+            } => {
+                if self.core.input.owns_button(Button::Left)
+                    && let Some(drag) = self.source_drag.as_mut()
+                    && let Some((_, original)) = drag.original_point(press, Some(screen))
+                {
+                    drag.queue(original);
+                    return self.flush_drag_motion(false);
+                }
+                let Some(point) = point else { return Ok(()) };
+                (Pointer::Move(point), press)
+            }
             PhysicalInput::Pointer(pointer, press) => (pointer, press),
         };
         let Some(header) = self.view.video.header().cloned() else {
             return Ok(());
         };
+        let release = matches!(
+            pointer,
+            Pointer::Button {
+                button: Button::Left,
+                down: false,
+                ..
+            }
+        );
+        if release && self.source_drag.is_some() {
+            self.flush_drag_motion(true)?;
+        } else if !matches!(pointer, Pointer::Move(_)) {
+            self.source_drag = None;
+        }
         if self.observer.is_some()
             && press != 0
             && let Pointer::Button {
@@ -2006,14 +2037,29 @@ impl Client {
                 },
                 now,
             )?;
+            self.hit_drag = anyremote_session::RequestId::new(request).and_then(|hit| {
+                self.view
+                    .viewer
+                    .observe_drag(hit, press, self.core.input.epoch(), point, &header)
+            });
             self.hit_test = Some(HitTest::new(request, root, point, press, &header, now));
             return Ok(());
         }
-        self.forward_pointer(&header, pointer)
+        self.forward_pointer(&header, pointer)?;
+        // Release the real button immediately. Only its measured final geometry
+        // may still be in transit after native capture ends.
+        if release
+            && let Some(drag) = &mut self.source_drag
+            && !drag.release(press, Instant::now())
+        {
+            self.source_drag = None;
+        }
+        Ok(())
     }
 
     fn cancel_pointer_gesture(&mut self) {
         self.source_drag = None;
+        self.hit_drag = None;
         self.view.selection_press = None;
         self.hit_test = None;
         self.drag = Default::default();
@@ -2062,6 +2108,7 @@ impl Client {
             return Ok(());
         }
         let mut test = self.hit_test.take().expect("matched pending hit test");
+        let tracking = self.hit_drag.take();
         let Some((header, hit)) = self.hit_frame(&test).zip(test.result(event)) else {
             self.cancel_pointer_gesture();
             if let ServerEvent::Error { error, .. } = event {
@@ -2071,7 +2118,6 @@ impl Client {
             return Ok(());
         };
         if !test.chord
-            && !test.released
             && let ServerEvent::WindowHitTest {
                 supports_root_drag: true,
                 hit: anyremote_session::WindowHit::Client,
@@ -2083,13 +2129,7 @@ impl Client {
             && self.core.foreground()
             && self.input_geometry_ready()
             && let Some(request) = anyremote_session::RequestId::new(test.request)
-            && let Some(tracking) = self.view.viewer.observe_drag(
-                request,
-                test.press,
-                self.core.input.epoch(),
-                test.point,
-                &header,
-            )
+            && let Some(tracking) = tracking.filter(|drag| drag.epoch == self.core.input.epoch())
         {
             let pointer = Pointer::Button {
                 point: test.point,
@@ -2196,6 +2236,14 @@ impl Client {
         self.pointer(0, pointer)
     }
     fn flush_pointer(&mut self) -> Result<()> {
+        if self
+            .source_drag
+            .as_ref()
+            .and_then(|drag| drag.release_deadline())
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            self.source_drag = None;
+        }
         if self.hit_test.as_ref().is_some_and(|test| {
             !self.core.remote_allowed()
                 || !self.core.input.focused()
@@ -2452,6 +2500,7 @@ fn run_viewer(
         desktop_picture: None,
         reported_attachment: None,
         hit_test: None,
+        hit_drag: None,
         source_drag: None,
         viewport: ViewportState::default(),
         restoration: None,
@@ -2628,6 +2677,10 @@ impl ViewerPump {
             client.view.video.deadline(),
             client.core.input.deadline(),
             client.hit_test.as_ref().map(|test| test.deadline),
+            client
+                .source_drag
+                .as_ref()
+                .and_then(|drag| drag.release_deadline()),
         ]
         .into_iter()
         .flatten()

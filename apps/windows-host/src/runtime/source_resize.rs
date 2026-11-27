@@ -1,0 +1,133 @@
+//! Evidence used while the exact root owns a native move/size loop.
+use anyremote_windows_control::{Rect, WindowSnapshot};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) enum Motion {
+    #[default]
+    Undecided,
+    Translating,
+    Resizing(Edges),
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Edges {
+    horizontal: Fixed,
+    vertical: Fixed,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Fixed {
+    #[default]
+    Undetermined,
+    Start,
+    End,
+}
+
+impl Fixed {
+    fn observe(self, start: (i32, i32), end: (i32, i32)) -> Option<Self> {
+        let side = match (start.0 == start.1, end.0 == end.1) {
+            (true, true) => return Some(self),
+            (true, false) => Self::Start,
+            (false, true) => Self::End,
+            (false, false) => return None,
+        };
+        (self == Self::Undetermined || self == side).then_some(side)
+    }
+}
+
+impl Edges {
+    /// Windows can snap to APP size increments. Compare measured rectangles,
+    /// retaining the fixed side of each axis even on a return to the DOWN size.
+    fn observe(self, old: Rect, new: Rect) -> Option<Self> {
+        if new.left >= new.right || new.top >= new.bottom {
+            return None;
+        }
+        Some(Self {
+            horizontal: self
+                .horizontal
+                .observe((old.left, new.left), (old.right, new.right))?,
+            vertical: self
+                .vertical
+                .observe((old.top, new.top), (old.bottom, new.bottom))?,
+        })
+    }
+}
+
+fn insets(window: Rect, client: Rect) -> [i64; 4] {
+    [
+        i64::from(client.left) - i64::from(window.left),
+        i64::from(client.top) - i64::from(window.top),
+        i64::from(window.right) - i64::from(client.right),
+        i64::from(window.bottom) - i64::from(client.bottom),
+    ]
+}
+
+fn same_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
+    original.id == sample.id
+        && original.owner == sample.owner
+        && original.dpi == sample.dpi
+        && sample.foreground
+        && sample.visible
+        && sample.enabled
+        && !sample.minimized
+        && !sample.maximized
+        && sample.client.width() > 0
+        && sample.client.height() > 0
+        && insets(original.window, original.client) == insets(sample.window, sample.client)
+}
+
+impl Motion {
+    /// Called only for a validated root currently in its own system loop.
+    pub(super) fn observe(
+        self,
+        original: &WindowSnapshot,
+        current: &WindowSnapshot,
+        allow_resize: bool,
+    ) -> Option<Self> {
+        if !same_frame(original, current) {
+            return None;
+        }
+        if original.layout_matches(current) && !matches!(self, Self::Resizing(_)) {
+            return Some(if original.window != current.window {
+                Self::Translating
+            } else {
+                self
+            });
+        }
+        if !allow_resize || self == Self::Translating {
+            return None;
+        }
+        let edges = match self {
+            Self::Resizing(edges) => edges,
+            _ => Edges::default(),
+        };
+        let edges = edges.observe(original.window, current.window)?;
+        (edges != Edges::default()).then_some(Self::Resizing(edges))
+    }
+
+    /// A MOVE can refer to a still-presented frame from earlier in this press.
+    /// Only the proven transform can bridge that frame to the live window.
+    pub(super) fn admits(
+        self,
+        original: &WindowSnapshot,
+        earlier: &WindowSnapshot,
+        current: &WindowSnapshot,
+    ) -> bool {
+        match self {
+            Self::Translating => {
+                earlier.layout_matches(current)
+                    && earlier.position_revision != current.position_revision
+                    && earlier.window != current.window
+            }
+            Self::Resizing(edges) => {
+                same_frame(original, earlier)
+                    && (original.layout_revision..=current.layout_revision)
+                        .contains(&earlier.layout_revision)
+                    && edges.observe(original.window, earlier.window) == Some(edges)
+                    && (earlier.layout_revision != current.layout_revision
+                        || earlier.window != current.window)
+            }
+            Self::Undecided => false,
+        }
+    }
+}

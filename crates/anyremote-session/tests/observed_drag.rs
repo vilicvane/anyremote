@@ -28,7 +28,7 @@ fn observation_is_optional_and_only_follows_the_corresponding_earlier_left_press
     );
 }
 #[test]
-fn only_a_direct_client_area_hit_can_offer_source_translation() {
+fn only_an_eligible_client_area_hit_can_offer_source_observation() {
     let raw = json!({"WindowHitTest":{"request_id":2,"attachment":7,"mapping_id":1,"window_id":3,"point":[4,5],"hit":"Caption"}});
     let old: ServerEvent = from_value(raw.clone()).unwrap();
     assert_eq!(serde_json::to_value(old).unwrap(), raw);

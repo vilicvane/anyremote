@@ -3,9 +3,14 @@
 use super::*;
 use anyremote_session::WindowHit;
 use std::{sync::mpsc as channel, thread};
-use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::{
+    Foundation::{GetLastError, LPARAM, POINT, SetLastError, WIN32_ERROR, WPARAM},
+    Graphics::Gdi::MapWindowPoints,
+};
 #[path = "source_drag.rs"]
 mod source_drag;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy)]
 struct Query {
@@ -122,6 +127,7 @@ impl Runtime {
             point,
         };
         let work = self.hit_target(query)?;
+        self.hit_tests.drag.clear_released();
         self.hit_tests
             .sender
             .as_ref()
@@ -151,8 +157,8 @@ impl Runtime {
         // other GUI thread was answering. Validate the original binding again.
         self.hit_tests.drag.offered = None;
         let event = match result.and_then(|hit| self.hit_target(query).map(|work| (hit, work))) {
-            Ok(((hit, direct_client), work)) => {
-                if direct_client
+            Ok(((hit, observe_root), work)) => {
+                if observe_root
                     && let Ok(before) = work.target.snapshot()
                     && before.foreground
                     && !before.maximized
@@ -179,6 +185,26 @@ impl Runtime {
     }
 }
 
+/// WindowFromPoint can return a composition host even where Windows delivers a
+/// real press to content in its visible child. A root-only nonclient answer at
+/// such a pixel must not turn a tab or a button into a local frame gesture.
+fn window_at_pixel(root: HWND, screen: POINT) -> HWND {
+    // SAFETY: these User32 queries read existing window relationships and map
+    // one physical coordinate. They never send messages to a covering HWND.
+    unsafe {
+        let actual = WindowFromPoint(screen);
+        if actual != root {
+            return actual;
+        }
+        let mut local = [screen];
+        SetLastError(WIN32_ERROR(0));
+        if MapWindowPoints(None, Some(root), &mut local) == 0 && GetLastError().0 != 0 {
+            return HWND::default();
+        }
+        ChildWindowFromPointEx(root, local[0], CWP_SKIPINVISIBLE | CWP_SKIPDISABLED)
+    }
+}
+
 fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
     let _dpi = native::PhysicalPixels::new()?;
     let [x, y] = work.screen;
@@ -188,24 +214,28 @@ fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
     let packed = u32::from(packed_x as u16) | (u32::from(packed_y as u16) << 16);
     let root = work.target.hwnd();
     work.target.validate()?;
-    // SAFETY: this is a read-only probe of a physical screen pixel. Never send
-    // WM_NCHITTEST to an occluding or embedded window selected by that probe.
-    let actual = unsafe { WindowFromPoint(POINT { x, y }) };
+    let screen = POINT { x, y };
+    let actual = window_at_pixel(root, screen);
     if actual != root {
-        // SAFETY: IsChild checks current OS-managed HWND relationships only.
-        return Ok((
-            if unsafe { IsChild(root, actual).as_bool() } {
-                WindowHit::Client
-            } else {
-                // The regular click path can still activate an obscured window.
-                // Only its own authority and foreground checks can admit input.
-                WindowHit::Other
-            },
-            false,
-        ));
+        // A child can handle a tab drag itself or give the press to its root.
+        // Preserve its real input and only offer observation on the root's own
+        // GUI thread. No explicit hit-test message is sent to a borrowed child.
+        // SAFETY: these are value-only relationship and thread identity queries.
+        let observe = unsafe {
+            if !IsChild(root, actual).as_bool() {
+                return Ok((WindowHit::Other, false));
+            }
+            let thread = GetWindowThreadProcessId(root, None);
+            thread != 0 && GetWindowThreadProcessId(actual, None) == thread
+        };
+        work.target.validate()?;
+        if window_at_pixel(root, screen) != actual {
+            return Ok((WindowHit::Other, false));
+        }
+        return Ok((WindowHit::Client, observe));
     }
     let mut hit = 0usize;
-    // SAFETY: a lifetime-validated HWND receives only packed value coordinates.
+    // SAFETY: the query carries only packed value coordinates.
     // The OS writes the synchronous result into local storage. The deadline
     // limits time waiting for an unresponsive source GUI.
     let sent = unsafe {
@@ -220,9 +250,7 @@ fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
         )
     };
     work.target.validate()?;
-    // SAFETY: recheck the same physical point after the message returns. An
-    // unresponsive or newly covered window cannot authorize local frame moves.
-    if sent.0 == 0 || unsafe { WindowFromPoint(POINT { x, y }) } != root {
+    if sent.0 == 0 || window_at_pixel(root, screen) != root {
         return Ok((WindowHit::Other, false));
     }
     Ok((

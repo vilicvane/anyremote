@@ -297,6 +297,7 @@ fn retired_precedes_ready_and_old_view_cannot_replay_after_default_returns() {
             connection,
             request: InputRequest {
                 observe_root_drag: None,
+                observe_root_resize: false,
                 id: RequestId::new(902).unwrap(),
                 attachment,
                 command: InputCommand::Keyboard {

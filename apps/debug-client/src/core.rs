@@ -495,6 +495,18 @@ impl ClientCore {
         );
         self.effects.push(Effect::Input(InputRequest {
             observe_root_drag,
+            observe_root_resize: observe_root_drag.is_some()
+                && matches!(
+                    command,
+                    InputCommand::BeginClick {
+                        button: anyremote_session::Button::Left,
+                        ..
+                    } | InputCommand::Button {
+                        button: anyremote_session::Button::Left,
+                        down: true,
+                        ..
+                    }
+                ),
             id: wire,
             attachment,
             command,

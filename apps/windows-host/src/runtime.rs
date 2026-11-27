@@ -1261,6 +1261,7 @@ impl Runtime {
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
+        self.measure_released_resize(connection, request);
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
             let release_only = matches!(

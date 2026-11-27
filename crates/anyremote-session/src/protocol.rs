@@ -420,11 +420,16 @@ impl Command {
 pub struct InputRequest {
     pub id: RequestId,
     pub attachment: u64,
-    /// Opt in on left DOWN using a direct WindowHitTest offer. Following tagged
+    /// Opt in on left DOWN using an eligible WindowHitTest offer. Following tagged
     /// PointerMove coordinates are in that press's original image space. Input
     /// remains with the source until the ordinary button UP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe_root_drag: Option<RequestId>,
+    /// Also observe a source-owned root resize on this opted-in left DOWN.
+    /// Requires `observe_root_drag`; following tagged pointer moves omit this
+    /// flag and retain the original hit-test correlation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_root_resize: bool,
     pub command: InputCommand,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -907,7 +912,9 @@ pub enum ServerEvent {
         window_id: u64,
         point: [i32; 2],
         hit: WindowHit,
-        /// Present only for an eligible, directly observed HTCLIENT root hit.
+        /// Present only for an eligible source-owned Client hit, which may be
+        /// on a child in the root's GUI thread. It does not classify that child
+        /// as native caption or resize chrome.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_root_drag: bool,
     },
@@ -974,6 +981,11 @@ pub enum ServerEvent {
         /// the exact root's native move loop still own this translation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_drag: Option<RequestId>,
+        /// Identifies the opted-in hit test while its original left press and
+        /// the exact root's native resize loop own this window mapping. Mutually
+        /// exclusive with `root_drag`; never present on a desktop mapping.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_resize: Option<RequestId>,
     },
     Lease {
         lease: LeaseState,

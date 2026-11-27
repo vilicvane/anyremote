@@ -143,6 +143,7 @@ impl DesktopStream {
         }
         Ok(Some(ServerEvent::Mapping {
             root_drag: None,
+            root_resize: None,
             attachment: self.identity.id,
             mapping_id,
             mapping,
