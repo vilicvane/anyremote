@@ -222,6 +222,9 @@ impl InputState {
     pub fn owns_button(&self, button: Button) -> bool {
         self.buttons.contains(&button)
     }
+    pub fn has_pressed_buttons(&self) -> bool {
+        !self.buttons.is_empty()
+    }
     pub fn reconcile_released(&mut self, held: impl FnMut(anyremote_input::KeyIdentity) -> bool) {
         self.keyboard.reconcile_released(held);
     }

@@ -94,9 +94,16 @@ struct Pending {
     asset: Option<AssetRead>,
     ids: Vec<u64>,
     epoch: Option<u64>,
-    release: bool,
-    reset: bool,
+    input_kind: PendingInput,
     started: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingInput {
+    Other,
+    Release,
+    Reset,
+    Hover,
 }
 
 #[derive(Clone, Copy)]
@@ -361,8 +368,7 @@ impl ClientCore {
                 action: None,
                 ids,
                 epoch,
-                release: false,
-                reset: false,
+                input_kind: PendingInput::Other,
                 started: now,
             },
         );
@@ -487,9 +493,25 @@ impl ClientCore {
             .pending
             .get_mut(&wire.get())
             .expect("request registered");
-        pending.release = matches!(command, InputCommand::Release);
-        pending.reset = matches!(&command, InputCommand::Keyboard { events, .. }
-            if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]));
+        pending.input_kind = match &command {
+            InputCommand::Release => PendingInput::Release,
+            InputCommand::Keyboard { events, .. }
+                if matches!(
+                    events.as_slice(),
+                    [anyremote_session::KeyboardEvent::KeyboardReset { .. }]
+                ) =>
+            {
+                PendingInput::Reset
+            }
+            InputCommand::PointerMove { .. }
+                if observe_root_drag.is_none()
+                    && self.input.synchronized()
+                    && !self.input.has_pressed_buttons() =>
+            {
+                PendingInput::Hover
+            }
+            _ => PendingInput::Other,
+        };
         self.log(
             json!({"event":"send_input","wire_id":wire,"attachment":attachment,"command":command.diagnostic()}),
         );
@@ -1535,22 +1557,38 @@ impl ClientCore {
                 cleanup,
                 ..
             } if relevant_input => {
-                let is_current = pending
+                if let Some(pending) = pending
                     .as_ref()
-                    .is_some_and(|p| p.epoch == Some(self.input.epoch()));
-                if is_current {
+                    .filter(|p| p.epoch == Some(self.input.epoch()))
+                {
                     let invalid = if let Some(state) = state {
                         self.input
                             .snapshot(*sequence, &state.keyboard.clone().into())?
                     } else {
                         false
                     };
-                    if invalid || matches!(outcome, InputOutcome::Rejected { .. }) {
-                        let recovery = if pending.as_ref().is_some_and(|p| p.reset)
+                    // A post-capture hover can name the frame from before the drag.
+                    // Its rejection still completes the request. A synchronized,
+                    // empty Host snapshot means there is no input to release.
+                    let input_or_geometry_rejected = matches!(outcome,
+                        InputOutcome::Rejected { error } if matches!(error.code,
+                            anyremote_session::ErrorCode::InputRejected | anyremote_session::ErrorCode::StaleGeometry));
+                    let idle_hover = input_or_geometry_rejected
+                        && pending.input_kind == PendingInput::Hover
+                        && sequence.is_none()
+                        && cleanup.is_none()
+                        && state.as_ref().is_some_and(|s| {
+                            s.keyboard.epoch == self.input.epoch()
+                                && s.keyboard.synchronized
+                                && s.buttons.is_empty()
+                                && s.keyboard.pressed.is_empty()
+                        });
+                    if invalid || (matches!(outcome, InputOutcome::Rejected { .. }) && !idle_hover)
+                    {
+                        let recovery = if pending.input_kind == PendingInput::Reset
                             && matches!(cleanup, Some(CleanupResult::Complete))
                             && state.as_ref().is_some_and(|s| !s.keyboard.synchronized)
-                            && matches!(outcome, InputOutcome::Rejected { error }
-                                if matches!(error.code, anyremote_session::ErrorCode::InputRejected | anyremote_session::ErrorCode::StaleGeometry))
+                            && input_or_geometry_rejected
                         {
                             self.input.focus_recovery(now)
                         } else {
@@ -1569,8 +1607,7 @@ impl ClientCore {
                             self.control(0, Command::RequestKeyframe { attachment }, now)?;
                             self.log(json!({"event":"focus_recovery","attachment":attachment,
                                 "after_mapping":self.observed_mapping,"epoch":self.input.epoch()}));
-                        } else if cleanup.is_none() && !pending.as_ref().is_some_and(|p| p.release)
-                        {
+                        } else if cleanup.is_none() && pending.input_kind != PendingInput::Release {
                             self.send_input(vec![0], InputCommand::Release, now)?;
                         }
                         if failed_retry {

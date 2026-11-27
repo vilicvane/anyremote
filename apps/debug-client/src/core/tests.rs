@@ -381,6 +381,130 @@ fn rejection_without_cleanup_requests_one_release_but_pending_does_not() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Motion {
+    Hover,
+    ButtonHeld,
+    ObservedDrag,
+}
+
+fn reject_motion(
+    motion: Motion,
+    code: ErrorCode,
+    snapshot: impl FnOnce(u64) -> Option<InputSnapshot>,
+) -> (ClientCore, u64) {
+    let now = Instant::now();
+    let mut core = active();
+    let (reset_id, sequence, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputResult {
+            request_id: reset_id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    if matches!(motion, Motion::ButtonHeld) {
+        core.input
+            .pointer(
+                1,
+                crate::input_state::Pointer::Button {
+                    point: [20, 20],
+                    button: anyremote_input::Button::Left,
+                    down: true,
+                },
+            )
+            .unwrap();
+    }
+    let command = InputCommand::PointerMove {
+        epoch,
+        mapping_id: 2,
+        point: [44, 22],
+    };
+    let hit = matches!(motion, Motion::ObservedDrag).then(|| id(11));
+    let request = core.send_bound_input(vec![81], command, hit, now).unwrap();
+    core.take_effects();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: request,
+            attachment: 10,
+            sequence: None,
+            outcome: InputOutcome::Rejected {
+                error: Failure { code, ..error() },
+            },
+            state: snapshot(epoch),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    (core, epoch)
+}
+
+#[test]
+fn rejected_hover_on_an_old_frame_completes_without_releasing_idle_input() {
+    for code in [ErrorCode::InputRejected, ErrorCode::StaleGeometry] {
+        let (mut core, epoch) = reject_motion(Motion::Hover, code, |e| Some(state(e, true)));
+        let effects = core.take_effects();
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Input(_))));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Log(v)
+            if v["id"] == 81 && v["message"]["InputResult"]["outcome"]["Rejected"].is_object())));
+        assert_eq!(core.pending_count(), 0);
+        assert_eq!(core.input.epoch(), epoch);
+        assert!(core.input.synchronized());
+    }
+}
+
+#[test]
+fn rejected_motion_requires_cleanup_when_ownership_is_held_or_uncertain() {
+    use anyremote_session::{Button, KeyIdentity};
+    let idle = |epoch| Some(state(epoch, true));
+    let rejected = ErrorCode::InputRejected;
+    let key = KeyIdentity {
+        virtual_key: 65,
+        scan_code: 30,
+        extended: false,
+    };
+    for (mut core, _) in [
+        reject_motion(Motion::ButtonHeld, rejected, idle),
+        reject_motion(Motion::ObservedDrag, rejected, idle),
+        reject_motion(Motion::Hover, rejected, |e| {
+            let mut s = state(e, true);
+            s.keyboard.pressed.push(key);
+            Some(s)
+        }),
+        reject_motion(Motion::Hover, rejected, |e| {
+            Some(InputSnapshot {
+                buttons: vec![Button::Left],
+                ..state(e, true)
+            })
+        }),
+        reject_motion(Motion::Hover, rejected, |e| Some(state(e, false))),
+        reject_motion(Motion::Hover, rejected, |e| Some(state(e + 1, true))),
+        reject_motion(Motion::Hover, rejected, |_| None),
+        reject_motion(Motion::Hover, ErrorCode::NotForeground, idle),
+    ] {
+        assert!(!core.input.synchronized());
+        assert_eq!(
+            core.take_effects()
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Effect::Input(InputRequest {
+                        command: InputCommand::Release,
+                        ..
+                    })
+                ))
+                .count(),
+            1
+        );
+    }
+}
+
 #[test]
 fn old_input_reply_push_and_old_attachment_cannot_invalidate_new_epoch() {
     let mut core = active();
