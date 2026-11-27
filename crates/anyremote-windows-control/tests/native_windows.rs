@@ -238,6 +238,49 @@ fn inspect(tracker: &WindowTracker, window: &TrackedWindow) -> TestResult {
     Ok(())
 }
 
+fn check_moving_layout(tracker: &WindowTracker, tracked: &TrackedWindow) -> TestResult {
+    let initial = snapshot(tracker, tracked)?;
+    let expected_layout = initial.layout_revision;
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> TestResult {
+        let reader = scope.spawn(|| -> TestResult {
+            start.wait();
+            for _ in 0..1024 {
+                match tracked.snapshot() {
+                    Ok(sample) => assert_eq!(
+                        expected_layout, sample.layout_revision,
+                        "translation changed layout: {sample:?}"
+                    ),
+                    Err(Error::StateChanged) => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
+        });
+        start.wait();
+        for step in 0..512 {
+            let offset = if step % 2 == 0 { 40 } else { 0 };
+            // SAFETY: only translate our own window on the never-activated desktop.
+            unsafe {
+                SetWindowPos(
+                    tracked.hwnd(),
+                    None,
+                    initial.window.left + offset,
+                    initial.window.top + offset,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+        }
+        reader.join().expect("geometry reader panicked")
+    })?;
+    // A bad intermediate read would permanently advance the layout revision,
+    // including after the window returned to its original position.
+    assert!(initial.layout_matches(&snapshot(tracker, tracked)?));
+    Ok(())
+}
+
 fn discover(tracker: &WindowTracker) -> TestResult<DesktopSnapshot> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -399,6 +442,7 @@ fn isolated_windows_keep_identity_and_separate_position_from_layout() {
         assert_eq!(moved.layout_revision, initial.layout_revision);
         assert_eq!(moved.window.width(), initial.window.width());
         assert_eq!(moved.window.height(), initial.window.height());
+        check_moving_layout(&tracker, &tracked)?;
 
         let before_resize = tracker.revision();
         // SAFETY: resizing this fixture cannot activate or reorder user windows.

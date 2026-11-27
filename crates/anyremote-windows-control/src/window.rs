@@ -12,10 +12,9 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, SetLastError,
-            WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
+            CloseHandle, GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0,
+            WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
-        Graphics::Gdi::MapWindowPoints,
         System::{
             StationsAndDesktops::*,
             Threading::{
@@ -843,33 +842,18 @@ impl TrackedWindow {
         }
         let _context = DpiContext(context);
         let hwnd = self.hwnd();
-        let mut window = RECT::default();
-        let mut client = RECT::default();
-        // SAFETY: Output pointers are valid; HWND identity is checked before and after these queries.
+        let mut info = WINDOWINFO {
+            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Output storage is correctly sized; the caller checks the HWND
+        // identity around these queries.
         unsafe {
-            GetWindowRect(hwnd, &mut window)
-                .map_err(|e| Error::native("read window rectangle", e))?;
-            GetClientRect(hwnd, &mut client)
-                .map_err(|e| Error::native("read client rectangle", e))?;
-            let mut corners = [
-                POINT {
-                    x: client.left,
-                    y: client.top,
-                },
-                POINT {
-                    x: client.right,
-                    y: client.bottom,
-                },
-            ];
-            SetLastError(WIN32_ERROR(0));
-            // Exactly two points let USER32 preserve rectangle ordering for
-            // mirrored WS_EX_LAYOUTRTL windows as well as ordinary windows.
-            if MapWindowPoints(Some(hwnd), None, &mut corners) == 0 && GetLastError().0 != 0 {
-                return Err(Error::native(
-                    "map client rectangle",
-                    windows::core::Error::from_thread(),
-                ));
-            }
+            // USER32 returns both rectangles in screen coordinates. Reading
+            // them separately can combine opposite sides of a native move and
+            // permanently advance the layout revision for a pure translation.
+            GetWindowInfo(hwnd, &mut info)
+                .map_err(|e| Error::native("read window and client rectangles", e))?;
             let owner = GetWindow(hwnd, GW_OWNER)
                 .ok()
                 .filter(|owner| !owner.0.is_null());
@@ -883,13 +867,8 @@ impl TrackedWindow {
                 pid: self.0.pid,
                 thread_id: self.0.thread_id,
                 owner,
-                window: window.into(),
-                client: Rect {
-                    left: corners[0].x,
-                    top: corners[0].y,
-                    right: corners[1].x,
-                    bottom: corners[1].y,
-                },
+                window: info.rcWindow.into(),
+                client: info.rcClient.into(),
                 dpi,
                 visible: IsWindowVisible(hwnd).as_bool(),
                 enabled: IsWindowEnabled(hwnd).as_bool(),
