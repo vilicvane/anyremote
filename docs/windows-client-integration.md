@@ -198,6 +198,8 @@ Host 在松键前测得根窗口的最后一次平移或缩放后，可把这次
 
 同版诊断包在命中请求 71 上复现了快放时本地窗口停在原位的问题。Windows 接受了移动 73。Host 准备发送松键 74 时，原窗口已进入系统移动循环并持有捕获，实测外框仍在起点。松键成功后，映射 77 的源窗口已平移 44×22 像素，但缺少拖窗标记。客户端在命中后 118 毫秒呈现了这帧，下一次点击发生在 159 毫秒处。同场请求 36 在松键前已量到终点，映射 38 带上标记，两端都移动了完整距离。[Host 移动、松键与原生矩形](../artifacts/terminal-hit-test-20261127/candidate-09/live-02/host.stderr.log) · [两端矩形对照](../artifacts/terminal-hit-test-20261127/client-5f599be-trace-10/run10-caption-quick-5b5768d0f6934e21bec6d46b2f161933-comparison.json)
 
+两端换用 `230da4a` 正式包后，16 次手势有 13 次符合预期。打开映射前，ID4 的另一扇测试窗在前台。目标窗取得前台后第一次拖标题栏，源端进入移动循环，平移 7×3 像素后回到起点；同一目标重新映射后则走完了 44×22 像素。松手后很快点击、延迟约 1.25 秒再点击两组快放，分别各有一次两端一致、一次仅源端到达终点。四次后续点击均到达。拖到半程再松手两次通过，标签双向换位和五个顶边对照也通过。[首条拖动](../artifacts/terminal-hit-test-20261127/client-release-run11/formal11a-caption-68b28b46c30441dc9962e59d40c52357-comparison.json) · [延迟点击的快放](../artifacts/terminal-hit-test-20261127/client-release-run11/formal11a-caption-quick-late-27111b36218f46bbafbddaab319d7099-comparison.json) · [全部手势与两端收尾](../artifacts/terminal-hit-20261127/paired-230da4a/run11-failure-01.json)
+
 在普通用户权限的两台 Windows VM 上，Carbon `467ff1d` 映射了 Host `70ad6d5` 授权的同一个 500×300 客户区。鼠标在自绘移动区域分六步拖动，每步 12×4 像素。源窗口和本地映射都移动了 72×24 像素，源窗口在松键时退出系统移动循环一次。随后在标签区域执行相同手势，源窗口收到一次按下、六次移动、一次松键，创建了一个独立标签窗口。此过程中两个原窗口的位置都保持固定。源窗口计数与客户端逐步实测矩形见 `artifacts/desktop-window-drag-20261123/paired-01.json`。第三方 APP 的自绘标题栏和标签逻辑仍需逐项实测。
 
 打开窗口、完成本地尺寸调整或收到 `WM_DPICHANGED` 时，客户端发 `SetWindowViewport { attachment, size, dpi }`。其中 `size` 是本地物理客户区，`dpi` 是本地窗口实际采用的显示缩放。客户端在同一 attachment 上最多保留一个在途请求和一个最新尺寸意图。
