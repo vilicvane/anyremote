@@ -394,6 +394,19 @@ class VisibleRowObserver {
 }
 
 describe('Windows Remote launcher', () => {
+  it('scrolls to the first result when preceding remote groups are empty', async () => {
+    const { replace, user } = await setup();
+    const online = remoteDirectory.backends[0]!;
+    const empty = { ...online, id: 'empty', name: '空远端' };
+    replace({ ...remoteDirectory, backends: [empty, online] });
+    const result = screen.getByRole('option');
+    const scroll = vi.fn();
+    result.scrollIntoView = scroll;
+    await user.keyboard('{ArrowUp}');
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' });
+    expect(query()).toHaveAttribute('aria-activedescendant', result.id);
+  });
+
   it('keeps empty remote menus reachable and navigates only matching results across groups', async () => {
     const { replace, user, directory } = await setupAppSearch();
     const state = directory(['办公室', '家里', '笔记本']);

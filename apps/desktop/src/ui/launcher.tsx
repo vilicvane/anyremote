@@ -680,7 +680,11 @@ export function Launcher({
       queryRef.current?.focus({ preventScroll: true });
       if (next) {
         selectResult(next.id);
-        if (next === visible[0] && resultsRef.current) {
+        if (
+          next === visible[0] &&
+          (pathQuery || groups[0]?.backend.id === next.backendId) &&
+          resultsRef.current
+        ) {
           resultsRef.current.scrollTop = 0;
         } else {
           document
