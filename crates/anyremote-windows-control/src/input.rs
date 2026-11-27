@@ -216,6 +216,9 @@ pub struct InputController {
     pointer_targets: Vec<(Button, PointerTarget)>,
     gesture: RefCell<DesktopGesture>,
     system_drag: RefCell<Option<system_drag::Drag>>,
+    // Some providers emit their native drag lifecycle only while a UIA
+    // client is listening. This subscription has no input authority.
+    _drag_interest: Option<system_drag::interest::Lease>,
     scope: Rc<RefCell<Vec<TrackedWindow>>>,
     desktop: Desktop,
     // SendInput and the desktop eligibility checks must run on the same UI thread.
@@ -225,6 +228,9 @@ pub struct InputController {
 impl InputController {
     /// Claims the current active desktop for this process's input controller.
     /// The tracked window need not be foreground until actual input is requested.
+    /// On a background thread, the tracker listens for accessibility drag events
+    /// in this window's subtree for the lifetime of the controller. Ordinary
+    /// input can begin while that optional subscription is being prepared.
     pub fn new(target: TrackedWindow) -> Result<Self, Error> {
         Self::new_owner(NativeTarget::Window(target))
     }
@@ -255,6 +261,11 @@ impl InputController {
             return Err(Error::CleanupPending);
         }
         gate.active = true;
+        drop(registry);
+        let drag_interest = match &target {
+            NativeTarget::Window(window) => window.observe_drag_actions(&desktop),
+            NativeTarget::Desktop { .. } => None,
+        };
         let scope = Rc::new(RefCell::new(initial));
         Ok(Self {
             keyboard: KeyboardReceiver::new(NativeKeyboard {
@@ -268,6 +279,7 @@ impl InputController {
             pointer_targets: Vec::new(),
             gesture: RefCell::default(),
             system_drag: RefCell::default(),
+            _drag_interest: drag_interest,
             scope,
             desktop,
             _thread: PhantomData,

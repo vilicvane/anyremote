@@ -208,6 +208,7 @@ impl Observation {
 
 pub(crate) struct Shared {
     pub(crate) drag: crate::input::system_drag::witness::Registry,
+    drag_interest: crate::input::system_drag::interest::Registry,
     pub(crate) state: Mutex<Observation>,
     pub(crate) changed: Condvar,
     changed_event: OwnedHandle,
@@ -299,6 +300,7 @@ impl WindowTracker {
         .collect();
         let shared = Arc::new(Shared {
             drag: Default::default(),
+            drag_interest: Default::default(),
             state: Mutex::new(Observation {
                 revision: 1,
                 closed: false,
@@ -510,6 +512,7 @@ impl WindowTracker {
 
 impl Drop for WindowTracker {
     fn drop(&mut self) {
+        self.shared.drag_interest.close();
         self.shared.finish(false);
         if let Some(observer) = self.observer.take() {
             drop(observer);
@@ -523,6 +526,16 @@ impl Drop for WindowTracker {
 pub struct TrackedWindow(Arc<Lease>);
 
 impl TrackedWindow {
+    pub(crate) fn observe_drag_actions(
+        &self,
+        desktop: &crate::desktop::Desktop,
+    ) -> Option<crate::input::system_drag::interest::Lease> {
+        if self.0.shared.input_desktop != *desktop {
+            return None;
+        }
+        self.0.shared.drag_interest.select(self.clone()).ok()
+    }
+
     pub(crate) fn drag_witness_registry(&self) -> &crate::input::system_drag::witness::Registry {
         &self.0.shared.drag
     }

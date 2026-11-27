@@ -209,6 +209,13 @@ MOVE and user-requested UP also check the original press, source drag lifecycle,
 same-window drop target and live capture. The cursor must still be at the last
 position submitted by this controller, and both positions must hit the same
 authorized root. Applications vary in their response to cancellation.
+On Windows 10 version 1809 and later, the window controller requests the six
+standard UI Automation drag and drop-target events for its selected window's
+subtree. Some providers emit their native drag notifications only while a
+client is listening. One background MTA thread registers and removes the
+event group. Ordinary input can start immediately. The callback reads no
+element names, text or drag payloads. A system drag with missing source or
+destination evidence remains unconfirmed.
 Keyboard injection preserves scan codes, E0, left/right modifiers and repeats;
 partial insertion records the accepted prefix and never replays the remainder.
 Text/IME and privileged input are separate future capabilities.

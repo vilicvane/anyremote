@@ -6,6 +6,8 @@
   movement from a held gesture awaiting a fresh window observation.
 - Add `try_move_held_pointer_within_client` for clients that constrain ordinary
   motion while retaining the intended drop location across a system handoff.
+- Subscribe to drag and drop-target events on the selected window so providers
+  that report drag activity on demand can participate in same-window drops.
 - Add event-driven monitor lifetimes, topology snapshots and explicit selected-monitor
   desktop input sharing the existing coordinated keyboard/button owner and quarantine.
 - Retire display identities after delivered topology notifications, including equal-geometry

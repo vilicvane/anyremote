@@ -2,6 +2,7 @@
 //! No external HWND is tracked, marked, messaged or granted standalone input.
 use super::*;
 
+pub(crate) mod interest;
 mod receiver;
 pub(crate) mod witness;
 
