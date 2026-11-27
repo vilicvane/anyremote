@@ -129,6 +129,10 @@ internal static class NativeDragRouting
                     }
                     over = offered && (e.AllowedEffect & DragDropEffects.Copy) != 0;
                     e.Effect = over ? DragDropEffects.Copy : DragDropEffects.None;
+                    if (over && Trial() == "overlap-return" && Once("B","overlap-return","enter")) {
+                        Check(Token.Equals(e.Data.GetData(DataFormats.UnicodeText,false)), "wrong data on stationary re-entry");
+                        Log("read-on-stationary-reentry");
+                    }
                     Log(over ? "enter" : "enter-rejected");
                 };
                 DragOver += delegate(object s, DragEventArgs e) { e.Effect = over ? DragDropEffects.Copy : DragDropEffects.None; };
@@ -379,8 +383,12 @@ internal static class NativeDragRouting
                     Check(GetForegroundWindow() == ha, "neutral surface stole foreground");
                     end = pn; at = hn; owner = neutral;
                     if (trial.EndsWith("return",StringComparison.Ordinal)) {
-                        if (overlap) PlaceRefusal(hn,neutral,Area("blank"));
-                        Move(pb, hb, b); Wait(delegate { return Count("B", trial, "enter") == 2; }, "B re-entry");
+                        if (overlap) {
+                            PlaceRefusal(hn,neutral,Area("blank"));
+                            Wait(delegate {return Once("B",trial,"read-on-stationary-reentry");}, "B reads on re-entry without further input");
+                            Check(Cursor.Position == pb && Held(),"stationary re-entry changed pointer or button");
+                        } else Move(pb, hb, b);
+                        Wait(delegate { return Count("B", trial, "enter") == 2; }, "B re-entry");
                         end = pb; at = hb; owner = b;
                     }
                 }
