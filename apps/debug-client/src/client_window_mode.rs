@@ -231,6 +231,56 @@ impl Client {
             modes.generation = generation;
             return Ok(());
         }
+        // The source publishes its show state before pixels for that state can
+        // arrive. Prepare the next viewport on the existing attachment while
+        // the user still sees the previous, correctly sized window.
+        if self
+            .viewport
+            .mode_change
+            .is_some_and(|change| Some(change.mode) != modes.reflect)
+        {
+            self.viewport.mode_change = None;
+        }
+        if let Some(change) = self.viewport.mode_change {
+            if !self.viewport.failed() && !self.viewport.frame_ready(self.view.video.header()) {
+                return Ok(());
+            }
+            modes.reflect(&self.view.viewer);
+            if modes.reflect.is_some() {
+                return Ok(());
+            }
+            self.viewport.mode_change = None;
+            if !self.viewport.failed()
+                && let Some(actual) = self.view.viewer.viewport_after_mode(target.attachment)
+                && actual == change.local
+            {
+                modes.needs_viewport = false;
+                if let Some(size) = change.native_size {
+                    self.view
+                        .viewer
+                        .accept_native_size(target.attachment, actual, size)?;
+                }
+                return self.resume_viewport();
+            }
+            // A monitor or window constraint changed while media was in flight.
+            // Use the normal post-transition negotiation with the actual HWND.
+        } else if let Some(mode) = modes.reflect
+            && self.view.configured
+            && self
+                .view
+                .video
+                .header()
+                .is_some_and(|h| h.attachment == target.attachment)
+            && let Some(local) = self.view.viewer.viewport_for_mode(mode)
+        {
+            self.set_viewport(0, local)?;
+            self.viewport.mode_change = Some(viewport_state::ModeViewport {
+                mode,
+                local,
+                native_size: None,
+            });
+            return Ok(());
+        }
         modes.reflect(&self.view.viewer);
         if modes.reflect == Some(WindowMode::Maximized)
             && self.defer_window_focus

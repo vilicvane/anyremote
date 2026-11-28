@@ -160,10 +160,20 @@ impl Presentation {
 #[derive(Default)]
 pub(crate) struct ViewportState {
     pub pending: Option<Pending>,
+    /// An externally changed show state whose new viewport is being prepared
+    /// while the previous image and local frame remain together.
+    pub mode_change: Option<ModeViewport>,
     queued: Option<LocalViewport>,
     floor: Option<FrameFloor>,
     waiting_frame: bool,
     failed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ModeViewport {
+    pub mode: anyremote_session::WindowMode,
+    pub local: LocalViewport,
+    pub native_size: Option<[u32; 2]>,
 }
 
 impl ViewportState {
@@ -176,6 +186,7 @@ impl ViewportState {
     }
 
     pub fn sent(&mut self, pending: Pending) -> Presentation {
+        self.mode_change = None;
         self.pending = Some(pending);
         self.waiting_frame = false;
         self.failed = false;
@@ -203,15 +214,21 @@ impl ViewportState {
     }
 
     pub fn presented(&mut self, header: &VideoHeader) -> bool {
-        if self.pending.is_none()
-            && self.waiting_frame
-            && self.floor.is_some_and(|f| f.admits(header))
-        {
+        if self.mode_change.is_none() && self.frame_ready(Some(header)) {
             self.waiting_frame = false;
             true
         } else {
             false
         }
+    }
+
+    pub fn frame_ready(&self, header: Option<&VideoHeader>) -> bool {
+        self.pending.is_none()
+            && self.waiting_frame
+            && self
+                .floor
+                .zip(header)
+                .is_some_and(|(floor, frame)| floor.admits(frame))
     }
 
     pub fn blocked(&self) -> bool {
@@ -254,6 +271,51 @@ impl ViewportState {
 mod tests {
     use super::*;
     use crate::test_support::header;
+
+    #[test]
+    fn mode_change_keeps_input_blocked_until_the_new_picture_and_placement_match() {
+        let target = Target {
+            attachment: 10,
+            root: 20,
+        };
+        let local = LocalViewport {
+            size: [2214, 1249],
+            dpi: 192,
+        };
+        let pending = Pending {
+            wire: 4,
+            target,
+            viewport: local,
+        };
+        let transition = ModeViewport {
+            mode: anyremote_session::WindowMode::Normal,
+            local,
+            native_size: None,
+        };
+        let mut state = ViewportState::default();
+        state.sent(pending);
+        state.mode_change = Some(transition);
+        let frame = header(7, 1);
+        assert!(!state.frame_ready(Some(&frame)));
+        state.replied(pending.wire).unwrap();
+        state.wait_for(FrameFloor { target, mapping: 7 });
+        assert!(!state.frame_ready(Some(&header(6, 1))));
+        let mut other = frame.clone();
+        other.attachment += 1;
+        assert!(!state.frame_ready(Some(&other)));
+        assert!(state.frame_ready(Some(&frame)));
+        assert!(!state.presented(&frame));
+        assert!(!state.permits(Some(&frame), true));
+        state.mode_change.take();
+        assert!(state.presented(&frame));
+        assert!(state.permits(Some(&frame), true));
+        assert!(!state.presented(&frame));
+
+        state.mode_change = Some(transition);
+        state.sent(Pending { wire: 5, ..pending });
+        assert!(state.mode_change.is_none());
+        assert!(!state.frame_ready(Some(&frame)));
+    }
 
     #[test]
     fn late_decode_keeps_the_parked_windows_floor_across_source_resizes() {

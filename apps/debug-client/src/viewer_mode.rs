@@ -65,6 +65,57 @@ pub(super) fn observe(hwnd: HWND) {
 }
 
 impl Viewer {
+    /// Measure the viewport User32 will show without changing the visible HWND.
+    /// After the transition we still read the actual size (work area, DPI or
+    /// decoration may have changed during the round trip).
+    pub(crate) fn viewport_for_mode(&self, mode: WindowMode) -> Option<LocalViewport> {
+        let _scope = self.state.enter();
+        let current = read(self.hwnd);
+        // SAFETY: all queries concern our own PMv2 top-level window.
+        unsafe {
+            if mode == current
+                || current == WindowMode::Minimized
+                || self.state.modal_depth.get() != 0
+                || !IsWindowVisible(self.hwnd).as_bool()
+            {
+                return None;
+            }
+            let dpi = GetDpiForWindow(self.hwnd);
+            let mut border = RECT::default();
+            frame::outer_rect(self.hwnd, &mut border, dpi).ok()?;
+            let (width, height) = match mode {
+                WindowMode::Normal => {
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    GetWindowPlacement(self.hwnd, &mut placement).ok()?;
+                    let r = placement.rcNormalPosition;
+                    (
+                        r.right - r.left - (border.right - border.left),
+                        r.bottom - r.top - (border.bottom - border.top),
+                    )
+                }
+                WindowMode::Maximized if GetForegroundWindow() == self.hwnd => {
+                    let work = work_area(self.hwnd).ok()?;
+                    // The sizing frame extends beyond the monitor work area.
+                    // Only the system caption still occupies space inside it.
+                    let caption = if frame::hidden_caption() {
+                        0
+                    } else {
+                        border.left - border.top
+                    };
+                    (work.right - work.left, work.bottom - work.top - caption)
+                }
+                _ => return None,
+            };
+            (width > 0 && height > 0 && dpi != 0).then_some(LocalViewport {
+                size: [width as u32, height as u32],
+                dpi,
+            })
+        }
+    }
+
     pub(super) fn show_without_mode_intent(&self, command: SHOW_WINDOW_CMD) {
         let previous = self.state.applying_mode.replace(true);
         // SAFETY: ShowWindow can synchronously deliver WM_SIZE on this same thread.

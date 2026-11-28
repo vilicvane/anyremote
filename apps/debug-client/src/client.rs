@@ -974,18 +974,23 @@ impl Client {
             // Adjusted and Preserved return pixels at the source monitor's
             // scale. Keep the local viewport and map input through its crop.
             if follow.is_none()
-                && !self.view.modes.blocks_input()
                 && self.observer.is_some()
                 && (*mode == anyremote_session::WindowViewportMode::Adapted
                     || self.view.viewer.fixed_source_size())
             {
-                self.view.viewer.accept_native_size(
-                    *attachment,
-                    request.viewport,
-                    crate::viewport::scale(*size, request.viewport.dpi, *monitor_dpi),
-                )?;
+                let size = crate::viewport::scale(*size, request.viewport.dpi, *monitor_dpi);
+                if let Some(change) = &mut self.viewport.mode_change {
+                    change.native_size = Some(size);
+                } else if !self.view.modes.blocks_input() {
+                    self.view
+                        .viewer
+                        .accept_native_size(*attachment, request.viewport, size)?;
+                }
             }
-            if self.observer.is_some() && follow.is_none() && !self.view.modes.blocks_input() {
+            if self.observer.is_some()
+                && follow.is_none()
+                && (self.viewport.mode_change.is_some() || !self.view.modes.blocks_input())
+            {
                 self.view.layout = Some(viewport_state::ConfirmedLayout {
                     floor,
                     local: request.viewport,
@@ -2207,6 +2212,9 @@ impl ViewerPump {
             .video
             .tick(attachment, &client.view.viewer, presentation)
             .inspect_err(|error| client.view.picture.fail(&error.to_string()))?;
+        if update.presented && client.viewport.mode_change.is_some() {
+            client.sync_window_modes()?;
+        }
         client.apply_video(update)?;
         let parked_ready = client.tick_parked()?;
         client.flush_selection_press()?;
