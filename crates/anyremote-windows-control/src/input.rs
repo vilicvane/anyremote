@@ -86,26 +86,83 @@ impl TranslationHistory {
 #[derive(Clone, Copy)]
 struct CapturedFrame<'a> {
     presented: &'a WindowSnapshot,
-    history: Option<TranslationHistory>,
+    motion: Option<WindowMotion>,
+}
+
+/// The placement accepted when this controller actually submitted the DOWN.
+#[derive(Clone, Copy)]
+struct PressPlacement {
+    input: u64,
+    position: u64,
+    layout: u64,
+}
+
+impl PressPlacement {
+    fn new(snapshot: &WindowSnapshot) -> Self {
+        Self {
+            input: snapshot.input_revision,
+            position: snapshot.position_revision,
+            layout: snapshot.layout_revision,
+        }
+    }
+
+    fn includes(self, frame: Self) -> bool {
+        frame.input >= self.input && frame.position == self.position && frame.layout == self.layout
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WindowMotion {
+    down: Option<PressPlacement>,
+    translation: Option<TranslationHistory>,
+}
+
+impl WindowMotion {
+    fn new(geometry: &WindowSnapshot) -> Self {
+        Self {
+            down: Some(PressPlacement::new(geometry)),
+            translation: None,
+        }
+    }
+
+    fn submitted(&mut self, revision: Option<u64>) {
+        if self.translation.is_some() && revision.is_none() {
+            // MOVEs routed away from the captured translation cannot rebind its origin.
+            self.down = None;
+        }
+        self.translation =
+            revision.map(|stamp| TranslationHistory::submitted(self.translation, stamp));
+    }
+
+    fn check_return(self, frame: PressPlacement, live: u64) -> Result<u64, Error> {
+        let history = self.translation.ok_or(Error::StaleGeometry)?;
+        // A static window can keep presenting the original placement. That
+        // frame identifies the DOWN coordinate system. The first successful
+        // captured MOVE starts the independently checked native event history.
+        let from = if self.down.is_some_and(|down| down.includes(frame)) {
+            frame.input.max(history.first)
+        } else {
+            frame.input
+        };
+        history.check_from(from, live)
+    }
 }
 
 impl CapturedFrame<'_> {
     fn check_from(self, current: &WindowSnapshot) -> Result<u64, Error> {
+        let returned = self.presented.position_revision != current.position_revision;
         if !self
             .presented
-            .same_captured_placement(current, self.history.map(|h| h.first))
+            .same_captured_placement(current, self.motion.is_some())
         {
             return Err(Error::StaleGeometry);
         }
-        let frame = self.presented.input_revision;
-        if self.presented.position_revision == current.position_revision {
-            return Ok(frame);
+        if !returned {
+            return Ok(self.presented.input_revision);
         }
-        // The presented frame and the latest actual captured MOVE must belong
-        // to the same uninterrupted interval, in either arrival order.
-        self.history
+        self.motion
             .ok_or(Error::StaleGeometry)?
-            .check_from(frame, current.input_revision)
+            .check_return(PressPlacement::new(self.presented), current.input_revision)
     }
 }
 
@@ -266,7 +323,7 @@ impl Drop for Recovery {
 #[derive(Clone)]
 enum PointerTarget {
     // Only successful MOVEs in this DOWN's native translation carry history.
-    Window(TrackedWindow, Option<TranslationHistory>),
+    Window(TrackedWindow, WindowMotion),
     Desktop(PointerOrigin),
 }
 
@@ -586,8 +643,10 @@ impl InputController {
                     motion: Some(motion),
                 },
             )?;
-            self.pointer_targets
-                .push((button, PointerTarget::Window(target, None)));
+            self.pointer_targets.push((
+                button,
+                PointerTarget::Window(target, WindowMotion::new(geometry)),
+            ));
             if let Some(drag) = &mut drag {
                 drag.committed();
             }
@@ -763,7 +822,7 @@ impl InputController {
                 move_grip: Some(grip),
                 location_frame: Some(CapturedFrame {
                     presented,
-                    history: None,
+                    motion: None,
                 }),
             },
         )
@@ -771,10 +830,12 @@ impl InputController {
 
     /// Continues a held native window translation, including a return to the
     /// exact rectangle of a presented frame after intervening translations.
-    /// A revisited frame must come from this press after a MOVE was submitted
-    /// under the root's native move capture. The layout and input eligibility
-    /// must have remained stable. Capture, menu and non-location events since
-    /// the frame invalidate it. The destination is rechecked against live capture.
+    /// A revisited frame can show this button's original placement, or a
+    /// position presented during its captured translation. For the original
+    /// placement, continuity is checked from the first submitted captured
+    /// translation. For later placements it covers both the frame and the most
+    /// recent captured MOVE. Capture, menu and non-location changes invalidate
+    /// that interval. The destination is rechecked against live capture.
     /// Other semantics follow [`Self::try_continue_captured_translation`].
     pub fn try_translate_from_captured_frame(
         &mut self,
@@ -784,14 +845,14 @@ impl InputController {
         point: ClientPoint,
         grip: ClientPoint,
     ) -> Result<Option<ScreenPoint>, ControlError> {
-        let history = self
+        let motion = self
             .pointer_targets
             .iter()
             .find_map(|(button, target)| match target {
-                PointerTarget::Window(root, start)
+                PointerTarget::Window(root, motion)
                     if *button == Button::Left && root.id() == current.id =>
                 {
-                    *start
+                    Some(*motion)
                 }
                 _ => None,
             });
@@ -801,7 +862,7 @@ impl InputController {
             point,
             MotionBounds::NativeMoveSize {
                 move_grip: Some(grip),
-                location_frame: Some(CapturedFrame { presented, history }),
+                location_frame: Some(CapturedFrame { presented, motion }),
             },
         )
     }
@@ -880,8 +941,10 @@ impl InputController {
                 },
             )?;
             if let Some((_, target)) = prepared {
-                self.pointer_targets
-                    .push((button, PointerTarget::Window(target, None)));
+                self.pointer_targets.push((
+                    button,
+                    PointerTarget::Window(target, WindowMotion::new(geometry)),
+                ));
             } else if !self.buttons.contains(button) {
                 self.pointer_targets.retain(|(owned, _)| *owned != button);
             }
@@ -1131,12 +1194,11 @@ impl InputController {
             point,
             translation_revision,
         } = prepared.destination;
-        if let [(Button::Left, PointerTarget::Window(root, history))] =
+        if let [(Button::Left, PointerTarget::Window(root, motion))] =
             self.pointer_targets.as_mut_slice()
             && root.id() == prepared.window
         {
-            *history = translation_revision
-                .map(|revision| TranslationHistory::submitted(*history, revision));
+            motion.submitted(translation_revision);
         }
         if let Some(drag) = self.system_drag.borrow_mut().as_mut() {
             drag.moved(prepared.window, point);

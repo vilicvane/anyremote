@@ -4,6 +4,100 @@ use super::*;
 use std::cell::Cell;
 
 #[test]
+fn returning_to_the_accepted_down_frame_checks_the_entire_captured_interval() {
+    // The paired Terminal kept presenting its initial placement through two
+    // turns. Its first captured MOVE occurred after the frame's input stamp.
+    let down = PressPlacement {
+        input: 815,
+        position: 2,
+        layout: 1,
+    };
+    let mut motion = WindowMotion {
+        down: Some(down),
+        translation: None,
+    };
+    assert!(motion.check_return(down, 973).is_err());
+    motion.submitted(Some(829));
+    motion.submitted(Some(971));
+    assert_eq!(motion.check_return(down, 973).unwrap(), 829);
+    assert_eq!(
+        motion
+            .check_return(PressPlacement { input: 818, ..down }, 973)
+            .unwrap(),
+        829
+    );
+
+    for unbound in [
+        PressPlacement { input: 814, ..down },
+        PressPlacement {
+            position: 1,
+            ..down
+        },
+        PressPlacement { layout: 2, ..down },
+    ] {
+        assert!(motion.check_return(unbound, 973).is_err());
+    }
+    assert!(motion.check_return(down, 970).is_err());
+    let intermediate = PressPlacement {
+        input: 873,
+        position: 31,
+        ..down
+    };
+    assert_eq!(motion.check_return(intermediate, 973).unwrap(), 873);
+}
+
+#[test]
+fn returning_to_down_cannot_bridge_a_move_delivered_outside_root_translation() {
+    let down = PressPlacement {
+        input: 815,
+        position: 2,
+        layout: 1,
+    };
+    let mut motion = WindowMotion {
+        down: Some(down),
+        translation: None,
+    };
+    motion.submitted(Some(829));
+    motion.submitted(None);
+    motion.submitted(Some(971));
+    assert!(motion.check_return(down, 973).is_err());
+}
+
+#[test]
+fn the_original_pressed_placement_must_still_match_the_actual_return() {
+    let mut down = crate::window::tests::snapshot();
+    down.foreground = true;
+    down.input_revision = 815;
+    down.position_revision = 2;
+    let mut motion = WindowMotion::new(&down);
+    motion.submitted(Some(829));
+    motion.submitted(Some(971));
+    let captured = CapturedFrame {
+        presented: &down,
+        motion: Some(motion),
+    };
+    let mut live = down.clone();
+    live.position_revision = 75;
+    live.input_revision = 973;
+    assert_eq!(captured.check_from(&live).unwrap(), 829);
+    let ordinary = CapturedFrame {
+        presented: &down,
+        motion: None,
+    };
+    assert!(ordinary.check_from(&live).is_err());
+    for change in [
+        |s: &mut WindowSnapshot| s.client.left += 1,
+        |s: &mut WindowSnapshot| s.position_revision = 3,
+        |s: &mut WindowSnapshot| s.layout_revision += 1,
+        |s: &mut WindowSnapshot| s.foreground = false,
+    ] {
+        let mut other = live.clone();
+        change(&mut other);
+        assert!(captured.check_from(&other).is_err());
+    }
+}
+
+#[test]
 fn only_opted_in_geometry_observation_can_wait_without_submission() {
     for error in [Error::StateChanged, Error::StaleGeometry] {
         let prepared = observed_move_geometry::<u32>(Err(error), true);

@@ -109,11 +109,7 @@ impl WindowSnapshot {
             && Shape::from(self) == Shape::from(other)
     }
 
-    pub(crate) fn same_captured_placement(
-        &self,
-        other: &Self,
-        translation_start: Option<u64>,
-    ) -> bool {
+    pub(crate) fn same_captured_placement(&self, other: &Self, allow_return: bool) -> bool {
         let eligible =
             |s: &Self| s.foreground && s.visible && s.enabled && !s.minimized && !s.maximized;
         eligible(self)
@@ -126,7 +122,7 @@ impl WindowSnapshot {
             && self.window == other.window
             && self.client == other.client
             && (self.position_revision == other.position_revision
-                || translation_start.is_some_and(|start| start <= self.input_revision)
+                || allow_return
                     && other
                         .position_revision
                         .checked_sub(self.position_revision)
@@ -1049,7 +1045,7 @@ fn desktop_contains(desktop: HDESK, target: HWND) -> Result<bool, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn observation() -> (Observation, Arc<AtomicU64>, Arc<AtomicU64>) {
@@ -1264,7 +1260,7 @@ mod tests {
         ));
     }
 
-    fn snapshot() -> WindowSnapshot {
+    pub(crate) fn snapshot() -> WindowSnapshot {
         WindowSnapshot {
             id: WindowId(1),
             hwnd: HWND::default(),
@@ -1323,8 +1319,8 @@ mod tests {
         frame.input_revision = 224;
         let mut live = frame.clone();
         live.input_revision = 225;
-        assert!(frame.same_captured_placement(&live, None));
-        assert!(!live.same_captured_placement(&frame, None));
+        assert!(frame.same_captured_placement(&live, false));
+        assert!(!live.same_captured_placement(&frame, false));
         for change in [
             |s: &mut WindowSnapshot| s.position_revision += 2,
             |s: &mut WindowSnapshot| s.layout_revision += 2,
@@ -1336,7 +1332,7 @@ mod tests {
         ] {
             let mut changed = live.clone();
             change(&mut changed);
-            assert!(!frame.same_captured_placement(&changed, None));
+            assert!(!frame.same_captured_placement(&changed, false));
         }
     }
 
@@ -1378,8 +1374,7 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(returned.position_revision, frame.position_revision + 2);
-            assert!(!frame.same_captured_placement(&returned, None));
-            assert!(!frame.same_captured_placement(&returned, Some(frame.input_revision + 1)));
+            assert!(!frame.same_captured_placement(&returned, false));
             let only_translation = state.windows[&10]
                 .only_location_events(
                     frame.input_revision,
@@ -1389,8 +1384,7 @@ mod tests {
                 .unwrap();
             assert_eq!(only_translation, i == 0);
             assert_eq!(
-                frame.same_captured_placement(&returned, Some(frame.input_revision))
-                    && only_translation,
+                frame.same_captured_placement(&returned, true) && only_translation,
                 i == 0
             );
             // Ordinary input still sees the intervening native changes even on a pure round trip.

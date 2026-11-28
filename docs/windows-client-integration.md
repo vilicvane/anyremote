@@ -222,6 +222,12 @@ UI2 的 Carbon `516daca` 与 VIEW2 的 Host `4729393` 已对同一窗口实测�
 
 ID4 的 Terminal 在空白拖动条上返回标题栏命中，在标签的 XAML 控件上返回客户区命中。独立私有桌面的两个测试窗口都将子窗的标题栏按下转给根窗，进入相同的系统移动循环并平移 24×16。收到松键后，其中一个才创建新标签窗口。仅凭移动期间的这些观察无法决定应用会怎样处理投放。[Terminal 逐点读数](../artifacts/terminal-hit-test-20261127/native-01/points-03.json) · [私有桌面按下至松键对照](../artifacts/paired-input-20261128/child-caption-proof-02/result.json)
 
+UI2 和 VIEW2 均运行 `56a647b` 时，从 Terminal 空白标题栏向左拖 270 像素，源窗到了工作区左边缘，本地映射也只走了 78 像素。松键后点击另一个标签成功。双端诊断记录了同一笔按下，Host 在左键仍按下时发出 12 次 `caption_drag=true`，客户端收到并匹配到了这笔拖动。当前 Host 协商的是 `PointerRoute::Source` 使用的输入路径，这一版客户端在该路径上忽略了开始本地跟随的返回值。[正式包两端位移](../artifacts/mapped-interaction-20261128/caption-edge-56a647b.json) · [Host 原生命中与通知](../artifacts/mapped-interaction-20261128/caption-trace-host.log) · [客户端收到的通知](../artifacts/mapped-interaction-20261128/caption-trace-client.log)
+
+另一次在工作区内部测量了 165 个连续鼠标位置。使用 `be27c5c` 的两端一起向右拖动并折回，鼠标仍按下且继续向右 120、向下 48 像素，两端窗口却都停在起点。Host 在请求 179 上报告 `pointer geometry is stale`，后面两条排队的移动随即失去原拖动的授权。此用例同时核对松键后的源窗口终点、本地终点和按键释放状态。[三段路径与两端终点](../artifacts/mapped-interaction-20261128/terminal-pace-be27c5c.json) · [第一次拒绝](../artifacts/mapped-interaction-20261128/pace-be27-source.err)
+
+固定源窗起点后，诊断版在同一路径上记录到第一次拒绝。画面保留了按下时的窗口位置，输入修订为 815。远端实际接管移窗后，首个成功移动的修订为 829。窗口折回时，实测内外框、布局、窗口身份及前台均与画面一致，位置修订已从 2 前进到 75。控制器原先要求画面晚于首个成功移动，把按下时的画面也拒绝了。控制器现在记住实际送出按下时的位置和布局修订；再次到达该位置时，从首个成功的原生平移起核对后续事件，并在提交前复查鼠标捕获。若移动曾交给其他接收方，这笔按下的起点就不能再用于折返。[返回起点时的原始读数](../artifacts/mapped-interaction-20261128/fold-client-1.err)
+
 v4 按每次按下的位置协商此行为。Host 同时检查屏幕落点和根窗口客户区内可见、已启用的直接子窗。控件覆盖的像素交给源 APP 接收原始输入。在已激活的独立根窗客户区，或命中该根 GUI 线程的子控件时，Host 可在 `WindowHitTest` 中提供 `supports_root_drag`。客户端用请求 ID 绑定原始左键和后续移动。Host 在拖动期间核实 Windows 正在该根 HWND 上运行系统移动循环、源窗口布局一致、输入租约有效，再给对应画面的 `Mapping.root_drag` 填入该 ID。客户端在匹配画面呈现后按两端原始位置和当前比例同步外框。弹层、失焦或 DPI 改变都会结束跟随。缺少观察字段时沿用普通客户区输入。原生对照记录在本机 `artifacts/desktop-window-drag-20261123/out.txt`。
 
 Windows 可以先接受移动，再更新窗口位置。Host 照常送出松键。若松键前系统移动循环仍属于原窗口，而鼠标捕获属于原窗口或暂时为空，Host 可在一秒内继续确认最后一次已送达的移动。它会核对原窗口的身份、前台状态、布局和实际位移，并在原生外框和新画面都到达这次移动的终点时标记该帧。如果 Windows 限制了拖动距离，松键前已经实测的位置仍可随匹配画面送达。新一次点击或输入清理会结束这次确认。
