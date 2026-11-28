@@ -131,6 +131,9 @@ impl Registry {
 pub(super) enum Observation {
     /// The committed press can still acquire its source, destination or capture event.
     Pending,
+    /// The source started this drag and this receiver took capture. The pointer
+    /// can traverse the original root before the APP identifies a drop target.
+    SourceCaptured,
     /// Source START, current same-root ENTER and this receiver's capture are witnessed.
     InTarget,
     /// A native completion/cancellation/drop or witnessed receiver capture end arrived.
@@ -156,6 +159,8 @@ impl Model {
             Observation::Ended
         } else if self.started.is_some() && self.entered.is_some() && self.capture.is_some() {
             Observation::InTarget
+        } else if self.started.is_some() && self.capture.is_some() {
+            Observation::SourceCaptured
         } else {
             Observation::Pending
         }

@@ -491,6 +491,7 @@ mod tests {
     fn reply() -> ServerEvent {
         ServerEvent::WindowHitTest {
             supports_root_drag: false,
+            supports_ordered_release: false,
             request_id: RequestId::new(5).unwrap(),
             attachment: 10,
             mapping_id: 8,

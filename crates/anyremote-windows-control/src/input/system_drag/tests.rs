@@ -15,7 +15,7 @@ fn family_removal_preserves_only_the_current_root_route() {
     }
     let receiver = hwnd(3);
     for bound in [false, true] {
-        for observed in [Route::Ready, Route::AwaitingEvidence] {
+        for observed in [Route::Ready, Route::MotionOnly, Route::AwaitingEvidence] {
             let mut reads = 0;
             retain_root_press(CaptureRoute::System(receiver), bound, |actual| {
                 assert_eq!(actual, receiver);
@@ -105,6 +105,11 @@ fn pending_evidence_is_not_a_successful_up_or_an_injection() {
         attempt(Route::AwaitingEvidence),
         Err(Error::CleanupPending)
     ));
+    let mut confirmed = false;
+    let motion = witnessed_route(witness::Observation::SourceCaptured, &mut confirmed).unwrap();
+    assert_eq!(motion, Route::MotionOnly);
+    assert!(!confirmed);
+    assert!(matches!(attempt(motion), Err(Error::CleanupPending)));
     assert!(attempt(Route::Ready).is_ok());
     assert_eq!(
         calls, 1,

@@ -514,6 +514,7 @@ impl ServerEvent {
                 window_id,
                 point,
                 supports_root_drag,
+                supports_ordered_release,
                 hit,
                 ..
             } => {
@@ -521,6 +522,10 @@ impl ServerEvent {
                 anyhow::ensure!(
                     !*supports_root_drag || *hit == super::WindowHit::Client,
                     "drag observation requires a client-area hit"
+                );
+                anyhow::ensure!(
+                    !*supports_ordered_release || *supports_root_drag,
+                    "ordered release requires a source-observed press"
                 );
             }
             Self::Launchers { launchers, .. } => {

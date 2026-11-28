@@ -9,6 +9,7 @@ mod resize;
 use resize::Motion;
 #[path = "source_drag/deferred.rs"]
 mod deferred;
+pub(in crate::runtime) use deferred::awaiting_drop_target;
 #[path = "source_drag/terminal_translation.rs"]
 mod terminal_translation;
 use terminal_translation::{Progress, Submitted, TerminalTranslation};

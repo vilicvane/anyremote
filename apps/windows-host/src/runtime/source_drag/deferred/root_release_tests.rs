@@ -134,7 +134,7 @@ fn a_queue_interruption_identifies_the_incoming_sample_and_the_actual_deadline()
 
 fn queue_up(runtime: &mut Runtime, target: &TrackedWindow, scope: &Scope) {
     assert!(
-        runtime.queue_root_release_if(scope.connection, &left_up(scope), |_, pending| {
+        runtime.queue_ordered_release_if(scope.connection, &left_up(scope), |_, pending| {
             target.validate().is_ok() && pending == scope // Modeled same native root loop.
         })
     );
@@ -266,7 +266,7 @@ fn full_move_lane_keeps_one_root_up_last_until_a_new_real_seal() {
                 .len(),
             CAPACITY + 1
         );
-        assert!(!runtime.queue_root_release_if(scope.connection, &left_up(scope), |_, _| true));
+        assert!(!runtime.queue_ordered_release_if(scope.connection, &left_up(scope), |_, _| true));
         let mut duplicate = left_up(scope);
         duplicate.id = RequestId::new(201).unwrap();
         runtime.input(scope.connection, &duplicate);
@@ -357,11 +357,11 @@ fn typed_native_no_write_keeps_the_original_deadline_and_up_behind_moves() {
 }
 
 #[test]
-fn terminal_slot_requires_same_press_left_up_and_current_root_loop() {
+fn terminal_slot_requires_same_press_left_up_and_live_scope() {
     with_pending(|runtime, target, scope, events| {
         let up = left_up(scope);
-        assert!(!runtime.queue_root_release_if(scope.connection, &up, |_, _| false));
-        for changed in 0..6 {
+        assert!(!runtime.queue_ordered_release_if(scope.connection, &up, |_, _| false));
+        for changed in 0..7 {
             let mut request = up.clone();
             let mut connection = scope.connection;
             match changed {
@@ -378,6 +378,11 @@ fn terminal_slot_requires_same_press_left_up_and_current_root_loop() {
                         *button = anyremote_session::Button::Right;
                     }
                 }
+                5 => {
+                    if let InputCommand::Button { mapping_id, .. } = &mut request.command {
+                        *mapping_id = scope.mapping_floor - 1;
+                    }
+                }
                 _ => {
                     if let InputCommand::Button { down, .. } = &mut request.command {
                         *down = true;
@@ -385,7 +390,7 @@ fn terminal_slot_requires_same_press_left_up_and_current_root_loop() {
                 }
             }
             assert!(
-                !runtime.queue_root_release_if(connection, &request, |_, _| true),
+                !runtime.queue_ordered_release_if(connection, &request, |_, _| true),
                 "changed field {changed}"
             );
         }
@@ -413,6 +418,65 @@ fn terminal_slot_requires_same_press_left_up_and_current_root_loop() {
         assert_eq!(replies(events), [(200, false)]);
         assert!(runtime.hit_tests.drag.pending.is_some());
         queue_up(runtime, target, scope);
+    });
+}
+
+#[test]
+fn content_up_waits_for_the_last_move_and_then_the_drop_target_without_resending_moves() {
+    with_pending(|runtime, target, scope, events| {
+        for id in 101..=103 {
+            runtime.input_with(
+                scope.connection,
+                &motion(scope, id),
+                |_| Some(scope.clone()),
+                |_, _, _| panic!("MOVE overtook pending input"),
+            );
+        }
+        // There is no GUI_INMOVESIZE on this private fixture. Receiving UP
+        // reserves its slot; it does not authorize an injection at the old pixel.
+        assert!(runtime.root_move_capture().is_err());
+        assert!(runtime.queue_ordered_release_if(
+            scope.connection,
+            &left_up(scope),
+            |_, bound| bound == scope
+        ));
+        let attempts = Cell::new(0);
+        let commits = RefCell::new(Vec::new());
+        next_seal(runtime, target);
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |rt, _, request| {
+                attempt(rt, scope, request, &attempts, &commits, || {
+                    if is_left_up(request) {
+                        Err(awaiting_drop_target())
+                    } else {
+                        prewrite_read(|| target.snapshot())
+                    }
+                })
+            },
+        );
+        assert_eq!(*commits.borrow(), [100, 101, 102, 103]);
+        assert_eq!(
+            replies(events),
+            [(100, true), (101, true), (102, true), (103, true)]
+        );
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |_, _, _| panic!("UP retried without evidence"),
+        );
+        next_seal(runtime, target);
+        runtime.advance_held_moves_with(
+            |_| Some(scope.clone()),
+            |rt, _, request| {
+                assert!(is_left_up(request));
+                attempt(rt, scope, request, &attempts, &commits, || {
+                    prewrite_read(|| target.snapshot())
+                })
+            },
+        );
+        assert_eq!(replies(events), [(200, true)]);
+        assert_eq!(*commits.borrow(), [100, 101, 102, 103, 200]);
+        assert_eq!(attempts.get(), 6);
     });
 }
 

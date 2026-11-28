@@ -955,6 +955,11 @@ pub enum ServerEvent {
         /// as native caption or resize chrome.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_root_drag: bool,
+        /// For this press the Host can accept the physical left UP on the input
+        /// stream behind previously submitted movement, before replying to it.
+        /// The Host still validates the native destination before delivery.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_ordered_release: bool,
     },
     KeyframeRequested {
         request_id: RequestId,

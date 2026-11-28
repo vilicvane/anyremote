@@ -1284,6 +1284,19 @@ impl Runtime {
     /// False is a proven prewrite observation race, with ownership unchanged.
     /// No reply/activity/press transition has been emitted in that case.
     fn input_once(&mut self, connection: u64, request: &InputRequest) -> bool {
+        let release_at = self.content_release_endpoint(connection, request);
+        self.input_once_at(connection, request, release_at)
+    }
+
+    fn input_once_at(
+        &mut self,
+        connection: u64,
+        request: &InputRequest,
+        release_at: Option<(
+            anyremote_windows_control::WindowId,
+            anyremote_windows_control::ScreenPoint,
+        )>,
+    ) -> bool {
         if let InputCommand::Text { epoch, command } = &request.command {
             self.text_input(connection, request, *epoch, command);
             return true;
@@ -1296,7 +1309,11 @@ impl Runtime {
             self.broker_input_request(connection, request.clone());
             return true;
         }
-        let held = self.held_motion_scope(connection, request);
+        let held = if release_at.is_some() {
+            self.live_held_scope()
+        } else {
+            self.held_motion_scope(connection, request)
+        };
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
@@ -1439,7 +1456,18 @@ impl Runtime {
                     down,
                 } => {
                     button_changed = active.view.owns_button((*button).into()) != *down;
-                    active.button(*epoch, *mapping_id, *point, (*button).into(), *down)?;
+                    if let Some((root, endpoint)) = release_at {
+                        if !active
+                            .view
+                            .window_mut()?
+                            .input
+                            .try_release_held_left_at(*epoch, root, endpoint)?
+                        {
+                            return Err(hit_test::awaiting_drop_target());
+                        }
+                    } else {
+                        active.button(*epoch, *mapping_id, *point, (*button).into(), *down)?;
+                    }
                     Ok(None)
                 }
                 InputCommand::Wheel {
@@ -1456,6 +1484,15 @@ impl Runtime {
             }
         })();
         if self.held_prewrite_pending(held.as_ref(), &result) {
+            if let Err(reason) = &result {
+                crate::diagnostic!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "held_input_prewrite_wait", "connection_id": connection,
+                        "attachment": request.attachment, "request_id": request.id, "reason": reason.to_string(),
+                    })
+                );
+            }
             return false;
         }
         if let Err(error) = &result {

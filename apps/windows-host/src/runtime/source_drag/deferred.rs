@@ -1,5 +1,5 @@
 //! Wait for a fresh observation only when a held MOVE submitted no native input.
-//! In the root's own move/size loop, its user UP can follow those moves in order.
+//! The user's UP follows those moves. Content drops require the actual final pixel.
 //! Text requests share the input stream and retain their own TSF admission.
 //! Explicit input release cancels the queue immediately.
 use super::*;
@@ -33,6 +33,13 @@ impl Scope {
         }
         let held = self.input.keyboard.epoch;
         match &request.command {
+            InputCommand::Button {
+                epoch,
+                mapping_id,
+                button: anyremote_session::Button::Left,
+                down: false,
+                ..
+            } => *epoch == held && *mapping_id >= self.mapping_floor,
             InputCommand::Button { epoch, .. }
             | InputCommand::PointerMove { epoch, .. }
             | InputCommand::Text { epoch, .. }
@@ -77,6 +84,7 @@ pub(super) struct Pending {
     // them in wire order until the UP finishes, then admit each one afresh.
     following: VecDeque<InputRequest>,
     after_observation: u64,
+    root_loop_release: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -94,6 +102,7 @@ impl Pending {
             requests: VecDeque::from([QueuedInput::new(request, now)]),
             following: VecDeque::new(),
             after_observation: generation,
+            root_loop_release: false,
         }
     }
 
@@ -260,6 +269,7 @@ impl Pending {
                 "event": "held_motion_queue", "connection_id": self.scope.connection,
                 "attachment": self.scope.attachment, "first_request_id": self.requests.front().map(|r| r.request.id),
                 "count": self.requests.len(), "state": state,
+                "has_physical_up": self.has_release(), "hit_request_id": self.scope.hit,
             })
         );
     }
@@ -301,16 +311,20 @@ fn command_kind(command: &InputCommand) -> &'static str {
 }
 
 #[derive(Debug)]
-struct ProvenNoWrite;
+struct ProvenNoWrite(&'static str);
 impl fmt::Display for ProvenNoWrite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("held motion awaits stable prewrite observation")
+        f.write_str(self.0)
     }
 }
 impl std::error::Error for ProvenNoWrite {}
 
 pub(super) fn awaiting_observation() -> anyhow::Error {
-    ProvenNoWrite.into()
+    ProvenNoWrite("held movement awaits controller observation").into()
+}
+
+pub(in crate::runtime) fn awaiting_drop_target() -> anyhow::Error {
+    ProvenNoWrite("ordered release awaits native drop target or stable endpoint").into()
 }
 
 pub(super) fn prewrite_read<T>(
@@ -325,14 +339,14 @@ pub(super) fn prewrite_error(error: anyhow::Error) -> anyhow::Error {
         error.downcast_ref(),
         Some(anyremote_windows_control::Error::StateChanged)
     ) {
-        ProvenNoWrite.into()
+        ProvenNoWrite("held input awaits stable window geometry").into()
     } else {
         error
     }
 }
 
 impl Runtime {
-    fn live_held_scope(&self) -> Option<Scope> {
+    pub(in crate::runtime) fn live_held_scope(&self) -> Option<Scope> {
         let press = self.hit_tests.drag.active.as_ref()?;
         self.root_gesture_scope(press.query, &press.original, press.epoch, true)
             .map(|(scope, _)| scope)
@@ -443,7 +457,7 @@ impl Runtime {
             )
             && before.is_some_and(|scope| self.live_held_scope().as_ref() == Some(scope))
         {
-            ProvenNoWrite.into()
+            ProvenNoWrite("held input awaits catalog publication").into()
         } else {
             error
         }
@@ -516,33 +530,25 @@ impl Runtime {
                 }
                 return;
             }
-            if self.queue_root_release_if(connection, request, |rt, scope| {
-                let admitted = if rt.live_held_scope().as_ref() == Some(scope) {
-                    rt.root_move_capture()
-                } else {
-                    Err("held input scope changed")
-                };
-                if let Err(reason) = admitted {
-                    crate::diagnostic!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "held_release_not_queued", "connection_id": connection,
-                            "attachment": request.attachment, "request_id": request.id,
-                            "hit_request_id": scope.hit, "reason": reason,
-                        })
-                    );
-                }
-                admitted.is_ok()
+            if self.queue_ordered_release_if(connection, request, |rt, scope| {
+                rt.live_held_scope().as_ref() == Some(scope)
             }) {
-                // Inside the root's own system move/size loop, keep the real UP
-                // behind the actual movement. The original deadline still applies.
+                // Record terminal intent, without authorizing a write. If the
+                // root already owned a native loop it must retain that route.
+                let root = self.root_move_capture().is_ok();
+                self.hit_tests
+                    .drag
+                    .pending
+                    .as_mut()
+                    .unwrap()
+                    .root_loop_release = root;
                 return;
             }
         }
         self.input_with(connection, request, Self::live_held_scope, Self::input_once);
     }
 
-    fn queue_root_release_if(
+    fn queue_ordered_release_if(
         &mut self,
         connection: u64,
         request: &InputRequest,
@@ -581,6 +587,38 @@ impl Runtime {
             return Err("root lost foreground");
         }
         Ok(())
+    }
+
+    pub(in crate::runtime) fn content_release_endpoint(
+        &self,
+        connection: u64,
+        request: &InputRequest,
+    ) -> Option<(
+        anyremote_windows_control::WindowId,
+        anyremote_windows_control::ScreenPoint,
+    )> {
+        let InputCommand::Button {
+            epoch,
+            down: false,
+            button: anyremote_session::Button::Left,
+            ..
+        } = request.command
+        else {
+            return None;
+        };
+        let press = self.hit_tests.drag.active.as_ref()?;
+        if press.query.connection != connection
+            || press.query.attachment != request.attachment
+            || press.epoch != epoch
+            || request
+                .observe_root_drag
+                .is_some_and(|id| id != press.query.request)
+            || press.motion != Motion::Undecided
+            || self.root_move_capture().is_ok()
+        {
+            return None;
+        }
+        Some((press.original.id, press.submitted.as_ref()?.point))
     }
 
     // The two callbacks separate retained ownership and the single attempt.
@@ -689,18 +727,32 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn advance_held_moves(&mut self) {
+        let require_root = self
+            .hit_tests
+            .drag
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.root_loop_release);
         self.advance_held_moves_with(Self::live_held_scope, |rt, connection, request| {
-            if is_left_up(request) && rt.root_move_capture().is_err() {
-                let cleanup = rt.release_view();
-                rt.reject_queued_input(
-                    connection,
-                    request,
-                    "native root move or resize ended before ordered release",
-                    Some(cleanup),
-                );
-                return true;
+            if !is_left_up(request) {
+                return rt.input_once(connection, request);
             }
-            rt.input_once(connection, request)
+            if rt.root_move_capture().is_ok() {
+                return rt.input_once_at(connection, request, None);
+            }
+            if !require_root
+                && let Some(endpoint) = rt.content_release_endpoint(connection, request)
+            {
+                return rt.input_once_at(connection, request, Some(endpoint));
+            }
+            let cleanup = rt.release_view();
+            rt.reject_queued_input(
+                connection,
+                request,
+                "ordered release lost its original route or final move",
+                Some(cleanup),
+            );
+            true
         });
     }
 

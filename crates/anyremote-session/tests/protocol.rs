@@ -282,6 +282,7 @@ fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates()
     assert!(lookup([16384, 0]).validate().is_err());
     let reply = ServerEvent::WindowHitTest {
         supports_root_drag: false,
+        supports_ordered_release: false,
         request_id: request(),
         attachment: 9,
         mapping_id: 4,

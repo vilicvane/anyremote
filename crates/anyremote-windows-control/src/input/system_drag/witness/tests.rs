@@ -48,7 +48,7 @@ fn real_terminal_event_order_requires_source_target_and_receiver() {
         boundary,
         4457910,
     );
-    assert_eq!(model.observe(), Observation::Pending);
+    assert_eq!(model.observe(), Observation::SourceCaptured);
     model.event(
         event(EVENT_OBJECT_DRAGENTER, 1705302, 407510156),
         boundary,
@@ -127,7 +127,7 @@ fn tick_wrap_and_cross_thread_capture_delivery_keep_generation_order() {
 fn leaving_requires_new_enter_and_native_end_cannot_revive() {
     let mut model = active();
     model.event(event(EVENT_OBJECT_DRAGLEAVE, 11, 113), 100, 20);
-    assert_eq!(model.observe(), Observation::Pending);
+    assert_eq!(model.observe(), Observation::SourceCaptured);
     model.event(event(EVENT_OBJECT_DRAGENTER, 11, 114), 100, 20);
     assert_eq!(model.observe(), Observation::InTarget);
     for end in [

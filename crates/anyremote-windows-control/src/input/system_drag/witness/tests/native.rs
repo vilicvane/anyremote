@@ -113,8 +113,10 @@ fn wait(witness: &mut Witness, tracker: &WindowTracker, receiver: HWND, expected
             return;
         }
         assert!(
-            matches!(observed, Observation::Pending | Observation::InTarget)
-                || expected == Observation::Invalid && observed == Observation::Ended
+            matches!(
+                observed,
+                Observation::Pending | Observation::SourceCaptured | Observation::InTarget
+            ) || expected == Observation::Invalid && observed == Observation::Ended
         );
         assert!(
             Instant::now() < deadline,
@@ -143,6 +145,12 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         child.event(EVENT_OBJECT_DRAGSTART);
         // SAFETY: Only this inactive desktop's own window receives capture.
         unsafe { SetCapture(receiver.0) };
+        wait(
+            &mut witness,
+            &tracker,
+            receiver.0,
+            Observation::SourceCaptured,
+        );
         child.event(EVENT_OBJECT_DRAGENTER);
         wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
         let after = tracked.snapshot().unwrap();
@@ -150,7 +158,12 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         assert_eq!(after.layout_revision, before.layout_revision);
         assert!(after.revision > before.revision);
         child.event(EVENT_OBJECT_DRAGLEAVE);
-        wait(&mut witness, &tracker, receiver.0, Observation::Pending);
+        wait(
+            &mut witness,
+            &tracker,
+            receiver.0,
+            Observation::SourceCaptured,
+        );
         child.event(EVENT_OBJECT_DRAGENTER);
         wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
         // SAFETY: Releases only this private thread's own capture.

@@ -41,5 +41,14 @@ fn only_an_eligible_client_area_hit_can_offer_source_observation() {
             .is_err()
     );
     new["WindowHitTest"]["hit"] = json!("Client");
-    from_value::<ServerEvent>(new).unwrap().validate().unwrap();
+    from_value::<ServerEvent>(new.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    new["WindowHitTest"]["supports_ordered_release"] = json!(true);
+    let ordered: ServerEvent = from_value(new.clone()).unwrap();
+    ordered.validate().unwrap();
+    assert_eq!(serde_json::to_value(ordered).unwrap(), new);
+    new["WindowHitTest"]["supports_root_drag"] = json!(false);
+    assert!(from_value::<ServerEvent>(new).unwrap().validate().is_err());
 }

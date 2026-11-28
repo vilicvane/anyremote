@@ -49,6 +49,7 @@ pub(crate) struct SourceDrag {
     hit: RequestId,
     press: u64,
     pub epoch: u64,
+    pub supports_ordered_release: bool,
     origin: crate::drag::PressOrigin,
     attachment: u64,
     window: u64,
@@ -120,8 +121,13 @@ impl SourceDrag {
     pub fn sent(&mut self, id: RequestId) {
         self.motion.inflight.push(id);
     }
-    pub fn outstanding_motion(&mut self) -> Vec<RequestId> {
-        std::mem::take(&mut self.motion.inflight)
+    pub fn release_dependencies(&mut self) -> Vec<RequestId> {
+        let pending = std::mem::take(&mut self.motion.inflight);
+        if self.supports_ordered_release {
+            Vec::new()
+        } else {
+            pending
+        }
     }
     pub fn acknowledged(&mut self, event: &ServerEvent) -> Option<bool> {
         let ServerEvent::InputResult {
@@ -566,6 +572,7 @@ impl Viewer {
             hit,
             press,
             epoch,
+            supports_ordered_release: false,
             origin,
             attachment: header.attachment,
             window,
@@ -712,6 +719,7 @@ impl SourceDrag {
         let source = sample.mapping.window().unwrap().1.clone();
         SourceDrag {
             hit: RequestId::new(2).unwrap(),
+            supports_ordered_release: false,
             press: 10,
             epoch: 4,
             origin: crate::drag::PressOrigin {
@@ -743,6 +751,27 @@ impl SourceDrag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_host_ordering_this_press_can_receive_up_before_the_final_move_reply() {
+        for ordered in [false, true] {
+            let mut drag = SourceDrag::test_press();
+            drag.supports_ordered_release = ordered;
+            let ids: Vec<_> = (10..15).map(|n| RequestId::new(n).unwrap()).collect();
+            for id in &ids[..4] {
+                drag.sent(*id);
+            }
+            drag.queue([45, 66]);
+            assert!(drag.next(false).is_none());
+            assert_eq!(drag.next(true).unwrap().1, [45, 66]);
+            drag.sent(ids[4]);
+            assert_eq!(
+                drag.release_dependencies(),
+                if ordered { vec![] } else { ids }
+            );
+            assert!(drag.release_dependencies().is_empty());
+        }
+    }
 
     #[test]
     fn high_rate_motion_has_four_credits_and_one_immediate_final_position() {

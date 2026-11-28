@@ -907,7 +907,13 @@ impl InputController {
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
         let result = (|| {
-            let newly_owned = down && !self.buttons.contains(button);
+            if !down {
+                if self.buttons.contains(button) {
+                    self.check_button_up(epoch, button, None)?;
+                }
+                return self.submit_button_up(button);
+            }
+            let newly_owned = !self.buttons.contains(button);
             let mut drag = None;
             let prepared = if newly_owned {
                 let current = self.pointer_geometry(geometry)?;
@@ -929,9 +935,6 @@ impl InputController {
             } else {
                 None
             };
-            if !down && self.buttons.contains(button) {
-                self.check_button_up(epoch, button)?;
-            }
             self.buttons.set(
                 button,
                 down,
@@ -945,8 +948,6 @@ impl InputController {
                     button,
                     PointerTarget::Window(target, WindowMotion::new(geometry)),
                 ));
-            } else if !self.buttons.contains(button) {
-                self.pointer_targets.retain(|(owned, _)| *owned != button);
             }
             if let Some(drag) = &mut drag {
                 drag.committed();
@@ -957,6 +958,45 @@ impl InputController {
             Ok(())
         })();
         result.map_err(|error| self.fail(error))
+    }
+
+    /// Releases the owned left button after an ordered content drag reached
+    /// its final submitted screen pixel. The original root must still own the
+    /// hit at that pixel. A system receiver additionally needs live drop evidence.
+    /// `Ok(false)` means no native input was submitted. Keep the same press and
+    /// deadline and wait for a tracker change. A submission error is terminal.
+    pub fn try_release_held_left_at(
+        &mut self,
+        epoch: u64,
+        window: WindowId,
+        point: ScreenPoint,
+    ) -> Result<bool, ControlError> {
+        self.check_epoch(epoch)?;
+        if !self.only_left_owned() {
+            return Err(self.fail(Error::StaleInput));
+        }
+        match self.check_button_up(epoch, Button::Left, Some((window, point))) {
+            Ok(()) => self.submit_button_up(Button::Left).map(|()| true),
+            Err(Error::CleanupPending | Error::StateChanged) => return Ok(false),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| self.fail(error))
+    }
+
+    fn submit_button_up(&mut self, button: Button) -> Result<(), Error> {
+        self.buttons.set(
+            button,
+            false,
+            &mut NativeButtons {
+                desktop: &self.desktop,
+                motion: None,
+            },
+        )?;
+        self.pointer_targets.retain(|(owned, _)| *owned != button);
+        if !self.buttons.contains(Button::Left) {
+            self.system_drag.borrow_mut().take();
+        }
+        Ok(())
     }
 
     /// Positions the pointer and sends raw signed wheel units in one record;
@@ -1327,7 +1367,9 @@ impl InputController {
                 .as_mut()
                 .ok_or(Error::OutsideTarget)?
                 .route(epoch, current, capture, point)
-                .map(|route| (route == system_drag::Route::Ready).then_some(destination));
+                .map(|route| {
+                    (route != system_drag::Route::AwaitingEvidence).then_some(destination)
+                });
         }
         if !self.buttons.is_empty() && route == system_drag::CaptureRoute::Scoped {
             return Ok(Some(destination));
@@ -1360,7 +1402,12 @@ impl InputController {
                 .all(|button| button == Button::Left || !self.buttons.contains(button))
     }
 
-    fn check_button_up(&self, epoch: u64, button: Button) -> Result<(), Error> {
+    fn check_button_up(
+        &self,
+        epoch: u64,
+        button: Button,
+        endpoint: Option<(WindowId, ScreenPoint)>,
+    ) -> Result<(), Error> {
         let target = self
             .pointer_targets
             .iter()
@@ -1373,6 +1420,34 @@ impl InputController {
                 None
             })
             .ok_or(Error::StaleTarget)?;
+        if let Some((window, expected)) = endpoint {
+            if target.id() != window {
+                return Err(Error::StaleTarget);
+            }
+            let current = target.snapshot()?;
+            let _dpi = DpiScope::new()?;
+            let mut cursor = POINT::default();
+            // SAFETY: Observe the actual endpoint without moving the cursor.
+            unsafe { GetCursorPos(&mut cursor) }
+                .map_err(|e| Error::native("read ordered release point", e))?;
+            // SAFETY: Value-only observations of routing on the controller's input desktop.
+            let (foreground, hit, held) = unsafe {
+                (
+                    GetForegroundWindow(),
+                    WindowFromPoint(cursor),
+                    GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
+                )
+            };
+            if cursor.x != expected.x
+                || cursor.y != expected.y
+                || !current.client.contains(cursor.x, cursor.y)
+                || foreground != current.hwnd
+                || !belongs(current.hwnd, hit)
+                || !held
+            {
+                return Err(Error::OutsideTarget);
+            }
+        }
         let source = target.capture_for_cleanup()?.unwrap_or_default();
         let foreground = gui_info(0)?.hwndCapture;
         let route = system_drag::capture_route([source, foreground], |capture| {
@@ -1384,6 +1459,9 @@ impl InputController {
                 .cloned();
             if let Some(member) = member {
                 member.validate_cleanup_identity()?;
+                if endpoint.is_some() && !belongs(target.hwnd(), capture) {
+                    return Err(Error::OutsideTarget);
+                }
                 Ok(true)
             } else {
                 Ok(false)

@@ -389,7 +389,7 @@ impl Client {
             if let Some(drag) = self.pointer_route.source() {
                 self.released_input = Some(crate::hit_test::ReleaseOrder::new(
                     pointer,
-                    drag.outstanding_motion(),
+                    drag.release_dependencies(),
                     drag.epoch,
                     &header,
                     now,
@@ -499,6 +499,7 @@ impl Client {
         if !test.chord
             && let ServerEvent::WindowHitTest {
                 supports_root_drag: true,
+                supports_ordered_release,
                 hit: anyremote_session::WindowHit::Client,
                 mapping_id,
                 ..
@@ -508,7 +509,7 @@ impl Client {
             && self.core.foreground()
             && self.input_geometry_ready()
             && let Some(request) = anyremote_session::RequestId::new(test.request)
-            && let Some(tracking) = source.filter(|drag| drag.epoch == self.core.input.epoch())
+            && let Some(mut tracking) = source.filter(|drag| drag.epoch == self.core.input.epoch())
         {
             let pointer = Pointer::Button {
                 point: test.point,
@@ -518,6 +519,7 @@ impl Client {
             if let Some(command) = self.core.input.pointer(*mapping_id, pointer) {
                 self.core
                     .send_bound_input(vec![0], command, Some(request), Instant::now())?;
+                tracking.supports_ordered_release = *supports_ordered_release;
                 self.pointer_route = PointerRoute::Source {
                     press: tracking,
                     follow: true,
@@ -732,9 +734,8 @@ impl Client {
             return Ok(());
         }
         if let Some(up) = r.ready_up() {
-            // The previous MOVE may have been admitted but deferred by the
-            // Host. Submit UP once the final coordinates actually went to
-            // Windows. No picture or subsequent physical press is required.
+            // The final sampled MOVE is already on the same ordered stream.
+            // Older Hosts need its acknowledgment before they can accept UP.
             let command = self.core.input.pointer(r.frame.mapping_id, up);
             if let Some(command) = command {
                 let request = self

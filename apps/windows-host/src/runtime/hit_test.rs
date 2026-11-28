@@ -9,6 +9,7 @@ use windows::Win32::{
 };
 #[path = "source_drag.rs"]
 mod source_drag;
+pub(super) use source_drag::awaiting_drop_target;
 #[cfg(test)]
 mod tests;
 
@@ -191,6 +192,7 @@ impl Runtime {
                 }
                 ServerEvent::WindowHitTest {
                     supports_root_drag: self.hit_tests.drag.offered.is_some(),
+                    supports_ordered_release: self.hit_tests.drag.offered.is_some(),
                     request_id: query.request,
                     attachment: query.attachment,
                     mapping_id: query.mapping,

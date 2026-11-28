@@ -325,6 +325,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             point: [90, 90],
             hit: anyremote_session::WindowHit::Client,
             supports_root_drag: true,
+            supports_ordered_release: false,
         },
         now,
     )

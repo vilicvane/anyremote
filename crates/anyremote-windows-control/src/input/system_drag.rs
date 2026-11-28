@@ -9,6 +9,7 @@ pub(crate) mod witness;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Ready,
+    MotionOnly,
     AwaitingEvidence,
 }
 
@@ -16,7 +17,7 @@ impl Route {
     pub(super) fn require_up(self) -> Result<(), Error> {
         match self {
             Self::Ready => Ok(()),
-            Self::AwaitingEvidence => Err(Error::CleanupPending),
+            Self::MotionOnly | Self::AwaitingEvidence => Err(Error::CleanupPending),
         }
     }
 }
@@ -253,9 +254,9 @@ fn ended_route(
     }
     match observation {
         witness::Observation::Ended => Ok(()),
-        witness::Observation::Pending | witness::Observation::InTarget => {
-            Err(Error::CleanupPending)
-        }
+        witness::Observation::Pending
+        | witness::Observation::SourceCaptured
+        | witness::Observation::InTarget => Err(Error::CleanupPending),
         witness::Observation::Invalid => Err(Error::OutsideTarget),
     }
 }
@@ -281,6 +282,7 @@ fn witnessed_route(
             *confirmed = true;
             Ok(Route::Ready)
         }
+        witness::Observation::SourceCaptured => Ok(Route::MotionOnly),
         witness::Observation::Pending => Ok(Route::AwaitingEvidence),
         witness::Observation::Ended | witness::Observation::Invalid => Err(Error::OutsideTarget),
     }

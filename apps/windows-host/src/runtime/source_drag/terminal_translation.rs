@@ -6,7 +6,7 @@ use anyremote_windows_control::{Rect, ScreenPoint};
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Submitted {
     sample: WindowSnapshot,
-    point: ScreenPoint,
+    pub(super) point: ScreenPoint,
 }
 
 impl Submitted {
