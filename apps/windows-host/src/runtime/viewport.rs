@@ -8,6 +8,8 @@ use crate::remote_display::{Controller, DisplayPool, EpochEnded};
 use anyremote_session::{WindowViewportMode, media::ViewMapping};
 mod modes;
 mod parked;
+mod reachability;
+pub(super) use reachability::unreachable_press;
 mod routing;
 #[cfg(test)]
 mod test_observation;
@@ -40,7 +42,9 @@ enum Stage {
 #[derive(Clone, Copy)]
 struct Request {
     connection: u64,
-    id: RequestId,
+    /// A rejected press has already received an input result. Its private
+    /// placement transaction publishes only the normal mapping and video.
+    id: Option<RequestId>,
     attachment: u64,
     size: [u32; 2],
     /// A DPI transition may make the richer frame hint temporarily unknown.
@@ -210,7 +214,7 @@ impl Runtime {
         self.viewport.retry = None;
         self.viewport.request = Some(Request {
             connection,
-            id,
+            id: Some(id),
             attachment,
             size,
             initial_fixed,
@@ -315,6 +319,15 @@ impl Runtime {
                 anyhow::bail!("viewport resize cancelled")
             }
             Some(viewport_resize::Completion::Finished(Err(error))) => {
+                if request.id.is_none() {
+                    if transient_observation(&error) {
+                        // The worker rejected its original snapshot before
+                        // native entry. A later click must earn its own fit.
+                        self.viewport.request = None;
+                        return Ok(());
+                    }
+                    return Err(error.context("press placement preparation failed"));
+                }
                 // The setter can report a tracker race only before it calls
                 // SetWindowPos. Refresh the target before attempting admission again.
                 self.viewport.request.as_mut().expect("live request").stage = Stage::Display {
@@ -328,6 +341,12 @@ impl Runtime {
                 result: Err(error), ..
             }) => {
                 if error.is::<native::ResizeNotApplied>() {
+                    if request.id.is_none() {
+                        // The press authorized exactly its original scene. Do
+                        // not build a second plan from external movement.
+                        self.viewport.request = None;
+                        return Ok(());
+                    }
                     let pending = self.viewport.request.as_mut().expect("live request");
                     pending.stage = Stage::Display {
                         target_dpi,
@@ -540,7 +559,7 @@ impl Runtime {
         if frame.header.attachment != request.attachment || frame.header.mapping_id < floor {
             return;
         }
-        let result = (|| -> Result<ServerEvent> {
+        let result = (|| -> Result<Option<ServerEvent>> {
             ensure!(
                 Instant::now() < request.deadline,
                 "viewport capture timed out"
@@ -583,9 +602,12 @@ impl Runtime {
                 "source viewport changed during capture"
             );
             let size = [snapshot.client.width(), snapshot.client.height()];
+            let Some(id) = request.id else {
+                return Ok(None);
+            };
             let reply = if let Some(client_dpi) = request.dpi {
                 ServerEvent::WindowViewport {
-                    request_id: request.id,
+                    request_id: id,
                     attachment: request.attachment,
                     size,
                     window_dpi: snapshot.dpi,
@@ -595,7 +617,7 @@ impl Runtime {
                 }
             } else {
                 ServerEvent::Resized {
-                    request_id: request.id,
+                    request_id: id,
                     attachment: request.attachment,
                     size,
                 }
@@ -608,12 +630,14 @@ impl Runtime {
                     .context("remote display assignment retired")?
                     .confirm_dpi(&self.authority, &source.target, actual)?;
             }
-            Ok(reply)
+            Ok(Some(reply))
         })();
         match result {
             Ok(event) => {
                 self.viewport.request = None;
-                self.control_event(request.connection, event);
+                if let Some(event) = event {
+                    self.control_event(request.connection, event);
+                }
             }
             Err(error) if transient_observation(&error) && Instant::now() < request.deadline => {
                 if let Some(active) = &mut self.active {
@@ -630,14 +654,16 @@ impl Runtime {
             return;
         };
         let failure = Self::failure(ErrorCode::Platform, format!("{error:#}"));
-        self.control_event(
-            request.connection,
-            ServerEvent::Error {
-                request_id: request.id,
-                attachment: Some(request.attachment),
-                error: failure.clone(),
-            },
-        );
+        if let Some(id) = request.id {
+            self.control_event(
+                request.connection,
+                ServerEvent::Error {
+                    request_id: id,
+                    attachment: Some(request.attachment),
+                    error: failure.clone(),
+                },
+            );
+        }
         if !matches!(current.stage, Stage::Admission) && self.viewport.source.is_some() {
             self.retire_unsolicited(RetirementReason::Failure(failure));
         }
@@ -645,11 +671,13 @@ impl Runtime {
 
     pub(super) fn retire_viewport(&mut self, connection: u64, attachment: u64) -> Result<bool> {
         self.cancel_window_mode(connection, attachment);
-        if let Some(request) = self.viewport.request.take() {
+        if let Some(request) = self.viewport.request.take()
+            && let Some(id) = request.id
+        {
             self.control_event(
                 connection,
                 ServerEvent::Error {
-                    request_id: request.id,
+                    request_id: id,
                     attachment: Some(attachment),
                     error: Self::failure(ErrorCode::SourceClosed, "viewport attachment retired"),
                 },

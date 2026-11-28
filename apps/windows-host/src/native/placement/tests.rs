@@ -70,6 +70,29 @@ fn plans_are_sendable_without_promoting_native_handles_to_authority() {
     send::<ResizePlan>();
 }
 
+#[test]
+fn offscreen_press_fits_a_normal_window_and_exposes_an_oversized_window_at_its_own_size() {
+    assert_eq!(
+        translated_for_press(
+            rect(719, -54, 2959, 1209),
+            [988, -5],
+            rect(0, 0, 3840, 2064)
+        )
+        .unwrap(),
+        rect(719, 0, 2959, 1263)
+    );
+    assert_eq!(
+        translated_for_press(
+            rect(-2600, -700, -200, 1200),
+            [-2580, -40],
+            rect(-1920, 0, 0, 1080)
+        )
+        .unwrap(),
+        rect(-1940, -660, 460, 1240)
+    );
+    assert!(translated_for_press(rect(0, 0, 50, 40), [50, 20], rect(0, 0, 60, 50)).is_err());
+}
+
 mod native {
     use super::*;
     use crate::{native::PhysicalPixels, runtime::native_test_desktop};
@@ -189,6 +212,52 @@ mod native {
                 UnregisterClassW(w!("AnyRemoteNativeWorkAreaFixture"), None).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn unreachable_press_moves_only_its_sealed_normal_root_without_resizing_or_replaying() {
+        if native_test_desktop::isolated(concat!(
+            module_path!(),
+            "::unreachable_press_moves_only_its_sealed_normal_root_without_resizing_or_replaying"
+        )) {
+            return;
+        }
+        native_test_desktop::run(|| {
+            let _dpi = PhysicalPixels::new().unwrap();
+            let fixture = Fixture::new();
+            // SAFETY: this window belongs to this private non-input desktop.
+            unsafe {
+                let _ = ShowWindow(fixture.target.hwnd(), SW_SHOWNOACTIVATE);
+            }
+            fixture.seal();
+            let initial = fixture.target.snapshot().unwrap();
+            let area = WorkArea::for_window(&fixture.target).unwrap();
+            let client_point = anyremote_windows_control::ClientPoint { x: 5, y: 2 };
+            let virtual_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let top = virtual_top - (initial.client.top - initial.window.top) - 7;
+            fixture.move_own(area.work.left + 30, top);
+            let before = fixture.target.snapshot().unwrap();
+            let plan = ResizePlan::for_offscreen_press(&before, client_point, area).unwrap();
+            fixture.move_own(before.window.left + 4, top);
+            WRITES.with(|value| value.set(0));
+            assert!(
+                apply_resize_plan(&fixture.target, &plan)
+                    .unwrap_err()
+                    .is::<ResizeNotApplied>()
+            );
+            assert_eq!(WRITES.with(Cell::get), 0);
+            let before = fixture.target.snapshot().unwrap();
+            let plan = ResizePlan::for_offscreen_press(&before, client_point, area).unwrap();
+            // The custom HWND would clamp any actual resize attempt.
+            MAX_WIDTH.with(|value| value.set(10));
+            apply_resize_plan(&fixture.target, &plan).unwrap();
+            fixture.seal();
+            assert_eq!(WRITES.with(Cell::get), 1);
+            let after = fixture.target.snapshot().unwrap();
+            assert_eq!(after.window, plan.outer);
+            assert_eq!([after.client.width(), after.client.height()], plan.client);
+            assert!(ResizePlan::for_offscreen_press(&after, client_point, area).is_err());
+        });
     }
 
     #[test]

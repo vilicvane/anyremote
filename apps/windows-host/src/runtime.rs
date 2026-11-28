@@ -1504,6 +1504,14 @@ impl Runtime {
                     && active.identity.connection_id == connection
             })
             .and_then(ActiveAttachment::input_snapshot);
+        if let Err(error) = &result
+            && !matches!(cleanup, Some(CleanupResult::Pending { .. }))
+            && let Some((mapping, point)) = viewport::unreachable_press(error, &request.command)
+            && let Err(error) =
+                self.fit_unreachable_press(connection, request.attachment, mapping, point)
+        {
+            crate::diagnostic!("offscreen press placement skipped: {error:#}");
+        }
         let (sequence, outcome) = match result {
             Ok(sequence) => (sequence, InputOutcome::Accepted),
             Err(error) => (

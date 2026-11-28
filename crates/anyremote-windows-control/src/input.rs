@@ -533,6 +533,7 @@ impl InputController {
     ) -> Result<KeyboardState, ControlError> {
         // The receiver owns sequence/epoch validation. In particular, run its
         // stale check before touching any newer keyboard or pointer ownership.
+        let idle = self.buttons.is_empty() && self.keyboard.state().pressed.is_empty();
         let scope = ClickReset::new(
             self.keyboard.backend().click_reset.clone(),
             ClickTarget::Window(geometry.id),
@@ -551,6 +552,7 @@ impl InputController {
                 return Err(Error::OutsideTarget);
             }
             let _dpi = DpiScope::new()?;
+            self.check_press_display(&before, screen, idle)?;
             crate::click::raise(&target, before.pid, screen)?;
             // Raising can deliver our own z-order events. Accept only unchanged
             // physical layout/position and a still-eligible, strongly held target.
@@ -849,6 +851,11 @@ impl InputController {
             let prepared = if newly_owned {
                 let current = self.pointer_geometry(geometry)?;
                 let target = self.keyboard.backend().find(geometry.id)?;
+                self.check_press_display(
+                    &current,
+                    screen_point(&current, point)?,
+                    self.buttons.is_empty() && self.keyboard.state().pressed.is_empty(),
+                )?;
                 if button == Button::Left {
                     drag = system_drag::Drag::arm(
                         target.clone(),
@@ -1138,6 +1145,35 @@ impl InputController {
             x: point.x,
             y: point.y,
         })
+    }
+
+    fn check_press_display(
+        &self,
+        target: &WindowSnapshot,
+        point: POINT,
+        idle: bool,
+    ) -> Result<(), Error> {
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+        let _dpi = DpiScope::new()?;
+        // SAFETY: read-only lookup in physical coordinates, including monitor gaps.
+        if !unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }
+            .0
+            .is_null()
+        {
+            return Ok(());
+        }
+        if !idle || !target.client.contains(point.x, point.y) || target.id != self.target().id() {
+            return Err(Error::OutsideTarget);
+        }
+        self.foreign_click_input(target)?;
+        let modal = GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        if [gui_info(target.thread_id)?, gui_info(0)?]
+            .iter()
+            .any(|info| (info.flags & modal).0 != 0)
+        {
+            return Err(Error::OutsideTarget);
+        }
+        Err(Error::OffscreenPress)
     }
 
     fn foreign_click_input(&self, target: &WindowSnapshot) -> Result<(), Error> {

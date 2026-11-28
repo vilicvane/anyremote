@@ -150,6 +150,7 @@ impl From<&WindowSnapshot> for Before {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResizePlan {
     before: Before,
+    offscreen_press: Option<[i32; 2]>,
     pub(crate) area: WorkArea,
     pub(crate) requested: [u32; 2],
     pub(crate) client: [u32; 2],
@@ -225,6 +226,7 @@ impl ResizePlan {
         ];
         Ok(Self {
             before: before.into(),
+            offscreen_press: None,
             area,
             requested,
             client,
@@ -236,9 +238,94 @@ impl ResizePlan {
         self.before == Before::from(actual)
     }
 
+    /// An explicit, unwritten press may translate the original window at its
+    /// current size. For an oversized axis expose the requested pixel itself.
+    pub(crate) fn for_offscreen_press(
+        before: &WindowSnapshot,
+        point: anyremote_windows_control::ClientPoint,
+        area: WorkArea,
+    ) -> Result<Self> {
+        ensure!(
+            before.visible && before.enabled && !before.minimized && !before.maximized,
+            "press recovery requires a normal enabled window"
+        );
+        let screen = [
+            before
+                .client
+                .left
+                .checked_add(point.x)
+                .context("invalid press x")?,
+            before
+                .client
+                .top
+                .checked_add(point.y)
+                .context("invalid press y")?,
+        ];
+        ensure!(
+            before.client.contains(screen[0], screen[1]),
+            "press left the client"
+        );
+        verify_offscreen_press(screen)?;
+        let outer = translated_for_press(before.window, screen, area.work)?;
+        let size = [before.client.width(), before.client.height()];
+        Ok(Self {
+            before: before.into(),
+            offscreen_press: Some(screen),
+            area,
+            requested: size,
+            client: size,
+            outer,
+        })
+    }
+
     pub(crate) fn is_noop(&self) -> bool {
         self.before.window == self.outer
     }
+}
+
+fn translated_for_press(outer: Rect, point: [i32; 2], work: Rect) -> Result<Rect> {
+    ensure!(outer.contains(point[0], point[1]), "press left the window");
+    fn axis(low: i32, high: i32, point: i32, start: i32, end: i32) -> Result<(i32, i32)> {
+        ensure!(start < end, "empty work area");
+        let (low, high, point, start, end) = (
+            i64::from(low),
+            i64::from(high),
+            i64::from(point),
+            i64::from(start),
+            i64::from(end),
+        );
+        let extent = high - low;
+        let origin = if extent <= end - start {
+            low.clamp(start, end - extent)
+        } else {
+            low + (point.clamp(start, end - 1) - point)
+        };
+        Ok((i32::try_from(origin)?, i32::try_from(origin + extent)?))
+    }
+    let (left, right) = axis(outer.left, outer.right, point[0], work.left, work.right)?;
+    let (top, bottom) = axis(outer.top, outer.bottom, point[1], work.top, work.bottom)?;
+    Ok(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn verify_offscreen_press([x, y]: [i32; 2]) -> Result<()> {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
+    };
+    let _pixels = super::PhysicalPixels::new()?;
+    // SAFETY: query only. The virtual desktop bounding box can include gaps.
+    ensure!(
+        unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }
+            .0
+            .is_null(),
+        "press point is now on a display"
+    );
+    Ok(())
 }
 
 /// Caller owns cancellation/authorization and the plan before entering this
@@ -247,6 +334,9 @@ impl ResizePlan {
 pub(crate) fn apply_resize_plan(target: &TrackedWindow, plan: &ResizePlan) -> Result<()> {
     let prepare = || -> Result<[i32; 2]> {
         plan.area.validate()?;
+        if let Some(point) = plan.offscreen_press {
+            verify_offscreen_press(point)?;
+        }
         let size = [
             i32::try_from(plan.outer.width())?,
             i32::try_from(plan.outer.height())?,
@@ -265,6 +355,10 @@ pub(crate) fn apply_resize_plan(target: &TrackedWindow, plan: &ResizePlan) -> Re
     };
     let size = prepare().map_err(ResizeNotApplied)?;
     let rect = plan.outer;
+    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+    if plan.offscreen_press.is_some() {
+        flags |= windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+    }
     // SAFETY: exact retained HWND and captured work area were revalidated. Only
     // this plan's explicit rectangle is written, without activation or z-order changes.
     unsafe {
@@ -275,7 +369,7 @@ pub(crate) fn apply_resize_plan(target: &TrackedWindow, plan: &ResizePlan) -> Re
             rect.top,
             size[0],
             size[1],
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            flags,
         )
     }
     .context("apply planned viewport placement")

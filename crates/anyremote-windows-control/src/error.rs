@@ -30,6 +30,9 @@ pub enum Error {
     StaleInput,
     /// The requested pointer position is not inside the target client area.
     OutsideTarget,
+    /// An initial button press inside the authorized client was not sent because
+    /// the physical point lies outside every display. No input was held.
+    OffscreenPress,
     /// Another source already holds a key or button needed by this controller.
     ForeignInput(u16),
     /// Native input accepted no transition. Windows may withhold a UIPI reason.
@@ -83,6 +86,7 @@ impl fmt::Display for Error {
             Self::StaleGeometry => f.write_str("pointer geometry is stale"),
             Self::StaleInput => f.write_str("input epoch is not synchronized"),
             Self::OutsideTarget => f.write_str("pointer position is outside the target"),
+            Self::OffscreenPress => f.write_str("button press lies outside every display"),
             Self::ForeignInput(key) => {
                 write!(f, "native key or button {key} is held by another source")
             }

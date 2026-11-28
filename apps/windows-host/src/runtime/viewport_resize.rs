@@ -152,6 +152,24 @@ impl Worker {
         })
     }
 
+    /// An unwritten first press permits one translation, on the same Windows
+    /// grant. Never apply the DPI correction or retry it against a newer scene.
+    pub(super) fn fit_press(
+        &mut self,
+        target: &TrackedWindow,
+        plan: native::ResizePlan,
+        deadline: Instant,
+        permit: crate::windows_session::ModePermit,
+    ) -> Result<()> {
+        self.submit_completion(target, move |target, _| {
+            let (result, applied) = match permit.check() {
+                Ok(()) => correction::resize(target, plan, None, deadline, || false),
+                Err(error) => (Err(native::ResizeNotApplied(error).into()), None),
+            };
+            Completion::Resized { result, applied }
+        })
+    }
+
     /// Cross-monitor placement can run arbitrary APP window procedures, just like
     /// resizing. Keep the actor responsive and retain cleanup until native return.
     pub(super) fn place(
