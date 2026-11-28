@@ -445,12 +445,14 @@ Close 可以在输入已失效时清理精确的旧 generation；未知 Apply �
 | 协调会话／APP Job | windows-session 库＋coordinator/provider/IDD／host | [windows-session](windows-session.md#验收) 的接管、归还、恢复与 APP 保留；特定 9711 VM 需实验绕行，不当作系统修复 |
 | High 桌面 | 私有 broker，无新公共 API／线上消息 | [windows-input-broker](windows-input-broker.md) 的 High／Medium 输入、持键断连／Release／失焦、独立 peer/framing 负例及协调 High03；各轮是独立快照，不覆盖安全桌面／全部权限负例 |
 | APP 文本 | text/windows-text 库＋TIP／host／协议 | [remote-text](remote-text.md#本轮验证记录2026-10-23) 的实际编辑、组词与清理；不推广到桌面／High 或所有第三方编辑器 |
-| 视频 | graphics/capture/video 库＋真实 host 传输与 client 呈现 | 本阶段主要为软件编码，VIEW2 与 UI2 的配套开发包已独立呈现横、竖两路源窗口。硬件编解码与 WAN 质量另行验收 |
+| 视频 | graphics/capture/video 库＋真实 host 传输与 client 呈现 | VIEW2 与 UI2 验证了软件编码的横、竖两路映射。A9457 与工作站验证了 RTX 5090 硬件 H.264 编码至窗口呈现。公网链路质量另行验收。 |
 | 音频 | APP 进程树通过协商后的 Opus 或 PCM 下行，客户端使用 WASAPI 播放。显式配置的虚拟麦克风入口接受单独授权的 PCM 上行 | 双机回读确认新旧 v4 互通、应用音频隔离、虚拟麦克风信号及关麦、分离和断线静音。固定延迟下的收发包数和采样对照见[音频验收](windows-client-channels.md#音频) |
 | Passkey | Windows 原生绑定与内部请求校验。已在正式协调会话观察到系统可用性查询触发 provider 动态通道回调 | 通道收发、每次认证的调用来源核验、用户同意及认证往返仍待验收 |
 | 剪贴板／文件 | 本地开关授权的显式 Push／Pull，绑定选中 attachment 与独立交换流 | 双 VM 的 Unicode 文本与普通文件往返、散列校验及取消已有证据。直接向远端 APP 原生拖放另行验收 |
 
 跨客户端可复用的现有验证入口包括 [协议／传输测试](../crates/anyremote-session/tests/)、[客户端状态测试](../apps/debug-client/src/core/)、[普通远程验收脚本](remote-debug.md#验收入口) 与各阶段原生记录。静态测试、包能力、VM 原生检查和真实跨机验收分别计数，不合并为一个“后端全部通过”。
+
+在 A9457 的 GPU 分区测试中，客机的 D3D11 默认硬件设备已能用 RTX 5090 绘图，Host 的媒体进程仍报告找不到 H.264 硬件编码器。客机缺少 NVIDIA Media Foundation 编码器注册。核对客机驱动 DLL 的签名、版本及摘要后，在客机恢复注册，产品的 `roundtrip hardware` 随即选中 NVIDIA H.264 Encoder MFT 并解码出预期像素。保持 Host 的硬件必需模式，从工作站启动两个文本应用，两个映射窗口均呈现了 1772 × 1422 的首帧。[客机绘图](../artifacts/remote-heading-20261128/a9457-default.json) · [注册前](../artifacts/remote-heading-20261128/codec-hardware-before.json) · [注册后](../artifacts/remote-heading-20261128/codec-hardware-after.json) · [映射回执](../artifacts/remote-heading-20261128/native-c424e47f/receipt.json) · [呈现记录](../artifacts/remote-heading-20261128/native-c424e47f/native-diagnostic.log)
 
 ## 后续就绪门槛
 
