@@ -309,6 +309,21 @@ UI2 和 VIEW2 随后使用同一提交的正式客户端和 Host 连做 3 轮短
 
 ID4 同窗换序时，系统拖放接收窗口处于隐藏状态，位置在指针移动过程中保持不变。此时外部观测进程取得的系统光标和拖动图像列表都为空，同一观测器可以读到它自己启动的原生图像列表。直接对隐藏接收窗口创建 Windows Graphics Capture 返回 `E_INVALIDARG`；同一操作中源 Terminal 的窗口捕获收到两帧。另一次用 DWM 注册该接收窗口的缩略图成功，系统报告 200×110，实际检查的上方 200×72 区域显示灰色通用窗口图标。完整桌面映射可见原生浮动标签；单窗口映射沿用应用实际输出的标签栏像素，原生浮动图像的单独来源仍待确认。[同窗换序与原生对照](../artifacts/drag-surface-20261128/run-46ec73c527b9/results/events.jsonl) · [窗口捕获结果](../artifacts/drag-surface-20261128/run-a01f042ea7b8/results/pixel-status.txt) · [缩略图实拍](../artifacts/drag-surface-20261128/run-5e9bddcdea88/results/thumb-Magenta.png)
 
+### 原生拖影的像素来源
+
+窗口画面应包含应用自己绘制的拖动效果。对于主窗口以外的拖影，先用同一手势比对源桌面、单窗口捕获和松手后的画面。以下两个应用经 Windows 自己完成拖放，浮层均可见，取图方式不同。
+
+| 场景 | 实测结果 |
+| --- | --- |
+| Windows Terminal 标签换序 | 拖住时 UI Automation 能读到被抓取的标签及其原位置。源桌面上浮动标签已离开该位置，原窗口捕获只显示标签让位。排除原窗口后，桌面合成中仍能看见完整的浮动标签。再排除本次持有鼠标的隐藏窗口，画面逐像素相同。[排除测试对照](../artifacts/drag-visual-20261129/mag-compare.png) |
+| 使用 Windows Shell 拖影的 Win32 应用 | 应用给本次 OLE 数据对象设置了双色拖影。投放目标从该对象的 `DragWindow` 格式取到确切句柄，外部采集进程用它取得 80×46 的原生图像。在两种实测桌面底色上做预乘 alpha 合成，图中两色的结果均与桌面逐通道相同。旁观进程能看到窗口出现和移动，本次只有拖放参与方从数据对象读到该句柄。[原生采集和像素校验](../artifacts/drag-image-source-20261129/README.md) · [Shell 拖放格式](https://learn.microsoft.com/en-us/windows/win32/shell/clipboard) |
+
+在独占测试桌面上，给不透明的 Terminal 放置已知底色，用 Windows 放大镜的多个控件同时观察同一块区域。由黑、白两路反推出拖影和透明度，再把结果合成到第三种底色。第一个停点取得 240×32 的原生标签，包含 23 个半透明像素。指针再移动 56 像素，两处标签的像素完全一致。第三路实拍逐通道验证通过，起拖前与松手后均为空。另一次按住时，把其余 137 个枚举到的顶层窗口分组加入排除列表，所有组均保留了同样的拖影。[实测拖影](../artifacts/drag-visual-20261129/terminal-native-tab.png) · [底色复算](../artifacts/drag-visual-20261129/reference-results.json) · [窗口排除对照](../artifacts/drag-visual-20261129/grid-results.json)
+
+在反例中，一个与 Terminal 无关的测试窗口在按住时显现，与鼠标一起移动 56 像素并在松手时隐藏。合成结果混入 112 个该窗口的绿色像素，复算第三种底色依然零误差，平移后也逐像素吻合。[同速移动的无关窗口](../artifacts/drag-visual-20261129/transient-results.json) · [鼠标穿透窗口的对照](../artifacts/drag-image-source-20261129/verification.json)
+
+在半透明源窗口后放置底色会改变用户看到的画面。另在没有底板时直接用窗口捕获取得放大镜输出，排除源和相交窗口后能看见黑底上的标签，此时 570×64 个像素的 alpha 均为 255。跨应用发布仍需同时解决拖影归属和对原桌面无视觉影响的采集。发行版的单窗口映射尚未接入 Terminal 原生拖影。[半透明窗口实测](../artifacts/drag-image-source-20261129/DragPlane-09e4eaaf18f6/readback/matte.csv) · [无底板的窗口捕获](../artifacts/drag-visual-20261129/no-backplate.png) · [原始 alpha](../artifacts/drag-visual-20261129/raw-alpha29.csv)
+
 ### 换序后的键盘输入
 
 在普通双机配对上，用两个标签分别读取自己控制台的输入。每次在映射窗口输入
