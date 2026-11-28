@@ -128,6 +128,31 @@ fn same_root_is_not_enough_after_the_cursor_leaves_our_last_submitted_pixel() {
 }
 
 #[test]
+fn physical_up_can_end_a_witnessed_source_drag_over_a_non_target_pixel() {
+    let cursor = POINT { x: 454, y: 181 };
+    let endpoint = ScreenPoint { x: 454, y: 181 };
+    let mut confirmed = false;
+    assert_eq!(
+        witnessed_route(witness::Observation::SourceCaptured, &mut confirmed).unwrap(),
+        Route::MotionOnly
+    );
+    assert!(
+        !confirmed,
+        "ending the press does not certify a drop target"
+    );
+    assert!(source_release(true, Some(endpoint), cursor, true).is_ok());
+    for (moved, point, source) in [
+        (false, Some(endpoint), true),
+        (true, None, true),
+        (true, Some(ScreenPoint { x: 453, ..endpoint }), true),
+        (true, Some(endpoint), false),
+    ] {
+        assert!(source_release(moved, point, cursor, source).is_err());
+    }
+    assert!(Route::AwaitingEvidence.require_up().is_err());
+}
+
+#[test]
 fn ended_system_handoff_can_only_finish_in_the_original_foreground_root() {
     let root = hwnd(1);
     let child = hwnd(2);

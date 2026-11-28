@@ -62,6 +62,7 @@ pub(super) struct Drag {
     receiver: Option<receiver::Receiver>,
     confirmed_in_target: bool,
     last_position: POINT,
+    last_move_to_receiver: bool,
     invalid: bool,
 }
 
@@ -78,6 +79,7 @@ impl Drag {
             receiver: None,
             confirmed_in_target: false,
             last_position: point,
+            last_move_to_receiver: false,
             invalid: false,
         })
     }
@@ -112,11 +114,12 @@ impl Drag {
 
     // Called only after SendInput accepted the exact normalized pixel. This is
     // submitted position ownership, not a claim that the APP processed a MOVE.
-    pub(super) fn moved(&mut self, window: WindowId, point: POINT) {
+    pub(super) fn moved(&mut self, window: WindowId, point: POINT, system_receiver: bool) {
         if window != self.root.id() {
             self.invalid = true;
         } else {
             self.last_position = point;
+            self.last_move_to_receiver = system_receiver;
         }
     }
 
@@ -151,6 +154,31 @@ impl Drag {
         // Retaining a receiver alone is not proof of this press's handoff. Only
         // a live InTarget observation after both native checks can confirm it.
         witnessed_route(observation, &mut self.confirmed_in_target)
+    }
+
+    pub(super) fn release(
+        &mut self,
+        epoch: u64,
+        current: &WindowSnapshot,
+        capture: HWND,
+        cursor: POINT,
+        endpoint: Option<ScreenPoint>,
+    ) -> Result<(), Error> {
+        let route = self.route(epoch, current, capture, cursor)?;
+        if route != Route::MotionOnly {
+            return route.require_up();
+        }
+        // A source-only drag (and a gap between drop targets) may never
+        // announce ENTER. End this physical press at the exact pixel reached
+        // through the witnessed receiver. Windows decides the drop outcome.
+        let _dpi = DpiScope::new()?;
+        // SAFETY: Inspect the current hit without sending a message or moving the pointer.
+        let hit = unsafe { WindowFromPoint(cursor) };
+        // SAFETY: Read the native owner of this hit, including an embedded child HWND.
+        let same_source = belongs(current.hwnd, hit)
+            && unsafe { GetWindowThreadProcessId(hit, None) } == self.thread;
+        source_release(self.last_move_to_receiver, endpoint, cursor, same_source)?;
+        self.destination(current, cursor)
     }
 
     // A completed handoff is not an ordinary capture-free gesture. Permit only
@@ -290,6 +318,28 @@ fn witnessed_route(
 
 fn same_position(current: POINT, submitted: POINT, left_down: bool) -> bool {
     left_down && current.x == submitted.x && current.y == submitted.y
+}
+
+fn source_release(
+    moved_to_receiver: bool,
+    endpoint: Option<ScreenPoint>,
+    cursor: POINT,
+    same_source: bool,
+) -> Result<(), Error> {
+    if !same_source {
+        return Err(Error::OutsideTarget);
+    }
+    if moved_to_receiver
+        && endpoint
+            == Some(ScreenPoint {
+                x: cursor.x,
+                y: cursor.y,
+            })
+    {
+        Ok(())
+    } else {
+        Err(Error::CleanupPending)
+    }
 }
 
 #[cfg(test)]

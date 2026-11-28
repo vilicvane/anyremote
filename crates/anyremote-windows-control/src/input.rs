@@ -58,6 +58,7 @@ struct PreparedMotion {
 struct MotionDestination {
     point: POINT,
     translation_revision: Option<u64>,
+    system_receiver: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -962,7 +963,9 @@ impl InputController {
 
     /// Releases the owned left button after an ordered content drag reached
     /// its final submitted screen pixel. The original root must still own the
-    /// hit at that pixel. A system receiver additionally needs live drop evidence.
+    /// hit at that pixel. Without a drop-target ENTER, a witnessed system
+    /// drag can end on the source's own thread only after the same receiver
+    /// took the final movement. The application determines the drop outcome.
     /// `Ok(false)` means no native input was submitted. Keep the same press and
     /// deadline and wait for a tracker change. A submission error is terminal.
     pub fn try_release_held_left_at(
@@ -1233,6 +1236,7 @@ impl InputController {
         let MotionDestination {
             point,
             translation_revision,
+            system_receiver,
         } = prepared.destination;
         if let [(Button::Left, PointerTarget::Window(root, motion))] =
             self.pointer_targets.as_mut_slice()
@@ -1241,7 +1245,7 @@ impl InputController {
             motion.submitted(translation_revision);
         }
         if let Some(drag) = self.system_drag.borrow_mut().as_mut() {
-            drag.moved(prepared.window, point);
+            drag.moved(prepared.window, point, system_receiver);
         }
         Ok(ScreenPoint {
             x: point.x,
@@ -1344,6 +1348,7 @@ impl InputController {
                     return Ok(Some(MotionDestination {
                         point: root_motion::reachable(point, current, move_grip)?,
                         translation_revision: move_grip.map(|_| current.input_revision),
+                        system_receiver: false,
                     }));
                 }
                 if location_frame.is_some() {
@@ -1356,6 +1361,7 @@ impl InputController {
         let destination = MotionDestination {
             point,
             translation_revision: None,
+            system_receiver: matches!(route, system_drag::CaptureRoute::System(_)),
         };
         if let system_drag::CaptureRoute::System(capture) = route {
             if !allow_system || !self.only_left_owned() {
@@ -1495,9 +1501,13 @@ impl InputController {
         let mut drag = self.system_drag.borrow_mut();
         let drag = drag.as_mut().ok_or(Error::OutsideTarget)?;
         match route {
-            system_drag::CaptureRoute::System(capture) => {
-                drag.route(epoch, &current, capture, cursor)?.require_up()
-            }
+            system_drag::CaptureRoute::System(capture) => drag.release(
+                epoch,
+                &current,
+                capture,
+                cursor,
+                endpoint.map(|(_, point)| point),
+            ),
             system_drag::CaptureRoute::None | system_drag::CaptureRoute::Scoped => {
                 drag.complete(epoch, &current, cursor)
             }

@@ -192,7 +192,9 @@ fn registry_is_single_slot_bounded_and_unarmed_is_idle() {
     assert!(matches!(registry.arm(10, 1288), Err(Error::ControllerBusy)));
     let mut other = event(EVENT_OBJECT_DRAGENTER, 11, 110);
     other.thread = 99;
-    assert!(!registry.record(other));
+    // A different thread claiming the drop target contradicts release over
+    // the source, even if it shares the same signed system capture window.
+    assert!(registry.record(other));
     assert!(!registry.record(event(EVENT_SYSTEM_FOREGROUND, 10, 110)));
     for time in 101..=134 {
         assert!(registry.record(event(EVENT_OBJECT_DRAGENTER, 11, time)));

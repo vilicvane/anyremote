@@ -87,9 +87,8 @@ impl Registry {
         let relevant = match event.kind {
             // A concurrent source makes it ambiguous which operation a shared
             // system receiver is servicing, even inside the same desktop.
-            EVENT_OBJECT_DRAGSTART => true,
-            EVENT_OBJECT_DRAGENTER
-            | EVENT_OBJECT_DRAGLEAVE
+            EVENT_OBJECT_DRAGSTART | EVENT_OBJECT_DRAGENTER => true,
+            EVENT_OBJECT_DRAGLEAVE
             | EVENT_OBJECT_DRAGCANCEL
             | EVENT_OBJECT_DRAGCOMPLETE
             | EVENT_OBJECT_DRAGDROPPED => event.thread == armed.thread,
