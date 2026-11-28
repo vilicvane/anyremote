@@ -49,6 +49,43 @@ impl PointerRoute {
             _ => None,
         }
     }
+    /// Both wire input routes can carry the same press-bound visual feedback.
+    fn projection(&mut self) -> Option<&mut viewer::SourceDrag> {
+        match self {
+            Self::Mapped(active) => active.projection.as_deref_mut(),
+            Self::Source {
+                press,
+                follow: true,
+            } => Some(press),
+            _ => None,
+        }
+    }
+
+    /// Consume geometry once; an offer is useful only to the currently followed press.
+    fn caption_offer(&mut self, event: &ServerEvent) -> Option<&mut viewer::SourceDrag> {
+        let (press, follow) = match self {
+            Self::Source { press, follow } => (press.as_mut(), *follow),
+            Self::Mapped(active) => (active.projection.as_deref_mut()?, true),
+            _ => return None,
+        };
+        // Input and IME still need to observe a native move/size after
+        // an external change stops its visual projection.
+        (press.observe(event) && follow).then_some(press)
+    }
+
+    /// Stop moving the local HWND while retaining the source's ownership of UP.
+    fn stop_projection(&mut self) -> bool {
+        let caption = self
+            .projection()
+            .is_some_and(|drag| drag.projects_caption());
+        match self {
+            Self::Mapped(active) => active.projection = None,
+            Self::Source { follow, .. } => *follow = false,
+            _ => {}
+        }
+        caption
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Source { press, .. } => press.release_deadline(),
@@ -59,6 +96,26 @@ impl PointerRoute {
 
 impl Client {
     pub(super) fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
+        // Physical placement runs before either transport enqueues this sample.
+        if let Some(drag) = self.pointer_route.projection()
+            && drag.projects_caption()
+        {
+            let keep = match &event {
+                viewer::Event::Move(sample) => self
+                    .view
+                    .viewer
+                    .project_caption_sample(drag, *sample, false),
+                viewer::Event::Button(sample, Button::Left, false) => {
+                    self.view.viewer.project_caption_sample(drag, *sample, true);
+                    false
+                }
+                viewer::Event::Button(..) => false,
+                _ => true,
+            };
+            if !keep {
+                self.stop_pointer_projection();
+            }
+        }
         if self.uses_mapped_input() {
             return self.mapped_pointer_event(event);
         }
@@ -179,32 +236,28 @@ impl Client {
     }
 
     pub(super) fn follow_source_drag(&mut self) {
-        if let PointerRoute::Mapped(active) = &mut self.pointer_route {
-            if let (Some(view), Some(header)) = (&mut active.projection, self.view.video.header())
-                && !self.view.viewer.follow_drag(view, header)
-            {
-                if view.projects_caption() {
-                    self.view.viewer.finish_caption_projection();
-                }
-                active.projection = None;
-            }
-            return;
-        }
-        let PointerRoute::Source { press, follow } = &mut self.pointer_route else {
-            return;
-        };
-        if !self.core.remote_allowed()
-            || self.core.switching.busy()
-            || !self.core.input.focused()
-            || !self.core.input.synchronized()
-            || self.core.input.epoch() != press.epoch
-            || self.core.input.arming()
+        if let PointerRoute::Source { press, .. } = &self.pointer_route
+            && (!self.core.remote_allowed()
+                || self.core.switching.busy()
+                || !self.core.input.focused()
+                || !self.core.input.synchronized()
+                || self.core.input.epoch() != press.epoch
+                || self.core.input.arming())
         {
-            self.pointer_route = PointerRoute::Direct;
+            self.end_pointer_route();
             return;
         }
-        if *follow && let Some(header) = self.view.video.header() {
-            *follow = self.core.foreground() && self.view.viewer.follow_drag(press, header);
+        if let (Some(drag), Some(header)) =
+            (self.pointer_route.projection(), self.view.video.header())
+            && (!self.core.foreground() || !self.view.viewer.follow_drag(drag, header))
+        {
+            self.stop_pointer_projection();
+        }
+    }
+
+    fn stop_pointer_projection(&mut self) {
+        if self.pointer_route.stop_projection() {
+            self.view.viewer.finish_caption_projection();
         }
     }
 
@@ -261,7 +314,7 @@ impl Client {
                 Some(origin),
             ),
             PhysicalInput::Key(raw) => {
-                self.pointer_route = PointerRoute::Direct;
+                self.end_pointer_route();
                 return self.key(
                     0,
                     raw,
@@ -301,7 +354,7 @@ impl Client {
         if release && matches!(self.pointer_route, PointerRoute::Source { .. }) {
             self.flush_drag_motion(true)?;
         } else if !matches!(pointer, Pointer::Move(_)) {
-            self.pointer_route = PointerRoute::Direct;
+            self.end_pointer_route();
         }
         if self.observer.is_some()
             && press != 0
@@ -344,28 +397,25 @@ impl Client {
                 if drag.release(press, now) {
                     self.follow_source_drag();
                 } else {
-                    self.pointer_route = PointerRoute::Direct;
+                    self.end_pointer_route();
                 }
             } else {
-                self.pointer_route = PointerRoute::Direct;
+                self.end_pointer_route();
             }
             return self.drain_after_release();
         }
         self.forward_pointer(&header, pointer)
     }
 
+    fn end_pointer_route(&mut self) {
+        self.stop_pointer_projection();
+        self.pointer_route = PointerRoute::Direct;
+    }
+
     pub(super) fn cancel_pointer_gesture(&mut self) {
-        if let PointerRoute::Mapped(active) = &self.pointer_route
-            && active
-                .projection
-                .as_ref()
-                .is_some_and(|p| p.projects_caption())
-        {
-            self.view.viewer.finish_caption_projection();
-        }
         self.released_input = None;
         self.mapped_input.clear();
-        self.pointer_route = PointerRoute::Direct;
+        self.end_pointer_route();
         self.view.selection_press = None;
         self.drag = Default::default();
         self.view.viewer.cancel_frame_gesture();
@@ -569,41 +619,37 @@ impl Client {
         {
             self.cancel_pointer_gesture();
         }
-        if let PointerRoute::Mapped(active) = &mut self.pointer_route
-            && let Some(projection) = &mut active.projection
+        if let Some(projection) = self.pointer_route.caption_offer(event)
+            && self.core.remote_allowed()
+            && self.core.input.focused()
+            && self.core.input.epoch() == projection.epoch
+            && !self.core.switching.busy()
+            && let Some(header) = self.view.video.header()
         {
-            if projection.observe(event)
-                && self.core.remote_allowed()
-                && self.core.input.focused()
-                && self.core.input.epoch() == projection.epoch
-                && !self.core.switching.busy()
-                && let Some(header) = self.view.video.header()
-            {
-                self.view
-                    .viewer
-                    .begin_caption_projection(projection, header);
-            }
-            if matches!(
+            self.view
+                .viewer
+                .begin_caption_projection(projection, header);
+        }
+        let ack = self
+            .pointer_route
+            .source()
+            .and_then(|drag| drag.acknowledged(event));
+        if ack == Some(false) {
+            self.end_pointer_route();
+        } else if self.pointer_route.source().is_some()
+            || matches!(
                 event,
                 ServerEvent::Mapping { .. }
                     | ServerEvent::WindowChanged {
                         root_translation: Some(_),
                         ..
                     }
-            ) {
-                self.follow_source_drag();
-            }
-        }
-        if let Some(drag) = self.pointer_route.source() {
-            drag.observe(event);
-            let ack = drag.acknowledged(event);
-            if ack == Some(false) {
-                self.pointer_route = PointerRoute::Direct;
-            }
+            )
+        {
             self.follow_source_drag();
-            if ack == Some(true) {
-                self.flush_drag_motion(false)?;
-            }
+        }
+        if ack == Some(true) {
+            self.flush_drag_motion(false)?;
         }
         Ok(())
     }
@@ -614,7 +660,7 @@ impl Client {
         if matches!(&self.pointer_route, PointerRoute::Source { press, .. }
             if press.release_deadline().is_some_and(|end| Instant::now() >= end))
         {
-            self.pointer_route = PointerRoute::Direct;
+            self.end_pointer_route();
         }
         let pending_query = matches!(
             &self.pointer_route,
@@ -743,5 +789,38 @@ impl Client {
             self.physical_input(input)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_hit_projects_the_live_caption_without_retiring_its_input() {
+        // The ordinary Host returns WindowHitTest::Client with supports_root_drag.
+        // This route owns the press even when mapped_pointer_gestures is unavailable.
+        let mut route = PointerRoute::Source {
+            press: Box::new(viewer::SourceDrag::test_press()),
+            follow: true,
+        };
+        let mut window = crate::test_support::window(true, 1);
+        window.geometry.window = [12, 0, 112, 100];
+        window.geometry.client = window.geometry.window;
+        window.geometry.position_revision += 1;
+        let offer = ServerEvent::WindowChanged {
+            window,
+            root_translation: Some(anyremote_session::RootTranslation {
+                attachment: 10,
+                press: anyremote_session::RequestId::new(2).unwrap(),
+                caption_drag: true,
+            }),
+        };
+        assert!(route.caption_offer(&offer).is_some());
+        route.stop_projection();
+        assert!(route.caption_offer(&offer).is_none());
+        let input = route.source().expect("source still owns the contact");
+        assert!(input.original_point(10, Some([-490, 132])).is_some());
+        assert!(input.release(10, Instant::now()));
     }
 }

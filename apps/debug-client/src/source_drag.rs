@@ -706,30 +706,8 @@ impl Viewer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn high_rate_motion_has_four_credits_and_one_immediate_final_position() {
-        let mut state = Motion::default();
-        for i in 1..=4 {
-            state.pending = Some([i, 0]);
-            assert_eq!(state.next(false), Some([i, 0]));
-            state.inflight.push(RequestId::new(i as u64).unwrap());
-        }
-        for i in 5..4096 {
-            state.pending = Some([i, 0]);
-            assert!(state.next(false).is_none());
-        }
-        state.inflight.swap_remove(2);
-        assert_eq!(state.next(false), Some([4095, 0]));
-        state.inflight.push(RequestId::new(5).unwrap());
-        state.pending = Some([4096, 0]);
-        assert_eq!(state.next(true), Some([4096, 0]));
-        state.pending = Some([4096, 0]);
-        assert_eq!(state.next(true), None);
-    }
-    fn drag() -> SourceDrag {
+impl SourceDrag {
+    pub(crate) fn test_press() -> Self {
         let sample = crate::test_support::header(1, 1);
         let source = sample.mapping.window().unwrap().1.clone();
         SourceDrag {
@@ -760,9 +738,35 @@ mod tests {
             motion: Motion::default(),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_rate_motion_has_four_credits_and_one_immediate_final_position() {
+        let mut state = Motion::default();
+        for i in 1..=4 {
+            state.pending = Some([i, 0]);
+            assert_eq!(state.next(false), Some([i, 0]));
+            state.inflight.push(RequestId::new(i as u64).unwrap());
+        }
+        for i in 5..4096 {
+            state.pending = Some([i, 0]);
+            assert!(state.next(false).is_none());
+        }
+        state.inflight.swap_remove(2);
+        assert_eq!(state.next(false), Some([4095, 0]));
+        state.inflight.push(RequestId::new(5).unwrap());
+        state.pending = Some([4096, 0]);
+        assert_eq!(state.next(true), Some([4096, 0]));
+        state.pending = Some([4096, 0]);
+        assert_eq!(state.next(true), None);
+    }
     #[test]
     fn a_translated_window_cannot_double_the_distance_of_a_held_press() {
-        let mut drag = drag();
+        let mut drag = SourceDrag::test_press();
         assert_eq!(
             drag.destination([20, 20, 120, 120]),
             Some([60, 40, 224, 222])
@@ -801,7 +805,7 @@ mod tests {
 
     #[test]
     fn only_a_live_caption_offer_can_enable_independent_placement() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let mut window = crate::test_support::window(true, 1);
         window.window_id = d.window;
         window.geometry = d.source.clone();
@@ -851,7 +855,7 @@ mod tests {
     }
     #[test]
     fn movement_marks_are_bounded_and_cannot_cross_pressed_window_or_attachment() {
-        let mut drag = drag();
+        let mut drag = SourceDrag::test_press();
         let mapped = crate::test_support::header(1, 1);
         let event = |id, attachment, hit| ServerEvent::Mapping {
             attachment,
@@ -919,7 +923,7 @@ mod tests {
 
     #[test]
     fn native_translation_precedes_video_and_an_older_frame_cannot_move_the_viewer_back() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let old = crate::test_support::header(1, 1);
         let mut window = crate::test_support::window(true, 1);
         window.window_id = d.window;
@@ -961,7 +965,7 @@ mod tests {
 
     #[test]
     fn resize_requires_the_same_press_and_an_unambiguous_active_root() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let h = frame(7, [-20, 0, 100, 100]);
         let mut unrelated = marked(&h, &d);
         if let ServerEvent::Mapping { root_resize, .. } = &mut unrelated {
@@ -1003,7 +1007,7 @@ mod tests {
 
     #[test]
     fn an_owned_popup_in_front_does_not_erase_a_confirmed_root_move() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let mut h = frame(7, [10, 20, 110, 120]);
         let (window, _, _) = h.mapping.window().unwrap();
         let ViewMapping::Window {
@@ -1036,7 +1040,7 @@ mod tests {
 
     #[test]
     fn four_physical_edges_use_the_original_anchor_and_only_matching_presentations() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let left = frame(2, [-14, 0, 100, 100]);
         assert!(matches!(d.frame(&left), Follow::Wait));
         d.observe(&marked(&left, &d));
@@ -1064,7 +1068,7 @@ mod tests {
 
     #[test]
     fn short_resize_only_accepts_the_bound_final_geometry_after_up_without_sending_input() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let now = Instant::now();
         assert!(!d.release(d.press, now));
         d.queue([320, 24]);
@@ -1094,7 +1098,7 @@ mod tests {
 
     #[test]
     fn static_pixels_follow_a_confirmed_translation_once_while_resizes_wait_for_their_pixels() {
-        let mut d = drag();
+        let mut d = SourceDrag::test_press();
         let old = crate::test_support::header(1, 1);
         let mut moved = old.clone();
         moved.mapping_id = 9;
@@ -1126,7 +1130,7 @@ mod tests {
     #[test]
     fn released_move_follows_its_presented_position_in_either_delivery_order() {
         for mark_before_up in [false, true] {
-            let mut d = drag();
+            let mut d = SourceDrag::test_press();
             let mut last = crate::test_support::header(7, 2);
             let ViewMapping::Window {
                 geometry, surfaces, ..
