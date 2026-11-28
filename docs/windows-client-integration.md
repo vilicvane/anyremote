@@ -206,7 +206,9 @@ UI2／VIEW2 使用同一发行版 `476fbc4` 做了三次换序：源窗口弹出
 
 #### 窗口状态
 
-Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
+Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。已显示的活动映射在普通窗口和最大化之间切换时，客户端先用本地还原位置或显示器工作区计算目标客户区，向 Host 请求对应视口。首幅满足本次视口应答的画面呈现后，客户端才调整本地外框，并核对实际客户区与 DPI。反映远端状态不会向源端再次发送最大化或还原。
+
+客户端 `f80125d` 与 Host `3f14530` 在两台使用 RTX 5090 的测试机上跑了同一扇双标签 Terminal。4K、200% 缩放，普通客户区为 2214×1249。旧版在还原后把最大化旧帧缩成 2214×1190，顶部余 29 像素。新版的还原客户区和视频区域尺寸一致，四次屏幕取样均显示正确的标题栏和正文首行字高。连续双击能来回切换。双击后等待 30 毫秒便关闭本地映射，关闭时外框仍处于最大化。原窗口继续列在目录中，重新映射可收到其画面。[双机回执](../artifacts/restore-from-max-20261128/acceptance.json) · [旧版还原后取样](../artifacts/restore-from-max-20261128/mrt-oldoddpixel-p50.png) · [新版还原后取样](../artifacts/restore-from-max-20261128/mrt-newoddpixel-p0.png)
 
 2026-11-28 在 RTX 5090 的 ID4 和 UI2 上复验了 Windows Terminal 双击标题栏还原。Host 为 `3f14530`。在 96 DPI 普通桌面，源窗口从最大化的 1920×1032 恢复为 1113×627。换成正式 IDD 的 3840×2160 桌面后，同一个源窗口在 192 DPI 下从 3840×2064 恢复为 2226×1254。两轮的原生 `IsZoomed` 和 `GetWindowPlacement.showCmd` 都从最大化转为普通。用户工作站配对的 A9457 另做了事后只读采样，当时的源窗口也是普通状态，客户区 2214×1250，192 DPI。[普通和 4K 源端状态变化](../artifacts/a9457-window-restore-20261128/id4/managed-baseline.json) · [A9457 现场读数](../artifacts/a9457-window-restore-20261128/mode-01.json)
 
