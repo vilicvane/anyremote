@@ -88,6 +88,7 @@ fn directory_translation_is_optional_and_visible_only_as_geometry_to_an_old_read
     let tag = anyremote_session::RootTranslation {
         attachment: 12,
         press: RequestId::new(36).unwrap(),
+        caption_drag: false,
     };
     if let ServerEvent::WindowChanged {
         root_translation, ..
@@ -97,6 +98,7 @@ fn directory_translation_is_optional_and_visible_only_as_geometry_to_an_old_read
     }
     event.validate().unwrap();
     let bytes = serde_json::to_vec(&event).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("caption_drag"));
     let LegacyEvent::WindowChanged { window } = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(window, legacy);
     assert_eq!(
@@ -107,6 +109,30 @@ fn directory_translation_is_optional_and_visible_only_as_geometry_to_an_old_read
         window.foreground = false;
     }
     assert!(event.validate().is_err());
+}
+
+#[test]
+fn caption_feedback_is_optional_for_both_generations_of_translation_readers() {
+    #[derive(serde::Deserialize)]
+    struct OldTranslation {
+        attachment: u64,
+        press: RequestId,
+    }
+    let old = serde_json::json!({"attachment": 3, "press": 7});
+    let mut tag: anyremote_session::RootTranslation = serde_json::from_value(old.clone()).unwrap();
+    assert!(!tag.caption_drag);
+    assert_eq!(serde_json::to_value(tag).unwrap(), old);
+    tag.caption_drag = true;
+    let bytes = serde_json::to_vec(&tag).unwrap();
+    let legacy: OldTranslation = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        (legacy.attachment, legacy.press),
+        (tag.attachment, tag.press)
+    );
+    assert_eq!(
+        serde_json::from_slice::<anyremote_session::RootTranslation>(&bytes).unwrap(),
+        tag
+    );
 }
 
 fn window() -> WindowInfo {

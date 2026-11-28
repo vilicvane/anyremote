@@ -136,6 +136,7 @@ fn query(target: &TrackedWindow, screen: [i32; 2]) -> Result<(WindowHit, bool)> 
         target: target.clone(),
         screen,
     })
+    .map(|hit| (hit.hit, hit.observe_root))
 }
 
 fn rect(hwnd: HWND) -> RECT {
@@ -146,7 +147,7 @@ fn rect(hwnd: HWND) -> RECT {
 }
 
 /// Run the production query from a separate thread while the owner is not
-/// pumping. Direct-child handling must not synchronously call its WndProc.
+/// pumping. A missing child reply must preserve ordinary source input.
 fn worker_query(target: &TrackedWindow, screen: [i32; 2]) -> Result<(WindowHit, bool)> {
     // SAFETY: borrowed private desktop retained by native_test_desktop::run.
     let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()).unwrap() }.0 as usize;
@@ -277,6 +278,53 @@ fn child_caption_top_and_controls_keep_original_input() {
         // SAFETY: this fixture's current GUI thread and local output.
         unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut gui).unwrap() };
         assert!(!gui.flags.contains(GUI_INMOVESIZE));
+    });
+}
+
+#[test]
+fn only_the_child_at_the_physical_pixel_can_offer_caption_feedback() {
+    native_test_desktop::run(|| {
+        let _pixels = native::PhysicalPixels::new().unwrap();
+        let root = Window::root();
+        let child = Window::new(Some(root.hwnd), [20, 20, 160, 60], HTCAPTION as i32);
+        let tracker = WindowTracker::new().unwrap();
+        let work = Work {
+            target: tracker.track(root.hwnd).unwrap(),
+            screen: [130, 130],
+        };
+        for (code, expected) in [
+            (HTCAPTION as i32, Some(child.hwnd.0 as usize)),
+            (HTTOP as i32, None),
+            (HTCLIENT as i32, None),
+            (HTTRANSPARENT, None),
+        ] {
+            child.state.hit.set(code);
+            let hit = native_hit(&work).unwrap();
+            assert_eq!((hit.hit, hit.observe_root), (WindowHit::Client, true));
+            assert_eq!(hit.caption_child, expected, "child hit {code}");
+        }
+        child.state.hit.set(HTCAPTION as i32);
+        let screen = POINT { x: 130, y: 130 };
+        assert!(caption_receiver(root.hwnd, screen, child.hwnd));
+        let cover = Window::new(None, [100, 100, 180, 150], HTCLIENT as i32);
+        // SAFETY: change only the ordering of the two private fixture windows.
+        unsafe {
+            SetWindowPos(
+                cover.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+            .unwrap();
+        }
+        assert!(!caption_receiver(root.hwnd, screen, child.hwnd));
+        drop(cover);
+        drop(child);
+        let hit = native_hit(&work).unwrap();
+        assert_eq!(hit.caption_child, None);
     });
 }
 

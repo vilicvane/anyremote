@@ -82,6 +82,11 @@ pub struct TextGeometry {
 pub struct RootTranslation {
     pub attachment: u64,
     pub press: RequestId,
+    /// A caption hit at the press origin followed by an observed, held root
+    /// translation. A viewer may position its local frame at the pointer grip.
+    /// All input, including the eventual physical UP, still belongs to the APP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caption_drag: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

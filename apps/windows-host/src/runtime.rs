@@ -1398,6 +1398,14 @@ impl Runtime {
                 self.anchored_drag_motion(connection, request)?;
                 return Ok(None);
             }
+            if request.observe_root_drag.is_some()
+                && matches!(
+                    request.command,
+                    InputCommand::BeginClick { .. } | InputCommand::Button { down: true, .. }
+                )
+            {
+                self.recheck_caption_press(connection, request);
+            }
             let active = self.active.as_mut().expect("attachment checked");
             match &request.command {
                 InputCommand::Keyboard { sequence, events } => {

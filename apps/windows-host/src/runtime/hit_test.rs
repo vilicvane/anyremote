@@ -27,9 +27,32 @@ struct Work {
     screen: [i32; 2],
 }
 
+struct NativeHit {
+    hit: WindowHit,
+    observe_root: bool,
+    caption_child: Option<usize>,
+}
+
+impl NativeHit {
+    fn new(hit: WindowHit, observe_root: bool) -> Self {
+        Self {
+            hit,
+            observe_root,
+            caption_child: None,
+        }
+    }
+}
+
+struct Offer {
+    query: Query,
+    original: anyremote_windows_control::WindowSnapshot,
+    anchor: [i32; 2],
+    caption_child: Option<usize>,
+}
+
 pub(super) struct Worker {
     sender: Option<channel::SyncSender<Work>>,
-    results: channel::Receiver<Result<(WindowHit, bool)>>,
+    results: channel::Receiver<Result<NativeHit>>,
     thread: Option<thread::JoinHandle<()>>,
     pending: Option<Query>,
     drag: source_drag::State,
@@ -153,13 +176,18 @@ impl Runtime {
         // other GUI thread was answering. Validate the original binding again.
         self.hit_tests.drag.offered = None;
         let event = match result.and_then(|hit| self.hit_target(query).map(|work| (hit, work))) {
-            Ok(((hit, observe_root), work)) => {
-                if observe_root
+            Ok((hit, work)) => {
+                if hit.observe_root
                     && let Ok(before) = work.target.snapshot()
                     && before.foreground
                     && !before.maximized
                 {
-                    self.hit_tests.drag.offered = Some((query, before, work.screen));
+                    self.hit_tests.drag.offered = Some(Offer {
+                        query,
+                        original: before,
+                        anchor: work.screen,
+                        caption_child: hit.caption_child,
+                    });
                 }
                 ServerEvent::WindowHitTest {
                     supports_root_drag: self.hit_tests.drag.offered.is_some(),
@@ -168,7 +196,7 @@ impl Runtime {
                     mapping_id: query.mapping,
                     window_id: query.window,
                     point: query.point,
-                    hit,
+                    hit: hit.hit,
                 }
             }
             Err(error) => ServerEvent::Error {
@@ -179,6 +207,76 @@ impl Runtime {
         };
         self.control_event(query.connection, event);
     }
+
+    /// Recheck the offered caption at the actual DOWN. Losing this observation
+    /// only disables local presentation feedback. The APP still gets its press.
+    pub(super) fn recheck_caption_press(&mut self, connection: u64, request: &InputRequest) {
+        let Some(offer) = &mut self.hit_tests.drag.offered else {
+            return;
+        };
+        let Some(child) = offer.caption_child else {
+            return;
+        };
+        if offer.query.connection != connection
+            || offer.query.attachment != request.attachment
+            || Some(offer.query.request) != request.observe_root_drag
+        {
+            return;
+        }
+        let view = self.active.as_ref().and_then(|a| a.view.window().ok());
+        let valid = view.is_some_and(|view| {
+            if view.input.owns_button(anyremote_input::Button::Left) {
+                return false;
+            }
+            let Ok(_dpi) = native::PhysicalPixels::new() else {
+                return false;
+            };
+            let [x, y] = offer.anchor;
+            view.target.snapshot().is_ok_and(|now| {
+                now.foreground
+                    && now.input_revision == offer.original.input_revision
+                    && now.position_revision == offer.original.position_revision
+                    && now.window == offer.original.window
+                    && now.layout_matches(&offer.original)
+                    && caption_receiver(view.target.hwnd(), POINT { x, y }, HWND(child as *mut _))
+            })
+        });
+        if !valid {
+            offer.caption_child = None;
+        }
+    }
+}
+
+/// A geometric child under a composition root can belong to a tab or another
+/// control. Only query a child that Windows itself returned at this pixel.
+fn caption_receiver(root: HWND, screen: POINT, child: HWND) -> bool {
+    // SAFETY: these calls read the current routing, relationship and GUI thread.
+    unsafe {
+        let thread = GetWindowThreadProcessId(root, None);
+        thread != 0
+            && child != root
+            && WindowFromPoint(screen) == child
+            && IsChild(root, child).as_bool()
+            && GetWindowThreadProcessId(child, None) == thread
+    }
+}
+
+fn native_hit_code(hwnd: HWND, packed: u32, timeout_ms: u32) -> Option<u32> {
+    let mut hit = 0usize;
+    // SAFETY: WM_NCHITTEST carries only the packed screen coordinate. The OS
+    // writes the result in local storage and bounds the cross-thread wait.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(packed as i32 as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            timeout_ms,
+            Some(&mut hit),
+        )
+    };
+    (sent.0 != 0).then_some(hit as u32)
 }
 
 /// WindowFromPoint can return a composition host even where Windows delivers a
@@ -201,11 +299,11 @@ fn window_at_pixel(root: HWND, screen: POINT) -> HWND {
     }
 }
 
-fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
+fn native_hit(work: &Work) -> Result<NativeHit> {
     let _dpi = native::PhysicalPixels::new()?;
     let [x, y] = work.screen;
     let (Ok(packed_x), Ok(packed_y)) = (i16::try_from(x), i16::try_from(y)) else {
-        return Ok((WindowHit::Other, false));
+        return Ok(NativeHit::new(WindowHit::Other, false));
     };
     let packed = u32::from(packed_x as u16) | (u32::from(packed_y as u16) << 16);
     let root = work.target.hwnd();
@@ -215,42 +313,37 @@ fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
     if actual != root {
         // A child can handle a tab drag itself or give the press to its root.
         // Preserve its real input and only offer observation on the root's own
-        // GUI thread. No explicit hit-test message is sent to a borrowed child.
+        // GUI thread. Its optional caption answer describes the press origin.
         // SAFETY: these are value-only relationship and thread identity queries.
         let observe = unsafe {
             if !IsChild(root, actual).as_bool() {
-                return Ok((WindowHit::Other, false));
+                return Ok(NativeHit::new(WindowHit::Other, false));
             }
             let thread = GetWindowThreadProcessId(root, None);
             thread != 0 && GetWindowThreadProcessId(actual, None) == thread
         };
+        let caption_child = (observe
+            && caption_receiver(root, screen, actual)
+            && native_hit_code(actual, packed, 20) == Some(HTCAPTION)
+            && caption_receiver(root, screen, actual))
+        .then_some(actual.0 as usize);
         work.target.validate()?;
         if window_at_pixel(root, screen) != actual {
-            return Ok((WindowHit::Other, false));
+            return Ok(NativeHit::new(WindowHit::Other, false));
         }
-        return Ok((WindowHit::Client, observe));
+        return Ok(NativeHit {
+            hit: WindowHit::Client,
+            observe_root: observe,
+            caption_child,
+        });
     }
-    let mut hit = 0usize;
-    // SAFETY: the query carries only packed value coordinates.
-    // The OS writes the synchronous result into local storage. The deadline
-    // limits time waiting for an unresponsive source GUI.
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            root,
-            WM_NCHITTEST,
-            WPARAM(0),
-            LPARAM(packed as i32 as isize),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            100,
-            Some(&mut hit),
-        )
-    };
+    let hit = native_hit_code(root, packed, 100);
     work.target.validate()?;
-    if sent.0 == 0 || window_at_pixel(root, screen) != root {
-        return Ok((WindowHit::Other, false));
-    }
-    Ok((
-        match hit as u32 {
+    let Some(hit) = hit.filter(|_| window_at_pixel(root, screen) == root) else {
+        return Ok(NativeHit::new(WindowHit::Other, false));
+    };
+    Ok(NativeHit::new(
+        match hit {
             HTCLIENT => WindowHit::Client,
             HTCAPTION => WindowHit::Caption,
             HTLEFT => WindowHit::Left,
@@ -263,6 +356,6 @@ fn native_hit(work: &Work) -> Result<(WindowHit, bool)> {
             HTBOTTOMRIGHT => WindowHit::BottomRight,
             _ => WindowHit::Other,
         },
-        hit as u32 == HTCLIENT,
+        hit == HTCLIENT,
     ))
 }

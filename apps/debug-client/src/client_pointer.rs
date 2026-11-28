@@ -183,6 +183,9 @@ impl Client {
             if let (Some(view), Some(header)) = (&mut active.projection, self.view.video.header())
                 && !self.view.viewer.follow_drag(view, header)
             {
+                if view.projects_caption() {
+                    self.view.viewer.finish_caption_projection();
+                }
                 active.projection = None;
             }
             return;
@@ -352,6 +355,14 @@ impl Client {
     }
 
     pub(super) fn cancel_pointer_gesture(&mut self) {
+        if let PointerRoute::Mapped(active) = &self.pointer_route
+            && active
+                .projection
+                .as_ref()
+                .is_some_and(|p| p.projects_caption())
+        {
+            self.view.viewer.finish_caption_projection();
+        }
         self.released_input = None;
         self.mapped_input.clear();
         self.pointer_route = PointerRoute::Direct;
@@ -561,7 +572,17 @@ impl Client {
         if let PointerRoute::Mapped(active) = &mut self.pointer_route
             && let Some(projection) = &mut active.projection
         {
-            projection.observe(event);
+            if projection.observe(event)
+                && self.core.remote_allowed()
+                && self.core.input.focused()
+                && self.core.input.epoch() == projection.epoch
+                && !self.core.switching.busy()
+                && let Some(header) = self.view.video.header()
+            {
+                self.view
+                    .viewer
+                    .begin_caption_projection(projection, header);
+            }
             if matches!(
                 event,
                 ServerEvent::Mapping { .. }

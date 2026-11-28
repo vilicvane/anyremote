@@ -90,6 +90,29 @@ impl Client {
     }
 
     pub(super) fn mapped_pointer_event(&mut self, event: viewer::Event) -> Result<()> {
+        // Visual placement consumes the physical sample before network credit
+        // is considered. Forward the same unmodified event to the source.
+        if let PointerRoute::Mapped(active) = &mut self.pointer_route
+            && let Some(projection) = &mut active.projection
+            && projection.projects_caption()
+        {
+            let keep = match &event {
+                viewer::Event::Move(sample) => self
+                    .view
+                    .viewer
+                    .project_caption_sample(projection, *sample, false),
+                viewer::Event::Button(sample, Button::Left, false) => self
+                    .view
+                    .viewer
+                    .project_caption_sample(projection, *sample, true),
+                viewer::Event::Button(..) => false,
+                _ => true,
+            };
+            if !keep {
+                self.view.viewer.finish_caption_projection();
+                active.projection = None;
+            }
+        }
         let step = match event {
             viewer::Event::Button(p, button, true) => {
                 let Some(frame) = self.view.video.header() else {
@@ -361,6 +384,13 @@ impl Client {
             Instant::now(),
         )?;
         if change == Some((active.button, false)) {
+            if active
+                .projection
+                .as_ref()
+                .is_some_and(|p| p.projects_caption())
+            {
+                self.view.viewer.finish_caption_projection();
+            }
             if self.core.input.has_pressed_buttons() {
                 active.projection = None;
                 active.origin_released = true;

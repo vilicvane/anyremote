@@ -10,6 +10,7 @@ fn press(original: &WindowSnapshot) -> Press {
         anchor: [original.client.left + 50, original.client.top + 50],
         epoch: 17,
         observe_resize: false,
+        caption_origin: false,
         motion: Motion::Undecided,
         submitted: None,
     }
@@ -41,6 +42,7 @@ fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant)
         anchor: p.anchor,
         epoch: p.epoch,
         observe_resize: p.observe_resize,
+        caption_origin: p.caption_origin,
         motion: p.motion,
         submitted: Some(sent.clone()),
     };
@@ -69,12 +71,35 @@ fn keys() -> anyremote_input::KeyboardState {
 }
 
 #[test]
+fn caption_presentation_requires_a_captured_translation_along_an_applied_move() {
+    samples(|original, other| {
+        let mut p = press(&original);
+        let step = translated(&original, 10, 5, 1);
+        p.caption_origin = true;
+        assert!(!p.caption_feedback(&step, original.hwnd));
+        p.submitted = Some(submitted(&p, &original, [20, 10]));
+        assert!(p.caption_feedback(&step, original.hwnd));
+        assert!(!p.caption_feedback(&original, original.hwnd));
+        assert!(!p.caption_feedback(&step, other.hwnd));
+        assert!(!p.caption_feedback(&translated(&original, -10, 5, 1), original.hwnd));
+        assert!(!p.caption_feedback(&resized(&original, [0, 0, 20, 0], 1), original.hwnd));
+        p.caption_origin = false;
+        assert!(!p.caption_feedback(&step, original.hwnd));
+    });
+}
+
+#[test]
 fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
     samples(|original, other| {
         let now = Instant::now();
         let mut state = State::default();
         let p = press(&original);
-        state.offered = Some((p.query, original.clone(), p.anchor));
+        state.offered = Some(Offer {
+            query: p.query,
+            original: original.clone(),
+            anchor: p.anchor,
+            caption_child: None,
+        });
         assert!(state.observation_binding(now).is_none());
 
         state.active = Some(p);

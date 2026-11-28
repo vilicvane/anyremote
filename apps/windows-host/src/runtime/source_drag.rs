@@ -120,11 +120,25 @@ struct Press {
     anchor: [i32; 2],
     epoch: u64,
     observe_resize: bool,
+    caption_origin: bool,
     motion: Motion,
     submitted: Option<Submitted>,
 }
 
 impl Press {
+    /// Called only while input still owns this press and the same root is in
+    /// its native move loop. A child caption can also belong to a tab or pane.
+    fn caption_feedback(&self, current: &WindowSnapshot, capture: HWND) -> bool {
+        self.caption_origin
+            && capture == self.original.hwnd
+            && current.window != self.original.window
+            && current.position_revision > self.original.position_revision
+            && self
+                .submitted
+                .as_ref()
+                .is_some_and(|sent| TerminalTranslation::new(self, sent, current).is_some())
+    }
+
     fn released(
         &self,
         up: RequestId,
@@ -254,7 +268,7 @@ impl Released {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) offered: Option<(Query, WindowSnapshot, [i32; 2])>,
+    pub(super) offered: Option<Offer>,
     active: Option<Press>,
     released: Option<Released>,
     pending: Option<deferred::Pending>,
@@ -460,22 +474,36 @@ impl Runtime {
             return None;
         }
         let drag = &mut self.hit_tests.drag;
-        let moving = if let Some(press) = &drag.active {
-            press.observed(view, &current) == Some(Motion::Translating)
+        let caption_drag = if let Some(press) = &drag.active {
+            let (motion, capture) = press.observed_native(view, &current)?;
+            if motion != Motion::Translating {
+                return None;
+            }
+            // SAFETY: read the physical button only. No cleanup or button event
+            // is sent if the observation is late or the desktop has changed.
+            press.caption_feedback(&current, capture)
+                && unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetAsyncKeyState, VK_LBUTTON,
+                    };
+                    GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                }
         } else {
-            drag.released_tags(
+            let (position, _) = drag.released_tags(
                 &current,
                 &window.geometry,
                 Instant::now(),
                 &view.input.keyboard_state(),
                 view.input.owns_button(anyremote_input::Button::Left),
                 PlacementConsumer::Directory,
-            )
-            .is_some_and(|(position, _)| position.is_some())
+            )?;
+            position?;
+            false
         };
-        moving.then_some(anyremote_session::RootTranslation {
+        Some(anyremote_session::RootTranslation {
             attachment: query.attachment,
             press: query.request,
+            caption_drag,
         })
     }
 
@@ -621,12 +649,19 @@ impl Runtime {
         let Some(hit) = req.observe_root_drag.filter(|_| applied) else {
             return;
         };
-        if !state.offered.as_ref().is_some_and(|(q, ..)| {
+        if !state.offered.as_ref().is_some_and(|offer| {
+            let q = offer.query;
             q.connection == connection && q.attachment == req.attachment && q.request == hit
         }) {
             return;
         }
-        let Some((q, original, anchor)) = state.offered.take() else {
+        let Some(Offer {
+            query: q,
+            original,
+            anchor,
+            caption_child,
+        }) = state.offered.take()
+        else {
             return;
         };
         let (point, epoch, mapping) = match &req.command {
@@ -653,6 +688,7 @@ impl Runtime {
                 anchor,
                 epoch,
                 observe_resize: req.observe_root_resize,
+                caption_origin: caption_child.is_some(),
                 motion: Motion::Undecided,
                 submitted: None,
             });

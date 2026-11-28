@@ -493,6 +493,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
             anchor: [10, 20],
             epoch: scope.input.keyboard.epoch,
             observe_resize: false,
+            caption_origin: false,
             motion: Motion::Undecided,
             submitted: None,
         });

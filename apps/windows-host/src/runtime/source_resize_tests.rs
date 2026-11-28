@@ -246,6 +246,7 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
             anchor: [10, 10],
             epoch: 17,
             observe_resize: false,
+            caption_origin: false,
             motion: Motion::Translating,
             submitted: None,
         });

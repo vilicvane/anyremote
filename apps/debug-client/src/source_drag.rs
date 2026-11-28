@@ -63,6 +63,9 @@ pub(crate) struct SourceDrag {
     position_revision: u64,
     translation: Option<Geometry>,
     system_move_size: bool,
+    // The input lease remains on the source until physical UP. Only the
+    // local top-level window's position follows the native screen samples.
+    local_caption: bool,
     moved: bool,
     release_deadline: Option<Instant>,
     motion: Motion,
@@ -155,7 +158,8 @@ impl SourceDrag {
     /// A source move or resize measured while held can arrive after button-up.
     /// Keep matching control marks and presented frames without sending input.
     pub fn release(&mut self, press: u64, now: Instant) -> bool {
-        if self.press != press
+        if self.local_caption
+            || self.press != press
             || self.release_deadline.is_some()
             || (!self.moved && !self.system_move_size)
         {
@@ -176,7 +180,12 @@ impl SourceDrag {
         self.system_move_size && self.release_deadline.is_none()
     }
 
-    pub fn observe(&mut self, event: &ServerEvent) {
+    pub fn projects_caption(&self) -> bool {
+        self.local_caption
+    }
+
+    /// Returns true only for a live, press-bound caption placement offer.
+    pub fn observe(&mut self, event: &ServerEvent) -> bool {
         if let ServerEvent::WindowChanged {
             window,
             root_translation: Some(tag),
@@ -193,16 +202,20 @@ impl SourceDrag {
                 && g.layout_revision == self.source.layout_revision
                 && size(g.window) == size(self.source.window)
                 && edges(g) == edges(&self.source)
-                && g.position_revision > self.position_revision
+                && g.position_revision >= self.position_revision
+                && g.position_revision > self.source.position_revision
                 && self
                     .translation
                     .as_ref()
-                    .is_none_or(|last| last.position_revision < g.position_revision)
+                    .is_none_or(|last| last.position_revision <= g.position_revision)
             {
                 self.system_move_size = true;
-                self.translation = Some(g.clone());
+                if g.position_revision > self.position_revision && !self.local_caption {
+                    self.translation = Some(g.clone());
+                }
+                return tag.caption_drag && !self.local_caption && self.release_deadline.is_none();
             }
-            return;
+            return false;
         }
         let ServerEvent::Mapping {
             root_drag,
@@ -213,16 +226,16 @@ impl SourceDrag {
             size: image_size,
         } = event
         else {
-            return;
+            return false;
         };
         if *attachment != self.attachment || *mapping_id <= self.applied {
-            return;
+            return false;
         }
         let Some(geometry) = root(mapping, self.window) else {
-            return;
+            return false;
         };
         if edges(geometry) != edges(&self.source) {
-            return;
+            return false;
         }
         let change = match (root_drag, root_resize) {
             (Some(id), None)
@@ -233,7 +246,7 @@ impl SourceDrag {
                 Change::Move
             }
             (None, Some(id)) if *id == self.hit => Change::Resize,
-            _ => return,
+            _ => return false,
         };
         self.system_move_size = true;
         self.confirmed.insert(
@@ -247,6 +260,7 @@ impl SourceDrag {
         if self.confirmed.len() > 32 {
             self.confirmed.pop_first();
         }
+        false
     }
 
     fn destination(&self, new: [i32; 4]) -> Option<[i32; 4]> {
@@ -334,6 +348,26 @@ impl SourceDrag {
     }
 }
 
+/// Scale the in-window grip when crossing DPI boundaries. Positions elsewhere
+/// on the Windows virtual screen, including negative coordinates, stay physical.
+fn caption_position(
+    rect: [i32; 4],
+    down: [i32; 2],
+    original_dpi: u32,
+    screen: [i32; 2],
+    dpi: u32,
+) -> Option<[i32; 2]> {
+    if dpi == 0 || original_dpi == 0 {
+        return None;
+    }
+    let axis = |i: usize| {
+        let grip = i64::from(down[i]) - i64::from(rect[i]);
+        let offset = grip.checked_mul(i64::from(dpi))? / i64::from(original_dpi);
+        i32::try_from(i64::from(screen[i]).checked_sub(offset)?).ok()
+    };
+    Some([axis(0)?, axis(1)?])
+}
+
 fn outer(hwnd: HWND) -> Option<[i32; 4]> {
     let mut rect = RECT::default();
     // SAFETY: caller supplies the viewer's own top-level window.
@@ -382,6 +416,93 @@ impl NativePress {
 }
 
 impl Viewer {
+    pub fn begin_caption_projection(&self, drag: &mut SourceDrag, header: &VideoHeader) {
+        if self.native_press(drag.press) != NativePress::Held
+            || header.attachment != drag.attachment
+            || !root(&header.mapping, drag.window)
+                .is_some_and(|g| g.layout_revision == drag.source.layout_revision)
+            || !self
+                .state
+                .mapped_view
+                .get()
+                .is_some_and(|v| v.attachment == drag.attachment)
+            || outer(self.hwnd) != Some(drag.last_local)
+        {
+            return;
+        }
+        // Catch up to the physical grip once. Subsequent positions use the
+        // original WM_MOUSEMOVE samples, independently of the input channel.
+        let mut cursor = POINT::default();
+        // SAFETY: cursor is writable and this thread uses physical coordinates.
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            drag.local_caption = self.place_caption(drag, [cursor.x, cursor.y]);
+        }
+    }
+
+    pub fn project_caption_sample(
+        &self,
+        drag: &mut SourceDrag,
+        sample: SurfacePoint,
+        up: bool,
+    ) -> bool {
+        if !drag.local_caption {
+            return true;
+        }
+        if sample.press != drag.press || self.newer_surface_press(drag.press) {
+            return false;
+        }
+        match self.native_press(drag.press) {
+            NativePress::Held if !up => (),
+            NativePress::Released if up => (),
+            // User32 can drain physical UP before the actor reads the preceding MOVE.
+            NativePress::AwaitingButtonUp | NativePress::Released if !up => return true,
+            _ => return false,
+        }
+        sample.screen.is_some_and(|p| self.place_caption(drag, p))
+    }
+
+    fn place_caption(&self, drag: &mut SourceDrag, screen: [i32; 2]) -> bool {
+        if outer(self.hwnd) != Some(drag.last_local) {
+            return false;
+        }
+        // SAFETY: only the viewer's own PMv2 window is measured and moved.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let Some([x, y]) = caption_position(drag.local, drag.origin.screen, drag.dpi, screen, dpi)
+        else {
+            return false;
+        };
+        if drag.last_local[..2] == [x, y] {
+            return true;
+        }
+        let previous = self.state.exact_video_resize.replace(true);
+        // SAFETY: preserve this viewer's z-order, activation and client extent.
+        let result = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        };
+        self.state.exact_video_resize.set(previous);
+        if result.is_err() {
+            return false;
+        }
+        let Some(actual) = outer(self.hwnd) else {
+            return false;
+        };
+        drag.last_local = actual;
+        true
+    }
+
+    pub fn finish_caption_projection(&self) {
+        let _scope = self.state.enter();
+        viewport_changed(self.hwnd);
+    }
+
     fn newer_surface_press(&self, previous: u64) -> bool {
         // WndProc can have dispatched the next physical click before the
         // preceding network UP settles. Both observations concern this one
@@ -458,6 +579,7 @@ impl Viewer {
             position_revision: geometry.position_revision,
             translation: None,
             system_move_size: false,
+            local_caption: false,
             moved: false,
             release_deadline: None,
             motion: Motion::default(),
@@ -465,6 +587,16 @@ impl Viewer {
     }
 
     pub fn follow_drag(&self, drag: &mut SourceDrag, header: &VideoHeader) -> bool {
+        if drag.local_caption {
+            // Later source translations can settle against its work area
+            // while the local monitor still has room. They never reposition
+            // this HWND once it follows the grip.
+            return header.attachment == drag.attachment
+                && root(&header.mapping, drag.window).is_some_and(|g| {
+                    g.layout_revision == drag.source.layout_revision
+                        && size(g.window) == size(drag.source.window)
+                });
+        }
         if drag
             .release_deadline
             .is_some_and(|end| Instant::now() >= end)
@@ -622,6 +754,7 @@ mod tests {
             position_revision: 0,
             translation: None,
             system_move_size: false,
+            local_caption: false,
             moved: false,
             release_deadline: None,
             motion: Motion::default(),
@@ -645,6 +778,76 @@ mod tests {
             Some((drag.hit, [58, 64]))
         );
         assert!(drag.original_point(11, Some([-490, 132])).is_none());
+    }
+
+    #[test]
+    fn caption_grip_uses_local_screen_and_scales_only_the_grip() {
+        let rect = [-1210, 90, -420, 610];
+        let down = [-1110, 110];
+        assert_eq!(
+            caption_position(rect, down, 96, [2900, -15], 96),
+            Some([2800, -35])
+        );
+        assert_eq!(
+            caption_position(rect, down, 96, [2900, -15], 144),
+            Some([2750, -45])
+        );
+        assert_eq!(
+            caption_position(rect, down, 96, down, 96),
+            Some([-1210, 90])
+        );
+        assert_eq!(caption_position(rect, down, 96, [i32::MIN, 0], 192), None);
+    }
+
+    #[test]
+    fn only_a_live_caption_offer_can_enable_independent_placement() {
+        let mut d = drag();
+        let mut window = crate::test_support::window(true, 1);
+        window.window_id = d.window;
+        window.geometry = d.source.clone();
+        window.geometry.position_revision += 1;
+        window.geometry.window = [12, 0, 112, 100];
+        window.geometry.client = window.geometry.window;
+        let mut event = ServerEvent::WindowChanged {
+            window,
+            root_translation: Some(anyremote_session::RootTranslation {
+                press: d.hit,
+                attachment: d.attachment,
+                caption_drag: true,
+            }),
+        };
+        assert!(d.observe(&event));
+        // A picture may already have set this exact position revision.
+        d.position_revision += 1;
+        assert!(d.observe(&event));
+        let ServerEvent::WindowChanged {
+            root_translation: Some(tag),
+            ..
+        } = &mut event
+        else {
+            unreachable!()
+        };
+        tag.caption_drag = false;
+        assert!(!d.observe(&event));
+        d.local_caption = true;
+        assert!(
+            !d.release(d.press, Instant::now()),
+            "a late source frame must not pull the local window back"
+        );
+        d.local_caption = false;
+        assert!(d.release(d.press, Instant::now()));
+        let ServerEvent::WindowChanged {
+            root_translation: Some(tag),
+            ..
+        } = &mut event
+        else {
+            unreachable!()
+        };
+        tag.caption_drag = true;
+        assert!(
+            !d.observe(&event),
+            "a release receipt cannot begin following the pointer"
+        );
     }
     #[test]
     fn movement_marks_are_bounded_and_cannot_cross_pressed_window_or_attachment() {
@@ -729,6 +932,7 @@ mod tests {
             root_translation: Some(anyremote_session::RootTranslation {
                 attachment: d.attachment,
                 press,
+                caption_drag: false,
             }),
         };
         let unrelated = event(RequestId::new(99).unwrap());
