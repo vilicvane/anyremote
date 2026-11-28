@@ -208,6 +208,10 @@ UI2／VIEW2 使用同一发行版 `476fbc4` 做了三次换序：源窗口弹出
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。收到源端状态变化时，客户端直接更新本地窗口，避免向源端重复发送同一操作。
 
+2026-11-28 在 RTX 5090 的 ID4 和 UI2 上复验了 Windows Terminal 双击标题栏还原。Host 为 `3f14530`。在 96 DPI 普通桌面，源窗口从最大化的 1920×1032 恢复为 1113×627。换成正式 IDD 的 3840×2160 桌面后，同一个源窗口在 192 DPI 下从 3840×2064 恢复为 2226×1254。两轮的原生 `IsZoomed` 和 `GetWindowPlacement.showCmd` 都从最大化转为普通。用户工作站配对的 A9457 另做了事后只读采样，当时的源窗口也是普通状态，客户区 2214×1250，192 DPI。[普通和 4K 源端状态变化](../artifacts/a9457-window-restore-20261128/id4/managed-baseline.json) · [A9457 现场读数](../artifacts/a9457-window-restore-20261128/mode-01.json)
+
+4K 诊断轮把源窗口恢复为 2220×1252。客户端收到普通窗口状态后提交这一尺寸，Host 的 `WindowViewport` 回报实测 2220×1252 和首个匹配映射 12，客户端随后呈现了映射 12。窗口外框和视频曾短暂不同步。双击后第 62 毫秒，本地客户区已高 1252 像素，仍按最大化宽高比显示的旧画面仅高 1193 像素；第 316 毫秒，新画面填满客户区。排查类似报告时，对齐同一附件的源端状态、新客户区、`min_mapping_id` 和首次实际呈现，分别记录外框与视频内容更新的时点。[源窗口尺寸和模式](../artifacts/a9457-window-restore-20261128/id4/managed-trace-01.json) · [请求、应答与呈现](../artifacts/restore-from-max-20261128/trace-round1.txt) · [双击后视频区域的逐次测量](../artifacts/restore-from-max-20261128/mrt-tr-dbl01.json)
+
 用户操作当前选中的映射时，客户端可发送 `SetWindowMode { attachment, generation, action }`，同一个映射的 `generation` 从正整数开始，逐次递增。`Restore` 遵循 Windows 记住的还原状态，例如最大化后再最小化的窗口可以回到最大化。`ShowNormal` 明确要求回到普通窗口。Host 在原生操作返回并复核源窗口状态后发送 `WindowModeResult`，携带原请求、映射、代次和实测状态。最小化可以在没有新画面时完成。窗口重新可见后，客户端按下文的尺寸流程等待新画面，再接收用户输入。
 
 UI2 的 Carbon `516daca` 与 VIEW2 的 Host `4729393` 已对同一窗口实测双向状态变化。点击本地标题栏最大化、最小化，再执行 Windows 的系统还原命令，两端均回到最大化。再点击还原，两端各自回到原先的普通窗口位置。源端主动最大化时，本机的其他前台应用保留焦点，再次选择该映射才显示最大化。两段后台观察分别持续 13.7 秒和 32.1 秒，本机映射获得前台的 WinEvent 计数均为零。两次恢复后点击画面首行，源窗口分别收到一对按下和松开。记录见 `artifacts/desktop-mode-20261122/show-mode-c774-uia2.json`。
