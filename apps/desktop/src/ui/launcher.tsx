@@ -905,27 +905,29 @@ export function Launcher({
                     className="launcher-group-heading"
                     data-tauri-drag-region
                   >
-                    <span
-                      id={`${id}-group-${backend.id}`}
-                      className="launcher-group-name"
-                      title={label}
-                    >
-                      {label}
-                    </span>
-                    {backend.status !== 'online' && (
+                    <div className="launcher-group-label">
                       <span
-                        className="launcher-group-status"
-                        title={backend.description}
+                        id={`${id}-group-${backend.id}`}
+                        className="launcher-group-name"
+                        title={label}
                       >
-                        {
-                          {
-                            offline: '离线',
-                            connecting: '正在连接',
-                            restricted: '受限',
-                          }[backend.status]
-                        }
+                        {label}
                       </span>
-                    )}
+                      {backend.status !== 'online' && (
+                        <span
+                          className="launcher-group-status"
+                          title={backend.description}
+                        >
+                          {
+                            {
+                              offline: '离线',
+                              connecting: '正在连接',
+                              restricted: '受限',
+                            }[backend.status]
+                          }
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       className="launcher-group-menu"
