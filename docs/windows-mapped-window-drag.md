@@ -6,7 +6,13 @@
 
 窗口捕获能显示伸到所有远端屏幕外的内容。用户点击这种位置时，Host 会拒绝这一次按下，在当前显示器上平移同一个普通窗口，保留大小、层级和已有的显示设置。窗口大于工作区时，优先让被点的像素可达。新画面到达后，下一次真实点击才会交给应用。悬停、持键、过期画面和屏内遮挡都不会触发这个平移。分离映射时沿用已有的位置恢复规则。[Windows 预研的点击归位对照](../research/docs/window-placement-dpi.md)
 
-在隔离机上，Terminal 标签和 RichEdit 输入框的中心都被放到屏幕上方 5 像素。两次首次按下均被拒绝，随后 Host 自行归位。相同画面坐标上的第二次点击分别选中了目标标签、将焦点从按钮交给输入框，数字 9 只到达目标一次。RichEdit 分离后的原始矩形与用户移动后的位置逐边一致。[Terminal 普通按下](../artifacts/paired-input-20261128/unreachable-press/run-aabcc4baf30d/results/events.jsonl) · [RichEdit 新一轮输入的首次点击](../artifacts/paired-input-20261128/unreachable-press/run-05e919f3644f/results/events.jsonl)
+在隔离机上，Terminal 标签和 RichEdit 输入框的中心都被放到屏幕上方 5 像素。两次首次按下均被拒绝，随后 Host 自行归位。相同画面坐标上的第二次点击分别选中了目标标签、将焦点从按钮交给输入框，数字 9 只到达目标一次。两扇窗口分离后都恢复了测试中从外部设置的原始矩形。[Terminal 普通按下](../artifacts/paired-input-20261128/unreachable-press/run-e636811df84e/results/events.jsonl) · [RichEdit 新一轮输入的首次点击](../artifacts/paired-input-20261128/unreachable-press/run-959cd04ae8ac/results/events.jsonl)
+
+同一冻结后端上，Windows 搜索面板遮住了一个位于真实屏幕内的标签。首击被拒绝，源窗口四边与原位置相同。手动关闭测试打开的搜索面板后，在同一物理坐标重新点击，只有目标标签收到了一次数字 9。[搜索遮挡与关闭后的原坐标对照](../artifacts/paired-input-20261128/search-foreground/run-c706ab817b77/results/events.jsonl)
+
+普通双机配对还验证了用户实际看到的位置。在 500×320 的测试窗上，远端顶部为 −101，映射中距顶部 96 像素的目标落在远端屏幕上方 5 像素。旧客户端与同版本客户端各走一遍相同鼠标轨迹。悬停保持源位置；首击使顶部回到 0，应用按下、松开计数仍各为 1；再点同一处才各变为 2。两端均保留窗口大小，客户端外框四边全程一致。[两种客户端的双机验收记录](../artifacts/drag-surface-20261128/paired-a76ef8b.json)
+
+同一版本还在源窗口进入 Windows 原生拖窗循环后保持左键按下，切换到另一款客户端本地应用。映射随即释放鼠标捕获，本地应用收到完整的左右键和滚轮；源端进出移动循环各一次。[首击归位与第二次投递](../artifacts/mapped-interaction-20261128/reach-a76ef8b-3369bcdd0db44596b8b66c63f95b5c0d.json) · [拖窗中切换本地应用](../artifacts/mapped-interaction-20261128/reach-blura76ef8b-20af4e499dcd42b1923bbb60d2a2a138.json)
 
 ## 一次拖拽中的位移与内容
 

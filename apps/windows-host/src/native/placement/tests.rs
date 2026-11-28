@@ -233,6 +233,7 @@ mod native {
             let initial = fixture.target.snapshot().unwrap();
             let area = WorkArea::for_window(&fixture.target).unwrap();
             let client_point = anyremote_windows_control::ClientPoint { x: 5, y: 2 };
+            // SAFETY: read-only value query under this thread's physical DPI scope.
             let virtual_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
             let top = virtual_top - (initial.client.top - initial.window.top) - 7;
             fixture.move_own(area.work.left + 30, top);

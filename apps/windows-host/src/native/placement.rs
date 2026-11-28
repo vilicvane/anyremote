@@ -318,8 +318,8 @@ fn verify_offscreen_press([x, y]: [i32; 2]) -> Result<()> {
         Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
     };
     let _pixels = super::PhysicalPixels::new()?;
-    // SAFETY: query only. The virtual desktop bounding box can include gaps.
     ensure!(
+        // SAFETY: value-only lookup on the current physical display topology.
         unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }
             .0
             .is_null(),
