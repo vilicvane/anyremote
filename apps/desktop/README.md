@@ -1,5 +1,7 @@
 # AnyRemote Desktop
 
+后台启动或更新后恢复常驻可用 `anyremote-desktop.exe --background`。它会按配置连接远端，搜索入口保持收起。按 Win+R、点击托盘图标或正常打开客户端都能唤起入口。
+
 Windows 客户端以 Carbon 风格的搜索弹层列出各远端的授权窗口。入口使用 Tauri 2、React 和 TypeScript，映射窗口由 Rust 原生线程接收 Windows Host 的 QUIC 会话、解码 H.264 并呈现。浏览器预览使用示例目录。
 
 ## 运行

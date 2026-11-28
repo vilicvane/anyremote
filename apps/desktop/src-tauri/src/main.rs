@@ -27,6 +27,8 @@ mod task_view;
 
 use tauri::Manager;
 
+const BACKGROUND_ARG: &str = "--background";
+
 fn main() {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
@@ -41,8 +43,10 @@ fn main() {
         #[cfg(windows)]
         let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
         builder
-            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                launcher::show_or_report(app);
+            .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                if !args.iter().any(|arg| arg == BACKGROUND_ARG) {
+                    launcher::show_or_report(app);
+                }
             }))
             .manage(host)
             .setup(move |app| {
@@ -61,7 +65,9 @@ fn main() {
                     profiles.initialize(app.handle());
                     app.manage(profiles);
                 }
-                launcher::show(app.handle())?;
+                if !std::env::args_os().skip(1).any(|arg| arg == BACKGROUND_ARG) {
+                    launcher::show(app.handle())?;
+                }
                 Ok(())
             })
             .invoke_handler(tauri::generate_handler![
