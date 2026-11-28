@@ -1689,9 +1689,8 @@ impl ClientCore {
                     } else {
                         false
                     };
-                    // A post-capture hover can name the frame from before the drag.
-                    // Its rejection still completes the request. A synchronized,
-                    // empty Host snapshot means there is no input to release.
+                    // A hover can outlive the presented window family. Its rejection
+                    // does not revoke keys the Host already acknowledged.
                     let input_or_geometry_rejected = matches!(outcome,
                         InputOutcome::Rejected { error } if matches!(error.code,
                             anyremote_session::ErrorCode::InputRejected | anyremote_session::ErrorCode::StaleGeometry));
@@ -1700,10 +1699,8 @@ impl ClientCore {
                         && sequence.is_none()
                         && cleanup.is_none()
                         && state.as_ref().is_some_and(|s| {
-                            s.keyboard.epoch == self.input.epoch()
-                                && s.keyboard.synchronized
-                                && s.buttons.is_empty()
-                                && s.keyboard.pressed.is_empty()
+                            s.buttons.is_empty()
+                                && self.input.matches_acknowledged_keyboard(&s.keyboard)
                         });
                     if invalid || (matches!(outcome, InputOutcome::Rejected { .. }) && !idle_hover)
                     {

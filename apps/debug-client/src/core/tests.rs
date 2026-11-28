@@ -502,6 +502,7 @@ fn rejection_without_cleanup_requests_one_release_but_pending_does_not() {
 #[derive(Clone, Copy)]
 enum Motion {
     Hover,
+    HoverWithKeyHeld,
     ButtonHeld,
     ObservedDrag,
 }
@@ -526,6 +527,48 @@ fn reject_motion(
         now,
     )
     .unwrap();
+    if matches!(motion, Motion::HoverWithKeyHeld) {
+        // The hover races a key-up. The Host has acknowledged the DOWN, while
+        // the sender's newest local intent already includes the UP.
+        let down = anyremote_input::RawKey::from_win32_message(0x100, 65, (30 << 16) | 1).unwrap();
+        core.input.observe(0, down, true).unwrap();
+        core.flush_keys(now).unwrap();
+        let request = core
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Input(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        let InputCommand::Keyboard { sequence, .. } = request.command else {
+            panic!()
+        };
+        let mut held = state(epoch, true);
+        held.keyboard.pressed.push(down.key.into());
+        core.server(
+            ServerEvent::InputResult {
+                request_id: request.id,
+                attachment: 10,
+                sequence: Some(sequence),
+                outcome: InputOutcome::Accepted,
+                state: Some(held),
+                cleanup: None,
+            },
+            now,
+        )
+        .unwrap();
+        core.input
+            .observe(
+                0,
+                anyremote_input::RawKey {
+                    down: false,
+                    ..down
+                },
+                true,
+            )
+            .unwrap();
+    }
     if matches!(motion, Motion::ButtonHeld) {
         core.input
             .pointer(
@@ -578,6 +621,36 @@ fn rejected_hover_on_an_old_frame_completes_without_releasing_idle_input() {
 }
 
 #[test]
+fn stale_hover_preserves_confirmed_keys_and_forwards_the_queued_key_up() {
+    let (mut core, epoch) = reject_motion(
+        Motion::HoverWithKeyHeld,
+        ErrorCode::InputRejected,
+        |epoch| {
+            let mut held = state(epoch, true);
+            held.keyboard.pressed.push(anyremote_session::KeyIdentity {
+                virtual_key: 65,
+                scan_code: 30,
+                extended: false,
+            });
+            Some(held)
+        },
+    );
+    assert_eq!(core.input.epoch(), epoch);
+    let inputs: Vec<_> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Input(r) => Some(r.command),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(inputs.as_slice(), [InputCommand::Keyboard { events, .. }]
+        if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyEvent { down: false, .. }]))
+    );
+}
+
+#[test]
 fn rejected_motion_requires_cleanup_when_ownership_is_held_or_uncertain() {
     use anyremote_session::{Button, KeyIdentity};
     let idle = |epoch| Some(state(epoch, true));
@@ -590,6 +663,7 @@ fn rejected_motion_requires_cleanup_when_ownership_is_held_or_uncertain() {
     for (mut core, _) in [
         reject_motion(Motion::ButtonHeld, rejected, idle),
         reject_motion(Motion::ObservedDrag, rejected, idle),
+        reject_motion(Motion::HoverWithKeyHeld, rejected, idle),
         reject_motion(Motion::Hover, rejected, |e| {
             let mut s = state(e, true);
             s.keyboard.pressed.push(key);

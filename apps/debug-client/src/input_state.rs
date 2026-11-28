@@ -132,6 +132,7 @@ pub(crate) enum PointerEffect {
 
 pub(crate) struct InputState {
     keyboard: Keyboard,
+    acknowledged_keys: Vec<anyremote_input::KeyIdentity>,
     keys: VecDeque<(KeyboardEvent, u64)>,
     epoch: u64,
     focused: bool,
@@ -144,6 +145,7 @@ impl Default for InputState {
     fn default() -> Self {
         Self {
             keyboard: Keyboard::new(),
+            acknowledged_keys: Vec::new(),
             keys: VecDeque::new(),
             epoch: 0,
             focused: false,
@@ -195,6 +197,17 @@ impl InputState {
     }
     pub fn synchronized(&self) -> bool {
         self.keyboard.is_synchronized()
+    }
+    pub fn matches_acknowledged_keyboard(&self, state: &anyremote_session::KeyboardState) -> bool {
+        self.synchronized()
+            && state.synchronized
+            && state.epoch == self.epoch
+            && state
+                .pressed
+                .iter()
+                .copied()
+                .map(anyremote_input::KeyIdentity::from)
+                .eq(self.acknowledged_keys.iter().copied())
     }
     pub fn arming(&self) -> bool {
         !matches!(self.phase, Handshake::Dormant | Handshake::Ready)
@@ -252,6 +265,7 @@ impl InputState {
             unreachable!()
         };
         self.epoch = epoch;
+        self.acknowledged_keys.clear();
         Ok(reset)
     }
 
@@ -441,7 +455,11 @@ impl InputState {
             return Ok(true);
         }
         if let Some(sequence) = sequence {
-            self.keyboard.acknowledge(sequence, state)?;
+            if self.keyboard.acknowledge(sequence, state)?
+                == anyremote_input::Acknowledgment::Applied
+            {
+                self.acknowledged_keys.clone_from(&state.pressed);
+            }
             if self.keyboard.is_synchronized() {
                 self.phase = match self.phase {
                     Handshake::FocusReset(barrier) | Handshake::FocusRetry(barrier) => {
