@@ -8,8 +8,8 @@ use anyremote_session::{
     SessionState, media::VideoFrame,
 };
 use anyremote_windows_control::{
-    DesktopInputController, DisplaySnapshot, InputController, ScreenPoint, TrackedDisplay,
-    TrackedWindow, WindowSnapshot,
+    DesktopInputController, InputController, ScreenPoint, TrackedDisplay, TrackedWindow,
+    WindowSnapshot,
 };
 
 pub(crate) struct WindowView {
@@ -27,7 +27,6 @@ pub(crate) struct WindowView {
 pub(crate) struct DesktopView {
     pub target: TrackedDisplay,
     pub input: DesktopInputOwner,
-    pub previous: DisplaySnapshot,
     pub stream: DesktopStream,
 }
 
@@ -298,21 +297,31 @@ impl ActiveAttachment {
                 }
             }
             ViewResources::Desktop(view) => {
-                let (snapshot, point) = if down {
-                    view.stream.pointer(mapping, point)?
+                let input = view.input.local_mut()?;
+                if down {
+                    let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                    input.button(
+                        epoch,
+                        &snapshot,
+                        ScreenPoint {
+                            x: point[0],
+                            y: point[1],
+                        },
+                        button,
+                        true,
+                    )?;
                 } else {
-                    (view.previous.clone(), [0, 0])
-                };
-                view.input.local_mut()?.button(
-                    epoch,
-                    &snapshot,
-                    ScreenPoint {
-                        x: point[0],
-                        y: point[1],
-                    },
-                    button,
-                    down,
-                )?;
+                    input.release_button_with_endpoint(epoch, button, || {
+                        let (snapshot, point) = view.stream.pointer(mapping, point).ok()?;
+                        Some((
+                            snapshot,
+                            ScreenPoint {
+                                x: point[0],
+                                y: point[1],
+                            },
+                        ))
+                    })?;
+                }
             }
         }
         Ok(())

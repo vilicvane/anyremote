@@ -409,7 +409,6 @@ fn broker_runtime_with_supervisor(
         .unwrap();
     if let Some(target) = display {
         let input = InputBroker::controller(&broker, 41).unwrap();
-        let previous = target.snapshot().unwrap();
         let stream =
             DesktopStream::new(identity.clone(), &target, runtime.worker.clone(), false).unwrap();
         runtime.active = Some(ActiveAttachment {
@@ -417,7 +416,6 @@ fn broker_runtime_with_supervisor(
             view: ViewResources::Desktop(Box::new(DesktopView {
                 target,
                 input: DesktopInputOwner::Broker(input),
-                previous,
                 stream,
             })),
         });

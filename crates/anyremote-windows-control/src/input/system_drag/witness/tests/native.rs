@@ -105,6 +105,47 @@ fn next_tick() {
     }
 }
 
+#[test]
+fn desktop_source_witness_tracks_the_original_drag_without_a_drop_target_provider() {
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let root = Window::new(None);
+        let child = Window::new(Some(root.0));
+        let receiver = Window::new(None);
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(root.0).unwrap();
+        let thread = tracked.snapshot().unwrap().thread_id;
+        let mut witness = Witness::arm(tracked, thread, 7).unwrap();
+        witness.committed();
+        next_tick();
+        child.event(EVENT_OBJECT_DRAGSTART);
+        // SAFETY: The fixture owns the capture window on an inactive private desktop.
+        unsafe { SetCapture(receiver.0) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match witness.observe_source(7, receiver.0).unwrap() {
+                Observation::SourceCaptured => break,
+                Observation::Pending => assert!(Instant::now() < deadline),
+                other => panic!("unexpected source evidence: {other:?}"),
+            }
+        }
+        // SAFETY: Release this fixture's capture. No real input was injected.
+        unsafe { ReleaseCapture().unwrap() };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let before = tracker.revision();
+            if witness.observe_source(7, receiver.0).unwrap() == Observation::Ended {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero());
+            tracker.wait_for_change(before, Some(remaining)).unwrap();
+        }
+    })
+    .join()
+    .unwrap();
+}
+
 fn wait(witness: &mut Witness, tracker: &WindowTracker, receiver: HWND, expected: Observation) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

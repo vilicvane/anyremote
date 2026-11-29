@@ -1,6 +1,8 @@
 //! Desktop routing through the existing coordinated input owner.
 use super::*;
 use crate::DisplaySnapshot;
+mod data_drag;
+use data_drag::DisplayPress;
 
 /// Owned keyboard and pointer input for one monitor on the original ordinary desktop.
 ///
@@ -27,6 +29,8 @@ use crate::DisplaySnapshot;
 pub struct DesktopInputController {
     owner: InputController,
     display: TrackedDisplay,
+    observe_data_drag: bool,
+    press: Option<DisplayPress>,
 }
 
 enum PointerRoute {
@@ -52,7 +56,19 @@ impl DesktopInputController {
             display: display.clone(),
             windows: windows.input_registry(),
         })?;
-        Ok(Self { owner, display })
+        Ok(Self {
+            owner,
+            display,
+            observe_data_drag: false,
+            press: None,
+        })
+    }
+
+    /// Enable system-mediated data drags on this explicitly granted monitor.
+    /// Set this before the first click and supply a presented endpoint on release.
+    /// Focus loss and disconnect must still use `release_all`.
+    pub fn enable_data_drags(&mut self) {
+        self.observe_data_drag = true;
     }
 
     /// The strong display identity used by this controller.
@@ -138,16 +154,41 @@ impl DesktopInputController {
         self.owner.check_epoch(epoch)?;
         let result = (|| {
             let current = self.geometry(geometry, point)?;
-            let _target = self.pointer_target(point)?;
-            inject_mouse(motion(&current, point)?)
+            let mut preparation = self
+                .press
+                .as_mut()
+                .map(|press| press.motion(&self.owner, epoch, &current, point))
+                .transpose()?;
+            if !preparation.as_ref().is_some_and(|p| p.system)
+                && let Err(error) = self.pointer_target(point)
+            {
+                // Capture may have transferred between these read-only queries.
+                // Only a newly proved system handoff can complete this first MOVE.
+                let Some(press) = &mut self.press else {
+                    return Err(error);
+                };
+                if !matches!(error, Error::CleanupPending) {
+                    return Err(error);
+                }
+                let handed_off = press.motion(&self.owner, epoch, &current, point)?;
+                if !handed_off.system {
+                    return Err(error);
+                }
+                preparation = Some(handed_off);
+            }
+            inject_mouse(motion(&current, point)?)?;
+            if let (Some(press), Some(preparation)) = (&mut self.press, preparation) {
+                press.submitted(point, preparation);
+            }
+            Ok(())
         })();
         self.finish(result)
     }
 
     /// Insert a positioned DOWN or release this owner's accepted button.
-    /// Owned UP ignores `geometry` and `point`, so topology/target changes cannot
-    /// strand ownership. It still requires the current epoch and original active
-    /// desktop. Use `release_all` to cancel a gesture during view replacement.
+    /// Ordinary UP only needs the current epoch and original active desktop.
+    /// With data drags enabled, UP for a system drag must name the presented
+    /// endpoint. Use `release_all` to cancel a gesture during view replacement.
     pub fn button(
         &mut self,
         epoch: u64,
@@ -156,6 +197,10 @@ impl DesktopInputController {
         button: Button,
         down: bool,
     ) -> Result<(), ControlError> {
+        if !down {
+            return self
+                .release_button_with_endpoint(epoch, button, || Some((geometry.clone(), point)));
+        }
         self.owner.check_epoch(epoch)?;
         let result = (|| {
             let newly_owned = down && !self.owner.buttons.contains(button);
@@ -227,6 +272,16 @@ impl DesktopInputController {
                     }
                 }
             }
+            let mut press = match &prepared {
+                Some((_, origin, DownRoute::Hit))
+                    if self.observe_data_drag
+                        && button == Button::Left
+                        && self.owner.buttons.is_empty() =>
+                {
+                    DisplayPress::arm(origin, epoch, geometry, point, &self.owner.desktop)
+                }
+                _ => None,
+            };
             self.owner.buttons.set(
                 button,
                 down,
@@ -236,6 +291,10 @@ impl DesktopInputController {
                 },
             )?;
             if let Some((_, target, _)) = prepared {
+                if let Some(press) = &mut press {
+                    press.committed();
+                }
+                self.press = press;
                 self.owner
                     .pointer_targets
                     .push((button, PointerTarget::Desktop(target)));
@@ -245,6 +304,35 @@ impl DesktopInputController {
                     .retain(|(owned, _)| *owned != button);
             }
             Ok(())
+        })();
+        self.finish(result)
+    }
+
+    /// Release an owned button. An ordinary release tolerates a retired frame.
+    /// A system data drag requires a live endpoint at the last submitted pixel.
+    pub fn release_button_with_endpoint(
+        &mut self,
+        epoch: u64,
+        button: Button,
+        endpoint: impl FnOnce() -> Option<(DisplaySnapshot, ScreenPoint)>,
+    ) -> Result<(), ControlError> {
+        self.owner.check_epoch(epoch)?;
+        let result = (|| {
+            if button == Button::Left
+                && self.owner.buttons.contains(button)
+                && self.observe_data_drag
+            {
+                if let Some(press) = &mut self.press {
+                    press.release(&self.owner, &self.display, epoch, endpoint)?;
+                } else {
+                    for (_, target) in &self.owner.pointer_targets {
+                        if let PointerTarget::Desktop(origin) = target {
+                            origin.capture()?;
+                        }
+                    }
+                }
+            }
+            self.owner.submit_button_up(button)
         })();
         self.finish(result)
     }
@@ -282,6 +370,7 @@ impl DesktopInputController {
     /// This deliberately does not require a live display or foreground window.
     /// Failed releases remain owned for retry on the original active desktop.
     pub fn release_all(&mut self) -> Result<(), CleanupError> {
+        self.press = None;
         let result = self.owner.release_all();
         self.prune_scope();
         result
@@ -398,7 +487,10 @@ impl DesktopInputController {
         Ok(())
     }
 
-    fn prune_scope(&self) {
+    fn prune_scope(&mut self) {
+        if !self.owner.only_left_owned() || !self.keyboard_state().synchronized {
+            self.press = None;
+        }
         if self.owner.buttons.is_empty() {
             self.owner.scope.borrow_mut().clear();
             *self.owner.gesture.borrow_mut() = DesktopGesture::default();

@@ -779,7 +779,6 @@ impl Runtime {
                 view: ViewResources::Desktop(Box::new(DesktopView {
                     target,
                     input: DesktopInputOwner::Broker(input),
-                    previous: snapshot.clone(),
                     stream,
                 })),
             });

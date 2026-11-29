@@ -59,7 +59,8 @@ impl Runtime {
                     return Ok(true);
                 }
                 let display = info(&snapshot);
-                let input = DesktopInputController::new(target.clone(), &self.tracker)?;
+                let mut input = DesktopInputController::new(target.clone(), &self.tracker)?;
+                input.enable_data_drags();
                 let identity = self
                     .state
                     .attach(connection, ViewTarget::Desktop { display_id })?;
@@ -80,7 +81,6 @@ impl Runtime {
                     view: ViewResources::Desktop(Box::new(DesktopView {
                         target,
                         input: DesktopInputOwner::Local(Box::new(input)),
-                        previous: snapshot,
                         stream,
                     })),
                 });

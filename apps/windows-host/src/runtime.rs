@@ -1374,10 +1374,6 @@ impl Runtime {
                 return Ok(None);
             }
             if matches!(request.command, InputCommand::Button { down: false, .. })
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| matches!(a.view, ViewResources::Window(_)))
                 && !self.ordinary_desktop_ready()
             {
                 // Revocation requests cancellation. A normal UP can commit a drop

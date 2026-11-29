@@ -262,6 +262,34 @@ impl Drag {
     ) -> Result<Route, Error> {
         self.scope(epoch, current)?;
         self.destination(current, destination)?;
+        self.bind_receiver(capture)?;
+        let observation = self.witness.observe(epoch, capture)?;
+        self.receiver.as_ref().unwrap().validate()?;
+        self.destination(current, destination)?;
+        witnessed_route(observation, &mut self.confirmed_in_target)
+    }
+
+    pub(super) fn display_handoff(
+        &mut self,
+        epoch: u64,
+        current: &WindowSnapshot,
+        capture: HWND,
+    ) -> Result<(), Error> {
+        self.scope(epoch, current)?;
+        self.bind_receiver(capture)?;
+        let observation = self.witness.observe_source(epoch, capture)?;
+        self.receiver.as_ref().unwrap().validate()?;
+        if observation != witness::Observation::SourceCaptured {
+            return Err(Error::CleanupPending);
+        }
+        self.scope(epoch, current)
+    }
+
+    pub(super) fn last_point(&self) -> POINT {
+        self.last_position
+    }
+
+    fn bind_receiver(&mut self, capture: HWND) -> Result<(), Error> {
         if let Some(receiver) = &self.receiver {
             if receiver.hwnd() != capture {
                 return Err(Error::OutsideTarget);
@@ -276,14 +304,7 @@ impl Drag {
             }
             self.receiver = Some(receiver::Receiver::bind(&origin, capture)?);
         }
-        let observation = self.witness.observe(epoch, capture)?;
-        // Recheck actual native routing after draining event evidence. Event
-        // receipt alone never supplies the current capture or foreground owner.
-        self.receiver.as_ref().unwrap().validate()?;
-        self.destination(current, destination)?;
-        // Retaining a receiver alone is not proof of this press's handoff. Only
-        // a live InTarget observation after both native checks can confirm it.
-        witnessed_route(observation, &mut self.confirmed_in_target)
+        Ok(())
     }
 
     pub(super) fn park(

@@ -5,7 +5,10 @@
 //! validates the keyboard epoch, held left button, geometry and actual receiver.
 
 use crate::{Error, TrackedWindow, input::capture::PointerOrigin};
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Foundation::HWND, System::SystemInformation::GetTickCount, UI::WindowsAndMessaging::*,
 };
@@ -34,6 +37,7 @@ struct Armed {
     thread: u32,
     receiver: std::sync::atomic::AtomicUsize,
     inbox: Mutex<Inbox>,
+    arrived: Condvar,
     visual: Option<Mutex<super::visual::Lifetime>>,
 }
 
@@ -59,6 +63,7 @@ impl Registry {
             thread,
             receiver: Default::default(),
             inbox: Mutex::default(),
+            arrived: Condvar::new(),
             visual: visual.then(Mutex::default),
         });
         *slot = Arc::downgrade(&state);
@@ -136,6 +141,7 @@ impl Registry {
             inbox.events[index] = Some(event);
             inbox.len += 1;
         }
+        armed.arrived.notify_one();
         true
     }
 }
@@ -353,6 +359,44 @@ impl Witness {
     }
 
     pub(super) fn observe(&mut self, press: u64, receiver: HWND) -> Result<Observation, Error> {
+        self.observe_events(press, receiver, false)
+    }
+
+    /// Desktop capture validates the visible destination independently. A target's
+    /// accessibility events neither identify the source press nor authorize a drop.
+    pub(super) fn observe_source(
+        &mut self,
+        press: u64,
+        receiver: HWND,
+    ) -> Result<Observation, Error> {
+        let deadline = Instant::now() + Duration::from_millis(60);
+        loop {
+            let observation = self.observe_events(press, receiver, true)?;
+            if observation != Observation::Pending || Instant::now() >= deadline {
+                return Ok(observation);
+            }
+            // Only the first unresolved native handoff waits. The hook runs on
+            // the tracker's independent thread; a missing provider has a deadline.
+            let inbox = self.armed.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            drop(
+                self.armed
+                    .arrived
+                    .wait_timeout_while(
+                        inbox,
+                        deadline.saturating_duration_since(Instant::now()),
+                        |inbox| inbox.len == 0 && !inbox.overflow,
+                    )
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+    }
+
+    fn observe_events(
+        &mut self,
+        press: u64,
+        receiver: HWND,
+        source_only: bool,
+    ) -> Result<Observation, Error> {
         if press != self.press || !self.committed || receiver.0.is_null() {
             self.model.invalid = true;
         }
@@ -387,6 +431,10 @@ impl Witness {
         for event in inbox.events.into_iter().flatten() {
             if self.model.invalid {
                 break;
+            }
+            if source_only && matches!(event.kind, EVENT_OBJECT_DRAGENTER | EVENT_OBJECT_DRAGLEAVE)
+            {
+                continue;
             }
             if self.model.ended.is_some() {
                 self.model.event(event, self.boundary, receiver);
