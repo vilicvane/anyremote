@@ -333,3 +333,7 @@
 --- 0bb8b0d ---
 
 116. [user] 在窗口映射中显示随指针移动的原生拖影，适用于 Terminal 和其他应用。[agent] 受控桌面已取得 Terminal 标签真实透明图层，Shell 拖放参与方也能通过精确句柄取得自定义拖影。共享桌面的发布验证须包含同时移动的无关浮层、透明源窗口和松手后画面。[成对验证及发布边界](../../docs/windows-mapped-window-drag.md#原生拖影的像素来源)
+
+--- ea528a1 ---
+
+117. [agent] Windows 的 WinRT 拖放代理将输入与可见拖影分到两扇窗口。对可见窗口单独采集，已从 Terminal 标签及独立 XAML 应用取得原始透明拖影，并排除同时移动的外窗像素。发行版接入需验证手势归属和松手后淘汰缓存。[源码和像素实测](../../docs/windows-mapped-window-drag.md#winrt-拖影的独立窗口)
