@@ -332,6 +332,8 @@ UI2 和 ID4 换用 `c6052b6` 正式包后，16 项 Terminal 手势全部通过�
 
 同一轮测试中，Terminal 标签拖过正文时，指针水平移动 185 像素，映射里的原生标签也移动 185 像素。在标签栏内把 B 拖到 A 左边后，源端顺序从 A/B 变为 B/A，原窗口保持打开。在空白栏松手拆出标签时，客户端在松手后 16 毫秒仍显示上一帧，64 毫秒时拖影消失，此后 811 毫秒没有回闪。三次 Terminal 和三次 XAML 操作在源端均测到左键抬起、鼠标捕获清零。[两机回执](../artifacts/drag-visual-host-20261129/paired-cf0cef0/receipt.json) · [拆出后的源窗口](../artifacts/drag-visual-host-20261129/paired-cf0cef0/native-tear-out.json)
 
+两端验收通过后，A9457 与工作站都已换用 `cf0cef0`。新 Host 沿用原配对、硬件编码策略和两个文本启动项。工作站后台客户端自动建立了新 Host 的第一个连接。远端新建的 Terminal 有 `PowerShell 1`、`PowerShell 2` 两个标签，Host 的 `ListWindows` 将它列为标题 `PowerShell 2` 的可见独立窗口。[Host 启动](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/start.json) · [原配对重连](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/user-reconnected.json) · [标签顺序](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/fresh-terminal.json) · [目录回读](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/catalog.json)
+
 ## 独立 APP 窗口
 
 通过 `Attach { window_id }` 打开每个独立窗口，保存回复的 attachment ID。`Attached.selected` 表示它是否持有当前输入选择。继续打开其他 APP 将新增独立的捕获、编码和映射，单个窗口可以独立请求关键帧或关闭。服务端和客户端均按 attachment 路由媒体。客户端须为每个打开的窗口保存独立解码状态、呈现映射、恢复期限和有界队列。
