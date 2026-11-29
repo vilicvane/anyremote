@@ -938,14 +938,11 @@ impl InputController {
         button: Button,
         down: bool,
     ) -> Result<(), ControlError> {
+        if !down {
+            return self.release_button_with_endpoint(epoch, button, || None);
+        }
         self.check_epoch(epoch)?;
         let result = (|| {
-            if !down {
-                if self.buttons.contains(button) {
-                    self.check_button_up(epoch, button, None)?;
-                }
-                return self.submit_button_up(button);
-            }
             let newly_owned = !self.buttons.contains(button);
             let mut drag = None;
             let prepared = if newly_owned {
@@ -994,6 +991,28 @@ impl InputController {
         result.map_err(|error| self.fail(error))
     }
 
+    /// Releases a button, consulting the presented UP position only for a
+    /// source-only system drag. The callback maps the user's release to a
+    /// window and physical screen pixel, or returns `None` for an unavailable
+    /// mapping. This does not move the pointer. The validated receiver must
+    /// already have received a MOVE to that pixel in the same window.
+    /// Ordinary releases, including native move/size loops, do not call it.
+    pub fn release_button_with_endpoint(
+        &mut self,
+        epoch: u64,
+        button: Button,
+        presented: impl FnOnce() -> Option<(WindowId, ScreenPoint)>,
+    ) -> Result<(), ControlError> {
+        self.check_epoch(epoch)?;
+        let result = (|| {
+            if self.buttons.contains(button) {
+                self.check_button_up(epoch, button, None, presented)?;
+            }
+            self.submit_button_up(button)
+        })();
+        result.map_err(|error| self.fail(error))
+    }
+
     /// Releases the owned left button after an ordered content drag reached
     /// its final submitted screen pixel. The original root must still own the
     /// hit at that pixel. Without a drop-target ENTER, a witnessed system
@@ -1011,7 +1030,7 @@ impl InputController {
         if !self.only_left_owned() {
             return Err(self.fail(Error::StaleInput));
         }
-        match self.check_button_up(epoch, Button::Left, Some((window, point))) {
+        match self.check_button_up(epoch, Button::Left, Some((window, point)), || None) {
             Ok(()) => self.submit_button_up(Button::Left).map(|()| true),
             Err(Error::CleanupPending | Error::StateChanged) => return Ok(false),
             Err(error) => Err(error),
@@ -1459,6 +1478,7 @@ impl InputController {
         epoch: u64,
         button: Button,
         endpoint: Option<(WindowId, ScreenPoint)>,
+        presented: impl FnOnce() -> Option<(WindowId, ScreenPoint)>,
     ) -> Result<(), Error> {
         let target = self
             .pointer_targets
@@ -1547,13 +1567,11 @@ impl InputController {
         let mut drag = self.system_drag.borrow_mut();
         let drag = drag.as_mut().ok_or(Error::OutsideTarget)?;
         match route {
-            system_drag::CaptureRoute::System(capture) => drag.release(
-                epoch,
-                &current,
-                capture,
-                cursor,
-                endpoint.map(|(_, point)| point),
-            ),
+            system_drag::CaptureRoute::System(capture) => {
+                drag.release(epoch, &current, capture, cursor, || {
+                    endpoint.or_else(presented)
+                })
+            }
             system_drag::CaptureRoute::None | system_drag::CaptureRoute::Scoped => {
                 drag.complete(epoch, &current, cursor)
             }

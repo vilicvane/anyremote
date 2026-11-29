@@ -8,8 +8,8 @@ use anyremote_session::{
     SessionState, media::VideoFrame,
 };
 use anyremote_windows_control::{
-    ClientPoint, DesktopInputController, DisplaySnapshot, InputController, ScreenPoint,
-    TrackedDisplay, TrackedWindow, WindowSnapshot,
+    DesktopInputController, DisplaySnapshot, InputController, ScreenPoint, TrackedDisplay,
+    TrackedWindow, WindowSnapshot,
 };
 
 pub(crate) struct WindowView {
@@ -281,12 +281,21 @@ impl ActiveAttachment {
     ) -> Result<()> {
         match &mut self.view {
             ViewResources::Window(view) => {
-                let (snapshot, point) = if down {
-                    view.stream.pointer(mapping, point)?
+                if down {
+                    let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                    view.input.button(epoch, &snapshot, point, button, true)?;
                 } else {
-                    (view.previous.clone(), ClientPoint { x: 0, y: 0 })
-                };
-                view.input.button(epoch, &snapshot, point, button, down)?;
+                    view.input.release_button_with_endpoint(epoch, button, || {
+                        let (surface, client) = view.stream.pointer(mapping, point).ok()?;
+                        Some((
+                            surface.id,
+                            ScreenPoint {
+                                x: surface.client.left.checked_add(client.x)?,
+                                y: surface.client.top.checked_add(client.y)?,
+                            },
+                        ))
+                    })?;
+                }
             }
             ViewResources::Desktop(view) => {
                 let (snapshot, point) = if down {

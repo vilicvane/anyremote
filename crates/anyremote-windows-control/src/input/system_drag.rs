@@ -257,7 +257,7 @@ impl Drag {
         current: &WindowSnapshot,
         capture: HWND,
         cursor: POINT,
-        endpoint: Option<ScreenPoint>,
+        presented: impl FnOnce() -> Option<(WindowId, ScreenPoint)>,
     ) -> Result<(), Error> {
         let route = self.route(epoch, current, capture, cursor)?;
         if route != Route::MotionOnly {
@@ -266,13 +266,24 @@ impl Drag {
         // A source-only drag (and a gap between drop targets) may never
         // announce ENTER. End this physical press at the exact pixel reached
         // through the witnessed receiver. Windows decides the drop outcome.
+        let endpoint = presented_source_point(current.id, presented())?;
+        // Resolving the presented frame can observe the window family. Check
+        // capture lifetime and routing again before using that observation.
+        if self.route(epoch, current, capture, cursor)? == Route::AwaitingEvidence {
+            return Err(Error::CleanupPending);
+        }
         let _dpi = DpiScope::new()?;
         // SAFETY: Inspect the current hit without sending a message or moving the pointer.
         let hit = unsafe { WindowFromPoint(cursor) };
         // SAFETY: Read the native owner of this hit, including an embedded child HWND.
         let same_source = belongs(current.hwnd, hit)
             && unsafe { GetWindowThreadProcessId(hit, None) } == self.thread;
-        source_release(self.last_move_to_receiver, endpoint, cursor, same_source)?;
+        source_release(
+            self.last_move_to_receiver,
+            Some(endpoint),
+            cursor,
+            same_source,
+        )?;
         self.destination(current, cursor)
     }
 
@@ -434,6 +445,17 @@ fn source_release(
         Ok(())
     } else {
         Err(Error::CleanupPending)
+    }
+}
+
+fn presented_source_point(
+    source: WindowId,
+    presented: Option<(WindowId, ScreenPoint)>,
+) -> Result<ScreenPoint, Error> {
+    match presented {
+        Some((id, point)) if id == source => Ok(point),
+        Some(_) => Err(Error::OutsideTarget),
+        None => Err(Error::CleanupPending),
     }
 }
 

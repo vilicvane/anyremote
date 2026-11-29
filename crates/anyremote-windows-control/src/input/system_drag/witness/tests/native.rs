@@ -256,6 +256,34 @@ fn native_capture_transfer_requires_the_uninterrupted_original_source() {
 }
 
 #[test]
+fn ordinary_release_matches_the_presented_surface_even_when_the_pixel_is_identical() {
+    use crate::input::{ScreenPoint, system_drag::presented_source_point};
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let a = Window::new(None);
+        let b = Window::new(None);
+        let tracker = WindowTracker::new().unwrap();
+        let source = tracker.track(a.0).unwrap();
+        let other = tracker.track(b.0).unwrap();
+        let pixel = ScreenPoint { x: 668, y: 386 };
+        assert_eq!(
+            presented_source_point(source.id(), Some((source.id(), pixel))).unwrap(),
+            pixel
+        );
+        assert!(matches!(
+            presented_source_point(source.id(), Some((other.id(), pixel))),
+            Err(Error::OutsideTarget)
+        ));
+        assert!(matches!(
+            presented_source_point(source.id(), None),
+            Err(Error::CleanupPending)
+        ));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn another_root_same_thread_and_changed_press_are_never_admitted() {
     std::thread::spawn(|| {
         let _desktop = Desktop::new();
