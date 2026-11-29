@@ -322,6 +322,7 @@ impl Observation {
 
 pub(crate) struct Shared {
     pub(crate) drag: crate::input::system_drag::witness::Registry,
+    pub(crate) drag_visual: crate::input::system_drag::witness::Registry,
     drag_interest: crate::input::system_drag::interest::Registry,
     pub(crate) state: Mutex<Observation>,
     pub(crate) changed: Condvar,
@@ -418,6 +419,7 @@ impl WindowTracker {
         .collect();
         let shared = Arc::new(Shared {
             drag: Default::default(),
+            drag_visual: Default::default(),
             drag_interest: Default::default(),
             state: Mutex::new(Observation {
                 capture_floor: 1,
@@ -672,6 +674,10 @@ impl TrackedWindow {
 
     pub(crate) fn drag_witness_registry(&self) -> &crate::input::system_drag::witness::Registry {
         &self.0.shared.drag
+    }
+
+    pub(crate) fn visual_witness_registry(&self) -> &crate::input::system_drag::witness::Registry {
+        &self.0.shared.drag_visual
     }
 
     /// A completed cleanup message is a scheduling hint, not a geometry change.

@@ -38,19 +38,19 @@ unsafe extern "system" fn event(
     // calls neither native query APIs nor application code and does not queue allocations.
     let shared = CONTEXT.with(|context| context.borrow().clone());
     if let Some(shared) = shared {
-        let drag = shared
-            .drag
-            .record(crate::input::system_drag::witness::Event {
-                kind: event,
-                hwnd: hwnd.0 as usize,
-                object,
-                child,
-                thread,
-                time,
-            });
+        let hint = crate::input::system_drag::witness::Event {
+            kind: event,
+            hwnd: hwnd.0 as usize,
+            object,
+            child,
+            thread,
+            time,
+        };
+        let drag = shared.drag.record(hint);
+        let visual = shared.drag_visual.record(hint);
         if let Some((target, global)) = event_scope(event, hwnd.0 as usize, object, child) {
             shared.observe_event(target, global, event);
-        } else if drag {
+        } else if drag || visual {
             // Advance the consumable observer revision without touching any
             // window's input/layout revision. Reading/defer never self-wakes.
             shared.observe(0, false);

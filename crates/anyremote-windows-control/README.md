@@ -239,6 +239,14 @@ MOVE and user-requested UP also check the original press, source drag lifecycle,
 same-window drop target and live capture. The cursor must still be at the last
 position submitted by this controller, and both positions must hit the same
 authorized root. Applications vary in their response to cancellation.
+To capture native WinRT drag artwork, enable `set_drag_visual_observation(true)`
+before the press. On tracker changes and before publishing a frame, call
+`drag_visual()` for the currently selected controller. A live result identifies
+the unique artwork window of the witnessed system receiver. Capture it with
+its native alpha and clip it to the mapped view. End capture and discard cached
+artwork on release, loss of ownership, or a missing result. The observation
+reads no drag payload and grants no input to the artwork window.
+
 On Windows 10 version 1809 and later, the window controller requests the six
 standard UI Automation drag and drop-target events for its selected window's
 subtree. Some providers emit their native drag notifications only while a

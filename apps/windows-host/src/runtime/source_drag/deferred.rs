@@ -533,6 +533,11 @@ impl Runtime {
             if self.queue_ordered_release_if(connection, request, |rt, scope| {
                 rt.live_held_scope().as_ref() == Some(scope)
             }) {
+                if let Some(active) = &mut self.active
+                    && let ViewResources::Window(view) = &mut active.view
+                {
+                    view.drag_visual_press = None;
+                }
                 // Record terminal intent, without authorizing a write. If the
                 // root already owned a native loop it must retain that route.
                 let root = self.root_move_capture().is_ok();

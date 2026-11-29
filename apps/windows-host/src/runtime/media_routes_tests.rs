@@ -107,14 +107,30 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
 #[test]
 fn capture_barrier_discards_only_route_held_pixels_and_returns_one_credit() {
     use crate::runtime::cleanup::tests::native_test_desktop;
-    use windows::core::w;
     if native_test_desktop::isolated(concat!(
         module_path!(),
         "::capture_barrier_discards_only_route_held_pixels_and_returns_one_credit"
     )) {
         return;
     }
-    native_test_desktop::run(|| {
+    verify_barrier(false);
+}
+
+#[test]
+fn releasing_a_drag_discards_its_queued_picture_before_the_next_network_flush() {
+    use crate::runtime::cleanup::tests::native_test_desktop;
+    if native_test_desktop::isolated(concat!(
+        module_path!(),
+        "::releasing_a_drag_discards_its_queued_picture_before_the_next_network_flush"
+    )) {
+        return;
+    }
+    verify_barrier(true);
+}
+
+fn verify_barrier(drag: bool) {
+    use windows::core::w;
+    crate::runtime::cleanup::tests::native_test_desktop::run(move || {
         struct Hidden(HWND);
         impl Drop for Hidden {
             fn drop(&mut self) {
@@ -165,6 +181,16 @@ fn capture_barrier_discards_only_route_held_pixels_and_returns_one_credit() {
         )
         .unwrap();
         let (events, mut event_rx) = mpsc::channel(8);
+        if drag {
+            let visual = crate::media_ipc::DragVisualSpec {
+                press: 27,
+                hwnd: 141,
+                pid: 17,
+                thread_id: 31,
+            };
+            routes.drag_visual(1, &mut stream, Some(visual)).unwrap();
+            assert_eq!(stream.drag_visual(), Some(visual));
+        }
         let (media, mut media_rx) = mpsc::channel(1);
         // Already-enqueued network credit must remain untouched by the barrier.
         assert!(media.try_send(frame(99).1).is_ok());
@@ -185,6 +211,14 @@ fn capture_barrier_discards_only_route_held_pixels_and_returns_one_credit() {
         assert!(routes.flush(&clients).is_empty());
         assert!(event_rx.try_recv().is_err());
         assert!(stream.capture_ready());
+        if drag {
+            routes.drag_visual(1, &mut stream, None).unwrap();
+            assert!(routes.slots[0].pending.is_none());
+            assert!(routes.slots[1].pending.is_some());
+            assert!(stream.drag_visual().is_none());
+            // Removal doesn't establish a new viewport or change input mappings.
+            assert!(stream.capture_ready());
+        }
         assert_eq!(routes.viewport_barrier(1, &mut stream).unwrap(), 1);
         assert!(!stream.capture_ready());
         // Repeating a barrier without a held frame must not mint another credit.

@@ -86,6 +86,7 @@ fn window_runtime(
         identity,
         view: ViewResources::Window(Box::new(WindowView {
             input: InputController::new(target.clone()).unwrap(),
+            drag_visual_press: None,
             input_epoch_floor: 0,
             target,
             previous: previous.clone(),

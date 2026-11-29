@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) mod interest;
 mod receiver;
+mod visual;
+pub use visual::DragVisual;
 pub(crate) mod witness;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub(super) struct Drag {
     thread: u32,
     epoch: u64,
     witness: witness::Witness,
+    visual: Option<visual::Observer>,
     receiver: Option<receiver::Receiver>,
     confirmed_in_target: bool,
     last_position: POINT,
@@ -67,15 +70,25 @@ pub(super) struct Drag {
 }
 
 impl Drag {
-    pub(super) fn arm(root: TrackedWindow, thread: u32, epoch: u64, point: POINT) -> Option<Self> {
+    pub(super) fn arm(
+        root: TrackedWindow,
+        thread: u32,
+        epoch: u64,
+        point: POINT,
+        observe_visual: bool,
+    ) -> Option<Self> {
         // This optional capability must not turn a valid ordinary click into a
         // failure. No process/thread handles or HWND markers are created here.
         let witness = witness::Witness::arm(root.clone(), thread, epoch).ok()?;
+        let visual = observe_visual
+            .then(|| visual::Observer::arm(&root, thread, epoch))
+            .flatten();
         Some(Self {
             root,
             thread,
             epoch,
             witness,
+            visual,
             receiver: None,
             confirmed_in_target: false,
             last_position: point,
@@ -86,6 +99,22 @@ impl Drag {
 
     pub(super) fn committed(&mut self) {
         self.witness.committed();
+        if let Some(visual) = &mut self.visual {
+            visual.committed();
+        }
+    }
+
+    pub(super) fn visual(&mut self, epoch: u64, primary: WindowId) -> Option<DragVisual> {
+        if epoch != self.epoch || self.invalid || primary != self.root.id() {
+            return None;
+        }
+        self.visual
+            .as_mut()?
+            .current(&self.root, self.thread, epoch)
+    }
+
+    pub(super) fn stop_visual(&mut self) {
+        self.visual = None;
     }
 
     pub(super) fn handed_off(&self) -> bool {

@@ -30,6 +30,7 @@ pub(crate) mod system_drag;
 use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
 use gesture::DesktopGesture;
+pub use system_drag::DragVisual;
 
 /// Position in physical client pixels, relative to the observed client origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +354,7 @@ pub struct InputController {
     pointer_targets: Vec<(Button, PointerTarget)>,
     gesture: RefCell<DesktopGesture>,
     system_drag: RefCell<Option<system_drag::Drag>>,
+    observe_drag_visuals: bool,
     // Some providers emit their native drag lifecycle only while a UIA
     // client is listening. This subscription has no input authority.
     _drag_interest: Option<system_drag::interest::Lease>,
@@ -416,6 +418,7 @@ impl InputController {
             pointer_targets: Vec::new(),
             gesture: RefCell::default(),
             system_drag: RefCell::default(),
+            observe_drag_visuals: false,
             _drag_interest: drag_interest,
             scope,
             desktop,
@@ -553,6 +556,33 @@ impl InputController {
         self.keyboard.state()
     }
 
+    /// Enables read-only observation of the system's drag artwork on subsequent
+    /// left presses. Disabling also drops artwork observation for the current
+    /// press. Input delivery and acceptance are independent of this opt-in.
+    pub fn set_drag_visual_observation(&mut self, enabled: bool) {
+        self.observe_drag_visuals = enabled;
+        if !enabled && let Some(drag) = self.system_drag.get_mut().as_mut() {
+            drag.stop_visual();
+        }
+    }
+
+    /// Returns the live native artwork of this controller's current drag from
+    /// its primary window. Recheck on tracker notifications and before using
+    /// captured output. A missing result revokes any previously observed image.
+    pub fn drag_visual(&self) -> Option<DragVisual> {
+        if !self.observe_drag_visuals || !self.owns_button(Button::Left) {
+            return None;
+        }
+        let state = self.keyboard.state();
+        if !state.synchronized || self.desktop.ensure_active().is_err() {
+            return None;
+        }
+        self.system_drag
+            .borrow_mut()
+            .as_mut()?
+            .visual(state.epoch, self.target().id())
+    }
+
     /// Whether this controller owns an accepted button DOWN.
     pub fn owns_button(&self, button: Button) -> bool {
         self.buttons.contains(button)
@@ -629,6 +659,7 @@ impl InputController {
                     current.thread_id,
                     epoch,
                     screen_point(&current, point)?,
+                    self.observe_drag_visuals,
                 )
             } else {
                 None
@@ -930,6 +961,7 @@ impl InputController {
                         current.thread_id,
                         epoch,
                         screen_point(&current, point)?,
+                        self.observe_drag_visuals,
                     );
                 }
                 Some((self.absolute_mouse(&current, point)?, target))

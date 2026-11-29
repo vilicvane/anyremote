@@ -34,6 +34,7 @@ struct Armed {
     thread: u32,
     receiver: std::sync::atomic::AtomicUsize,
     inbox: Mutex<Inbox>,
+    visual: Option<Mutex<super::visual::Lifetime>>,
 }
 
 /// One input controller owns a desktop, so a tracker needs only one armed slot.
@@ -48,7 +49,7 @@ impl Registry {
         }
     }
 
-    fn arm(&self, root: usize, thread: u32) -> Result<Arc<Armed>, Error> {
+    fn arm(&self, root: usize, thread: u32, visual: bool) -> Result<Arc<Armed>, Error> {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if slot.upgrade().is_some() {
             return Err(Error::ControllerBusy);
@@ -58,6 +59,7 @@ impl Registry {
             thread,
             receiver: Default::default(),
             inbox: Mutex::default(),
+            visual: visual.then(Mutex::default),
         });
         *slot = Arc::downgrade(&state);
         Ok(state)
@@ -78,12 +80,24 @@ impl Registry {
                 | EVENT_SYSTEM_FOREGROUND
                 | EVENT_SYSTEM_DESKTOPSWITCH
                 | EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_HIDE
         ) {
             return false;
         }
         let Some(armed) = self.0.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else {
             return false;
         };
+        if matches!(event.kind, EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE)
+            && event.object == OBJID_WINDOW.0
+            && event.child == 0
+            && event.hwnd != 0
+            && let Some(visual) = &armed.visual
+        {
+            visual
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed(event.hwnd);
+        }
         let relevant = match event.kind {
             // A concurrent source makes it ambiguous which operation a shared
             // system receiver is servicing, even inside the same desktop.
@@ -272,20 +286,37 @@ pub(super) struct Witness {
     source: Option<PointerOrigin>,
     target: Option<PointerOrigin>,
     model: Model,
+    visual_reader: bool,
 }
 
 impl Witness {
     /// Prepare immediately before the one accepted DOWN, then commit only after
     /// native insertion succeeded. Dropping this value disarms the hook slot.
     pub(super) fn arm(root: TrackedWindow, thread: u32, press: u64) -> Result<Self, Error> {
+        Self::start(root, thread, press, false)
+    }
+
+    pub(super) fn arm_visual(root: TrackedWindow, thread: u32, press: u64) -> Result<Self, Error> {
+        Self::start(root, thread, press, true)
+    }
+
+    fn start(
+        root: TrackedWindow,
+        thread: u32,
+        press: u64,
+        visual_reader: bool,
+    ) -> Result<Self, Error> {
         if press == 0 || thread == 0 {
             return Err(Error::StaleInput);
         }
         // SAFETY: Read-only monotonic Windows tick count, same domain as WinEvent time.
         let boundary = unsafe { GetTickCount() };
-        let armed = root
-            .drag_witness_registry()
-            .arm(root.hwnd().0 as usize, thread)?;
+        let registry = if visual_reader {
+            root.visual_witness_registry()
+        } else {
+            root.drag_witness_registry()
+        };
+        let armed = registry.arm(root.hwnd().0 as usize, thread, visual_reader)?;
         Ok(Self {
             root,
             press,
@@ -297,6 +328,7 @@ impl Witness {
             source: None,
             target: None,
             model: Model::default(),
+            visual_reader,
         })
     }
 
@@ -305,6 +337,13 @@ impl Witness {
             self.model.invalid = true;
         }
         self.committed = true;
+    }
+
+    pub(super) fn admit_visual(&self, hwnd: usize) -> bool {
+        self.armed
+            .visual
+            .as_ref()
+            .is_some_and(|visual| visual.lock().unwrap_or_else(|e| e.into_inner()).admit(hwnd))
     }
 
     pub(super) fn observe(&mut self, press: u64, receiver: HWND) -> Result<Observation, Error> {
@@ -423,7 +462,12 @@ impl Drop for Witness {
     fn drop(&mut self) {
         // A callback may briefly retain the old buffer after the press ends.
         // It cannot reserve the slot against a new press or publish to that press.
-        self.root.drag_witness_registry().disarm(&self.armed);
+        let registry = if self.visual_reader {
+            self.root.visual_witness_registry()
+        } else {
+            self.root.drag_witness_registry()
+        };
+        registry.disarm(&self.armed);
     }
 }
 

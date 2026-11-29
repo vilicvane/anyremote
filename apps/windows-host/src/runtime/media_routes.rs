@@ -130,6 +130,31 @@ impl Routes {
     }
 
     fn viewport_barrier(&mut self, attachment: u64, stream: &mut WindowStream) -> Result<u64> {
+        self.scene_barrier(attachment, || stream.viewport_barrier())
+    }
+
+    fn drag_visual(
+        &mut self,
+        attachment: u64,
+        stream: &mut WindowStream,
+        visual: Option<crate::media_ipc::DragVisualSpec>,
+    ) -> Result<()> {
+        if stream.drag_visual() == visual {
+            return Ok(());
+        }
+        self.scene_barrier(attachment, || stream.set_drag_visual(visual))?;
+        crate::diagnostic!(
+            "{}",
+            serde_json::json!({"event": "window_drag_visual", "attachment": attachment, "visual": visual})
+        );
+        Ok(())
+    }
+
+    fn scene_barrier<T>(
+        &mut self,
+        attachment: u64,
+        update: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let slot = self
             .slots
             .iter_mut()
@@ -140,7 +165,7 @@ impl Routes {
         // This is only route-held credit; a frame already sent to the network
         // still owns its ordinary MediaSent acknowledgement.
         let discarded = slot.pending.take().is_some();
-        let refreshed = stream.viewport_barrier();
+        let refreshed = update();
         let credited = if discarded {
             slot.worker.borrow_mut().sent(attachment, false)
         } else {
@@ -256,6 +281,48 @@ impl Routes {
 mod tests;
 
 impl Runtime {
+    fn refresh_drag_visual(&mut self) {
+        let allowed = self.ordinary_desktop_ready()
+            && self.observation_recovery.is_none()
+            && self.catalog_fault.is_none()
+            && !self.viewport.busy();
+        let lease = self.state.snapshot().lease;
+        let mut failed = Vec::new();
+        if let Some(active) = &mut self.active
+            && let ViewResources::Window(view) = &mut active.view
+        {
+            let id = active.identity.id;
+            let visual = view
+                .drag_visual_press
+                .filter(|_| allowed && lease == (LeaseState::Held { attachment: id }))
+                .and_then(|press| {
+                    view.input
+                        .drag_visual()
+                        .map(|v| crate::media_ipc::DragVisualSpec {
+                            press: press.get(),
+                            hwnd: v.hwnd.0 as usize as u64,
+                            pid: v.pid,
+                            thread_id: v.thread_id,
+                        })
+                });
+            if let Err(error) = self.media_routes.drag_visual(id, &mut view.stream, visual) {
+                failed.push((id, error));
+            }
+        }
+        // A selection change may park a view earlier in this actor turn.
+        for (&id, view) in &mut self.parallel.parked {
+            if let Err(error) = self.media_routes.drag_visual(id, &mut view.stream, None) {
+                failed.push((id, error));
+            }
+        }
+        for (id, error) in failed {
+            self.retire_view_unsolicited(
+                id,
+                RetirementReason::Failure(Self::failure(ErrorCode::Codec, error)),
+            );
+        }
+    }
+
     pub(super) fn window_capture_barrier(
         &mut self,
         connection: u64,
@@ -273,6 +340,7 @@ impl Runtime {
     }
 
     pub(super) fn video_views(&mut self) {
+        self.refresh_drag_visual();
         for (owner, output) in self.media_routes.take() {
             let Some(attachment) = owner else {
                 if let Err(error) = output {

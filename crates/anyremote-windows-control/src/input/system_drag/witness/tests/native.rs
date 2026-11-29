@@ -138,13 +138,27 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         let tracker = WindowTracker::new().unwrap();
         let tracked = tracker.track(root.0).unwrap();
         let thread = tracked.snapshot().unwrap().thread_id;
+        // A private desktop with no system artwork is a complete empty
+        // inventory. The optional observer can arm again after being dropped.
+        let first = crate::input::system_drag::visual::Observer::arm(&tracked, thread, 1).unwrap();
+        drop(first);
         let mut witness = Witness::arm(tracked.clone(), thread, 1).unwrap();
+        let mut artwork = Witness::arm_visual(tracked.clone(), thread, 1).unwrap();
         witness.committed(); // No DOWN is injected on this private desktop.
+        artwork.committed();
         let before = tracked.snapshot().unwrap();
         next_tick();
         child.event(EVENT_OBJECT_DRAGSTART);
         // SAFETY: Only this inactive desktop's own window receives capture.
         unsafe { SetCapture(receiver.0) };
+        // The frame path can consume all currently available observations first.
+        // The controller must still receive its full source and capture lineage.
+        wait(
+            &mut artwork,
+            &tracker,
+            receiver.0,
+            Observation::SourceCaptured,
+        );
         wait(
             &mut witness,
             &tracker,
@@ -153,6 +167,7 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         );
         child.event(EVENT_OBJECT_DRAGENTER);
         wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
+        wait(&mut artwork, &tracker, receiver.0, Observation::InTarget);
         let after = tracked.snapshot().unwrap();
         assert_eq!(after.input_revision, before.input_revision);
         assert_eq!(after.layout_revision, before.layout_revision);
@@ -170,6 +185,7 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         unsafe { ReleaseCapture().unwrap() };
         child.event(EVENT_OBJECT_DRAGCOMPLETE);
         wait(&mut witness, &tracker, receiver.0, Observation::Ended);
+        wait(&mut artwork, &tracker, receiver.0, Observation::Ended);
         child.event(EVENT_OBJECT_DRAGSTART);
         wait(&mut witness, &tracker, receiver.0, Observation::Invalid);
     })

@@ -174,7 +174,7 @@ fn a_replaced_or_destroyed_capture_cannot_resume_the_press() {
 #[test]
 fn only_a_candidate_capture_destroy_is_buffered_before_binding() {
     let registry = Registry::default();
-    let armed = registry.arm(10, 1288).unwrap();
+    let armed = registry.arm(10, 1288, false).unwrap();
     assert!(!registry.record(event(EVENT_OBJECT_DESTROY, 99, 107)));
     assert!(registry.record(event(EVENT_SYSTEM_CAPTURESTART, 20, 110)));
     let mut child = event(EVENT_OBJECT_DESTROY, 20, 111);
@@ -188,8 +188,11 @@ fn only_a_candidate_capture_destroy_is_buffered_before_binding() {
 fn registry_is_single_slot_bounded_and_unarmed_is_idle() {
     let registry = Registry::default();
     assert!(!registry.record(event(EVENT_OBJECT_DRAGSTART, 11, 110)));
-    let armed = registry.arm(10, 1288).unwrap();
-    assert!(matches!(registry.arm(10, 1288), Err(Error::ControllerBusy)));
+    let armed = registry.arm(10, 1288, false).unwrap();
+    assert!(matches!(
+        registry.arm(10, 1288, false),
+        Err(Error::ControllerBusy)
+    ));
     let mut other = event(EVENT_OBJECT_DRAGENTER, 11, 110);
     other.thread = 99;
     // A different thread claiming the drop target contradicts release over
@@ -204,13 +207,13 @@ fn registry_is_single_slot_bounded_and_unarmed_is_idle() {
     assert!(inbox.overflow);
     drop(inbox);
     drop(armed);
-    assert!(registry.arm(10, 1288).is_ok());
+    assert!(registry.arm(10, 1288, false).is_ok());
 }
 
 #[test]
 fn a_concurrent_drag_source_is_visible_to_the_original_press() {
     let registry = Registry::default();
-    let armed = registry.arm(10, 1288).unwrap();
+    let armed = registry.arm(10, 1288, false).unwrap();
     let mut other = event(EVENT_OBJECT_DRAGSTART, 99, 110);
     other.thread = 7788;
     assert!(registry.record(other));
@@ -222,9 +225,9 @@ fn a_concurrent_drag_source_is_visible_to_the_original_press() {
 #[test]
 fn disarm_does_not_let_late_callback_buffer_own_the_next_press() {
     let registry = Registry::default();
-    let old = registry.arm(10, 1288).unwrap();
+    let old = registry.arm(10, 1288, false).unwrap();
     registry.disarm(&old);
-    let new = registry.arm(10, 1288).unwrap();
+    let new = registry.arm(10, 1288, false).unwrap();
     registry.disarm(&old);
     assert!(registry.record(event(EVENT_OBJECT_DRAGSTART, 11, 110)));
     assert_eq!(old.inbox.lock().unwrap().len, 0);

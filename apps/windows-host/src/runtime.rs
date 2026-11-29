@@ -1083,6 +1083,11 @@ impl Runtime {
     }
 
     fn release_view_after(&mut self, native_error: Option<anyhow::Error>) -> CleanupResult {
+        if let Some(active) = &mut self.active
+            && let ViewResources::Window(view) = &mut active.view
+        {
+            view.drag_visual_press = None;
+        }
         self.cancel_held_moves(None, None, "input ownership is being released");
         if let Some(a) = &self.active {
             self.cancel_microphone_attachment(a.identity.connection_id, a.identity.id);
@@ -1438,6 +1443,10 @@ impl Runtime {
                     button,
                 } => {
                     active.begin_click(*sequence, *epoch, *mapping_id, *point, (*button).into())?;
+                    if let ViewResources::Window(view) = &mut active.view {
+                        view.drag_visual_press =
+                            (*button == anyremote_session::Button::Left).then_some(request.id);
+                    }
                     Ok(Some(*sequence))
                 }
                 InputCommand::PointerMove {
@@ -1456,6 +1465,13 @@ impl Runtime {
                     down,
                 } => {
                     button_changed = active.view.owns_button((*button).into()) != *down;
+                    if *button == anyremote_session::Button::Left
+                        && !down
+                        && let ViewResources::Window(view) = &mut active.view
+                        && view.input.keyboard_state().epoch == *epoch
+                    {
+                        view.drag_visual_press = None;
+                    }
                     if let Some((root, endpoint)) = release_at {
                         if !active
                             .view
@@ -1467,6 +1483,13 @@ impl Runtime {
                         }
                     } else {
                         active.button(*epoch, *mapping_id, *point, (*button).into(), *down)?;
+                    }
+                    if button_changed
+                        && *down
+                        && *button == anyremote_session::Button::Left
+                        && let ViewResources::Window(view) = &mut active.view
+                    {
+                        view.drag_visual_press = Some(request.id);
                     }
                     Ok(None)
                 }

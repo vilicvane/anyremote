@@ -33,7 +33,7 @@ pub use error::Error;
 pub use geometry::Rect;
 #[cfg(windows)]
 pub use input::{
-    CleanupError, ClientPoint, ControlError, ControlFailure, DesktopInputController,
+    CleanupError, ClientPoint, ControlError, ControlFailure, DesktopInputController, DragVisual,
     HeldPointerBounds, HeldPointerMove, InputController, ScreenPoint,
 };
 #[cfg(windows)]

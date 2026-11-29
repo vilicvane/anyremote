@@ -36,7 +36,7 @@ use windows::{
             GetWindowThreadProcessId,
         },
     },
-    core::{PCWSTR, PWSTR, w},
+    core::{PCWSTR, PWSTR},
 };
 
 pub(super) struct Receiver {
@@ -57,17 +57,7 @@ impl Receiver {
         queues(origin, capture)?;
         let (pid, tid) = window_identity(capture)?;
         let process = open_process(pid)?;
-        // SAFETY: Retain only query/synchronize rights for the observed thread.
-        let thread = OwnedHandle(
-            unsafe {
-                OpenThread(
-                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
-                    false,
-                    tid,
-                )
-            }
-            .map_err(|e| Error::native("retain system drag receiver thread", e))?,
-        );
+        let thread = open_thread(tid)?;
         // SAFETY: The live query handle identifies the thread's original process.
         if unsafe { GetProcessIdOfThread(thread.0) } != pid {
             return Err(Error::StaleTarget);
@@ -109,19 +99,31 @@ impl Receiver {
         self.hwnd
     }
 
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn visual_thread(&self, tid: u32) -> Result<OwnedHandle, Error> {
+        let thread = open_thread(tid)?;
+        self.check_visual_thread(&thread, tid)?;
+        Ok(thread)
+    }
+
+    pub(super) fn check_visual_thread(&self, thread: &OwnedHandle, tid: u32) -> Result<(), Error> {
+        // SAFETY: Querying through the retained thread handle also excludes TID reuse.
+        if unsafe { GetProcessIdOfThread(thread.0) } != self.pid {
+            return Err(Error::StaleTarget);
+        }
+        same_desktop(thread, tid, &self.desktop)
+    }
+
     pub(super) fn validate(&self) -> Result<(), Error> {
         alive(self.process.0)?;
         same_desktop(&self.thread, self.tid, &self.desktop)?;
         if window_identity(self.hwnd())? != (self.pid, self.tid) {
             return Err(Error::StaleTarget);
         }
-        let mut class = [0u16; 32];
-        // SAFETY: Read-only class query with a bounded writable buffer.
-        let length = unsafe { GetClassNameW(self.hwnd(), &mut class) };
-        let expected_name = w!("DragWindow");
-        // SAFETY: The macro supplies a static, NUL-terminated UTF-16 literal.
-        let expected = unsafe { expected_name.as_wide() };
-        if length <= 0 || class[..length as usize] != *expected {
+        if !receiver_class(self.hwnd()) {
             return Err(Error::InvalidTarget(
                 "unexpected system drag receiver window",
             ));
@@ -133,6 +135,30 @@ impl Receiver {
         alive(self.process.0)?;
         alive(self.thread.0)
     }
+}
+
+pub(super) fn receiver_class(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    // SAFETY: Read-only class query with a bounded writable buffer.
+    let length = unsafe { GetClassNameW(hwnd, &mut class) };
+    length > 0
+        && class[..length as usize]
+            .iter()
+            .copied()
+            .eq("DragWindow".encode_utf16())
+}
+
+fn open_thread(tid: u32) -> Result<OwnedHandle, Error> {
+    // SAFETY: Retain only query/synchronize rights for the observed thread.
+    unsafe {
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+            false,
+            tid,
+        )
+    }
+    .map(OwnedHandle)
+    .map_err(|e| Error::native("retain system drag thread", e))
 }
 
 fn window_identity(hwnd: HWND) -> Result<(u32, u32), Error> {

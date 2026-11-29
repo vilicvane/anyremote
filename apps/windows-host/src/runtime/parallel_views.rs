@@ -24,7 +24,7 @@ pub(super) struct Passive {
     target: TrackedWindow,
     previous: WindowSnapshot,
     family_foreground: bool,
-    stream: WindowStream,
+    pub(super) stream: WindowStream,
     epoch_floor: u64,
 }
 
@@ -52,6 +52,7 @@ impl Passive {
         let WindowView {
             target,
             input,
+            drag_visual_press: _,
             input_epoch_floor,
             previous,
             family_foreground,
@@ -71,12 +72,14 @@ impl Passive {
         }
     }
 
-    fn activate(self, input: InputController) -> ActiveAttachment {
+    fn activate(self, mut input: InputController) -> ActiveAttachment {
+        input.set_drag_visual_observation(true);
         ActiveAttachment {
             identity: self.identity,
             view: ViewResources::Window(Box::new(WindowView {
                 target: self.target,
                 input,
+                drag_visual_press: None,
                 input_epoch_floor: self.epoch_floor,
                 previous: self.previous,
                 family_foreground: self.family_foreground,
