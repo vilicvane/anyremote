@@ -2099,12 +2099,25 @@ fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as u16 }
 }
 fn inject_mouse(mouse: MOUSEINPUT) -> Result<(), Error> {
-    let input = INPUT {
+    submit_mouse(mouse, |input| {
+        // SAFETY: One initialized INPUT and its exact native structure size.
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
+    })
+}
+
+fn submit_mouse(mouse: MOUSEINPUT, send: impl FnOnce(INPUT) -> u32) -> Result<(), Error> {
+    // Windows also uses the submitting thread's DPI context when mapping
+    // absolute input onto the virtual desktop. Keep it through SendInput.
+    let _dpi = mouse
+        .dwFlags
+        .contains(MOUSEEVENTF_ABSOLUTE)
+        .then(DpiScope::new)
+        .transpose()?;
+    if send(INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: mouse },
-    };
-    // SAFETY: One initialized INPUT and its exact native structure size.
-    if unsafe { SendInput(&[input], size_of::<INPUT>() as i32) } == 1 {
+    }) == 1
+    {
         Ok(())
     } else {
         Err(Error::InputRejected)
@@ -2233,6 +2246,48 @@ fn normalize(value: i32, origin: i32, extent: i32) -> Result<i32, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_mouse_submission_uses_physical_pixels_and_restores_the_callers_context() {
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_UNAWARE,
+            GetThreadDpiAwarenessContext,
+        };
+        // SAFETY: Change only the test thread and restore it even on unwind.
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        assert!(!previous.0.is_null());
+        let _restore = DpiScope(previous);
+        let current_is = |context| {
+            // SAFETY: Compare the calling thread's context with a predefined context.
+            unsafe {
+                AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context).as_bool()
+            }
+        };
+        for flags in [
+            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP,
+        ] {
+            for count in [1, 0] {
+                let result = submit_mouse(
+                    MOUSEINPUT {
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                    |_| {
+                        assert!(current_is(if flags.contains(MOUSEEVENTF_ABSOLUTE) {
+                            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                        } else {
+                            DPI_AWARENESS_CONTEXT_UNAWARE
+                        }));
+                        count
+                    },
+                );
+                assert_eq!(result.is_ok(), count == 1);
+                assert!(current_is(DPI_AWARENESS_CONTEXT_UNAWARE));
+            }
+        }
+    }
 
     #[test]
     fn returned_frame_and_last_submitted_move_must_share_the_observed_interval() {
