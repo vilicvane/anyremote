@@ -394,6 +394,12 @@ Host 从 `ad6249d` 起，已确认的原生拖动离开源窗口时保留此次�
 
 同一版本上，从 A 正文 (160,125) 拖到 B 正文 (140,105)，该点换算到 A 为 (1115,205)，A 的控件实际收到 (519,205) 的松手。另一次拖到空隙，预期 (695,180)，实收 (519,180)。519 是 A 宽 520 像素的最后一列。回归须对照应用实际收到的坐标和松手后的原生捕获。[跨窗轨迹](../artifacts/mapped-window-layout-20261130/layout-baseline-over-b-01.json) · [空隙轨迹](../artifacts/mapped-window-layout-20261130/layout-baseline-gap-01.json)
 
+在验证分支 `codex/mapped-source-landing-viewer-3011` 上，两台测试机分别运行客户端 `5654246` 和 Host `8cd612a`。从持有鼠标捕获的 A 拖到另一进程的映射窗 B，在 B 客户区 (140,105) 松手。Windows 将这笔 UP 送给持有捕获的 A，A 实收 (1115,205)，与两窗的位置差完全一致，B 没有收到额外的点击。早一版客户端已在本机命中 B 的视频窗口，却在发送阶段要求落点属于 A，导致 Host 只收到一次提前清理。回归覆盖从实际按下、经过空隙到 B 的移动和松手进入发送队列的过程。[客户端物理轨迹](../artifacts/mapped-window-layout-20261130/layout-565-release-to-b-01.json) · [源窗口实收事件](../artifacts/mapped-layout-20261130/paired-release-b-01.json)
+
+同样从 A 起拖，在本机空隙松手时，A 应对应的坐标为 (695,180)，实际收到旧位置 (507,160) 的清理 UP。此后远端左键与两处捕获均已释放，下一次点击 B，B 正常收到 (160,125) 的按下和松手。该结果仅验证后续点击可用，空隙处的原生松手仍未实现。[空隙上的物理松手](../artifacts/mapped-window-layout-20261130/layout-565-release-gap-01.json) · [A 的清理位置](../artifacts/mapped-layout-20261130/paired-release-gap-01.json) · [B 随后的点击](../artifacts/mapped-layout-20261130/paired-release-next-click-01.json)
+
+同一对发行包还单独测试了 Windows Terminal。仅映射一扇含 A、B 两个标签的普通窗口，选中 B，从客户区 (368,25) 起拖，在 1113 像素宽的画面右侧 (1185,125) 松手。客户端实际左键已抬起，本地捕获为零。源端光标停在原窗口内，两个标签仍在原窗，远端左键仍按下，两条输入队列仍由系统拖放窗口捕获。这个版本没有解决 Terminal 在本地空白处松手。[客户端鼠标和捕获回执](../artifacts/mapped-drag-exit-20261129/de-layout-565-term-out-01/local-outcome.json) · [松手后的原生窗口和按键](../artifacts/mapped-layout-20261130/terminal-gap-01/after-outside.txt)
+
 ## 完整桌面里的窗外松手
 
 通过远端组菜单打开一台显示器后，应用外的桌面像素也属于这张映射。客户端在移动和松手时核对本地鼠标实际覆盖的视频表面，先交付最后一步移动，再交付同一落点的松手。鼠标被本地窗口遮住或离开显示器画面时，客户端请求清理当前输入。这项操作沿用完整桌面的授权范围。[原生鼠标采样](../apps/debug-client/src/viewer_pointer.rs) · [落点和画面版本](../apps/debug-client/src/drag.rs)
