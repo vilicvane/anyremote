@@ -322,6 +322,7 @@ impl Observation {
 }
 
 pub(crate) struct Shared {
+    pub(crate) submitted_hooks_changed: OwnedHandle,
     pub(crate) drag: crate::input::system_drag::witness::Registry,
     pub(crate) drag_visual: crate::input::system_drag::witness::Registry,
     drag_interest: crate::input::system_drag::interest::Registry,
@@ -419,6 +420,11 @@ impl WindowTracker {
         .chain(Some(0))
         .collect();
         let shared = Arc::new(Shared {
+            // SAFETY: An unnamed auto-reset event shared only with our observer.
+            submitted_hooks_changed: OwnedHandle(
+                unsafe { CreateEventW(None, false, false, None) }
+                    .map_err(|e| Error::native("create drag observation wake event", e))?,
+            ),
             drag: Default::default(),
             drag_visual: Default::default(),
             drag_interest: Default::default(),
@@ -676,6 +682,11 @@ impl TrackedWindow {
 
     pub(crate) fn drag_witness_registry(&self) -> &crate::input::system_drag::witness::Registry {
         &self.0.shared.drag
+    }
+
+    pub(crate) fn refresh_submitted_hooks(&self) {
+        // SAFETY: The tracked window retains the shared observer event.
+        let _ = unsafe { SetEvent(self.0.shared.submitted_hooks_changed.0) };
     }
 
     pub(crate) fn visual_witness_registry(&self) -> &crate::input::system_drag::witness::Registry {

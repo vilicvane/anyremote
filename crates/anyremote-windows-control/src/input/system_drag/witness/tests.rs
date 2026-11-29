@@ -245,3 +245,64 @@ fn disarm_does_not_let_late_callback_buffer_own_the_next_press() {
 }
 
 mod native;
+
+#[test]
+fn a_second_subscription_can_confirm_only_the_exact_boundary_start() {
+    let start = event(EVENT_OBJECT_DRAGSTART, 11, 100);
+    let mut model = Model {
+        confirmed_start: Some(start),
+        ..Default::default()
+    };
+    for wrong in [
+        Event { hwnd: 12, ..start },
+        Event { thread: 9, ..start },
+        Event { object: 3, ..start },
+        Event { child: 2, ..start },
+        Event { time: 99, ..start },
+        Event {
+            kind: EVENT_SYSTEM_CAPTURESTART,
+            ..start
+        },
+        Event {
+            kind: EVENT_OBJECT_DRAGENTER,
+            ..start
+        },
+    ] {
+        assert!(!model.fresh(wrong, 100));
+    }
+    model.event(start, 100, 20);
+    assert_eq!(model.observe(), Observation::Pending);
+    model.event(event(EVENT_SYSTEM_CAPTURESTART, 20, 101), 100, 20);
+    assert_eq!(model.observe(), Observation::SourceCaptured);
+    model.event(event(EVENT_OBJECT_DRAGENTER, 11, 102), 100, 20);
+    assert_eq!(model.observe(), Observation::InTarget);
+    model.event(start, 100, 20);
+    assert_eq!(model.observe(), Observation::Invalid);
+}
+
+#[test]
+fn late_confirmation_cannot_revive_a_retired_or_invalid_press() {
+    use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+    let registry = Registry::default();
+    let start = event(EVENT_OBJECT_DRAGSTART, 10, 100);
+    let old_hook = HWINEVENTHOOK(42 as _);
+    let new_hook = HWINEVENTHOOK(43 as _);
+    let old = registry.arm(10, 1288, false).unwrap();
+    assert!(!registry.confirm_start(old_hook, start));
+    old.submitted.set(100).unwrap();
+    old.start_hook
+        .store(42, std::sync::atomic::Ordering::Release);
+    assert!(registry.confirm_start(old_hook, start));
+    registry.disarm(&old);
+    let new = registry.arm(10, 1288, false).unwrap();
+    new.submitted.set(101).unwrap();
+    new.start_hook
+        .store(43, std::sync::atomic::Ordering::Release);
+    assert!(!registry.confirm_start(old_hook, start));
+    assert!(!registry.confirm_start(new_hook, start));
+    let mut model = Model::default();
+    model.event(start, 100, 20);
+    model.confirmed_start = Some(start);
+    model.event(start, 100, 20);
+    assert_eq!(model.observe(), Observation::Invalid);
+}
