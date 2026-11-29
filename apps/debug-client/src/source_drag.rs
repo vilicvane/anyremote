@@ -1,8 +1,10 @@
 //! Follow only the source geometry published for the initiating client-area press.
 use super::*;
-use anyremote_session::{Geometry, RequestId, ServerEvent, media::ViewMapping};
+use anyremote_session::{
+    Geometry, MappedPointerPoint, PointerGestureSample, RequestId, ServerEvent, media::ViewMapping,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::Gdi::{
@@ -50,6 +52,8 @@ pub(crate) struct SourceDrag {
     press: u64,
     pub epoch: u64,
     pub supports_ordered_release: bool,
+    /// Actual DOWN request, only when the Host offered source-only landings.
+    pub landing_press: Option<RequestId>,
     origin: crate::drag::PressOrigin,
     attachment: u64,
     window: u64,
@@ -75,20 +79,45 @@ pub(crate) struct SourceDrag {
 #[derive(Default)]
 struct Motion {
     inflight: Vec<RequestId>,
-    pending: Option<[i32; 2]>,
-    last: Option<[i32; 2]>,
+    pending: VecDeque<SourceMotion>,
+    last: Option<SourceMotion>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SourceMotion {
+    pub point: [i32; 2],
+    pub landing: Option<PointerGestureSample>,
 }
 impl Motion {
-    fn next(&mut self, terminal: bool) -> Option<[i32; 2]> {
+    fn queue(&mut self, sample: SourceMotion) {
+        // Coalesce within the same destination. A leave and re-entry must
+        // survive network backpressure even when the cursor returns to its
+        // original pixel. The physical UP always carries its own landing.
+        let target = |s: SourceMotion| s.landing.and_then(|v| v.over).map(|p| p.attachment);
+        if let Some(last) = self.pending.back_mut()
+            && target(*last) == target(sample)
+        {
+            *last = sample;
+        } else {
+            // Bound motion, as the native message queue does. Never queue
+            // button transitions here or infer their location from this list.
+            if self.pending.len() == 32 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(sample);
+        }
+    }
+
+    fn next(&mut self, terminal: bool) -> Option<SourceMotion> {
         if self.inflight.len() >= 4 && !terminal {
             return None;
         }
-        let p = self.pending.take()?;
-        if Some(p) == self.last {
-            return None;
+        while let Some(sample) = self.pending.pop_front() {
+            if self.last != Some(sample) {
+                self.last = Some(sample);
+                return Some(sample);
+            }
         }
-        self.last = Some(p);
-        Some(p)
+        None
     }
 }
 impl SourceDrag {
@@ -106,13 +135,23 @@ impl SourceDrag {
     pub fn moved_to(&mut self, point: [i32; 2]) {
         self.moved |= point != self.origin.image;
     }
-    pub fn queue(&mut self, point: [i32; 2]) {
+    pub fn landing(&self, over: Option<MappedPointerPoint>) -> Option<PointerGestureSample> {
+        Some(PointerGestureSample {
+            press: self.landing_press?,
+            over: over.filter(|p| p.attachment == self.attachment),
+        })
+    }
+
+    pub fn queue(&mut self, point: [i32; 2], over: Option<MappedPointerPoint>) {
         if self.release_deadline.is_none() {
             self.moved_to(point);
-            self.motion.pending = Some(point);
+            self.motion.queue(SourceMotion {
+                point,
+                landing: self.landing(over),
+            });
         }
     }
-    pub fn next(&mut self, terminal: bool) -> Option<(RequestId, [i32; 2])> {
+    pub fn next(&mut self, terminal: bool) -> Option<(RequestId, SourceMotion)> {
         if self.release_deadline.is_some() {
             return None;
         }
@@ -171,7 +210,7 @@ impl SourceDrag {
         {
             return false;
         }
-        self.motion.pending = None;
+        self.motion.pending.clear();
         self.release_deadline = Some(now + Duration::from_secs(2));
         true
     }
@@ -573,6 +612,7 @@ impl Viewer {
             press,
             epoch,
             supports_ordered_release: false,
+            landing_press: None,
             origin,
             attachment: header.attachment,
             window,
@@ -720,6 +760,7 @@ impl SourceDrag {
         SourceDrag {
             hit: RequestId::new(2).unwrap(),
             supports_ordered_release: false,
+            landing_press: None,
             press: 10,
             epoch: 4,
             origin: crate::drag::PressOrigin {
@@ -761,9 +802,9 @@ mod tests {
             for id in &ids[..4] {
                 drag.sent(*id);
             }
-            drag.queue([45, 66]);
+            drag.queue([45, 66], None);
             assert!(drag.next(false).is_none());
-            assert_eq!(drag.next(true).unwrap().1, [45, 66]);
+            assert_eq!(drag.next(true).unwrap().1.point, [45, 66]);
             drag.sent(ids[4]);
             assert_eq!(
                 drag.release_dependencies(),
@@ -774,23 +815,67 @@ mod tests {
     }
 
     #[test]
+    fn gap_and_return_survive_credit_stalls_even_at_the_same_pixel() {
+        let mut d = SourceDrag::test_press();
+        let down = RequestId::new(6).unwrap();
+        let source = MappedPointerPoint {
+            attachment: d.attachment,
+            mapping_id: 8,
+            point: [12, 19],
+        };
+        let other = MappedPointerPoint {
+            attachment: source.attachment + 1,
+            ..source
+        };
+        assert!(d.landing(Some(source)).is_none());
+        d.landing_press = Some(down);
+        for i in 7..11 {
+            d.sent(RequestId::new(i).unwrap());
+        }
+        for over in [Some(source), Some(other), None, Some(source)] {
+            d.queue([12, 19], over);
+            assert!(d.next(false).is_none());
+        }
+        for over in [Some(source), None, Some(source)] {
+            let (_, motion) = d.next(true).unwrap();
+            assert_eq!(
+                motion.landing,
+                Some(PointerGestureSample { press: down, over })
+            );
+        }
+        assert!(d.next(true).is_none());
+        // Physical UP can be outside without another dispatched move.
+        assert_eq!(
+            d.landing(None),
+            Some(PointerGestureSample {
+                press: down,
+                over: None
+            })
+        );
+    }
+
+    #[test]
     fn high_rate_motion_has_four_credits_and_one_immediate_final_position() {
         let mut state = Motion::default();
+        let motion = |x| SourceMotion {
+            point: [x, 0],
+            landing: None,
+        };
         for i in 1..=4 {
-            state.pending = Some([i, 0]);
-            assert_eq!(state.next(false), Some([i, 0]));
+            state.queue(motion(i));
+            assert_eq!(state.next(false), Some(motion(i)));
             state.inflight.push(RequestId::new(i as u64).unwrap());
         }
         for i in 5..4096 {
-            state.pending = Some([i, 0]);
+            state.queue(motion(i));
             assert!(state.next(false).is_none());
         }
         state.inflight.swap_remove(2);
-        assert_eq!(state.next(false), Some([4095, 0]));
+        assert_eq!(state.next(false), Some(motion(4095)));
         state.inflight.push(RequestId::new(5).unwrap());
-        state.pending = Some([4096, 0]);
-        assert_eq!(state.next(true), Some([4096, 0]));
-        state.pending = Some([4096, 0]);
+        state.queue(motion(4096));
+        assert_eq!(state.next(true), Some(motion(4096)));
+        state.queue(motion(4096));
         assert_eq!(state.next(true), None);
     }
     #[test]
@@ -1100,12 +1185,12 @@ mod tests {
         let mut d = SourceDrag::test_press();
         let now = Instant::now();
         assert!(!d.release(d.press, now));
-        d.queue([320, 24]);
+        d.queue([320, 24], None);
         assert!(!d.release(d.press + 1, now));
         assert!(d.release(d.press, now));
         let deadline = d.release_deadline().unwrap();
         assert!(deadline > now && deadline <= now + Duration::from_secs(2));
-        d.queue([400, 22]);
+        d.queue([400, 22], None);
         assert!(d.next(true).is_none());
         assert!(d.original_point(d.press, Some([300, 20])).is_none());
         let last = frame(9, [0, 0, 100, 100]); // returned to the DOWN dimensions
@@ -1180,7 +1265,7 @@ mod tests {
                 mapping: last.mapping.clone(),
                 size: last.size,
             };
-            d.queue([62, 46]);
+            d.queue([62, 46], None);
             if mark_before_up {
                 d.observe(&mark(Some(d.hit)));
             }
@@ -1194,7 +1279,7 @@ mod tests {
             assert!(matches!(d.frame(&last), Follow::Apply([96, 43, 260, 225])));
             d.observe(&mark(Some(d.hit)));
             assert!(matches!(d.frame(&last), Follow::Wait));
-            d.queue([63, 47]);
+            d.queue([63, 47], None);
             assert!(d.next(true).is_none());
         }
     }

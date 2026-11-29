@@ -283,6 +283,7 @@ fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates()
     let reply = ServerEvent::WindowHitTest {
         supports_root_drag: false,
         supports_ordered_release: false,
+        supports_source_landing: false,
         request_id: request(),
         attachment: 9,
         mapping_id: 4,

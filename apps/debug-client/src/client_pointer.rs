@@ -163,6 +163,7 @@ impl Client {
                     return self.physical_input(PhysicalInput::Motion {
                         point,
                         screen,
+                        landing: local.landing,
                         press: local.press,
                     });
                 }
@@ -227,12 +228,17 @@ impl Client {
             self.physical_input(PhysicalInput::Motion {
                 point: final_move,
                 screen,
+                landing: local.landing,
                 press: local.press,
             })?;
         } else if let Some(p) = final_move {
-            self.physical_input(PhysicalInput::Pointer(Pointer::Move(p), local.press))?;
+            self.physical_input(PhysicalInput::Pointer(
+                Pointer::Move(p),
+                local.press,
+                local.landing,
+            ))?;
         }
-        self.physical_input(PhysicalInput::Pointer(pointer, local.press))
+        self.physical_input(PhysicalInput::Pointer(pointer, local.press, local.landing))
     }
 
     pub(super) fn follow_source_drag(&mut self) {
@@ -268,15 +274,19 @@ impl Client {
         let Some(header) = self.view.video.header() else {
             return Ok(());
         };
-        if let Some((hit, point)) = drag.next(terminal) {
+        while let Some((hit, sample)) = drag.next(terminal) {
             let command = InputCommand::PointerMove {
                 epoch: drag.epoch,
                 mapping_id: header.mapping_id,
-                point,
+                point: sample.point,
             };
-            let id = self
-                .core
-                .send_bound_input(vec![0], command, Some(hit), Instant::now())?;
+            let id = self.core.send_bound_input(
+                vec![0],
+                command,
+                Some(hit),
+                sample.landing,
+                Instant::now(),
+            )?;
             drag.sent(id);
         }
         Ok(())
@@ -303,7 +313,7 @@ impl Client {
             }
             return Ok(());
         }
-        let (pointer, press, origin) = match input {
+        let (pointer, press, origin, landing) = match input {
             PhysicalInput::PrimaryDown { press, origin } => (
                 Pointer::Button {
                     button: Button::Left,
@@ -312,6 +322,7 @@ impl Client {
                 },
                 press,
                 Some(origin),
+                None,
             ),
             PhysicalInput::Key(raw) => {
                 self.end_pointer_route();
@@ -326,19 +337,20 @@ impl Client {
             PhysicalInput::Motion {
                 screen,
                 point,
+                landing,
                 press,
             } => {
                 if self.core.input.owns_button(Button::Left)
                     && let Some(drag) = self.pointer_route.source()
                     && let Some((_, original)) = drag.original_point(press, Some(screen))
                 {
-                    drag.queue(original);
+                    drag.queue(original, landing);
                     return self.flush_drag_motion(false);
                 }
                 let Some(point) = point else { return Ok(()) };
-                (Pointer::Move(point), press, None)
+                (Pointer::Move(point), press, None, landing)
             }
-            PhysicalInput::Pointer(pointer, press) => (pointer, press, None),
+            PhysicalInput::Pointer(pointer, press, landing) => (pointer, press, None, landing),
         };
         let Some(header) = self.view.video.header().cloned() else {
             return Ok(());
@@ -389,6 +401,7 @@ impl Client {
             if let Some(drag) = self.pointer_route.source() {
                 self.released_input = Some(crate::hit_test::ReleaseOrder::new(
                     pointer,
+                    drag.landing(landing),
                     drag.release_dependencies(),
                     drag.epoch,
                     &header,
@@ -500,6 +513,7 @@ impl Client {
             && let ServerEvent::WindowHitTest {
                 supports_root_drag: true,
                 supports_ordered_release,
+                supports_source_landing,
                 hit: anyremote_session::WindowHit::Client,
                 mapping_id,
                 ..
@@ -517,9 +531,15 @@ impl Client {
                 down: true,
             };
             if let Some(command) = self.core.input.pointer(*mapping_id, pointer) {
-                self.core
-                    .send_bound_input(vec![0], command, Some(request), Instant::now())?;
+                let down = self.core.send_bound_input(
+                    vec![0],
+                    command,
+                    Some(request),
+                    None,
+                    Instant::now(),
+                )?;
                 tracking.supports_ordered_release = *supports_ordered_release;
+                tracking.landing_press = supports_source_landing.then_some(down);
                 self.pointer_route = PointerRoute::Source {
                     press: tracking,
                     follow: true,
@@ -738,9 +758,13 @@ impl Client {
             // Older Hosts need its acknowledgment before they can accept UP.
             let command = self.core.input.pointer(r.frame.mapping_id, up);
             if let Some(command) = command {
-                let request = self
-                    .core
-                    .send_bound_input(vec![0], command, None, Instant::now())?;
+                let request = self.core.send_bound_input(
+                    vec![0],
+                    command,
+                    None,
+                    r.landing,
+                    Instant::now(),
+                )?;
                 self.released_input
                     .as_mut()
                     .expect("pending release")

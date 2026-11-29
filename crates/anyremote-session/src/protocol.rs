@@ -452,7 +452,9 @@ pub struct PointerGestureSample {
 pub struct InputRequest {
     pub id: RequestId,
     pub attachment: u64,
-    /// Sent only after Welcome advertises `mapped_pointer_gestures`.
+    /// A full mapped gesture, or a source-only MOVE/left UP following a
+    /// `supports_source_landing` offer. In the latter case only the original
+    /// attachment may be named. None inside the sample means no source target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gesture: Option<PointerGestureSample>,
     /// Opt in on left DOWN using an eligible WindowHitTest offer. Following tagged
@@ -960,6 +962,10 @@ pub enum ServerEvent {
         /// The Host still validates the native destination before delivery.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_ordered_release: bool,
+        /// Accept the physical landing on subsequent tagged motion and left UP
+        /// for this press. This offer grants no input on another attachment.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_source_landing: bool,
     },
     KeyframeRequested {
         request_id: RequestId,

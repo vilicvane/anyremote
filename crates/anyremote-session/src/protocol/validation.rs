@@ -245,10 +245,16 @@ impl WindowInfo {
 
 impl InputRequest {
     fn validate_pointer_gesture(&self, sample: super::PointerGestureSample) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.observe_root_drag.is_none() && !self.observe_root_resize,
-            "gesture samples cannot reuse an earlier hit-test offer"
-        );
+        if let Some(hit) = self.observe_root_drag {
+            anyhow::ensure!(
+                matches!(self.command, InputCommand::PointerMove { .. })
+                    && !self.observe_root_resize
+                    && hit < sample.press
+                    && sample.press < self.id
+                    && sample.over.is_none_or(|p| p.attachment == self.attachment),
+                "tagged motion requires the original press and a source-only landing"
+            );
+        }
         if let Some(over) = sample.over {
             anyhow::ensure!(
                 over.attachment != 0 && over.mapping_id != 0,
@@ -515,6 +521,7 @@ impl ServerEvent {
                 point,
                 supports_root_drag,
                 supports_ordered_release,
+                supports_source_landing,
                 hit,
                 ..
             } => {
@@ -526,6 +533,10 @@ impl ServerEvent {
                 anyhow::ensure!(
                     !*supports_ordered_release || *supports_root_drag,
                     "ordered release requires a source-observed press"
+                );
+                anyhow::ensure!(
+                    !*supports_source_landing || *supports_ordered_release,
+                    "source landing requires ordered release on this press"
                 );
             }
             Self::Launchers { launchers, .. } => {

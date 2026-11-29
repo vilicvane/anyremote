@@ -326,13 +326,14 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             hit: anyremote_session::WindowHit::Client,
             supports_root_drag: true,
             supports_ordered_release: false,
+            supports_source_landing: false,
         },
         now,
     )
     .unwrap();
     let down = core.input.pointer(1, button(true)).unwrap();
     let down_id = core
-        .send_bound_input(vec![0], down, Some(hit), now)
+        .send_bound_input(vec![0], down, Some(hit), None, now)
         .unwrap();
 
     let mut resized = header(2, 2);
@@ -375,7 +376,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
     let point = [108, 112];
     let motion = core.input.pointer(2, Pointer::Move(point)).unwrap();
     let motion_id = core
-        .send_bound_input(vec![0], motion, Some(hit), now)
+        .send_bound_input(vec![0], motion, Some(hit), None, now)
         .unwrap();
     let up = core.input.pointer(2, button(false)).unwrap();
     core.send_input(vec![0], up, now).unwrap();
@@ -587,7 +588,9 @@ fn reject_motion(
         point: [44, 22],
     };
     let hit = matches!(motion, Motion::ObservedDrag).then(|| id(11));
-    let request = core.send_bound_input(vec![81], command, hit, now).unwrap();
+    let request = core
+        .send_bound_input(vec![81], command, hit, None, now)
+        .unwrap();
     core.take_effects();
     core.server(
         ServerEvent::InputResult {

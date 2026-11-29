@@ -102,7 +102,7 @@ enum InputBinding {
     None,
     Root(RequestId),
     Begin(MappedPointerPoint),
-    Gesture(PointerGestureSample),
+    Gesture(PointerGestureSample, Option<RequestId>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -493,14 +493,32 @@ impl ClientCore {
         ids: Vec<u64>,
         command: InputCommand,
         hit: Option<RequestId>,
+        landing: Option<PointerGestureSample>,
         now: Instant,
     ) -> Result<RequestId> {
-        self.submit_input(
-            ids,
-            command,
-            hit.map_or(InputBinding::None, InputBinding::Root),
-            now,
-        )
+        let binding = if let Some(sample) = landing {
+            let attachment = self.attached()?;
+            let continuation = match (&command, hit) {
+                (InputCommand::PointerMove { .. }, Some(query)) => query < sample.press,
+                (
+                    InputCommand::Button {
+                        button: anyremote_session::Button::Left,
+                        down: false,
+                        ..
+                    },
+                    None,
+                ) => true,
+                _ => false,
+            };
+            ensure!(
+                continuation && sample.over.is_none_or(|p| p.attachment == attachment),
+                "invalid source gesture continuation"
+            );
+            InputBinding::Gesture(sample, hit)
+        } else {
+            hit.map_or(InputBinding::None, InputBinding::Root)
+        };
+        self.submit_input(ids, command, binding, now)
     }
 
     pub fn continue_pointer(
@@ -513,7 +531,7 @@ impl ClientCore {
             self.mapped_pointer_gestures,
             "mapped pointer gestures unavailable"
         );
-        self.submit_input(vec![0], command, InputBinding::Gesture(sample), now)
+        self.submit_input(vec![0], command, InputBinding::Gesture(sample, None), now)
     }
 
     fn submit_input(
@@ -575,7 +593,7 @@ impl ClientCore {
                     over: Some(over),
                 }),
             ),
-            InputBinding::Gesture(sample) => (None, Some(sample)),
+            InputBinding::Gesture(sample, hit) => (hit, Some(sample)),
         };
         self.effects.push(Effect::Input(InputRequest {
             gesture,

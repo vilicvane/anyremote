@@ -4,7 +4,9 @@
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use crate::input_state::{Pointer, same_mapping};
 use anyremote_input::{Button, RawKey};
-use anyremote_session::{ServerEvent, WindowHit, media::VideoHeader};
+use anyremote_session::{
+    MappedPointerPoint, PointerGestureSample, ServerEvent, WindowHit, media::VideoHeader,
+};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -16,12 +18,13 @@ pub(crate) enum Input {
         press: u64,
         origin: crate::drag::PressOrigin,
     },
-    Pointer(Pointer, u64),
+    Pointer(Pointer, u64, Option<MappedPointerPoint>),
     /// Screen coordinates remain valid past the previous image edge. The
     /// ordinary route only forwards a move when it has a new mapped point.
     Motion {
         screen: [i32; 2],
         point: Option<[i32; 2]>,
+        landing: Option<MappedPointerPoint>,
         press: u64,
     },
     Key(RawKey),
@@ -84,6 +87,7 @@ enum Refresh {
 /// only when the same surface still presents the same client-relative point.
 pub(crate) struct ReleaseOrder {
     phase: ReleasePhase,
+    pub landing: Option<PointerGestureSample>,
     pub epoch: u64,
     pub frame: VideoHeader,
     pub deadline: Instant,
@@ -102,6 +106,7 @@ enum ReleasePhase {
 impl ReleaseOrder {
     pub fn new(
         up: Pointer,
+        landing: Option<PointerGestureSample>,
         pending: Vec<anyremote_session::RequestId>,
         epoch: u64,
         frame: &VideoHeader,
@@ -109,6 +114,7 @@ impl ReleaseOrder {
     ) -> Self {
         Self {
             phase: ReleasePhase::Moving { pending, up },
+            landing,
             epoch,
             frame: frame.clone(),
             deadline: now + Duration::from_secs(2),
@@ -198,6 +204,7 @@ impl ReleaseOrder {
                 Pointer::Move(p)
                 | Pointer::Wheel { point: p, .. }
                 | Pointer::Button { point: p, .. },
+                _,
                 _,
             ) => p,
             Input::Motion { point: Some(p), .. } => p,
@@ -355,15 +362,15 @@ impl HitTest {
                         down: false,
                         ..
                     },
-                    _,
+                    ..,
                 ) => self.released = true,
                 Input::Pointer(
                     Pointer::Button {
                         button, down: true, ..
                     },
-                    _,
+                    ..,
                 ) if button != Button::Left => self.chord = true,
-                Input::Pointer(Pointer::Wheel { .. }, _) => self.chord = true,
+                Input::Pointer(Pointer::Wheel { .. }, ..) => self.chord = true,
                 Input::Key(key) if key.down && modifier(key.key.virtual_key) => self.chord = true,
                 _ => {}
             }
@@ -373,25 +380,31 @@ impl HitTest {
                 Some(Input::Motion {
                     screen: previous_screen,
                     point: previous_point,
+                    landing: previous_landing,
                     press: previous_press,
                 }),
                 Input::Motion {
                     screen,
                     point,
+                    landing,
                     press,
                 },
-            ) if *previous_press == press => {
+            ) if *previous_press == press
+                && previous_landing.map(|p| p.attachment) == landing.map(|p| p.attachment) =>
+            {
                 *previous_screen = screen;
+                *previous_landing = landing;
                 if point.is_some() {
                     *previous_point = point;
                 }
                 return true;
             }
             (
-                Some(Input::Pointer(Pointer::Move(previous), previous_press)),
-                Input::Pointer(Pointer::Move(point), press),
+                Some(Input::Pointer(Pointer::Move(previous), previous_press, previous_landing)),
+                Input::Pointer(Pointer::Move(point), press, landing),
             ) if *previous_press == press => {
                 *previous = point;
+                *previous_landing = landing;
                 return true;
             }
             _ => {}
@@ -415,7 +428,7 @@ impl HitTest {
                         down: false,
                         ..
                     },
-                    _
+                    ..
                 )
             ) {
                 return false;
@@ -492,6 +505,7 @@ mod tests {
         ServerEvent::WindowHitTest {
             supports_root_drag: false,
             supports_ordered_release: false,
+            supports_source_landing: false,
             request_id: RequestId::new(5).unwrap(),
             attachment: 10,
             mapping_id: 8,
@@ -508,11 +522,13 @@ mod tests {
                 point: [20, 15],
             },
             press,
+            None,
         )
     }
     fn motion(press: u64, x: i32, mapped_x: Option<i32>) -> Input {
         Input::Motion {
             screen: [x, -100],
+            landing: None,
             point: mapped_x.map(|mapped| [mapped, 15]),
             press,
         }
@@ -531,7 +547,8 @@ mod tests {
             [Input::Motion {
                 screen: [199, -100],
                 point: Some([99, 15]),
-                press: 41
+                press: 41,
+                ..
             }]
         ));
         assert!(test.push(motion(41, 90, Some(90))));
@@ -540,7 +557,8 @@ mod tests {
             [Input::Motion {
                 screen: [90, -100],
                 point: Some([90, 15]),
-                press: 41
+                press: 41,
+                ..
             }]
         ));
     }
@@ -573,7 +591,7 @@ mod tests {
                     press: 41,
                     ..
                 },
-                Input::Pointer(Pointer::Button { down: false, .. }, 41),
+                Input::Pointer(Pointer::Button { down: false, .. }, 41, ..),
                 Input::Motion {
                     screen: [-30, -100],
                     press: 0,
@@ -612,7 +630,7 @@ mod tests {
     fn delayed_caption_reply_after_up_cannot_take_a_new_press() {
         let mut query = query(Instant::now());
         for x in 0..200 {
-            assert!(query.push(Input::Pointer(Pointer::Move([x, 1]), 41)));
+            assert!(query.push(Input::Pointer(Pointer::Move([x, 1]), 41, None)));
         }
         assert_eq!(query.following.len(), 1);
         assert!(query.push(button(41, false)));
@@ -620,7 +638,7 @@ mod tests {
         assert!(!query.consume_local_press());
         assert!(matches!(
             query.following.pop_front(),
-            Some(Input::Pointer(Pointer::Button { down: true, .. }, 42))
+            Some(Input::Pointer(Pointer::Button { down: true, .. }, 42, ..))
         ));
         assert!(query.following.is_empty());
     }
@@ -634,7 +652,8 @@ mod tests {
                     delta: 120,
                     horizontal: false
                 },
-                41
+                41,
+                None
             )));
         }
         assert!(!query.push(button(41, false)));
@@ -657,6 +676,7 @@ mod tests {
                 down: true,
             },
             0,
+            None,
         );
         let mut first = query(Instant::now());
         assert!(first.push(right));
@@ -668,7 +688,7 @@ mod tests {
                     button: Button::Right,
                     ..
                 },
-                _
+                ..
             ))
         ));
         let ctrl = Input::Key(RawKey::from_win32_message(0x100, 0xa2, 0x001d0001).unwrap());
@@ -691,7 +711,7 @@ mod tests {
             down: false,
         };
         let moves = [RequestId::new(14).unwrap(), RequestId::new(15).unwrap()];
-        let mut order = ReleaseOrder::new(up, moves.to_vec(), 9, &first, Instant::now());
+        let mut order = ReleaseOrder::new(up, None, moves.to_vec(), 9, &first, Instant::now());
         let result = |request_id, down| ServerEvent::InputResult {
             attachment: first.attachment,
             request_id,
@@ -711,7 +731,7 @@ mod tests {
                 },
             }),
         };
-        let mut idle = ReleaseOrder::new(up, vec![], 9, &first, Instant::now());
+        let mut idle = ReleaseOrder::new(up, None, vec![], 9, &first, Instant::now());
         idle.sent(id);
         assert!(!idle.finished());
         assert!(idle.observe(&result(moves[0], false)));
