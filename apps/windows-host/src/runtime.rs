@@ -1322,6 +1322,13 @@ impl Runtime {
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
+        // Native cleanup can release the button before the rejection is reported.
+        let desktop_left_held = self.active.as_ref().is_some_and(|active| {
+            active.identity.connection_id == connection
+                && active.identity.id == request.attachment
+                && matches!(active.view, ViewResources::Desktop(_))
+                && active.view.owns_button(anyremote_input::Button::Left)
+        });
         self.measure_released_motion(connection, request);
         let result = (|| -> Result<Option<u64>> {
             request.validate()?;
@@ -1516,6 +1523,28 @@ impl Runtime {
         }
         if let Err(error) = &result {
             self.report_drag_failure(connection, request, error);
+            if desktop_left_held {
+                let step = match request.command {
+                    InputCommand::PointerMove { mapping_id, .. } => Some(("move", mapping_id)),
+                    InputCommand::Button {
+                        button: anyremote_session::Button::Left,
+                        down: false,
+                        mapping_id,
+                        ..
+                    } => Some(("up", mapping_id)),
+                    _ => None,
+                };
+                if let Some((step, mapping_id)) = step {
+                    crate::diagnostic!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "desktop_drag_rejected", "connection_id": connection,
+                            "attachment": request.attachment, "request_id": request.id,
+                            "step": step, "mapping_id": mapping_id, "error": error.to_string(),
+                        })
+                    );
+                }
+            }
         }
         // A failed motion must not leave an owned UP able to complete a
         // gesture at a point which the user's pointer already left.
