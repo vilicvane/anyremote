@@ -386,6 +386,18 @@ Host 从 `ad6249d` 起，已确认的原生拖动离开源窗口时保留此次�
 
 在 `a16e9ec` 客户端与 `7614350` Host 的发行包上，直接在宽 1113 像素的 Terminal 映射右侧 (1190,125) 松手，仍复现远端鼠标卡住。客户端物理左键和捕获均已释放，源端指针停在原窗口内，左键仍按下，系统拖放窗口仍持有捕获。当前 Host 仅支持回原窗口完成这笔拖动，尚未通告无目标落点能力。共享桌面中，另一扇窗可以在鼠标静止时收到 DragEnter。在原位置补发松手可能投到用户没有选择的位置。[物理松手](../artifacts/mapped-drag-exit-20261129/de-final-terminal-outside-drag/local-outcome.json) · [同时读取的源端状态](../artifacts/drag-outside-20261129/paired-outside-up.json)
 
+## 完整桌面里的窗外松手
+
+通过远端组菜单打开一台显示器后，应用外的桌面像素也属于这张映射。客户端在移动和松手时核对本地鼠标实际覆盖的视频表面，先交付最后一步移动，再交付同一落点的松手。鼠标被本地窗口遮住或离开显示器画面时，客户端请求清理当前输入。这项操作沿用完整桌面的授权范围。[原生鼠标采样](../apps/debug-client/src/viewer_pointer.rs) · [落点和画面版本](../apps/debug-client/src/drag.rs)
+
+在 UI2 与 ID4 的两个发行包上，客户端 `d980d17` 把 Terminal 的 B 标签从 (576,233) 拖到 (1500,331)，越过原窗口右边 171 像素，到达终点随即松手。Host `b40879b` 上，原窗口只剩 A，新窗口只含 B。远端指针停在实际落点，左键和鼠标捕获均已释放。随后在新窗口点正文、按数字 6，只有 B 收到。[本地物理操作](../artifacts/drag-release-desktop-20261129/paired-display-fix408-terminal-release01/result.json) · [松手后的原生窗口](../artifacts/terminal-refusal-baseline-20261129/read-final-term-up.jsonl) · [两个标签分别收键](../artifacts/terminal-refusal-baseline-20261129/read-final-term-key.jsonl)
+
+同一对发行包下，一款独立的 XAML 应用把拖动项放回自己的接收区，收到一次 Drop，结果为 Copy。再次把拖动项放到桌面空白处，应用报告 None，没有第二次 Drop。两笔松手后均在远端核对了鼠标位置、左键和捕获。[应用收到的两次结果](../artifacts/terminal-refusal-baseline-20261129/final-xaml-none.log) · [空白落点的原生状态](../artifacts/terminal-refusal-baseline-20261129/landing-final-xaml-none.json)
+
+早一轮 `0470315` 的真实拖动在越过同一右边界 3 像素处停住，客户端已在 (1500,331) 松手，远端仍按着左键。回归保留这笔失败，以区分应用拆窗和人工恢复后才出现的新窗。[人工恢复前的现场](../artifacts/terminal-refusal-baseline-20261129/candidate-released.jsonl)
+
+同一位置还可能先后显示两扇属于同一应用的窗口。双机回归让 XAML 的普通预览面板在悬停后自行收起。客户端在同一像素采到下方正文的颜色后保持指针不动，然后在 (668,386) 松手。旧 Host `6033b1a` 此时仍用已收起的面板判断落点，拒绝了第 244 个请求，远端左键仍按着。Host `b40879b` 对这次真实松手重新检查所选显示器当前的落点，应用收到一次 Drop，结果为 Copy，两处鼠标捕获均已释放。[旧版拒绝记录](../artifacts/terminal-refusal-baseline-20261129/rel-preview-rejected.log) · [新版客户端实际画面采样](../artifacts/drag-release-desktop-20261129/paired-display-fix408-panel-up01/panel.json) · [应用回执](../artifacts/terminal-refusal-baseline-20261129/preview-fixed.log) · [新版远端输入状态](../artifacts/terminal-refusal-baseline-20261129/landing-preview-fixed.json)
+
 ## 应用新窗口的自动映射
 
 打开一扇独立应用窗口后，客户端记住该实例已在目录中的窗口。应用随后创建的可见独立窗口各自向 Host 申请映射，收到实际首帧后才显示。关联使用当前连接的应用授权，或同一进程 ID 与创建时间。已打开的其他窗口留在启动器中，菜单和附属层继续随原窗口呈现。同时打开的窗口映射上限仍为四扇。用户主动关闭此实例最后一扇映射时，客户端停止跟随。
