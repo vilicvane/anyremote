@@ -28,10 +28,11 @@ pub(super) struct Views {
     // The original hidden HWND remains the network/decoder wake target even
     // if the user closes the first mapped window during a native resize loop.
     idle: Option<ViewSlot>,
-    close_requests: std::collections::BTreeSet<u64>,
+    pub(super) close_requests: std::collections::BTreeSet<u64>,
     focus_request: Option<u64>,
     native_selection: Option<u64>,
     follow: ForegroundFollow,
+    pub(super) related: crate::related_windows::RelatedWindows,
     pub routes: FrameRoutes,
     pub resume: crate::desktop_resume::DesktopResume,
     device: Arc<Device>,
@@ -52,6 +53,7 @@ impl Views {
             focus_request: None,
             native_selection: None,
             follow: ForegroundFollow::default(),
+            related: Default::default(),
             resume: Default::default(),
             routes: FrameRoutes::default(),
             device,
@@ -185,7 +187,11 @@ impl Client {
     fn follow_foreground(&mut self) {
         // A target may take foreground while handling a native drag. Local
         // focus must remain with the capture owner until its physical UP.
-        if matches!(self.pointer_route, PointerRoute::Mapped(_)) {
+        if !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+            || self.core.input.has_pressed_buttons()
+            || self.core.view_transition()
+        {
             return;
         }
         let local = self.focused_mapping();
@@ -194,7 +200,7 @@ impl Client {
             && !self.core.input.arming()
             && self.core.foreground();
         self.views.follow.update(local, settled);
-        if !std::mem::take(&mut self.views.follow.changed) {
+        if !self.views.follow.changed || local.is_none() {
             return;
         }
         let Some(root) = crate::window_catalog::foreground_root(&self.core.windows) else {
@@ -204,9 +210,24 @@ impl Client {
             Some(a.connection_id) == self.core.connection_id && a.target.window_id() == Some(root)
         });
         if let Some(view) = target.and_then(|a| self.views.parked.get(&a.id)) {
+            if !view
+                .video
+                .header()
+                .is_some_and(|h| self.core.accepts_view_frame(h))
+            {
+                return;
+            }
+            self.views.follow.changed = false;
             // User32 decides activation. Only actual WM_SETFOCUS on the new
             // surface can trigger the normal SelectView and input handshake.
             view.viewer.show_mapping();
+        } else if self
+            .core
+            .attachment
+            .as_ref()
+            .is_some_and(|a| a.target.window_id() == Some(root))
+        {
+            self.views.follow.changed = false;
         }
     }
 
@@ -313,7 +334,8 @@ impl Client {
                 picture.display(display, None, false);
             }
             let mut view = self.views.create(attachment, picture)?;
-            view.background_once = self.views.resume.is_reopening(attachment.target);
+            view.background_once = self.views.resume.is_reopening(attachment.target)
+                || self.views.related.is_opening(attachment.target.window_id());
             if Some(attachment.id) != next
                 && let Some(window) = self
                     .core
@@ -399,6 +421,7 @@ impl Client {
             if self.observer.is_some() && matches!(event, viewer::Event::Close) {
                 if let Some(id) = self.view.attachment {
                     self.views.close_requests.insert(id);
+                    self.views.related.closing(&self.core, id);
                 }
                 return Ok(());
             }
@@ -438,6 +461,7 @@ impl Client {
             viewer::Event::Focus(false) => view.modes.lost_focus(),
             viewer::Event::Close => {
                 self.views.close_requests.insert(id);
+                self.views.related.closing(&self.core, id);
             }
             _ => {}
         }

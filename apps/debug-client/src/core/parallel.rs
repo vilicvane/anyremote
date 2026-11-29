@@ -15,6 +15,15 @@ pub(super) struct ViewRequest {
 }
 
 impl ClientCore {
+    pub(crate) fn releasing_view(&self) -> bool {
+        matches!(self.lease, LeaseState::Releasing { .. })
+    }
+    pub(crate) fn closing_view(&self, attachment: u64) -> bool {
+        self.pending.values().any(|p| {
+            p.view
+                .is_some_and(|v| v.action == ViewAction::Close(attachment))
+        })
+    }
     pub(crate) fn view_transition(&self) -> bool {
         self.pending.values().any(|pending| pending.view.is_some())
     }
@@ -75,6 +84,32 @@ impl ClientCore {
             "remote connection changed"
         );
         ensure!(!self.duplicate(id), "duplicate view request ID");
+        if let ViewAction::OpenWindow(window) = action {
+            // A user can select the new directory row while its automatic
+            // Attach is in flight. Both callers await the same actual view.
+            if let Some(pending) = self
+                .pending
+                .values_mut()
+                .find(|p| p.view.is_some_and(|view| view.action == action))
+            {
+                ensure!(
+                    pending.ids.len() < 16,
+                    "too many requests for the same view"
+                );
+                pending.ids.push(id);
+                return Ok(());
+            }
+            if !self.view_transition()
+                && !self.switching.busy()
+                && self
+                    .retained
+                    .values()
+                    .any(|a| a.connection_id == connection && a.target.window_id() == Some(window))
+            {
+                self.effects.push(Effect::SelectionResult(id, Ok(())));
+                return Ok(());
+            }
+        }
         ensure!(
             !self.switching.busy() && !self.view_transition(),
             "another view operation is in progress"
@@ -90,7 +125,7 @@ impl ClientCore {
                     "APP window is no longer available"
                 );
                 ensure!(
-                    self.retained.len() < 4
+                    self.retained.len() < MAX_WINDOW_VIEWS
                         && self
                             .retained
                             .values()
@@ -134,7 +169,7 @@ impl ClientCore {
             "attached view belongs to a different connection"
         );
         ensure!(
-            self.retained.len() < 4 && !self.retained.contains_key(&attachment.id),
+            self.retained.len() < MAX_WINDOW_VIEWS && !self.retained.contains_key(&attachment.id),
             "duplicate attachment or view limit exceeded"
         );
         self.retained.insert(attachment.id, attachment.clone());
@@ -165,7 +200,7 @@ impl ClientCore {
 
     pub(super) fn finish_view(
         &mut self,
-        id: u64,
+        ids: &[u64],
         view: ViewRequest,
         event: &ServerEvent,
     ) -> Result<()> {
@@ -177,11 +212,13 @@ impl ClientCore {
                 .input_desktop
                 .is_none_or(|(r, _)| r != view.desktop_revision)
         {
-            self.error(
-                id,
-                "view_retired",
-                "Windows session authority changed during view operation",
-            );
+            for &id in ids {
+                self.error(
+                    id,
+                    "view_retired",
+                    "Windows session authority changed during view operation",
+                );
+            }
             return Ok(());
         }
         match (view.action, event) {
@@ -222,17 +259,23 @@ impl ClientCore {
                 }
             }
             (_, ServerEvent::Error { error, .. }) => {
-                self.reject_view(id, error);
-                self.log(json!({"event":"error","id":id,"code":"view_request","message":error.message,"remote_code":error.code}));
+                for &id in ids {
+                    self.reject_view(id, error);
+                    self.log(json!({"event":"error","id":id,"code":"view_request","message":error.message,"remote_code":error.code}));
+                }
                 return Ok(());
             }
             _ => {
-                self.error(id, "view_reply", "invalid view operation reply");
+                for &id in ids {
+                    self.error(id, "view_reply", "invalid view operation reply");
+                }
                 return self.disconnect(0);
             }
         }
-        self.log(json!({"event":"reply","id":id,"message":event.diagnostic()}));
-        self.effects.push(Effect::SelectionResult(id, Ok(())));
+        for &id in ids {
+            self.log(json!({"event":"reply","id":id,"message":event.diagnostic()}));
+            self.effects.push(Effect::SelectionResult(id, Ok(())));
+        }
         Ok(())
     }
 }
@@ -240,7 +283,194 @@ impl ClientCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::related_windows::RelatedWindows;
     use anyremote_session::media::ViewMapping;
+
+    fn following() -> (ClientCore, RelatedWindows) {
+        let mut core = super::super::tests::active();
+        core.windows[0].process_start_time = Some(134404018808283962);
+        let source = core.attachment.clone().unwrap();
+        core.retained.insert(source.id, source);
+        (core, RelatedWindows::default())
+    }
+
+    fn deliver(core: &mut ClientCore, follow: &mut RelatedWindows, event: ServerEvent) {
+        let now = Instant::now();
+        follow.observe(core, &event, now).unwrap();
+        core.server(event, now).unwrap();
+        follow.advance(core, now).unwrap();
+    }
+
+    #[test]
+    fn auto_attach_uses_process_lifetime_or_grant_and_coalesces_explicit_open() {
+        let (mut core, mut follow) = following();
+        let mut next = core.windows[0].clone();
+        next.window_id = 21;
+        next.app_id = 2;
+        next.process_start_time = Some(next.process_start_time.unwrap() + 1);
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: next.clone(),
+            },
+        );
+        assert!(!core.view_transition(), "recycled PID");
+        next.window_id = 22;
+        next.process_start_time = core.windows[0].process_start_time;
+        next.role = anyremote_session::WindowRole::Owned;
+        next.parent_window_id = Some(20);
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: next.clone(),
+            },
+        );
+        assert!(!core.view_transition(), "popup");
+        next.window_id = 23;
+        next.role = anyremote_session::WindowRole::Independent;
+        next.parent_window_id = None;
+        next.visible = false;
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: next.clone(),
+            },
+        );
+        assert!(!core.view_transition(), "hidden at birth");
+        next.visible = true;
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowChanged {
+                window: next.clone(),
+                root_translation: None,
+            },
+        );
+        assert!(follow.is_opening(Some(23)));
+        let wire = core.wire;
+        core.request_view(77, 1, ViewAction::OpenWindow(23), Instant::now())
+            .unwrap();
+        assert_eq!(core.wire, wire);
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::Attached {
+                request_id: RequestId::new(wire).unwrap(),
+                attachment: Attachment {
+                    id: 11,
+                    connection_id: 1,
+                    target: ViewTarget::Window {
+                        app_id: 2,
+                        window_id: 23,
+                    },
+                },
+                view: ViewInfo::Window(next.clone()),
+                selected: false,
+            },
+        );
+        assert!(
+            core.take_effects()
+                .iter()
+                .any(|e| matches!(e, Effect::SelectionResult(77, Ok(()))))
+        );
+        assert_eq!(core.attachment.as_ref().unwrap().id, 10);
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened { window: next },
+        );
+        assert_eq!(core.wire, wire);
+    }
+
+    #[test]
+    fn source_retirement_follows_only_fresh_roots_in_the_replacement_directory() {
+        let (mut core, mut follow) = following();
+        let old = core.windows[0].clone();
+        let sibling = WindowInfo {
+            window_id: 22,
+            ..old.clone()
+        };
+        core.update_window(&sibling);
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::AttachmentRetired {
+                attachment: 10,
+                reason: anyremote_session::RetirementReason::SourceClosed,
+                cleanup: CleanupResult::Complete,
+            },
+        );
+        let query = RequestId::new(core.wire).unwrap();
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowClosed { window_id: 20 },
+        );
+        let replacement = WindowInfo {
+            window_id: 23,
+            app_id: 3,
+            ..old.clone()
+        };
+        let unrelated = WindowInfo {
+            window_id: 24,
+            app_id: 4,
+            process_start_time: None,
+            ..old
+        };
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::Windows {
+                request_id: query,
+                windows: vec![sibling, unrelated, replacement],
+            },
+        );
+        assert!(follow.is_opening(Some(23)));
+        assert!(
+            core.take_effects().iter().any(
+                |e| matches!(e,Effect::Control(c) if c.command == Command::Attach{window_id:23})
+            )
+        );
+    }
+
+    #[test]
+    fn explicit_close_or_grant_loss_cancels_pending_hidden_roots() {
+        for revoke in [false, true] {
+            let (mut core, mut follow) = following();
+            let mut w = WindowInfo {
+                window_id: 21,
+                visible: false,
+                ..core.windows[0].clone()
+            };
+            deliver(
+                &mut core,
+                &mut follow,
+                ServerEvent::WindowOpened { window: w.clone() },
+            );
+            if revoke {
+                core.desktop_ready_revision = None;
+                follow.advance(&mut core, Instant::now()).unwrap();
+                core.desktop_ready_revision = Some(1);
+            } else {
+                follow.closing(&core, 10);
+                core.retained.clear();
+                core.attachment = None;
+            }
+            w.visible = true;
+            deliver(
+                &mut core,
+                &mut follow,
+                ServerEvent::WindowChanged {
+                    window: w,
+                    root_translation: None,
+                },
+            );
+            assert!(!core.view_transition());
+        }
+    }
 
     fn opened(core: &mut ClientCore, window_id: u64, attachment_id: u64, selected: bool) {
         let mut window = crate::test_support::window(false, 1);

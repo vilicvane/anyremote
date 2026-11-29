@@ -22,6 +22,7 @@ mod catalog;
 pub(crate) use catalog::AssetRead;
 mod parallel;
 pub(crate) use parallel::ViewAction;
+pub(crate) const MAX_WINDOW_VIEWS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Connection {
@@ -1323,7 +1324,7 @@ impl ClientCore {
         if let Some(p) = &pending
             && let Some(view) = p.view
         {
-            self.finish_view(p.ids[0], view, &event)?;
+            self.finish_view(&p.ids, view, &event)?;
             return Ok(());
         }
         if let Some(Pending {

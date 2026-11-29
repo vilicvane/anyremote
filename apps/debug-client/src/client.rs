@@ -1525,6 +1525,11 @@ impl Client {
                 connection_id,
                 action,
             } => {
+                if let crate::core::ViewAction::Close(attachment) = action
+                    && self.core.connection_id == Some(connection_id)
+                {
+                    self.views.related.closing(&self.core, attachment);
+                }
                 if let Err(error) =
                     self.core
                         .request_view(id, connection_id, action, Instant::now())
@@ -1599,6 +1604,7 @@ impl Client {
             }
             Incoming::Disconnected { id, reason } => {
                 self.views.resume = Default::default();
+                self.views.related = Default::default();
                 self.ime = crate::ime::Ime::default();
                 self.core.on_disconnected(&reason)?;
                 self.emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
@@ -1614,6 +1620,9 @@ impl Client {
                     event.validate()?;
                 }
                 if embedded {
+                    self.views
+                        .related
+                        .observe(&mut self.core, &event, Instant::now())?;
                     self.observe_interruption(&event);
                     self.observe_foreground(&event);
                     self.observe_window_pictures(&event);
@@ -2234,6 +2243,17 @@ impl ViewerPump {
                 .views
                 .resume
                 .advance(&mut client.core, viewport_pending)?;
+            if !viewport_pending
+                && client.views.close_requests.is_empty()
+                && matches!(client.pointer_route, PointerRoute::Direct)
+                && client.released_input.is_none()
+                && !client.core.input.has_pressed_buttons()
+            {
+                client
+                    .views
+                    .related
+                    .advance(&mut client.core, Instant::now())?;
+            }
         }
         client.core.timeout(Instant::now())?;
         client.apply_effects()?;

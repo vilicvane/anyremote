@@ -33,6 +33,8 @@ pub mod passkey;
 mod playback;
 #[cfg(windows)]
 mod presenter;
+#[cfg(any(windows, test))]
+mod related_windows;
 #[cfg(windows)]
 mod viewer;
 #[cfg(any(windows, test))]
