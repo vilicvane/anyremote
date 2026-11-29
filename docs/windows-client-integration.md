@@ -389,6 +389,30 @@ UI2 和 ID4 换用 `c6052b6` 正式包后，16 项 Terminal 手势全部通过�
 
 两端验收通过后，A9457 与工作站都已换用 `cf0cef0`。新 Host 沿用原配对、硬件编码策略和两个文本启动项。工作站后台客户端自动建立了新 Host 的第一个连接。远端新建的 Terminal 有 `PowerShell 1`、`PowerShell 2` 两个标签，Host 的 `ListWindows` 将它列为标题 `PowerShell 2` 的可见独立窗口。[Host 启动](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/start.json) · [原配对重连](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/user-reconnected.json) · [标签顺序](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/fresh-terminal.json) · [目录回读](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/catalog.json)
 
+### 单窗口拖动中的位置与修饰键
+
+同一个 Terminal 根窗口在远端工作区中央和右下角各做了双机换序。源窗在右下角时，外框距工作区右边和下边各 8 像素。单独平移本地映射后，两个方向的换序仍由原根完成。另一次从映射顶部拖出 64 像素，再回到标签栏松手，源端从 B/A 换为 A/B，远端光标落到原根客户区的 (450,25)，左键和两端捕获均已释放。直接在映射外松手仍有独立的失败记录。[四笔位置对照](../artifacts/app-source-position-20261129/paired-local-layout.json) · [窗外松手现场](windows-mapped-window-drag.md#拖出映射窗口后的真实落点)
+
+`d67ec31` 的 `WindowHitTest.preserves_drag_modifiers` 随每次命中回复协商，省略时取 false。支持它的两端在同一次源窗口按下期间按实际顺序传送普通 Ctrl、Shift 的按下和抬起。修饰键已经按住、或根窗口已最大化时，应用仍可以接收内容拖放；客户端保持映射窗口自身的几何位置。键盘输入和最终松手各自核对当前授权。[按键识别](../crates/anyremote-session/src/protocol.rs) · [积压移动期间的按键和松手回归](../apps/windows-host/src/runtime/source_drag/deferred/modifier_tests.rs)
+
+两端发行包在一款 XAML 应用上分别测了拖动中按 Ctrl、按住 Ctrl 后开始拖动，以及窗口最大化后的拖动。三次均在有效接收区换成 Shift 再松手。应用的 `Drop` 回调三次都读到 Shift，并且每次只完成一次 Copy。最大化窗口实测客户区为 1920×1009，松手后根窗保持原尺寸，远端左键和修饰键均已抬起，源线程与前台线程均已释放鼠标捕获。[第一次投放](../artifacts/app-source-position-20261129/xaml-inflight-01.log) · [先按修饰键](../artifacts/app-source-position-20261129/xaml-preheld-01.log) · [最大化后的投放与输入状态](../artifacts/app-source-position-20261129/xaml-max-up.json)
+
+同一个 Terminal 的 B 标签先被拖到 A 左侧，随后点击 A 并输入数字 6，再拖动 A 并依次按 Ctrl 和 Shift。源窗口恢复 A/B 顺序，只有 A 收到数字 6；原根位置不变，松手后左右 Ctrl 和 Shift 均已抬起。[源端标签与收键](../artifacts/app-source-position-20261129/tabs-modterm-chord.jsonl) · [松手后的原生输入状态](../artifacts/app-source-position-20261129/term-chord-up.json)
+
+### 已运行的窗口和新建工作区
+
+在 ID4 的普通登录中，Host 测试程序按组摆放两扇已经运行的外部窗口。互换 Windows Terminal 与 XAML 窗口的相对层序后，同一屏幕像素分别命中两扇不同的根窗口，前台没有变化，两窗也能恢复原位置。窗口之间的空隙实际命中 Windows Shell 的桌面窗口。另一次在两张 Shell 虚拟桌面之间移动窗口，公开的 `IVirtualDesktopManager` 成功移入、移回调用程序自己的窗口，对这两扇外部窗口都返回了 `E_ACCESSDENIED`。[实际摆放与还原](../artifacts/app-source-position-20261129/existing-layout-01.txt) · [Shell 操作结果](../artifacts/app-source-position-20261129/shell-virtual-existing.txt)
+
+为区分“哪个窗口在前”和“哪个应用真正收到投放”，另用三个独立测试进程。两个接收窗重叠，源窗口在按下前就已就位。交换接收窗顺序，先后在相同的 (1010,412) 松手。隔离桌面一组通过 `STARTUPINFO.lpDesktop` 从创建起绑定源、接收窗和驱动，直到手势完成后才切回原登录桌面。
+
+| 远端环境 | 原生拖放结果 | 窗口媒体 |
+| --- | --- | --- |
+| 普通登录桌面，WinRT/XAML | 两次均为 Copy，各由当时在前的接收窗收到一次，另一窗零次。 | 窗口采集首帧包含灰色拖动块的 23751 个原色像素及正文底色。[原生投放和 WGC](../artifacts/app-source-position-20261129/workspace-04.log) |
+| 新建 Win32 桌面，经典 OLE | 两个接收窗随层序各收到一次 Copy。在空白处实际松手前，源仍持有捕获；松手后返回 None、捕获解除，源控件随即收到了下一次点击。 | WGC 返回的窗口尺寸为零；按实测的 900×450 建帧池后，创建捕获会话返回 `0x8007139F`。[投放、空白与媒体记录](../artifacts/app-source-position-20261129/workspace-06.log) |
+| 同样的新建桌面，WinRT/XAML | 两次指向真实接收窗及一次指向空白时，应用都在物理左键仍按着时就完成为 None。两个接收窗均未收到 Drop。 | 相同的捕获会话错误。实验后已回到原桌面。[松手前后分开采样](../artifacts/app-source-position-20261129/workspace-07.log) |
+
+正式协调器在选中的活动登录下将受管进程启动到 `WinSta0\Default`。当前协议和已核对的 Windows 接口中，没有找到能让 Host 将第三方正在进行的一笔原生拖放限定为“只有这些已映射根可接收”的入口。在同一登录下，另一个窗口可在鼠标静止时出现在落点并成为目标。单独预排窗口或分配登录不能为客户端的空白处提供这个保证。当前单窗口 Host 保留回到源窗完成拖动的路径。[协调器启动实现](../crates/anyremote-windows-session/src/process.rs) · [OLE 窗口注册](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-registerdragdrop) · [WinRT 当前视图的拖放管理](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.datatransfer.dragdrop.core.coredragdropmanager)
+
 ## 独立 APP 窗口
 
 通过 `Attach { window_id }` 打开每个独立窗口，保存回复的 attachment ID。`Attached.selected` 表示它是否持有当前输入选择。继续打开其他 APP 将新增独立的捕获、编码和映射，单个窗口可以独立请求关键帧或关闭。服务端和客户端均按 attachment 路由媒体。客户端须为每个打开的窗口保存独立解码状态、呈现映射、恢复期限和有界队列。
