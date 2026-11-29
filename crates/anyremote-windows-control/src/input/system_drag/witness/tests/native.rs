@@ -135,6 +135,65 @@ fn next_tick() {
 }
 
 #[test]
+fn a_new_source_subscription_cannot_confirm_an_already_queued_start() {
+    use std::cell::RefCell;
+    use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+    thread_local! { static SEEN: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) }; }
+    unsafe extern "system" fn received(
+        _: HWINEVENTHOOK,
+        _: u32,
+        _: HWND,
+        _: i32,
+        child: i32,
+        _: u32,
+        _: u32,
+    ) {
+        SEEN.with_borrow_mut(|v| v.push(child));
+    }
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let root = Window::new(None);
+        let registry = Registry::default();
+        // SAFETY: This fixture and the event subscription run on this private desktop.
+        let tid = unsafe { GetCurrentThreadId() };
+        let armed = registry.arm(root.0.0 as usize, tid, false).unwrap();
+        let mut subscription = after_submit::Subscription::default();
+        subscription.refresh(&registry, Some(received));
+        // SAFETY: These are two distinct accessible children of the test source.
+        unsafe { NotifyWinEvent(EVENT_OBJECT_DRAGSTART, root.0, OBJID_CLIENT.0, 1) };
+        armed.submitted.set(100).unwrap();
+        subscription.refresh(&registry, Some(received));
+        assert_ne!(
+            armed.start_hook.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        // SAFETY: Generated after registration; the earlier event has not been pumped.
+        unsafe { NotifyWinEvent(EVENT_OBJECT_DRAGSTART, root.0, OBJID_CLIENT.0, 2) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while SEEN.with_borrow(|v| v.is_empty()) {
+            assert!(Instant::now() < deadline);
+            let mut msg = MSG::default();
+            // SAFETY: Only this fixture's private thread queue is pumped.
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(SEEN.with_borrow(|v| v.clone()), [2]);
+        registry.disarm(&armed);
+        let next = registry.arm(root.0.0 as usize, tid, false).unwrap();
+        next.submitted.set(100).unwrap();
+        subscription.refresh(&registry, Some(received));
+        assert_eq!(
+            next.start_hook.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn desktop_source_witness_tracks_the_original_drag_without_a_drop_target_provider() {
     std::thread::spawn(|| {
         let _desktop = Desktop::new();

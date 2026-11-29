@@ -14,8 +14,9 @@ use windows::Win32::{
 };
 
 const CAPACITY: usize = 32;
+pub(crate) mod after_submit;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Event {
     pub(crate) kind: u32,
     pub(crate) hwnd: usize,
@@ -27,12 +28,15 @@ pub(crate) struct Event {
 
 #[derive(Default)]
 struct Inbox {
+    confirmed_start: Option<Event>,
     events: [Option<Event>; CAPACITY],
     len: usize,
     overflow: bool,
 }
 
 struct Armed {
+    submitted: std::sync::OnceLock<u32>,
+    start_hook: std::sync::atomic::AtomicUsize,
     root: usize,
     thread: u32,
     receiver: std::sync::atomic::AtomicUsize,
@@ -59,6 +63,8 @@ impl Registry {
             return Err(Error::ControllerBusy);
         }
         let state = Arc::new(Armed {
+            submitted: Default::default(),
+            start_hook: Default::default(),
             root,
             thread,
             receiver: Default::default(),
@@ -163,6 +169,7 @@ pub(super) enum Observation {
 
 #[derive(Default)]
 struct Model {
+    confirmed_start: Option<Event>,
     started: Option<Event>,
     entered: Option<Event>,
     capture: Option<Event>,
@@ -171,6 +178,14 @@ struct Model {
 }
 
 impl Model {
+    fn fresh(&self, event: Event, boundary: u32) -> bool {
+        let elapsed = event.time.wrapping_sub(boundary);
+        if elapsed == 0 {
+            return event.kind == EVENT_OBJECT_DRAGSTART && self.confirmed_start == Some(event);
+        }
+        elapsed < (1 << 31)
+    }
+
     fn observe(&self) -> Observation {
         if self.invalid {
             Observation::Invalid
@@ -221,10 +236,7 @@ impl Model {
         {
             return;
         }
-        // Strictly newer rejects an already queued previous press, including
-        // the ambiguous same-tick boundary. Wrapping is defined for < 2^31 ms.
-        let elapsed = event.time.wrapping_sub(boundary);
-        if elapsed == 0 || elapsed >= (1 << 31) {
+        if !self.fresh(event, boundary) {
             self.invalid = true;
             return;
         }
@@ -343,8 +355,16 @@ impl Witness {
     pub(super) fn committed(&mut self) {
         if self.committed {
             self.model.invalid = true;
+            return;
         }
         self.committed = true;
+        // A newly registered hook cannot receive STARTs generated before the
+        // accepted DOWN. Later ticks already have an independent time boundary.
+        // SAFETY: Reads the WinEvent monotonic clock.
+        if unsafe { GetTickCount() } == self.boundary {
+            let _ = self.armed.submitted.set(self.boundary);
+            self.root.refresh_submitted_hooks();
+        }
     }
 
     pub(super) fn record_motion(&mut self, motion: super::transfer::Motion) {
@@ -425,8 +445,31 @@ impl Witness {
         if let Some(target) = &self.target {
             target.validate_hit()?;
         }
-        let inbox =
-            std::mem::take(&mut *self.armed.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        let inbox = {
+            let mut inbox = self.armed.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if self.armed.submitted.get().is_some()
+                && self.model.confirmed_start.is_none()
+                && inbox.events[..inbox.len].iter().flatten().any(|e| {
+                    e.kind == EVENT_OBJECT_DRAGSTART
+                        && e.thread == self.armed.thread
+                        && e.time == self.boundary
+                })
+            {
+                // Give the independent callback the existing native handoff budget.
+                // Missing the registration window leaves the timestamp ambiguous.
+                (inbox, _) = self
+                    .armed
+                    .arrived
+                    .wait_timeout_while(inbox, Duration::from_millis(60), |i| {
+                        i.confirmed_start.is_none() && !i.overflow
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            std::mem::take(&mut *inbox)
+        };
+        if let Some(start) = inbox.confirmed_start {
+            self.model.invalid |= self.model.confirmed_start.replace(start).is_some();
+        }
         self.model.invalid |= inbox.overflow;
         for event in inbox.events.into_iter().flatten() {
             if self.model.invalid {
@@ -459,9 +502,7 @@ impl Witness {
                 // Reject old/ambiguous events before installing any private
                 // child marker. Provider object IDs are not lifetime IDs (the
                 // observed native START and COMPLETE had different values).
-                if event.time.wrapping_sub(self.boundary) == 0
-                    || event.time.wrapping_sub(self.boundary) >= (1 << 31)
-                {
+                if !self.model.fresh(event, self.boundary) {
                     self.model.invalid = true;
                     break;
                 }
@@ -535,6 +576,9 @@ impl Drop for Witness {
             self.root.drag_witness_registry()
         };
         registry.disarm(&self.armed);
+        if self.armed.submitted.get().is_some() {
+            self.root.refresh_submitted_hooks();
+        }
     }
 }
 

@@ -58,6 +58,36 @@ unsafe extern "system" fn event(
     }
 }
 
+unsafe extern "system" fn submitted_start<const VISUAL: bool>(
+    hook: HWINEVENTHOOK,
+    kind: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    thread: u32,
+    time: u32,
+) {
+    let shared = CONTEXT.with(|context| context.borrow().clone());
+    if let Some(shared) = shared {
+        let event = crate::input::system_drag::witness::Event {
+            kind,
+            hwnd: hwnd.0 as usize,
+            object,
+            child,
+            thread,
+            time,
+        };
+        let registry = if VISUAL {
+            &shared.drag_visual
+        } else {
+            &shared.drag
+        };
+        if registry.confirm_start(hook, event) {
+            shared.observe(0, false);
+        }
+    }
+}
+
 pub(crate) fn event_scope(
     event: u32,
     hwnd: usize,
@@ -209,12 +239,15 @@ impl Observer {
                     }
                 };
                 if ready.send(Ok(())).is_ok() {
+                    use crate::input::system_drag::witness::after_submit::Subscription;
+                    let mut input = Subscription::default();
+                    let mut visual = Subscription::default();
                     'messages: loop {
                         // SAFETY: The retained stop event is live. The message wake
                         // keeps WinEvent delivery active without polling timers.
                         let wake = unsafe {
                             MsgWaitForMultipleObjectsEx(
-                                Some(&[thread_stop.0]),
+                                Some(&[thread_stop.0, shared.submitted_hooks_changed.0]),
                                 INFINITE,
                                 QS_ALLINPUT,
                                 MWMO_INPUTAVAILABLE,
@@ -223,7 +256,12 @@ impl Observer {
                         if wake == WAIT_OBJECT_0 {
                             break;
                         }
-                        if wake.0 != WAIT_OBJECT_0.0 + 1 {
+                        if wake.0 == WAIT_OBJECT_0.0 + 1 {
+                            input.refresh(&shared.drag, Some(submitted_start::<false>));
+                            visual.refresh(&shared.drag_visual, Some(submitted_start::<true>));
+                            continue;
+                        }
+                        if wake.0 != WAIT_OBJECT_0.0 + 2 {
                             shared.finish(true);
                             break;
                         }
