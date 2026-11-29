@@ -34,6 +34,8 @@ fn order(members: &[Member]) -> Result<Vec<usize>> {
         members,
         found: Vec::with_capacity(members.len()),
     };
+    // SAFETY: EnumWindows finishes every callback before returning. The scan
+    // and its member slice are live for the whole call.
     unsafe { EnumWindows(Some(visit), LPARAM((&raw mut scan) as isize)) }?;
     ensure!(
         scan.found.len() == members.len(),
@@ -90,6 +92,7 @@ pub(super) fn apply(
         );
         // Crossing a topmost band could promote a normal window or displace
         // another program's utility window. Only manage ordinary top-level roots.
+        // SAFETY: reads the value of the extended style from the tracked window.
         let ex = unsafe { GetWindowLongPtrW(s.hwnd, GWL_EXSTYLE) } as u32;
         ensure!(
             ex & WS_EX_TOPMOST.0 == 0,

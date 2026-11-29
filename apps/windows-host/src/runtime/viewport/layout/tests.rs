@@ -9,6 +9,7 @@ fn native_members_reorder_at_overlap_and_stale_binding_prevents_all_writes() {
         // SAFETY: own UI thread on its private, never-input desktop.
         unsafe { ImmDisableIME(GetCurrentThreadId()).unwrap() };
         let _pixels = crate::native::PhysicalPixels::new().unwrap();
+        // SAFETY: create thread-owned STATIC windows on this private desktop.
         let handles = [20, 35, 650].map(|x| unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,
@@ -58,6 +59,7 @@ fn native_members_reorder_at_overlap_and_stale_binding_prevents_all_writes() {
         }
         let stale = [plan(0, 50), plan(1, 65)];
         let preserved = observe(|| Ok(targets[0].snapshot()?.window));
+        // SAFETY: this thread still owns the live fixture window.
         unsafe {
             SetWindowPos(
                 handles[1],
@@ -75,6 +77,7 @@ fn native_members_reorder_at_overlap_and_stale_binding_prevents_all_writes() {
         assert!(!entered);
         assert_eq!(observe(|| Ok(targets[0].snapshot()?.window)), preserved);
         for hwnd in handles {
+            // SAFETY: all handles were created on this thread and remain live.
             unsafe { DestroyWindow(hwnd).unwrap() };
         }
     });
