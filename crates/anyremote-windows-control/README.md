@@ -235,10 +235,22 @@ move. Button UP uses the current position resulting from preceding ordered moves
 and ignores stale geometry, so it can release accepted ownership. Outside-client
 moves require an owned button and native capture belonging to an authorized member.
 For a same-window drag handed off to the Windows system drag receiver, ordinary
-MOVE and user-requested UP also check the original press, source drag lifecycle,
-same-window drop target and live capture. The cursor must still be at the last
-position submitted by this controller, and both positions must hit the same
-authorized root. Applications vary in their response to cancellation.
+MOVE and user-requested UP also check the original press and live capture.
+A provider can report drag start directly. A source without that event can
+also be recognized when this controller submitted a drag movement while the
+source thread held capture, then the source released capture and the system
+receiver took over.
+An intervening capture by another window disqualifies this second path.
+The cursor must remain at the last position submitted by this controller,
+and both positions must hit the same authorized root.
+
+For a mapped button UP, pass a callback to `release_button_with_endpoint`
+that resolves the presented frame and point to a window ID and physical
+screen pixel. A source drag without a drop-target entry needs this proof.
+It can end only at the pixel already reached through the live receiver,
+within the original window and over its own thread. Windows and the
+application decide whether to accept the drop. Ordinary button releases
+do not consult the callback.
 To capture native WinRT drag artwork, enable `set_drag_visual_observation(true)`
 before the press. On tracker changes and before publishing a frame, call
 `drag_visual()` for the currently selected controller. A live result identifies
@@ -252,8 +264,7 @@ standard UI Automation drag and drop-target events for its selected window's
 subtree. Some providers emit their native drag notifications only while a
 client is listening. One background MTA thread registers and removes the
 event group. Ordinary input can start immediately. The callback reads no
-element names, text or drag payloads. A system drag with missing source or
-destination evidence remains unconfirmed.
+element names, text or drag payloads.
 Keyboard injection preserves scan codes, E0, left/right modifiers and repeats;
 partial insertion records the accepted prefix and never replays the remainder.
 Text/IME and privileged input are separate future capabilities.

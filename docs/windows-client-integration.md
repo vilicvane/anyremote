@@ -322,6 +322,16 @@ UI2 和 ID4 换用 `c6052b6` 正式包后，16 项 Terminal 手势全部通过�
 
 `WindowHitTest` 的请求和回复都携带 attachment、mapping_id、window_id 与图像像素坐标。仅附着的独立根窗口可以回答。Host 在窗口线程之外执行有超时的原生命中查询，答复前重验授权和画面绑定。只有同一次真实左键按下仍有效时，客户端才可将 Caption 或已确认的边角交给本机系统移动／缩放。客户区标签、按钮等继续走远端输入。源 APP 从 HTCLIENT 进入系统移动后，已协商根窗口拖动的客户端可以按上文规则跟随。单独调用 `SetWindowPos` 不足以启动跟随。
 
+### WinRT 原生拖影与后台首点
+
+独立窗口映射可以合成 Windows 提供的透明拖影。Host 将按下手势、源窗口、系统鼠标捕获和当前唯一的拖影窗口绑定，媒体进程按 HWND 采集原生透明像素并裁到映射范围。应用自行画在窗口里的反馈照常进入窗口视频。可单独采集的其他系统拖影仍需要各自的来源证明。[拖影来源与适用范围](windows-mapped-window-drag.md)
+
+双色 XAML 示例没有报告标准的无障碍拖动开始事件。ID4 记录到，源窗口的子控件先捕获鼠标，在 Host 送出实际位移后结束捕获，随后 Windows 拖放服务接手。旧候选 `539f6b1` 能显示这笔拖动。从后台首点开始时，最后一步移动被接受，普通松键却因缺少落点证明被拒绝，源端左键仍然按着。实验操作者在原像素松开一次后，应用才收到投放。[首点的发送与回执](../artifacts/drag-visual-release-20261129/xaml-cold-wire-02.log) · [源端原位对照](../artifacts/drag-visual-host-20261129/paired-539f6b1/release-baseline.json)
+
+用 `cf0cef0` 的两端发行包重做后台首点，源应用收到一次 Drop 和成功完成通知，原窗前台、左键抬起，两条输入队列均已解除捕获。鼠标在两处停点之间移动了 (+170,+15) 像素，UI2 映射里的双色拖影也移动了 (+170,+15)。松手后的第一个采样在 15 毫秒时恢复底色，之后连续 861 毫秒没有回闪。重复拖动时，另一进程在鼠标旁画青色块。源桌面在 13 个位置共采到 32 个青色样本，客户端检查的 66 帧均未出现青色，原应用正常完成第二次投放。[首点画面](../artifacts/drag-visual-release-20261129/cf-xaml-cold.json) · [重复拖动](../artifacts/drag-visual-release-20261129/cf-xaml-mark.json) · [外窗像素检查](../artifacts/drag-visual-release-20261129/cf-xaml-mark-foreign.json)
+
+同一轮测试中，Terminal 标签拖过正文时，指针水平移动 185 像素，映射里的原生标签也移动 185 像素。在标签栏内把 B 拖到 A 左边后，源端顺序从 A/B 变为 B/A，原窗口保持打开。在空白栏松手拆出标签时，客户端在松手后 16 毫秒仍显示上一帧，64 毫秒时拖影消失，此后 811 毫秒没有回闪。三次 Terminal 和三次 XAML 操作在源端均测到左键抬起、鼠标捕获清零。[两机回执](../artifacts/drag-visual-host-20261129/paired-cf0cef0/receipt.json) · [拆出后的源窗口](../artifacts/drag-visual-host-20261129/paired-cf0cef0/native-tear-out.json)
+
 ## 独立 APP 窗口
 
 通过 `Attach { window_id }` 打开每个独立窗口，保存回复的 attachment ID。`Attached.selected` 表示它是否持有当前输入选择。继续打开其他 APP 将新增独立的捕获、编码和映射，单个窗口可以独立请求关键帧或关闭。服务端和客户端均按 attachment 路由媒体。客户端须为每个打开的窗口保存独立解码状态、呈现映射、恢复期限和有界队列。
