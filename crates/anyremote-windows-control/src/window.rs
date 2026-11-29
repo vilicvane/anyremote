@@ -4,7 +4,7 @@ use crate::{Error, geometry::Rect, watch::Observer};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -12,14 +12,15 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0,
+            CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0,
             WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
         System::{
             StationsAndDesktops::*,
             Threading::{
-                CreateEventW, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+                CreateEventW, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
+                WaitForSingleObject,
             },
         },
         UI::{
@@ -528,6 +529,7 @@ impl WindowTracker {
             pid,
             thread_id,
             process,
+            process_start_time: OnceLock::new(),
             id,
             cookie,
             property,
@@ -745,6 +747,34 @@ impl TrackedWindow {
         self.0.id
     }
 
+    /// Creation time of this window's retained process in Windows FILETIME units
+    /// (100 ns since 1601 UTC). Returns `None` if Windows provides no timestamp.
+    /// This immutable metadata can correlate independently tracked windows. It
+    /// confers no input authority and does not indicate that either window is live.
+    pub fn process_start_time(&self) -> Option<u64> {
+        *self.0.process_start_time.get_or_init(|| {
+            let (mut start, mut end, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: the lease retains this process handle with query rights.
+            unsafe {
+                GetProcessTimes(
+                    self.0.process.0,
+                    &mut start,
+                    &mut end,
+                    &mut kernel,
+                    &mut user,
+                )
+            }
+            .ok()?;
+            let value = (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime);
+            (value != 0).then_some(value)
+        })
+    }
+
     /// Native handle for interoperability. Revalidate the tracked target before use.
     pub fn hwnd(&self) -> HWND {
         HWND(self.0.hwnd as *mut _)
@@ -920,6 +950,7 @@ struct Lease {
     pid: u32,
     thread_id: u32,
     process: OwnedHandle,
+    process_start_time: OnceLock<Option<u64>>,
     id: WindowId,
     cookie: usize,
     property: Vec<u16>,
@@ -1250,6 +1281,7 @@ pub(crate) mod tests {
             pid: 1,
             thread_id: 1,
             process: ended,
+            process_start_time: OnceLock::new(),
             id: WindowId(1),
             cookie: 1,
             property: vec![0],

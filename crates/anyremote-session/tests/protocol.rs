@@ -187,6 +187,7 @@ fn window(foreground: bool) -> WindowInfo {
         parent_window_id: None,
         title: "source".into(),
         process_id: 20,
+        process_start_time: None,
         dpi: 144,
         monitor_dpi: 192,
         geometry: Geometry {

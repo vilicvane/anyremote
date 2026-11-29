@@ -14,6 +14,7 @@ pub(crate) fn opened(id: u64) -> ServerEvent {
             parent_window_id: None,
             title: format!("synthetic catalogue {id}"),
             process_id: 1,
+            process_start_time: None,
             dpi: 96,
             monitor_dpi: 96,
             geometry: Geometry {

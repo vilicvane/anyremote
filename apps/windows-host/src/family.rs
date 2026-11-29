@@ -128,6 +128,7 @@ impl Member {
                 .flatten(),
             title: native::title(&self.target)?,
             process_id: self.snapshot.pid,
+            process_start_time: self.target.process_start_time(),
             dpi: self.snapshot.dpi,
             monitor_dpi,
             geometry: crate::window_stream::geometry(

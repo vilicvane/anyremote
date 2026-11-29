@@ -313,6 +313,12 @@ fn native_frame_metadata_only_leaves_the_independent_root_directory() {
         z_order: 0,
     };
     assert_eq!(member.info().unwrap().frame, Some(all(true)));
+    let second = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let other = tracker.track(second.hwnd).unwrap();
+    assert_ne!(member.target.id(), other.id());
+    let started = member.info().unwrap().process_start_time.unwrap();
+    assert_ne!(started, 0);
+    assert_eq!(Some(started), other.process_start_time());
     member.role = anyremote_session::WindowRole::Owned;
     assert_eq!(member.info().unwrap().frame, None);
     member.role = anyremote_session::WindowRole::Menu;

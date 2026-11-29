@@ -97,6 +97,10 @@ pub struct WindowInfo {
     pub parent_window_id: Option<u64>,
     pub title: String,
     pub process_id: u32,
+    /// Creation FILETIME of the verified source process. Together with the PID
+    /// this identifies an instance within this session; it grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
     /// Effective DPI reported for this particular source window.
     pub dpi: u32,
     /// Scale of the display containing this HWND. Captured client rectangles

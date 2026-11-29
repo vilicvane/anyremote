@@ -149,6 +149,24 @@ fn old_v4_windows_read_as_unknown_and_write_without_a_new_field() {
 }
 
 #[test]
+fn source_process_lifetime_is_optional_and_preserves_adjacent_filetimes() {
+    let mut info = window();
+    assert_eq!(info.process_start_time, None);
+    for time in [134404018808283962, 134404018808283963] {
+        info.process_start_time = Some(time);
+        info.validate().unwrap();
+        let wire = serde_json::to_vec(&info).unwrap();
+        assert_eq!(serde_json::from_slice::<WindowInfo>(&wire).unwrap(), info);
+        assert_eq!(
+            serde_json::from_slice::<v4::WindowInfo>(&wire).unwrap(),
+            legacy_window()
+        );
+    }
+    info.process_start_time = Some(0);
+    assert!(info.validate().is_err());
+}
+
+#[test]
 fn frozen_v4_reader_ignores_every_combination_of_new_frame_flags() {
     for bits in 0..16 {
         let mut current = window();
