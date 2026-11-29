@@ -217,23 +217,22 @@ impl Client {
             }
             _ => unreachable!(),
         };
-        if matches!(
-            pointer,
-            Pointer::Button {
-                button: Button::Left,
-                down: false,
-                ..
-            }
-        ) && local.press != 0
-            && let Some(screen) = local.screen
+        if let Pointer::Button {
+            button: Button::Left,
+            down: false,
+            point,
+        } = pointer
+            && local.press != 0
         {
-            self.physical_input(PhysicalInput::Motion {
-                point: final_move,
-                screen,
+            return self.physical_input(PhysicalInput::PrimaryUp {
+                legacy_point: point,
+                legacy_move: final_move,
+                screen: local.screen,
                 landing: local.landing,
                 press: local.press,
-            })?;
-        } else if let Some(p) = final_move {
+            });
+        }
+        if let Some(p) = final_move {
             self.physical_input(PhysicalInput::Pointer(
                 Pointer::Move(p),
                 local.press,
@@ -337,6 +336,40 @@ impl Client {
                 Some(origin),
                 None,
             ),
+            PhysicalInput::PrimaryUp {
+                press,
+                screen,
+                legacy_point,
+                legacy_move,
+                landing,
+            } => {
+                let point = if let Some(drag) = self.pointer_route.source() {
+                    let Some(point) = screen.and_then(|screen| {
+                        drag.finish_motion(press, screen, landing, legacy_point)
+                    }) else {
+                        self.cancel_pointer_gesture();
+                        return self.core.release(Instant::now());
+                    };
+                    point
+                } else {
+                    if let Some(point) = legacy_move
+                        && let Some(header) = self.view.video.header().cloned()
+                    {
+                        self.forward_pointer(&header, Pointer::Move(point))?;
+                    }
+                    legacy_point
+                };
+                (
+                    Pointer::Button {
+                        button: Button::Left,
+                        down: false,
+                        point,
+                    },
+                    press,
+                    None,
+                    landing,
+                )
+            }
             PhysicalInput::Key(raw) => {
                 if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
                     && self.core.input.owns_button(Button::Left)
@@ -362,9 +395,8 @@ impl Client {
             } => {
                 if self.core.input.owns_button(Button::Left)
                     && let Some(drag) = self.pointer_route.source()
-                    && let Some((_, original)) = drag.original_point(press, Some(screen))
+                    && drag.move_at(press, screen, landing)
                 {
-                    drag.queue(original, landing);
                     return self.flush_drag_motion(false);
                 }
                 let Some(point) = point else { return Ok(()) };

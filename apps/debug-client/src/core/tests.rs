@@ -185,16 +185,16 @@ fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
     core.retained.insert(target.id, target.clone());
     core.mapped_window_layout = true;
     let now = Instant::now();
-    let button = |down| InputCommand::Button {
-        epoch: drag.epoch,
+    let epoch = drag.epoch;
+    let button = |down, point| InputCommand::Button {
+        epoch,
         mapping_id: 7,
-        point: [519, 205],
+        point,
         button: anyremote_session::Button::Left,
         down,
     };
-    let up = button(false);
     let down = core
-        .send_bound_input(vec![0], button(true), Some(hit), None, now)
+        .send_bound_input(vec![0], button(true, [18, 24]), Some(hit), None, now)
         .unwrap();
     drag.bind_landing(down, vec![source.id, target.id]);
 
@@ -203,9 +203,15 @@ fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
         mapping_id: 38,
         point: [140, 105],
     };
-    for (point, over) in [([695, 180], None), ([1115, 205], Some(b))] {
-        drag.queue(point, over);
+    assert!(drag.move_at(10, [466, 306], None));
+    // The OS delivered UP at B without a separate MOVE at the release pixel.
+    let release_point = drag
+        .finish_motion(10, [1097, 390], Some(b), [519, 205])
+        .unwrap();
+    assert_eq!(release_point, [1116, 236]);
+    for expected in [[695, 180], release_point] {
         let (query, sample) = drag.next(true).unwrap();
+        assert_eq!(sample.point, expected);
         let command = InputCommand::PointerMove {
             epoch: drag.epoch,
             mapping_id: 7,
@@ -214,6 +220,7 @@ fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
         core.send_bound_input(vec![0], command, Some(query), sample.landing, now)
             .unwrap();
     }
+    let up = button(false, release_point);
     let landing = drag.landing(Some(b));
     core.send_bound_input(vec![0], up.clone(), None, landing, now)
         .unwrap();

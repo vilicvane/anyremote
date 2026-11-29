@@ -80,6 +80,7 @@ pub(crate) struct SourceDrag {
 
 #[derive(Default)]
 struct Motion {
+    last_screen: Option<[i32; 2]>,
     inflight: Vec<RequestId>,
     pending: VecDeque<SourceMotion>,
     last: Option<SourceMotion>,
@@ -162,7 +163,21 @@ impl SourceDrag {
         })
     }
 
-    pub fn queue(&mut self, point: [i32; 2], over: Option<MappedPointerPoint>) {
+    pub fn move_at(
+        &mut self,
+        press: u64,
+        screen: [i32; 2],
+        over: Option<MappedPointerPoint>,
+    ) -> bool {
+        let Some((_, point)) = self.original_point(press, Some(screen)) else {
+            return false;
+        };
+        self.motion.last_screen = Some(screen);
+        self.queue(point, over);
+        true
+    }
+
+    fn queue(&mut self, point: [i32; 2], over: Option<MappedPointerPoint>) {
         if self.release_deadline.is_none() {
             self.moved_to(point);
             self.motion.queue(SourceMotion {
@@ -177,6 +192,36 @@ impl SourceDrag {
             return None;
         }
         Some((self.hit, self.motion.next(terminal)?))
+    }
+
+    /// Submit the final position from the physical UP, including when Windows
+    /// didn't dispatch a separate MOVE there. The legacy edge is only for
+    /// routes whose button command still addresses the source image.
+    pub fn finish_motion(
+        &mut self,
+        press: u64,
+        screen: [i32; 2],
+        over: Option<MappedPointerPoint>,
+        legacy_point: [i32; 2],
+    ) -> Option<[i32; 2]> {
+        let (_, point) = self.original_point(press, Some(screen))?;
+        // A different window can appear under a stationary pointer. UP names
+        // what was visible then, but it must not invent a move to that window.
+        if screen != self.motion.last_screen.unwrap_or(self.origin.screen) {
+            self.queue(point, over);
+        }
+        let in_source = over.is_some_and(|p| p.attachment == self.attachment);
+        Some(
+            if !self.layout_members.is_empty()
+                && !in_source
+                && !self.moving_window()
+                && !self.projects_caption()
+            {
+                point
+            } else {
+                legacy_point
+            },
+        )
     }
     pub fn sent(&mut self, id: RequestId) {
         self.motion.inflight.push(id);
@@ -920,6 +965,62 @@ mod tests {
         };
         assert_eq!(drag.landing(Some(hidden)), drag.landing(None));
         assert_eq!(drag.landing(Some(b)).unwrap().over, Some(b));
+    }
+
+    #[test]
+    fn outside_up_supplies_its_own_last_motion_and_signed_release_point() {
+        let mut drag = SourceDrag::test_press();
+        let edge = [0, 0];
+        let screen = [-610, 12];
+        let physical = drag.origin.point(screen).unwrap();
+        assert!(physical.into_iter().all(|axis| axis < 0));
+        assert_eq!(drag.finish_motion(drag.press + 1, screen, None, edge), None);
+        assert!(drag.next(true).is_none());
+        let down = RequestId::new(8).unwrap();
+        drag.bind_landing(down, vec![drag.attachment]);
+        assert_eq!(
+            drag.finish_motion(drag.press, screen, None, edge),
+            Some(physical)
+        );
+        let (_, last) = drag.next(true).unwrap();
+        assert_eq!(last.point, physical);
+        assert_eq!(
+            last.landing,
+            Some(PointerGestureSample {
+                press: down,
+                over: None
+            })
+        );
+        assert!(drag.next(true).is_none());
+        let mut legacy = SourceDrag::test_press();
+        assert_eq!(
+            legacy.finish_motion(legacy.press, screen, None, edge),
+            Some(edge)
+        );
+        assert_eq!(legacy.next(true).unwrap().1.point, physical);
+    }
+
+    #[test]
+    fn stationary_up_reports_the_new_landing_without_a_synthetic_move() {
+        let mut drag = SourceDrag::test_press();
+        let other = MappedPointerPoint {
+            attachment: 22,
+            mapping_id: 8,
+            point: [31, 16],
+        };
+        drag.bind_landing(
+            RequestId::new(8).unwrap(),
+            vec![drag.attachment, other.attachment],
+        );
+        let screen = [-490, 132];
+        assert!(drag.move_at(drag.press, screen, None));
+        let (_, sample) = drag.next(true).unwrap();
+        assert_eq!(
+            drag.finish_motion(drag.press, screen, Some(other), [99, 25]),
+            Some(sample.point)
+        );
+        assert!(drag.next(true).is_none());
+        assert_eq!(drag.landing(Some(other)).unwrap().over, Some(other));
     }
 
     #[test]

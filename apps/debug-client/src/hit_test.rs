@@ -19,6 +19,15 @@ pub(crate) enum Input {
         origin: crate::drag::PressOrigin,
         modified: bool,
     },
+    /// The UP and its physical endpoint are one native event, including while
+    /// hit arbitration or keyboard synchronization delays dispatch.
+    PrimaryUp {
+        press: u64,
+        screen: Option<[i32; 2]>,
+        legacy_point: [i32; 2],
+        legacy_move: Option<[i32; 2]>,
+        landing: Option<MappedPointerPoint>,
+    },
     Pointer(Pointer, u64, Option<MappedPointerPoint>),
     /// Screen coordinates remain valid past the previous image edge. The
     /// ordinary route only forwards a move when it has a new mapped point.
@@ -243,6 +252,7 @@ impl ReleaseOrder {
         }
         let point = match input {
             Input::PrimaryDown { origin, .. } => origin.image,
+            Input::PrimaryUp { legacy_point, .. } => legacy_point,
             Input::Pointer(
                 Pointer::Move(p)
                 | Pointer::Wheel { point: p, .. }
@@ -405,7 +415,8 @@ impl HitTest {
     pub fn push(&mut self, input: Input) -> bool {
         if !self.released {
             match input {
-                Input::Pointer(
+                Input::PrimaryUp { .. }
+                | Input::Pointer(
                     Pointer::Button {
                         button: Button::Left,
                         down: false,
@@ -465,14 +476,15 @@ impl HitTest {
         while let Some(input) = self.following.pop_front() {
             if matches!(
                 input,
-                Input::Pointer(
-                    Pointer::Button {
-                        button: Button::Left,
-                        down: false,
+                Input::PrimaryUp { .. }
+                    | Input::Pointer(
+                        Pointer::Button {
+                            button: Button::Left,
+                            down: false,
+                            ..
+                        },
                         ..
-                    },
-                    ..
-                )
+                    )
             ) {
                 return false;
             }
@@ -489,6 +501,37 @@ mod tests {
 
     fn query(now: Instant) -> HitTest {
         HitTest::new(5, 20, [20, 15], 41, &header(8, 1), now)
+    }
+
+    #[test]
+    fn release_and_its_final_position_take_one_pending_event() {
+        let mut hit = query(Instant::now());
+        for _ in 0..31 {
+            assert!(hit.push(Input::Pointer(
+                Pointer::Wheel {
+                    point: [20, 15],
+                    delta: 120,
+                    horizontal: false,
+                },
+                41,
+                None
+            )));
+        }
+        assert!(hit.push(Input::PrimaryUp {
+            press: 41,
+            screen: Some([-190, 142]),
+            legacy_point: [0, 25],
+            legacy_move: Some([0, 25]),
+            landing: None,
+        }));
+        assert!(hit.released);
+        assert!(matches!(
+            hit.following.back(),
+            Some(Input::PrimaryUp {
+                screen: Some([-190, 142]),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -746,8 +789,15 @@ mod tests {
                 Input::Pointer(Pointer::Move([199, 1]), 41, None)
             ]
         ));
-        assert!(query.push(button(41, false)));
+        assert!(query.push(Input::PrimaryUp {
+            press: 41,
+            screen: Some([-12, 215]),
+            legacy_point: [0, 92],
+            legacy_move: Some([0, 92]),
+            landing: None,
+        }));
         assert!(query.push(button(42, true)));
+        assert!(query.released);
         assert!(!query.consume_local_press());
         assert!(matches!(
             query.following.pop_front(),
