@@ -221,12 +221,7 @@ impl Client {
             // User32 decides activation. Only actual WM_SETFOCUS on the new
             // surface can trigger the normal SelectView and input handshake.
             view.viewer.show_mapping();
-        } else if self
-            .core
-            .attachment
-            .as_ref()
-            .is_some_and(|a| a.target.window_id() == Some(root))
-        {
+        } else if !self.views.related.expects(root) {
             self.views.follow.changed = false;
         }
     }
@@ -334,6 +329,14 @@ impl Client {
                 picture.display(display, None, false);
             }
             let mut view = self.views.create(attachment, picture)?;
+            if let Some(window) = self
+                .core
+                .windows
+                .iter()
+                .find(|w| attachment.target.window_id() == Some(w.window_id))
+            {
+                self.views.related.attached(&self.core, window);
+            }
             view.background_once = self.views.resume.is_reopening(attachment.target)
                 || self.views.related.is_opening(attachment.target.window_id());
             if Some(attachment.id) != next

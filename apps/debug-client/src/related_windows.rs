@@ -1,9 +1,9 @@
-//! Follow independent roots which enter the authorized directory while a
-//! related view is open. All capture still goes through an ordinary Attach.
+//! Follow new independent roots of mapped application instances. The directory
+//! describes relationships; an ordinary authorized Attach grants each view.
 use crate::core::{ClientCore, MAX_WINDOW_VIEWS, ViewAction};
-use anyremote_session::{Command, RetirementReason, ServerEvent, WindowInfo, WindowRole};
+use anyremote_session::{ServerEvent, WindowInfo, WindowRole};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, VecDeque},
     time::Instant,
 };
 
@@ -22,25 +22,42 @@ impl Instance {
     }
 
     fn includes(self, w: &WindowInfo) -> bool {
-        self.app == w.app_id || self.process.is_some_and(|p| Some(p) == Self::of(w).process)
+        self.app == w.app_id || self.process.is_some_and(|p| Self::of(w).process == Some(p))
     }
+
+    fn mapped(self, core: &ClientCore, except: Option<u64>) -> bool {
+        core.retained.values().any(|a| {
+            Some(a.id) != except
+                && !core.closing_view(a.id)
+                && core
+                    .windows
+                    .iter()
+                    .any(|w| a.target.window_id() == Some(w.window_id) && self.includes(w))
+        })
+    }
+}
+
+struct Watch {
+    instance: Instance,
+    // A hidden root can leave the directory and return with the same ID.
+    seen: BTreeSet<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct RelatedWindows {
     scope: Option<(u64, u64, u64)>,
-    // A source is sometimes retired before the same catalog update announces
-    // its replacement. The reply to ListWindows delimits that handoff.
-    retiring: BTreeMap<u64, Instance>,
-    pending: BTreeMap<u64, Instance>,
-    // A hidden root can leave the directory and return with the same ID.
-    withdrawn: BTreeSet<u64>,
+    watches: Vec<Watch>,
+    pending: VecDeque<u64>,
     opening: Option<u64>,
 }
 
 impl RelatedWindows {
     pub fn is_opening(&self, id: Option<u64>) -> bool {
         self.opening.is_some() && self.opening == id
+    }
+
+    pub fn expects(&self, id: u64) -> bool {
+        self.opening == Some(id) || self.pending.contains(&id)
     }
 
     fn sync(&mut self, core: &ClientCore) -> bool {
@@ -61,98 +78,83 @@ impl RelatedWindows {
         scope.is_some()
     }
 
-    fn related(&self, core: &ClientCore, w: &WindowInfo) -> bool {
-        core.retained.values().any(|a| {
-            !core.closing_view(a.id)
-                && core.windows.iter().any(|source| {
-                    a.target.window_id() == Some(source.window_id)
-                        && Instance::of(source).includes(w)
-                })
-        }) || self.retiring.values().any(|source| source.includes(w))
+    /// Called only after the Host has attached this root. Subsequent native
+    /// retirements do not end the watch: the application can briefly own no
+    /// mapped HWND while recreating one. A deliberate last close ends it.
+    pub fn attached(&mut self, core: &ClientCore, w: &WindowInfo) {
+        if !self.sync(core) || w.role != WindowRole::Independent {
+            return;
+        }
+        if core.retained.len() == 1 && !self.is_opening(Some(w.window_id)) {
+            self.watches.clear();
+            self.pending.clear();
+        }
+        if self.watches.iter().any(|watch| watch.instance.includes(w)) {
+            return;
+        }
+        if self.watches.len() == MAX_WINDOW_VIEWS {
+            // Prefer live mappings when the user opens another instance.
+            let Some(index) = self
+                .watches
+                .iter()
+                .position(|watch| !watch.instance.mapped(core, None))
+            else {
+                return;
+            };
+            self.watches.remove(index);
+        }
+        let instance = Instance::of(w);
+        let seen = core
+            .windows
+            .iter()
+            .filter(|w| instance.includes(w))
+            .map(|w| w.window_id)
+            .collect();
+        self.watches.push(Watch { instance, seen });
     }
 
-    fn observe_new(&mut self, core: &ClientCore, w: &WindowInfo) {
-        if w.role == WindowRole::Independent
-            && !self.withdrawn.contains(&w.window_id)
-            && !core.windows.iter().any(|old| old.window_id == w.window_id)
-            && self.pending.len() < MAX_WINDOW_VIEWS
-            && self.related(core, w)
-        {
-            self.pending.insert(w.window_id, Instance::of(w));
-        }
-    }
-
-    pub fn observe(
-        &mut self,
-        core: &mut ClientCore,
-        event: &ServerEvent,
-        now: Instant,
-    ) -> anyhow::Result<()> {
-        if !self.sync(core) {
-            return Ok(());
-        }
-        match event {
-            ServerEvent::WindowOpened { window } => self.observe_new(core, window),
-            ServerEvent::AttachmentRetired {
-                attachment,
-                reason: RetirementReason::SourceClosed,
-                ..
-            } if !core.closing_view(*attachment) => {
-                if let Some(source) = core.retained.get(attachment).and_then(|a| {
-                    core.windows
-                        .iter()
-                        .find(|w| a.target.window_id() == Some(w.window_id))
-                }) {
-                    let source = Instance::of(source);
-                    let wire = core.control(0, Command::ListWindows, now)?;
-                    self.retiring.insert(wire, source);
-                }
-            }
-            ServerEvent::Windows {
-                request_id,
-                windows,
-            } if self.retiring.contains_key(&request_id.get()) => {
-                for w in windows {
-                    self.observe_new(core, w);
-                }
-                self.retiring.remove(&request_id.get());
-            }
-            ServerEvent::WindowClosed { window_id } => {
-                self.pending.remove(window_id);
-                if core
-                    .windows
-                    .iter()
-                    .any(|w| w.window_id == *window_id && self.related(core, w))
-                {
-                    self.withdrawn.insert(*window_id);
-                }
-            }
-            ServerEvent::Error { request_id, .. } => {
-                self.retiring.remove(&request_id.get());
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub fn closing(&mut self, core: &ClientCore, attachment: u64) {
-        let Some(target) = core
-            .retained
-            .get(&attachment)
-            .and_then(|a| a.target.window_id())
+    fn observe_root(&mut self, w: &WindowInfo) {
+        let Some(watch) = self
+            .watches
+            .iter_mut()
+            .find(|watch| watch.instance.includes(w))
         else {
             return;
         };
-        self.withdrawn.insert(target);
-        self.pending.retain(|_, instance| {
-            core.retained.values().any(|a| {
-                a.id != attachment
-                    && !core.closing_view(a.id)
-                    && core
-                        .windows
-                        .iter()
-                        .any(|w| a.target.window_id() == Some(w.window_id) && instance.includes(w))
-            })
+        if watch.seen.insert(w.window_id)
+            && w.role == WindowRole::Independent
+            && self.pending.len() < MAX_WINDOW_VIEWS
+        {
+            self.pending.push_back(w.window_id);
+        }
+    }
+
+    pub fn observe(&mut self, core: &ClientCore, event: &ServerEvent) {
+        if !self.sync(core) || self.watches.is_empty() {
+            return;
+        }
+        match event {
+            ServerEvent::WindowOpened { window } => self.observe_root(window),
+            ServerEvent::Windows { windows, .. } => {
+                for w in windows {
+                    self.observe_root(w);
+                }
+            }
+            ServerEvent::WindowClosed { window_id } => self.pending.retain(|id| id != window_id),
+            _ => {}
+        }
+    }
+
+    pub fn closing(&mut self, core: &ClientCore, attachment: u64) {
+        let Some(source) = core.retained.get(&attachment).and_then(|a| {
+            core.windows
+                .iter()
+                .find(|w| a.target.window_id() == Some(w.window_id))
+        }) else {
+            return;
+        };
+        self.watches.retain(|watch| {
+            !watch.instance.includes(source) || watch.instance.mapped(core, Some(attachment))
         });
     }
 
@@ -161,29 +163,30 @@ impl RelatedWindows {
             return Ok(());
         }
         self.opening = None;
-        if core.retained.is_empty() && self.retiring.is_empty() && self.pending.is_empty() {
-            self.withdrawn.clear();
-        }
         if core.retained.len() >= MAX_WINDOW_VIEWS {
             self.pending.clear();
-            return Ok(());
         }
-        self.pending.retain(|&id, instance| {
-            !core
-                .retained
-                .values()
-                .any(|a| a.target.window_id() == Some(id))
-                && core.windows.iter().any(|w| {
-                    w.window_id == id && w.role == WindowRole::Independent && instance.includes(w)
-                })
+        let mut next = None;
+        self.pending.retain(|&id| {
+            let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {
+                return false;
+            };
+            if w.role != WindowRole::Independent
+                || !self.watches.iter().any(|watch| watch.instance.includes(w))
+                || core
+                    .retained
+                    .values()
+                    .any(|a| a.target.window_id() == Some(id))
+            {
+                return false;
+            }
+            if next.is_none() && w.visible && !w.minimized {
+                next = Some(id);
+                return false;
+            }
+            true
         });
-        if let Some(w) = core
-            .windows
-            .iter()
-            .find(|w| self.pending.contains_key(&w.window_id) && w.visible && !w.minimized)
-        {
-            let id = w.window_id;
-            self.pending.remove(&id);
+        if let Some(id) = next {
             core.request_native_view(ViewAction::OpenWindow(id), now)?;
             self.opening = Some(id);
         }

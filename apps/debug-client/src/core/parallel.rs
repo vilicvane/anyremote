@@ -291,12 +291,14 @@ mod tests {
         core.windows[0].process_start_time = Some(134404018808283962);
         let source = core.attachment.clone().unwrap();
         core.retained.insert(source.id, source);
-        (core, RelatedWindows::default())
+        let mut follow = RelatedWindows::default();
+        follow.attached(&core, &core.windows[0]);
+        (core, follow)
     }
 
     fn deliver(core: &mut ClientCore, follow: &mut RelatedWindows, event: ServerEvent) {
         let now = Instant::now();
-        follow.observe(core, &event, now).unwrap();
+        follow.observe(core, &event);
         core.server(event, now).unwrap();
         follow.advance(core, now).unwrap();
     }
@@ -350,6 +352,7 @@ mod tests {
             },
         );
         assert!(follow.is_opening(Some(23)));
+        assert!(follow.expects(23));
         let wire = core.wire;
         core.request_view(77, 1, ViewAction::OpenWindow(23), Instant::now())
             .unwrap();
@@ -394,6 +397,7 @@ mod tests {
             ..old.clone()
         };
         core.update_window(&sibling);
+        follow.attached(&core, &old);
         deliver(
             &mut core,
             &mut follow,
@@ -403,7 +407,7 @@ mod tests {
                 cleanup: CleanupResult::Complete,
             },
         );
-        let query = RequestId::new(core.wire).unwrap();
+        let query = RequestId::new(99).unwrap();
         deliver(
             &mut core,
             &mut follow,
@@ -425,7 +429,15 @@ mod tests {
             &mut follow,
             ServerEvent::Windows {
                 request_id: query,
-                windows: vec![sibling, unrelated, replacement],
+                windows: vec![sibling, unrelated],
+            },
+        );
+        assert!(!core.view_transition(), "old sibling in a later snapshot");
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: replacement,
             },
         );
         assert!(follow.is_opening(Some(23)));

@@ -1620,9 +1620,7 @@ impl Client {
                     event.validate()?;
                 }
                 if embedded {
-                    self.views
-                        .related
-                        .observe(&mut self.core, &event, Instant::now())?;
+                    self.views.related.observe(&self.core, &event);
                     self.observe_interruption(&event);
                     self.observe_foreground(&event);
                     self.observe_window_pictures(&event);
