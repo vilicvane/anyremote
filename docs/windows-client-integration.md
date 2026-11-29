@@ -233,6 +233,18 @@ ID4 开启普通整桌面发现后，原 Terminal 根 1966224 留下 A，新根 
 
 A9457 空闲后归还旧会话，旧 Host 正常退出。Host `7614350` 使用原配对、原启动项和原硬件编码模式接管原端口。工作站 `a16e9ec` 在后台自动建立新服务的第一个连接，原 Terminal 进程和 Session 0 转发均保留。Host 的 15 项本地等价检查全部通过，Windows 共 1186 项通过，26 项沿用原有忽略；GitHub 工作流保持停用。两项源码改动均尝试了独立审查，服务因余额不足返回 HTTP 403，未产生评审意见。[本地检查](../artifacts/drag-outside-20261129/local-7614350.json) · [原配对接管](../artifacts/drag-outside-20261129/switch-7614350/start.json) · [远端重连](../artifacts/drag-outside-20261129/switch-7614350/reconnected.json) · [工作站后台启动](../artifacts/mapped-drag-exit-20261129/workstation-updated.json)
 
+#### 窗外松手能否交给一个空桌面
+
+Windows 同一次交互登录只有一个输入桌面。切换到新建的空 Win32 桌面会改变整次登录的输入目标。ID4 在原应用继续运行、鼠标仍按住的情况下，分别记录了切换前、空桌面激活后和返回 Default 后的源程序状态。下表中的 Copy 与 None 均来自测试应用自己的投放回调。[Windows 桌面对象](https://learn.microsoft.com/en-us/windows/win32/winstation/desktops)
+
+| 普通用户会话中的试验 | 实际结果 |
+| --- | --- |
+| XAML 在可以接收 Copy 的位置暂停，切到空桌面再返回，全程零次鼠标松手 | 第一次对照中，切换后原捕获消失，应用返回 None，随后回到 Default 的编辑框可点击并实际收到数字 6。在另一次开始时仍持有原系统捕获的对照中，自有测试窗刚归还前台，切换后旧 XAML 接收区收到了 Drop，源返回 Copy。此时实验尚未切回，也没有发送 UP。清空前台桌面无法保证旧投放被取消。[None 的时序](../artifacts/drag-release-desktop-20261129/xaml-switch-only02.jsonl) · [编辑框的直接回读](../artifacts/drag-release-desktop-20261129/xaml-after-switch-only.log) · [实际发生 Copy 的时序](../artifacts/drag-release-desktop-20261129/coop-cleanup08.jsonl) |
+| Terminal 已把 B 拖到 A 上并进入原生拖放，执行相同的桌面切换 | 返回 Default 后左键和捕获归零，原标签里的子进程收到测试键。只观察到原根 132226，未产生独立的 B 窗口。另行拖向正文时没有确认系统接管，该轮不足以判断正文停点的拆窗行为。[Terminal 分阶段读数](../artifacts/drag-release-desktop-20261129/term-switch-only01.jsonl) |
+| 保持 Default 桌面，让另一扇自有窗口取得前台并捕获鼠标，随后在原 XAML 的测试接收区归还左键 | 普通前台申请被拒。增加源程序对唯一 QA 进程的显式前台授权后，前台和前台队列捕获都变成自有窗 394398，原线程仍报告系统拖放窗 5374808。实际 UP 后，原接收区收到 Drop，源返回 Copy，自有窗记录到的 `WM_LBUTTONUP` 数为零。随后原应用可再次点击并输入。[前台申请被拒](../artifacts/drag-release-desktop-20261129/xaml-foreground06.jsonl) · [取得前台后的实际投放](../artifacts/drag-release-desktop-20261129/coop-examine09.jsonl) |
+
+在已核查的公共接口中，OLE 将继续、投放或取消交给源程序的 `IDropSource::QueryContinueDrag`。WinRT 的 `CoreDragDropManager` 提供目标请求等接口，未提供让外部 Host 凭捕获 HWND 结束这一笔操作的入口。将新应用从启动时放入专用桌面是另一个可验证的部署模式；现有窗口不支持用 `SetThreadDesktop` 迁移。专用桌面上仍需验证系统拖放服务、实际投放对象及源应用的拆窗结果。这次未更改工作站或发布新的输入能力。ID4 已恢复 Default，左键和捕获归零。[OLE 拖放循环](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) · [WinRT 管理器](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.datatransfer.dragdrop.core.coredragdropmanager) · [线程与桌面](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop) · [专机归还记录](../artifacts/drag-release-desktop-20261129/clean.json)
+
 #### 窗口状态
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。已显示的活动映射在普通窗口和最大化之间切换时，客户端先用本地还原位置或显示器工作区计算目标客户区，向 Host 请求对应视口。首幅满足本次视口应答的画面呈现后，客户端才调整本地外框，并核对实际客户区与 DPI。反映远端状态不会向源端再次发送最大化或还原。
