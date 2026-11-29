@@ -107,7 +107,41 @@ pub(super) struct Drag {
     invalid: bool,
 }
 
+/// Keeps the accepted press subscribed to native end notifications while
+/// release is pending. The retained queue can only delay an owned button UP.
+/// Neither an idle queue nor a cleanup UP reports a data-operation result.
+pub(super) struct RetiringDrag {
+    _events: witness::Witness,
+    queue: receiver::CleanupQueue,
+}
+
+impl RetiringDrag {
+    pub(super) fn ensure_idle(&self) -> Result<(), Error> {
+        self.queue.ensure_idle()
+    }
+}
+
 impl Drag {
+    pub(super) fn retire(mut self) -> Option<RetiringDrag> {
+        if self.receiver.is_none() {
+            // The user's UP or a disconnect may precede the first MOVE after
+            // Windows took capture. Bind only the live receiver of this root.
+            let capture = gui_info(self.thread).ok()?.hwndCapture;
+            if capture.0.is_null() || belongs(self.root.hwnd(), capture) {
+                return None;
+            }
+            self.bind_receiver(capture).ok()?;
+        }
+        self.into_bound_cleanup()
+    }
+
+    pub(super) fn into_bound_cleanup(self) -> Option<RetiringDrag> {
+        Some(RetiringDrag {
+            _events: self.witness,
+            queue: self.receiver?.into_cleanup_queue(),
+        })
+    }
+
     pub(super) fn arm(
         root: TrackedWindow,
         thread: u32,

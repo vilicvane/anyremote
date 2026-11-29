@@ -1623,6 +1623,22 @@ impl Runtime {
                     && active.identity.connection_id == connection
             })
             .and_then(ActiveAttachment::input_snapshot);
+        if layout_up && let Err(reason) = &result {
+            crate::diagnostic!(
+                "{}",
+                serde_json::json!({
+                    "event": "mapped_release_rejected",
+                    "attachment": request.attachment,
+                    "connection_id": connection,
+                    "press": request.gesture.map(|sample| sample.press),
+                    "request_id": request.id,
+                    "over": request.gesture.and_then(|sample| sample.over),
+                    "reason": reason.to_string(),
+                    "cleanup": cleanup,
+                    "owns_left_after_cleanup": state.as_ref().map(|input| input.buttons.contains(&anyremote_session::Button::Left)),
+                })
+            );
+        }
         if let Err(error) = &result
             && !matches!(cleanup, Some(CleanupResult::Pending { .. }))
             && let Some((mapping, point)) = viewport::unreachable_press(error, &request.command)
