@@ -5,6 +5,8 @@ use crate::{core::ViewAction, frame_queue::FrameRoutes, viewport_state::Presenta
 use anyremote_session::Attachment;
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::HWND;
+#[path = "client_window_layout.rs"]
+mod window_layout;
 #[path = "client_window_mode.rs"]
 mod window_mode;
 
@@ -24,6 +26,7 @@ pub(super) struct ViewSlot {
 }
 
 pub(super) struct Views {
+    pub(super) layout: window_layout::WindowLayout,
     parked: BTreeMap<u64, ViewSlot>,
     // The original hidden HWND remains the network/decoder wake target even
     // if the user closes the first mapped window during a native resize loop.
@@ -48,6 +51,7 @@ impl Views {
     ) -> Self {
         Self {
             parked: BTreeMap::new(),
+            layout: Default::default(),
             idle: None,
             close_requests: Default::default(),
             focus_request: None,

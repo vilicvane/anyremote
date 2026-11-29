@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Placements {
-    sources: BTreeMap<u64, Source>,
+    pub(super) sources: BTreeMap<u64, Source>,
     recovery: Option<ObservationRecovery>,
     observed: u64,
 }

@@ -335,6 +335,7 @@ impl Source {
             resize: viewport_resize::Worker::new(thread_id),
             modes,
             retiring: false,
+            layout_write: None,
             frozen: false,
         })
     }

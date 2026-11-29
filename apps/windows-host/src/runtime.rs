@@ -500,8 +500,9 @@ pub(crate) fn run(
             runtime.announce_attention();
             runtime.poll_text();
             let viewport_display_changed = runtime.viewport.take_display_change();
-            runtime.advance_parked_placements(viewport_display_changed);
-            runtime.poll_cleanup(viewport_display_changed);
+            let layout_finished = runtime.advance_window_layout();
+            runtime.advance_parked_placements(viewport_display_changed || layout_finished);
+            runtime.poll_cleanup(viewport_display_changed || layout_finished);
             runtime.confirm_session_cleanup()?;
             runtime.advance_window_attaches();
             runtime.advance_view_selection();
@@ -725,6 +726,7 @@ impl Runtime {
                             // foreground editor is required before advertising this.
                             desktop_text: false,
                             mapped_pointer_gestures: false,
+                            mapped_window_layout: self.authority.allowed(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1042,6 +1044,13 @@ impl Runtime {
             } => {
                 self.begin_window_mode(connection, request.id, attachment, generation, action)?;
             }
+            Command::SetMappedWindowLayout {
+                generation,
+                anchor,
+                windows,
+            } => {
+                self.begin_window_layout(connection, request.id, generation, anchor, windows)?;
+            }
             Command::SetWindowViewport {
                 attachment,
                 size,
@@ -1247,6 +1256,7 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        self.forget_layout_connection(connection);
         self.drop_window_attaches(connection);
         self.cancel_held_moves(Some(connection), None, "connection ended");
         if let Some(observer) = &mut self.attention {
@@ -2003,6 +2013,7 @@ impl Runtime {
 
 fn control_error_attachment(command: &Command) -> Option<u64> {
     match command {
+        Command::SetMappedWindowLayout { anchor, .. } => Some(*anchor),
         Command::SelectView { attachment }
         | Command::WindowHitTest { attachment, .. }
         | Command::StartAppAudio { attachment, .. }

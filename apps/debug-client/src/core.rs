@@ -147,6 +147,7 @@ pub(crate) struct ClientCore {
     pub app_audio_opus10: bool,
     pub window_mode_control: bool,
     pub mapped_pointer_gestures: bool,
+    pub mapped_window_layout: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -214,6 +215,7 @@ impl ClientCore {
             app_audio_opus10: false,
             window_mode_control: false,
             mapped_pointer_gestures: false,
+            mapped_window_layout: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -409,6 +411,7 @@ impl ClientCore {
                 | Command::Activate { .. }
                 | Command::Resize { .. }
                 | Command::SetWindowViewport { .. }
+                | Command::SetMappedWindowLayout { .. }
                 | Command::SetWindowMode { .. }
                 | Command::WindowHitTest { .. }
                 | Command::LaunchApp { .. }
@@ -417,6 +420,22 @@ impl ClientCore {
                 | Command::CloseApp { .. }
         ) {
             self.require_remote()?;
+        }
+        if let Command::SetMappedWindowLayout {
+            anchor, windows, ..
+        } = &command
+        {
+            ensure!(
+                self.mapped_window_layout
+                    && !self.view_transition()
+                    && self.attachment.as_ref().is_some_and(|a| a.id == *anchor)
+                    && windows.iter().all(|w| self
+                        .retained
+                        .get(&w.attachment)
+                        .is_some_and(|a| Some(a.connection_id) == self.connection_id
+                            && a.target.window_id().is_some())),
+                "window layout requires retained APP views on the selected connection"
+            );
         }
         if let Command::SetWindowMode { attachment, .. } = &command {
             ensure!(
@@ -1070,6 +1089,7 @@ impl ClientCore {
         self.app_audio_opus10 = false;
         self.window_mode_control = false;
         self.mapped_pointer_gestures = false;
+        self.mapped_window_layout = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1380,6 +1400,7 @@ impl ClientCore {
                 app_audio_opus10,
                 window_mode_control,
                 mapped_pointer_gestures,
+                mapped_window_layout,
                 desktop_text,
                 microphone,
                 ..
@@ -1389,6 +1410,7 @@ impl ClientCore {
                 self.app_audio_opus10 = *app_audio_opus10;
                 self.window_mode_control = *window_mode_control;
                 self.mapped_pointer_gestures = *mapped_pointer_gestures;
+                self.mapped_window_layout = *mapped_window_layout;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

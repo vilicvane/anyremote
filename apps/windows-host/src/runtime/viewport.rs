@@ -6,6 +6,7 @@ use super::{
 };
 use crate::remote_display::{Controller, DisplayPool, EpochEnded};
 use anyremote_session::{WindowViewportMode, media::ViewMapping};
+mod layout;
 mod modes;
 mod parked;
 mod reachability;
@@ -64,6 +65,7 @@ struct Source {
     resize: viewport_resize::Worker,
     modes: modes::Modes,
     retiring: bool,
+    layout_write: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     frozen: bool,
 }
 
@@ -76,6 +78,8 @@ enum ResizeStart {
 
 #[derive(Default)]
 pub(super) struct Viewports {
+    layout: Option<layout::Transaction>,
+    layout_generations: HashMap<u64, u64>,
     request: Option<Request>,
     pub(super) mode_request: Option<super::window_mode::Request>,
     source: Option<Source>,
@@ -96,7 +100,10 @@ impl Viewports {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.request.is_some() || self.mode_request.is_some() || self.restoring()
+        self.layout.is_some()
+            || self.request.is_some()
+            || self.mode_request.is_some()
+            || self.restoring()
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -108,6 +115,7 @@ impl Viewports {
             .into_iter()
             .chain(self.mode_request.map(|request| request.deadline))
             .chain(self.parked.deadline())
+            .chain(self.layout.as_ref().and_then(|layout| layout.deadline))
             .min()
     }
 
@@ -690,6 +698,9 @@ impl Runtime {
             self.state.claim_control(connection, attachment)?;
         }
         source.retiring = true;
+        if let Some(write) = &source.layout_write {
+            write.store(true, std::sync::atomic::Ordering::Release);
+        }
         source.resize.cancel();
         source.modes.worker.cancel();
         Ok(true)
@@ -740,6 +751,10 @@ impl Source {
     }
 
     fn cleanup(&mut self, authority: &Authority) -> CleanupResult {
+        if let Some(write) = &self.layout_write {
+            write.store(true, std::sync::atomic::Ordering::Release);
+            return pending_restore();
+        }
         match self.restore(authority) {
             Ok(
                 outcome @ (RestoreStatus::Restored

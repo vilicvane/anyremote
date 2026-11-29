@@ -1,0 +1,378 @@
+//! Arrange only presented, attached independent APP roots. This transaction
+//! owns geometry through the same placement leases as the viewport. It grants
+//! no input, focus, shell or data-transfer rights at the new coordinates.
+use super::*;
+use crate::native::{ResizePlan, WorkArea};
+use anyremote_session::MappedWindowLayoutEntry as Entry;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc as channel,
+};
+#[path = "layout/native.rs"]
+mod batch;
+mod geometry;
+#[cfg(test)]
+mod tests;
+use batch::Member;
+
+pub(super) struct Transaction {
+    connection: u64,
+    request: RequestId,
+    anchor: u64,
+    generation: u64,
+    members: Vec<Member>,
+    cancelled: Arc<AtomicBool>,
+    pub(super) deadline: Option<Instant>,
+    completion: channel::Receiver<(bool, Result<()>)>,
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Viewports {
+    fn layout_source(&mut self, anchor: u64, attachment: u64) -> Option<&mut Source> {
+        if attachment == anchor {
+            self.source.as_mut()
+        } else {
+            self.parked.sources.get_mut(&attachment)
+        }
+    }
+
+    fn prepare_layout_member(
+        &mut self,
+        anchor: u64,
+        member: &Member,
+        thread: u32,
+        authority: &Authority,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let id = member.entry.attachment;
+        if self.layout_source(anchor, id).is_none() {
+            let captured = Source::capture(&member.target, thread, false)?;
+            if id == anchor {
+                self.source = Some(captured);
+            } else {
+                self.parked.sources.insert(id, captured);
+            }
+        }
+        let source = self.layout_source(anchor, id).unwrap();
+        ensure!(
+            source.target.id() == member.target.id()
+                && !source.retiring
+                && !source.frozen
+                && !source.resize.busy()
+                && !source.modes.pending()
+                && source.layout_write.is_none(),
+            "layout member is changing"
+        );
+        if let Some(display) = &mut source.display {
+            display.observe(authority, Some(&source.target))?;
+        }
+        source.modes.before_update(
+            &source.target,
+            source.display.is_none() && !source.route.owns_connector(),
+        )?;
+        source.placement.begin_update()?;
+        ensure!(
+            source.placement.prepare_resize_plan(&member.plan)? == ResizePreparation::Prepared,
+            "source changed before layout submission"
+        );
+        source.layout_write = Some(cancel.clone());
+        Ok(())
+    }
+
+    fn finish_layout_members(
+        &mut self,
+        anchor: u64,
+        members: &[Member],
+        applied: bool,
+    ) -> Result<()> {
+        let mut first_error = None;
+        for m in members {
+            let Some(source) = self.layout_source(anchor, m.entry.attachment) else {
+                continue;
+            };
+            if source.layout_write.take().is_none() {
+                continue;
+            }
+            if !applied || m.plan.is_noop() {
+                source.placement.cancel_resize();
+                continue;
+            }
+            source
+                .placement
+                .resize_plan_completed(viewport_resize::ResizeReceipt {
+                    submitted: m.plan.outer,
+                    client: m.plan.client,
+                    measured: None,
+                });
+            if let Err(error) = source.record_viewport_applied() {
+                // A later external move cannot be adopted by this transaction.
+                // For teardown the completed plan still describes exactly the
+                // one position that can legitimately be restored.
+                if !source.retiring {
+                    source.placement.cancel_resize();
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Runtime {
+    pub(in crate::runtime) fn forget_layout_connection(&mut self, connection: u64) {
+        self.viewport.layout_generations.remove(&connection);
+        if let Some(t) = &self.viewport.layout
+            && t.connection == connection
+        {
+            t.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn layout_members(
+        &self,
+        connection: u64,
+        anchor: u64,
+        entries: &[Entry],
+    ) -> Result<Vec<Member>> {
+        let active = self.active.as_ref().context("layout anchor retired")?;
+        let anchor_index = entries
+            .iter()
+            .position(|e| e.attachment == anchor)
+            .context("missing anchor")?;
+        let mut roots = Vec::new();
+        let mut shapes = Vec::new();
+        let mut area = None;
+        for e in entries {
+            let id = self
+                .state
+                .attachment(connection, e.attachment)?
+                .target
+                .window_id()
+                .context("layout requires APP views")?;
+            let stream = if e.attachment == anchor {
+                &active.view.window()?.stream
+            } else {
+                &self
+                    .parallel
+                    .parked
+                    .get(&e.attachment)
+                    .context("layout member is not attached")?
+                    .stream
+            };
+            let (target, before) = stream.layout_root(e.mapping_id)?;
+            let member = self
+                .catalog
+                .members
+                .get(&id)
+                .context("layout root left the authorized catalog")?;
+            ensure!(
+                member.role == WindowRole::Independent
+                    && target.id() == member.target.id()
+                    && target.id().value() == id,
+                "layout root authority changed"
+            );
+            let work = WorkArea::for_window(&target)?;
+            ensure!(
+                area.is_none_or(|a| a == work),
+                "layout members occupy different Windows work areas"
+            );
+            area = Some(work);
+            shapes.push((before.window, before.client));
+            roots.push((target, before));
+        }
+        let area = area.context("empty layout")?;
+        let outers = geometry::project(entries, &shapes, anchor_index, area.work)?;
+        roots
+            .into_iter()
+            .zip(outers)
+            .zip(entries)
+            .map(|(((target, before), outer), entry)| {
+                Ok(Member {
+                    entry: *entry,
+                    target,
+                    plan: ResizePlan::translation(&before, area, outer)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(in crate::runtime) fn begin_window_layout(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        generation: u64,
+        anchor: u64,
+        entries: Vec<Entry>,
+    ) -> Result<()> {
+        self.require_observed()?;
+        self.require_selected(connection, anchor)?;
+        ensure!(
+            self.ordinary_desktop_ready(),
+            "layout desktop authority expired"
+        );
+        let idle = self
+            .active
+            .as_ref()
+            .and_then(ActiveAttachment::input_snapshot)
+            .is_some_and(|s| s.buttons.is_empty() && s.keyboard.pressed.is_empty());
+        if !idle
+            || self.viewport.busy()
+            || self.viewport.parked_cleanup_pending()
+            || self.activation.is_some()
+            || self.view_selection_deadline().is_some()
+            || self.held_move_deadline().is_some()
+            || matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
+        {
+            self.control_event(
+                connection,
+                ServerEvent::Error {
+                    request_id: request,
+                    attachment: Some(anchor),
+                    error: Self::failure(
+                        ErrorCode::Busy,
+                        "cannot arrange windows during input or another placement",
+                    ),
+                },
+            );
+            return Ok(());
+        }
+        batch::pointer_idle()?;
+        let last = self
+            .viewport
+            .layout_generations
+            .entry(connection)
+            .or_default();
+        ensure!(generation > *last, "layout generation is stale");
+        *last = generation;
+        let members = self.layout_members(connection, anchor, &entries)?;
+        let permit = self.authority.mode_permit(false)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (sender, completion) = channel::sync_channel(1);
+        let start = (|| -> Result<()> {
+            for member in &members {
+                self.viewport.prepare_layout_member(
+                    anchor,
+                    member,
+                    self.thread_id,
+                    &self.authority,
+                    &cancelled,
+                )?;
+            }
+            let worker_members = members.clone();
+            let stop = cancelled.clone();
+            let thread = self.thread_id;
+            std::thread::Builder::new()
+                .name("mapped-window-layout".into())
+                .spawn(move || {
+                    let mut entered = false;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        batch::apply(
+                            &worker_members,
+                            || {
+                                permit.check()?;
+                                batch::pointer_idle()?;
+                                ensure!(
+                                    !stop.load(Ordering::Acquire) && Instant::now() < deadline,
+                                    "layout cancelled"
+                                );
+                                Ok(())
+                            },
+                            &mut entered,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("layout worker unwound")));
+                    let _ = sender.send((entered, result));
+                    crate::native::wake_thread(thread, WAKE);
+                })?;
+            Ok(())
+        })();
+        if let Err(e) = start {
+            self.viewport
+                .finish_layout_members(anchor, &members, false)?;
+            return Err(e);
+        }
+        self.viewport.layout = Some(Transaction {
+            connection,
+            request,
+            anchor,
+            generation,
+            members,
+            cancelled,
+            deadline: Some(deadline),
+            completion,
+        });
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn advance_window_layout(&mut self) -> bool {
+        let Some(t) = self.viewport.layout.as_mut() else {
+            return false;
+        };
+        let (entered, result) = match t.completion.try_recv() {
+            Ok(r) => r,
+            Err(channel::TryRecvError::Disconnected) => {
+                (false, Err(anyhow::anyhow!("layout worker ended")))
+            }
+            Err(channel::TryRecvError::Empty) => {
+                if t.deadline.is_some_and(|d| Instant::now() >= d) {
+                    t.cancelled.store(true, Ordering::Release);
+                    t.deadline = None;
+                    let (conn, id, anchor) = (t.connection, t.request, t.anchor);
+                    self.control_event(
+                        conn,
+                        ServerEvent::Error {
+                            request_id: id,
+                            attachment: Some(anchor),
+                            error: Self::failure(ErrorCode::Busy, "layout observation timed out"),
+                        },
+                    );
+                }
+                return false;
+            }
+        };
+        let t = self.viewport.layout.take().unwrap();
+        let owned =
+            self.viewport
+                .finish_layout_members(t.anchor, &t.members, entered && result.is_ok());
+        if t.deadline.is_none() || !self.clients.contains_key(&t.connection) {
+            return true;
+        }
+        let measured = result.and(owned).and_then(|()| {
+            ensure!(
+                !t.cancelled.load(Ordering::Acquire) && self.ordinary_desktop_ready(),
+                "layout retired"
+            );
+            self.require_selected(t.connection, t.anchor)?;
+            for member in &t.members {
+                self.state
+                    .attachment(t.connection, member.entry.attachment)?;
+            }
+            batch::readback(&t.members, t.anchor)
+        });
+        let event = match measured {
+            Ok(windows) => ServerEvent::MappedWindowLayout {
+                request_id: t.request,
+                generation: t.generation,
+                anchor: t.anchor,
+                windows,
+            },
+            Err(e) => ServerEvent::Error {
+                request_id: t.request,
+                attachment: Some(t.anchor),
+                error: Self::failure(
+                    control_error_code(&e),
+                    format!("mapped window layout: {e:#}"),
+                ),
+            },
+        };
+        self.control_event(t.connection, event);
+        true
+    }
+}

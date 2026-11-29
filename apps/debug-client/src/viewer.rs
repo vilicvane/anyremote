@@ -151,6 +151,8 @@ struct Picture {
 #[path = "viewer_pointer.rs"]
 mod pointer;
 pub(crate) use pointer::SurfacePoint;
+#[path = "viewer_layout.rs"]
+pub(crate) mod layout;
 
 fn client_extent(hwnd: HWND) -> Result<[u32; 2]> {
     let mut rect = RECT::default();
@@ -452,6 +454,7 @@ unsafe extern "system" fn window_proc(
             // SAFETY: let Windows deliver the implied move/size messages first
             // so the child letterbox and owner visibility have already settled.
             let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            layout::changed();
             let _ = popup::reposition(hwnd);
             return result;
         }
@@ -922,6 +925,13 @@ impl Viewer {
             {
                 p.crop = crop;
             } else {
+                if current.as_ref().is_none_or(|p| {
+                    p.attachment != header.attachment
+                        || p.crop != crop
+                        || p.scene.window().is_some() != header.mapping.window().is_some()
+                }) {
+                    layout::changed();
+                }
                 *current = Some(Picture {
                     attachment: header.attachment,
                     mapping: header.mapping_id,
@@ -1265,6 +1275,7 @@ impl Viewer {
         let _scope = self.state.enter();
         popup::clear();
         self.state.presented.take();
+        layout::changed();
         self.state.surface_empty.set(true);
         // SAFETY: the old swapchain has been dropped; redraw only our child window.
         unsafe {
@@ -1274,7 +1285,9 @@ impl Viewer {
     }
 
     pub fn surface_presented(&self) {
-        self.state.surface_empty.set(false);
+        if self.state.surface_empty.replace(false) {
+            layout::changed();
+        }
     }
 
     pub fn set_views(&self, windows: Vec<(SelectionTarget, String)>) {

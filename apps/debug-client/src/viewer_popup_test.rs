@@ -110,6 +110,36 @@ fn captured_drag_across_two_mappings() {
             .unwrap();
         }
     }
+    a.surface_presented();
+    b.surface_presented();
+    let measure = |anchor| {
+        layout::measure(
+            anchor,
+            [(frame_a.attachment, &a), (frame_b.attachment, &b)].into_iter(),
+        )
+        .unwrap()
+    };
+    let initial = measure(frame_a.attachment);
+    assert_eq!(
+        initial.iter().map(|w| w.attachment).collect::<Vec<_>>(),
+        [frame_b.attachment, frame_a.attachment]
+    );
+    assert_eq!(initial[0].origin, [300, 0]);
+    assert_eq!(measure(frame_b.attachment)[1].origin, [-300, 0]);
+    // SAFETY: change only stacking of our test roots, without activation.
+    unsafe {
+        SetWindowPos(
+            a.hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    assert_eq!(measure(frame_a.attachment), [initial[1], initial[0]]);
     let size = b.size().unwrap();
     let center = [(size[0] / 2) as i32, (size[1] / 2) as i32];
     let expected = b.source_crop(&frame_b).point(center, size).unwrap();

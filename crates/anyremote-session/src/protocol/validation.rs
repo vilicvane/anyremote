@@ -167,6 +167,13 @@ impl ControlRequest {
                 );
                 validate_viewport_dpi(dpi)?;
             }
+            Command::SetMappedWindowLayout {
+                generation,
+                anchor,
+                ref windows,
+            } => {
+                validate_mapped_window_layout(generation, anchor, windows)?;
+            }
             Command::SetWindowMode {
                 attachment,
                 generation,
@@ -194,6 +201,38 @@ fn validate_viewport_dpi(dpi: u32) -> anyhow::Result<()> {
         dpi != 0 && u16::try_from(dpi).is_ok(),
         "invalid viewport DPI"
     );
+    Ok(())
+}
+
+fn validate_mapped_window_layout(
+    generation: u64,
+    anchor: u64,
+    windows: &[super::MappedWindowLayoutEntry],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        generation != 0 && (1..=4).contains(&windows.len()),
+        "invalid mapped window layout"
+    );
+    anyhow::ensure!(
+        windows
+            .iter()
+            .any(|w| w.attachment == anchor && w.origin == [0, 0]),
+        "missing layout anchor"
+    );
+    for (i, window) in windows.iter().enumerate() {
+        anyhow::ensure!(
+            window.attachment != 0
+                && window.mapping_id != 0
+                && windows[..i]
+                    .iter()
+                    .all(|w| w.attachment != window.attachment)
+                && (0..2).all(|axis| (1..=16384).contains(&window.size[axis])
+                    && window.origin[axis]
+                        .checked_add(window.size[axis] as i32)
+                        .is_some()),
+            "invalid mapped client rectangle or identity"
+        );
+    }
     Ok(())
 }
 
@@ -510,6 +549,14 @@ impl ServerEvent {
                 );
                 validate_viewport_dpi(*window_dpi)?;
                 validate_viewport_dpi(*monitor_dpi)?;
+            }
+            Self::MappedWindowLayout {
+                generation,
+                anchor,
+                windows,
+                ..
+            } => {
+                validate_mapped_window_layout(*generation, *anchor, windows)?;
             }
             Self::WindowModeResult {
                 attachment,

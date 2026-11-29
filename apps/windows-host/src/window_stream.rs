@@ -325,6 +325,34 @@ impl WindowStream {
         Ok(Some(mapping))
     }
 
+    /// The client supplied a presented root, not its focus or a sibling surface.
+    pub fn layout_root(&self, mapping_id: u64) -> Result<(TrackedWindow, WindowSnapshot)> {
+        let before = self
+            .mappings
+            .iter()
+            .find(|m| m.id == mapping_id)
+            .and_then(|m| m.snapshots.iter().find(|s| s.id == self.root.id()))
+            .context("layout root is absent from the retained mapping")?;
+        let live = self.root.snapshot()?;
+        ensure!(
+            live.owner.is_none()
+                && live.visible
+                && live.enabled
+                && !live.minimized
+                && !live.maximized,
+            "layout needs a normal independent window"
+        );
+        ensure!(
+            before.window == live.window
+                && before.client == live.client
+                && before.dpi == live.dpi
+                && before.layout_revision == live.layout_revision
+                && before.position_revision == live.position_revision,
+            anyremote_windows_control::Error::StaleGeometry
+        );
+        Ok((self.root.clone(), live))
+    }
+
     pub fn pointer(
         &self,
         mapping_id: u64,

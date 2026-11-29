@@ -310,6 +310,7 @@ impl Runtime {
     /// Binding retirement permits another view; session retirement also needs
     /// the owner's authenticated Stopped record and retained process exit.
     pub(super) fn poll_terminal_cleanup(&mut self, requested: bool) -> CleanupResult {
+        let requested = self.advance_window_layout() || requested;
         let parked = self.advance_parked_placements(requested);
         let local = self.poll_cleanup(requested);
         let broker = self

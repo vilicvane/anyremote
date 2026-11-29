@@ -176,6 +176,28 @@ impl std::error::Error for ResizeNotApplied {
 }
 
 impl ResizePlan {
+    pub(crate) fn translation(
+        before: &WindowSnapshot,
+        area: WorkArea,
+        outer: Rect,
+    ) -> Result<Self> {
+        let size = [before.client.width(), before.client.height()];
+        ensure!(
+            before.window.width() == outer.width()
+                && before.window.height() == outer.height()
+                && size.iter().all(|n| *n > 0),
+            "window translation must preserve the native extent"
+        );
+        Ok(Self {
+            before: before.into(),
+            offscreen_press: None,
+            area,
+            requested: size,
+            client: size,
+            outer,
+        })
+    }
+
     pub(crate) fn new(
         before: &WindowSnapshot,
         requested: [u32; 2],

@@ -72,7 +72,7 @@ impl MappedInput {
 }
 
 impl Client {
-    pub(super) fn should_wait_for_keys(&self) -> bool {
+    pub(in crate::client) fn should_wait_for_keys(&self) -> bool {
         self.core.input.has_unsent_keys() || !self.mapped_input.steps.is_empty()
     }
 

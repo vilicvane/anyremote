@@ -398,6 +398,13 @@ pub enum Command {
         size: [u32; 2],
         dpi: u32,
     },
+    /// Front-to-back order of the visible mapped APP clients, relative to the
+    /// selected client. Requires Welcome.mapped_window_layout.
+    SetMappedWindowLayout {
+        generation: u64,
+        anchor: u64,
+        windows: Vec<MappedWindowLayoutEntry>,
+    },
     /// Requires Welcome.window_mode_control. Generation is a nonzero intent
     /// generation scoped to the attachment, not a frame or input epoch.
     SetWindowMode {
@@ -431,6 +438,17 @@ impl Command {
             _ => serde_json::json!(self),
         }
     }
+}
+
+/// Physical root-client rectangle on the measuring peer. The anchor's
+/// origin is zero. The mapping identifies the picture used for the request,
+/// including in the response measured after native placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedWindowLayoutEntry {
+    pub attachment: u64,
+    pub mapping_id: u64,
+    pub origin: [i32; 2],
+    pub size: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -864,6 +882,9 @@ pub enum ServerEvent {
         /// Accepts press-bound destination samples for ordinary mapped windows.
         #[serde(default, skip_serializing_if = "is_false")]
         mapped_pointer_gestures: bool,
+        /// Can arrange explicitly attached APP roots without selecting a view.
+        #[serde(default, skip_serializing_if = "is_false")]
+        mapped_window_layout: bool,
     },
     Windows {
         request_id: RequestId,
@@ -956,6 +977,13 @@ pub enum ServerEvent {
         monitor_dpi: u32,
         mode: WindowViewportMode,
         min_mapping_id: u64,
+    },
+    /// Measured remote client rectangles and native front-to-back order.
+    MappedWindowLayout {
+        request_id: RequestId,
+        generation: u64,
+        anchor: u64,
+        windows: Vec<MappedWindowLayoutEntry>,
     },
     /// Observed native show state for the matching intent. This does not prove
     /// activation, a presented frame, input readiness or placement restoration.
@@ -1101,6 +1129,7 @@ impl ServerEvent {
             | Self::Resized { request_id, .. }
             | Self::WindowViewport { request_id, .. }
             | Self::WindowModeResult { request_id, .. }
+            | Self::MappedWindowLayout { request_id, .. }
             | Self::WindowHitTest { request_id, .. }
             | Self::KeyframeRequested { request_id, .. }
             | Self::Status { request_id, .. }

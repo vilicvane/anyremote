@@ -1,0 +1,142 @@
+//! Coalesce local geometry changes, keep a single layout write in flight and
+//! freeze placement from physical contact through ordered input cleanup.
+use super::*;
+use anyremote_session::{ErrorCode, MappedWindowLayoutEntry, WindowRole};
+
+#[derive(Default)]
+pub(in crate::client) struct WindowLayout {
+    generation: u64,
+    sampled: Option<(u64, u64)>,
+    wire: Option<u64>,
+    anchor: u64,
+    sent: Vec<MappedWindowLayoutEntry>,
+    retry_after_frame: bool,
+}
+
+impl WindowLayout {
+    pub(in crate::client) fn reply(&mut self, event: &ServerEvent) -> Result<()> {
+        if self.wire.is_none() || event.request_id().map(|id| id.get()) != self.wire {
+            return Ok(());
+        }
+        match event {
+            ServerEvent::MappedWindowLayout {
+                generation,
+                anchor,
+                windows,
+                ..
+            } => {
+                ensure!(
+                    *anchor == self.anchor
+                        && *generation == self.generation
+                        && windows.len() == self.sent.len()
+                        && windows.iter().all(|w| self.sent.iter().any(|s| (
+                            s.attachment,
+                            s.mapping_id
+                        ) == (
+                            w.attachment,
+                            w.mapping_id
+                        ))),
+                    "layout acknowledgement does not match its request"
+                );
+            }
+            ServerEvent::Error { error, .. } => {
+                self.retry_after_frame =
+                    matches!(error.code, ErrorCode::StaleGeometry | ErrorCode::Busy);
+            }
+            _ => bail!("unexpected reply to mapped window layout"),
+        }
+        self.wire = None;
+        Ok(())
+    }
+
+    fn same_layout(&self, anchor: u64, entries: &[MappedWindowLayoutEntry]) -> bool {
+        self.anchor == anchor
+            && self.sent.len() == entries.len()
+            && self.sent.iter().zip(entries).all(|(a, b)| {
+                a.attachment == b.attachment && a.origin == b.origin && a.size == b.size
+            })
+    }
+}
+
+impl Client {
+    pub(in crate::client) fn sync_mapped_layout(&mut self) -> Result<()> {
+        if self.observer.is_none()
+            || !self.core.mapped_window_layout
+            || !self.core.remote_allowed()
+            || self.core.is_desktop()
+            || self.views.layout.wire.is_some()
+            || self.core.switching.busy()
+            || self.core.view_transition()
+            || !self.views.close_requests.is_empty()
+            || self.views.focus_request.is_some()
+            || self.views.native_selection.is_some()
+            || !self.input_geometry_ready()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+            || self.core.input.has_pressed_buttons()
+            || self.should_wait_for_keys()
+        {
+            return Ok(());
+        }
+        let Some(anchor) = self.core.attachment.as_ref().map(|a| a.id) else {
+            return Ok(());
+        };
+        let revision = viewer::layout::revision();
+        let signature = (anchor, revision);
+        let state = &self.views.layout;
+        if state.sampled == Some(signature)
+            && !(state.retry_after_frame
+                && state.sent.iter().any(|w| {
+                    self.views
+                        .landing_view(&self.view, w.attachment)
+                        .and_then(|v| v.video.header())
+                        .is_some_and(|h| h.mapping_id != w.mapping_id)
+                }))
+        {
+            return Ok(());
+        }
+        let mut viewers = Vec::new();
+        for slot in std::iter::once(&self.view).chain(self.views.parked.values()) {
+            if slot.selection_press.is_some() || slot.viewer.layout_busy() {
+                return Ok(());
+            }
+            let Some(id) = slot.attachment else { continue };
+            let Some(attached) = self.core.retained.get(&id) else {
+                continue;
+            };
+            if attached.target.window_id().is_some_and(|root| {
+                self.core
+                    .windows
+                    .iter()
+                    .any(|w| w.window_id == root && w.role == WindowRole::Independent)
+            }) {
+                viewers.push((id, &slot.viewer));
+            }
+        }
+        let Some(entries) = viewer::layout::measure(anchor, viewers.into_iter()) else {
+            return Ok(());
+        };
+        let state = &mut self.views.layout;
+        state.sampled = Some(signature);
+        if state.same_layout(anchor, &entries)
+            && !(state.retry_after_frame && state.sent != entries)
+        {
+            return Ok(());
+        }
+        let generation = state
+            .generation
+            .checked_add(1)
+            .context("window layout generation exhausted")?;
+        let command = Control::SetMappedWindowLayout {
+            generation,
+            anchor,
+            windows: entries.clone(),
+        };
+        state.wire = Some(self.core.control(0, command, Instant::now())?);
+        state.generation = generation;
+        state.anchor = anchor;
+        state.sent = entries;
+        state.retry_after_frame = false;
+        Ok(())
+    }
+}

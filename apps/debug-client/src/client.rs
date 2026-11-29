@@ -1603,6 +1603,7 @@ impl Client {
                 self.emit(json!({"event":"connected","id":id,"peer":peer}))?;
             }
             Incoming::Disconnected { id, reason } => {
+                self.views.layout = Default::default();
                 self.views.resume = Default::default();
                 self.views.related = Default::default();
                 self.ime = crate::ime::Ime::default();
@@ -1634,6 +1635,7 @@ impl Client {
                 if embedded {
                     self.restore_reply(&event);
                     self.window_mode_reply(&event)?;
+                    self.views.layout.reply(&event)?;
                     self.hit_reply(&event)?;
                     self.observe_pointer(&event)?;
                     if self.ime.rejected_write(&event) {
@@ -2226,6 +2228,7 @@ impl ViewerPump {
         let parked_ready = client.tick_parked()?;
         client.flush_selection_press()?;
         client.flush_pointer()?;
+        client.sync_mapped_layout()?;
         client.sync_ime()?;
         client.refresh_status();
         if !client.running {
