@@ -74,6 +74,8 @@ Complete。取消中的后台只读查询按取消处理，不伪报超时；已
 
 如果撤权与已派发的 Attach 回复同时到达，worker 在原期限内读取这条回复。目标确认尚未接管就拒绝时，可以结束本次清理。目标已经接管时，仍须得到原生分离回执或原目标进程退出证明。回复缺失、超时或回滚结果未知时继续保持 Pending。Windows 事件回归覆盖了撤权时接受、拒绝和缺少回复三种情况。
 
+2026-11-29，A9457 上的旧版 `3f14530` 在全部映射分离后仍保留附件 3 的租约。源端左键已经抬起，前台和原 Terminal 线程均无鼠标捕获。`WindowsSessionStatus` 给出的原因是等待文本 Attach 回复时收到撤权；只读检查确认文本线程仍在等该租约的释放事件或原 Terminal 进程退出。现场没有保存目标对 Attach 的回复。回归用真实 Windows 事件分别重现了旧库丢弃已经写好的回复，以及没有任何回复的情况。[会话状态](../artifacts/drag-visual-release-20261129/workstation-precut-windows-status.json) · [源端观察](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/native-before.json) · [等待目标](../artifacts/drag-visual-host-20261129/idle-switch-cf0cef0/text-target-06.txt)
+
 每个原生调用的派发与编辑锁等待共用三秒期限；host 退出前最多等待八秒收尾。
 客户端正常断开触发即时撤销；强杀客户端依赖已有 QUIC 的三十秒空闲检测期限，
 检测到连接失效后再执行清理。这些期限用于失败检测和收尾，不用于正常输入批处理。
