@@ -418,6 +418,14 @@ Host `e410b68` 在实际提交绝对鼠标输入时保留物理像素上下文�
 
 同一对发行包上另外只映射一扇原版 Terminal。在 1113×627 的映射右侧 72 像素松手，客户端的落点为 (1185,125)。Host 收到同一按下 29 的松手请求 68，目标为空，在已确认的布局外，返回清理未完成。此时原窗口仍有 A/B 两页，源端光标停在屏幕 (1283,302)，左键按下，两条输入队列仍由同一个系统窗口捕获。实际松手已传到 Host，这一笔在远端投递前被拒绝。[客户端实际松手](../artifacts/mapped-drag-exit-20261129/de-end-e410-term-out01/local-outcome.json) · [Host 的松手回执](../artifacts/source-drag-end-20261130/terminal-e410-host.log) · [Terminal 的标签和捕获](../artifacts/source-drag-end-20261130/terminal-e410-out.jsonl)
 
+#### 打字后重新起拖
+
+Host `83cfd7c` 在 Windows 确认接收按下之后，对该源线程新建一份原生拖放开始事件订阅。同一时钟刻度的开始事件还须得到这份订阅确认。专机的源应用连续 12 次在自身窗口内收到 Copy，每次投放后都收到了数字 6。[控制器对照](../artifacts/source-drag-end-20261130/after-submit-01-controller.log) · [源应用回执](../artifacts/source-drag-end-20261130/after-submit-01-source.log)
+
+两台机器上的独立映射测试覆盖 8 次真实投放，包括在接收区折返、按下后约 0.45 秒松手，以及单独平移本地窗口。源应用收到了 8 次 Copy 和 8 次数字 6。第一笔投放后媒体配置超时，重新打开同一源窗才送达第一个 6；此后 7 笔在同一映射中连续完成。原版 Terminal 的标签从窗口左侧拖出去再拉回栏内松手后，原窗由 A/B 换为 B/A，源端左键和捕获均已释放。此轮也发生了媒体配置超时，重新映射后仅选中的 B 收到 6。[逐笔结果](../artifacts/mapped-drag-exit-20261129/source-operation/paired-83c-results/results.json) · [首次映射结束原因](../artifacts/source-drag-end-20261130/paired-04-first-retirement.log) · [Terminal 换序](../artifacts/source-drag-end-20261130/terminal-83c-return.jsonl) · [重新映射后的输入](../artifacts/source-drag-end-20261130/terminal-83c-remap-key.jsonl)
+
+为定位媒体配置超时，在同一源码的诊断包中记录每条配置从发出到应用的时点。原版 Terminal 四次拖动中，添加和移除拖影的配置均收到确认，包括新 Host 和新媒体进程启动后的首次拖动。最后一笔松手后，原映射中的 B 再次收到数字 6，A 的输入记录为空。两次发行包故障只留下配置超时记录，同期 Windows 应用程序事件和错误报告也未记录调用位置。具体阻塞在哪一步仍待定位。[前三笔的配置回执](../artifacts/source-drag-end-20261130/media-83c-qa01/warm-three.log) · [新进程的首次拖动](../artifacts/source-drag-end-20261130/media-83c-qa01/cold-control.log) · [同一映射松手后的输入](../artifacts/source-drag-end-20261130/media-83c-qa01/cold-source-key.jsonl) · [系统错误记录查询](../artifacts/source-drag-end-20261130/media-83c-qa01/application-metadata.json)
+
 ## 完整桌面里的窗外松手
 
 通过远端组菜单打开一台显示器后，应用外的桌面像素也属于这张映射。客户端在移动和松手时核对本地鼠标实际覆盖的视频表面，先交付最后一步移动，再交付同一落点的松手。鼠标被本地窗口遮住或离开显示器画面时，客户端请求清理当前输入。这项操作沿用完整桌面的授权范围。[原生鼠标采样](../apps/debug-client/src/viewer_pointer.rs) · [落点和画面版本](../apps/debug-client/src/drag.rs)
