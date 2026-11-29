@@ -2,7 +2,10 @@
 //! different windows. Resolve both at dispatch, while their images are current.
 use super::{Crop, client_extent, current, popup, state};
 use crate::drag::PressOrigin;
-use anyremote_session::{MappedPointerPoint, media::VideoHeader};
+use anyremote_session::{
+    MappedPointerPoint,
+    media::{VideoHeader, ViewMapping},
+};
 use windows::Win32::{
     Foundation::{HWND, POINT, WPARAM},
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
@@ -29,9 +32,7 @@ fn image_point(crop: Crop, local: [i32; 2], size: [u32; 2]) -> Option<[i32; 2]> 
         .or_else(|| popup::image_point(local, crop, size))
 }
 
-fn landing(screen: POINT) -> Option<MappedPointerPoint> {
-    // SAFETY: hit-test without changing capture, focus or the pointer position.
-    let hit = unsafe { WindowFromPoint(screen) };
+fn landing(screen: POINT, hit: HWND) -> Option<MappedPointerPoint> {
     let owner = state::registered(hit)?;
     let primary = owner.primary.get();
     if hit != primary && !owner.popup.is_surface(hit) {
@@ -62,11 +63,13 @@ fn landing(screen: POINT) -> Option<MappedPointerPoint> {
 impl SurfacePoint {
     pub(super) fn capture(hwnd: HWND, local: [i32; 2], keys: WPARAM, down: bool) -> Self {
         let owner = current();
-        let (route, crop) = owner.presented.borrow().as_ref().map_or((None, None), |p| {
-            (Some((p.attachment, p.mapping)), Some(p.crop))
-        });
+        let presented = owner.presented.borrow();
+        let route = presented.as_ref().map(|p| (p.attachment, p.mapping));
+        let crop = presented.as_ref().map(|p| p.crop);
+        let desktop = presented
+            .as_ref()
+            .is_some_and(|p| matches!(p.scene, ViewMapping::Desktop { .. }));
         let extent = client_extent(hwnd).ok();
-        let point = crop.and_then(|c| image_point(c, local, extent?));
         let mut screen = POINT {
             x: local[0],
             y: local[1],
@@ -75,6 +78,23 @@ impl SurfacePoint {
         let screen = unsafe { ClientToScreen(hwnd, &mut screen) }
             .as_bool()
             .then_some(screen);
+        // Mouse capture can deliver messages even over a different local window.
+        // A desktop video only represents the pixels visible on that surface.
+        let hit = screen
+            // SAFETY: read-only hit test at the message's physical screen point.
+            .map(|p| unsafe { WindowFromPoint(p) })
+            .unwrap_or_default();
+        let point = if desktop {
+            crop.filter(|_| hit == hwnd)
+                .and_then(|c| c.point(local, extent?))
+        } else {
+            crop.and_then(|c| image_point(c, local, extent?))
+        };
+        let signed = if desktop {
+            point
+        } else {
+            point.or_else(|| crop?.signed_point(local, extent?))
+        };
         let origin = match (down, screen, point, crop, extent) {
             (true, Some(p), Some(image), Some(crop), Some(extent)) if !extent.contains(&0) => {
                 Some(PressOrigin {
@@ -89,13 +109,13 @@ impl SurfacePoint {
         Self {
             screen: screen.map(|p| [p.x, p.y]),
             origin,
-            landing: screen.and_then(landing),
+            landing: screen.and_then(|p| landing(p, hit)),
             buttons: keys.0 & 0x73, // MK_LBUTTON, RBUTTON, MBUTTON and the two X buttons
             press: owner.left_press.get().map_or(0, |(press, _)| press),
             contact: owner.contact.get(),
             route,
             point,
-            signed: point.or_else(|| crop?.signed_point(local, extent?)),
+            signed,
         }
     }
     pub(super) fn can_replace_hover(&self, next: &Self) -> bool {

@@ -119,9 +119,34 @@ impl Drag {
     pub fn held(&self) -> bool {
         self.target.is_some()
     }
+    /// Preserve the final motion and the button transition as two ordered inputs.
+    /// On a desktop, a missing or replaced video has no drop coordinate.
+    pub fn finish(
+        &mut self,
+        frame: &VideoHeader,
+        button: Button,
+        visible: Option<[i32; 2]>,
+        signed: Option<[i32; 2]>,
+    ) -> (Option<[i32; 2]>, Option<[i32; 2]>) {
+        let desktop = matches!(frame.mapping, ViewMapping::Desktop { .. });
+        if desktop
+            && (visible.is_none()
+                || !self.owns(button)
+                || self.target.as_ref() != Target::from_frame(frame, None).as_ref())
+        {
+            self.up(button);
+            return (None, None);
+        }
+        let motion = if self.owns(button) {
+            signed.and_then(|point| self.motion(frame, point))
+        } else {
+            None
+        };
+        (motion, self.up(button).or(visible))
+    }
     /// The host releases the button in place. Keep the actual last legal
     /// coordinate on the wire and never invent a move on a stale route.
-    pub fn up(&mut self, button: Button) -> Option<[i32; 2]> {
+    fn up(&mut self, button: Button) -> Option<[i32; 2]> {
         if !self.buttons.contains(&button) {
             return None;
         }
@@ -137,6 +162,40 @@ impl Drag {
 mod tests {
     use super::*;
     use crate::test_support::{header, surfaces};
+
+    #[test]
+    fn desktop_release_uses_the_physical_endpoint_even_without_a_final_move() {
+        let mut frame = header(1, 1);
+        frame.mapping = ViewMapping::Desktop {
+            display_id: 7,
+            revision: 1,
+            bounds: [-100, 0, 0, 100],
+            dpi: 96,
+        };
+        let mut drag = Drag::default();
+        let button = Button::Left;
+        let endpoint = Some([80, 35]);
+        assert!(drag.down(&frame, [10, 10], button));
+        assert_eq!(drag.motion(&frame, [45, 20]), Some([45, 20]));
+        assert_eq!(
+            drag.finish(&frame, button, endpoint, endpoint),
+            (endpoint, endpoint)
+        );
+        assert!(!drag.held());
+
+        // A missing landing must not release at the previous accepted pixel.
+        assert!(drag.down(&frame, [10, 10], button));
+        assert_eq!(drag.finish(&frame, button, None, None), (None, None));
+        assert!(!drag.held());
+
+        assert!(drag.down(&frame, [10, 10], button));
+        frame.attachment += 1;
+        assert_eq!(
+            drag.finish(&frame, button, endpoint, endpoint),
+            (None, None)
+        );
+        assert!(!drag.held());
+    }
 
     #[test]
     fn press_coordinates_stay_signed_at_fractional_scale_and_reject_unrepresentable_motion() {

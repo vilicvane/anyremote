@@ -196,6 +196,29 @@ fn captured_drag_across_two_mappings() {
         Some((hit, origin.point(screen).unwrap()))
     );
     assert!(press.original_point(10, Some(screen)).is_none());
+
+    // B now presents a desktop. Capture can still deliver a button-up to it
+    // after another local window covers that exact screen pixel.
+    let _scope = b.state.enter();
+    let sample = || SurfacePoint::capture(b.surface, center, WPARAM(0), false);
+    assert_eq!(sample().point, Some(expected));
+    // SAFETY: place only the private test window over the tested pixel.
+    unsafe {
+        SetWindowPos(
+            a.hwnd,
+            Some(HWND_TOP),
+            b_screen.x - 30,
+            b_screen.y - 30,
+            100,
+            100,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .unwrap();
+        assert_ne!(WindowFromPoint(b_screen), b.surface);
+    }
+    let covered = sample();
+    assert_eq!(covered.point, None);
+    assert_eq!(covered.signed, None);
 }
 
 fn retire_during_native_gesture() {

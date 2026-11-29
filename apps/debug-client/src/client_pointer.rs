@@ -190,11 +190,12 @@ impl Client {
                 }
             }
             viewer::Event::Button(_, button, false) => {
-                if self.drag.owns(button) {
-                    final_move = signed.and_then(|p| self.drag.motion(header, p));
-                }
-                let Some(point) = self.drag.up(button).or(visible) else {
-                    if self.core.input.owns_button(button) {
+                let held = self.drag.owns(button) || self.core.input.owns_button(button);
+                let (motion, endpoint) = self.drag.finish(header, button, visible, signed);
+                final_move = motion;
+                let Some(point) = endpoint else {
+                    if held {
+                        self.cancel_pointer_gesture();
                         self.core.release(Instant::now())?;
                     }
                     return Ok(());
