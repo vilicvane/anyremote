@@ -866,12 +866,27 @@ impl Runtime {
             view.input
                 .try_move_held_window_on_screen(*epoch, &current, p, grip)?
         } else {
-            view.input.try_move_held_pointer_with_receipt(
-                *epoch,
-                &current,
-                p,
-                anyremote_windows_control::HeldPointerBounds::OrdinaryClient,
-            )?
+            use anyremote_windows_control::SourcePointerMove;
+            match view
+                .input
+                .try_move_held_pointer_in_source(*epoch, &current, p)?
+            {
+                SourcePointerMove::OutsideSource => {
+                    // An ordered boundary sample owns no submitted native endpoint.
+                    if press.submitted.take().is_some() {
+                        crate::diagnostic!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "drag_left_source", "attachment": req.attachment,
+                                "request_id": req.id, "hit": q.request,
+                            })
+                        );
+                    }
+                    return Ok(());
+                }
+                SourcePointerMove::Submitted(point) => Some(point),
+                SourcePointerMove::AwaitingObservation => None,
+            }
         };
         match delivered {
             Some(delivered) => {

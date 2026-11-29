@@ -5,6 +5,37 @@ fn hwnd(value: usize) -> HWND {
 }
 
 #[test]
+fn an_outside_sample_cannot_release_at_the_last_native_move() {
+    for route in [Route::MotionOnly, Route::Ready] {
+        let mut position = ReceiverPosition::submitted(true);
+        position.park(route).unwrap();
+        position.park(route).unwrap();
+        assert!(matches!(
+            position.require_landing(),
+            Err(Error::OutsideTarget)
+        ));
+        // A new tracker observation alone has no submitted return pixel.
+        assert!(matches!(
+            position.park(Route::AwaitingEvidence),
+            Err(Error::StateChanged)
+        ));
+        assert!(position.require_landing().is_err());
+        position = ReceiverPosition::submitted(true);
+        assert!(position.require_landing().is_ok());
+    }
+}
+
+#[test]
+fn an_unwitnessed_transition_does_not_park_an_existing_press() {
+    let mut position = ReceiverPosition::submitted(false);
+    assert!(matches!(
+        position.park(Route::AwaitingEvidence),
+        Err(Error::StateChanged)
+    ));
+    assert!(position == ReceiverPosition::BeforeMove);
+}
+
+#[test]
 fn family_removal_preserves_only_the_current_root_route() {
     for capture in [CaptureRoute::None, CaptureRoute::Scoped] {
         assert!(retain_root_press(capture, false, |_| panic!("no system receiver")).is_ok());

@@ -33,6 +33,41 @@ pub(super) enum CaptureRoute {
     System(HWND),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverPosition {
+    BeforeMove,
+    Submitted,
+    Outside,
+}
+
+impl ReceiverPosition {
+    fn park(&mut self, observed: Route) -> Result<(), Error> {
+        match observed {
+            Route::Ready | Route::MotionOnly => {
+                *self = Self::Outside;
+                Ok(())
+            }
+            Route::AwaitingEvidence => Err(Error::StateChanged),
+        }
+    }
+
+    fn submitted(system_receiver: bool) -> Self {
+        if system_receiver {
+            Self::Submitted
+        } else {
+            Self::BeforeMove
+        }
+    }
+
+    fn require_landing(self) -> Result<(), Error> {
+        if self == Self::Outside {
+            Err(Error::OutsideTarget)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn capture_route(
     captures: [HWND; 2],
     mut authorized: impl FnMut(HWND) -> Result<bool, Error>,
@@ -68,7 +103,7 @@ pub(super) struct Drag {
     confirmed_in_target: bool,
     last_position: POINT,
     press_position: Option<POINT>,
-    last_move_to_receiver: bool,
+    position: ReceiverPosition,
     invalid: bool,
 }
 
@@ -103,7 +138,7 @@ impl Drag {
             confirmed_in_target: false,
             last_position: point,
             press_position,
-            last_move_to_receiver: false,
+            position: ReceiverPosition::BeforeMove,
             invalid: false,
         })
     }
@@ -172,7 +207,7 @@ impl Drag {
                 self.press_position = None;
             }
             self.last_position = point;
-            self.last_move_to_receiver = system_receiver;
+            self.position = ReceiverPosition::submitted(system_receiver);
         }
     }
 
@@ -251,6 +286,18 @@ impl Drag {
         witnessed_route(observation, &mut self.confirmed_in_target)
     }
 
+    pub(super) fn park(
+        &mut self,
+        epoch: u64,
+        current: &WindowSnapshot,
+        capture: HWND,
+    ) -> Result<(), Error> {
+        // Windows stays at its last submitted pixel. Revalidate the live
+        // receiver there even for consecutive outside samples.
+        let observed = self.route(epoch, current, capture, self.last_position)?;
+        self.position.park(observed)
+    }
+
     pub(super) fn release(
         &mut self,
         epoch: u64,
@@ -259,6 +306,7 @@ impl Drag {
         cursor: POINT,
         presented: impl FnOnce() -> Option<(WindowId, ScreenPoint)>,
     ) -> Result<(), Error> {
+        self.position.require_landing()?;
         let route = self.route(epoch, current, capture, cursor)?;
         if route != Route::MotionOnly {
             return route.require_up();
@@ -279,7 +327,7 @@ impl Drag {
         let same_source = belongs(current.hwnd, hit)
             && unsafe { GetWindowThreadProcessId(hit, None) } == self.thread;
         source_release(
-            self.last_move_to_receiver,
+            self.position == ReceiverPosition::Submitted,
             Some(endpoint),
             cursor,
             same_source,
@@ -296,6 +344,7 @@ impl Drag {
         current: &WindowSnapshot,
         destination: POINT,
     ) -> Result<(), Error> {
+        self.position.require_landing()?;
         self.scope(epoch, current)?;
         self.destination(current, destination)?;
         let receiver = self.receiver.as_ref().ok_or(Error::OutsideTarget)?.hwnd();

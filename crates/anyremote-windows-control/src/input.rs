@@ -198,6 +198,20 @@ pub enum HeldPointerMove {
     AwaitingObservation,
 }
 
+/// Outcome of a signed movement during a press mapped to one source window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum SourcePointerMove {
+    /// Windows accepted a movement to this physical pixel.
+    Submitted(ScreenPoint),
+    /// No input was submitted. Retry on a fresh observation within the current deadline.
+    AwaitingObservation,
+    /// The user's pointer left the source during a witnessed system data drag.
+    /// The native pointer stayed put. An in-source movement must actually be
+    /// submitted before the receiver can accept an owned release again.
+    OutsideSource,
+}
+
 impl HeldPointerMove {
     fn from_submission(point: Option<ScreenPoint>) -> Self {
         if point.is_some() {
@@ -802,6 +816,84 @@ impl InputController {
         bounds: HeldPointerBounds,
     ) -> Result<Option<ScreenPoint>, ControlError> {
         self.try_held_move(epoch, geometry, point, MotionBounds::Held(bounds))
+    }
+
+    /// Updates a press mapped to one window, using the original signed point.
+    ///
+    /// Ordinary capture follows [`HeldPointerBounds::OrdinaryClient`]. During
+    /// a witnessed system drag a move outside the source suspends motion without
+    /// injecting a fitted pixel. Pass subsequent movements in order, including
+    /// the actual return to the source. [`SourcePointerMove::OutsideSource`]
+    /// supplies no screen position for a release. This operation never cancels
+    /// or completes a native data transfer. Observation waits, epoch checks and
+    /// failure cleanup follow [`Self::try_move_held_pointer`].
+    pub fn try_move_held_pointer_in_source(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+    ) -> Result<SourcePointerMove, ControlError> {
+        self.check_epoch(epoch)?;
+        if point.x < 0
+            || point.y < 0
+            || point.x as u32 >= geometry.client.width()
+            || point.y as u32 >= geometry.client.height()
+        {
+            match self.park_system_drag(epoch, geometry, point) {
+                Ok(true) => return Ok(SourcePointerMove::OutsideSource),
+                Ok(false) => {}
+                Err(Error::StateChanged | Error::StaleGeometry) => {
+                    return Ok(SourcePointerMove::AwaitingObservation);
+                }
+                Err(error) => return Err(self.fail(error)),
+            }
+        }
+        self.try_move_held_pointer_with_receipt(
+            epoch,
+            geometry,
+            point,
+            HeldPointerBounds::OrdinaryClient,
+        )
+        .map(|receipt| match receipt {
+            Some(point) => SourcePointerMove::Submitted(point),
+            None => SourcePointerMove::AwaitingObservation,
+        })
+    }
+
+    fn park_system_drag(
+        &self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ClientPoint,
+    ) -> Result<bool, Error> {
+        let [(Button::Left, PointerTarget::Window(origin, _))] = self.pointer_targets.as_slice()
+        else {
+            return Ok(false);
+        };
+        if origin.id() != geometry.id || !self.only_left_owned() {
+            return Ok(false);
+        }
+        let current = self.pointer_geometry(geometry)?;
+        let requested = screen_point(&current, point)?;
+        if current.client.contains(requested.x, requested.y) {
+            return Err(Error::StaleGeometry);
+        }
+        let captures = [
+            gui_info(current.thread_id)?.hwndCapture,
+            gui_info(0)?.hwndCapture,
+        ];
+        let route = system_drag::capture_route(captures, |hwnd| {
+            self.keyboard.backend().contains_native(hwnd)
+        })?;
+        let system_drag::CaptureRoute::System(receiver) = route else {
+            return Ok(false);
+        };
+        self.system_drag
+            .borrow_mut()
+            .as_mut()
+            .ok_or(Error::OutsideTarget)?
+            .park(epoch, &current, receiver)?;
+        Ok(true)
     }
 
     /// Moves the held pointer for a native root window move or resize, reporting
