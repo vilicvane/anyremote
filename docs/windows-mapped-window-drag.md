@@ -408,6 +408,16 @@ Host 从 `ad6249d` 起，已确认的原生拖动离开源窗口时保留此次�
 
 UI2 和 ID4 在同一扇测试窗、同一次连接中连续操作。第一笔拖回窗内接收区，应用收到一次 Drop、结果 Copy，随后文本框收到数字 6。第二笔在宽 884 像素的映射右侧 (960,180) 松手。远端指针还在起点，左键按下，系统持有捕获。Host `4cc8c35` 拒绝的是移动请求 78，并报告清理未完成。测试用的源应用随即应实验指令取消这笔操作，未发生 Drop，无需人工补 UP，原映射的下一次点击和数字 6 到达了文本框。第三笔全程在窗内，移动请求 94 同样被拒绝，也需要源应用取消。两笔首拒都发生在实际投放前。这三个结果分别验证普通投放、源配合后的恢复，以及仍可复现的输入中断。[客户端窗外松手](../artifacts/mapped-drag-exit-20261129/source-operation/de-end-v2-out-01/local-outcome.json) · [应用三笔结果](../artifacts/source-drag-end-20261130/paired-02-source.log) · [Host 拒绝原因](../artifacts/source-drag-end-20261130/paired-02-host.log)
 
+#### 第一笔移动的原生坐标
+
+在 ID4 的 2944×1080 双屏桌面上，控制库将按下位置换算为屏幕物理像素 (203,216)，Windows 实际把光标落在 (203,215)。下一笔移动因起点不一致被拒绝。只移动鼠标也能复现此偏差。在相同虚拟桌面、相同输入值下，调用线程不感知 DPI 时，使用像素中心的 8 个点中有 6 个偏移。用每显示器 DPI 感知 V2 调用 `SendInput`，5 组取值各测 8 个点，40 次实际光标位置均等于请求值。[首笔移动的原始读数](../artifacts/source-drag-end-20261130/first-motion-02.trace.log) · [线程 DPI 和实际光标位置对照](../artifacts/source-drag-end-20261130/pixel-awareness-01.log)
+
+Host `e410b68` 在实际提交绝对鼠标输入时保留物理像素上下文。修正后，在同一 WinRT 测试应用上连续两笔窗内拖放都收到 Copy，其中一笔紧接着文本输入。另两笔起点坐标准确，在处理 Windows 拖动开始事件时被拒绝。两次事件的系统时间戳都与 Host 建立观察的时刻相同。复测时须分别记录物理落点、事件顺序、应用的投放结果和下一次输入。[修正后的坐标](../artifacts/source-drag-end-20261130/dpi-fixed-eight-pixels.log) · [四笔操作结果](../artifacts/source-drag-end-20261130/dpi-fixed-first-motion.log) · [事件与按下的时间戳](../artifacts/source-drag-end-20261130/dpi-fixed-first-motion-events.log)
+
+用客户端 `1bb72c7` 和 Host `e410b68` 在双机上重复同窗测试，第一笔落在 (628,313)，源收到一次 Drop 和 Copy，随后收到数字 6。第二笔在准确的起点 (203,216) 停住，Host 拒绝移动请求 78，原应用取消这笔操作后才释放捕获。这次正式包的回执记录了首拒和坐标，未记录原生事件相对于按下的时间戳。[两笔操作的源端结果](../artifacts/source-drag-end-20261130/paired-03-source.log) · [源端鼠标状态](../artifacts/source-drag-end-20261130/paired-03-snapshots.jsonl)
+
+同一对发行包上另外只映射一扇原版 Terminal。在 1113×627 的映射右侧 72 像素松手，客户端的落点为 (1185,125)。Host 收到同一按下 29 的松手请求 68，目标为空，在已确认的布局外，返回清理未完成。此时原窗口仍有 A/B 两页，源端光标停在屏幕 (1283,302)，左键按下，两条输入队列仍由同一个系统窗口捕获。实际松手已传到 Host，这一笔在远端投递前被拒绝。[客户端实际松手](../artifacts/mapped-drag-exit-20261129/de-end-e410-term-out01/local-outcome.json) · [Host 的松手回执](../artifacts/source-drag-end-20261130/terminal-e410-host.log) · [Terminal 的标签和捕获](../artifacts/source-drag-end-20261130/terminal-e410-out.jsonl)
+
 ## 完整桌面里的窗外松手
 
 通过远端组菜单打开一台显示器后，应用外的桌面像素也属于这张映射。客户端在移动和松手时核对本地鼠标实际覆盖的视频表面，先交付最后一步移动，再交付同一落点的松手。鼠标被本地窗口遮住或离开显示器画面时，客户端请求清理当前输入。这项操作沿用完整桌面的授权范围。[原生鼠标采样](../apps/debug-client/src/viewer_pointer.rs) · [落点和画面版本](../apps/debug-client/src/drag.rs)
