@@ -324,26 +324,6 @@ fn actor_one_failed_read_recovers_for_original_subscribers_without_shell_replay(
     });
 }
 
-// Native field polling can advance revisions after the hook marker. Run the
-// ordinary observation loop to seal the catalog, without replaying any Shell
-// notification or rewriting the actor's observed revision.
-fn settle(runtime: &mut Runtime) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        runtime.observe();
-        assert!(runtime.catalog_fault.is_none());
-        if runtime.observation_recovery.is_none() && runtime.observed == runtime.tracker.revision()
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "catalog observation did not settle"
-        );
-        std::thread::yield_now();
-    }
-}
-
 // Native negative cases need an actual stable fact, not a transient rejection
 // that could mask the predicate under test. This bounded read-only fixture
 // observation does not retry a Shell hint or any native mutation.

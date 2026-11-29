@@ -75,6 +75,24 @@ fn complete_pending(model: &mut Model) -> Vec<Hint> {
 #[path = "shell_redraw_tests.rs"]
 mod lost_redraw;
 
+// Native field observations can arrive during initial authorization or after
+// a hook marker. Wait for the actor to publish the current catalog revision.
+fn settle(runtime: &mut Runtime) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let observation = runtime.require_observed();
+        assert!(runtime.catalog_fault.is_none());
+        if observation.is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "catalog observation did not settle: {observation:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn exact_flash_authorized_roots_only_and_bounded_coalescing() {
     let mut m = model();
@@ -470,7 +488,7 @@ mod actor {
             runtime.catalog.authorize(target.clone(), false).unwrap();
         }
         runtime.observed = 0;
-        runtime.require_observed().unwrap();
+        settle(&mut runtime);
         assert!(
             targets
                 .iter()
