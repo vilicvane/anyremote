@@ -60,6 +60,7 @@ struct MotionDestination {
     point: POINT,
     translation_revision: Option<u64>,
     system_receiver: bool,
+    source_motion: Option<system_drag::CapturedMotion>,
 }
 
 #[derive(Clone, Copy)]
@@ -1269,6 +1270,7 @@ impl InputController {
             point,
             translation_revision,
             system_receiver,
+            source_motion,
         } = prepared.destination;
         if let [(Button::Left, PointerTarget::Window(root, motion))] =
             self.pointer_targets.as_mut_slice()
@@ -1277,7 +1279,7 @@ impl InputController {
             motion.submitted(translation_revision);
         }
         if let Some(drag) = self.system_drag.borrow_mut().as_mut() {
-            drag.moved(prepared.window, point, system_receiver);
+            drag.moved(prepared.window, point, system_receiver, source_motion);
         }
         Ok(ScreenPoint {
             x: point.x,
@@ -1381,6 +1383,7 @@ impl InputController {
                         point: root_motion::reachable(point, current, move_grip)?,
                         translation_revision: move_grip.map(|_| current.input_revision),
                         system_receiver: false,
+                        source_motion: None,
                     }));
                 }
                 if location_frame.is_some() {
@@ -1394,6 +1397,17 @@ impl InputController {
             point,
             translation_revision: None,
             system_receiver: matches!(route, system_drag::CaptureRoute::System(_)),
+            source_motion: if allow_system
+                && self.only_left_owned()
+                && route == system_drag::CaptureRoute::Scoped
+            {
+                self.system_drag
+                    .borrow()
+                    .as_ref()
+                    .and_then(|drag| drag.source_motion(current, point, captures))
+            } else {
+                None
+            },
         };
         if let system_drag::CaptureRoute::System(capture) = route {
             if !allow_system || !self.only_left_owned() {

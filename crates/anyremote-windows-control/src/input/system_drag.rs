@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) mod interest;
 mod receiver;
+mod transfer;
+pub(super) use transfer::Motion as CapturedMotion;
 mod visual;
 pub use visual::DragVisual;
 pub(crate) mod witness;
@@ -65,6 +67,7 @@ pub(super) struct Drag {
     receiver: Option<receiver::Receiver>,
     confirmed_in_target: bool,
     last_position: POINT,
+    press_position: Option<POINT>,
     last_move_to_receiver: bool,
     invalid: bool,
 }
@@ -83,6 +86,13 @@ impl Drag {
         let visual = observe_visual
             .then(|| visual::Observer::arm(&root, thread, epoch))
             .flatten();
+        // A source capture inherited from before DOWN cannot witness a transfer.
+        let press_position = [gui_info(thread), gui_info(0)]
+            .iter()
+            .all(|info| info.as_ref().is_ok_and(|info| info.hwndCapture.0.is_null()))
+            .then_some(point)
+            // SAFETY: Read-only observation of the physical button before injection.
+            .filter(|_| unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0);
         Some(Self {
             root,
             thread,
@@ -92,6 +102,7 @@ impl Drag {
             receiver: None,
             confirmed_in_target: false,
             last_position: point,
+            press_position,
             last_move_to_receiver: false,
             invalid: false,
         })
@@ -143,13 +154,68 @@ impl Drag {
 
     // Called only after SendInput accepted the exact normalized pixel. This is
     // submitted position ownership, not a claim that the APP processed a MOVE.
-    pub(super) fn moved(&mut self, window: WindowId, point: POINT, system_receiver: bool) {
+    pub(super) fn moved(
+        &mut self,
+        window: WindowId,
+        point: POINT,
+        system_receiver: bool,
+        sample: Option<transfer::Motion>,
+    ) {
         if window != self.root.id() {
             self.invalid = true;
         } else {
+            if let Some(sample) = sample {
+                self.witness.record_motion(sample.clone());
+                if let Some(observer) = &mut self.visual {
+                    observer.record_motion(sample);
+                }
+                self.press_position = None;
+            }
             self.last_position = point;
             self.last_move_to_receiver = system_receiver;
         }
+    }
+
+    pub(super) fn source_motion(
+        &self,
+        current: &WindowSnapshot,
+        point: POINT,
+        captures: [HWND; 2],
+    ) -> Option<transfer::Motion> {
+        let down = self.press_position?;
+        if self.invalid
+            || self.receiver.is_some()
+            || current.id != self.root.id()
+            || captures[0].0.is_null()
+            || captures[0] != captures[1]
+        {
+            return None;
+        }
+        // SAFETY: Only the desktop's drag thresholds are read.
+        let (dx, dy) = unsafe {
+            (
+                GetSystemMetrics(SM_CXDRAG).max(1),
+                GetSystemMetrics(SM_CYDRAG).max(1),
+            )
+        };
+        if point.x.abs_diff(down.x) < dx as u32 && point.y.abs_diff(down.y) < dy as u32 {
+            return None;
+        }
+        self.destination(current, point).ok()?;
+        let origin = PointerOrigin::from_hit(self.root.clone(), captures[0]).ok()?;
+        if origin.thread_id() != self.thread {
+            return None;
+        }
+        // SAFETY: Monotonic clock shared with out-of-context WinEvent timestamps.
+        let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+        if origin.capture().ok()?? != captures[0] || gui_info(0).ok()?.hwndCapture != captures[0] {
+            return None;
+        }
+        Some(transfer::Motion {
+            origin,
+            tick,
+            hwnd: captures[0].0 as usize,
+        })
     }
 
     pub(super) fn route(

@@ -194,6 +194,68 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
 }
 
 #[test]
+fn native_capture_transfer_requires_the_uninterrupted_original_source() {
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let root = Window::new(None);
+        let child = Window::new(Some(root.0));
+        let other = Window::new(None);
+        let receiver = Window::new(None);
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(root.0).unwrap();
+        let tid = tracked.snapshot().unwrap().thread_id;
+        for (record_move, competing, expected) in [
+            (true, false, Observation::SourceCaptured),
+            (false, false, Observation::Pending),
+            (true, true, Observation::Pending),
+        ] {
+            let mut witness = Witness::arm(tracked.clone(), tid, 1).unwrap();
+            witness.committed();
+            next_tick();
+            // Motion insertion is modeled; no global input is sent.
+            // SAFETY: Only this test thread's own hidden windows acquire mouse capture.
+            unsafe { SetCapture(child.0) };
+            if record_move {
+                witness.record_motion(crate::input::system_drag::CapturedMotion {
+                    origin: PointerOrigin::from_hit(tracked.clone(), child.0).unwrap(),
+                    hwnd: child.0.0 as usize,
+                    // SAFETY: A read-only timestamp from the WinEvent clock.
+                    tick: unsafe { GetTickCount() },
+                });
+            }
+            // SAFETY: Release only our own capture on the private desktop.
+            unsafe { ReleaseCapture().unwrap() };
+            if competing {
+                // SAFETY: Simulate a competing root with the same native thread.
+                unsafe {
+                    SetCapture(other.0);
+                    ReleaseCapture().unwrap()
+                };
+            }
+            // SAFETY: This window stands in for the independently checked broker.
+            unsafe { SetCapture(receiver.0) };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let before = tracker.revision();
+                let observed = witness.observe(1, receiver.0).unwrap();
+                if witness.model.capture.is_some() {
+                    assert_eq!(observed, expected);
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero());
+                tracker.wait_for_change(before, Some(remaining)).unwrap();
+            }
+            // SAFETY: End the test's own capture before arming the following press.
+            unsafe { ReleaseCapture().unwrap() };
+            wait(&mut witness, &tracker, receiver.0, Observation::Ended);
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn another_root_same_thread_and_changed_press_are_never_admitted() {
     std::thread::spawn(|| {
         let _desktop = Desktop::new();

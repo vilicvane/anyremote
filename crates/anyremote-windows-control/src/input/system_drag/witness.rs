@@ -271,7 +271,7 @@ impl Model {
     }
 }
 
-fn not_before(time: u32, earlier: u32) -> bool {
+pub(super) fn not_before(time: u32, earlier: u32) -> bool {
     time.wrapping_sub(earlier) < (1 << 31)
 }
 
@@ -286,6 +286,7 @@ pub(super) struct Witness {
     source: Option<PointerOrigin>,
     target: Option<PointerOrigin>,
     model: Model,
+    transfer: super::transfer::Transfer,
     visual_reader: bool,
 }
 
@@ -328,6 +329,7 @@ impl Witness {
             source: None,
             target: None,
             model: Model::default(),
+            transfer: Default::default(),
             visual_reader,
         })
     }
@@ -337,6 +339,10 @@ impl Witness {
             self.model.invalid = true;
         }
         self.committed = true;
+    }
+
+    pub(super) fn record_motion(&mut self, motion: super::transfer::Motion) {
+        self.transfer.record_motion(motion);
     }
 
     pub(super) fn admit_visual(&self, hwnd: usize) -> bool {
@@ -390,6 +396,7 @@ impl Witness {
                 self.model.invalid = true;
                 break;
             }
+            self.transfer.event(event, self.boundary, receiver);
             if matches!(
                 event.kind,
                 EVENT_OBJECT_DRAGSTART
@@ -427,7 +434,19 @@ impl Witness {
             self.model.event(event, self.boundary, receiver);
         }
         self.root.validate()?;
-        Ok(self.model.observe())
+        let observation = self.model.observe();
+        // This source need not implement a drop-target provider. The alternate
+        // proof never supplies ENTER or an accepted drop destination.
+        if observation == Observation::Pending
+            && self
+                .model
+                .capture
+                .is_some_and(|capture| self.transfer.witnessed(capture))
+        {
+            Ok(Observation::SourceCaptured)
+        } else {
+            Ok(observation)
+        }
     }
 
     fn matches_capture_thread(&self, event: Event, receiver: usize) -> bool {

@@ -87,6 +87,10 @@ impl Observer {
         self.witness.committed();
     }
 
+    pub(super) fn record_motion(&mut self, motion: super::transfer::Motion) {
+        self.witness.record_motion(motion);
+    }
+
     pub(super) fn current(
         &mut self,
         root: &TrackedWindow,
