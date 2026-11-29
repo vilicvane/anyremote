@@ -204,6 +204,35 @@ UI2／VIEW2 使用同一发行版 `476fbc4` 做了三次换序：源窗口弹出
 
 另一次快拖后，原窗只剩 B，前台换了窗口。B 收到了紧邻松手的 L，稍后向原映射发送 M 时，Host 报告该映射已经失去输入权。对照实验绕过 AnyRemote，直接在同一台机器把 A 拖到 B 宽度的 72%。一次原窗换序成功，第一个 L 仍由 B 收到，随后的 M 进入 A；另一次极短的原生手势中，A 移到了新的前台窗口，B 留在原窗。两次都已释放左键和捕获。诊断时应核实松手后的实际窗口、选中标签和每个键的接收者。[旧映射失去输入权](../artifacts/terminal-post-drop-20261128/run-e77f5d30bd03/results/events.jsonl) · [原生同窗换位](../artifacts/terminal-post-drop-20261128/run-dfff1ad2b55c/native-result.json) · [原生拆窗](../artifacts/terminal-post-drop-20261128/run-99eeb4443d39/native-result.json)
 
+#### 拖出原窗再返回
+
+两机使用 `ad6249d` Host 时，UI2 从 Terminal 的 B 标签按下，横拖到映射左侧 70 像素，再回到原窗 x=48 松手。Host 在第 54 笔移动确认越界，将远端指针留在上次送到 Windows 的位置。回窗后的移动正常到达；原根 HWND 1966224 上的顺序从 A/B 变为 B/A，前台仍属原根，源端左键已抬且无鼠标捕获。这个路径要求原按下绑定的同窗系统拖放仍有效。原生窗口移动、缩放继续使用各自的捕获路径。[客户端物理轨迹](../artifacts/mapped-drag-exit-20261129/de-term-cf5-return/local-outcome.json) · [Host 越界记录](../artifacts/drag-outside-20261129/paired-return-host.log) · [源端标签顺序和鼠标状态](../artifacts/drag-outside-20261129/paired-return.json)
+
+若用户直接在映射外松手，最后一个窗内像素可能仍会接收 Copy。Host 保留原权限，`supports_source_landing` 继续关闭。ID4 在自建 XAML 的有效投放区得到以下结果：
+
+| 操作 | 源应用与 Windows 的实际结果 |
+| --- | --- |
+| 向当前系统拖放的捕获 HWND 发 `WM_CANCELMODE` | 调用成功返回，左键和捕获仍在。随后实验在原有效位置松手，应用收到一次 Drop/Copy。 |
+| 让 Host 自有的后台控件请求鼠标捕获 | 控件读到自己的 HWND，源线程和前台线程仍报告原系统捕获。释放自有捕获后，原有效位置仍可完成 Copy。 |
+| 在有效位置按住 Esc，跨过物理松手再抬 Esc | XAML 返回 None，实际没有 Drop。Terminal 的鼠标捕获也在松手前消失，但 B 已拆成另一个前台根窗；核实新窗属于本次测试后，实验单独归还了仍按着的左键。 |
+| 指针不动，在两个同意参加测试的拒收窗口间改变遮挡 | 第一扇失去悬停，第二扇收到 Enter；移开第二扇后第一扇再获 Enter。两窗始终拒收且均未读取拖动内容。 |
+
+以上对照分别记录投放结果、原生捕获与物理按键。源应用可提供与本次操作绑定的取消及完成回执；对任意已打开应用，公开的 `CoreDragDropManager` 没有按捕获 HWND 取消第三方当前操作的接口。系统键盘事件按键盘焦点路由，鼠标捕获读数不能将 Esc 绑定到这一次操作。[原生试验记录](../artifacts/drag-outside-20261129/native/) · [CoreDragDropManager](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.datatransfer.dragdrop.core.coredragdropmanager) · [键盘焦点与输入](https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input)
+
+普通桌面目录为每个独立根窗分配自己的 `app_id`。从 Host `7614350` 起，`WindowInfo.process_start_time` 可携带已保留进程句柄的创建 FILETIME；客户端在同一次连接中与 PID 一起使用，识别同一进程后来创建的其他根窗。该字段可缺省。每扇新窗仍须出现在授权目录并通过独立的 Attach。
+
+ID4 开启普通整桌面发现后，原 Terminal 根 1966224 留下 A，新根 3867678 带走 B。两根的 PID 和创建时间相同，目录 `app_id` 分别为 3 和 7。UI2 的 `e4b05b7` 客户端自动映射新根并呈现 B 的首帧。另一款测试编辑器在没有任何映射时新建第 3 窗，客户端保持 Terminal 映射；映射编辑器第 1 窗并在编辑区按 Ctrl+N 后，第 4 窗自动呈现，已有的第 2、3 窗保持收起。[源端拆出的两个根](../artifacts/drag-outside-20261129/paired-tearout.json) · [编辑器各窗的进程寿命](../artifacts/drag-outside-20261129/paired-editor-roots.json) · [客户端拆窗验收](../artifacts/mapped-drag-exit-20261129/follow-term-after.json) · [编辑器新窗验收](../artifacts/mapped-drag-exit-20261129/follow-editor-warm-ctrl-n.json)
+
+只映射 B 并拖走它的最后一个标签时，Terminal 会销毁 B 的原窗口，然后在同一进程另开一窗。旧客户端 `e4b05b7` 在这段间隔漏接了新窗。专机用同源诊断 Host 重现时，目录修订 93 只移除了窗 16，Host 依次发送附件 1 的 `SourceClosed`、`WindowClosed(16)` 和 `AppClosed(6)`。客户端随后发出的第 71 号目录查询已成功返回，当时新 B 仍未出现。修订 116 才新增窗 231，进程寿命与旧窗一致。因此，单扇映射自然退役和一次目录快照均不足以证明源进程结束。[按入队顺序记录的事件](../artifacts/drag-outside-20261129/follow-trace-01/replacement.jsonl) · [新窗口及原生鼠标状态](../artifacts/drag-outside-20261129/follow-trace-01/native.json)
+
+在两台专机换回原样发行包（Host `7614350`、客户端 `a16e9ec`）后，同样的操作使原 B 窗口 1836082 消失，新 B 窗口 2032634 成为前台。两者的 PID 和创建时间一致。客户端自动映射目录窗 289，呈现 1113 × 627 画面，A 和已有编辑器窗口仍收起。松手后源端左键已抬，两个 Terminal 窗口均无鼠标捕获。[源端窗口与标签](../artifacts/drag-outside-20261129/paired-final-replacement.json) · [客户端目录与映射](../artifacts/mapped-drag-exit-20261129/de-final-single-state.json) · [新 B 的实际画面](../artifacts/mapped-drag-exit-20261129/de-final-single-picture/before.png)
+
+同一对发行包也验证了主动停止跟随。映射编辑器第 1 窗后，Ctrl+N 新建的第 6 窗出现；启动器在前台时，源端新建的第 7 窗在后台映射。用户关闭所有编辑器映射后再新建第 8 窗，客户端列出了它并保持收起。[编辑器源窗](../artifacts/drag-outside-20261129/paired-final-editors.json) · [后台映射](../artifacts/mapped-drag-exit-20261129/de-final-background-state.json) · [关闭后的目录](../artifacts/mapped-drag-exit-20261129/de-final-after-close-state.json)
+
+这对发行包在窗外直接松手的用例仍失败。UI2 在宽 1113 像素的窗口内按下 B，在 x=1190 松手，本地左键与捕获都已释放。Host 将第 262 笔移动停在最后一个源内点 (1903,219)，ID4 此时仍按着左键，DataExchangeHost 仍有捕获。专机核实前台及该点都属于同一测试窗口后，原位归还了一次左键；Terminal 随后拆出了新 B。该操作属于实验收尾。单窗模式下完成标签换序，请先将鼠标移回源标签栏，再松手。[本地松手坐标](../artifacts/mapped-drag-exit-20261129/de-final-terminal-outside-drag/local-outcome.json) · [Host 越界记录](../artifacts/drag-outside-20261129/paired-final-host.log) · [源端未释放的捕获](../artifacts/drag-outside-20261129/paired-outside-up.json) · [单次收尾](../artifacts/drag-outside-20261129/paired-outside-recovery.log)
+
+A9457 空闲后归还旧会话，旧 Host 正常退出。Host `7614350` 使用原配对、原启动项和原硬件编码模式接管原端口。工作站 `a16e9ec` 在后台自动建立新服务的第一个连接，原 Terminal 进程和 Session 0 转发均保留。Host 的 15 项本地等价检查全部通过，Windows 共 1186 项通过，26 项沿用原有忽略；GitHub 工作流保持停用。两项源码改动均尝试了独立审查，服务因余额不足返回 HTTP 403，未产生评审意见。[本地检查](../artifacts/drag-outside-20261129/local-7614350.json) · [原配对接管](../artifacts/drag-outside-20261129/switch-7614350/start.json) · [远端重连](../artifacts/drag-outside-20261129/switch-7614350/reconnected.json) · [工作站后台启动](../artifacts/mapped-drag-exit-20261129/workstation-updated.json)
+
 #### 窗口状态
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。已显示的活动映射在普通窗口和最大化之间切换时，客户端先用本地还原位置或显示器工作区计算目标客户区，向 Host 请求对应视口。首幅满足本次视口应答的画面呈现后，客户端才调整本地外框，并核对实际客户区与 DPI。反映远端状态不会向源端再次发送最大化或还原。
