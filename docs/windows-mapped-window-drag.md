@@ -400,6 +400,14 @@ Host 从 `ad6249d` 起，已确认的原生拖动离开源窗口时保留此次�
 
 同一对发行包还单独测试了 Windows Terminal。仅映射一扇含 A、B 两个标签的普通窗口，选中 B，从客户区 (368,25) 起拖，在 1113 像素宽的画面右侧 (1185,125) 松手。客户端实际左键已抬起，本地捕获为零。源端光标停在原窗口内，两个标签仍在原窗，远端左键仍按下，两条输入队列仍由系统拖放窗口捕获。这个版本没有解决 Terminal 在本地空白处松手。[客户端鼠标和捕获回执](../artifacts/mapped-drag-exit-20261129/de-layout-565-term-out-01/local-outcome.json) · [松手后的原生窗口和按键](../artifacts/mapped-layout-20261130/terminal-gap-01/after-outside.txt)
 
+### 松手所在的像素和拖放操作的终态
+
+验证分支客户端 `1bb72c7` 将一次物理松手、屏幕坐标和当时指针下的映射作为同一条事件入队。这样在按下仍等待命中回执时快速松手，也能用按下那一刻的坐标系换算终点。如果最后一步位移只出现在松手事件中，先发送这一步，再发送 UP。如果指针没动、下方窗口换了，UP 携带此刻的落点。原生窗口回归覆盖 A 持有鼠标捕获、在 B 上松手，发送回归同时检查 A 的有符号坐标和 B 自己的画面像素。[原生窗口回归](https://github.com/vilicvane/anyremote/blob/1bb72c7fd8656c02e931ab2a72ad8999c1c07a5d/apps/debug-client/src/viewer_popup_test.rs) · [输入发送回归](https://github.com/vilicvane/anyremote/blob/1bb72c7fd8656c02e931ab2a72ad8999c1c07a5d/apps/debug-client/src/core/tests.rs)
+
+远端另用自有 WinRT 源直接检查操作结果。指针已经停在接受 Copy 的区域时，源应用对这一笔 `StartDragAsync` 返回的对象调用 `Cancel()`。目标收到 Leave，源收到 `DropCompleted(None)`，鼠标捕获已清，左键在真正松手前仍按着。旧操作的取消请求到达下一笔时，测试源忽略它，新操作正常 Copy。外部进程用源窗口和子窗口向 Windows 取得视图管理器，两个管理器都未提供源应用持有的异步操作接口。普通 Terminal 仍缺少该操作的可用外部入口。[源操作、Drop 和后续按键](../artifacts/source-drag-end-20261130/native-operation-03.log) · [外部进程的接口实测](../artifacts/source-drag-end-20261130/peer-interop-03.log)
+
+UI2 和 ID4 在同一扇测试窗、同一次连接中连续操作。第一笔拖回窗内接收区，应用收到一次 Drop、结果 Copy，随后文本框收到数字 6。第二笔在宽 884 像素的映射右侧 (960,180) 松手。远端指针还在起点，左键按下，系统持有捕获。Host `4cc8c35` 拒绝的是移动请求 78，并报告清理未完成。测试用的源应用随即应实验指令取消这笔操作，未发生 Drop，无需人工补 UP，原映射的下一次点击和数字 6 到达了文本框。第三笔全程在窗内，移动请求 94 同样被拒绝，也需要源应用取消。两笔首拒都发生在实际投放前。这三个结果分别验证普通投放、源配合后的恢复，以及仍可复现的输入中断。[客户端窗外松手](../artifacts/mapped-drag-exit-20261129/source-operation/de-end-v2-out-01/local-outcome.json) · [应用三笔结果](../artifacts/source-drag-end-20261130/paired-02-source.log) · [Host 拒绝原因](../artifacts/source-drag-end-20261130/paired-02-host.log)
+
 ## 完整桌面里的窗外松手
 
 通过远端组菜单打开一台显示器后，应用外的桌面像素也属于这张映射。客户端在移动和松手时核对本地鼠标实际覆盖的视频表面，先交付最后一步移动，再交付同一落点的松手。鼠标被本地窗口遮住或离开显示器画面时，客户端请求清理当前输入。这项操作沿用完整桌面的授权范围。[原生鼠标采样](../apps/debug-client/src/viewer_pointer.rs) · [落点和画面版本](../apps/debug-client/src/drag.rs)
