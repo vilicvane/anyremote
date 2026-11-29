@@ -5,6 +5,7 @@ use anyremote_windows_control::ScreenPoint;
 
 fn press(original: &WindowSnapshot) -> Press {
     Press {
+        layout: None,
         query: release(original.clone(), Instant::now()).query,
         original: original.clone(),
         anchor: [original.client.left + 50, original.client.top + 50],
@@ -38,6 +39,7 @@ fn submitted(p: &Press, sample: &WindowSnapshot, delta: [i32; 2]) -> Submitted {
 
 fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant) -> State {
     let armed = Press {
+        layout: None,
         query: p.query,
         original: p.original.clone(),
         anchor: p.anchor,
@@ -97,6 +99,7 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
         let mut state = State::default();
         let p = press(&original);
         state.offered = Some(Offer {
+            layout_generation: None,
             query: p.query,
             original: original.clone(),
             anchor: p.anchor,

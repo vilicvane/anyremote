@@ -69,7 +69,7 @@ fn additional_button_uses_the_existing_press_without_restarting_the_epoch() {
 }
 
 #[test]
-fn observed_motion_can_only_report_its_source_or_no_target() {
+fn observed_motion_names_its_original_press_and_a_destination_in_its_own_frame() {
     let command = json!({"PointerMove":{"epoch":3,"mapping_id":2,"point":[-9,23]}});
     for over in [origin(), Value::Null] {
         let mut m = request(6, command.clone(), over);
@@ -79,7 +79,7 @@ fn observed_motion_can_only_report_its_source_or_no_target() {
         assert!(!valid(&m));
         m["observe_root_drag"] = json!(4);
         m["gesture"]["over"] = json!({"attachment":2,"mapping_id":2,"point":[1,3]});
-        assert!(!valid(&m));
+        assert!(valid(&m));
     }
     let mut offer = json!({"WindowHitTest":{"request_id":4,"attachment":1,"mapping_id":2,
         "window_id":7,"point":[17,23],"hit":"Client","supports_root_drag":true,
@@ -87,7 +87,20 @@ fn observed_motion_can_only_report_its_source_or_no_target() {
     let decode = |v: Value| from_value::<ServerEvent>(v).unwrap().validate().is_ok();
     assert!(!decode(offer.clone()));
     offer["WindowHitTest"]["supports_ordered_release"] = json!(true);
-    assert!(decode(offer));
+    assert!(decode(offer.clone()));
+    let legacy = from_value::<ServerEvent>(offer.clone()).unwrap();
+    assert!(
+        to_value(legacy).unwrap()["WindowHitTest"]
+            .get("layout_generation")
+            .is_none()
+    );
+    offer["WindowHitTest"]["layout_generation"] = json!(3);
+    assert!(decode(offer.clone()));
+    offer["WindowHitTest"]["supports_source_landing"] = json!(false);
+    assert!(!decode(offer.clone()));
+    offer["WindowHitTest"]["supports_source_landing"] = json!(true);
+    offer["WindowHitTest"]["layout_generation"] = json!(0);
+    assert!(!decode(offer));
 }
 
 #[test]

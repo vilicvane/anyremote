@@ -26,6 +26,7 @@ mod gesture;
 #[cfg(test)]
 mod held_move_tests;
 mod root_motion;
+mod source_capture;
 pub(crate) mod system_drag;
 use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
@@ -367,6 +368,7 @@ pub struct InputController {
     buttons: Buttons,
     // Provenance only. Buttons remains the sole accepted-DOWN state.
     pointer_targets: Vec<(Button, PointerTarget)>,
+    captured_control: Option<source_capture::Position>,
     gesture: RefCell<DesktopGesture>,
     system_drag: RefCell<Option<system_drag::Drag>>,
     observe_drag_visuals: bool,
@@ -431,6 +433,7 @@ impl InputController {
             }),
             buttons: Buttons::default(),
             pointer_targets: Vec::new(),
+            captured_control: None,
             gesture: RefCell::default(),
             system_drag: RefCell::default(),
             observe_drag_visuals: false,
@@ -690,6 +693,7 @@ impl InputController {
                     motion: Some(motion),
                 },
             )?;
+            self.captured_control = None;
             self.pointer_targets.push((
                 button,
                 PointerTarget::Window(target, WindowMotion::new(geometry)),
@@ -1067,6 +1071,7 @@ impl InputController {
                 },
             )?;
             if let Some((_, target)) = prepared {
+                self.captured_control = None;
                 self.pointer_targets.push((
                     button,
                     PointerTarget::Window(target, WindowMotion::new(geometry)),
@@ -1131,6 +1136,7 @@ impl InputController {
     }
 
     fn submit_button_up(&mut self, button: Button) -> Result<(), Error> {
+        self.captured_control = None;
         self.buttons.set(
             button,
             false,
@@ -1185,6 +1191,7 @@ impl InputController {
     /// If cancellation fails, buttons remain owned instead of completing a click.
     /// Failed releases stay owned and can be retried on the original desktop.
     pub fn release_all(&mut self) -> Result<(), CleanupError> {
+        self.captured_control = None;
         let keyboard = self.keyboard.release_all().err();
         let pointer = self.release_pointer().err();
         if keyboard.is_none() && pointer.is_none() {
@@ -1376,6 +1383,7 @@ impl InputController {
     }
 
     fn inject_pointer_motion(&mut self, prepared: PreparedMotion) -> Result<ScreenPoint, Error> {
+        self.captured_control = None;
         inject_mouse(prepared.input)?;
         let MotionDestination {
             point,

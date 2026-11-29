@@ -52,8 +52,9 @@ pub(crate) struct SourceDrag {
     press: u64,
     pub epoch: u64,
     pub supports_ordered_release: bool,
-    /// Actual DOWN request, only when the Host offered source-only landings.
-    pub landing_press: Option<RequestId>,
+    /// Physical landings are bound to the actual DOWN, not the preceding hit.
+    landing_press: Option<RequestId>,
+    layout_members: Vec<u64>,
     pub preserves_drag_modifiers: bool,
     origin: crate::drag::PressOrigin,
     attachment: u64,
@@ -147,10 +148,17 @@ impl SourceDrag {
     pub fn moved_to(&mut self, point: [i32; 2]) {
         self.moved |= point != self.origin.image;
     }
+    pub fn bind_landing(&mut self, down: RequestId, members: Vec<u64>) {
+        self.landing_press = Some(down);
+        self.layout_members = members;
+    }
+
     pub fn landing(&self, over: Option<MappedPointerPoint>) -> Option<PointerGestureSample> {
         Some(PointerGestureSample {
             press: self.landing_press?,
-            over: over.filter(|p| p.attachment == self.attachment),
+            over: over.filter(|p| {
+                p.attachment == self.attachment || self.layout_members.contains(&p.attachment)
+            }),
         })
     }
 
@@ -626,6 +634,7 @@ impl Viewer {
             epoch,
             supports_ordered_release: false,
             landing_press: None,
+            layout_members: Vec::new(),
             preserves_drag_modifiers: false,
             origin,
             attachment: header.attachment,
@@ -775,6 +784,7 @@ impl SourceDrag {
             hit: RequestId::new(2).unwrap(),
             supports_ordered_release: false,
             landing_press: None,
+            layout_members: Vec::new(),
             preserves_drag_modifiers: false,
             press: 10,
             epoch: 4,
@@ -868,6 +878,48 @@ mod tests {
                 over: None
             })
         );
+    }
+
+    #[test]
+    fn ordered_drag_keeps_each_destination_pixel_separate_from_signed_source_motion() {
+        let mut drag = SourceDrag::test_press();
+        let down = RequestId::new(8).unwrap();
+        let a = MappedPointerPoint {
+            attachment: drag.attachment,
+            mapping_id: 10,
+            point: [18, 14],
+        };
+        let b = MappedPointerPoint {
+            attachment: a.attachment + 1,
+            mapping_id: 32,
+            point: [19, 8],
+        };
+        drag.bind_landing(down, vec![a.attachment, b.attachment]);
+        for (point, over) in [
+            ([18, 14], Some(a)),
+            ([1350, -22], None),
+            ([1985, -200], Some(b)),
+        ] {
+            drag.queue(point, over);
+        }
+        for (point, over) in [
+            ([18, 14], Some(a)),
+            ([1350, -22], None),
+            ([1985, -200], Some(b)),
+        ] {
+            let (_, motion) = drag.next(true).unwrap();
+            assert_eq!(motion.point, point);
+            assert_eq!(
+                motion.landing,
+                Some(PointerGestureSample { press: down, over })
+            );
+        }
+        let hidden = MappedPointerPoint {
+            attachment: b.attachment + 1,
+            ..b
+        };
+        assert_eq!(drag.landing(Some(hidden)), drag.landing(None));
+        assert_eq!(drag.landing(Some(b)).unwrap().over, Some(b));
     }
 
     #[test]

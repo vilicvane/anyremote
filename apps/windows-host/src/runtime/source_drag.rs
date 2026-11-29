@@ -10,6 +10,8 @@ use resize::Motion;
 #[path = "source_drag/deferred.rs"]
 mod deferred;
 pub(in crate::runtime) use deferred::awaiting_drop_target;
+#[path = "source_drag/layout_capture.rs"]
+mod layout_capture;
 #[path = "source_drag/terminal_translation.rs"]
 mod terminal_translation;
 use terminal_translation::{Progress, Submitted, TerminalTranslation};
@@ -131,6 +133,7 @@ fn check_point_on_root(
 }
 
 struct Press {
+    layout: Option<layout_capture::Gesture>,
     query: Query,
     original: WindowSnapshot,
     anchor: [i32; 2],
@@ -678,6 +681,7 @@ impl Runtime {
             return;
         }
         let Some(Offer {
+            layout_generation,
             query: q,
             original,
             anchor,
@@ -710,6 +714,8 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
             state.active = Some(Press {
+                layout: layout_generation
+                    .map(|generation| layout_capture::Gesture::new(req.id, generation)),
                 query: q,
                 original,
                 anchor,

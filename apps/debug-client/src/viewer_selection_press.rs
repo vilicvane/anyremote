@@ -13,6 +13,7 @@ pub(crate) struct SelectionPress {
     frame: VideoHeader,
     target: u64,
     mapped: bool,
+    pub(crate) waiting_for_layout: bool,
     contact: u64,
     contacts: usize,
     held: Vec<Button>,
@@ -49,6 +50,7 @@ impl SelectionPress {
             frame: frame.clone(),
             target: target(point, frame)?,
             mapped,
+            waiting_for_layout: false,
             contact,
             contacts: 1,
             held: vec![button],
@@ -65,7 +67,9 @@ impl SelectionPress {
             && self.frame.stream_id == frame.stream_id
             && self.frame.generation == frame.generation
             && self.frame.size == frame.size
-            && same_mapping(&self.frame.mapping, &frame.mapping)
+            && (same_mapping(&self.frame.mapping, &frame.mapping)
+                || (self.waiting_for_layout
+                    && crate::hit_test::translated_scene(&self.frame, frame)))
     }
 
     pub fn observe(&mut self, event: &Event, frame: &VideoHeader, now: Instant) -> bool {
@@ -214,6 +218,31 @@ mod tests {
         let mut another = painted.clone();
         another.attachment += 1;
         assert!(twice().events(&another, later).is_none());
+    }
+
+    #[test]
+    fn a_press_waiting_on_placement_survives_only_a_translation_of_its_original_scene() {
+        let now = Instant::now();
+        let original = header(2, 3);
+        let mut changed = header(3, 4);
+        let geometry = crate::test_support::geometry(&mut changed);
+        geometry.window = [25, 50, 125, 150];
+        geometry.client = geometry.window;
+        geometry.capture_origin = [25, 50];
+        surfaces(&mut changed)[0].geometry = geometry.clone();
+        let point = SurfacePoint {
+            route: Some((original.attachment, original.mapping_id)),
+            point: Some([12, 25]),
+            signed: Some([12, 25]),
+            press: 7,
+            ..Default::default()
+        };
+        let mut press = SelectionPress::start(point, Button::Left, false, &original, now).unwrap();
+        assert!(!press.matches(&changed, now));
+        press.waiting_for_layout = true;
+        assert!(press.matches(&changed, now));
+        surfaces(&mut changed)[0].enabled = false;
+        assert!(!press.matches(&changed, now));
     }
 
     #[test]

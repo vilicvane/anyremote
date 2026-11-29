@@ -183,11 +183,18 @@ impl ControlRequest {
                 "invalid window mode attachment or generation"
             ),
             Command::WindowHitTest {
+                layout_generation,
                 attachment,
                 mapping_id,
                 window_id,
                 point,
-            } => validate_hit_test(attachment, mapping_id, window_id, point)?,
+            } => {
+                anyhow::ensure!(
+                    layout_generation != Some(0),
+                    "invalid window layout generation"
+                );
+                validate_hit_test(attachment, mapping_id, window_id, point)?;
+            }
             _ => (),
         }
         Ok(())
@@ -294,9 +301,8 @@ impl InputRequest {
                 matches!(self.command, InputCommand::PointerMove { .. })
                     && !self.observe_root_resize
                     && hit < sample.press
-                    && sample.press < self.id
-                    && sample.over.is_none_or(|p| p.attachment == self.attachment),
-                "tagged motion requires the original press and a source-only landing"
+                    && sample.press < self.id,
+                "tagged motion requires a hit preceding the original press"
             );
         }
         if let Some(over) = sample.over {
@@ -574,6 +580,7 @@ impl ServerEvent {
                 supports_root_drag,
                 supports_ordered_release,
                 supports_source_landing,
+                layout_generation,
                 preserves_drag_modifiers,
                 hit,
                 ..
@@ -590,6 +597,11 @@ impl ServerEvent {
                 anyhow::ensure!(
                     !*supports_source_landing || *supports_ordered_release,
                     "source landing requires ordered release on this press"
+                );
+                anyhow::ensure!(
+                    layout_generation
+                        .is_none_or(|generation| generation != 0 && *supports_source_landing),
+                    "layout landing requires a nonzero generation and source landing on this press"
                 );
                 anyhow::ensure!(
                     !*preserves_drag_modifiers || *supports_ordered_release,

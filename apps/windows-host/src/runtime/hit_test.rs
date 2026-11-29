@@ -14,13 +14,14 @@ pub(super) use source_drag::awaiting_drop_target;
 mod tests;
 
 #[derive(Clone, Copy)]
-struct Query {
-    connection: u64,
-    request: RequestId,
-    attachment: u64,
-    mapping: u64,
-    window: u64,
-    point: [i32; 2],
+pub(super) struct Query {
+    pub(super) connection: u64,
+    pub(super) request: RequestId,
+    pub(super) attachment: u64,
+    pub(super) mapping: u64,
+    pub(super) window: u64,
+    pub(super) point: [i32; 2],
+    pub(super) layout_generation: Option<u64>,
 }
 
 struct Work {
@@ -45,6 +46,7 @@ impl NativeHit {
 }
 
 struct Offer {
+    layout_generation: Option<u64>,
     query: Query,
     original: anyremote_windows_control::WindowSnapshot,
     anchor: [i32; 2],
@@ -125,28 +127,12 @@ impl Runtime {
         })
     }
 
-    pub(super) fn begin_hit_test(
-        &mut self,
-        connection: u64,
-        request: RequestId,
-        attachment: u64,
-        mapping: u64,
-        window: u64,
-        point: [i32; 2],
-    ) -> Result<()> {
+    pub(super) fn begin_hit_test(&mut self, query: Query) -> Result<()> {
         ensure!(
             self.hit_tests.pending.is_none(),
             "another hit test is pending"
         );
-        let query = Query {
-            connection,
-            request,
-            attachment,
-            mapping,
-            window,
-            point,
-        };
-        self.publish_released_translation(connection);
+        self.publish_released_translation(query.connection);
         let work = self.hit_target(query)?;
         self.hit_tests
             .sender
@@ -183,6 +169,10 @@ impl Runtime {
                     && before.foreground
                 {
                     self.hit_tests.drag.offered = Some(Offer {
+                        layout_generation: query.layout_generation.filter(|&generation| {
+                            self.landing_generation(query.connection, query.attachment)
+                                == Some(generation)
+                        }),
                         query,
                         original: before,
                         anchor: work.screen,
@@ -193,7 +183,18 @@ impl Runtime {
                     supports_root_drag: self.hit_tests.drag.offered.is_some(),
                     supports_ordered_release: self.hit_tests.drag.offered.is_some(),
                     preserves_drag_modifiers: self.hit_tests.drag.offered.is_some(),
-                    supports_source_landing: false,
+                    layout_generation: self
+                        .hit_tests
+                        .drag
+                        .offered
+                        .as_ref()
+                        .and_then(|offer| offer.layout_generation),
+                    supports_source_landing: self
+                        .hit_tests
+                        .drag
+                        .offered
+                        .as_ref()
+                        .is_some_and(|offer| offer.layout_generation.is_some()),
                     request_id: query.request,
                     attachment: query.attachment,
                     mapping_id: query.mapping,

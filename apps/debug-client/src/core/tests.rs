@@ -308,6 +308,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
         .control(
             0,
             Command::WindowHitTest {
+                layout_generation: None,
                 attachment: 10,
                 mapping_id: 1,
                 window_id: 20,
@@ -327,6 +328,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             supports_root_drag: true,
             supports_ordered_release: false,
             supports_source_landing: false,
+            layout_generation: None,
             preserves_drag_modifiers: false,
         },
         now,

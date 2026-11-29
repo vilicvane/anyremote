@@ -9,6 +9,7 @@ pub(super) fn project(
     geometry: &[(Rect, Rect)],
     anchor: usize,
     work: Rect,
+    margin: [u32; 2],
 ) -> Result<Vec<Rect>> {
     let mut result: Vec<_> = geometry.iter().map(|(outer, _)| *outer).collect();
     for axis in 0..2 {
@@ -47,7 +48,10 @@ pub(super) fn project(
             .context("empty layout")?;
         let last = spans.iter().map(|&(x, w)| x + w).max().unwrap();
         let shift = if last - first <= high - low {
-            0i64.clamp(low - first, high - last)
+            // Keep one native drag-threshold of physical room on either side
+            // when it fits. This reserves movement space only, never a receiver.
+            let room = i64::from(margin[axis]).min((high - low - (last - first)) / 2);
+            0i64.clamp(low + room - first, high - room - last)
         } else {
             0
         };
@@ -96,6 +100,7 @@ mod tests {
             &areas,
             1,
             rect(-580, 570),
+            [0, 0],
         )
         .unwrap();
         assert_eq!(result, [rect(-580, 260), rect(-330, 220)]);
@@ -111,11 +116,43 @@ mod tests {
                 &[entry(0, 150), entry(i32::MAX, 100)],
                 &roots,
                 0,
-                rect(-100, 700)
+                rect(-100, 700),
+                [4, 4]
             )
             .unwrap(),
             [rect(20, 150), rect(400, 200)]
         );
-        assert!(project(&[entry(0, 150), entry(0, 100)], &roots, 0, rect(0, 180)).is_err());
+        assert!(
+            project(
+                &[entry(0, 150), entry(0, 100)],
+                &roots,
+                0,
+                rect(0, 180),
+                [4, 4]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pinned_single_window_keeps_room_without_shrinking_or_moving_an_interior_window() {
+        for (start, work_width, expected) in [
+            (-100, 260, -94),
+            (-40, 260, -46),
+            (-100, 204, -98),
+            (-100, 200, -100),
+            (-89, 320, -89),
+        ] {
+            let root = rect(start, 200);
+            let output = project(
+                &[entry(0, 200)],
+                &[(root, root)],
+                0,
+                rect(-100, work_width),
+                [6, 6],
+            )
+            .unwrap();
+            assert_eq!(output[0], rect(expected, 200));
+        }
     }
 }

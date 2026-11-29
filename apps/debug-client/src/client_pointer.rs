@@ -460,6 +460,7 @@ impl Client {
         self.core.control(
             0,
             Control::WindowHitTest {
+                layout_generation: self.views.layout.confirmed_generation(frame.attachment),
                 attachment: frame.attachment,
                 mapping_id: frame.mapping_id,
                 window_id: window,
@@ -535,6 +536,7 @@ impl Client {
             supports_root_drag: true,
             supports_ordered_release,
             supports_source_landing,
+            layout_generation,
             preserves_drag_modifiers,
             hit: anyremote_session::WindowHit::Client,
             mapping_id,
@@ -562,7 +564,18 @@ impl Client {
                     Instant::now(),
                 )?;
                 tracking.supports_ordered_release = *supports_ordered_release;
-                tracking.landing_press = supports_source_landing.then_some(down);
+                if *supports_source_landing {
+                    match layout_generation {
+                        None => tracking.bind_landing(down, Vec::new()),
+                        Some(generation) => {
+                            if let Some(members) =
+                                self.views.layout.members(header.attachment, *generation)
+                            {
+                                tracking.bind_landing(down, members);
+                            }
+                        }
+                    }
+                }
                 tracking.preserves_drag_modifiers = *preserves_drag_modifiers;
                 self.pointer_route = PointerRoute::Source {
                     press: tracking,

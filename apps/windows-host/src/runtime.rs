@@ -1059,14 +1059,21 @@ impl Runtime {
                 self.begin_viewport(connection, request.id, attachment, size, Some(dpi))?;
             }
             Command::WindowHitTest {
+                layout_generation,
                 attachment,
                 mapping_id,
                 window_id,
                 point,
             } => {
-                self.begin_hit_test(
-                    connection, request.id, attachment, mapping_id, window_id, point,
-                )?;
+                self.begin_hit_test(hit_test::Query {
+                    connection,
+                    request: request.id,
+                    attachment,
+                    mapping: mapping_id,
+                    window: window_id,
+                    point,
+                    layout_generation,
+                })?;
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;
@@ -1332,6 +1339,9 @@ impl Runtime {
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
+        let layout_up = request.gesture.is_some()
+            && self.owns_layout_sample(connection, request)
+            && matches!(request.command, InputCommand::Button { down: false, .. });
         // Native cleanup can release the button before the rejection is reported.
         let desktop_left_held = self.active.as_ref().is_some_and(|active| {
             active.identity.connection_id == connection
@@ -1426,6 +1436,11 @@ impl Runtime {
                 self.state.claim_control(connection, request.attachment)?;
             } else {
                 self.state.require_control(connection, request.attachment)?;
+            }
+            if request.gesture.is_some() && self.layout_control_input(connection, request)? {
+                button_changed =
+                    matches!(request.command, InputCommand::Button { down: false, .. });
+                return Ok(None);
             }
             if request.observe_root_drag.is_some()
                 && matches!(request.command, InputCommand::PointerMove { .. })
@@ -1559,9 +1574,10 @@ impl Runtime {
         // A failed motion must not leave an owned UP able to complete a
         // gesture at a point which the user's pointer already left.
         if result.is_err()
-            && held
-                .as_ref()
-                .is_some_and(|scope| self.owns_original_press(scope))
+            && (layout_up
+                || held
+                    .as_ref()
+                    .is_some_and(|scope| self.owns_original_press(scope)))
         {
             cleanup = Some(self.release_view());
         }

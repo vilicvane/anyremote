@@ -517,7 +517,18 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn input(&mut self, connection: u64, request: &InputRequest) {
-        if request.gesture.is_some() {
+        if self.missing_layout_landing(connection, request) {
+            let cleanup = self.request_input_release();
+            self.record_drag_input(connection, request, false);
+            self.reject_queued_input(
+                connection,
+                request,
+                "missing landing on held layout press",
+                Some(cleanup),
+            );
+            return;
+        }
+        if request.gesture.is_some() && !self.owns_layout_sample(connection, request) {
             self.reject_queued_input(
                 connection,
                 request,
@@ -609,7 +620,7 @@ impl Runtime {
                 .is_some_and(|pending| pending.queue_release(connection, request))
     }
 
-    fn root_move_capture(&self) -> std::result::Result<(), &'static str> {
+    pub(super) fn root_move_capture(&self) -> std::result::Result<(), &'static str> {
         let press = self.hit_tests.drag.active.as_ref().ok_or("press ended")?;
         let view = self
             .active

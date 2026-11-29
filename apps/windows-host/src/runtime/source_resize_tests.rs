@@ -111,6 +111,7 @@ fn resized(original: &WindowSnapshot, delta: [i32; 4], generation: u64) -> Windo
 fn release(measured: WindowSnapshot, at: Instant) -> Released {
     Released {
         query: Query {
+            layout_generation: None,
             connection: 7,
             request: RequestId::new(9).unwrap(),
             attachment: 11,
@@ -279,6 +280,7 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
         // Measurement is scoped to the actual retained press, before any read.
         state.released = Some(release(measured.clone(), now));
         state.active = Some(Press {
+            layout: None,
             query: state.released.as_ref().unwrap().query,
             original: measured,
             anchor: [10, 10],

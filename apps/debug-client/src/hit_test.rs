@@ -300,42 +300,47 @@ impl HitTest {
     /// The press still names the same displayed pixel if every surface moved
     /// together and the crop, layout, stacking and input ownership stayed put.
     pub fn translated(&self, next: &VideoHeader) -> bool {
-        let old = &self.frame;
-        let (Some((id, _, before)), Some((root, _, after))) =
-            (old.mapping.window(), next.mapping.window())
-        else {
-            return false;
-        };
-        if next.mapping_id <= old.mapping_id
-            || next.attachment != old.attachment
-            || next.stream_id != old.stream_id
-            || next.generation != old.generation
-            || next.size != old.size
-            || id != root
-            || before.len() != after.len()
-        {
-            return false;
-        }
-        let [x, y] = old.mapping.origin();
-        let [nx, ny] = next.mapping.origin();
-        let delta = [i64::from(nx) - i64::from(x), i64::from(ny) - i64::from(y)];
-        let moved = |a: &[i32], b: &[i32]| {
-            a.iter()
-                .zip(b)
-                .enumerate()
-                .all(|(i, (&u, &v))| i64::from(v) - i64::from(u) == delta[i % 2])
-        };
-        before.iter().zip(after).all(|(a, b)| {
-            a.window_id == b.window_id
-                && a.enabled == b.enabled
-                && a.foreground == b.foreground
-                && a.geometry.layout_revision == b.geometry.layout_revision
-                && moved(&a.geometry.client, &b.geometry.client)
-                && moved(&a.geometry.window, &b.geometry.window)
-                && moved(&a.geometry.capture_origin, &b.geometry.capture_origin)
-        })
+        translated_scene(&self.frame, next)
     }
+}
 
+pub(crate) fn translated_scene(old: &VideoHeader, next: &VideoHeader) -> bool {
+    let (Some((id, _, before)), Some((root, _, after))) =
+        (old.mapping.window(), next.mapping.window())
+    else {
+        return false;
+    };
+    if next.mapping_id <= old.mapping_id
+        || next.attachment != old.attachment
+        || next.stream_id != old.stream_id
+        || next.generation != old.generation
+        || next.size != old.size
+        || id != root
+        || before.len() != after.len()
+    {
+        return false;
+    }
+    let [x, y] = old.mapping.origin();
+    let [nx, ny] = next.mapping.origin();
+    let delta = [i64::from(nx) - i64::from(x), i64::from(ny) - i64::from(y)];
+    let moved = |a: &[i32], b: &[i32]| {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .all(|(i, (&u, &v))| i64::from(v) - i64::from(u) == delta[i % 2])
+    };
+    before.iter().zip(after).all(|(a, b)| {
+        a.window_id == b.window_id
+            && a.enabled == b.enabled
+            && a.foreground == b.foreground
+            && a.geometry.layout_revision == b.geometry.layout_revision
+            && moved(&a.geometry.client, &b.geometry.client)
+            && moved(&a.geometry.window, &b.geometry.window)
+            && moved(&a.geometry.capture_origin, &b.geometry.capture_origin)
+    })
+}
+
+impl HitTest {
     /// Only an unsent press can reach this state. Keep its original deadline
     /// and queued transitions while a newer mapping reaches presentation.
     pub fn await_frame(
@@ -544,6 +549,7 @@ mod tests {
             supports_root_drag: false,
             supports_ordered_release: false,
             supports_source_landing: false,
+            layout_generation: None,
             preserves_drag_modifiers: false,
             request_id: RequestId::new(5).unwrap(),
             attachment: 10,

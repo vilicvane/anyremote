@@ -106,7 +106,9 @@ fn modifier_cannot_hide_a_different_held_key_or_reauthorize_queued_up() {
 fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
     with_pending(|rt, target, scope, _events| {
         let make_press = || Press {
+            layout: None,
             query: Query {
+                layout_generation: None,
                 connection: scope.connection,
                 attachment: scope.attachment,
                 window: scope.window,

@@ -419,10 +419,15 @@ impl Client {
                 self.views.follow = ForegroundFollow::default();
                 self.view.modes.lost_focus();
             }
-            if self
-                .view
-                .capture_selection_press(&event, false, self.core.mapped_pointer_gestures)
-            {
+            let arranging = self.views.layout.pending() && self.core.remote_allowed();
+            if self.view.capture_selection_press(
+                &event,
+                arranging,
+                self.core.mapped_pointer_gestures,
+            ) {
+                if arranging && let Some(press) = &mut self.view.selection_press {
+                    press.waiting_for_layout = true;
+                }
                 return Ok(());
             }
             if self.observer.is_some() && matches!(event, viewer::Event::Close) {
@@ -476,7 +481,7 @@ impl Client {
     }
 
     pub(super) fn flush_selection_press(&mut self) -> Result<()> {
-        if !self.input_geometry_ready() {
+        if self.views.layout.pending() || !self.input_geometry_ready() {
             return Ok(());
         }
         let Some(press) = self.view.selection_press.as_ref() else {
@@ -528,7 +533,8 @@ impl Client {
             self.views.native_selection = None;
             return Ok(());
         }
-        if self.core.view_transition() || self.core.switching.busy() {
+        if self.core.view_transition() || self.core.switching.busy() || self.views.layout.pending()
+        {
             return Ok(());
         }
         self.views.native_selection = None;

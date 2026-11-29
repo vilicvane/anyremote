@@ -8,12 +8,26 @@ pub(in crate::client) struct WindowLayout {
     generation: u64,
     sampled: Option<(u64, u64)>,
     wire: Option<u64>,
+    confirmed: bool,
     anchor: u64,
     sent: Vec<MappedWindowLayoutEntry>,
     retry_after_frame: bool,
 }
 
 impl WindowLayout {
+    pub(in crate::client) fn pending(&self) -> bool {
+        self.wire.is_some()
+    }
+
+    pub(in crate::client) fn confirmed_generation(&self, anchor: u64) -> Option<u64> {
+        (self.confirmed && !self.pending() && self.anchor == anchor).then_some(self.generation)
+    }
+
+    pub(in crate::client) fn members(&self, anchor: u64, generation: u64) -> Option<Vec<u64>> {
+        (self.confirmed_generation(anchor) == Some(generation))
+            .then(|| self.sent.iter().map(|entry| entry.attachment).collect())
+    }
+
     pub(in crate::client) fn reply(&mut self, event: &ServerEvent) -> Result<()> {
         if self.wire.is_none() || event.request_id().map(|id| id.get()) != self.wire {
             return Ok(());
@@ -38,6 +52,7 @@ impl WindowLayout {
                         ))),
                     "layout acknowledgement does not match its request"
                 );
+                self.confirmed = true;
             }
             ServerEvent::Error { error, .. } => {
                 self.retry_after_frame =
@@ -133,10 +148,48 @@ impl Client {
             windows: entries.clone(),
         };
         state.wire = Some(self.core.control(0, command, Instant::now())?);
+        state.confirmed = false;
         state.generation = generation;
         state.anchor = anchor;
         state.sent = entries;
         state.retry_after_frame = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_uses_only_the_anchor_and_members_of_a_confirmed_generation() {
+        let entry = |id| MappedWindowLayoutEntry {
+            attachment: id,
+            mapping_id: id + 4,
+            origin: [0, 0],
+            size: [160, 100],
+        };
+        let mut layout = WindowLayout {
+            generation: 7,
+            wire: Some(5),
+            anchor: 10,
+            sent: vec![entry(11), entry(10)],
+            ..Default::default()
+        };
+        let reply = |id, windows| ServerEvent::MappedWindowLayout {
+            request_id: anyremote_session::RequestId::new(id).unwrap(),
+            generation: 7,
+            anchor: 10,
+            windows,
+        };
+        assert!(layout.members(10, 7).is_none());
+        layout.reply(&reply(4, layout.sent.clone())).unwrap();
+        assert!(layout.members(10, 7).is_none());
+        assert!(layout.reply(&reply(5, vec![entry(11), entry(12)])).is_err());
+        assert!(layout.members(10, 7).is_none());
+        layout.reply(&reply(5, layout.sent.clone())).unwrap();
+        assert_eq!(layout.members(10, 7), Some(vec![11, 10]));
+        assert!(layout.members(11, 7).is_none());
+        assert!(layout.members(10, 6).is_none());
     }
 }
