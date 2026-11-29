@@ -594,11 +594,13 @@ fn run(
         drop(bridge);
         return cleanup;
     }
-    let observed = geometry(&target, before, &mut reply.context);
-    shared.emit(Event::Ready {
-        context: reply.context,
-        geometry: observed,
-    });
+    if !shared.revoked.load(Ordering::Acquire) {
+        let observed = geometry(&target, before, &mut reply.context);
+        shared.emit(Event::Ready {
+            context: reply.context,
+            geometry: observed,
+        });
+    }
     loop {
         if shared.revoked.load(Ordering::Acquire) {
             break;

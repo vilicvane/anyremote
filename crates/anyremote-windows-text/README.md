@@ -34,6 +34,11 @@ ends without a failure event and still proceeds through native cleanup. Actual
 deadlines and native wait failures remain observable. Cancelling a dispatched
 write cannot establish whether it edited the document and remains `OutcomeUnknown`.
 
+If revocation overlaps an already dispatched attach, the worker reads the target's
+attach reply within the original deadline. A confirmed rejection before ownership
+can finish cleanup immediately. An accepted attach still needs native detach or
+release confirmation. A missing or uncertain reply keeps cleanup pending.
+
 `Context::supported` means native composition is available. `can_insert` means a
 single committed insertion is available. TSF composition starts only at a caret
 so cancellation can preserve the original document formatting. A selected rich

@@ -131,7 +131,6 @@ impl Bridge {
                     marker: marker_name,
                     value: marker_value,
                 },
-                true,
                 Some(dispatched),
             )?;
             Ok((this, reply))
@@ -144,19 +143,13 @@ impl Bridge {
                 lease: self.lease,
                 operation,
             },
-            true,
             None,
         )
     }
     pub(crate) fn detach(&self) -> Result<Reply> {
-        self.command(Command::Detach { lease: self.lease }, false, None)
+        self.command(Command::Detach { lease: self.lease }, None)
     }
-    fn command(
-        &self,
-        command: Command,
-        cancellable: bool,
-        dispatched: Option<&AtomicBool>,
-    ) -> Result<Reply> {
+    fn command(&self, command: Command, dispatched: Option<&AtomicBool>) -> Result<Reply> {
         let deadline = Instant::now() + self.timeout;
         self.target.validate()?;
         let id = unique()?;
@@ -172,7 +165,7 @@ impl Bridge {
         unsafe {
             let atom = GlobalAddAtomW(PCWSTR(wide(&name).as_ptr()));
             ensure!(atom != 0, "allocate text request atom");
-            if cancellable {
+            if !matches!(command, Command::Detach { .. }) {
                 let status = WaitForSingleObject(self.stop, 0);
                 let error = match status {
                     WAIT_TIMEOUT => None,
@@ -215,8 +208,9 @@ impl Bridge {
                 anyhow::bail!("text dispatch deadline; outcome unknown");
             }
         }
-        mapping.wait_or_stop(
-            cancellable.then_some(self.stop),
+        command.wait_for_reply(
+            &mapping,
+            self.stop,
             deadline.saturating_duration_since(Instant::now()),
         )
     }

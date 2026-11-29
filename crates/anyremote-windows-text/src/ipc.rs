@@ -81,6 +81,20 @@ pub enum Command {
         lease: [u64; 2],
     },
 }
+impl Command {
+    pub(crate) fn wait_for_reply(
+        &self,
+        mapping: &Mapping,
+        stop: HANDLE,
+        remaining: std::time::Duration,
+    ) -> Result<Reply> {
+        // After dispatch the attach reply establishes whether the target took
+        // ownership. Revocation still reaches the target through its own event.
+        // Use the remaining original deadline, as we do for detach.
+        let stop = matches!(self, Self::Invoke { .. }).then_some(stop);
+        mapping.wait_or_stop(stop, remaining)
+    }
+}
 #[repr(C)]
 struct Header {
     magic: u32,
@@ -304,6 +318,12 @@ mod tests {
     use super::*;
     use anyremote_text::Context;
     fn request() -> (String, Mapping) {
+        request_for(&Command::Invoke {
+            lease: [1, 2],
+            operation: Operation::Snapshot,
+        })
+    }
+    fn request_for(command: &Command) -> (String, Mapping) {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let name = Mapping::name(
             std::process::id(),
@@ -314,13 +334,50 @@ mod tests {
             std::process::id(),
             // SAFETY: GetCurrentThreadId reads only this test thread identity.
             unsafe { GetCurrentThreadId() },
-            &Command::Invoke {
-                lease: [1, 2],
-                operation: Operation::Snapshot,
-            },
+            command,
         )
         .unwrap();
         (name, map)
+    }
+    #[test]
+    fn revoked_dispatched_attach_retains_the_target_reply_and_requires_proof() {
+        let attach = Command::Attach {
+            notice: String::from("test"),
+            lease: [1, 2],
+            marker: String::from("target"),
+            value: 1,
+        };
+        // SAFETY: The unnamed, signaled event belongs to this test.
+        let stop = unsafe { CreateEventW(None, true, true, None).unwrap() };
+        for accepted in [false, true] {
+            let (_name, mapping) = request_for(&attach);
+            let reply = if accepted {
+                Reply::accepted(Context::default())
+            } else {
+                Reply::rejected(
+                    anyremote_text::Failure::new(
+                        anyremote_text::FailureKind::Cancelled,
+                        "revoked before ownership",
+                    ),
+                    Context::default(),
+                )
+            };
+            mapping.write(&reply).unwrap();
+            let received = attach
+                .wait_for_reply(&mapping, stop, std::time::Duration::ZERO)
+                .unwrap();
+            assert_eq!(received, reply);
+        }
+        let (_name, absent) = request_for(&attach);
+        let error = attach
+            .wait_for_reply(&absent, stop, std::time::Duration::ZERO)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WaitError>(),
+            Some(WaitError::Deadline)
+        ));
+        // SAFETY: There are no pending waits on this test-owned handle.
+        unsafe { CloseHandle(stop).unwrap() };
     }
     #[test]
     fn snapshot_shutdown_cancels_pending_and_completed_reads() {
