@@ -373,3 +373,23 @@ UI2 安装的 Windows Terminal 为 1.24.11911.0，使用 Microsoft.UI.Xaml.2.8 �
 通过映射输入时，前面三个键成为两项 Unicode 输入，后续数字、退格和回车到达了同一标签。
 单独切换测试映射窗口到英文布局后，源端实收的七个按键与直接输入逐项相同。
 该对照覆盖应用收键和焦点归属，拖动中的画面另按上一节验收。[两端输入状态与原生收键](../artifacts/window-ordinals-20261128/layout-comparison.json)
+
+## 拖出映射窗口后的真实落点
+
+在 A9457 的发行包 `cf0cef0` 上，Terminal 同窗换序后再次从原窗拖出标签。Host 已将系统拖影关联到左键按下 1135。第 1179 笔移动越过源客户区时，Host 拒绝移动并尝试归还输入。Windows 仍把鼠标交给这笔拖动的系统窗口，左键保持按下。现场核对前台和光标仍在原 Terminal 后，执行了一次测试恢复用的原位松手，Windows 拆出一扇新窗，左键和捕获均已释放。这次原位恢复不能证明用户的窗外落点得到了执行。[Host 拒绝的请求](../artifacts/drag-outside-20261129/a9457-host.jsonl) · [恢复后的两扇根窗与输入状态](../artifacts/drag-outside-20261129/native-after.json)
+
+客户端在物理移动和松手时分别记录当前可见的落点。每次命中测试的 `supports_source_landing` 要求 Host 同时支持按序松手。协商成功后，有符号位移沿用按下时的坐标基准，落点单独带上实际 DOWN 的请求号，以及当前命中的源映射、画面版本和像素。窗外、遮挡或另一扇映射都报告无目标。即使窗口还保有鼠标捕获，或者松手前没有新的移动消息，也以 UP 本身的落点为准。旧版不发送这些附加观测。[协议和校验](../crates/anyremote-session/src/protocol.rs) · [源窗口手势的发送和收尾](../apps/debug-client/src/client_pointer.rs)
+
+配对回归分两次实际松手。一条路径穿过边界后回到源应用的有效目标，在该目标松手并核对一次原生 Drop；另一条在窗口外松手，分别核对投放结果、远端左键、系统捕获以及能否立即开始下一次交互。单看本地按钮变为抬起或拖影消失不能判定完成。旧发行包的 XAML 往返对照中，UI2 保持本地捕获，经 884 像素宽画面的右侧到达 x=930，再回到 (560,225) 松手，源应用实际收到一次 Copy。[UI2 物理轨迹](../artifacts/mapped-drag-exit-20261129/de-base-xaml-out-back/local-outcome.json)
+
+Host 从 `ad6249d` 起，已确认的原生拖动离开源窗口时保留此次按下，回到窗口后继续传递。配对测试中，指针从 Terminal 左边界拖出，再回到标签栏的 (48,24) 松手。原窗口中的标签从 A/B 变为 B/A，源端左键抬起，两端均已释放捕获。[客户端轨迹](../artifacts/mapped-drag-exit-20261129/de-term-cf5-return/local-outcome.json) · [源窗口实序](../artifacts/drag-outside-20261129/paired-return.json)
+
+在 `a16e9ec` 客户端与 `7614350` Host 的发行包上，直接在宽 1113 像素的 Terminal 映射右侧 (1190,125) 松手，仍复现远端鼠标卡住。客户端物理左键和捕获均已释放，源端指针停在原窗口内，左键仍按下，系统拖放窗口仍持有捕获。当前 Host 仅支持回原窗口完成这笔拖动，尚未通告无目标落点能力。共享桌面中，另一扇窗可以在鼠标静止时收到 DragEnter。在原位置补发松手可能投到用户没有选择的位置。[物理松手](../artifacts/mapped-drag-exit-20261129/de-final-terminal-outside-drag/local-outcome.json) · [同时读取的源端状态](../artifacts/drag-outside-20261129/paired-outside-up.json)
+
+## 应用新窗口的自动映射
+
+打开一扇独立应用窗口后，客户端记住该实例已在目录中的窗口。应用随后创建的可见独立窗口各自向 Host 申请映射，收到实际首帧后才显示。关联使用当前连接的应用授权，或同一进程 ID 与创建时间。已打开的其他窗口留在启动器中，菜单和附属层继续随原窗口呈现。同时打开的窗口映射上限仍为四扇。用户主动关闭此实例最后一扇映射时，客户端停止跟随。
+
+窗口自然销毁时，实例可以暂时没有任何映射。一次真实单标签拆窗中，第 93 次目录发布关闭旧 B，客户端随即查到了一份缺少 B 的完整列表，第 116 次发布才出现新 B。客户端跨过这个空档等待实例后续的窗口事件。用两个发行包再次操作，旧窗口 16 和新窗口 289 分属不同的应用授权 ID。源端确认新 B 属于同一进程并已释放鼠标，客户端只自动映射新 B，画面可读到标签专属的正文。[旧版有序事件](../artifacts/drag-outside-20261129/follow-trace-01/replacement.jsonl) · [源端窗口及捕获](../artifacts/drag-outside-20261129/paired-final-replacement.json) · [客户端实际画面](../artifacts/mapped-drag-exit-20261129/de-final-single-picture/before.png)
+
+在普通多窗口编辑器中，从映射的编辑窗口按 Ctrl+N，新窗口在本地前台显示，原有其他窗口保留在列表。切回启动器后，再从源端新建窗口，三扇映射均保持后台。手动关闭所有编辑器映射后再创建第八扇编辑器窗口，启动器列出了它，本地仅保留原有的 Terminal 映射。[编辑器实际画面](../artifacts/mapped-drag-exit-20261129/de-final-editor-picture/before.png) · [后台窗口与前台状态](../artifacts/mapped-drag-exit-20261129/de-final-background-inventory/geometry.json) · [发行包验收记录](../artifacts/mapped-drag-exit-20261129/follow-acceptance.json)
