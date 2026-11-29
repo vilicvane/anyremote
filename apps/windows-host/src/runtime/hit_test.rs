@@ -181,7 +181,6 @@ impl Runtime {
                 if hit.observe_root
                     && let Ok(before) = work.target.snapshot()
                     && before.foreground
-                    && !before.maximized
                 {
                     self.hit_tests.drag.offered = Some(Offer {
                         query,
@@ -193,6 +192,7 @@ impl Runtime {
                 ServerEvent::WindowHitTest {
                     supports_root_drag: self.hit_tests.drag.offered.is_some(),
                     supports_ordered_release: self.hit_tests.drag.offered.is_some(),
+                    preserves_drag_modifiers: self.hit_tests.drag.offered.is_some(),
                     supports_source_landing: false,
                     request_id: query.request,
                     attachment: query.attachment,

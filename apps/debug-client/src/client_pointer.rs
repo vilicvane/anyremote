@@ -181,6 +181,7 @@ impl Client {
                     return self.physical_input(PhysicalInput::PrimaryDown {
                         press: local.press,
                         origin,
+                        modified: local.modified,
                     });
                 }
                 Pointer::Button {
@@ -294,6 +295,16 @@ impl Client {
     }
 
     pub(super) fn physical_input(&mut self, input: PhysicalInput) -> Result<()> {
+        if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
+            && self.core.input.owns_button(Button::Left)
+            && self.should_wait_for_keys()
+        {
+            return self.queue_after_keys(input);
+        }
+        self.deliver_physical_input(input)
+    }
+
+    fn deliver_physical_input(&mut self, input: PhysicalInput) -> Result<()> {
         if let Some(release) = &mut self.released_input {
             if self
                 .view
@@ -314,8 +325,9 @@ impl Client {
             }
             return Ok(());
         }
+        let modified_down = matches!(input, PhysicalInput::PrimaryDown { modified: true, .. });
         let (pointer, press, origin, landing) = match input {
-            PhysicalInput::PrimaryDown { press, origin } => (
+            PhysicalInput::PrimaryDown { press, origin, .. } => (
                 Pointer::Button {
                     button: Button::Left,
                     point: origin.image,
@@ -326,7 +338,14 @@ impl Client {
                 None,
             ),
             PhysicalInput::Key(raw) => {
-                self.end_pointer_route();
+                if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
+                    && self.core.input.owns_button(Button::Left)
+                    && crate::hit_test::drop_modifier(raw)
+                {
+                    self.flush_drag_motion(true)?;
+                } else {
+                    self.end_pointer_route();
+                }
                 return self.key(
                     0,
                     raw,
@@ -387,8 +406,10 @@ impl Client {
                     .viewer
                     .observe_drag(hit, press, self.core.input.epoch(), origin?, &header)
             });
+            let mut test = HitTest::new(request, root, point, press, &header, now);
+            test.chord = modified_down;
             self.pointer_route = PointerRoute::Hit {
-                test: HitTest::new(request, root, point, press, &header, now),
+                test,
                 source: source.map(Box::new),
             };
             return Ok(());
@@ -510,15 +531,16 @@ impl Client {
             self.core.release(Instant::now())?;
             return Ok(());
         };
-        if !test.chord
-            && let ServerEvent::WindowHitTest {
-                supports_root_drag: true,
-                supports_ordered_release,
-                supports_source_landing,
-                hit: anyremote_session::WindowHit::Client,
-                mapping_id,
-                ..
-            } = event
+        if let ServerEvent::WindowHitTest {
+            supports_root_drag: true,
+            supports_ordered_release,
+            supports_source_landing,
+            preserves_drag_modifiers,
+            hit: anyremote_session::WindowHit::Client,
+            mapping_id,
+            ..
+        } = event
+            && (!test.chord || (*preserves_drag_modifiers && test.only_drag_modifiers))
             && self.core.input.synchronized()
             && !self.core.input.arming()
             && self.core.foreground()
@@ -541,6 +563,7 @@ impl Client {
                 )?;
                 tracking.supports_ordered_release = *supports_ordered_release;
                 tracking.landing_press = supports_source_landing.then_some(down);
+                tracking.preserves_drag_modifiers = *preserves_drag_modifiers;
                 self.pointer_route = PointerRoute::Source {
                     press: tracking,
                     follow: true,

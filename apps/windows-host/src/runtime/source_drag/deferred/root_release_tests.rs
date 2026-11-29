@@ -2,6 +2,8 @@
 //! actor queues and correlated replies are real; these tests send no input.
 use super::*;
 
+#[path = "modifier_tests.rs"]
+mod modifier_tests;
 #[path = "text_tests.rs"]
 mod text_tests;
 
@@ -557,6 +559,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
             anchor: [10, 20],
             epoch: scope.input.keyboard.epoch,
             observe_resize: false,
+            follow_root: true,
             caption_origin: false,
             motion: Motion::Undecided,
             submitted: None,

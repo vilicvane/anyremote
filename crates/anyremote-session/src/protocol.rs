@@ -616,6 +616,22 @@ pub struct KeyIdentity {
     pub scan_code: u16,
     pub extended: bool,
 }
+
+impl KeyIdentity {
+    /// Ctrl and Shift may change the native drop effect during an observed
+    /// press. Reject conflicting virtual and physical key identities.
+    pub fn is_drag_modifier(self) -> bool {
+        matches!(
+            (self.virtual_key, self.scan_code, self.extended),
+            (0x10 | 0xa0, 0x2a, false)
+                | (0x10 | 0xa1, 0x36, false)
+                | (0x11 | 0xa2, 0x1d, false)
+                | (0x11 | 0xa3, 0x1d, true)
+                | (0xa0..=0xa3, 0, false)
+                | (0xa3, 0, true)
+        )
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyboardEvent {
     KeyboardReset {
@@ -970,6 +986,10 @@ pub enum ServerEvent {
         /// for this press. This offer grants no input on another attachment.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_source_landing: bool,
+        /// Accepted Ctrl/Shift transitions retain this press and its ordered
+        /// pointer route. Older Hosts end their observation on any key input.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preserves_drag_modifiers: bool,
     },
     KeyframeRequested {
         request_id: RequestId,

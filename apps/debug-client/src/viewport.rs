@@ -59,10 +59,12 @@ impl Crop {
         }
         let mut result = [0; 2];
         for axis in 0..2 {
-            let center = 2 * i64::from(local[axis]) + 1;
-            let offset =
-                (center * i64::from(self.size[axis])).div_euclid(2 * i64::from(surface[axis]));
-            result[axis] = i32::try_from(i64::from(self.origin[axis]) + offset).ok()?;
+            let offset = crate::mapping::image_offset(
+                i64::from(local[axis]),
+                surface[axis],
+                self.size[axis],
+            )?;
+            result[axis] = i32::try_from(offset.checked_add(i64::from(self.origin[axis]))?).ok()?;
         }
         Some(result)
     }

@@ -527,6 +527,7 @@ impl ServerEvent {
                 supports_root_drag,
                 supports_ordered_release,
                 supports_source_landing,
+                preserves_drag_modifiers,
                 hit,
                 ..
             } => {
@@ -542,6 +543,10 @@ impl ServerEvent {
                 anyhow::ensure!(
                     !*supports_source_landing || *supports_ordered_release,
                     "source landing requires ordered release on this press"
+                );
+                anyhow::ensure!(
+                    !*preserves_drag_modifiers || *supports_ordered_release,
+                    "drag modifiers require ordered release on this press"
                 );
             }
             Self::Launchers { launchers, .. } => {

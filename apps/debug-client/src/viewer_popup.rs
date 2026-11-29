@@ -222,6 +222,27 @@ pub(super) fn image_point(local: [i32; 2], root: Crop, extent: [u32; 2]) -> Opti
         .point(local, root, extent)
 }
 
+pub(super) fn press_origin(
+    mut press: crate::drag::PressOrigin,
+    root: Crop,
+) -> Option<crate::drag::PressOrigin> {
+    let scene = super::current().popup.scene()?;
+    if scene.root != root || scene.position.get().is_none() {
+        return None;
+    }
+    let [left, top, right, bottom] = scene.popup.bounds(root, press.extent);
+    press.local = [
+        press.local[0].checked_sub(left)?,
+        press.local[1].checked_sub(top)?,
+    ];
+    press.extent = [
+        u32::try_from(right.checked_sub(left)?).ok()?,
+        u32::try_from(bottom.checked_sub(top)?).ok()?,
+    ];
+    press.pixels = scene.popup.crop.size;
+    (scene.popup.crop.point(press.local, press.extent) == Some(press.image)).then_some(press)
+}
+
 pub(super) fn caret(rect: [i32; 4], root: Crop, extent: [u32; 2]) -> Option<[i32; 4]> {
     super::current()
         .popup

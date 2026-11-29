@@ -25,6 +25,7 @@ pub(crate) struct SurfacePoint {
     pub landing: Option<MappedPointerPoint>,
     pub origin: Option<PressOrigin>,
     pub(super) buttons: usize,
+    pub modified: bool,
 }
 
 fn image_point(crop: Crop, local: [i32; 2], size: [u32; 2]) -> Option<[i32; 2]> {
@@ -97,12 +98,18 @@ impl SurfacePoint {
         };
         let origin = match (down, screen, point, crop, extent) {
             (true, Some(p), Some(image), Some(crop), Some(extent)) if !extent.contains(&0) => {
-                Some(PressOrigin {
+                let press = PressOrigin {
                     screen: [p.x, p.y],
+                    local,
                     image,
                     pixels: crop.size,
                     extent,
-                })
+                };
+                if crop.point(local, extent).is_none() {
+                    popup::press_origin(press, crop)
+                } else {
+                    Some(press)
+                }
             }
             _ => None,
         };
@@ -111,6 +118,7 @@ impl SurfacePoint {
             origin,
             landing: screen.and_then(|p| landing(p, hit)),
             buttons: keys.0 & 0x73, // MK_LBUTTON, RBUTTON, MBUTTON and the two X buttons
+            modified: keys.0 & 0x0c != 0, // MK_SHIFT | MK_CONTROL
             press: owner.left_press.get().map_or(0, |(press, _)| press),
             contact: owner.contact.get(),
             route,

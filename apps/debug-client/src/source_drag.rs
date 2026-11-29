@@ -54,6 +54,7 @@ pub(crate) struct SourceDrag {
     pub supports_ordered_release: bool,
     /// Actual DOWN request, only when the Host offered source-only landings.
     pub landing_press: Option<RequestId>,
+    pub preserves_drag_modifiers: bool,
     origin: crate::drag::PressOrigin,
     attachment: u64,
     window: u64,
@@ -86,17 +87,25 @@ struct Motion {
 pub(crate) struct SourceMotion {
     pub point: [i32; 2],
     pub landing: Option<PointerGestureSample>,
+    // The viewer can observe a surface crossing even with an older Host.
+    // It still sends only the destination information negotiated for this press.
+    surface: Option<(u64, u64)>,
 }
 impl Motion {
     fn queue(&mut self, sample: SourceMotion) {
         // Coalesce within the same destination. A leave and re-entry must
         // survive network backpressure even when the cursor returns to its
         // original pixel. The physical UP always carries its own landing.
-        let target = |s: SourceMotion| s.landing.and_then(|v| v.over).map(|p| p.attachment);
-        if let Some(last) = self.pending.back_mut()
-            && target(*last) == target(sample)
+        let mut tail = self.pending.iter().rev().copied();
+        if let Some(middle) = tail.next()
+            && middle.surface == sample.surface
+            && (middle.point == sample.point
+                || tail.next().or(self.last).is_some_and(|start| {
+                    start.surface == middle.surface
+                        && crate::drag::redundant_move(start.point, middle.point, sample.point)
+                }))
         {
-            *last = sample;
+            *self.pending.back_mut().expect("matched a pending move") = sample;
         } else {
             // Bound motion, as the native message queue does. Never queue
             // button transitions here or infer their location from this list.
@@ -112,8 +121,11 @@ impl Motion {
             return None;
         }
         while let Some(sample) = self.pending.pop_front() {
-            if self.last != Some(sample) {
-                self.last = Some(sample);
+            let duplicate = self
+                .last
+                .is_some_and(|last| last.point == sample.point && last.landing == sample.landing);
+            self.last = Some(sample);
+            if !duplicate {
                 return Some(sample);
             }
         }
@@ -148,6 +160,7 @@ impl SourceDrag {
             self.motion.queue(SourceMotion {
                 point,
                 landing: self.landing(over),
+                surface: over.map(|p| (p.attachment, p.mapping_id)),
             });
         }
     }
@@ -613,6 +626,7 @@ impl Viewer {
             epoch,
             supports_ordered_release: false,
             landing_press: None,
+            preserves_drag_modifiers: false,
             origin,
             attachment: header.attachment,
             window,
@@ -761,10 +775,12 @@ impl SourceDrag {
             hit: RequestId::new(2).unwrap(),
             supports_ordered_release: false,
             landing_press: None,
+            preserves_drag_modifiers: false,
             press: 10,
             epoch: 4,
             origin: crate::drag::PressOrigin {
                 screen: [-550, 72],
+                local: [27, 36],
                 image: [18, 24],
                 pixels: [100, 100],
                 extent: [150, 150],
@@ -860,6 +876,7 @@ mod tests {
         let motion = |x| SourceMotion {
             point: [x, 0],
             landing: None,
+            surface: None,
         };
         for i in 1..=4 {
             state.queue(motion(i));
@@ -877,6 +894,22 @@ mod tests {
         assert_eq!(state.next(true), Some(motion(4096)));
         state.queue(motion(4096));
         assert_eq!(state.next(true), None);
+    }
+    #[test]
+    fn a_drag_returning_to_its_first_pixel_replays_the_turn_before_up() {
+        let mut drag = SourceDrag::test_press();
+        for id in 1..=4 {
+            drag.sent(RequestId::new(id).unwrap());
+        }
+        for x in (0..=80).chain((0..80).rev()) {
+            drag.queue([x, 11], None);
+            assert!(drag.next(false).is_none());
+        }
+        let mut points = Vec::new();
+        while let Some((_, step)) = drag.next(true) {
+            points.push(step.point);
+        }
+        assert_eq!(points, [[0, 11], [80, 11], [0, 11]]);
     }
     #[test]
     fn a_translated_window_cannot_double_the_distance_of_a_held_press() {

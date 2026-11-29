@@ -17,6 +17,7 @@ pub(crate) enum Input {
     PrimaryDown {
         press: u64,
         origin: crate::drag::PressOrigin,
+        modified: bool,
     },
     Pointer(Pointer, u64, Option<MappedPointerPoint>),
     /// Screen coordinates remain valid past the previous image edge. The
@@ -28,6 +29,43 @@ pub(crate) enum Input {
         press: u64,
     },
     Key(RawKey),
+}
+
+impl Input {
+    /// The point and its coordinate space at dispatch. A change in the
+    /// painted landing or the physical press starts a new run of movement.
+    fn motion(self) -> Option<BufferedMotion> {
+        let (screen, point, press, over) = match self {
+            Self::Motion {
+                screen,
+                press,
+                landing,
+                ..
+            } => (true, screen, press, landing),
+            Self::Pointer(Pointer::Move(point), press, over) => (false, point, press, over),
+            _ => return None,
+        };
+        Some(BufferedMotion {
+            screen,
+            point,
+            press,
+            surface: over.map(|p| (p.attachment, p.mapping_id)),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BufferedMotion {
+    screen: bool,
+    point: [i32; 2],
+    press: u64,
+    surface: Option<(u64, u64)>,
+}
+
+impl BufferedMotion {
+    fn same_space(self, other: Self) -> bool {
+        self.screen == other.screen && self.press == other.press && self.surface == other.surface
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +93,10 @@ pub(crate) fn modifier(key: u16) -> bool {
     matches!(key,0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5)
 }
 
+pub(crate) fn drop_modifier(raw: RawKey) -> bool {
+    !raw.system && anyremote_session::KeyIdentity::from(raw.key).is_drag_modifier()
+}
+
 /// The low word of a Win32 mouse message carries Shift, Ctrl and all five
 /// button states. Alt and the Windows keys are observed separately.
 pub(crate) fn solo_left(flags: usize, system_modifier: bool) -> bool {
@@ -70,6 +112,7 @@ pub(crate) struct HitTest {
     pub deadline: Instant,
     pub following: VecDeque<Input>,
     pub chord: bool,
+    pub only_drag_modifiers: bool,
     pub released: bool,
     refresh: Refresh,
 }
@@ -248,6 +291,7 @@ impl HitTest {
             deadline: now + Duration::from_secs(2),
             following: VecDeque::new(),
             chord: false,
+            only_drag_modifiers: true,
             released: false,
             refresh: Refresh::Initial,
         }
@@ -369,45 +413,39 @@ impl HitTest {
                         button, down: true, ..
                     },
                     ..,
-                ) if button != Button::Left => self.chord = true,
-                Input::Pointer(Pointer::Wheel { .. }, ..) => self.chord = true,
-                Input::Key(key) if key.down && modifier(key.key.virtual_key) => self.chord = true,
+                ) if button != Button::Left => {
+                    self.chord = true;
+                    self.only_drag_modifiers = false;
+                }
+                Input::Pointer(Pointer::Wheel { .. }, ..) => {
+                    self.chord = true;
+                    self.only_drag_modifiers = false;
+                }
+                Input::Key(key) if modifier(key.key.virtual_key) => {
+                    self.chord |= key.down;
+                    self.only_drag_modifiers &= drop_modifier(key);
+                }
                 _ => {}
             }
         }
-        match (self.following.back_mut(), input) {
-            (
-                Some(Input::Motion {
-                    screen: previous_screen,
-                    point: previous_point,
-                    landing: previous_landing,
-                    press: previous_press,
-                }),
-                Input::Motion {
-                    screen,
-                    point,
-                    landing,
-                    press,
-                },
-            ) if *previous_press == press
-                && previous_landing.map(|p| p.attachment) == landing.map(|p| p.attachment) =>
+        let mut tail = self.following.iter().rev().copied();
+        if let (Some(end), Some(middle)) = (input.motion(), tail.next().and_then(Input::motion))
+            && middle.same_space(end)
+            && (middle.point == end.point
+                || tail.next().and_then(Input::motion).is_some_and(|start| {
+                    start.same_space(middle)
+                        && crate::drag::redundant_move(start.point, middle.point, end.point)
+                }))
+        {
+            let mut next = input;
+            let previous = self.following.back_mut().expect("matched a buffered move");
+            if let (Input::Motion { point, .. }, Input::Motion { point: old, .. }) =
+                (&mut next, *previous)
             {
-                *previous_screen = screen;
-                *previous_landing = landing;
-                if point.is_some() {
-                    *previous_point = point;
-                }
-                return true;
+                *point = point.or(old);
             }
-            (
-                Some(Input::Pointer(Pointer::Move(previous), previous_press, previous_landing)),
-                Input::Pointer(Pointer::Move(point), press, landing),
-            ) if *previous_press == press => {
-                *previous = point;
-                *previous_landing = landing;
-                return true;
-            }
-            _ => {}
+            *previous = next;
+            return true;
         }
         if self.following.len() >= 32 {
             return false;
@@ -506,6 +544,7 @@ mod tests {
             supports_root_drag: false,
             supports_ordered_release: false,
             supports_source_landing: false,
+            preserves_drag_modifiers: false,
             request_id: RequestId::new(5).unwrap(),
             attachment: 10,
             mapping_id: 8,
@@ -544,23 +583,85 @@ mod tests {
         }
         assert!(matches!(
             test.following.make_contiguous(),
-            [Input::Motion {
-                screen: [199, -100],
-                point: Some([99, 15]),
-                press: 41,
-                ..
-            }]
+            [
+                Input::Motion {
+                    screen: [0, -100],
+                    ..
+                },
+                Input::Motion {
+                    screen: [199, -100],
+                    point: Some([99, 15]),
+                    press: 41,
+                    ..
+                }
+            ]
         ));
         assert!(test.push(motion(41, 90, Some(90))));
         assert!(matches!(
             test.following.make_contiguous(),
-            [Input::Motion {
-                screen: [90, -100],
-                point: Some([90, 15]),
-                press: 41,
-                ..
-            }]
+            [
+                Input::Motion {
+                    screen: [0, -100],
+                    ..
+                },
+                Input::Motion {
+                    screen: [199, -100],
+                    ..
+                },
+                Input::Motion {
+                    screen: [90, -100],
+                    point: Some([90, 15]),
+                    press: 41,
+                    ..
+                }
+            ]
         ));
+    }
+    #[test]
+    fn pending_hit_replays_corners_and_changes_of_painted_surface_before_up() {
+        let mut hit = query(Instant::now());
+        let pixel = |x, y, revision: Option<u64>| {
+            Input::Pointer(
+                Pointer::Move([x, y]),
+                41,
+                revision.map(|mapping_id| MappedPointerPoint {
+                    attachment: 10,
+                    mapping_id,
+                    point: [x, y],
+                }),
+            )
+        };
+        for input in [
+            pixel(0, 0, Some(3)),
+            pixel(10, 0, Some(3)),
+            pixel(20, 0, Some(3)),
+            pixel(20, 20, Some(3)),
+            pixel(20, 20, None),
+            pixel(20, 20, Some(4)),
+            pixel(10, 20, Some(4)),
+            pixel(0, 20, Some(4)),
+            button(41, false),
+        ] {
+            assert!(hit.push(input));
+        }
+        let path = hit
+            .following
+            .iter()
+            .filter_map(|p| p.motion())
+            .map(|m| (m.point, m.surface.map(|(_, rev)| rev)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            path,
+            [
+                ([0, 0], Some(3)),
+                ([20, 0], Some(3)),
+                ([20, 20], Some(3)),
+                ([20, 20], None),
+                ([20, 20], Some(4)),
+                ([0, 20], Some(4))
+            ]
+        );
+        assert!(hit.released);
     }
     #[test]
     fn buffered_motion_stays_on_its_side_of_chords_releases_and_press_changes() {
@@ -632,7 +733,13 @@ mod tests {
         for x in 0..200 {
             assert!(query.push(Input::Pointer(Pointer::Move([x, 1]), 41, None)));
         }
-        assert_eq!(query.following.len(), 1);
+        assert!(matches!(
+            query.following.make_contiguous(),
+            [
+                Input::Pointer(Pointer::Move([0, 1]), 41, None),
+                Input::Pointer(Pointer::Move([199, 1]), 41, None)
+            ]
+        ));
         assert!(query.push(button(41, false)));
         assert!(query.push(button(42, true)));
         assert!(!query.consume_local_press());

@@ -20,6 +20,21 @@ mod point_tests;
 #[path = "source_resize_tests.rs"]
 mod tests;
 
+/// Only modifier transitions from this press's keyboard epoch can change the
+/// drag effect while retaining the pointer route.
+fn drag_modifiers(
+    command: &InputCommand,
+    held: u64,
+) -> Option<&[anyremote_session::KeyboardEvent]> {
+    use anyremote_session::KeyboardEvent::KeyEvent;
+    let InputCommand::Keyboard { events, .. } = command else {
+        return None;
+    };
+    (!events.is_empty() && events.iter().all(|e| {
+        matches!(e, KeyEvent { epoch, key, system: false, .. } if *epoch == held && key.is_drag_modifier())
+    })).then_some(events)
+}
+
 fn anchored_client_point(
     anchor: [i32; 2],
     point: [i32; 2],
@@ -120,6 +135,7 @@ struct Press {
     original: WindowSnapshot,
     anchor: [i32; 2],
     epoch: u64,
+    follow_root: bool,
     observe_resize: bool,
     caption_origin: bool,
     motion: Motion,
@@ -193,7 +209,8 @@ impl Press {
         current: &WindowSnapshot,
     ) -> Option<(Motion, HWND)> {
         let keys = view.input.keyboard_state();
-        if !keys.synchronized
+        if !self.follow_root
+            || !keys.synchronized
             || keys.epoch != self.epoch
             || !view.input.owns_button(anyremote_input::Button::Left)
         {
@@ -638,11 +655,15 @@ impl Runtime {
             );
         }
         let state = &mut self.hit_tests.drag;
-        if state.active.as_ref().is_some_and(|p| {
-            p.query.connection == connection && p.query.attachment == req.attachment
-        }) && (!applied || !matches!(req.command, InputCommand::PointerMove { .. }))
+        if let Some(press) = &state.active
+            && press.query.connection == connection
+            && press.query.attachment == req.attachment
         {
-            state.active = None;
+            let continues = matches!(req.command, InputCommand::PointerMove { .. })
+                || drag_modifiers(&req.command, press.epoch).is_some();
+            if !applied || !continues {
+                state.active = None;
+            }
         }
         if matches!(req.command, InputCommand::PointerMove { .. }) {
             return;
@@ -683,11 +704,17 @@ impl Runtime {
             _ => return,
         };
         if q.mapping == mapping && q.point == point {
+            let follow_root = !original.maximized
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
             state.active = Some(Press {
                 query: q,
                 original,
                 anchor,
                 epoch,
+                follow_root,
                 observe_resize: req.observe_root_resize,
                 caption_origin: caption_child.is_some(),
                 motion: Motion::Undecided,
@@ -816,10 +843,13 @@ impl Runtime {
                 && current.visible
                 && current.enabled
                 && !current.minimized
-                && !current.maximized,
+                && current.maximized == original.maximized,
             "source drag target changed"
         );
-        let gui = native_loop(&view.target, &current).ok();
+        let gui = press
+            .follow_root
+            .then(|| native_loop(&view.target, &current).ok())
+            .flatten();
         if gui.is_some() {
             press.motion = press
                 .motion

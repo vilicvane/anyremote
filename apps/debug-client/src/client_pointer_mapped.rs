@@ -27,6 +27,11 @@ enum Step {
     Up(SurfacePoint, Button),
     Wheel(SurfacePoint, i16, bool),
     Key(RawKey),
+    AfterKeys {
+        attachment: u64,
+        epoch: u64,
+        input: PhysicalInput,
+    },
 }
 
 #[derive(Default)]
@@ -43,6 +48,17 @@ impl MappedInput {
 }
 
 impl Client {
+    pub(super) fn should_wait_for_keys(&self) -> bool {
+        self.core.input.has_unsent_keys() || !self.mapped_input.steps.is_empty()
+    }
+
+    pub(super) fn queue_after_keys(&mut self, input: PhysicalInput) -> Result<()> {
+        self.queue_mapped_step(Step::AfterKeys {
+            attachment: self.core.attached()?,
+            epoch: self.core.input.epoch(),
+            input,
+        })
+    }
     pub(super) fn uses_mapped_input(&self) -> bool {
         self.observer.is_some()
             && self.core.mapped_pointer_gestures
@@ -171,6 +187,18 @@ impl Client {
 
     fn send_mapped_step(&mut self, step: Step) -> Result<()> {
         let (sample, change) = match step {
+            Step::AfterKeys {
+                attachment,
+                epoch,
+                input,
+            } => {
+                ensure!(
+                    self.core.attached().ok() == Some(attachment)
+                        && self.core.input.epoch() == epoch,
+                    "pointer input changed while waiting for a drag modifier"
+                );
+                return self.deliver_physical_input(input);
+            }
             Step::Down { sample, button, .. }
                 if matches!(self.pointer_route, PointerRoute::Mapped(_)) =>
             {

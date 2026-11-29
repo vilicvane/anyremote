@@ -4,11 +4,27 @@ use crate::input_gate::{hit_surface, in_view};
 use anyremote_input::Button;
 use anyremote_session::media::{VideoHeader, ViewMapping};
 
+/// Dropping the middle sample must preserve backwards motion and corners.
+/// Allow one pixel of raster rounding along a straight diagonal.
+pub(crate) fn redundant_move(start: [i32; 2], middle: [i32; 2], end: [i32; 2]) -> bool {
+    if !(0..2).all(|axis| {
+        (start[axis].min(end[axis])..=start[axis].max(end[axis])).contains(&middle[axis])
+    }) {
+        return false;
+    }
+    let [dx, dy] = [0, 1].map(|i| i128::from(end[i]) - i128::from(start[i]));
+    let [mx, my] = [0, 1].map(|i| i128::from(middle[i]) - i128::from(start[i]));
+    (dx * my - dy * mx).abs() <= dx.abs().max(dy.abs())
+}
+
 /// Image-space basis of a physical DOWN. A queued move can arrive after the
 /// viewer has moved, painted a newer frame, or already dispatched button-up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PressOrigin {
     pub screen: [i32; 2],
+    /// Physical pixel in the surface that painted DOWN. Keeping this pixel
+    /// preserves the sampling phase when the viewer and video sizes differ.
+    pub local: [i32; 2],
     pub image: [i32; 2],
     pub pixels: [u32; 2],
     pub extent: [u32; 2],
@@ -18,9 +34,9 @@ impl PressOrigin {
     pub fn point(self, screen: [i32; 2]) -> Option<[i32; 2]> {
         let axis = |i: usize| {
             let delta = i64::from(screen[i]) - i64::from(self.screen[i]);
-            let offset = delta
-                .checked_mul(i64::from(self.pixels[i]))?
-                .checked_div(i64::from(self.extent[i]))?;
+            let local = i64::from(self.local[i]);
+            let project = |p| crate::mapping::image_offset(p, self.extent[i], self.pixels[i]);
+            let offset = project(local + delta)?.checked_sub(project(local)?)?;
             i32::try_from(i64::from(self.image[i]).checked_add(offset)?).ok()
         };
         Some([axis(0)?, axis(1)?])
@@ -201,6 +217,7 @@ mod tests {
     fn press_coordinates_stay_signed_at_fractional_scale_and_reject_unrepresentable_motion() {
         let origin = PressOrigin {
             screen: [-1600, -200],
+            local: [12, 7],
             image: [8, 5],
             pixels: [200, 120],
             extent: [300, 180],
@@ -220,6 +237,43 @@ mod tests {
             ..origin
         };
         assert_eq!(extreme.point([i32::MAX, 0]), None);
+    }
+
+    #[test]
+    fn captured_pixel_agrees_with_the_painted_crop_on_both_sides_of_every_edge() {
+        use crate::viewport::Crop;
+        for (pixels, extent) in [([8, 8], [16, 16]), ([9, 13], [6, 9]), ([11, 7], [8, 12])] {
+            let crop = Crop {
+                origin: [13, 17],
+                size: pixels,
+            };
+            for y in 0..extent[1] as i32 {
+                for x in 0..extent[0] as i32 {
+                    let local = [x, y];
+                    let screen = [-1930 + x, 1080 + y];
+                    let origin = PressOrigin {
+                        screen,
+                        local,
+                        image: crop.point(local, extent).unwrap(),
+                        pixels,
+                        extent,
+                    };
+                    for end in [
+                        [-1, y],
+                        [0, y],
+                        [extent[0] as i32, y],
+                        [x, -1],
+                        [x, extent[1] as i32],
+                        [1, 1],
+                    ] {
+                        assert_eq!(
+                            origin.point([-1930 + end[0], 1080 + end[1]]),
+                            crop.signed_point(end, extent)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

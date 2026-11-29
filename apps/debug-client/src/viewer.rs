@@ -327,13 +327,13 @@ unsafe extern "system" fn surface_proc(
                     }
                     if button == Button::Left
                         && crate::hit_test::solo_left(
-                            wparam.0,
+                            wparam.0 & !0x0c, // Ctrl/Shift still belong to the physical press.
                             [VK_MENU, VK_LWIN, VK_RWIN]
                                 .iter()
                                 .any(|key| GetKeyState(i32::from(key.0)) < 0),
                         )
                     {
-                        current().chorded_press.set(false);
+                        current().chorded_press.set(wparam.0 & 0x0c != 0);
                         let [x, y] = point(lparam);
                         let mut screen = POINT { x, y };
                         let press = current().contact.get();
@@ -349,10 +349,6 @@ unsafe extern "system" fn surface_proc(
                         }
                         current().chorded_press.set(true);
                     }
-                } else if wparam.0 & 0x73 == 0 && GetCapture() == hwnd {
-                    current().releasing_capture.set(true);
-                    let _ = ReleaseCapture();
-                    current().releasing_capture.set(false);
                 }
             }
             enqueue(Event::Button(
@@ -360,6 +356,19 @@ unsafe extern "system" fn surface_proc(
                 button,
                 down,
             ));
+            // Releasing native capture can synchronously dispatch window
+            // messages. Preserve the physical UP and its visible destination
+            // before that work can change the stack or enqueue later input.
+            if !down && wparam.0 & 0x73 == 0 {
+                // SAFETY: release only this input surface's capture.
+                unsafe {
+                    if GetCapture() == hwnd {
+                        current().releasing_capture.set(true);
+                        let _ = ReleaseCapture();
+                        current().releasing_capture.set(false);
+                    }
+                }
+            }
             if !down && button == Button::Left {
                 current().left_press.set(None);
             }

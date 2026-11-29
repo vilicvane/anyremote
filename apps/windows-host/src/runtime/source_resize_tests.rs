@@ -129,6 +129,44 @@ fn release(measured: WindowSnapshot, at: Instant) -> Released {
 }
 
 #[test]
+fn maximized_content_can_keep_its_press_without_authorizing_native_frame_motion() {
+    samples(|mut first, second| {
+        first.maximized = true;
+        assert!(resize::same_content_frame(&first, &first));
+        assert!(!resize::same_frame(&first, &first));
+        assert!(Motion::Undecided.observe(&first, &first, true).is_none());
+        for changed in [
+            WindowSnapshot {
+                maximized: false,
+                ..first.clone()
+            },
+            WindowSnapshot {
+                foreground: false,
+                ..first.clone()
+            },
+            WindowSnapshot {
+                enabled: false,
+                ..first.clone()
+            },
+            WindowSnapshot {
+                visible: false,
+                ..first.clone()
+            },
+            WindowSnapshot {
+                minimized: true,
+                ..first.clone()
+            },
+            WindowSnapshot {
+                maximized: true,
+                ..second
+            },
+        ] {
+            assert!(!resize::same_content_frame(&first, &changed));
+        }
+    });
+}
+
+#[test]
 fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
     samples(|measured, _| {
         let now = Instant::now();
@@ -244,6 +282,7 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
             query: state.released.as_ref().unwrap().query,
             original: measured,
             anchor: [10, 10],
+            follow_root: true,
             epoch: 17,
             observe_resize: false,
             caption_origin: false,

@@ -79,7 +79,12 @@ impl SelectionPress {
             Event::Wheel(p, delta, horizontal) if self.mapped && self.same_contact(p, frame) => {
                 Event::Wheel(p, delta, horizontal)
             }
-            Event::Key(key) if self.mapped => Event::Key(key),
+            Event::Key(key)
+                if self.mapped
+                    || (!self.held.is_empty() && crate::hit_test::drop_modifier(key)) =>
+            {
+                Event::Key(key)
+            }
             Event::Button(p, button, down) => {
                 if down && self.held.is_empty() {
                     let next = contact(p, self.mapped);
@@ -209,6 +214,34 @@ mod tests {
         let mut another = painted.clone();
         another.attachment += 1;
         assert!(twice().events(&another, later).is_none());
+    }
+
+    #[test]
+    fn selecting_a_background_window_keeps_drag_modifiers_in_physical_order() {
+        let now = Instant::now();
+        let frame = header(2, 3);
+        let point = SurfacePoint {
+            route: Some((frame.attachment, frame.mapping_id)),
+            point: Some([12, 25]),
+            signed: Some([12, 25]),
+            press: 7,
+            ..Default::default()
+        };
+        let ctrl = anyremote_input::RawKey::from_win32_message(0x100, 0x11, 0x001d0001).unwrap();
+        let mut selection = SelectionPress::start(point, Button::Left, false, &frame, now).unwrap();
+        for e in [
+            Event::Key(ctrl),
+            Event::Move(point),
+            Event::Button(point, Button::Left, false),
+        ] {
+            assert!(selection.observe(&e, &frame, now));
+        }
+        assert!(!selection.observe(&Event::Key(ctrl), &frame, now));
+        let steps = selection.events(&frame, now).unwrap().collect::<Vec<_>>();
+        assert!(
+            matches!(steps.as_slice(), [Event::Button(_, Button::Left, true),
+            Event::Key(k), Event::Move(_), Event::Button(_, Button::Left, false)] if *k == ctrl)
+        );
     }
 
     #[test]

@@ -61,6 +61,30 @@ impl Scope {
             && matches!(request.command, InputCommand::PointerMove { epoch, mapping_id, .. }
                 if epoch == self.input.keyboard.epoch && mapping_id >= self.mapping_floor)
     }
+
+    /// Advance only the expected keys for an ordered modifier batch. The next
+    /// queued input still compares the entire prediction to the live lease.
+    fn record_modifiers(&mut self, command: &InputCommand) {
+        let Some(events) = drag_modifiers(command, self.input.keyboard.epoch) else {
+            return;
+        };
+        let keys = &mut self.input.keyboard.pressed;
+        for event in events {
+            if let anyremote_session::KeyboardEvent::KeyEvent { key, down, .. } = event {
+                let physical = anyremote_input::KeyIdentity::from(*key);
+                let index = keys
+                    .iter()
+                    .position(|old| physical.same_physical_key((*old).into()));
+                match (down, index) {
+                    (true, None) => keys.push(*key),
+                    (false, Some(i)) => {
+                        keys.remove(i);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 struct QueuedInput {
@@ -122,7 +146,12 @@ impl Pending {
                 && self
                     .requests
                     .iter()
-                    .filter(|r| matches!(r.request.command, InputCommand::PointerMove { .. }))
+                    .filter(|r| {
+                        matches!(
+                            r.request.command,
+                            InputCommand::PointerMove { .. } | InputCommand::Keyboard { .. }
+                        )
+                    })
                     .count()
                     >= CAPACITY
         {
@@ -189,7 +218,11 @@ impl Pending {
         if !unchanged {
             return Err("held motion scope changed");
         }
-        if self.scope.matches(connection, request) {
+        let modifier = connection == self.scope.connection
+            && request.attachment == self.scope.attachment
+            && self.scope.belongs_to_press(request)
+            && drag_modifiers(&request.command, self.scope.input.keyboard.epoch).is_some();
+        if self.scope.matches(connection, request) || modifier {
             if self.has_release() {
                 return Err("held motion arrived after left up");
             }
@@ -377,7 +410,7 @@ impl Runtime {
             || !member.snapshot.visible
             || !member.snapshot.enabled
             || member.snapshot.minimized
-            || member.snapshot.maximized
+            || member.snapshot.maximized != original.maximized
             || view.target.id() != original.id
             || member.target.id() != original.id
             || !input.keyboard.synchronized
@@ -422,9 +455,14 @@ impl Runtime {
                 let desktop_active = desktop.is_some() && desktop == self.observed_desktop_revision;
                 self.catalog
                     .retains_root_grant(scope.app, original, desktop_active)
-                    && target
-                        .snapshot()
-                        .is_ok_and(|current| resize::same_frame(original, &current))
+                    && target.snapshot().is_ok_and(|current| {
+                        resize::same_content_frame(original, &current)
+                            && (!original.maximized
+                                || original.layout_matches(&current)
+                                    && original.position_revision == current.position_revision
+                                    && original.window == current.window
+                                    && original.client == current.client)
+                    })
             })
     }
 
@@ -582,6 +620,9 @@ impl Runtime {
         // UP. Only the original root's live GUI routing matters at this point.
         if view.target.id() != press.original.id {
             return Err("pressed root replaced");
+        }
+        if !press.follow_root {
+            return Err("press is bound to window content");
         }
         let gui = native_loop(&view.target, &press.original)?;
         if gui.hwndCapture != view.target.hwnd() {
@@ -820,6 +861,7 @@ impl Runtime {
                 self.hit_tests.drag.pending = Some(pending);
                 return;
             }
+            pending.scope.record_modifiers(&queued.request.command);
         }
         // Input following UP has no authority from the old gesture. Only hand
         // it back to normal dispatch if that button was released in this lease.

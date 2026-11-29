@@ -63,14 +63,18 @@ fn insets(window: Rect, client: Rect) -> [i64; 4] {
 }
 
 pub(super) fn same_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
-    original.id == sample.id
+    !original.maximized && !sample.maximized && same_content_frame(original, sample)
+}
+
+pub(super) fn same_content_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
+    original.maximized == sample.maximized
+        && original.id == sample.id
         && original.owner == sample.owner
         && original.dpi == sample.dpi
         && sample.foreground
         && sample.visible
         && sample.enabled
         && !sample.minimized
-        && !sample.maximized
         && sample.client.width() > 0
         && sample.client.height() > 0
         && insets(original.window, original.client) == insets(sample.window, sample.client)

@@ -452,7 +452,11 @@ impl WindowStream {
             }
         }
         ensure!(
-            old.foreground && old.enabled && old.visible && !old.minimized && !old.maximized,
+            old.foreground
+                && old.enabled
+                && old.visible
+                && !old.minimized
+                && old.maximized == now.maximized,
             "held motion was presented for an ineligible root"
         );
         let location_check = !same_input(old, now) && !native_change(old);

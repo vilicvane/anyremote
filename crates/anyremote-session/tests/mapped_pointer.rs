@@ -91,6 +91,62 @@ fn observed_motion_can_only_report_its_source_or_no_target() {
 }
 
 #[test]
+fn modifier_offer_is_per_press_and_requires_ordered_release() {
+    let mut offer = json!({"WindowHitTest":{"request_id":4,"attachment":1,"mapping_id":2,
+        "window_id":7,"point":[17,23],"hit":"Client","supports_root_drag":true}});
+    let old: ServerEvent = from_value(offer.clone()).unwrap();
+    assert!(matches!(
+        old,
+        ServerEvent::WindowHitTest {
+            preserves_drag_modifiers: false,
+            ..
+        }
+    ));
+    offer["WindowHitTest"]["preserves_drag_modifiers"] = json!(true);
+    assert!(
+        from_value::<ServerEvent>(offer.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    offer["WindowHitTest"]["supports_ordered_release"] = json!(true);
+    assert!(from_value::<ServerEvent>(offer).unwrap().validate().is_ok());
+}
+
+#[test]
+fn only_unambiguous_ctrl_and_shift_are_drag_modifiers() {
+    let modifier = |virtual_key, scan_code, extended| {
+        anyremote_session::KeyIdentity {
+            virtual_key,
+            scan_code,
+            extended,
+        }
+        .is_drag_modifier()
+    };
+    for (vk, scan, extended) in [
+        (0x10, 0x2a, false),
+        (0xa1, 0x36, false),
+        (0x11, 0x1d, true),
+        (0xa2, 0x1d, false),
+        (0xa3, 0, true),
+    ] {
+        assert!(modifier(vk, scan, extended));
+    }
+    for (vk, scan, extended) in [
+        (0xa0, 0x36, false),
+        (0xa1, 0x36, true),
+        (0xa3, 0x1d, false),
+        (0xa2, 0x10, false),
+        (0x11, 0, false),
+        (0x12, 0x38, false),
+        (0x5b, 0x5b, true),
+        (0x51, 0x1d, false),
+    ] {
+        assert!(!modifier(vk, scan, extended));
+    }
+}
+
+#[test]
 fn invalid_endpoints_and_mixed_input_modes_are_rejected() {
     let up = request(6, button(false, [-9, 23]), origin());
     for (field, wrong) in [

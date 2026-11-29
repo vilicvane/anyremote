@@ -117,6 +117,14 @@ fn captured_drag_across_two_mappings() {
         x: center[0],
         y: center[1],
     };
+    let mut desktop = frame_b.clone();
+    desktop.mapping_id += 2;
+    desktop.mapping = anyremote_session::media::ViewMapping::Desktop {
+        display_id: 1,
+        revision: 1,
+        bounds: [0, 0, 100, 100],
+        dpi: 96,
+    };
     // SAFETY: send mouse messages only to A. The test never moves the system
     // cursor. B is resolved by its actual stacking, HWND and presented crop.
     unsafe {
@@ -147,14 +155,6 @@ fn captured_drag_across_two_mappings() {
         b.set_picture(&disabled, b.source_crop(&disabled), None)
             .unwrap();
         send(b_screen);
-        let mut desktop = frame_b.clone();
-        desktop.mapping_id += 2;
-        desktop.mapping = anyremote_session::media::ViewMapping::Desktop {
-            display_id: 1,
-            revision: 1,
-            bounds: [0, 0, 100, 100],
-            dpi: 96,
-        };
         b.set_picture(&desktop, b.source_crop(&desktop), None)
             .unwrap();
         send(b_screen);
@@ -196,6 +196,47 @@ fn captured_drag_across_two_mappings() {
         Some((hit, origin.point(screen).unwrap()))
     );
     assert!(press.original_point(10, Some(screen)).is_none());
+
+    // A modified left press is still one physical contact. Its UP over the
+    // other surface retains the actual destination observed before release.
+    b.set_picture(&frame_b, b.source_crop(&frame_b), None)
+        .unwrap();
+    drain();
+    // SAFETY: only the two mapped surfaces on this private desktop participate.
+    unsafe {
+        SendMessageW(
+            a.surface,
+            WM_LBUTTONDOWN,
+            Some(WPARAM(9)),
+            Some(LPARAM(12 | (14 << 16))),
+        );
+        let mut target = b_screen;
+        assert!(ScreenToClient(a.surface, &mut target).as_bool());
+        let xy = target.x as u16 as usize | ((target.y as u16 as usize) << 16);
+        SendMessageW(
+            a.surface,
+            WM_LBUTTONUP,
+            Some(WPARAM(8)),
+            Some(LPARAM(xy as isize)),
+        );
+        assert_ne!(GetCapture(), a.surface);
+    }
+    let buttons: Vec<_> = drain()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Button(p, Button::Left, down) => Some((p, down)),
+            _ => None,
+        })
+        .collect();
+    let [(down, true), (up, false)] = buttons.as_slice() else {
+        panic!("expected one press and release")
+    };
+    assert_ne!(down.press, 0);
+    assert!(down.modified && up.modified);
+    assert_eq!((down.press, down.contact), (up.press, up.contact));
+    assert_eq!(up.landing, Some(landing));
+    b.set_picture(&desktop, b.source_crop(&desktop), None)
+        .unwrap();
 
     // B now presents a desktop. Capture can still deliver a button-up to it
     // after another local window covers that exact screen pixel.

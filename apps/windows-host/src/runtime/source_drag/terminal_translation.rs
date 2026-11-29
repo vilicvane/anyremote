@@ -61,7 +61,8 @@ impl TerminalTranslation {
         submitted: &Submitted,
         current: &WindowSnapshot,
     ) -> Option<Self> {
-        if !same_frame(&press.original, &submitted.sample)
+        if !press.follow_root
+            || !same_frame(&press.original, &submitted.sample)
             || !same_frame(&submitted.sample, current)
         {
             return None;
