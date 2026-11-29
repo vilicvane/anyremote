@@ -166,6 +166,80 @@ pub(super) fn reset(core: &mut ClientCore) -> (RequestId, u64, u64) {
     (input.id, sequence, core.input.epoch())
 }
 
+#[cfg(windows)]
+#[test]
+fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
+    let mut core = active();
+    let mut drag = crate::viewer::SourceDrag::test_press();
+    let hit = id(2);
+    core.wire = hit.get();
+    let source = core.attachment.clone().unwrap();
+    let target = Attachment {
+        id: 11,
+        target: ViewTarget::Window {
+            app_id: 2,
+            window_id: 21,
+        },
+        ..source
+    };
+    core.retained.insert(target.id, target.clone());
+    core.mapped_window_layout = true;
+    let now = Instant::now();
+    let button = |down| InputCommand::Button {
+        epoch: drag.epoch,
+        mapping_id: 7,
+        point: [519, 205],
+        button: anyremote_session::Button::Left,
+        down,
+    };
+    let up = button(false);
+    let down = core
+        .send_bound_input(vec![0], button(true), Some(hit), None, now)
+        .unwrap();
+    drag.bind_landing(down, vec![source.id, target.id]);
+
+    let b = MappedPointerPoint {
+        attachment: target.id,
+        mapping_id: 38,
+        point: [140, 105],
+    };
+    for (point, over) in [([695, 180], None), ([1115, 205], Some(b))] {
+        drag.queue(point, over);
+        let (query, sample) = drag.next(true).unwrap();
+        let command = InputCommand::PointerMove {
+            epoch: drag.epoch,
+            mapping_id: 7,
+            point: sample.point,
+        };
+        core.send_bound_input(vec![0], command, Some(query), sample.landing, now)
+            .unwrap();
+    }
+    let landing = drag.landing(Some(b));
+    core.send_bound_input(vec![0], up.clone(), None, landing, now)
+        .unwrap();
+    let inputs: Vec<_> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Input(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs.len(), 4);
+    for (r, over) in inputs[1..].iter().zip([None, Some(b), Some(b)]) {
+        r.validate().unwrap();
+        assert_eq!(r.attachment, source.id);
+        assert_eq!(r.gesture, Some(PointerGestureSample { press: down, over }));
+    }
+    assert_eq!(inputs[2].observe_root_drag, Some(hit));
+    assert_eq!(inputs[3].command, up);
+    core.retained.remove(&target.id);
+    assert!(
+        core.send_bound_input(vec![0], up, None, landing, now)
+            .is_err()
+    );
+}
+
 #[test]
 fn mapped_pointer_keeps_the_press_origin_across_destinations_and_on_release() {
     use crate::input_state::Pointer;

@@ -530,10 +530,20 @@ impl ClientCore {
                 ) => true,
                 _ => false,
             };
-            ensure!(
-                continuation && sample.over.is_none_or(|p| p.attachment == attachment),
-                "invalid source gesture continuation"
-            );
+            ensure!(continuation, "invalid source gesture continuation");
+            // SourceDrag already restricted this sample to the layout accepted
+            // for its DOWN. A queued sample must still belong to this connection.
+            if let Some(over) = sample.over.filter(|p| p.attachment != attachment) {
+                ensure!(
+                    self.mapped_window_layout
+                        && self
+                            .retained
+                            .get(&over.attachment)
+                            .is_some_and(|target| Some(target.connection_id) == self.connection_id
+                                && target.target.window_id().is_some()),
+                    "gesture destination is no longer a mapped window"
+                );
+            }
             InputBinding::Gesture(sample, hit)
         } else {
             hit.map_or(InputBinding::None, InputBinding::Root)
