@@ -245,6 +245,20 @@ Windows 同一次交互登录只有一个输入桌面。切换到新建的空 Wi
 
 在已核查的公共接口中，OLE 将继续、投放或取消交给源程序的 `IDropSource::QueryContinueDrag`。WinRT 的 `CoreDragDropManager` 提供目标请求等接口，未提供让外部 Host 凭捕获 HWND 结束这一笔操作的入口。将新应用从启动时放入专用桌面是另一个可验证的部署模式；现有窗口不支持用 `SetThreadDesktop` 迁移。专用桌面上仍需验证系统拖放服务、实际投放对象及源应用的拆窗结果。这次未更改工作站或发布新的输入能力。ID4 已恢复 Default，左键和捕获归零。[OLE 拖放循环](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) · [WinRT 管理器](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.datatransfer.dragdrop.core.coredragdropmanager) · [线程与桌面](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop) · [专机归还记录](../artifacts/drag-release-desktop-20261129/clean.json)
 
+#### 标签在远端窗口外松手的对照
+
+ID4 在普通登录桌面上运行双标签 Terminal。测试窗固定在 Terminal 左侧，用普通 OLE 目标立即答复拒收，全程未读取拖放内容。系统接管 B 的拖动后，指针从原外框左缘 x=226 越到 x=151，在该目标上发出一次原生左键抬起。目标在松手前记录到 `Enter None`，整笔记录为 `Enter None / Over None / Leave`。松手后的第一次采样仍看得到原捕获，约 370 ms 后捕获归零。原根只剩 A，同一进程新建的根只含 B；在新 B 正文点击并输入一次数字 6，只有 B 的子进程收到了它。[源窗口、物理坐标与按键回读](../artifacts/terminal-refusal-baseline-20261129/trial.jsonl) · [固定接收窗日志](../artifacts/terminal-refusal-baseline-20261129/stationary.log)
+
+这个回归用例需要分别核对落点所在的远端窗口、源应用拆出的标签、鼠标释放和新窗口收键。单窗口映射之外的本地空白没有对应的远端窗口。OLE 的进入回调返回当前目标愿意接受的效果，WinRT 的 deferral 支持异步完成本次处理。两种接口均未承诺把屏幕落点保留给该目标直到松手。单窗口模式继续保留原有的投放范围。[OLE 拖放循环](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-dodragdrop) · [WinRT 拖放 deferral](https://learn.microsoft.com/en-us/uwp/api/windows.ui.xaml.drageventargs.getdeferral?view=winrt-28000)
+
+在 UI2 打开 ID4 的完整远程桌面后，松手点可以对应到所选显示器上真实可见的像素。旧 Host `7614350` 收到的拖动停在 Terminal 内 (715,132)，当时源端左键仍按着，Windows 拖放服务仍捕获鼠标。测试人员后来在专机手动归还了那笔输入。首个候选 `0470315` 的一次双机操作到达原外框右侧 3 像素处 (1332,313) 后仍卡住，客户端当时已经在 (1500,331) 松手。两笔都保留为失败记录。[旧版源端读数](../artifacts/terminal-refusal-baseline-20261129/desktop-released.jsonl) · [候选源端读数](../artifacts/terminal-refusal-baseline-20261129/candidate-released.jsonl) · [候选客户端轨迹](../artifacts/drag-release-desktop-20261129/paired-display-newhost-drag01/result.json)
+
+完整桌面的 Host 会沿用这一次已按下的左键，在源程序把拖放交给 Windows 后，按用户实际看到的显示器逐点核对位置。松手必须对应最后送达的指针位置。显式归还输入不会替用户投放。双机实测中，`6033b1a` 在重新登录后的首次拖动和末次移动距松手仅 2 毫秒的快速拖动中，都把 B 拆到了远端桌面，新 B 收到数字 6，A 没有收到。另一款 XAML 应用在自己的接收区收到一次 Copy，在远端壁纸上松手得到 None。[冷登录后的收键](../artifacts/terminal-refusal-baseline-20261129/read-cold-key.jsonl) · [快速松手后的收键](../artifacts/terminal-refusal-baseline-20261129/read-quick-key.jsonl) · [XAML 的两次结果](../artifacts/terminal-refusal-baseline-20261129/rel-xaml-none.log)
+
+预览面板收起、同一像素露出正文时，旧 Host 还要求该处属于原预览窗，明确拒绝了松手请求 244。`b40879b` 对移动和松手分别核实当前落点。双机回归同时覆盖原地松手、继续移动再松手、壁纸上的无目标松手，以及 Terminal 拆窗后继续收键。此前 `0470315` 缺少首条拒绝原因，无法判定为同一个故障。[拒绝日志](../artifacts/terminal-refusal-baseline-20261129/rel-preview-rejected.log) · [双机逐项验收](windows-mapped-window-drag.md#完整桌面里的窗外松手) · [冻结源码与发行包检查](../artifacts/drag-outside-20261129/local-b40879b.json)
+
+A9457 在工作站零映射、旧 Host 确认输入已归还后切到同一发行包。新 Host 使用原配对和端点，保留了原 Terminal 进程、两个授权预设和硬件编码配置。新客户端在后台建立了新 Host 的第一条连接。实际拖放、拆窗和收键在专用双机上验收。[远端启动](../artifacts/drag-outside-20261129/switch-b40879b/start.json) · [重连与原进程寿命](../artifacts/drag-outside-20261129/switch-b40879b/active-01.json)
+
 #### 窗口状态
 
 Host 在 `Welcome.window_mode_control` 中声明是否支持窗口状态控制。客户端从目录中独立窗口的 `WindowInfo.mode` 读取普通、最大化或最小化状态。已显示的活动映射在普通窗口和最大化之间切换时，客户端先用本地还原位置或显示器工作区计算目标客户区，向 Host 请求对应视口。首幅满足本次视口应答的画面呈现后，客户端才调整本地外框，并核对实际客户区与 DPI。反映远端状态不会向源端再次发送最大化或还原。
