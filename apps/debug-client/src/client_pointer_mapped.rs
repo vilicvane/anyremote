@@ -14,6 +14,7 @@ pub(in crate::client) struct HeldPress {
     button: Button,
     origin_released: bool,
     last: ([i32; 2], Option<MappedPointerPoint>),
+    last_screen: [i32; 2],
     pub(super) projection: Option<Box<viewer::SourceDrag>>,
 }
 
@@ -44,6 +45,29 @@ pub(in crate::client) struct MappedInput {
 impl MappedInput {
     pub(super) fn clear(&mut self) {
         self.steps.clear();
+    }
+
+    fn next_step(
+        &mut self,
+        route: &PointerRoute,
+        owns_button: impl FnOnce(Button) -> bool,
+    ) -> Option<Step> {
+        // Windows can report a new position on button-up without a final
+        // WM_MOUSEMOVE. Send that displacement while the button is still
+        // down. Leave UP queued so it observes normal stream backpressure.
+        if let Some(Step::Up(sample, button)) = self.steps.front()
+            && let PointerRoute::Mapped(press) = route
+            && !press.origin_released
+            && sample.contact == press.contact
+            && owns_button(*button)
+            && let Some(screen) = sample.screen
+            && screen != press.last_screen
+            && let Some(endpoint) = press.origin.point(screen)
+            && (endpoint, sample.landing) != press.last
+        {
+            return Some(Step::Move(*sample));
+        }
+        self.steps.pop_front()
     }
 }
 
@@ -169,7 +193,12 @@ impl Client {
             {
                 break;
             }
-            let step = self.mapped_input.steps.pop_front().expect("queued step");
+            let step = self
+                .mapped_input
+                .next_step(&self.pointer_route, |button| {
+                    self.core.input.owns_button(button)
+                })
+                .expect("queued step");
             if let Err(err) = self.send_mapped_step(step) {
                 return self.abort_mapped_input(&err.to_string());
             }
@@ -294,6 +323,7 @@ impl Client {
             origin,
             projection,
             last: (over.point, Some(over)),
+            last_screen: origin.screen,
         });
         Ok(())
     }
@@ -355,11 +385,13 @@ impl Client {
         let PointerRoute::Mapped(active) = &mut self.pointer_route else {
             unreachable!()
         };
-        let point = sample
-            .screen
-            .and_then(|p| active.origin.point(p))
+        let screen = sample.screen.context("pointer position unavailable")?;
+        let point = active
+            .origin
+            .point(screen)
             .context("pointer coordinates unavailable")?;
         let over = sample.landing;
+        active.last_screen = screen;
         if change.is_none() && active.last == (point, over) {
             return Ok(());
         }
@@ -407,5 +439,88 @@ impl Client {
             self.follow_source_drag();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_only_displacement_precedes_up_without_retargeting_a_stationary_pointer() {
+        let source = MappedPointerPoint {
+            attachment: 2,
+            mapping_id: 41,
+            point: [10, 10],
+        };
+        let destination = MappedPointerPoint {
+            attachment: 3,
+            mapping_id: 72,
+            point: [80, 7],
+        };
+        for over in [Some(destination), None] {
+            let mut route = PointerRoute::Mapped(HeldPress {
+                contact: 5,
+                id: RequestId::new(99).unwrap(),
+                source,
+                origin: PressOrigin {
+                    screen: [-210, 30],
+                    local: [10, 10],
+                    image: source.point,
+                    pixels: [50, 100],
+                    extent: [100, 100],
+                },
+                epoch: 1,
+                button: Button::Left,
+                origin_released: false,
+                last: (source.point, Some(source)),
+                last_screen: [-210, 30],
+                projection: None,
+            });
+            let mut up = SurfacePoint::default();
+            up.contact = 5;
+            up.screen = Some([-290, 30]);
+            up.landing = over;
+            let mut queue = MappedInput::default();
+            queue.steps.push_back(Step::Up(up, Button::Left));
+            let Some(Step::Move(motion)) = queue.next_step(&route, |_| true) else {
+                panic!("missing displacement at release");
+            };
+            assert_eq!((motion.screen, motion.landing), (up.screen, over));
+            assert_eq!(queue.steps.len(), 1);
+            let PointerRoute::Mapped(active) = &mut route else {
+                unreachable!()
+            };
+            active.last = ([-30, 10], over);
+            active.last_screen = up.screen.unwrap();
+            assert!(
+                matches!(queue.next_step(&route, |_| true), Some(Step::Up(p, Button::Left)) if p.landing == over)
+            );
+            assert!(queue.steps.is_empty());
+
+            // A window can appear under a stationary mouse. Report the true
+            // recipient of UP without inventing intervening movement.
+            up.landing = Some(source);
+            queue.steps.push_back(Step::Up(up, Button::Left));
+            assert!(
+                matches!(queue.next_step(&route, |_| true), Some(Step::Up(p, Button::Left)) if p.landing == Some(source))
+            );
+            // One local pixel can cross onto another surface even though its
+            // displacement rounds to the same pixel in the source image.
+            up.screen = Some([-289, 30]);
+            queue.steps.push_back(Step::Up(up, Button::Left));
+            assert!(
+                matches!(queue.next_step(&route, |_| true), Some(Step::Move(p)) if p.landing == Some(source))
+            );
+            queue.clear();
+            // A stale release is validated and rejected as a release. It
+            // cannot create a move after ownership of the button ends.
+            up.screen = Some([-300, 28]);
+            queue.steps.push_back(Step::Up(up, Button::Left));
+            assert!(matches!(
+                queue.next_step(&route, |_| false),
+                Some(Step::Up(..))
+            ));
+        }
     }
 }
