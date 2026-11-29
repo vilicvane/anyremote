@@ -322,7 +322,7 @@ ID4 同窗换序时，系统拖放接收窗口处于隐藏状态，位置在指�
 
 在反例中，一个与 Terminal 无关的测试窗口在按住时显现，与鼠标一起移动 56 像素并在松手时隐藏。合成结果混入 112 个该窗口的绿色像素，复算第三种底色依然零误差，平移后也逐像素吻合。[同速移动的无关窗口](../artifacts/drag-visual-20261129/transient-results.json) · [鼠标穿透窗口的对照](../artifacts/drag-image-source-20261129/verification.json)
 
-在半透明源窗口后放置底色会改变用户看到的画面。另在没有底板时直接用窗口捕获取得放大镜输出，排除源和相交窗口后能看见黑底上的标签，此时 570×64 个像素的 alpha 均为 255。下节的独立窗口采集直接保留透明度，可绕过这些桌面取色问题。发行版的单窗口映射尚未接入 Terminal 原生拖影。[半透明窗口实测](../artifacts/drag-image-source-20261129/DragPlane-09e4eaaf18f6/readback/matte.csv) · [无底板的窗口捕获](../artifacts/drag-visual-20261129/no-backplate.png) · [原始 alpha](../artifacts/drag-visual-20261129/raw-alpha29.csv)
+在半透明源窗口后放置底色会改变用户看到的画面。另在没有底板时直接用窗口捕获取得放大镜输出，排除源和相交窗口后能看见黑底上的标签，此时 570×64 个像素的 alpha 均为 255。下节的独立窗口采集直接保留透明度，可绕过这些桌面取色问题。[半透明窗口实测](../artifacts/drag-image-source-20261129/DragPlane-09e4eaaf18f6/readback/matte.csv) · [无底板的窗口捕获](../artifacts/drag-visual-20261129/no-backplate.png) · [原始 alpha](../artifacts/drag-visual-20261129/raw-alpha29.csv)
 
 #### WinRT 拖影的独立窗口
 
@@ -336,7 +336,24 @@ UI2 安装的 Windows Terminal 为 1.24.11911.0，使用 Microsoft.UI.Xaml.2.8 �
 | 另一进程的窗口跟随指针 | 两个停点的显示器画面各有 3120 个该外窗的标记色像素，直接捕获的拖影中均为零。无需改变源窗口的背景。[像素对照](../artifacts/drag-source-20261129/verification.json) |
 | 独立 XAML 应用自定义拖影 | 应用从灰色控件开始拖动，提供 84×36 的双色位图。外部采集进程读回两种原始预乘颜色，各 1064 像素，alpha 均为 160。源和目标均报告正常完成。[源端记录](../artifacts/drag-source-20261129/srcxaml-source.txt) · [采集结果](../artifacts/drag-source-20261129/verification.json) |
 
-该方法可用于采用这一系统拖影宿主的应用。Windows 公开了按 HWND 采集的接口；宿主窗口类名及它与某次拖动的关联属于系统实现细节。正式接入要把这扇窗口绑定到当前获准映射的手势，独立处理图层更新、消失和晚到的旧帧。两款应用松手后该 HWND 都已销毁，采集端缓存仍保留最后的非空画面。另测记事本 11.2605.34.0 标签时，源根线程采样未观察到相同捕获关系，该用例尚未确认拖影来源。[Windows 采集接口](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow) · [采集及结束状态](../artifacts/drag-source-20261129/README.md)
+该方法可用于采用这一系统拖影宿主的应用。Windows 公开了按 HWND 采集的接口；宿主窗口类名及它与某次拖动的关联属于系统实现细节。两款应用松手后该 HWND 都已销毁，采集端缓存仍保留最后的非空画面。另测记事本 11.2605.34.0 标签时，源根线程采样未观察到相同捕获关系，该用例尚未确认拖影来源。[Windows 采集接口](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow) · [采集及结束状态](../artifacts/drag-source-20261129/README.md)
+
+#### 映射画面中的原生拖影
+
+应用在自身窗口内绘制的内容随原窗口采集。使用 WinRT 系统拖放时，Host 在转发左键按下前记录已有的图层。它根据源窗口的拖动事件或源控件向系统移交鼠标捕获的过程，核对本次手势、接管捕获的系统代理以及唯一新出现的可见图层。应用可以使用默认拖影，也可以为每次拖动提供自己的图像。
+
+媒体进程直接采集这扇窗口的预乘透明图像，按屏幕物理坐标裁到映射画面，在 GPU 上合成。拖影更新可以单独触发视频帧。松手、隐藏、窗口销毁或失去输入授权时，Host 撤销该图层，刷新画面，并丢弃尚未发出的旧帧。图层只参与绘图，映射的窗口尺寸、鼠标命中区域和可投放目标沿用原来的规则。
+
+发行版 `cf0cef0` 使用 ID4 和 UI2 对照远端原生事件与客户端实际呈现的视频，两台机器均使用 RTX 5090。
+
+| 操作 | 客户端画面与源端结果 |
+| --- | --- |
+| Terminal 标签拖过正文，再回到标签栏 | 两个停点之间鼠标移动 185 像素，图中的标签也移动 185 像素，途中采到 7 个不同位置。单独在栏内横拖后，同一扇源窗口的标签从 A/B 换为 B/A。[正文上方的真实标签](../artifacts/drag-visual-release-20261129/dv-cf-term-body/019.png) · [移动采样](../artifacts/drag-visual-release-20261129/cf-term-body.json) |
+| 在 Terminal 标签栏空白处松手 | 标签与鼠标均平移 150 像素。松手后第 16 毫秒仍见上一帧，第 64 毫秒已清除，随后的 811 毫秒没有再出现。[客户端逐帧采样](../artifacts/drag-visual-release-20261129/cf-term-clear.json) |
+| 后台首点另一款 XAML 应用并拖动 | 从灰色控件按下，出现应用自定义的半透明双色图。鼠标和图像都移动了 (170, 15) 像素。松手后第 15 毫秒已清除。另一次短拖在按下后 469 毫秒松手，第 63 毫秒已清除。两次源应用都收到了投放并释放鼠标。[首点像素](../artifacts/drag-visual-release-20261129/cf-xaml-cold.json) · [短拖采样](../artifacts/drag-visual-release-20261129/cf-xaml-quick.json) · [源应用事件](../artifacts/drag-visual-host-20261129/paired-cf0cef0/xaml.log) |
+| 无关窗口在拖影旁随鼠标移动 | 在源桌面 13 个位置实测到另一进程的青色窗口。客户端 66 帧中都未出现该标记色，双色拖影仍随指针移动，源应用完成投放。[源桌面读数](../artifacts/drag-visual-host-20261129/paired-cf0cef0/foreign-mark.csv) · [客户端像素](../artifacts/drag-visual-release-20261129/cf-xaml-mark-foreign.json) |
+
+该实现覆盖映射画面内、能够归属到本次手势的 WinRT 系统拖影。经典 OLE 的独立拖影需要另外取得与本次操作关联的图层。只识别到鼠标捕获或同名窗口时，仍显示原窗口的画面。
 
 ### 换序后的键盘输入
 
