@@ -83,6 +83,7 @@ impl WindowStream {
             revision: 1,
             capture_epoch: 0,
             source: SceneSource::WindowFamily {
+                drag_visual: None,
                 surfaces: members
                     .iter()
                     .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
@@ -114,12 +115,35 @@ impl WindowStream {
             .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
             .collect::<Vec<_>>();
         self.members = members.to_vec();
-        if self.scene.source
-            != (SceneSource::WindowFamily {
-                surfaces: surfaces.clone(),
-            })
-        {
-            self.scene.source = SceneSource::WindowFamily { surfaces };
+        let SceneSource::WindowFamily {
+            surfaces: previous, ..
+        } = &mut self.scene.source
+        else {
+            anyhow::bail!("window stream requires a window family");
+        };
+        if *previous != surfaces {
+            *previous = surfaces;
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    pub fn drag_visual(&self) -> Option<crate::media_ipc::DragVisualSpec> {
+        match &self.scene.source {
+            SceneSource::WindowFamily { drag_visual, .. } => *drag_visual,
+            SceneSource::Monitor { .. } => None,
+        }
+    }
+
+    pub fn set_drag_visual(
+        &mut self,
+        visual: Option<crate::media_ipc::DragVisualSpec>,
+    ) -> Result<()> {
+        let SceneSource::WindowFamily { drag_visual, .. } = &mut self.scene.source else {
+            anyhow::bail!("window stream requires a window family");
+        };
+        if *drag_visual != visual {
+            *drag_visual = visual;
             self.refresh()?;
         }
         Ok(())
@@ -242,7 +266,10 @@ impl WindowStream {
         else {
             return Ok(None);
         };
-        let SceneSource::WindowFamily { surfaces: specs } = &self.scene.source else {
+        let SceneSource::WindowFamily {
+            surfaces: specs, ..
+        } = &self.scene.source
+        else {
             unreachable!()
         };
         let valid = self.mapping_state(&snapshots)? == MappingState::Current

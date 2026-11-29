@@ -1100,6 +1100,7 @@ pub(crate) mod tests {
             capture_epoch: 0,
             source: crate::media_ipc::SceneSource::WindowFamily {
                 surfaces: Vec::new(),
+                drag_visual: None,
             },
         }
     }

@@ -1,9 +1,12 @@
 //! Child-owned capture binding, composition and encoding delivery.
+mod drag_visual;
+
 use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
     media_delivery::{MediaDelivery, Picture},
+    media_ipc::DragVisualSpec,
     native,
 };
 use anyhow::{Context, Result};
@@ -117,6 +120,7 @@ struct Scene {
     surfaces: Vec<BoundSurface>,
     origin: [i32; 2],
     root: WindowSnapshot,
+    feedback: Option<([i32; 2], [u32; 2])>,
 }
 impl Scene {
     fn wire(&self) -> Vec<SurfaceMapping> {
@@ -142,6 +146,7 @@ pub(crate) struct MediaStream {
     diagnostics: bool,
     device: Arc<Device>,
     compositor: Compositor,
+    drag_visual: Option<drag_visual::DragVisual>,
     thread: u32,
     wake: u32,
 }
@@ -173,6 +178,7 @@ impl MediaStream {
             delivery: MediaDelivery::new(identity.id)?,
             diagnostics,
             compositor: Compositor::new(device.clone())?,
+            drag_visual: None,
             device,
             thread: wake.0,
             wake: wake.1,
@@ -242,7 +248,18 @@ impl MediaStream {
         // can contain the old, cached root or popup at exactly the same size.
         // Keep the encoder and its outstanding credit/sequence progression.
         self.surfaces.clear();
+        self.drag_visual = None;
         self.delivery.request_keyframe();
+    }
+
+    pub fn set_drag_visual(&mut self, spec: Option<DragVisualSpec>) {
+        if self.drag_visual.as_ref().map(|visual| visual.spec) == spec {
+            return;
+        }
+        self.drag_visual = spec.map(|spec| {
+            drag_visual::DragVisual::open(spec, self.device.clone(), (self.thread, self.wake))
+        });
+        self.delivery.dirty(true);
     }
 
     pub fn request_keyframe(&mut self) {
@@ -259,6 +276,9 @@ impl MediaStream {
         current(&self.surfaces, &self.order, snapshots)
     }
     pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
+        if let Some(visual) = &mut self.drag_visual {
+            self.delivery.dirty(visual.poll());
+        }
         for surface in self.surfaces.values_mut() {
             self.delivery.dirty(surface.poll()?);
         }
@@ -278,6 +298,7 @@ impl MediaStream {
             surfaces,
             origin: [0, 0],
             root: self.root.snapshot()?,
+            feedback: None,
         };
         if !self.current(scene.surfaces.iter().map(|s| &s.snapshot))? {
             return Ok(());
@@ -287,12 +308,18 @@ impl MediaStream {
             .iter()
             .map(|s| (s.image.clone(), s.origin))
             .collect();
-        let (image, origin) = self.compositor.compose(&layers)?;
+        let feedback = self.drag_visual.as_ref().and_then(|visual| visual.pixels());
+        let (image, origin) = self.compositor.compose_with_feedback(
+            &layers,
+            feedback.map(|(frame, origin)| (frame.image(), origin)),
+        )?;
+        scene.feedback = feedback.map(|(frame, origin)| (origin, frame.size()));
         scene.origin = origin;
         let captured = scene
             .surfaces
             .iter()
             .map(|s| s.captured)
+            .chain(feedback.map(|(frame, _)| frame.timestamp_100ns()))
             .max()
             .context("empty capture scene")?;
         let mapping = ViewMapping::Window {
@@ -314,7 +341,13 @@ impl MediaStream {
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
         let surfaces = &self.surfaces;
         let order = &self.order;
+        let visual = &self.drag_visual;
         self.delivery.complete(completion, self.revision, |scene| {
+            if let Some((origin, size)) = scene.feedback
+                && !visual.as_ref().is_some_and(|v| v.live_at(origin, size))
+            {
+                return Ok(false);
+            }
             current(surfaces, order, scene.surfaces.iter().map(|s| &s.snapshot))
         })
     }

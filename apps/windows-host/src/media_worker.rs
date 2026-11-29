@@ -92,7 +92,7 @@ struct Configured {
 }
 impl Configured {
     fn members(&mut self, tracker: &WindowTracker) -> Result<Vec<Member>> {
-        let SceneSource::WindowFamily { surfaces } = &self.spec.source else {
+        let SceneSource::WindowFamily { surfaces, .. } = &self.spec.source else {
             anyhow::bail!("monitor scene has no window members")
         };
         let ViewTarget::Window { app_id, window_id } = self.spec.identity.target else {
@@ -140,7 +140,7 @@ impl Configured {
     }
 
     fn remap(&self, frame: &mut VideoFrame) -> Result<()> {
-        let SceneSource::WindowFamily { surfaces } = &self.spec.source else {
+        let SceneSource::WindowFamily { surfaces, .. } = &self.spec.source else {
             return Ok(());
         };
         let by_child: HashMap<_, _> = surfaces
@@ -257,7 +257,7 @@ impl Worker {
         let configured = self.configured.as_mut().context("missing scene")?;
         let device = self.device.as_ref().expect("initialized above").clone();
         match configured.spec.source.clone() {
-            SceneSource::WindowFamily { .. } => {
+            SceneSource::WindowFamily { drag_visual, .. } => {
                 let members = configured.members(&self.tracker)?;
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
                     stream.observe(configured.spec.revision, &members)?;
@@ -281,6 +281,9 @@ impl Worker {
                         (self.thread, WAKE),
                         self.diagnostics,
                     )?));
+                }
+                if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
+                    stream.set_drag_visual(drag_visual);
                 }
             }
             SceneSource::Monitor { spec } => {

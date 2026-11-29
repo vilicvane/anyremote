@@ -248,6 +248,12 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
         revision: 5,
         capture_epoch: 2,
         source: SceneSource::WindowFamily {
+            drag_visual: Some(super::DragVisualSpec {
+                press: 15,
+                hwnd: 0x7890,
+                pid: 12,
+                thread_id: 13,
+            }),
             surfaces: vec![SurfaceSpec {
                 window_id: 4,
                 hwnd: 0x1234,

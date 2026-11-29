@@ -116,8 +116,23 @@ impl Compositor {
     /// CPU readback, or change to the source textures occurs. Pipeline bindings
     /// are cleared before leaving the shared immediate-context guard.
     pub(crate) fn compose(&mut self, layers: &[(Image, [i32; 2])]) -> Result<(Image, [i32; 2])> {
+        self.compose_with_feedback(layers, None)
+    }
+
+    /// Feedback is painted last, clipped to the existing canvas in screen
+    /// coordinates. A desktop-sized transparent plane must not resize the view.
+    pub(crate) fn compose_with_feedback(
+        &mut self,
+        layers: &[(Image, [i32; 2])],
+        feedback: Option<(&Image, [i32; 2])>,
+    ) -> Result<(Image, [i32; 2])> {
         let (size, origin) = bounds(layers.iter().map(|(image, origin)| (image.size(), *origin)))?;
-        for (image, _) in layers {
+        let clipped = match feedback {
+            Some((image, position)) => clip_layer(image, position, size, origin)?,
+            None => None,
+        };
+        let ordered = || clipped.iter().chain(layers);
+        for (image, _) in ordered() {
             ensure!(
                 image.device().raw() == self.device.raw(),
                 "family layer belongs to a different graphics device"
@@ -128,7 +143,9 @@ impl Compositor {
             );
         }
         self.device.check_status()?;
-        if let [(image, _)] = layers {
+        if clipped.is_none()
+            && let [(image, _)] = layers
+        {
             return Ok((image.clone(), origin));
         }
         if self
@@ -139,8 +156,8 @@ impl Compositor {
             self.target = Some(self.create_target(size)?);
         }
         let target = self.target.as_ref().context("missing compositor target")?;
-        let mut views = Vec::with_capacity(layers.len());
-        for (image, _) in layers {
+        let mut views = Vec::with_capacity(layers.len() + usize::from(clipped.is_some()));
+        for (image, _) in ordered() {
             let mut view = None;
             // SAFETY: Image guarantees a shader-readable, single-slice texture on the checked device.
             unsafe {
@@ -165,7 +182,7 @@ impl Compositor {
                 context.RSSetState(&self.rasterizer);
                 context.OMSetBlendState(&self.blend, None, u32::MAX);
                 context.OMSetRenderTargets(Some(&[Some(target.view.clone())]), None);
-                for ((image, position), view) in layers.iter().zip(&views).rev() {
+                for ((image, position), view) in ordered().rev().zip(views.iter().rev()) {
                     // The bounded union guarantees nonnegative offsets <= 16384.
                     let offset = [
                         (i64::from(position[0]) - i64::from(origin[0])) as i32,
@@ -245,6 +262,31 @@ impl Compositor {
             view: view.context("family compositor target view was null")?,
         })
     }
+}
+
+fn clip_layer(
+    image: &Image,
+    position: [i32; 2],
+    canvas_size: [u32; 2],
+    canvas_origin: [i32; 2],
+) -> Result<Option<(Image, [i32; 2])>> {
+    let mut origin = [0; 2];
+    let mut offset = [0; 2];
+    let mut size = [0; 2];
+    for axis in 0..2 {
+        let start = i64::from(position[axis]);
+        let canvas_start = i64::from(canvas_origin[axis]);
+        let left = start.max(canvas_start);
+        let right = (start + i64::from(image.size()[axis]))
+            .min(canvas_start + i64::from(canvas_size[axis]));
+        if right <= left {
+            return Ok(None);
+        }
+        origin[axis] = left as i32;
+        offset[axis] = (left - start) as u32;
+        size[axis] = (right - left) as u32;
+    }
+    Ok(Some((image.crop(offset, size)?, origin)))
 }
 
 fn bounds(layers: impl Iterator<Item = ([u32; 2], [i32; 2])>) -> Result<([u32; 2], [i32; 2])> {
@@ -335,6 +377,32 @@ mod tests {
         let bytes = image.readback().unwrap();
         let start = (y * image.size()[0] as usize + x) * 4;
         bytes[start..start + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn visual_feedback_is_clipped_and_does_not_persist_on_a_static_family() {
+        let device = Device::new(DevicePolicy::Warp).unwrap();
+        let mut compositor = Compositor::new(device.clone()).unwrap();
+        let family = [(solid(&device, [2, 2], [255, 0, 0, 255]), [-1, -2])];
+        let mut data = vec![0; 5 * 4 * 4];
+        // Two pixels in a much larger transparent broker surface.
+        data[48..52].copy_from_slice(&[0, 0, 128, 128]);
+        data[52..56].copy_from_slice(&[0, 255, 0, 255]);
+        let overlay = device
+            .upload(PixelFormat::Bgra8, [5, 4], &data, 20)
+            .unwrap();
+        for (position, expected) in [
+            (Some([-3, -4]), [127, 0, 128, 255]),
+            (Some([-4, -4]), [0, 255, 0, 255]),
+            (Some([9, 10]), [255, 0, 0, 255]),
+            (None, [255, 0, 0, 255]),
+        ] {
+            let (frame, origin) = compositor
+                .compose_with_feedback(&family, position.map(|p| (&overlay, p)))
+                .unwrap();
+            assert_eq!((origin, frame.size()), ([-1, -2], [2, 2]));
+            assert_eq!(pixel(&frame, 0, 0), expected);
+        }
     }
 
     #[test]

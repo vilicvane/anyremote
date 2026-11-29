@@ -76,10 +76,21 @@ pub(crate) enum SceneSource {
     /// Authorized family in top-to-bottom order, including currently hidden members.
     WindowFamily {
         surfaces: Vec<SurfaceSpec>,
+        drag_visual: Option<DragVisualSpec>,
     },
     Monitor {
         spec: MonitorSpec,
     },
+}
+
+/// Input-authorized native feedback, scoped to one press in this attachment.
+/// Its pixels do not extend the mapped canvas or participate in hit testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DragVisualSpec {
+    pub press: u64,
+    pub hwnd: u64,
+    pub pid: u32,
+    pub thread_id: u32,
 }
 
 /// Native facts are compared across processes; tracker identities are not.
