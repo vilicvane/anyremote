@@ -471,3 +471,11 @@ Host `83cfd7c` 在 Windows 确认接收按下之后，对该源线程新建一�
 1. 从双标签窗口拖出 B，随即把两扇源窗分置于两屏。再次从 B 向右拖，经过 B 超出副屏的部分，在本地窗外松手。请求点 (3113,325)，远端实际松手点 (2943,325)。Terminal 替换 B，旧 A 保留，新的 B 独自收到了数字 6。[实际松手](../artifacts/post-split-drag-20261130/final-host.log) · [两窗与输入](../artifacts/source-drag-feedback-20261130/read-g9-key.jsonl)
 2. 从新 B 再向左拖回主屏松手。检查替换后的 B 收键，再分别点击 A 和 B 输入。两扇窗口分别记录了各自收到的键。[反向拖动](../artifacts/source-drag-feedback-20261130/read-g9-third.jsonl) · [切回 B](../artifacts/source-drag-feedback-20261130/read-g9-back-b.jsonl)
 3. 从副屏 B 拖入主屏 A 的标签栏。Terminal 将两页合并回原 A 根，客户端收回已关闭的 B 映射。在合并后的页面点击、输入，选中的 B 收到一个新数字。以上各笔松手后，远端实际左键和两条输入队列的捕获均已释放。[合并结果与随后输入](../artifacts/source-drag-feedback-20261130/read-g9-merged-key.jsonl)
+
+## 跨映射窗口显示原生拖影
+
+Windows Host 从当前按下所绑定的系统拖影窗口取得预乘 BGRA 像素，同时读取实际光标的形状、热点和可见性。双方协商独立拖影后，Host 将这些数据单独发送，窗口视频继续显示应用自己的内容。客户端在本地鼠标位置绘制一扇不激活、可穿透的透明窗。远端图层包含的禁止、复制等标记随原生像素更新。窗口移动、桌面间隙和目标窗口沿用同一个按下编号。松手、Esc 或捕获撤销会在本地撤掉图层，迟到的数据不能重新显示已结束的拖影。
+
+每笔拖影的采集使用独立子进程。一次双机测试中 Windows 在关闭上一笔 WGC 会话时阻塞，下一笔拖动已经开始。分开采集进程后，同一映射连续完成了投放、取消、再次投放，应用分别报告 Copy、None、Copy。目标进程只收到两次投放。上下两行截图分别来自远端实际桌面与客户端，依次为源窗、桌面间隙和目标窗。[拖影与徽标对照](../artifacts/detached-feedback-20261130/paired-final.png)
+
+两扇映射窗口在本地分开摆放时，远端工作区可能较窄，两扇实际窗口仍会重叠。在显式整区授权的拖动中，如果目标像素被同一布局中的另一扇映射窗口挡住，Host 调整两窗的前后关系，重新核过实际命中才投递输入。实测将原版 Terminal 的 B 标签拖过空白、合并回 A 窗口后，旧 B 映射退出，原窗口保有 A、B 两页。紧接着点正文输入，只有选中的 B 收到数字 6，远端左键及两处捕获均已释放。[两端观测](../artifacts/detached-feedback-20261130/verification.json) · [合并后输入](../artifacts/detached-feedback-20261130/results/read-ovmergekey.jsonl)
