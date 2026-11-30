@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][string]$ViewerGesture,
     [Parameter(Mandatory)][string]$AfterRelease,
     [Parameter(Mandatory)][string]$AfterTyping,
-    [Parameter(Mandatory)][string]$TabPrefix
+    [Parameter(Mandatory)][string]$TabPrefix,
+    [ValidateSet('AB','BA')][string]$ExpectedOrder = 'AB'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +56,7 @@ if ($beforeDrag.Windows.Count -ne 2 -or $destination.Count -ne 1 -or $source.Cou
     throw 'Expected two distinct Terminal roots of the same test process, one per page.'
 }
 $target = $destination[0]
+$expectedTabs = if ($ExpectedOrder -eq 'AB') { @($a,$b) } else { @($b,$a) }
 
 $samples = @(Read-Records $ViewerGesture)
 $gap = @($samples | Where-Object label -CEQ 'approach')
@@ -76,8 +78,8 @@ function Assert-Merged($snapshot) {
         throw 'The surviving foreground window is not the original destination.'
     }
     $tabs = @($window.tabs)
-    if ($tabs.Count -ne 2 -or $tabs[0].name -cne $a -or $tabs[1].name -cne $b) {
-        throw 'Expected the original window to contain tabs A then B.'
+    if ($tabs.Count -ne 2 -or $tabs[0].name -cne $expectedTabs[0] -or $tabs[1].name -cne $expectedTabs[1]) {
+        throw "Unexpected insertion order. Expected $ExpectedOrder in the original destination."
     }
 }
 
@@ -90,4 +92,4 @@ if ($beforeDrag.Time -ge $released.Time -or $released.Time -ge $typed.Time -or
     $typed.Keys.A -cne $released.Keys.A -or $typed.Keys.B -cne ($released.Keys.B + '6')) {
     throw 'Expected the subsequent keystroke to appear exactly once in B.'
 }
-[pscustomobject]@{ OriginalTarget = $target.hwnd; Tabs = @($a,$b); ReceivedBy = $b }
+[pscustomobject]@{ OriginalTarget = $target.hwnd; Tabs = $expectedTabs; ReceivedBy = $b }
