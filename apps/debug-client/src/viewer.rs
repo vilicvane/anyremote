@@ -1525,6 +1525,10 @@ static VIEWER_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod popup_test;
 
 #[cfg(test)]
+#[path = "viewer_capture_tests.rs"]
+mod capture_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support;

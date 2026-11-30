@@ -51,6 +51,38 @@ fn source_owns_capture(source: &WindowSnapshot) -> bool {
 }
 
 impl Gesture {
+    fn record_workspace_motion(&mut self, source: u64, motion: WorkspaceMotion, now: Instant) {
+        let destination = motion.attachment;
+        if self
+            .workspace_motion
+            .as_ref()
+            .is_none_or(|last| last.attachment != destination || last.point != motion.point)
+        {
+            self.destination_dispatch = destination
+                .filter(|id| *id != source)
+                .map(|_| now + DROP_DISPATCH_INTERVAL);
+        }
+        self.outside = destination != Some(source);
+        self.workspace_motion = Some(motion);
+    }
+
+    fn check_workspace_release(
+        &self,
+        request: &InputRequest,
+        release: &WorkspaceMotion,
+        now: Instant,
+        source_capture: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        ensure!(
+            self.workspace_motion.as_ref() == Some(release),
+            "workspace release differs from the last ordered movement"
+        );
+        if self.dispatch_for(request).is_some_and(|at| now < at) && !source_capture() {
+            return Err(deferred::awaiting_drop_target());
+        }
+        Ok(())
+    }
+
     fn dispatch_for(&self, request: &InputRequest) -> Option<Instant> {
         let sample = request.gesture?;
         let target = sample.over?.attachment;
@@ -393,31 +425,13 @@ impl Runtime {
                 permits,
             )? {
                 press.submitted = Some(Submitted::applied(current, point));
-                if layout
-                    .workspace_motion
-                    .as_ref()
-                    .is_none_or(|last| last.attachment != destination || last.point != point)
-                {
-                    layout.destination_dispatch = destination
-                        .filter(|id| *id != req.attachment)
-                        .map(|_| Instant::now() + DROP_DISPATCH_INTERVAL);
-                }
-                layout.workspace_motion = Some(motion);
-                layout.outside = destination != Some(req.attachment);
+                layout.record_workspace_motion(req.attachment, motion, Instant::now());
                 return Ok(true);
             }
-        } else if let Some(last) = &layout.workspace_motion {
-            ensure!(
-                *last == motion,
-                "workspace release differs from the last ordered movement"
-            );
-            if layout
-                .dispatch_for(req)
-                .is_some_and(|until| Instant::now() < until)
-                && !source_owns_capture(current)
-            {
-                return Err(deferred::awaiting_drop_target());
-            }
+        } else if layout.workspace_motion.is_some() {
+            layout.check_workspace_release(req, &motion, Instant::now(), || {
+                source_owns_capture(current)
+            })?;
             if workspace.try_input(
                 input,
                 epoch,
@@ -453,6 +467,86 @@ impl Runtime {
 mod tests {
     use super::*;
     use anyremote_session::{MappedPointerPoint, PointerGestureSample};
+
+    #[test]
+    fn immediate_up_after_crossing_a_gap_waits_for_the_final_target_pixel() {
+        let start = Instant::now();
+        let press = RequestId::new(8).unwrap();
+        let mut layout = Gesture::new(press, Some(7), None);
+        let source = 2;
+        let target = 1;
+        let target_pixel = ScreenPoint { x: 1105, y: 154 };
+        let signed = [4945, 154];
+        let landing = |attachment, point| WorkspaceMotion {
+            signed,
+            attachment,
+            point,
+        };
+        let req = InputRequest {
+            id: RequestId::new(1480).unwrap(),
+            attachment: source,
+            observe_root_drag: None,
+            observe_root_resize: false,
+            gesture: Some(PointerGestureSample {
+                press,
+                over: Some(MappedPointerPoint {
+                    attachment: target,
+                    mapping_id: 55,
+                    point: [200, 30],
+                }),
+            }),
+            command: InputCommand::Button {
+                epoch: 3,
+                mapping_id: 12,
+                point: signed,
+                button: anyremote_session::Button::Left,
+                down: false,
+            },
+        };
+        layout.record_workspace_motion(
+            source,
+            landing(None, ScreenPoint { x: 4945, y: 154 }),
+            start,
+        );
+        layout.record_workspace_motion(source, landing(Some(target), target_pixel), start);
+        let final_point = || landing(Some(target), target_pixel);
+        assert!(
+            layout
+                .check_workspace_release(&req, &final_point(), start, || false)
+                .is_err()
+        );
+        assert!(
+            layout
+                .check_workspace_release(&req, &final_point(), start, || true)
+                .is_ok()
+        );
+
+        // A duplicate final MOVE must not restart the timer. The native
+        // landing still has to match after the delay has elapsed.
+        let deadline = layout.dispatch_for(&req).unwrap();
+        assert!(deadline > start);
+        layout.record_workspace_motion(source, final_point(), deadline - Duration::from_nanos(1));
+        assert_eq!(layout.dispatch_for(&req), Some(deadline));
+        assert!(
+            layout
+                .check_workspace_release(&req, &final_point(), deadline, || false)
+                .is_ok()
+        );
+        let different = landing(Some(target), ScreenPoint { x: 1105, y: 155 });
+        assert!(
+            layout
+                .check_workspace_release(&req, &different, deadline, || false)
+                .is_err()
+        );
+
+        // The same physical pixel can belong to another overlapping mapping.
+        layout.record_workspace_motion(source, landing(Some(3), target_pixel), deadline);
+        assert!(
+            layout
+                .check_workspace_release(&req, &final_point(), deadline, || false)
+                .is_err()
+        );
+    }
 
     #[test]
     fn layout_sample_is_owned_by_one_down_hit_epoch_and_attachment() {

@@ -494,6 +494,8 @@ Windows Host 从当前按下所绑定的系统拖影窗口取得预乘 BGRA 像�
 
 同机原生对照中，已有标签的中央和右缘可以合并；松在加号或其右侧的空标题栏，Terminal 会拆出新窗。远端应用决定这些位置的投放行为。[原生标签右缘](../artifacts/detached-feedback-20261130/paired-dispatch16/old-native-physright.log) · [加号](../artifacts/detached-feedback-20261130/paired-dispatch16/old-native-physplus.log) · [空标题栏](../artifacts/detached-feedback-20261130/paired-dispatch16/old-native-physblank.log)
 
+两端采样可交给 [Test-MappedTerminalTabReturn.ps1](../scripts/Test-MappedTerminalTabReturn.ps1) 自动判定。输入为拆窗后的源快照、客户端经过桌面间隙并松手的记录、松手后的源快照，以及点正文输入一个 6 后的源快照。脚本检查原目标 HWND 和进程创建时间、标签顺序、两端鼠标状态，以及只有 B 新增一个 6。将上一段使用的旧版立即松手记录交给同一脚本，会在仍有两扇 Terminal 时失败。
+
 ### 截图快捷键接管鼠标
 
 测试机上注册了一个全局快捷键，分别模拟只复制画面，以及弹出选区窗口并接管捕获。第一种情况下，客户端忽略只在本地处理的按键，原拖动仍能完成跨窗投放。第二种情况下，客户端撤销拖影，Host 在独占工作区内核对原按下和系统拖放捕获，发起取消并释放按键。WinRT 源程序连续三次读回 Copy、None、Copy，接收窗只收到了两次数据，最后一次在原映射上完成。具体截图软件可通过不同方式处理全局热键，此处验证了上述两种行为。[源应用回调](../artifacts/detached-feedback-20261130/paired-dispatch16/release-xaml.log) · [接收窗投放记录](../artifacts/detached-feedback-20261130/paired-dispatch16/receiver.jsonl)
