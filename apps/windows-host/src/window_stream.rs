@@ -335,17 +335,14 @@ impl WindowStream {
             .context("layout root is absent from the retained mapping")?;
         let live = self.root.snapshot()?;
         ensure!(
-            live.owner.is_none()
-                && live.visible
-                && live.enabled
-                && !live.minimized
-                && !live.maximized,
-            "layout needs a normal independent window"
+            live.owner.is_none() && live.visible && live.enabled && !live.minimized,
+            "layout needs a visible independent window"
         );
         ensure!(
             before.window == live.window
                 && before.client == live.client
                 && before.dpi == live.dpi
+                && before.maximized == live.maximized
                 && before.layout_revision == live.layout_revision
                 && before.position_revision == live.position_revision,
             anyremote_windows_control::Error::StaleGeometry

@@ -131,7 +131,11 @@ pub(super) fn apply(
     Ok(())
 }
 
-pub(super) fn readback(members: &[Member], anchor: u64) -> Result<Vec<Entry>> {
+pub(super) fn readback(
+    members: &[Member],
+    anchor: u64,
+    placement: Placement,
+) -> Result<Vec<Entry>> {
     let order = order(members)?;
     let mut rects = Vec::<Rect>::with_capacity(members.len());
     for m in members {
@@ -140,7 +144,10 @@ pub(super) fn readback(members: &[Member], anchor: u64) -> Result<Vec<Entry>> {
             s.visible
                 && s.enabled
                 && !s.minimized
-                && !s.maximized
+                && match placement {
+                    Placement::Arrange => !s.maximized,
+                    Placement::Observe => m.plan.matches_observed_geometry(&s),
+                }
                 && s.owner.is_none()
                 && s.window == m.plan.outer
                 && [s.client.width(), s.client.height()] == m.plan.client
@@ -150,17 +157,18 @@ pub(super) fn readback(members: &[Member], anchor: u64) -> Result<Vec<Entry>> {
         rects.push(s.client);
     }
     ensure!(
-        order.iter().copied().eq(0..members.len()),
+        placement == Placement::Observe || order.iter().copied().eq(0..members.len()),
         "native order changed before layout readback"
     );
     let base = rects[members
         .iter()
         .position(|m| m.entry.attachment == anchor)
         .context("missing layout anchor")?];
-    members
-        .iter()
-        .zip(rects)
-        .map(|(m, r)| {
+    order
+        .into_iter()
+        .map(|i| {
+            let m = &members[i];
+            let r = rects[i];
             Ok(Entry {
                 origin: [
                     r.left.checked_sub(base.left).context("layout x overflow")?,

@@ -260,6 +260,17 @@ impl ResizePlan {
         self.before == Before::from(actual)
     }
 
+    /// A read-only layout binds geometry and window mode, independent of focus changes.
+    pub(crate) fn matches_observed_geometry(&self, actual: &WindowSnapshot) -> bool {
+        self.before.id == actual.id
+            && self.before.window == actual.window
+            && self.before.client == actual.client
+            && self.before.dpi == actual.dpi
+            && self.before.maximized == actual.maximized
+            && self.before.position == actual.position_revision
+            && self.before.layout == actual.layout_revision
+    }
+
     /// An explicit, unwritten press may translate the original window at its
     /// current size. For an oversized axis expose the requested pixel itself.
     pub(crate) fn for_offscreen_press(

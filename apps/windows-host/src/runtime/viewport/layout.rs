@@ -22,6 +22,13 @@ pub(super) struct Receipt {
     anchor: u64,
     generation: u64,
     members: Vec<Member>,
+    placement: Placement,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    Arrange,
+    Observe,
 }
 
 pub(super) struct Transaction {
@@ -161,7 +168,7 @@ impl Runtime {
         anchor: u64,
     ) -> Option<u64> {
         let layout = self.checked_layout(connection, anchor).ok()?;
-        batch::readback(&layout.members, anchor).ok()?;
+        batch::readback(&layout.members, anchor, layout.placement).ok()?;
         Some(layout.generation)
     }
 
@@ -204,7 +211,11 @@ impl Runtime {
         };
         let (target, current) = stream.layout_root(over.mapping_id)?;
         ensure!(
-            target.id() == member.target.id() && current.window == member.plan.outer,
+            target.id() == member.target.id()
+                && current.window == member.plan.outer
+                && (layout.placement == Placement::Arrange
+                    || (member.plan.matches_observed_geometry(&current)
+                        && WorkArea::for_window(&target)? == member.plan.area)),
             "destination layout changed"
         );
         let (_, local) = stream.hit_point(over.mapping_id, over.point)?;
@@ -253,7 +264,7 @@ impl Runtime {
         connection: u64,
         anchor: u64,
         entries: &[Entry],
-    ) -> Result<Vec<Member>> {
+    ) -> Result<(Placement, Vec<Member>)> {
         let active = self.active.as_ref().context("layout anchor retired")?;
         let anchor_index = entries
             .iter()
@@ -261,7 +272,6 @@ impl Runtime {
             .context("missing anchor")?;
         let mut roots = Vec::new();
         let mut shapes = Vec::new();
-        let mut area = None;
         for e in entries {
             let id = self
                 .state
@@ -292,33 +302,51 @@ impl Runtime {
                 "layout root authority changed"
             );
             let work = WorkArea::for_window(&target)?;
-            ensure!(
-                area.is_none_or(|a| a == work),
-                "layout members occupy different Windows work areas"
-            );
-            area = Some(work);
             shapes.push((before.window, before.client));
-            roots.push((target, before));
+            roots.push((target, before, work));
         }
-        let area = area.context("empty layout")?;
+        let area = roots[anchor_index].2;
+        let needs_native_layout = roots
+            .iter()
+            .any(|(_, s, work)| *work != area || s.maximized);
+        let placement = if needs_native_layout {
+            ensure!(
+                self.workspace_drag
+                    && self.desktop_catalog_revision().is_some()
+                    && self.display_fault.is_none(),
+                "observing separate work areas or maximized roots requires a drag workspace"
+            );
+            Placement::Observe
+        } else {
+            Placement::Arrange
+        };
         let dpi = roots[anchor_index].1.dpi;
         // SAFETY: read the system drag threshold at the anchor's known DPI.
         let margin = [SM_CXDRAG, SM_CYDRAG].map(|axis| unsafe {
             windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(axis, dpi).max(1) as u32
         });
-        let outers = geometry::project(entries, &shapes, anchor_index, area.work, margin)?;
-        roots
+        // A managed viewport can own a different display for each mapped APP.
+        // Moving its root onto the anchor display would invalidate that viewport.
+        // Bind each presented root where it is; over=B still resolves in B's own frame.
+        let outers = match placement {
+            Placement::Arrange => {
+                geometry::project(entries, &shapes, anchor_index, area.work, margin)?
+            }
+            Placement::Observe => shapes.into_iter().map(|(outer, _)| outer).collect(),
+        };
+        let members = roots
             .into_iter()
             .zip(outers)
             .zip(entries)
-            .map(|(((target, before), outer), entry)| {
+            .map(|(((target, before, work), outer), entry)| {
                 Ok(Member {
                     entry: *entry,
                     target,
-                    plan: ResizePlan::translation(&before, area, outer)?,
+                    plan: ResizePlan::translation(&before, work, outer)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((placement, members))
     }
 
     pub(in crate::runtime) fn begin_window_layout(
@@ -370,7 +398,27 @@ impl Runtime {
         ensure!(generation > *last, "layout generation is stale");
         *last = generation;
         self.viewport.layout_receipt = None;
-        let members = self.layout_members(connection, anchor, &entries)?;
+        let (placement, members) = self.layout_members(connection, anchor, &entries)?;
+        if placement == Placement::Observe {
+            let windows = batch::readback(&members, anchor, placement)?;
+            self.viewport.layout_receipt = Some(Receipt {
+                connection,
+                anchor,
+                generation,
+                members,
+                placement,
+            });
+            self.control_event(
+                connection,
+                ServerEvent::MappedWindowLayout {
+                    request_id: request,
+                    generation,
+                    anchor,
+                    windows,
+                },
+            );
+            return Ok(());
+        }
         let permit = self.authority.mode_permit(false)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -474,7 +522,7 @@ impl Runtime {
                 self.state
                     .attachment(t.connection, member.entry.attachment)?;
             }
-            batch::readback(&t.members, t.anchor)
+            batch::readback(&t.members, t.anchor, Placement::Arrange)
         });
         let event = match measured {
             Ok(windows) => {
@@ -483,6 +531,7 @@ impl Runtime {
                     anchor: t.anchor,
                     generation: t.generation,
                     members: std::mem::take(&mut t.members),
+                    placement: Placement::Arrange,
                 });
                 ServerEvent::MappedWindowLayout {
                     request_id: t.request,

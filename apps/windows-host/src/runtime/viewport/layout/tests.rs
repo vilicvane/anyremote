@@ -52,13 +52,21 @@ fn native_members_reorder_at_overlap_and_stale_binding_prevents_all_writes() {
             let mut entered = false;
             observe(|| batch::apply(&members, || Ok(()), &mut entered));
             assert!(entered);
-            let ack = observe(|| batch::readback(&members, front as u64 + 1));
+            let ack = observe(|| batch::readback(&members, front as u64 + 1, Placement::Arrange));
             assert_eq!(ack[0].origin, [0, 0]);
             assert_eq!(ack[1].origin, [60, 0]);
             assert_eq!(observe(|| Ok(targets[2].snapshot()?.window)), foreign);
         }
         let stale = [plan(0, 50), plan(1, 65)];
         let preserved = observe(|| Ok(targets[0].snapshot()?.window));
+        // B is in front after the previous transaction. A read-only workspace
+        // receipt must report B first even if the two viewers request A first.
+        let observed = [plan(0, preserved.left), plan(1, 120)];
+        assert!(batch::readback(&observed, 1, Placement::Arrange).is_err());
+        let ack = observe(|| batch::readback(&observed, 1, Placement::Observe));
+        assert_eq!(ack.iter().map(|e| e.attachment).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(ack[0].origin, [-60, 0]);
+        assert_eq!(ack[1].origin, [0, 0]);
         // SAFETY: this thread still owns the live fixture window.
         unsafe {
             SetWindowPos(
@@ -73,6 +81,7 @@ fn native_members_reorder_at_overlap_and_stale_binding_prevents_all_writes() {
             .unwrap()
         };
         let mut entered = false;
+        assert!(batch::readback(&observed, 1, Placement::Observe).is_err());
         assert!(batch::apply(&stale, || Ok(()), &mut entered).is_err());
         assert!(!entered);
         assert_eq!(observe(|| Ok(targets[0].snapshot()?.window)), preserved);
