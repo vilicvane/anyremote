@@ -461,3 +461,13 @@ Host `83cfd7c` 在 Windows 确认接收按下之后，对该源线程新建一�
 鼠标可以在选择 B 的第一次按下时直接起拖。实测从后台的单标签 B 向左拖出 62 像素，实际松手点为 (75,278)。原 B 被 Terminal 自己的新根替换，A 保持打开，源端鼠标捕获归零。向上拖过远端所有显示器时，Host 把请求点 (278,-62) 投到最近可达的 (278,0)。Terminal 再次替换 B，新映射的第一次点击后立即打出的数字只到 B。[后台首拖](../artifacts/mapped-drag-exit-20261129/de-f548-cold-left/trace.json) · [真实松手](../artifacts/source-drag-feedback-20261130/read-f548-left-up.jsonl) · [屏幕上缘](../artifacts/source-drag-feedback-20261130/read-f548-top-up.jsonl) · [随后输入](../artifacts/source-drag-feedback-20261130/read-f548-top-key.jsonl)
 
 单标签窗口被替换后，有一次第一次点击时源端光标仍停在上次松手点，B 也没有收到数字。该次未记录普通点击的逐请求回执，原因尚未确定。按相同窗口位置和层序复测，在原样发行客户端连续三次拆窗后，第一次点击均到达新的 B，B 各收到一个数字，A 没有收到输入。第二次在新窗出现后等了 21 秒再点击。[第一次复测](../artifacts/source-drag-feedback-20261130/read-rl548za.jsonl) · [延后点击](../artifacts/source-drag-feedback-20261130/read-rl548zb.jsonl) · [第三次复测](../artifacts/source-drag-feedback-20261130/read-rl548zc.jsonl)
+
+### 拆窗后在两个远端显示器上继续操作
+
+测试从一扇映射的 Terminal 开始，把标签 B 拖到窗外，等目录自动映射新 B，再让 A 和 B 分别位于两个远端显示器。旧 Host 要求所有映射窗口位于同一工作区，第二次从 B 拖出时无法确认布局。在只修正布局的版本上，宽 1113 像素的客户区仍有一部分伸出宽 1024 像素的副屏。指针经过这部分时，客户端仍命中 B，Host 却在交付移动时拒绝了这个屏幕外坐标。两次失败都实测到本地已松手、远端左键仍按下，系统拖放仍持有捕获。[旧版第二次拖动](../artifacts/source-drag-feedback-20261130/read-base-second.jsonl) · [布局已确认时的首个失败请求](../artifacts/post-split-drag-20261130/intermediate-trace.log)
+
+已授权整区拖动时，Host 按每扇窗的实际输出、几何、模式和原生层序确认跨屏布局。窗口超出物理屏幕的帧像素会投到最近的可达像素，移动和松手均使用该点，并在实际投递前核对命中窗口和原生捕获。正常共享模式仍按原窗口授权。两台机器通过独立应用入口实测了以下连续操作。
+
+1. 从双标签窗口拖出 B，随即把两扇源窗分置于两屏。再次从 B 向右拖，经过 B 超出副屏的部分，在本地窗外松手。请求点 (3113,325)，远端实际松手点 (2943,325)。Terminal 替换 B，旧 A 保留，新的 B 独自收到了数字 6。[实际松手](../artifacts/post-split-drag-20261130/final-host.log) · [两窗与输入](../artifacts/source-drag-feedback-20261130/read-g9-key.jsonl)
+2. 从新 B 再向左拖回主屏松手。检查替换后的 B 收键，再分别点击 A 和 B 输入。两扇窗口分别记录了各自收到的键。[反向拖动](../artifacts/source-drag-feedback-20261130/read-g9-third.jsonl) · [切回 B](../artifacts/source-drag-feedback-20261130/read-g9-back-b.jsonl)
+3. 从副屏 B 拖入主屏 A 的标签栏。Terminal 将两页合并回原 A 根，客户端收回已关闭的 B 映射。在合并后的页面点击、输入，选中的 B 收到一个新数字。以上各笔松手后，远端实际左键和两条输入队列的捕获均已释放。[合并结果与随后输入](../artifacts/source-drag-feedback-20261130/read-g9-merged-key.jsonl)
