@@ -12,7 +12,7 @@ pub(super) fn project(
     margin: [u32; 2],
 ) -> Result<Vec<Rect>> {
     let mut result: Vec<_> = geometry.iter().map(|(outer, _)| *outer).collect();
-    for axis in 0..2 {
+    for (axis, margin) in margin.into_iter().enumerate() {
         let edges = |r: Rect| {
             if axis == 0 {
                 (i64::from(r.left), i64::from(r.right))
@@ -50,7 +50,7 @@ pub(super) fn project(
         let shift = if last - first <= high - low {
             // Keep one native drag-threshold of physical room on either side
             // when it fits. This reserves movement space only, never a receiver.
-            let room = i64::from(margin[axis]).min((high - low - (last - first)) / 2);
+            let room = i64::from(margin).min((high - low - (last - first)) / 2);
             0i64.clamp(low + room - first, high - room - last)
         } else {
             0
