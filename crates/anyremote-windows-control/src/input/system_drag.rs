@@ -311,6 +311,9 @@ impl Drag {
     ) -> Result<(), Error> {
         self.scope(epoch, current)?;
         self.bind_receiver(capture)?;
+        // A previously entered mapped target cannot authorize release after
+        // the destination starts following the workspace cursor.
+        self.confirmed_in_target = false;
         let observation = self.witness.observe_source(epoch, capture)?;
         self.receiver.as_ref().unwrap().validate()?;
         if observation != witness::Observation::SourceCaptured {
