@@ -496,6 +496,12 @@ Windows Host 从当前按下所绑定的系统拖影窗口取得预乘 BGRA 像�
 
 两端采样可交给 [Test-MappedTerminalTabReturn.ps1](../scripts/Test-MappedTerminalTabReturn.ps1) 自动判定。输入为拆窗后的源快照、客户端经过桌面间隙并松手的记录、松手后的源快照，以及点正文输入一个 6 后的源快照。脚本检查原目标 HWND 和进程创建时间、标签顺序、两端鼠标状态，以及只有 B 新增一个 6。将上一段使用的旧版立即松手记录交给同一脚本，会在仍有两扇 Terminal 时失败。
 
+### 目标标签与相邻控件
+
+ID4 和 UI2 在 4K、200% 下仅映射 Terminal 的两扇窗口。客户端指针从桌面间隙直接进入原 A 的可见标签后松手，原 A 的 HWND 保留，标签按 B、A 排列。继续点正文输入 6，仅 B 收到一次。相同路径在目标窗口的加号或其右侧空标题栏松手时，各生成了另一扇仅含 B 的窗口。这些读数只对应本次 Terminal 版本和实测位置。运行回归脚本时可用 `-ExpectedOrder BA` 验证插在 A 左侧。
+
+新 B 出现在目录时，另一扇映射可能仍在调整尺寸。Host 在此期间保留原打开请求，并在操作结束后重新检查窗口身份和授权；原生回归覆盖了这一时序。双机连续拆开、替换 B、再合并的过程中，各次新 B 均自动映射。最后一次合并后的实际按键和两处捕获由同一断言核实。[源窗口与标签](../artifacts/post-split-drag-20261130/tabreturn18/center.jsonl) · [后续输入](../artifacts/post-split-drag-20261130/tabreturn18/typed.jsonl)
+
 ### 截图快捷键接管鼠标
 
 测试机上注册了一个全局快捷键，分别模拟只复制画面，以及弹出选区窗口并接管捕获。第一种情况下，客户端忽略只在本地处理的按键，原拖动仍能完成跨窗投放。第二种情况下，客户端撤销拖影，Host 在独占工作区内核对原按下和系统拖放捕获，发起取消并释放按键。WinRT 源程序连续三次读回 Copy、None、Copy，接收窗只收到了两次数据，最后一次在原映射上完成。具体截图软件可通过不同方式处理全局热键，此处验证了上述两种行为。[源应用回调](../artifacts/detached-feedback-20261130/paired-dispatch16/release-xaml.log) · [接收窗投放记录](../artifacts/detached-feedback-20261130/paired-dispatch16/receiver.jsonl)
