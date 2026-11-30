@@ -39,8 +39,33 @@ impl Instance {
 
 struct Watch {
     instance: Instance,
+    anchor: Option<Anchor>,
     // A hidden root can leave the directory and return with the same ID.
     seen: BTreeSet<u64>,
+}
+
+/// Physical client rectangles of one presented source, sampled before the
+/// directory can retire it. A tear-out may replace the last root entirely.
+#[derive(Clone, Copy)]
+pub(crate) struct Anchor {
+    pub source: [i32; 4],
+    pub origin: [i32; 2],
+    pub size: [u32; 2],
+}
+
+impl Anchor {
+    fn project(self, client: [i32; 4]) -> Option<[i32; 2]> {
+        let axis = |i: usize| {
+            let span = i64::from(self.source[i + 2]) - i64::from(self.source[i]);
+            if span <= 0 || self.size[i] == 0 {
+                return None;
+            }
+            let offset = i64::from(client[i]) - i64::from(self.source[i]);
+            let pixels = offset.checked_mul(i64::from(self.size[i]))?;
+            i32::try_from(i64::from(self.origin[i]).checked_add(pixels / span)?).ok()
+        };
+        Some([axis(0)?, axis(1)?])
+    }
 }
 
 #[derive(Default)]
@@ -52,6 +77,25 @@ pub(super) struct RelatedWindows {
 }
 
 impl RelatedWindows {
+    pub fn remember_anchor(&mut self, source: &WindowInfo, anchor: Anchor) {
+        if let Some(watch) = self
+            .watches
+            .iter_mut()
+            .find(|w| w.instance.includes(source))
+        {
+            watch.anchor = Some(anchor);
+        }
+    }
+
+    pub fn opening_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
+        self.is_opening(Some(window.window_id)).then_some(())?;
+        self.watches
+            .iter()
+            .find(|w| w.instance.includes(window))?
+            .anchor?
+            .project(window.geometry.client)
+    }
+
     pub fn is_opening(&self, id: Option<u64>) -> bool {
         self.opening.is_some() && self.opening == id
     }
@@ -110,7 +154,11 @@ impl RelatedWindows {
             .filter(|w| instance.includes(w))
             .map(|w| w.window_id)
             .collect();
-        self.watches.push(Watch { instance, seen });
+        self.watches.push(Watch {
+            instance,
+            seen,
+            anchor: None,
+        });
     }
 
     fn observe_root(&mut self, w: &WindowInfo) {

@@ -84,8 +84,7 @@ impl SelectionPress {
                 Event::Wheel(p, delta, horizontal)
             }
             Event::Key(key)
-                if self.mapped
-                    || (!self.held.is_empty() && crate::hit_test::drop_modifier(key)) =>
+                if self.mapped || self.held.is_empty() || crate::hit_test::drop_modifier(key) =>
             {
                 Event::Key(key)
             }
@@ -265,11 +264,15 @@ mod tests {
         ] {
             assert!(selection.observe(&e, &frame, now));
         }
-        assert!(!selection.observe(&Event::Key(ctrl), &frame, now));
+        let digit = anyremote_input::RawKey::from_win32_message(0x100, 0x36, 0x00070001).unwrap();
+        let up = anyremote_input::RawKey::from_win32_message(0x101, 0x36, 0xc0070001).unwrap();
+        assert!(selection.observe(&Event::Key(digit), &frame, now));
+        assert!(selection.observe(&Event::Key(up), &frame, now));
         let steps = selection.events(&frame, now).unwrap().collect::<Vec<_>>();
         assert!(
             matches!(steps.as_slice(), [Event::Button(_, Button::Left, true),
-            Event::Key(k), Event::Move(_), Event::Button(_, Button::Left, false)] if *k == ctrl)
+            Event::Key(k), Event::Move(_), Event::Button(_, Button::Left, false),
+            Event::Key(d), Event::Key(u)] if (*k, *d, *u) == (ctrl, digit, up))
         );
     }
 

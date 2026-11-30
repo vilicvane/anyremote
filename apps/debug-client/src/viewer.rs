@@ -949,7 +949,31 @@ impl Viewer {
     }
 
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
+        self.configure_mapping_at(attachment, window, None)
+    }
+
+    pub(crate) fn configure_mapping_at(
+        &self,
+        attachment: u64,
+        window: &WindowInfo,
+        origin: Option<[i32; 2]>,
+    ) -> Result<()> {
         self.leave_desktop_for_app()?;
+        if let Some([x, y]) = origin {
+            // Select the destination monitor before measuring its DPI and decorations.
+            // SAFETY: this newly created hidden viewer belongs to the current thread.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+        }
         self.sync_source_frame(window)?;
         // SAFETY: top-level HWND belongs to this viewer thread and is PMv2.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
@@ -962,6 +986,7 @@ impl Viewer {
                 dpi,
                 last_viewport: None,
             }),
+            origin,
         )
     }
 
@@ -977,7 +1002,7 @@ impl Viewer {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let [left, top, right, bottom] = display.bounds;
         let size = [right.abs_diff(left), bottom.abs_diff(top)];
-        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None)?;
+        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None, None)?;
         self.state.desktop.set(fullscreen::DesktopMode::Windowed);
         Ok(())
     }
@@ -987,26 +1012,34 @@ impl Viewer {
         extent: [u32; 2],
         dpi: u32,
         mapping: Option<MappedView>,
+        origin: Option<[i32; 2]>,
     ) -> Result<()> {
         let _scope = self.state.enter();
         popup::clear();
         let work = work_area(self.hwnd)?;
         let [w, h] = outer_for_client(self.hwnd, work, dpi, extent)?;
+        let [x, y] = if let Some([x, y]) = origin {
+            let mut frame = RECT::default();
+            frame::outer_rect(self.hwnd, &mut frame, dpi)?;
+            [
+                x.saturating_add(frame.left)
+                    .clamp(work.left, (work.right - w).max(work.left)),
+                y.saturating_add(frame.top)
+                    .clamp(work.top, (work.bottom - h).max(work.top)),
+            ]
+        } else {
+            [
+                work.left + (work.right - work.left - w) / 2,
+                work.top + (work.bottom - work.top - h) / 2,
+            ]
+        };
         self.state.mapped_view.set(mapping);
         self.state.presented.take();
         self.state.exact_video_resize.set(true);
         let result = (|| -> Result<()> {
             // SAFETY: position only the new mapping within its chosen monitor's work area.
             unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    None,
-                    work.left + (work.right - work.left - w) / 2,
-                    work.top + (work.bottom - work.top - h) / 2,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )?;
+                SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)?;
             }
             Ok(())
         })();

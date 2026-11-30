@@ -15,6 +15,23 @@ pub(crate) fn revision() -> u64 {
 }
 
 impl Viewer {
+    pub(crate) fn presented_anchor(
+        &self,
+        attachment: u64,
+    ) -> Option<crate::related_windows::Anchor> {
+        if self.hidden_from_layout() {
+            return None;
+        }
+        let entry = self.layout_entry(attachment)?;
+        let picture = self.state.presented.borrow();
+        let (_, geometry, _) = picture.as_ref()?.scene.window()?;
+        Some(crate::related_windows::Anchor {
+            source: geometry.client,
+            origin: entry.origin,
+            size: entry.size,
+        })
+    }
+
     pub(crate) fn layout_busy(&self) -> bool {
         self.state.contact.get() != 0 || self.state.modal_depth.get() != 0
     }

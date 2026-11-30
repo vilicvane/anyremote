@@ -1621,6 +1621,7 @@ impl Client {
                     event.validate()?;
                 }
                 if embedded {
+                    self.remember_related_anchor(&event);
                     self.views.related.observe(&self.core, &event);
                     self.observe_interruption(&event);
                     self.observe_foreground(&event);

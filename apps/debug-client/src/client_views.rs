@@ -156,6 +156,31 @@ impl Client {
         }
     }
 
+    pub(super) fn remember_related_anchor(&mut self, event: &ServerEvent) {
+        if !matches!(
+            event,
+            ServerEvent::WindowOpened { .. }
+                | ServerEvent::WindowClosed { .. }
+                | ServerEvent::Windows { .. }
+                | ServerEvent::AttachmentRetired { .. }
+        ) {
+            return;
+        }
+        if let Some(a) = self
+            .view
+            .attachment
+            .and_then(|id| self.core.retained.get(&id))
+            && let Some(source) = self
+                .core
+                .windows
+                .iter()
+                .find(|w| Some(w.window_id) == a.target.window_id())
+            && let Some(anchor) = self.view.viewer.presented_anchor(a.id)
+        {
+            self.views.related.remember_anchor(source, anchor);
+        }
+    }
+
     pub(super) fn observe_foreground(&mut self, event: &ServerEvent) {
         let window = match event {
             ServerEvent::WindowChanged { window, .. } | ServerEvent::WindowOpened { window } => {
@@ -170,6 +195,10 @@ impl Client {
             .find(|w| w.window_id == window.window_id);
         if previous.is_some_and(|w| w.foreground) != window.foreground {
             let local = self.focused_mapping();
+            if window.foreground && self.views.related.expects(window.window_id) && local.is_some()
+            {
+                self.views.follow.update(local, true);
+            }
             self.views.follow.observe(local);
         }
     }
@@ -339,6 +368,13 @@ impl Client {
                 .iter()
                 .find(|w| attachment.target.window_id() == Some(w.window_id))
             {
+                if !view.configured
+                    && let Some(origin) = self.views.related.opening_origin(window)
+                {
+                    view.viewer
+                        .configure_mapping_at(attachment.id, window, Some(origin))?;
+                    view.configured = true;
+                }
                 self.views.related.attached(&self.core, window);
             }
             view.background_once = self.views.resume.is_reopening(attachment.target)
