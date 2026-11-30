@@ -1,6 +1,6 @@
 //! Child-owned capture binding, composition and encoding delivery.
 mod drag_visual;
-pub(crate) use drag_visual::VisualWorker;
+pub(crate) use drag_visual::{VisualWorker, feedback_worker};
 
 use crate::{
     compositor::Compositor,

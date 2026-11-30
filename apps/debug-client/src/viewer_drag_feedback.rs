@@ -285,6 +285,7 @@ impl Viewer {
             .left_press
             .get()
             .is_some_and(|(p, _)| p == contact)
+            && self.state.cancelled_feedback_contact.get() != contact
         {
             feedback.bound = Some((attachment, down, contact));
             feedback.scale = Some(origin);
@@ -302,11 +303,12 @@ impl Viewer {
             return Ok(());
         };
         // SAFETY: read-only checks on the owned surface and physical button.
+        let held = unsafe {
+            GetCapture() == self.surface && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+        };
         if p.header.sequence == drag_feedback::END
             || self.state.left_press.get().map(|v| v.0) != Some(contact)
-            || unsafe {
-                GetCapture() != self.surface || GetAsyncKeyState(i32::from(VK_LBUTTON.0)) >= 0
-            }
+            || !held
         {
             feedback.end();
             return Ok(());

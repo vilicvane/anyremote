@@ -158,22 +158,6 @@ pub(super) struct Sampler {
     sequence: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::trim;
-
-    #[test]
-    fn trim_only_the_native_planes_empty_margins() {
-        let mut plane = vec![0; 7 * 3 * 4];
-        plane[4 * 9..4 * 10].copy_from_slice(&[10, 21, 32, 40]);
-        plane[4 * 18..4 * 19].copy_from_slice(&[2, 3, 5, 8]);
-        let (origin, size, bytes) = trim([7, 3], &plane).unwrap();
-        assert_eq!((origin, size), ([2, 1], [3, 2]));
-        assert_eq!(&bytes[..4], &[10, 21, 32, 40]);
-        assert_eq!(&bytes[20..], &[2, 3, 5, 8]);
-        assert_eq!(trim([3, 1], &[0; 12]).unwrap().1, [0, 0]);
-    }
-}
 impl Sampler {
     pub fn sample(&mut self, spec: DragVisualSpec, frame: Option<&Frame>) -> Option<Packet> {
         let attachment = spec.detached?;
@@ -238,5 +222,22 @@ impl Sampler {
             &raw,
         )
         .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim;
+
+    #[test]
+    fn trim_only_the_native_planes_empty_margins() {
+        let mut plane = vec![0; 7 * 3 * 4];
+        plane[4 * 9..4 * 10].copy_from_slice(&[10, 21, 32, 40]);
+        plane[4 * 18..4 * 19].copy_from_slice(&[2, 3, 5, 8]);
+        let (origin, size, bytes) = trim([7, 3], &plane).unwrap();
+        assert_eq!((origin, size), ([2, 1], [3, 2]));
+        assert_eq!(&bytes[..4], &[10, 21, 32, 40]);
+        assert_eq!(&bytes[20..], &[2, 3, 5, 8]);
+        assert_eq!(trim([3, 1], &[0; 12]).unwrap().1, [0, 0]);
     }
 }

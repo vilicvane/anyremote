@@ -131,13 +131,12 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     let feedback_writer = async {
         while feedback.changed().await.is_ok() {
             let packet = feedback.borrow_and_update().clone();
-            if let Some(packet) = packet {
-                if let Err(error) = feedback_sender
+            if let Some(packet) = packet
+                && let Err(error) = feedback_sender
                     .send_feedback(&packet, Instant::now() + Duration::from_secs(2))
                     .await
-                {
-                    crate::diagnostic!("drag feedback stream: {error:#}");
-                }
+            {
+                crate::diagnostic!("drag feedback stream: {error:#}");
             }
         }
         Ok::<(), anyhow::Error>(())

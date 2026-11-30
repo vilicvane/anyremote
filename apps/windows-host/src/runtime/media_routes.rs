@@ -20,7 +20,7 @@ struct Slot {
 }
 
 pub(super) struct Routes {
-    pub(super) detached_client: Option<u64>,
+    pub(super) detached_hit: Option<(u64, u64, RequestId)>,
     slots: Vec<Slot>,
     cursor: usize,
     software: bool,
@@ -46,7 +46,7 @@ impl Routes {
         thread_id: u32,
     ) -> Self {
         Self {
-            detached_client: None,
+            detached_hit: None,
             slots: vec![Slot {
                 worker: primary,
                 attachment: None,
@@ -301,10 +301,8 @@ impl Runtime {
                     view.input
                         .drag_visual()
                         .map(|v| crate::media_ipc::DragVisualSpec {
-                            detached: (self.media_routes.detached_client
-                                == Some(active.identity.connection_id))
-                            .then_some(id),
-                            press: press.get(),
+                            detached: press.detached.then_some(id),
+                            press: press.down.get(),
                             hwnd: v.hwnd.0 as usize as u64,
                             pid: v.pid,
                             thread_id: v.thread_id,
@@ -326,6 +324,13 @@ impl Runtime {
         }
         // A selection change may park a view earlier in this actor turn.
         for (&id, view) in &mut self.parallel.parked {
+            if let Some(old) = view.stream.drag_visual().filter(|s| s.detached.is_some())
+                && let Some(client) = self.clients.get(&view.identity.connection_id)
+            {
+                client
+                    .events
+                    .publish_feedback(anyremote_session::drag_feedback::Packet::end(id, old.press));
+            }
             if let Err(error) = self.media_routes.drag_visual(id, &mut view.stream, None) {
                 failed.push((id, error));
             }

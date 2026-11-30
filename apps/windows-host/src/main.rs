@@ -26,6 +26,8 @@ mod broker_protocol;
 #[path = "../../windows-input-broker/src/transport.rs"]
 mod broker_transport;
 #[cfg(windows)]
+mod capture_child;
+#[cfg(windows)]
 mod compositor;
 #[cfg(windows)]
 mod desktop_stream;
@@ -104,6 +106,13 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("--drag-feedback-worker") {
+        ensure!(
+            std::env::args().len() == 2,
+            "drag feedback worker accepts no arguments"
+        );
+        return media_stream::feedback_worker();
+    }
     if std::env::args().nth(1).as_deref() == Some("--catalog-thumbnail-worker") {
         ensure!(
             std::env::args().len() == 2,

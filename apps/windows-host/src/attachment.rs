@@ -12,11 +12,16 @@ use anyremote_windows_control::{
     WindowSnapshot,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) struct DragPress {
+    pub down: anyremote_session::RequestId,
+    pub detached: bool,
+}
 pub(crate) struct WindowView {
     pub target: TrackedWindow,
     pub input: InputController,
     /// Accepted DOWN that owns native artwork for this selection.
-    pub drag_visual_press: Option<anyremote_session::RequestId>,
+    pub drag_visual_press: Option<DragPress>,
     /// Ended epoch retained when a passive view receives a fresh native owner.
     pub input_epoch_floor: u64,
     pub previous: WindowSnapshot,

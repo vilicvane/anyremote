@@ -49,7 +49,6 @@ const MAX_REQUEST: usize = 4096;
 const MAX_REPLY: usize = 512 * 1024;
 const TASK_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
-const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MARKER_PREFIX: &str = "AnyRemote.CatalogThumbnail.";
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static UNHEALTHY: AtomicBool = AtomicBool::new(false);

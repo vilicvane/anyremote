@@ -17,14 +17,14 @@ use windows::Win32::{
 pub(super) struct Signal(OwnedHandle);
 
 impl Signal {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         // SAFETY: an unnamed auto-reset event owned until the last callback exits.
         let event = unsafe { CreateEventW(None, false, false, None)? };
         // SAFETY: CreateEventW returned a new handle and ownership is transferred once.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(event.0) }))
     }
 
-    fn handle(&self) -> HANDLE {
+    pub(super) fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
     }
 
@@ -177,8 +177,6 @@ impl Drop for Subscription {
 fn run(shared: &Shared, device: Arc<Device>, wake: (u32, u32)) -> Result<()> {
     let _apartment = native::Apartment::new()?;
     let _pixels = native::PhysicalPixels::new()?;
-    let _cursor_notifications = super::plane::CursorEvents::new(shared.signal.clone());
-    let mut pixels = super::plane::Sampler::default();
     let mut current: Option<Arc<Binding>> = None;
     let mut capture: Option<Capture> = None;
     loop {
@@ -193,12 +191,26 @@ fn run(shared: &Shared, device: Arc<Device>, wake: (u32, u32)) -> Result<()> {
                 .is_some_and(|s| Arc::ptr_eq(s, binding))
             {
                 current = None;
-                pixels = Default::default();
                 drop(capture.take());
                 // Another press or shutdown may have arrived during native close.
                 continue;
             }
         } else if let Some(binding) = request.selected {
+            if binding.spec.detached.is_some() {
+                let software = device.kind() == anyremote_windows_graphics::DeviceKind::Warp;
+                super::process::supervise(&binding, &shared.signal, wake, software, || {
+                    let req = shared.request.lock().unwrap();
+                    !req.stop
+                        && req
+                            .selected
+                            .as_ref()
+                            .is_some_and(|b| Arc::ptr_eq(b, &binding))
+                })?;
+                binding.closed.store(true, Ordering::Release);
+                native::wake_thread(wake.0, wake.1);
+                current = Some(binding);
+                continue;
+            }
             if !binding.closed() && binding.spec.bounds().is_some() {
                 let signal = Arc::clone(&shared.signal);
                 match Capture::start_with_device(
@@ -220,15 +232,6 @@ fn run(shared: &Shared, device: Arc<Device>, wake: (u32, u32)) -> Result<()> {
         }
         if let (Some(binding), Some(source)) = (&current, &mut capture) {
             let received = source.try_frame();
-            if binding.spec.detached.is_some() && received.is_ok() && !binding.closed() {
-                if let Some(packet) = pixels.sample(
-                    binding.spec,
-                    received.as_ref().ok().and_then(Option::as_ref),
-                ) {
-                    *binding.detached.lock().unwrap() = Some(packet);
-                    native::wake_thread(wake.0, wake.1);
-                }
-            }
             match received {
                 Ok(Some(frame)) if binding.spec.detached.is_none() && !binding.closed() => {
                     // Release the superseded GPU image outside the shared lock.

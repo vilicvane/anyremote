@@ -18,6 +18,7 @@ use windows::Win32::{
 pub(crate) struct NativeState {
     pub(super) id: u64,
     pub(super) feedback: RefCell<super::feedback::Feedback>,
+    pub(super) cancelled_feedback_contact: Cell<u64>,
     pub(super) primary: Cell<HWND>,
     pub(super) mapped_only: Cell<bool>,
     pub(super) desktop: Cell<DesktopMode>,

@@ -277,7 +277,7 @@ pub(crate) fn cursor_planes(
     let stride = width.div_ceil(16) * 2;
     bytes.resize(start + stride * mask.height, 0);
     for (y, row) in mask.bgra.chunks_exact(width * 4).enumerate() {
-        for (x, pixel) in row.chunks_exact(4).enumerate() {
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
             if pixel[0] != 0 {
                 bytes[start + y * stride + x / 8] |= 0x80 >> (x % 8);
             }

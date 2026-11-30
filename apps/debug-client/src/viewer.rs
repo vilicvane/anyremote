@@ -286,9 +286,16 @@ unsafe extern "system" fn surface_proc(
         )
         || matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && wparam.0 == usize::from(VK_ESCAPE.0)
     {
-        current().feedback.borrow_mut().end();
+        let state = current();
+        state.cancelled_feedback_contact.set(state.contact.get());
+        state.feedback.borrow_mut().end();
     }
-    if message == WM_SETCURSOR && current().feedback.borrow().sync_cursor() {
+    if message == WM_SETCURSOR
+        && current()
+            .feedback
+            .try_borrow()
+            .is_ok_and(|f| f.sync_cursor())
+    {
         return LRESULT(1);
     }
     if let Some(result) = popup::message(hwnd, message, wparam, lparam) {

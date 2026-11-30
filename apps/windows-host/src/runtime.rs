@@ -1105,7 +1105,8 @@ impl Runtime {
                     point,
                     layout_generation,
                 })?;
-                self.media_routes.detached_client = detached_feedback.then_some(connection);
+                self.media_routes.detached_hit =
+                    detached_feedback.then_some((connection, attachment, request.id));
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;
@@ -1505,6 +1506,12 @@ impl Runtime {
             {
                 self.recheck_caption_press(connection, request);
             }
+            let drag_press = crate::attachment::DragPress {
+                down: request.id,
+                detached: request.observe_root_drag.is_some_and(|hit| {
+                    self.media_routes.detached_hit == Some((connection, request.attachment, hit))
+                }),
+            };
             let active = self.active.as_mut().expect("attachment checked");
             match &request.command {
                 InputCommand::Keyboard { sequence, events } => {
@@ -1522,7 +1529,7 @@ impl Runtime {
                     active.begin_click(*sequence, *epoch, *mapping_id, *point, (*button).into())?;
                     if let ViewResources::Window(view) = &mut active.view {
                         view.drag_visual_press =
-                            (*button == anyremote_session::Button::Left).then_some(request.id);
+                            (*button == anyremote_session::Button::Left).then_some(drag_press);
                     }
                     Ok(Some(*sequence))
                 }
@@ -1566,7 +1573,7 @@ impl Runtime {
                         && *button == anyremote_session::Button::Left
                         && let ViewResources::Window(view) = &mut active.view
                     {
-                        view.drag_visual_press = Some(request.id);
+                        view.drag_visual_press = Some(drag_press);
                     }
                     Ok(None)
                 }

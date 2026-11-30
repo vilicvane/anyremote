@@ -1,5 +1,7 @@
 //! A press-scoped visual-only WGC source. Losing it never retires the application stream.
 mod plane;
+mod process;
+pub(crate) use process::feedback_worker;
 mod worker;
 use crate::{media_ipc::DragVisualSpec, native};
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
@@ -17,6 +19,7 @@ pub(super) struct DragVisual {
     subscription: worker::Subscription,
     frame: Option<Frame>,
     origin: [i32; 2],
+    ended: std::cell::Cell<bool>,
 }
 
 impl DragVisual {
@@ -25,6 +28,7 @@ impl DragVisual {
             subscription: worker.subscribe(spec),
             frame: None,
             origin: [0, 0],
+            ended: Default::default(),
         }
     }
 
@@ -92,11 +96,16 @@ impl DragVisual {
 
     pub fn take_feedback(&self) -> Option<anyremote_session::drag_feedback::Packet> {
         let binding = &self.subscription.binding;
-        let packet = binding.detached.lock().unwrap().take()?;
-        if binding.closed() || self.spec().bounds().is_none() {
+        let spec = binding.spec;
+        let attachment = spec.detached?;
+        if binding.closed() || spec.bounds().is_none() {
+            return (!self.ended.replace(true))
+                .then(|| anyremote_session::drag_feedback::Packet::end(attachment, spec.press));
+        }
+        if self.ended.get() {
             return None;
         }
-        Some(packet)
+        binding.detached.lock().unwrap().take()
     }
 
     pub fn pixels(&self) -> Option<(&Frame, [i32; 2], DragVisualSpec)> {
