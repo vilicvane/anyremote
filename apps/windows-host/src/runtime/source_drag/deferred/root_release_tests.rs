@@ -549,6 +549,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
         runtime.hit_tests.drag.active = Some(Press {
             layout: None,
             query: Query {
+                presented_landings: false,
                 layout_generation: None,
                 connection: scope.connection,
                 request: scope.hit,

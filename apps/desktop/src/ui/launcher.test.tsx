@@ -941,7 +941,7 @@ describe('Windows Remote launcher', () => {
       .spyOn(gateway, 'closeWindow')
       .mockResolvedValue(undefined);
     for (const label of [
-      '关闭映射',
+      '取消映射',
       '请求关闭远端应用',
       '将会话控制权交还远端电脑',
     ]) {
@@ -1139,7 +1139,7 @@ describe('Windows Remote launcher', () => {
     expect(focus).toHaveBeenCalledOnce();
     replace({ ...remoteDirectory, displays: [{ ...display, mapped: true }] });
     await user.click(screen.getByRole('button', { name: '桌面操作' }));
-    await user.click(screen.getByRole('button', { name: '关闭映射' }));
+    await user.click(screen.getByRole('button', { name: '取消映射' }));
     expect(select).toHaveBeenLastCalledWith(display.id, false);
     expect(dismiss).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: '窗口操作' })).toBeNull();
@@ -1159,7 +1159,7 @@ describe('Windows Remote launcher', () => {
     await user.keyboard('{Control>}k{/Control}');
     const panel = screen.getByRole('dialog', { name: '窗口操作' });
     expect(
-      within(panel).getByRole('button', { name: '关闭映射' }),
+      within(panel).getByRole('button', { name: '取消映射' }),
     ).toHaveFocus();
     await user.click(within(panel).getByRole('button', { name: '返回列表' }));
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -1282,7 +1282,7 @@ describe('Carbon launcher', () => {
     const panel = screen.getByRole('dialog', { name: '窗口操作' });
     expect(within(panel).queryByRole('combobox')).not.toBeInTheDocument();
     expect(
-      within(panel).getByRole('button', { name: '关闭映射' }),
+      within(panel).getByRole('button', { name: '取消映射' }),
     ).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -1376,7 +1376,7 @@ describe('Carbon launcher', () => {
     ]);
     await user.type(query(), '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
-    const close = screen.getByRole('button', { name: '关闭映射' });
+    const close = screen.getByRole('button', { name: '取消映射' });
     await user.keyboard('{ArrowDown}{ArrowUp}{Home}{End}');
     expect(close).toHaveFocus();
     await user.tab();
@@ -1400,7 +1400,7 @@ describe('Carbon launcher', () => {
     const { user, gateway, dismiss } = await setup();
     await act(async () => gateway.openWindow('code-main'));
     await user.keyboard('{Control>}k{/Control}');
-    await user.click(screen.getByRole('button', { name: '关闭映射' }));
+    await user.click(screen.getByRole('button', { name: '取消映射' }));
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
@@ -1451,7 +1451,7 @@ describe('Carbon launcher', () => {
     const { user, activate } = await setup(['music-main']);
     await user.type(query(), '媒体播放器');
     await user.click(screen.getByRole('button', { name: '操作' }));
-    expect(screen.getByRole('button', { name: '关闭映射' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: '取消映射' })).toHaveFocus();
     activate();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(query()).toHaveValue('');

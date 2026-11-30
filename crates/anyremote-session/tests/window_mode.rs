@@ -45,6 +45,7 @@ fn old_welcome_disables_mode_control_and_false_is_not_serialized() {
     assert!(matches!(
         event,
         ServerEvent::Welcome {
+            window_close: false,
             window_mode_control: false,
             ..
         }
@@ -66,6 +67,7 @@ fn frozen_v4_welcome_reader_ignores_the_opt_in_capability() {
     assert!(matches!(
         current,
         ServerEvent::Welcome {
+            window_close: false,
             window_mode_control: true,
             ..
         }

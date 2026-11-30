@@ -1830,7 +1830,7 @@ impl Client {
                     self.core.release(Instant::now())?;
                 }
             }
-            viewer::Event::Close => self.running = false,
+            viewer::Event::Close | viewer::Event::Unmap => self.running = false,
             event => self.native_pointer(event)?,
         }
         self.apply_effects()

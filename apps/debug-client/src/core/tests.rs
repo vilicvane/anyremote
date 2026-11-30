@@ -390,6 +390,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             0,
             Command::WindowHitTest {
                 detached_feedback: false,
+                presented_landings: false,
                 layout_generation: None,
                 attachment: 10,
                 mapping_id: 1,
@@ -410,6 +411,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             supports_root_drag: true,
             supports_ordered_release: false,
             supports_source_landing: false,
+            presented_landings: false,
             layout_generation: None,
             preserves_drag_modifiers: false,
         },

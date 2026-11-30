@@ -9,7 +9,7 @@ use anyremote_session::{
 use windows::Win32::{
     Foundation::{HWND, POINT, WPARAM},
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
-    UI::WindowsAndMessaging::WindowFromPoint,
+    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
 };
 
 #[derive(Clone, Copy, Default)]
@@ -36,7 +36,11 @@ fn image_point(crop: Crop, local: [i32; 2], size: [u32; 2]) -> Option<[i32; 2]> 
 fn landing(screen: POINT, hit: HWND) -> Option<MappedPointerPoint> {
     let owner = state::registered(hit)?;
     let primary = owner.primary.get();
-    if hit != primary && !owner.popup.is_surface(hit) {
+    // A native caption or resize hit can name the root while the same pixel is
+    // inside the presented source. The image bounds below still apply.
+    // SAFETY: both handles belong to this viewer thread.
+    let root = unsafe { GetAncestor(primary, GA_ROOT) };
+    if hit != primary && !owner.popup.is_surface(hit) && hit != root {
         return None;
     }
     let mut p = screen;

@@ -1,6 +1,56 @@
 use super::*;
 
 impl Runtime {
+    pub(super) fn close_mapped_root(
+        &mut self,
+        connection: u64,
+        request_id: RequestId,
+        attachment: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.authority.allowed() && self.ordinary_desktop_ready(),
+            "window control unavailable"
+        );
+        let id = self
+            .state
+            .attachment(connection, attachment)?
+            .target
+            .window_id()
+            .context("close requires a window")?;
+        self.require_observed()?;
+        let target = &self
+            .catalog
+            .members
+            .get(&id)
+            .filter(|m| m.role == WindowRole::Independent)
+            .context("mapped independent window no longer available")?
+            .target;
+        let root = target.snapshot()?;
+        ensure!(
+            root.enabled && root.visible,
+            "mapped window is disabled or hidden"
+        );
+        target.validate()?;
+        // SAFETY: the live connection owns this exact tracked root. The recipient
+        // can prompt, ignore or defer closing, and its attachment stays alive.
+        unsafe {
+            PostMessageW(
+                Some(target.hwnd()),
+                WM_CLOSE,
+                Default::default(),
+                Default::default(),
+            )
+        }?;
+        self.control_event(
+            connection,
+            ServerEvent::WindowCloseRequested {
+                request_id,
+                attachment,
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn app_control(
         &mut self,
         connection: u64,

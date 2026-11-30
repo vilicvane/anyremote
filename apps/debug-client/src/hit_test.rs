@@ -595,6 +595,7 @@ mod tests {
             supports_root_drag: false,
             supports_ordered_release: false,
             supports_source_landing: false,
+            presented_landings: false,
             layout_generation: None,
             preserves_drag_modifiers: false,
             request_id: RequestId::new(5).unwrap(),

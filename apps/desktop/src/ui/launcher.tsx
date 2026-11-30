@@ -118,7 +118,7 @@ function windowActions(
 ): LauncherAction[] {
   const actions: LauncherAction[] = [];
   if (entry.mapped)
-    actions.push({ id: 'close', label: '关闭映射', group: '映射', icon: X });
+    actions.push({ id: 'close', label: '取消映射', group: '映射', icon: X });
   if (exchange) {
     if (transferring)
       actions.push({

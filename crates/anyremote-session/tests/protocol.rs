@@ -273,6 +273,7 @@ fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates()
         id: request(),
         command: Command::WindowHitTest {
             detached_feedback: false,
+            presented_landings: false,
             layout_generation: None,
             attachment: 9,
             mapping_id: 4,
@@ -297,6 +298,7 @@ fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates()
         supports_root_drag: false,
         supports_ordered_release: false,
         supports_source_landing: false,
+        presented_landings: false,
         layout_generation: None,
         preserves_drag_modifiers: false,
         request_id: request(),

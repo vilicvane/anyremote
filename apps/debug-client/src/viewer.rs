@@ -52,6 +52,8 @@ struct FrameGesture {
     deadline: std::time::Instant,
 }
 
+const UNMAP_COMMAND: usize = 0x1e10;
+
 pub enum Event {
     ImeUnavailable,
     Ime(crate::ime::Editor, crate::ime::Edit),
@@ -63,6 +65,7 @@ pub enum Event {
     CaptureLost,
     FrameGesture(u64, GestureOutcome),
     Overflow,
+    Unmap,
     Close,
     WindowMode {
         attachment: u64,
@@ -321,9 +324,7 @@ unsafe extern "system" fn surface_proc(
         }
         WM_MOUSEMOVE => {
             let sample = SurfacePoint::capture(hwnd, point(lparam), wparam, false);
-            if let Some(screen) = sample.screen {
-                current().feedback.borrow().move_to(screen);
-            }
+            current().feedback.borrow().follow_pointer();
             enqueue(Event::Move(sample));
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
@@ -471,6 +472,10 @@ unsafe extern "system" fn window_proc(
             if let Some(hit) = frame::hit_test(hwnd, point(lparam)) {
                 return hit;
             }
+        }
+        WM_SYSCOMMAND if wparam.0 & 0xfff0 == UNMAP_COMMAND => {
+            enqueue(Event::Unmap);
+            return LRESULT(0);
         }
         WM_WINDOWPOSCHANGED if current().mapped_only.get() => {
             // SAFETY: let Windows deliver the implied move/size messages first
@@ -863,6 +868,14 @@ impl Viewer {
         };
         viewer.state.primary.set(viewer.surface);
         if mapped_only {
+            // SAFETY: this newly-created mapped window owns its system menu.
+            unsafe {
+                let menu = GetSystemMenu(hwnd, false);
+                if !menu.is_invalid() {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                    AppendMenuW(menu, MF_STRING, UNMAP_COMMAND, w!("取消映射"))?;
+                }
+            }
             // A parked or newly created mapping has no remote text lease yet.
             crate::native_ime::sync(viewer.surface, None, None, None);
             // SAFETY: the hidden video child and its parent are on this thread.

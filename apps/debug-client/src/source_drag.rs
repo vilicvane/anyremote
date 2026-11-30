@@ -61,6 +61,7 @@ pub(crate) struct SourceDrag {
     pub supports_ordered_release: bool,
     /// Physical landings are bound to the actual DOWN, not the preceding hit.
     landing_press: Option<RequestId>,
+    pub(crate) presented_landings: bool,
     layout_members: Vec<u64>,
     pub preserves_drag_modifiers: bool,
     origin: crate::drag::PressOrigin,
@@ -169,7 +170,9 @@ impl SourceDrag {
         Some(PointerGestureSample {
             press: self.landing_press?,
             over: over.filter(|p| {
-                p.attachment == self.attachment || self.layout_members.contains(&p.attachment)
+                self.presented_landings
+                    || p.attachment == self.attachment
+                    || self.layout_members.contains(&p.attachment)
             }),
         })
     }
@@ -223,7 +226,7 @@ impl SourceDrag {
         }
         let in_source = over.is_some_and(|p| p.attachment == self.attachment);
         Some(
-            if !self.layout_members.is_empty()
+            if (self.presented_landings || !self.layout_members.is_empty())
                 && !in_source
                 && !self.moving_window()
                 && !self.projects_caption()
@@ -692,6 +695,7 @@ impl Viewer {
             epoch,
             supports_ordered_release: false,
             landing_press: None,
+            presented_landings: false,
             layout_members: Vec::new(),
             preserves_drag_modifiers: false,
             origin,
@@ -842,6 +846,7 @@ impl SourceDrag {
             hit: RequestId::new(2).unwrap(),
             supports_ordered_release: false,
             landing_press: None,
+            presented_landings: false,
             layout_members: Vec::new(),
             preserves_drag_modifiers: false,
             press: 10,
@@ -1377,6 +1382,21 @@ mod tests {
         assert!(matches!(d.frame(&frame(6, [0, 0, 120, 120])), Follow::End));
         assert!(d.destination([1, 0, 0, 100]).is_none());
         assert!(d.destination([0, 0, i32::MAX, i32::MAX]).is_none());
+    }
+
+    #[test]
+    fn a_newly_presented_destination_keeps_its_own_frame_without_a_layout_receipt() {
+        let mut drag = SourceDrag::test_press();
+        drag.bind_landing(RequestId::new(11).unwrap(), vec![]);
+        let b = MappedPointerPoint {
+            attachment: drag.attachment + 1,
+            mapping_id: 29,
+            point: [36, 21],
+        };
+        assert_eq!(drag.landing(Some(b)).unwrap().over, None);
+        drag.presented_landings = true;
+        assert_eq!(drag.landing(Some(b)).unwrap().over, Some(b));
+        assert_eq!(drag.landing(None).unwrap().over, None);
     }
 
     #[test]

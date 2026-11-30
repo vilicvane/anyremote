@@ -265,6 +265,7 @@ fn background_drag_uses_one_activation_down_bound_to_its_presented_hit() {
                 attachment: frame.attachment,
                 mapping_id: frame.mapping_id,
                 window_id: 20,
+                presented_landings: false,
                 layout_generation: Some(1),
                 point,
             },

@@ -185,7 +185,7 @@ impl Sampler {
                     ]
                 },
             };
-            changed = self.sprite != sprite || self.pixels != pixels;
+            changed = self.sprite.size != sprite.size || self.pixels != pixels;
             self.sprite = sprite;
             self.pixels = pixels;
         }

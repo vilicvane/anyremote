@@ -448,6 +448,30 @@ impl Client {
     }
 
     pub(super) fn native_for_view(&mut self, owner: u64, event: viewer::Event) -> Result<()> {
+        if self.observer.is_some() && matches!(event, viewer::Event::Close) {
+            let slot = std::iter::once(&self.view)
+                .chain(self.views.parked.values())
+                .find(|slot| slot.viewer.id() == owner);
+            if let Some(id) = slot.and_then(|s| s.attachment) {
+                if self
+                    .core
+                    .retained
+                    .get(&id)
+                    .is_some_and(|a| a.target.window_id().is_some())
+                {
+                    if self.core.window_close && self.core.remote_allowed() {
+                        self.core.control(
+                            0,
+                            Control::RequestWindowClose { attachment: id },
+                            Instant::now(),
+                        )?;
+                    }
+                } else {
+                    self.views.close_requests.insert(id);
+                }
+            }
+            return Ok(());
+        }
         if owner == self.view.viewer.id() {
             if matches!(event, viewer::Event::Focus(false)) {
                 // A user can leave and reenter the same HWND before the next
@@ -466,7 +490,7 @@ impl Client {
                 }
                 return Ok(());
             }
-            if self.observer.is_some() && matches!(event, viewer::Event::Close) {
+            if self.observer.is_some() && matches!(event, viewer::Event::Unmap) {
                 if let Some(id) = self.view.attachment {
                     self.views.close_requests.insert(id);
                     self.views.related.closing(&self.core, id);
@@ -507,7 +531,7 @@ impl Client {
                 self.views.focus_request = Some(id)
             }
             viewer::Event::Focus(false) => view.modes.lost_focus(),
-            viewer::Event::Close => {
+            viewer::Event::Unmap => {
                 self.views.close_requests.insert(id);
                 self.views.related.closing(&self.core, id);
             }

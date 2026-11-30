@@ -75,7 +75,7 @@ describe('launcher integration', () => {
     const { user, gateway, query } = await setup(['music-main']);
     await user.type(query, '媒体播放器');
     await user.keyboard('{Control>}k{/Control}');
-    expect(screen.getByRole('button', { name: '关闭映射' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: '取消映射' })).toHaveFocus();
     await act(() => gateway.showLibrary());
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),

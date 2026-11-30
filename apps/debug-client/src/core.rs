@@ -146,6 +146,7 @@ pub(crate) struct ClientCore {
     pub app_audio: bool,
     pub app_audio_opus10: bool,
     pub window_mode_control: bool,
+    pub window_close: bool,
     pub mapped_pointer_gestures: bool,
     pub mapped_window_layout: bool,
     pub desktop_text: bool,
@@ -214,6 +215,7 @@ impl ClientCore {
             app_audio: false,
             app_audio_opus10: false,
             window_mode_control: false,
+            window_close: false,
             mapped_pointer_gestures: false,
             mapped_window_layout: false,
             desktop_text: false,
@@ -422,6 +424,7 @@ impl ClientCore {
                 | Command::LaunchApp { .. }
                 | Command::LaunchExecutable { .. }
                 | Command::SearchApplications { .. }
+                | Command::RequestWindowClose { .. }
                 | Command::CloseApp { .. }
         ) {
             self.require_remote()?;
@@ -1122,6 +1125,7 @@ impl ClientCore {
         self.app_audio = false;
         self.app_audio_opus10 = false;
         self.window_mode_control = false;
+        self.window_close = false;
         self.mapped_pointer_gestures = false;
         self.mapped_window_layout = false;
         self.desktop_text = false;
@@ -1433,6 +1437,7 @@ impl ClientCore {
                 app_audio,
                 app_audio_opus10,
                 window_mode_control,
+                window_close,
                 mapped_pointer_gestures,
                 mapped_window_layout,
                 desktop_text,
@@ -1443,6 +1448,7 @@ impl ClientCore {
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;
                 self.window_mode_control = *window_mode_control;
+                self.window_close = *window_close;
                 self.mapped_pointer_gestures = *mapped_pointer_gestures;
                 self.mapped_window_layout = *mapped_window_layout;
                 self.desktop_text = *desktop_text;

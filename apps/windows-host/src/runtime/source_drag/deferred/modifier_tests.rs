@@ -108,6 +108,7 @@ fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
         let make_press = || Press {
             layout: None,
             query: Query {
+                presented_landings: false,
                 layout_generation: None,
                 connection: scope.connection,
                 attachment: scope.attachment,

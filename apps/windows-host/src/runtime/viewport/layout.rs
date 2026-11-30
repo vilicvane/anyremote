@@ -180,15 +180,12 @@ impl Runtime {
         &self,
         connection: u64,
         anchor: u64,
-        generation: u64,
+        generation: Option<u64>,
         target: &TrackedWindow,
         point: anyremote_windows_control::ScreenPoint,
     ) -> Result<()> {
-        let receipt = self.checked_layout(connection, anchor)?;
-        ensure!(
-            self.workspace_drag && receipt.generation == generation,
-            "workspace layout changed before revealing a landing"
-        );
+        self.require_selected(connection, anchor)?;
+        ensure!(self.workspace_drag, "workspace drag not granted");
         let _physical = native::PhysicalPixels::new()?;
         let pixel = POINT {
             x: point.x,
@@ -199,11 +196,31 @@ impl Runtime {
         if root == target.hwnd() {
             return Ok(());
         }
-        let Some(blocker) = receipt.members.iter().find(|m| m.target.hwnd() == root) else {
+        let Some(blocker) = self
+            .catalog
+            .members
+            .values()
+            .find(|m| m.target.hwnd() == root)
+        else {
             return Ok(());
         };
+        if let Some(generation) = generation {
+            let receipt = self.checked_layout(connection, anchor)?;
+            ensure!(receipt.generation == generation, "workspace layout changed");
+            if !receipt
+                .members
+                .iter()
+                .any(|m| m.target.id() == blocker.target.id())
+            {
+                return Ok(());
+            }
+        }
         target.validate()?;
         blocker.target.validate()?;
+        ensure!(
+            native::desktop_windows::permits_drag_landing(&blocker.target)?,
+            "landing is covered by an ineligible root"
+        );
         // SAFETY: neither position, size, focus nor topmost band changes.
         // An asynchronous request cannot block the actor on an application.
         unsafe {
@@ -233,7 +250,7 @@ impl Runtime {
         &self,
         connection: u64,
         anchor: u64,
-        generation: u64,
+        generation: Option<u64>,
         over: Option<anyremote_session::MappedPointerPoint>,
     ) -> Result<Option<(TrackedWindow, anyremote_windows_control::ScreenPoint)>> {
         let _dpi = native::PhysicalPixels::new()?;
@@ -251,21 +268,18 @@ impl Runtime {
         &self,
         connection: u64,
         anchor: u64,
-        generation: u64,
+        generation: Option<u64>,
         over: Option<anyremote_session::MappedPointerPoint>,
     ) -> Result<Option<(TrackedWindow, anyremote_windows_control::ScreenPoint)>> {
         use anyremote_windows_control::ScreenPoint;
-        let layout = self.checked_layout(connection, anchor)?;
-        ensure!(layout.generation == generation, "layout generation changed");
+        self.require_selected(connection, anchor)?;
         let _dpi = native::PhysicalPixels::new()?;
-        let Some(over) = over else {
-            return Ok(None);
-        };
-        let member = layout
-            .members
-            .iter()
-            .find(|m| m.entry.attachment == over.attachment)
-            .context("destination is outside the acknowledged layout")?;
+        let Some(over) = over else { return Ok(None) };
+        let destination = self.state.attachment(connection, over.attachment)?;
+        let id = destination
+            .target
+            .window_id()
+            .context("landing is not a window")?;
         let stream = if over.attachment == anchor {
             &self
                 .active
@@ -283,14 +297,31 @@ impl Runtime {
                 .stream
         };
         let (target, current) = stream.layout_root(over.mapping_id)?;
-        ensure!(
-            target.id() == member.target.id()
-                && current.window == member.plan.outer
-                && (layout.placement == Placement::Arrange
-                    || (member.plan.matches_observed_geometry(&current)
-                        && WorkArea::for_window(&target)? == member.plan.area)),
-            "destination layout changed"
-        );
+        ensure!(target.id().value() == id, "landing attachment changed");
+        if let Some(generation) = generation {
+            let layout = self.checked_layout(connection, anchor)?;
+            ensure!(layout.generation == generation, "layout generation changed");
+            let member = layout
+                .members
+                .iter()
+                .find(|m| m.entry.attachment == over.attachment)
+                .context("destination is outside the acknowledged layout")?;
+            ensure!(
+                target.id() == member.target.id()
+                    && current.window == member.plan.outer
+                    && (layout.placement == Placement::Arrange
+                        || (member.plan.matches_observed_geometry(&current)
+                            && WorkArea::for_window(&target)? == member.plan.area)),
+                "destination layout changed"
+            );
+        } else {
+            ensure!(
+                self.workspace_drag
+                    && self.desktop_catalog_revision().is_some()
+                    && self.display_fault.is_none(),
+                "workspace no longer available"
+            );
+        }
         let (_, local) = stream.hit_point(over.mapping_id, over.point)?;
         let point = ScreenPoint {
             x: current

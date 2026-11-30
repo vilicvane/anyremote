@@ -120,6 +120,9 @@ impl ControlRequest {
             | Command::ReadLauncherIcon {
                 launcher_id: ref id,
             } => launcher_id(id)?,
+            Command::RequestWindowClose { attachment } => {
+                anyhow::ensure!(attachment != 0, "missing close attachment")
+            }
             Command::CloseApp { app_id } => anyhow::ensure!(app_id != 0, "APP ID must be nonzero"),
             Command::ReturnLocal { expected_revision } => anyhow::ensure!(
                 expected_revision != 0,
@@ -184,6 +187,7 @@ impl ControlRequest {
             ),
             Command::WindowHitTest {
                 detached_feedback: _,
+                presented_landings: _,
                 layout_generation,
                 attachment,
                 mapping_id,
@@ -565,6 +569,9 @@ impl ServerEvent {
             } => {
                 validate_mapped_window_layout(*generation, *anchor, windows)?;
             }
+            Self::WindowCloseRequested { attachment, .. } => {
+                anyhow::ensure!(*attachment != 0, "missing close attachment")
+            }
             Self::WindowModeResult {
                 attachment,
                 generation,
@@ -581,6 +588,7 @@ impl ServerEvent {
                 supports_root_drag,
                 supports_ordered_release,
                 supports_source_landing,
+                presented_landings,
                 layout_generation,
                 preserves_drag_modifiers,
                 hit,
@@ -598,6 +606,10 @@ impl ServerEvent {
                 anyhow::ensure!(
                     !*supports_source_landing || *supports_ordered_release,
                     "source landing requires ordered release on this press"
+                );
+                anyhow::ensure!(
+                    !*presented_landings || *supports_source_landing,
+                    "presented landing requires a source landing offer"
                 );
                 anyhow::ensure!(
                     layout_generation

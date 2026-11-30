@@ -516,6 +516,7 @@ impl Client {
             0,
             Control::WindowHitTest {
                 detached_feedback: true,
+                presented_landings: true,
                 layout_generation: self.views.layout.confirmed_generation(frame.attachment),
                 attachment: frame.attachment,
                 mapping_id: frame.mapping_id,
@@ -594,6 +595,7 @@ impl Client {
             supports_root_drag: true,
             supports_ordered_release,
             supports_source_landing,
+            presented_landings,
             layout_generation,
             preserves_drag_modifiers,
             hit: anyremote_session::WindowHit::Client,
@@ -605,9 +607,10 @@ impl Client {
                 || (*supports_ordered_release
                     && *supports_source_landing
                     && !test.chord
-                    && layout_generation.is_some_and(|g| {
-                        self.views.layout.confirmed_generation(header.attachment) == Some(g)
-                    })))
+                    && (*presented_landings
+                        || layout_generation.is_some_and(|g| {
+                            self.views.layout.confirmed_generation(header.attachment) == Some(g)
+                        }))))
             && self.input_geometry_ready()
             && let Some(request) = anyremote_session::RequestId::new(test.request)
             && let Some(mut tracking) = source.filter(|drag| drag.epoch == self.core.input.epoch())
@@ -646,11 +649,12 @@ impl Client {
             );
             tracking.supports_ordered_release = *supports_ordered_release;
             if *supports_source_landing {
-                match layout_generation {
+                tracking.presented_landings = *presented_landings;
+                match layout_generation.filter(|_| !*presented_landings) {
                     None => tracking.bind_landing(down, Vec::new()),
                     Some(generation) => {
                         if let Some(members) =
-                            self.views.layout.members(header.attachment, *generation)
+                            self.views.layout.members(header.attachment, generation)
                         {
                             tracking.bind_landing(down, members);
                         }

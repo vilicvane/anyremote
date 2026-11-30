@@ -739,8 +739,14 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
             state.active = Some(Press {
-                layout: layout_generation
-                    .map(|generation| layout_capture::Gesture::new(req.id, generation, workspace)),
+                layout: (layout_generation.is_some() || workspace.is_some()).then(|| {
+                    let generation = if q.presented_landings && workspace.is_some() {
+                        None
+                    } else {
+                        layout_generation
+                    };
+                    layout_capture::Gesture::new(req.id, generation, workspace)
+                }),
                 query: q,
                 original,
                 anchor,

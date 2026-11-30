@@ -22,6 +22,7 @@ pub(super) struct Query {
     pub(super) window: u64,
     pub(super) point: [i32; 2],
     pub(super) layout_generation: Option<u64>,
+    pub(super) presented_landings: bool,
 }
 
 struct Work {
@@ -163,68 +164,69 @@ impl Runtime {
         // The owner, family/occlusion or mapping may have changed while the
         // other GUI thread was answering. Validate the original binding again.
         self.hit_tests.drag.offered = None;
-        let event = match result.and_then(|hit| self.hit_target(query).map(|work| (hit, work))) {
-            Ok((hit, work)) => {
-                if hit.observe_root
-                    && let Ok(before) = work.target.snapshot()
-                {
-                    let layout_generation = query.layout_generation.filter(|&generation| {
-                        self.landing_generation(query.connection, query.attachment)
-                            == Some(generation)
-                    });
-                    let workspace = (layout_generation.is_some()
-                        && self.workspace_drag
-                        && self.desktop_catalog_revision().is_some()
-                        && self.display_fault.is_none())
-                    .then(|| {
-                        anyremote_windows_control::DragWorkspace::new(
-                            &self.tracker,
-                            &self.display_targets,
-                        )
-                        .ok()
-                    })
-                    .flatten();
-                    if before.foreground || workspace.is_some() {
-                        self.hit_tests.drag.offered = Some(Offer {
-                            workspace,
-                            layout_generation,
-                            query,
-                            original: before,
-                            anchor: work.screen,
-                            caption_child: hit.caption_child,
+        let event =
+            match result.and_then(|hit| self.hit_target(query).map(|work| (hit, work))) {
+                Ok((hit, work)) => {
+                    if hit.observe_root
+                        && let Ok(before) = work.target.snapshot()
+                    {
+                        let layout_generation = query.layout_generation.filter(|&generation| {
+                            self.landing_generation(query.connection, query.attachment)
+                                == Some(generation)
                         });
+                        let workspace = ((layout_generation.is_some() || query.presented_landings)
+                            && self.workspace_drag
+                            && self.desktop_catalog_revision().is_some()
+                            && self.display_fault.is_none())
+                        .then(|| {
+                            anyremote_windows_control::DragWorkspace::new(
+                                &self.tracker,
+                                &self.display_targets,
+                            )
+                            .ok()
+                        })
+                        .flatten();
+                        if before.foreground || workspace.is_some() {
+                            self.hit_tests.drag.offered = Some(Offer {
+                                workspace,
+                                layout_generation,
+                                query,
+                                original: before,
+                                anchor: work.screen,
+                                caption_child: hit.caption_child,
+                            });
+                        }
+                    }
+                    ServerEvent::WindowHitTest {
+                        supports_root_drag: self.hit_tests.drag.offered.is_some(),
+                        supports_ordered_release: self.hit_tests.drag.offered.is_some(),
+                        preserves_drag_modifiers: self.hit_tests.drag.offered.is_some(),
+                        presented_landings: self.hit_tests.drag.offered.as_ref().is_some_and(
+                            |offer| query.presented_landings && offer.workspace.is_some(),
+                        ),
+                        layout_generation: self
+                            .hit_tests
+                            .drag
+                            .offered
+                            .as_ref()
+                            .and_then(|offer| offer.layout_generation),
+                        supports_source_landing: self.hit_tests.drag.offered.as_ref().is_some_and(
+                            |offer| offer.layout_generation.is_some() || offer.workspace.is_some(),
+                        ),
+                        request_id: query.request,
+                        attachment: query.attachment,
+                        mapping_id: query.mapping,
+                        window_id: query.window,
+                        point: query.point,
+                        hit: hit.hit,
                     }
                 }
-                ServerEvent::WindowHitTest {
-                    supports_root_drag: self.hit_tests.drag.offered.is_some(),
-                    supports_ordered_release: self.hit_tests.drag.offered.is_some(),
-                    preserves_drag_modifiers: self.hit_tests.drag.offered.is_some(),
-                    layout_generation: self
-                        .hit_tests
-                        .drag
-                        .offered
-                        .as_ref()
-                        .and_then(|offer| offer.layout_generation),
-                    supports_source_landing: self
-                        .hit_tests
-                        .drag
-                        .offered
-                        .as_ref()
-                        .is_some_and(|offer| offer.layout_generation.is_some()),
+                Err(error) => ServerEvent::Error {
                     request_id: query.request,
-                    attachment: query.attachment,
-                    mapping_id: query.mapping,
-                    window_id: query.window,
-                    point: query.point,
-                    hit: hit.hit,
-                }
-            }
-            Err(error) => ServerEvent::Error {
-                request_id: query.request,
-                attachment: Some(query.attachment),
-                error: Self::failure(control_error_code(&error), error),
-            },
-        };
+                    attachment: Some(query.attachment),
+                    error: Self::failure(control_error_code(&error), error),
+                },
+            };
         self.control_event(query.connection, event);
     }
 

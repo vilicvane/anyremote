@@ -751,6 +751,7 @@ impl Runtime {
                             version: anyremote_session::PROTOCOL_VERSION,
                             session_id: self.state.session_id(),
                             connection_id: connection,
+                            window_close: self.authority.allowed(),
                             window_mode_control: self.authority.allowed(),
                             // A managed-run proof binding this Host to an existing
                             // foreground editor is required before advertising this.
@@ -1088,8 +1089,12 @@ impl Runtime {
             } => {
                 self.begin_viewport(connection, request.id, attachment, size, Some(dpi))?;
             }
+            Command::RequestWindowClose { attachment } => {
+                self.close_mapped_root(connection, request.id, attachment)?;
+            }
             Command::WindowHitTest {
                 detached_feedback,
+                presented_landings,
                 layout_generation,
                 attachment,
                 mapping_id,
@@ -1104,6 +1109,7 @@ impl Runtime {
                     window: window_id,
                     point,
                     layout_generation,
+                    presented_landings,
                 })?;
                 self.media_routes.detached_hit =
                     detached_feedback.then_some((connection, attachment, request.id));

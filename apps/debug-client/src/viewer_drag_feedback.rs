@@ -88,6 +88,63 @@ fn cursor(shape: drag_feedback::Cursor, color: &[u8], mask: &[u8]) -> Result<Cur
         Ok(Cursor(HCURSOR(icon.0)))
     }
 }
+/// Only the first nonempty image places the body relative to the local pointer.
+#[derive(Default)]
+struct SpriteAnchor {
+    size: [u32; 2],
+    offset: [i32; 2],
+    samples: Vec<([i32; 2], [u8; 4])>,
+}
+impl SpriteAnchor {
+    fn update(&mut self, size: [u32; 2], pixels: &[u8], initial: [i32; 2]) -> [i32; 2] {
+        if self.size == size {
+            return self.offset;
+        }
+        if self.size == [0, 0] {
+            self.offset = initial;
+        } else {
+            // Effect badges can grow the trimmed bitmap on either edge. Keep
+            // the shared body pixels anchored when the bitmap dimensions change.
+            let [dx, dy] = [0, 1].map(|i| size[i] as i32 - self.size[i] as i32);
+            let mut best = (0, [0, 0]);
+            for y in [0, dy, dy / 2] {
+                for x in [0, dx, dx / 2] {
+                    let score = self
+                        .samples
+                        .iter()
+                        .filter(|(p, c)| {
+                            let (xx, yy) = (p[0] + x, p[1] + y);
+                            if xx < 0 || yy < 0 || xx >= size[0] as i32 || yy >= size[1] as i32 {
+                                return false;
+                            }
+                            let i = (yy as usize * size[0] as usize + xx as usize) * 4;
+                            pixels[i..i + 4] == *c
+                        })
+                        .count();
+                    if score > best.0 {
+                        best = (score, [x, y]);
+                    }
+                }
+            }
+            for (axis, delta) in self.offset.iter_mut().zip(best.1) {
+                *axis = axis.saturating_sub(delta);
+            }
+        }
+        self.size = size;
+        self.samples.clear();
+        for y in (0..size[1]).step_by(size[1].div_ceil(32) as usize) {
+            for x in (0..size[0]).step_by(size[0].div_ceil(48) as usize) {
+                let i = (y as usize * size[0] as usize + x as usize) * 4;
+                if pixels[i + 3] != 0 {
+                    self.samples
+                        .push(([x as i32, y as i32], pixels[i..i + 4].try_into().unwrap()));
+                }
+            }
+        }
+        self.offset
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Feedback {
     bound: Option<(u64, u64, u64)>, // attachment, accepted DOWN, local physical contact
@@ -97,11 +154,13 @@ pub(super) struct Feedback {
     offset: [i32; 2],
     cursor: Option<Cursor>,
     controlling_cursor: bool,
+    anchor: SpriteAnchor,
 }
 impl Feedback {
     pub fn end(&mut self) {
         self.bound = None;
         self.sequence = 0;
+        self.anchor = SpriteAnchor::default();
         // SAFETY: the layer belongs exclusively to this UI thread. It never
         // owns focus or mouse capture; removing it does not disturb either.
         unsafe {
@@ -127,15 +186,19 @@ impl Feedback {
         }
         self.controlling_cursor
     }
-    pub fn move_to(&self, p: [i32; 2]) {
+    pub fn follow_pointer(&self) {
         if !self.window.0.is_null() {
             // SAFETY: only move the input-transparent layer, with no activation.
             unsafe {
+                let mut p = POINT::default();
+                if GetCursorPos(&mut p).is_err() {
+                    return;
+                }
                 let _ = SetWindowPos(
                     self.window,
                     None,
-                    p[0].saturating_add(self.offset[0]),
-                    p[1].saturating_add(self.offset[1]),
+                    p.x.saturating_add(self.offset[0]),
+                    p.y.saturating_add(self.offset[1]),
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -187,10 +250,8 @@ impl Feedback {
                     .collect::<Vec<_>>();
                 &scaled
             };
-            self.offset = [
-                project(head.sprite.offset[0], 0),
-                project(head.sprite.offset[1], 1),
-            ];
+            let offset = self.anchor.update([w, h], &raw[..len], head.sprite.offset);
+            self.offset = [project(offset[0], 0), project(offset[1], 1)];
             self.paint(size, pixels)?;
         }
         let next = head
@@ -319,5 +380,21 @@ impl Viewer {
             feedback.sequence = p.header.sequence;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sprite_tests {
+    use super::SpriteAnchor;
+
+    #[test]
+    fn a_delayed_remote_cursor_cannot_move_the_body_or_its_effect_badge() {
+        let body = [8, 17, 28, 216, 33, 54, 72, 255];
+        let expanded = [101, 88, 44, 237, 8, 17, 28, 216, 33, 54, 72, 255];
+        let mut anchor = SpriteAnchor::default();
+        assert_eq!(anchor.update([2, 1], &body, [-8, 12]), [-8, 12]);
+        assert_eq!(anchor.update([2, 1], &body, [-80, 2]), [-8, 12]);
+        assert_eq!(anchor.update([3, 1], &expanded, [20, 2]), [-9, 12]);
+        assert_eq!(anchor.update([2, 1], &body, [500, -120]), [-8, 12]);
     }
 }

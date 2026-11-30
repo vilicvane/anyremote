@@ -5,7 +5,7 @@ use anyremote_windows_control::{DragWorkspace, ScreenPoint};
 /// at most one successful external MOVE. A withheld MOVE spends its receipt.
 pub(super) struct Gesture {
     down: RequestId,
-    generation: u64,
+    generation: Option<u64>,
     last: Option<Landing>,
     outside: bool,
     workspace: Option<DragWorkspace>,
@@ -25,7 +25,11 @@ struct Landing {
 }
 
 impl Gesture {
-    pub(super) fn new(down: RequestId, generation: u64, workspace: Option<DragWorkspace>) -> Self {
+    pub(super) fn new(
+        down: RequestId,
+        generation: Option<u64>,
+        workspace: Option<DragWorkspace>,
+    ) -> Self {
         Self {
             down,
             generation,
@@ -336,12 +340,10 @@ impl Runtime {
                     .view
                     .window_mut()?
                     .drag_visual_press = None;
-                if destination.is_none() {
-                    crate::diagnostic!(
-                        "{}",
-                        serde_json::json!({"event":"workspace_release","request_id":req.id,"requested":[requested.x,requested.y],"landed":[point.x,point.y]})
-                    );
-                }
+                crate::diagnostic!(
+                    "{}",
+                    serde_json::json!({"event":"workspace_release","request_id":req.id,"source":req.attachment,"target":destination,"target_mapping":sample.over.map(|p| p.mapping_id),"relative_endpoint":[requested.x,requested.y],"requested":target.as_ref().map_or([requested.x,requested.y], |(_, p)| [p.x,p.y]),"landed":[point.x,point.y]})
+                );
                 return Ok(true);
             }
         }
@@ -370,9 +372,10 @@ mod tests {
             window: 9,
             point: [7, 8],
             request: id(30),
+            presented_landings: false,
             layout_generation: Some(8),
         };
-        let layout = Gesture::new(id(33), 8, None);
+        let layout = Gesture::new(id(33), Some(8), None);
         let command = InputCommand::PointerMove {
             epoch: 4,
             mapping_id: 22,

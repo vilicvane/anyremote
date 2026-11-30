@@ -337,6 +337,10 @@ pub enum Command {
         launcher_id: String,
     },
     /// Requests normal application close. It never authorizes process termination.
+    /// Ask only the independent root of this retained attachment to close normally.
+    RequestWindowClose {
+        attachment: u64,
+    },
     CloseApp {
         app_id: u64,
     },
@@ -421,6 +425,9 @@ pub enum Command {
         /// acknowledged layout if the Host echoes it for the source press.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout_generation: Option<u64>,
+        /// Route a named destination through its own live attachment and presented frame.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        presented_landings: bool,
         attachment: u64,
         mapping_id: u64,
         window_id: u64,
@@ -815,6 +822,10 @@ pub enum ServerEvent {
         request_id: RequestId,
         app: AppInfo,
     },
+    WindowCloseRequested {
+        request_id: RequestId,
+        attachment: u64,
+    },
     AppChanged {
         app: AppInfo,
     },
@@ -883,6 +894,8 @@ pub enum ServerEvent {
         /// Older v4 hosts omit this capability and must not receive the command.
         #[serde(default, skip_serializing_if = "is_false")]
         window_mode_control: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        window_close: bool,
         /// Supports OpenDesktop for a previously authorized ordinary APP.
         #[serde(default, skip_serializing_if = "is_false")]
         desktop_text: bool,
@@ -1026,6 +1039,9 @@ pub enum ServerEvent {
         /// source. Omission limits source-landing samples to the source or gap.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout_generation: Option<u64>,
+        /// Route a named destination through its own live attachment and presented frame.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        presented_landings: bool,
         /// Accepted Ctrl/Shift transitions retain this press and its ordered
         /// pointer route. Older Hosts end their observation on any key input.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1126,6 +1142,7 @@ impl ServerEvent {
             | Self::LauncherIcon { request_id, .. }
             | Self::Apps { request_id, .. }
             | Self::AppLaunched { request_id, .. }
+            | Self::WindowCloseRequested { request_id, .. }
             | Self::AppCloseRequested { request_id, .. }
             | Self::WindowsSessionStatus { request_id, .. }
             | Self::LocalReturnRequested { request_id, .. }

@@ -111,6 +111,7 @@ fn resized(original: &WindowSnapshot, delta: [i32; 4], generation: u64) -> Windo
 fn release(measured: WindowSnapshot, at: Instant) -> Released {
     Released {
         query: Query {
+            presented_landings: false,
             layout_generation: None,
             connection: 7,
             request: RequestId::new(9).unwrap(),
