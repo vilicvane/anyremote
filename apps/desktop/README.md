@@ -4,6 +4,8 @@
 
 Windows 客户端以 Carbon 风格的搜索弹层列出各远端的授权窗口。入口使用 Tauri 2、React 和 TypeScript，映射窗口由 Rust 原生线程接收 Windows Host 的 QUIC 会话、解码 H.264 并呈现。浏览器预览使用示例目录。
 
+连接支持窗口关闭的 Windows Host 时，映射窗口的关闭按钮会请求关闭对应的远端窗口。应用可以询问是否保存或取消关闭。要让窗口继续在远端运行，可在窗口系统菜单中选择“取消映射”，或在启动器选中该窗口后按 Ctrl+K 选择同一操作。
+
 ## 运行
 
 需要 Node.js 22.12+、pnpm 10.29.3、Rust 1.90+、Windows MSVC C++ Build Tools、CMake 和 WebView2 Runtime。构建会从锁定的源码静态编译 libopus。请将 CMake 加入 PATH，或用环境变量 `CMAKE` 指向 `cmake.exe`。在 `apps/desktop` 执行：
