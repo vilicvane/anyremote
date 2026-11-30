@@ -485,3 +485,15 @@ Windows Host 从当前按下所绑定的系统拖影窗口取得预乘 BGRA 像�
 整区授权下，客户端逐次命中本地指针下已呈现的窗口，发送该窗口的 attachment、画面编号和画面内坐标。即使目标没有列入按下时的布局，Host 也能由该连接当前的目标映射还原它的实际像素。最终释放用该目标和已经实际投递的移动做核对。没有命中映射画面时，使用从原按下点算出的有符号位移和可达的工作区像素。该像素的实际接收方由 Windows 决定。
 
 在 UI2 将拆出的 B 页拖过空隙并在 A 页标签栏快速松手时，由源点外推会得到远端 (2590,417)。正式包实际向 A 的画面落点 (984,417) 松手，ID4 上原来的窗口保有两页，随后数字 6 只进入 B 页。WinRT 测试程序向另一进程连续执行投放、取消和再次投放，源应用的结果依次为 Copy、None、Copy。客户端用本地鼠标放置透明层，每次拖动固定正文热点，远端继续提供图像和效果标记。[双机读回](../artifacts/detached-feedback-20261130/semantic-f2be3e2/verified.json)
+
+### 跨过空白后立即松手
+
+在 UI2 的两扇独立映射窗口之间拖动，4K、200% 缩放时，指针从空白直接进入目标标签并立即松手，旧 Host 已经把光标送到正确像素，Terminal 却又创建了一扇窗口。同一条路径在目标上停留 80 毫秒后，Terminal 合并了标签。Windows 接受鼠标移动和目标应用处理悬停是两个不同的时点。[立即松手](../artifacts/detached-feedback-20261130/paired-dispatch16/read-managed-late15.jsonl) · [同一落点稍作停留](../artifacts/detached-feedback-20261130/paired-dispatch16/read-managed-hold8015.jsonl)
+
+系统接管拖放后，Host 在另一扇已映射窗口最后一次实际移动处，给目标处理悬停留出最多 100 毫秒。若真实松手先到，Host 保留这次按下对应的松手请求，到期重新核对接收窗口、捕获和落点，再投递一次。用户可立即放开，本地拖影随物理松手撤销。以两扇原版 Terminal 重放相同轨迹后，B 合并进 A，紧接着输入的数字只到 B。两窗重叠时反向拖动同样合并；把 B 拖到已有 A、C 的窗口中间后，远端读回同一窗内的顺序为 A、B、C，左键和捕获均已释放。[合并及后续输入](../artifacts/detached-feedback-20261130/paired-dispatch16/read-dispatch-keyone16.jsonl) · [重叠窗口](../artifacts/detached-feedback-20261130/paired-dispatch16/read-dispatch-overlap416.jsonl) · [插入两页之间](../artifacts/detached-feedback-20261130/paired-dispatch16/read-dispatch-joined316.jsonl)
+
+同机原生对照中，已有标签的中央和右缘可以合并；松在加号或其右侧的空标题栏，Terminal 会拆出新窗。远端应用决定这些位置的投放行为。[原生标签右缘](../artifacts/detached-feedback-20261130/paired-dispatch16/old-native-physright.log) · [加号](../artifacts/detached-feedback-20261130/paired-dispatch16/old-native-physplus.log) · [空标题栏](../artifacts/detached-feedback-20261130/paired-dispatch16/old-native-physblank.log)
+
+### 截图快捷键接管鼠标
+
+测试机上注册了一个全局快捷键，分别模拟只复制画面，以及弹出选区窗口并接管捕获。第一种情况下，客户端忽略只在本地处理的按键，原拖动仍能完成跨窗投放。第二种情况下，客户端撤销拖影，Host 在独占工作区内核对原按下和系统拖放捕获，发起取消并释放按键。WinRT 源程序连续三次读回 Copy、None、Copy，接收窗只收到了两次数据，最后一次在原映射上完成。具体截图软件可通过不同方式处理全局热键，此处验证了上述两种行为。[源应用回调](../artifacts/detached-feedback-20261130/paired-dispatch16/release-xaml.log) · [接收窗投放记录](../artifacts/detached-feedback-20261130/paired-dispatch16/receiver.jsonl)
