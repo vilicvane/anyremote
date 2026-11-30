@@ -35,6 +35,7 @@ pub(super) struct Views {
     focus_request: Option<u64>,
     native_selection: Option<u64>,
     follow: ForegroundFollow,
+    drop_focus: Option<DropFocus>,
     pub(super) related: crate::related_windows::RelatedWindows,
     pub routes: FrameRoutes,
     pub resume: crate::desktop_resume::DesktopResume,
@@ -57,6 +58,7 @@ impl Views {
             focus_request: None,
             native_selection: None,
             follow: ForegroundFollow::default(),
+            drop_focus: None,
             related: Default::default(),
             resume: Default::default(),
             routes: FrameRoutes::default(),
@@ -123,6 +125,19 @@ impl Views {
             modes: Default::default(),
         })
     }
+}
+
+struct DropFocus {
+    source: u64,
+    target: u64,
+    up: anyremote_session::RequestId,
+    accepted: bool,
+    chosen: bool,
+    target_input: bool,
+    catalog: Option<u64>,
+    confirmed_source: bool,
+    expires: Instant,
+    first_keys: Option<viewer::SelectionPress>,
 }
 
 #[derive(Default)]
@@ -217,10 +232,240 @@ impl Client {
         })
     }
 
+    /// Remember the user's mapped landing without disturbing the source's
+    /// capture or selecting a receiver while Windows is still processing UP.
+    pub(super) fn remember_drop_target(
+        &mut self,
+        up: anyremote_session::RequestId,
+        source: u64,
+        landing: Option<anyremote_session::PointerGestureSample>,
+    ) {
+        self.views.drop_focus = None;
+        let Some(sample) = landing else { return };
+        let Some(over) = sample.over else { return };
+        if over.attachment != source
+            && self.view.attachment == Some(source)
+            && (self.view.viewer.is_foreground()
+                || self
+                    .views
+                    .parked
+                    .get(&over.attachment)
+                    .is_some_and(|v| v.viewer.is_foreground()))
+            && self.view.viewer.presented_drag(source, sample.press.get())
+            && self
+                .views
+                .landing_view(&self.view, over.attachment)
+                .is_some_and(|v| {
+                    v.video.header().is_some_and(|f| {
+                        f.mapping_id >= over.mapping_id && self.core.accepts_view_frame(f)
+                    })
+                })
+        {
+            self.views.drop_focus = Some(DropFocus {
+                source,
+                target: over.attachment,
+                up,
+                accepted: false,
+                chosen: false,
+                target_input: false,
+                catalog: None,
+                confirmed_source: false,
+                expires: Instant::now() + std::time::Duration::from_secs(2),
+                first_keys: None,
+            });
+        }
+    }
+
+    pub(super) fn observe_drop_release(&mut self, event: &ServerEvent) -> Result<()> {
+        if let ServerEvent::Windows {
+            request_id,
+            windows,
+        } = event
+            && let Some(d) = &mut self.views.drop_focus
+            && d.catalog == Some(request_id.get())
+        {
+            let source = self
+                .core
+                .retained
+                .get(&d.source)
+                .and_then(|a| a.target.window_id());
+            d.confirmed_source =
+                source.is_some() && crate::window_catalog::foreground_root(windows) == source;
+        }
+        if let ServerEvent::InputResult {
+            request_id,
+            attachment,
+            outcome,
+            cleanup,
+            state,
+            ..
+        } = event
+            && let Some(d) = &mut self.views.drop_focus
+            && (d.up, d.source) == (*request_id, *attachment)
+        {
+            if matches!(outcome, anyremote_session::InputOutcome::Accepted)
+                && cleanup.is_none()
+                && state
+                    .as_ref()
+                    .is_some_and(|s| !s.buttons.contains(&anyremote_session::Button::Left))
+            {
+                d.accepted = true;
+                // WindowChanged is edge-triggered. The first post-UP catalog
+                // can already contain the receiver before local capture ends.
+                self.core.control(0, Control::ListWindows, Instant::now())?;
+            } else {
+                self.views.drop_focus = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_drop_focus(&mut self) -> Result<()> {
+        let Some(d) = &mut self.views.drop_focus else {
+            return Ok(());
+        };
+        if !self.core.remote_allowed()
+            || Instant::now() >= d.expires
+            || !self.core.retained.contains_key(&d.target)
+        {
+            self.views.drop_focus = None;
+            return Ok(());
+        }
+        if !d.accepted || self.core.view_transition() || self.core.switching.busy() {
+            return Ok(());
+        }
+        let target_window = self
+            .core
+            .retained
+            .get(&d.target)
+            .and_then(|a| a.target.window_id());
+        if target_window.is_some()
+            && crate::window_catalog::foreground_root(&self.core.windows) == target_window
+        {
+            d.chosen = true;
+        }
+        if !d.chosen {
+            // For a passive drop, typing still belongs to the source. Require
+            // a catalog sampled after UP and after that key, not the old
+            // foreground bit cached when the source held mouse capture.
+            if d.first_keys.is_some() && d.catalog.is_none() {
+                d.catalog = Some(self.core.control(0, Control::ListWindows, Instant::now())?);
+            } else if d.confirmed_source
+                && self.view.attachment == Some(d.source)
+                && self.view.viewer.has_input_focus()
+                && self.core.foreground()
+                && let Some(frame) = self.view.video.header()
+                && let Some(early) = d.first_keys.take()
+            {
+                self.view.selection_press = early.on_original_source(frame, Instant::now());
+                self.views.drop_focus = None;
+            }
+            return Ok(());
+        }
+        // A native app can briefly restore its old foreground while moving
+        // the tab. Complete this selection before following another edge.
+        if self.view.attachment == Some(d.target) && self.view.viewer.has_input_focus() {
+            if self.view.selection_press.is_none() {
+                self.view.selection_press = d.first_keys.take();
+            }
+            if d.target_input
+                && self.core.input.synchronized()
+                && !self.core.input.arming()
+                && self.core.foreground()
+            {
+                self.views.drop_focus = None;
+            }
+        } else if self.view.attachment == Some(d.source)
+            && let Some(slot) = self.views.parked.get_mut(&d.target)
+        {
+            if self.view.viewer.has_input_focus() && !slot.viewer.has_input_focus() {
+                slot.viewer.show_mapping();
+            }
+            if slot.viewer.has_input_focus() {
+                self.views.focus_request = Some(d.target);
+                if slot.selection_press.is_none() {
+                    slot.selection_press = d.first_keys.take();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Keys can arrive on the old capture HWND before the remote foreground
+    // notification. Only the confirmed mapped landing can consume them.
+    fn capture_drop_key(&mut self, owner: u64, event: &viewer::Event) -> bool {
+        let Some(d) = &mut self.views.drop_focus else {
+            return false;
+        };
+        let now = Instant::now();
+        let target = if self.view.attachment == Some(d.target) {
+            Some(self.view.viewer.id())
+        } else {
+            self.views.parked.get(&d.target).map(|v| v.viewer.id())
+        };
+        if now >= d.expires
+            || !self.core.remote_allowed()
+            || matches!(event, viewer::Event::Button(_, _, true)) && target != Some(owner)
+            || matches!(event, viewer::Event::Focus(false))
+                && !self.view.viewer.is_foreground()
+                && !self
+                    .views
+                    .parked
+                    .get(&d.target)
+                    .is_some_and(|v| v.viewer.is_foreground())
+        {
+            self.views.drop_focus = None;
+            return false;
+        }
+        if d.chosen
+            && target == Some(owner)
+            && matches!(
+                event,
+                viewer::Event::Key(_) | viewer::Event::Button(_, _, true)
+            )
+        {
+            d.target_input = true;
+        }
+        let viewer::Event::Key(key) = event else {
+            return false;
+        };
+        if owner != self.view.viewer.id()
+            || self.view.attachment != Some(d.source)
+            || !self.view.viewer.has_input_focus()
+        {
+            return false;
+        }
+        let Some(frame) = self
+            .views
+            .parked
+            .get(&d.target)
+            .and_then(|s| s.video.header())
+        else {
+            return false;
+        };
+        if let Some(press) = &mut d.first_keys {
+            if !press.observe(event, frame, now) {
+                self.views.drop_focus = None;
+            }
+            return true;
+        }
+        if key.down && !key.repeat {
+            d.first_keys = viewer::SelectionPress::from_key(
+                *key,
+                self.core.mapped_pointer_gestures,
+                frame,
+                now,
+            );
+            return d.first_keys.is_some();
+        }
+        false
+    }
+
     fn follow_foreground(&mut self) {
         // A target may take foreground while handling a native drag. Local
         // focus must remain with the capture owner until its physical UP.
-        if !matches!(self.pointer_route, PointerRoute::Direct)
+        if self.views.drop_focus.is_some()
+            || self.pointer_route.holds_pointer_focus()
             || self.released_input.is_some()
             || self.core.input.has_pressed_buttons()
             || self.core.view_transition()
@@ -448,6 +693,15 @@ impl Client {
     }
 
     pub(super) fn native_for_view(&mut self, owner: u64, event: viewer::Event) -> Result<()> {
+        if matches!(
+            event,
+            viewer::Event::Focus(_) | viewer::Event::Button(_, _, true)
+        ) {
+            self.finish_drop_focus()?;
+        }
+        if self.capture_drop_key(owner, &event) {
+            return Ok(());
+        }
         if self.observer.is_some() && matches!(event, viewer::Event::Close) {
             let slot = std::iter::once(&self.view)
                 .chain(self.views.parked.values())
@@ -480,9 +734,15 @@ impl Client {
                 self.view.modes.lost_focus();
             }
             let arranging = self.views.layout.pending() && self.core.remote_allowed();
+            let awaiting_input = self.core.input.focused()
+                && (!self.core.input.synchronized() || self.core.input.arming())
+                && !self.core.is_desktop()
+                && !self.core.input.click_in_progress()
+                && self.core.remote_allowed()
+                && !self.pointer_route.holds_pointer_focus();
             if self.view.capture_selection_press(
                 &event,
-                arranging,
+                arranging || awaiting_input,
                 self.core.mapped_pointer_gestures,
             ) {
                 if arranging && let Some(press) = &mut self.view.selection_press {
@@ -507,6 +767,16 @@ impl Client {
         else {
             return Ok(());
         };
+        // Windows may already have focused this parked HWND while a prior
+        // selection was busy. A new physical press needs no second focus edge.
+        if self.core.remote_allowed()
+            && view.viewer.has_input_focus()
+            && (matches!(event, viewer::Event::Button(_, _, true))
+                || matches!(event, viewer::Event::Key(key) if key.down && !key.repeat))
+            && self.views.native_selection != Some(id)
+        {
+            self.views.focus_request = Some(id);
+        }
         let selecting =
             self.views.focus_request == Some(id) || self.views.native_selection == Some(id);
         if view.capture_selection_press(
@@ -552,7 +822,7 @@ impl Client {
         if self.views.layout.pending() || !self.input_geometry_ready() {
             return Ok(());
         }
-        let Some(press) = self.view.selection_press.as_ref() else {
+        let Some(press) = self.view.selection_press.as_mut() else {
             return Ok(());
         };
         let now = Instant::now();
@@ -565,6 +835,30 @@ impl Client {
             self.view.selection_press = None;
             return Ok(());
         };
+        if !self.core.input.synchronized() && !self.core.input.arming() && !press.requested_focus {
+            // Selection can finish without another WM_SETFOCUS or viewport
+            // change. Arm once for the user's pending input on this HWND.
+            press.requested_focus = true;
+            return self.activate(0);
+        }
+        if press.starts_with_key() && self.core.input.arming() {
+            if !self.core.input.needs_activation_click() {
+                return Ok(());
+            }
+            // A denied activation describes an earlier sample. During a
+            // drop the application can acquire foreground just after it.
+            // Ask the Host once to verify the now-foreground window and
+            // establish a fresh keyboard epoch before consuming these keys.
+            if self.core.foreground() && !press.rechecked_foreground {
+                press.rechecked_foreground = true;
+                return self.activate(0);
+            }
+            // While the OS has not granted input, keep waiting for the
+            // foreground event or a real activation click until expiry.
+            if !press.discard_before_click() {
+                return Ok(());
+            }
+        }
         if !self
             .core
             .input
@@ -593,6 +887,7 @@ impl Client {
     }
 
     pub(super) fn flush_view_requests(&mut self) -> Result<()> {
+        self.finish_drop_focus()?;
         self.follow_foreground();
         if !self.core.remote_allowed() {
             self.forget_selection_presses();
@@ -700,11 +995,18 @@ impl ViewSlot {
             self.selection_press = None;
         } else if selecting
             && self.viewer.has_input_focus()
-            && let viewer::Event::Button(point, button, true) = event
             && let Some(frame) = self.video.header()
         {
-            self.selection_press =
-                viewer::SelectionPress::start(*point, *button, mapped, frame, Instant::now());
+            let now = Instant::now();
+            self.selection_press = match *event {
+                viewer::Event::Button(point, button, true) => {
+                    viewer::SelectionPress::start(point, button, mapped, frame, now)
+                }
+                viewer::Event::Key(key) if key.down && !key.repeat => {
+                    viewer::SelectionPress::from_key(key, mapped, frame, now)
+                }
+                _ => None,
+            };
             return self.selection_press.is_some();
         }
         false

@@ -334,7 +334,9 @@ unsafe extern "system" fn surface_proc(
         }
         WM_MOUSEMOVE => {
             let sample = SurfacePoint::capture(hwnd, point(lparam), wparam, false);
-            current().feedback.borrow().follow_pointer();
+            if let Ok(mut feedback) = current().feedback.try_borrow_mut() {
+                feedback.follow_pointer();
+            }
             enqueue(Event::Move(sample));
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
@@ -1308,6 +1310,12 @@ impl Viewer {
 
     pub fn surface_hwnd(&self) -> HWND {
         self.surface
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        // SAFETY: compare the current foreground handle without dereferencing it.
+        // Focus can be temporarily unset during the transfer between our surfaces.
+        unsafe { GetForegroundWindow() == self.hwnd }
     }
 
     pub fn has_input_focus(&self) -> bool {

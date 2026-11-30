@@ -1,7 +1,10 @@
 //! The bitmap is visual-only. The original viewer keeps native mouse capture
 //! and resolves the actual window under each point, including through the layer.
 use super::*;
+#[path = "viewer_effect_plate.rs"]
+mod effect_plate;
 use anyremote_session::drag_feedback::{self, Packet};
+use effect_plate::{EffectPlate, PlateScene};
 use windows::Win32::Foundation::SIZE;
 
 struct Bitmap(HBITMAP);
@@ -149,18 +152,23 @@ impl SpriteAnchor {
 pub(super) struct Feedback {
     bound: Option<(u64, u64, u64)>, // attachment, accepted DOWN, local physical contact
     sequence: u64,
+    presented_press: Option<(u64, u64)>,
     scale: Option<crate::drag::PressOrigin>,
     window: HWND,
     offset: [i32; 2],
     cursor: Option<Cursor>,
     controlling_cursor: bool,
     anchor: SpriteAnchor,
+    plate_scene: Option<PlateScene>,
+    plate_monitor: HMONITOR,
 }
 impl Feedback {
     pub fn end(&mut self) {
         self.bound = None;
         self.sequence = 0;
         self.anchor = SpriteAnchor::default();
+        self.plate_scene = None;
+        self.plate_monitor = HMONITOR::default();
         // SAFETY: the layer belongs exclusively to this UI thread. It never
         // owns focus or mouse capture; removing it does not disturb either.
         unsafe {
@@ -186,13 +194,40 @@ impl Feedback {
         }
         self.controlling_cursor
     }
-    pub fn follow_pointer(&self) {
+    fn paint_plate(&mut self, monitor: HMONITOR) -> Result<()> {
+        let mut dpi = 96;
+        let mut vertical = 96;
+        // SAFETY: the handle comes from MonitorFromPoint on the physical-pixel UI thread.
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical) }?;
+        let scene = self
+            .plate_scene
+            .take()
+            .expect("an effect plate was captured");
+        let rendered = scene.render(dpi);
+        let (picture, offset) = rendered
+            .as_ref()
+            .map_or((scene.original(), scene.origin), |(img, p)| (img, *p));
+        self.offset = offset;
+        let result = self.paint([picture.width(), picture.height()], picture.as_raw());
+        self.plate_scene = Some(scene);
+        if result.is_ok() {
+            self.plate_monitor = monitor;
+        }
+        result
+    }
+    pub fn follow_pointer(&mut self) {
         if !self.window.0.is_null() {
             // SAFETY: only move the input-transparent layer, with no activation.
             unsafe {
                 let mut p = POINT::default();
                 if GetCursorPos(&mut p).is_err() {
                     return;
+                }
+                if self.plate_scene.is_some() {
+                    let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+                    if monitor != self.plate_monitor && self.paint_plate(monitor).is_ok() {
+                        return;
+                    }
                 }
                 let _ = SetWindowPos(
                     self.window,
@@ -215,6 +250,7 @@ impl Feedback {
                 as i32
         };
         let [w, h] = head.sprite.size;
+        self.plate_scene = None;
         if w == 0 {
             if !self.window.0.is_null() {
                 // SAFETY: an empty preview can still have a visible system cursor.
@@ -251,8 +287,23 @@ impl Feedback {
                 &scaled
             };
             let offset = self.anchor.update([w, h], &raw[..len], head.sprite.offset);
-            self.offset = [project(offset[0], 0), project(offset[1], 1)];
-            self.paint(size, pixels)?;
+            let origin = [project(offset[0], 0), project(offset[1], 1)];
+            self.offset = origin;
+            if let Some(plate) = EffectPlate::read([w, h], &raw[..len]) {
+                self.plate_scene = PlateScene::new(size, pixels, self.offset, [w, h], plate);
+            }
+            let mut p = POINT::default();
+            // SAFETY: the local physical pointer determines the display on which the tooltip appears.
+            let presented = self.plate_scene.is_some()
+                && unsafe { GetCursorPos(&mut p) }.is_ok()
+                && self
+                    .paint_plate(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) })
+                    .is_ok();
+            if !presented {
+                self.offset = origin;
+                self.plate_monitor = HMONITOR::default();
+                self.paint(size, pixels)?;
+            }
         }
         let next = head
             .cursor
@@ -341,6 +392,7 @@ impl Viewer {
     ) {
         let mut feedback = self.state.feedback.borrow_mut();
         feedback.end();
+        feedback.presented_press = None;
         if self
             .state
             .left_press
@@ -351,6 +403,9 @@ impl Viewer {
             feedback.bound = Some((attachment, down, contact));
             feedback.scale = Some(origin);
         }
+    }
+    pub fn presented_drag(&self, attachment: u64, press: u64) -> bool {
+        self.state.feedback.borrow().presented_press == Some((attachment, press))
     }
     pub fn end_feedback(&self) {
         self.state.feedback.borrow_mut().end();
@@ -378,6 +433,7 @@ impl Viewer {
             let raw = p.unpack()?;
             feedback.present(p, &raw)?;
             feedback.sequence = p.header.sequence;
+            feedback.presented_press = Some((p.header.attachment, p.header.press));
         }
         Ok(())
     }

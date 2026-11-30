@@ -412,7 +412,7 @@ impl Client {
             .input
             .pointer(active.source.mapping_id, pointer)
             .context("source no longer owns pointer button")?;
-        self.core.continue_pointer(
+        let request = self.core.continue_pointer(
             command,
             PointerGestureSample {
                 press: active.id,
@@ -426,6 +426,13 @@ impl Client {
                 active.origin_released = true;
                 return Ok(());
             }
+            let drop_target = (
+                active.source.attachment,
+                PointerGestureSample {
+                    press: active.id,
+                    over,
+                },
+            );
             self.pointer_route = if let Some(mut press) = active.projection.take()
                 && press.release(sample.press, Instant::now())
             {
@@ -437,6 +444,7 @@ impl Client {
                 PointerRoute::Direct
             };
             self.follow_source_drag();
+            self.remember_drop_target(request, drop_target.0, Some(drop_target.1));
         }
         Ok(())
     }

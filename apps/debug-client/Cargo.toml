@@ -15,6 +15,7 @@ anyremote-session = { path = "../../crates/anyremote-session" }
 anyremote-text = { path = "../../crates/anyremote-text" }
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false }
 anyremote-windows-control = { path = "../../crates/anyremote-windows-control" }
 anyremote-windows-exchange = { path = "../windows-exchange" }
 anyremote-windows-passkey = { path = "../windows-passkey" }

@@ -64,6 +64,7 @@ dependencies = [
  "anyremote-windows-passkey",
  "anyremote-windows-video",
  "anyremote-windows-webauthn",
+ "image",
  "serde",
  "serde_json",
  "tokio",

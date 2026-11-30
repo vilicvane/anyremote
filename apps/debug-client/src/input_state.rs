@@ -205,6 +205,9 @@ impl InputState {
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
+    pub fn needs_activation_click(&self) -> bool {
+        matches!(self.phase, Handshake::ClickMapping(_))
+    }
     pub fn focused(&self) -> bool {
         self.focused
     }

@@ -5,7 +5,10 @@
 param(
     [Parameter(Mandatory)][string]$Before,
     [Parameter(Mandatory)][string]$ViewerGesture,
-    [Parameter(Mandatory)][string]$AfterRelease,
+    [Parameter(ParameterSetName='Merge',Mandatory)]
+    [Parameter(ParameterSetName='Adjacent',Mandatory)][string]$AfterRelease,
+    [Parameter(ParameterSetName='Immediate',Mandatory)][switch]$ImmediateInput,
+    [Parameter(ParameterSetName='Immediate')][switch]$BeforeClick,
     [Parameter(Mandatory)][string]$AfterTyping,
     [Parameter(Mandatory)][string]$TabPrefix,
     [ValidateSet('AB','BA')][string]$ExpectedOrder = 'AB',
@@ -51,6 +54,58 @@ function Read-Source([string]$Path) {
 $beforeDrag = Read-Source $Before
 $a = "${TabPrefix}A"
 $b = "${TabPrefix}B"
+if ($ImmediateInput) {
+    # The first 6 is typed after physical UP, before the driver clicks the
+    # destination body. The second is typed immediately after that click.
+    $samples = @(Read-Records $ViewerGesture)
+    $expectedSamples = if ($BeforeClick) { 'gap,target,up,key' } else { 'gap,target,up,key,body' }
+    $expectedKeys = if ($BeforeClick) { '6' } else { '66' }
+    if (($samples.label -join ',') -cne $expectedSamples -or
+        !$samples[0].left -or !$samples[0].visible -or
+        !$samples[1].left -or !$samples[1].visible -or $samples[1].hit -cne 'AnyRemoteDebugViewer') {
+        throw 'Expected a held drag across the gap and onto the other mapped window.'
+    }
+    for ($i = 2; $i -lt $samples.Count; $i++) {
+        if ($samples[$i].left -or $samples[$i].visible -or
+            [datetimeoffset]$samples[$i].utc -le [datetimeoffset]$samples[$i-1].utc) {
+            throw 'Unexpected capture, overlay or event order after release.'
+        }
+    }
+    $typed = Read-Source $AfterTyping
+    $targetTitle = $samples[1].title
+    $dest = @($beforeDrag.Windows | Where-Object { $targetTitle -cin $_.tabs.name })
+    $src = @($beforeDrag.Windows | Where-Object { $b -cin $_.tabs.name })
+    if ($src.Count -ne 1 -or $dest.Count -ne 1 -or $src[0].hwnd -eq $dest[0].hwnd -or
+        $dest[0].hwnd -ne $typed.Desktop.foreground -or $typed.Time -le $beforeDrag.Time) {
+        throw 'Expected the original receiving window in the foreground after the merge.'
+    }
+    $expectedRoots = 0
+    foreach ($old in $beforeDrag.Windows) {
+        $peers = @($old.tabs.name | Where-Object { $_ -cne $b })
+        $received = $old.hwnd -eq $dest[0].hwnd
+        if (!$peers.Count -and !$received) { continue }
+        $expectedRoots++
+        $root = @($typed.Windows | Where-Object hwnd -EQ $old.hwnd)
+        if ($root.Count -ne 1 -or $root[0].pid -ne $old.pid -or $root[0].birth -cne $old.birth) {
+            throw 'An original Terminal root was unexpectedly lost or replaced.'
+        }
+        $tabs = @($root[0].tabs.name)
+        $rest = @($tabs | Where-Object { $_ -cne $b })
+        if (($rest -join '|') -cne ($peers -join '|') -or
+            @($tabs | Where-Object { $_ -ceq $b }).Count -ne [int]$received) {
+            throw 'Unexpected native tab membership or order.'
+        }
+    }
+    if ($typed.Windows.Count -ne $expectedRoots -or
+        $typed.Keys.B -cne ($beforeDrag.Keys.B + $expectedKeys)) {
+        throw 'Expected the merged tab to receive each physical key exactly once.'
+    }
+    foreach ($key in $beforeDrag.Keys.PSObject.Properties.Name | Where-Object { $_ -cne 'B' }) {
+        if ($typed.Keys.$key -cne $beforeDrag.Keys.$key) { throw "Unexpected input to tab $key." }
+    }
+    [pscustomobject]@{ OriginalTarget = $dest[0].hwnd; ReceivedBy = $b; ReceivedKeys = $expectedKeys.Length }
+    return
+}
 $destination = @($beforeDrag.Windows | Where-Object { $_.tabs.Count -eq 1 -and $_.tabs[0].name -ceq $a })
 $source = @($beforeDrag.Windows | Where-Object { $_.tabs.Count -eq 1 -and $_.tabs[0].name -ceq $b })
 if ($beforeDrag.Windows.Count -ne 2 -or $destination.Count -ne 1 -or $source.Count -ne 1 -or

@@ -2250,6 +2250,16 @@ impl ViewerPump {
         let parked_ready = client.tick_parked()?;
         client.flush_selection_press()?;
         client.flush_pointer()?;
+        // Poll may have armed keyboard input on a static frame. Deliver keys
+        // waiting on that transition even when no more native events arrive.
+        if client
+            .view
+            .selection_press
+            .as_ref()
+            .is_some_and(viewer::SelectionPress::starts_with_key)
+        {
+            client.flush_selection_press()?;
+        }
         client.sync_mapped_layout()?;
         client.sync_ime()?;
         client.refresh_status();

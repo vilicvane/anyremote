@@ -27,6 +27,16 @@ pub(super) enum PointerRoute {
     },
 }
 impl PointerRoute {
+    /// Geometry may still follow the source for two seconds after physical UP.
+    /// That observation no longer owns the keyboard or the local foreground.
+    pub(super) fn holds_pointer_focus(&self) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Source { press, .. } => press.release_deadline().is_none(),
+            _ => true,
+        }
+    }
+
     /// A pending hit can change focus. Once Windows takes the press for a
     /// system move/size, defer editor discovery until UP, across all frames.
     pub(super) fn allows_text_input(&self) -> bool {
@@ -795,6 +805,7 @@ impl Client {
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
+        self.observe_drop_release(event)?;
         if self
             .released_input
             .as_mut()
@@ -917,6 +928,7 @@ impl Client {
         if let Some(up) = r.ready_up() {
             // The final sampled MOVE is already on the same ordered stream.
             // Older Hosts need its acknowledgment before they can accept UP.
+            let drop_target = (r.frame.attachment, r.landing);
             let command = self.core.input.pointer(r.frame.mapping_id, up);
             if let Some(command) = command {
                 let request = self.core.send_bound_input(
@@ -930,6 +942,7 @@ impl Client {
                     .as_mut()
                     .expect("pending release")
                     .sent(request);
+                self.remember_drop_target(request, drop_target.0, drop_target.1);
             } else {
                 self.cancel_pointer_gesture();
                 self.core.release(Instant::now())?;
@@ -1002,11 +1015,13 @@ mod tests {
                 caption_drag: true,
             }),
         };
+        assert!(route.holds_pointer_focus());
         assert!(route.caption_offer(&offer).is_some());
         route.stop_projection();
         assert!(route.caption_offer(&offer).is_none());
         let input = route.source().expect("source still owns the contact");
         assert!(input.original_point(10, Some([-490, 132])).is_some());
         assert!(input.release(10, Instant::now()));
+        assert!(!route.holds_pointer_focus());
     }
 }

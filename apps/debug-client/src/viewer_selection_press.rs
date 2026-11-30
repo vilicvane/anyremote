@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct SelectionPress {
     frame: VideoHeader,
-    target: u64,
+    target: Option<u64>,
     mapped: bool,
     pub(crate) waiting_for_layout: bool,
+    pub(crate) requested_focus: bool,
+    pub(crate) rechecked_foreground: bool,
     contact: u64,
     contacts: usize,
     held: Vec<Button>,
@@ -48,9 +50,11 @@ impl SelectionPress {
         }
         Some(Self {
             frame: frame.clone(),
-            target: target(point, frame)?,
+            target: Some(target(point, frame)?),
             mapped,
             waiting_for_layout: false,
+            requested_focus: false,
+            rechecked_foreground: false,
             contact,
             contacts: 1,
             held: vec![button],
@@ -59,6 +63,56 @@ impl SelectionPress {
             // inject an old press when the user later returns to this HWND.
             expires: now + Duration::from_millis(500),
         })
+    }
+
+    pub fn from_key(
+        key: anyremote_input::RawKey,
+        mapped: bool,
+        frame: &VideoHeader,
+        now: Instant,
+    ) -> Option<Self> {
+        frame.mapping.window()?;
+        Some(Self {
+            frame: frame.clone(),
+            target: None,
+            mapped,
+            waiting_for_layout: false,
+            requested_focus: false,
+            rechecked_foreground: false,
+            contact: 0,
+            contacts: 0,
+            held: Vec::new(),
+            events: vec![Event::Key(key)],
+            // The selected window's activation and keyboard-reset handshake.
+            expires: now + Duration::from_secs(5),
+        })
+    }
+
+    /// Before a remote foreground decision, this queue contains only locally
+    /// observed keyboard transitions. A fresh post-release catalog may prove
+    /// that the original application kept focus throughout a passive drop.
+    pub fn on_original_source(mut self, frame: &VideoHeader, now: Instant) -> Option<Self> {
+        if now >= self.expires || !self.events.iter().all(|e| matches!(e, Event::Key(_))) {
+            return None;
+        }
+        self.frame = frame.clone();
+        Some(self)
+    }
+
+    pub fn starts_with_key(&self) -> bool {
+        matches!(self.events.first(), Some(Event::Key(_)))
+    }
+
+    pub fn discard_before_click(&mut self) -> bool {
+        let Some(first) = self
+            .events
+            .iter()
+            .position(|e| matches!(e, Event::Button(_, _, true)))
+        else {
+            return false;
+        };
+        self.events.drain(..first);
+        true
     }
 
     pub fn matches(&self, frame: &VideoHeader, now: Instant) -> bool {
@@ -91,13 +145,17 @@ impl SelectionPress {
             Event::Button(p, button, down) => {
                 if down && self.held.is_empty() {
                     let next = contact(p, self.mapped);
+                    let Some(hit) = target(p, frame) else {
+                        return false;
+                    };
                     if (!self.mapped && (button != Button::Left || self.contacts >= 2))
                         || next == 0
                         || next == self.contact
-                        || target(p, frame) != Some(self.target)
+                        || self.target.is_some_and(|old| old != hit)
                     {
                         return false;
                     }
+                    self.target = Some(hit);
                     self.contact = next;
                     self.contacts += 1;
                 } else if !self.same_contact(p, frame) || (down && !self.mapped) {
@@ -242,6 +300,46 @@ mod tests {
         assert!(press.matches(&changed, now));
         surfaces(&mut changed)[0].enabled = false;
         assert!(!press.matches(&changed, now));
+    }
+
+    #[test]
+    fn first_typing_on_a_focused_drop_target_precedes_its_next_click() {
+        let now = Instant::now();
+        let frame = header(20, 7);
+        let down = anyremote_input::RawKey::from_win32_message(0x100, 0x36, 0x00070001).unwrap();
+        let up = anyremote_input::RawKey::from_win32_message(0x101, 0x36, 0xc0070001).unwrap();
+        let point = SurfacePoint {
+            route: Some((frame.attachment, frame.mapping_id)),
+            point: Some([12, 25]),
+            signed: Some([12, 25]),
+            press: 3,
+            ..Default::default()
+        };
+        let mut other = frame.clone();
+        other.attachment += 1;
+        for needs_click in [false, true] {
+            let mut pending = SelectionPress::from_key(down, false, &frame, now).unwrap();
+            assert!(pending.starts_with_key());
+            assert!(!pending.matches(&other, now));
+            assert!(!pending.matches(&frame, now + Duration::from_secs(5)));
+            assert!(pending.observe(&Event::Key(up), &frame, now));
+            assert!(pending.observe(&Event::Button(point, Button::Left, true), &frame, now));
+            assert!(pending.observe(&Event::Button(point, Button::Left, false), &frame, now));
+            if needs_click {
+                assert!(pending.discard_before_click());
+            }
+            let events: Vec<_> = pending.events(&frame, now).unwrap().collect();
+            if needs_click {
+                assert!(matches!(
+                    &events[..],
+                    [Event::Button(_, _, true), Event::Button(_, _, false)]
+                ));
+            } else {
+                assert!(
+                    matches!(&events[..], [Event::Key(a), Event::Key(b), Event::Button(_, _, true), Event::Button(_, _, false)] if *a == down && *b == up)
+                );
+            }
+        }
     }
 
     #[test]

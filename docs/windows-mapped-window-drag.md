@@ -531,3 +531,11 @@ Host 按发起拖动的元素和同一次系统鼠标捕获跟踪拖影。Window
 ID4 与 UI2 的双机验收使用 1920×1080 主屏，以及原点为 (1920,450) 的 1024×768 副屏。将 B 从单独映射的 Terminal 中拆出，再拖到副屏上 A 的标签栏。远端原窗实际包含 B、A 两页，松手后鼠标捕获归零，紧接着输入的数字 6 只到 B。保持映射时将副屏移到 (1920,0)，远端随即更新；连接结束后恢复原有的单块 4K 屏。[布局回读](../artifacts/twin-displays-20261130/native/offset.jsonl) · [合并后的标签和捕获](../artifacts/twin-displays-20261130/native/joined.jsonl) · [实际收键](../artifacts/twin-displays-20261130/native/typed.jsonl) · [恢复后的输出](../artifacts/twin-displays-20261130/native/restored.jsonl)
 
 A9457 经原配对用独立测试窗口复核，两块输出均为 3840×2160、192 DPI，副屏实际原点为 (3840,450)。该登录的副屏比客户端额外保留了底部 96 像素的任务栏空间。[原生显示器回读](../artifacts/twin-displays-20261130/a9457/native-two-end.out)
+
+## 合并后直接打字和拖放提示的 DPI
+
+跨映射松手后，客户端用本次按下的拖影、真实松手回执和远端前台窗口确认是否应把输入交给接收窗口。在窗口选择、激活和键盘同步完成前，保留属于本次交接且尚未发出的按键。远端稍早回报目标尚未取得前台时，随后观察到的真实前台变化可触发一次新的激活验证。
+
+ID4 与 UI2 的 4K、200% 双机验收中，两个 Terminal 根都保留时，B 在两窗之间连续往返八次。每次松手后直接键入一个 6，再点击正文键入一个 6，十六次输入均由 B 收到。重新连接后的首拖单独验证了完全不点正文也能收到第一键。另将 B 拆到单独窗口后拖回，原单标签根关闭，接收窗继续收键。可用 `scripts/Test-MappedTerminalTabReturn.ps1 -ImmediateInput` 核对原生根、标签、松手状态和收键次数，加 `-BeforeClick` 可校验仅打第一键的样本。[双机逐笔结果](../artifacts/merge-focus-20261201/verified.json)
+
+在这套系统上，Windows 的原生拖影把 96 DPI 的标准效果提示与已经按显示器缩放的标签画在同一张图中。客户端识别有完整边框的标准提示，按指针所在屏幕的 DPI 放大远端提供的文字、图标和透明边缘。未识别的图案沿用原始画面。在 200% 下，Move 从 75×37 显示为 150×74 像素，禁止标记从 32×32 显示为 64×64，标签本体保持 480 像素宽。[空隙画面](../artifacts/merge-focus-20261201/finalpaira-gap.png) · [允许投放的画面](../artifacts/merge-focus-20261201/finalpaira-target.png)
