@@ -3,7 +3,7 @@ use crate::{
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
     media_ipc::{self, Command, Event, SceneSource, SceneSpec, SurfaceSpec},
-    media_stream::MediaStream,
+    media_stream::{MediaStream, VisualWorker},
     monitor_media::{MonitorMedia, observe_capture_displays},
     native,
 };
@@ -189,6 +189,7 @@ struct Worker {
     // Explicit shutdown drops captures, joins the encoder, then releases the
     // device while the owning native apartment still exists.
     configured: Option<Configured>,
+    drag_visual: Option<VisualWorker>,
     encoder: Option<EncoderWorker>,
     device: Option<Arc<Device>>,
     tracker: WindowTracker,
@@ -277,13 +278,21 @@ impl Worker {
                         configured.spec.revision,
                         target,
                         &members,
-                        device,
+                        device.clone(),
                         (self.thread, WAKE),
                         self.diagnostics,
                     )?));
                 }
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
-                    stream.set_drag_visual(drag_visual);
+                    if drag_visual.is_some() && self.drag_visual.is_none() {
+                        match VisualWorker::start(device, (self.thread, WAKE)) {
+                            Ok(worker) => self.drag_visual = Some(worker),
+                            Err(error) => {
+                                crate::diagnostic!("drag visual worker unavailable: {error:#}")
+                            }
+                        }
+                    }
+                    stream.set_drag_visual(drag_visual, self.drag_visual.as_ref());
                 }
             }
             SceneSource::Monitor { spec } => {
@@ -410,6 +419,9 @@ impl Worker {
 
     fn shutdown(&mut self) -> Result<()> {
         self.configured.take();
+        if let Some(mut worker) = self.drag_visual.take() {
+            worker.shutdown()?;
+        }
         if let Some(mut encoder) = self.encoder.take() {
             encoder.shutdown()?;
         }
@@ -512,6 +524,7 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
         })?;
     let mut worker = Worker {
         configured: None,
+        drag_visual: None,
         encoder: None,
         device: None,
         tracker,

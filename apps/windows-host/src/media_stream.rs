@@ -1,5 +1,6 @@
 //! Child-owned capture binding, composition and encoding delivery.
 mod drag_visual;
+pub(crate) use drag_visual::VisualWorker;
 
 use crate::{
     compositor::Compositor,
@@ -120,7 +121,7 @@ struct Scene {
     surfaces: Vec<BoundSurface>,
     origin: [i32; 2],
     root: WindowSnapshot,
-    feedback: Option<([i32; 2], [u32; 2])>,
+    feedback: Option<(DragVisualSpec, [i32; 2], [u32; 2])>,
 }
 impl Scene {
     fn wire(&self) -> Vec<SurfaceMapping> {
@@ -252,13 +253,13 @@ impl MediaStream {
         self.delivery.request_keyframe();
     }
 
-    pub fn set_drag_visual(&mut self, spec: Option<DragVisualSpec>) {
-        if self.drag_visual.as_ref().map(|visual| visual.spec) == spec {
+    pub fn set_drag_visual(&mut self, spec: Option<DragVisualSpec>, worker: Option<&VisualWorker>) {
+        if self.drag_visual.as_ref().map(|visual| visual.spec()) == spec {
             return;
         }
-        self.drag_visual = spec.map(|spec| {
-            drag_visual::DragVisual::open(spec, self.device.clone(), (self.thread, self.wake))
-        });
+        self.drag_visual = spec
+            .zip(worker)
+            .map(|(spec, worker)| drag_visual::DragVisual::open(spec, worker));
         self.delivery.dirty(true);
     }
 
@@ -311,15 +312,15 @@ impl MediaStream {
         let feedback = self.drag_visual.as_ref().and_then(|visual| visual.pixels());
         let (image, origin) = self.compositor.compose_with_feedback(
             &layers,
-            feedback.map(|(frame, origin)| (frame.image(), origin)),
+            feedback.map(|(frame, origin, _)| (frame.image(), origin)),
         )?;
-        scene.feedback = feedback.map(|(frame, origin)| (origin, frame.size()));
+        scene.feedback = feedback.map(|(frame, origin, spec)| (spec, origin, frame.size()));
         scene.origin = origin;
         let captured = scene
             .surfaces
             .iter()
             .map(|s| s.captured)
-            .chain(feedback.map(|(frame, _)| frame.timestamp_100ns()))
+            .chain(feedback.map(|(frame, _, _)| frame.timestamp_100ns()))
             .max()
             .context("empty capture scene")?;
         let mapping = ViewMapping::Window {
@@ -343,8 +344,10 @@ impl MediaStream {
         let order = &self.order;
         let visual = &self.drag_visual;
         self.delivery.complete(completion, self.revision, |scene| {
-            if let Some((origin, size)) = scene.feedback
-                && !visual.as_ref().is_some_and(|v| v.live_at(origin, size))
+            if let Some((spec, origin, size)) = scene.feedback
+                && !visual
+                    .as_ref()
+                    .is_some_and(|v| v.spec() == spec && v.live_at(origin, size))
             {
                 return Ok(false);
             }
