@@ -181,6 +181,24 @@ impl Runtime {
         generation: u64,
         over: Option<anyremote_session::MappedPointerPoint>,
     ) -> Result<Option<(TrackedWindow, anyremote_windows_control::ScreenPoint)>> {
+        let _dpi = native::PhysicalPixels::new()?;
+        let destination = self.layout_destination(connection, anchor, generation, over)?;
+        Ok(destination.filter(|(target, p)| {
+            let point = POINT { x: p.x, y: p.y };
+            // SAFETY: query the hit root on the current input desktop in physical pixels.
+            unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == target.hwnd() }
+        }))
+    }
+
+    /// Resolve a captured frame pixel even when the window extends beyond an
+    /// output. The caller validates the native hit at the pixel it will deliver.
+    pub(in crate::runtime) fn layout_destination(
+        &self,
+        connection: u64,
+        anchor: u64,
+        generation: u64,
+        over: Option<anyremote_session::MappedPointerPoint>,
+    ) -> Result<Option<(TrackedWindow, anyremote_windows_control::ScreenPoint)>> {
         use anyremote_windows_control::ScreenPoint;
         let layout = self.checked_layout(connection, anchor)?;
         ensure!(layout.generation == generation, "layout generation changed");
@@ -219,7 +237,7 @@ impl Runtime {
             "destination layout changed"
         );
         let (_, local) = stream.hit_point(over.mapping_id, over.point)?;
-        let point = POINT {
+        let point = ScreenPoint {
             x: current
                 .client
                 .left
@@ -231,15 +249,7 @@ impl Runtime {
                 .checked_add(local.y)
                 .context("layout y overflow")?,
         };
-        // SAFETY: value-only hit and parent queries on the current input desktop.
-        let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        Ok((hit == target.hwnd()).then_some((
-            target,
-            ScreenPoint {
-                x: point.x,
-                y: point.y,
-            },
-        )))
+        Ok(Some((target, point)))
     }
 
     pub(in crate::runtime) fn forget_layout_connection(&mut self, connection: u64) {

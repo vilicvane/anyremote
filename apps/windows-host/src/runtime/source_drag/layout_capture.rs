@@ -168,10 +168,11 @@ impl Runtime {
             )
         };
         let destination = sample.over.map(|p| p.attachment);
-        if layout.workspace.is_some()
+        if let Some(workspace) = &layout.workspace
             && (destination != Some(req.attachment)
                 || layout.outside
-                || layout.workspace_motion.is_some())
+                || layout.workspace_motion.is_some()
+                || moving && workspace.reachable_point(displaced)? != displaced)
         {
             return self.workspace_control_input(connection, req, &current);
         }
@@ -268,11 +269,8 @@ impl Runtime {
         let epoch = press.epoch;
         let anchor = press.anchor;
         let down = press.query.point;
-        let target = self.layout_pixel(connection, req.attachment, generation, sample.over)?;
-        ensure!(
-            destination.is_none() || target.is_some(),
-            "workspace layout member is covered"
-        );
+        let target =
+            self.layout_destination(connection, req.attachment, generation, sample.over)?;
         let signed = match req.command {
             InputCommand::PointerMove { point, .. } | InputCommand::Button { point, .. } => point,
             _ => unreachable!(),
@@ -284,11 +282,10 @@ impl Runtime {
         let press = self.hit_tests.drag.active.as_mut().unwrap();
         let layout = press.layout.as_mut().unwrap();
         let workspace = layout.workspace.as_ref().unwrap();
-        let point = if let Some((_, p)) = &target {
-            *p
-        } else {
-            workspace.reachable_point(requested)?
-        };
+        // A captured APP can extend beyond a physical output. Keep its exact
+        // frame point for routing; check its identity at the reachable pixel
+        // in try_input, for both the last movement and the release.
+        let point = workspace.reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))?;
         let motion = WorkspaceMotion {
             signed,
             attachment: destination,
@@ -341,16 +338,12 @@ impl Runtime {
                 return Ok(true);
             }
         }
-        if destination != Some(req.attachment) || layout.outside {
+        if destination != Some(req.attachment) || layout.outside || requested != point {
             return Err(deferred::awaiting_observation());
         }
         // Plain in-window clicks and the first MOVE can precede capture.
         // Use the existing source route until there is an observed handoff.
         layout.workspace_motion = None;
-        ensure!(
-            requested == point,
-            "source landing disagrees with the ordered motion"
-        );
         Ok(false)
     }
 }
