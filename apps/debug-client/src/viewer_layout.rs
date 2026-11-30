@@ -32,8 +32,9 @@ impl Viewer {
         })
     }
 
-    pub(crate) fn layout_busy(&self) -> bool {
-        self.state.contact.get() != 0 || self.state.modal_depth.get() != 0
+    pub(crate) fn layout_busy(&self, unsent_selection_press: bool) -> bool {
+        self.state.modal_depth.get() != 0
+            || (!unsent_selection_press && self.state.contact.get() != 0)
     }
 
     fn layout_entry(&self, attachment: u64) -> Option<MappedWindowLayoutEntry> {

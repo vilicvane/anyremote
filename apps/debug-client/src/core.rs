@@ -318,6 +318,11 @@ impl ClientCore {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
+    pub(crate) fn pending_layout_input(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| p.epoch == Some(self.input.epoch()) && p.input_kind != PendingInput::Hover)
+    }
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
     }

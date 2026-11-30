@@ -385,6 +385,36 @@ fn typing_immediately_after_an_activation_click_waits_for_its_foreground_frame()
 }
 
 #[test]
+fn acknowledged_click_keeps_its_keyboard_barrier_after_an_early_up() {
+    let now = Instant::now();
+    let mut input = InputState::default();
+    input.focus(true);
+    let frame = header(2, 2);
+    let (sequence, _) = input.begin_click(&frame, 20, Button::Left, now).unwrap();
+    input.queue_pointer(&frame, up()).unwrap();
+    input
+        .snapshot(Some(sequence), &state(input.epoch(), true))
+        .unwrap();
+    let next = header(3, 2);
+    let background = crate::test_support::window(false, 2);
+    let result = input.poll(Some(&next), false, &[background], now).unwrap();
+    assert!(matches!(
+        result.as_slice(),
+        [PointerEffect::Send(InputCommand::Button {
+            down: false,
+            ..
+        })]
+    ));
+    assert!(input.click_in_progress());
+    let key = RawKey::from_win32_message(0x100, 0x36, 0x00070001).unwrap();
+    assert!(input.queue_key_after_click(&next, key).unwrap());
+    assert!(
+        matches!(input.poll(Some(&next), true, &[crate::test_support::window(true, 2)], now).unwrap().as_slice(), [PointerEffect::Key(k)] if *k == key)
+    );
+    assert!(!input.click_in_progress());
+}
+
+#[test]
 fn early_drag_up_releases_instead_of_replaying_unsendable_motion() {
     let mut input = InputState::default();
     input.focus(true);

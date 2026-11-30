@@ -517,6 +517,14 @@ impl Client {
     }
 
     pub(super) fn flush_selection_press(&mut self) -> Result<()> {
+        if self.view.selection_press.is_some() {
+            self.sync_mapped_layout()?;
+            if self.views.layout.pending()
+                && let Some(press) = &mut self.view.selection_press
+            {
+                press.waiting_for_layout = true;
+            }
+        }
         if self.views.layout.pending() || !self.input_geometry_ready() {
             return Ok(());
         }

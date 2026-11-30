@@ -89,6 +89,8 @@ impl Client {
             || !matches!(self.pointer_route, PointerRoute::Direct)
             || self.released_input.is_some()
             || self.core.input.has_pressed_buttons()
+            || self.core.input.click_in_progress()
+            || self.core.pending_layout_input()
             || self.should_wait_for_keys()
         {
             return Ok(());
@@ -112,7 +114,12 @@ impl Client {
         }
         let mut viewers = Vec::new();
         for slot in std::iter::once(&self.view).chain(self.views.parked.values()) {
-            if slot.selection_press.is_some() || slot.viewer.layout_busy() {
+            // A click on a parked viewer selects a new layout anchor. Its DOWN
+            // is still local until flush_selection_press replays it. Arrange
+            // that anchor before asking the Host to classify the press.
+            let selecting = slot.attachment == Some(anchor) && slot.selection_press.is_some();
+            if (!selecting && slot.selection_press.is_some()) || slot.viewer.layout_busy(selecting)
+            {
                 return Ok(());
             }
             let Some(id) = slot.attachment else { continue };

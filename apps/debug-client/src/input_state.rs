@@ -254,6 +254,13 @@ impl InputState {
     pub fn has_pressed_buttons(&self) -> bool {
         !self.buttons.is_empty()
     }
+    pub fn click_in_progress(&self) -> bool {
+        !self.gesture.is_empty()
+            || matches!(
+                self.phase,
+                Handshake::ClickAck(_) | Handshake::Mapping { click: true, .. }
+            )
+    }
     pub fn reconcile_released(&mut self, held: impl FnMut(anyremote_input::KeyIdentity) -> bool) {
         self.keyboard.reconcile_released(held);
     }
@@ -697,7 +704,11 @@ impl InputState {
             return Ok(effects);
         }
         if self.gesture.is_empty() {
-            self.phase = Handshake::Ready;
+            // Button-up and the next physical keystroke can arrive in two
+            // different event-loop turns, before the catalog shows focus.
+            if !click || foreground {
+                self.phase = Handshake::Ready;
+            }
             return Ok(effects);
         }
         if !foreground {
