@@ -93,6 +93,10 @@ APP 没有窗口时仍可运行，根进程退出也不等于 APP 退出。`AppE
 
 ## 安装和完整会话入口
 
+在供一个客户端独占的 Windows 工作区，可给 `Start-WindowsSession.ps1` 增加 `-Desktop -WorkspaceDrag`。直接运行 Host 时对应 `--desktop --workspace-drag`。这个开关默认关闭，由远端操作者在启动时授权。开启后，即使客户端只显示一扇 APP，拖动经过的远端普通窗口也可能收到悬停或投放，包括尚未映射的窗口。
+
+拖到另一扇已映射窗口时，Host 按该窗画面上的落点定位。拖到本地映射之间的空白时，Host 从原按下点计算远端物理坐标，并由 Windows 决定实际接收方。坐标落在所有获准显示器以外时，Host 取最近的可达像素。应用决定在该处接受、取消或拆出新窗。显示拓扑变更会使旧手势的显示器授权失效。
+
 ```powershell
 cargo build --locked -p anyremote-windows-session-host -p anyremote-windows-session-provider -p anyremote-windows-host -p anyremote-debug-client
 ```
