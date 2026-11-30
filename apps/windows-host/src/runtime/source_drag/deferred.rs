@@ -780,7 +780,9 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn held_move_deadline(&self) -> Option<Instant> {
-        self.hit_tests.drag.pending.as_ref().map(Pending::deadline)
+        let pending = self.hit_tests.drag.pending.as_ref()?;
+        let dispatch = self.dispatch_deadline(&pending.requests.front()?.request);
+        Some(dispatch.map_or(pending.deadline(), |at| at.min(pending.deadline())))
     }
 
     pub(in crate::runtime) fn advance_held_moves(&mut self) {
@@ -841,7 +843,15 @@ impl Runtime {
             && self.observed == self.tracker.revision()
             && self.observed_desktop_revision == self.desktop_catalog_revision())
         .then_some(self.observation_generation);
-        if !pending.ready(sealed) {
+        let dispatch_ready = self.take_dispatch_wake(
+            &pending
+                .requests
+                .front()
+                .expect("pending input has a head")
+                .request,
+            Instant::now(),
+        );
+        if !(pending.ready(sealed) || sealed.is_some() && dispatch_ready) {
             self.hit_tests.drag.pending = Some(pending);
             return;
         }

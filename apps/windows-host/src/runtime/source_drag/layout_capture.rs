@@ -1,6 +1,12 @@
 use super::*;
 use anyremote_windows_control::{DragWorkspace, ScreenPoint};
 
+// An immediate UP in the same burst as the MOVE can reach the system
+// broker before the new root handles DragOver. A stationary 80 ms on the
+// paired 200%-DPI displays allowed the identical drop to complete. Bound
+// this final dispatch interval without blocking input, media, or cancellation.
+const DROP_DISPATCH_INTERVAL: Duration = Duration::from_millis(100);
+
 /// The DOWN request, the layout the peer acknowledged before contact, and
 /// at most one successful external MOVE. A withheld MOVE spends its receipt.
 pub(super) struct Gesture {
@@ -10,6 +16,10 @@ pub(super) struct Gesture {
     outside: bool,
     workspace: Option<DragWorkspace>,
     workspace_motion: Option<WorkspaceMotion>,
+    // SendInput can move the cursor before the destination application has
+    // dispatched its DragEnter/DragOver. This is a one-shot deadline for UP,
+    // scoped to the last changed pixel of a different mapped root.
+    destination_dispatch: Option<Instant>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -24,7 +34,42 @@ struct Landing {
     point: ScreenPoint,
 }
 
+// Ordinary captured controls handle their own button sequence. Only the
+// out-of-process drag broker needs to hand a new destination its final hover.
+// This check affects scheduling. try_input revalidates actual capture for UP.
+fn source_owns_capture(source: &WindowSnapshot) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read the source queue and compare window relationships.
+    unsafe {
+        GetGUIThreadInfo(source.thread_id, &mut info).is_ok()
+            && (info.hwndCapture == source.hwnd || IsChild(source.hwnd, info.hwndCapture).as_bool())
+    }
+}
+
 impl Gesture {
+    fn dispatch_for(&self, request: &InputRequest) -> Option<Instant> {
+        let sample = request.gesture?;
+        let target = sample.over?.attachment;
+        if !matches!(
+            request.command,
+            InputCommand::Button {
+                button: anyremote_session::Button::Left,
+                down: false,
+                ..
+            }
+        ) || sample.press != self.down
+            || target == request.attachment
+            || self.workspace_motion.as_ref()?.attachment != Some(target)
+        {
+            return None;
+        }
+        self.destination_dispatch
+    }
+
     pub(super) fn new(
         down: RequestId,
         generation: Option<u64>,
@@ -37,6 +82,7 @@ impl Gesture {
             outside: false,
             workspace,
             workspace_motion: None,
+            destination_dispatch: None,
         }
     }
 }
@@ -77,6 +123,36 @@ impl Gesture {
 }
 
 impl Runtime {
+    pub(super) fn dispatch_deadline(&self, request: &InputRequest) -> Option<Instant> {
+        self.hit_tests
+            .drag
+            .active
+            .as_ref()?
+            .layout
+            .as_ref()?
+            .dispatch_for(request)
+    }
+
+    pub(super) fn take_dispatch_wake(&mut self, request: &InputRequest, now: Instant) -> bool {
+        let Some(layout) = self
+            .hit_tests
+            .drag
+            .active
+            .as_mut()
+            .and_then(|p| p.layout.as_mut())
+        else {
+            return false;
+        };
+        if layout
+            .dispatch_for(request)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            layout.destination_dispatch = None;
+            return true;
+        }
+        false
+    }
+
     pub(in crate::runtime) fn missing_layout_landing(
         &self,
         connection: u64,
@@ -317,6 +393,15 @@ impl Runtime {
                 permits,
             )? {
                 press.submitted = Some(Submitted::applied(current, point));
+                if layout
+                    .workspace_motion
+                    .as_ref()
+                    .is_none_or(|last| last.attachment != destination || last.point != point)
+                {
+                    layout.destination_dispatch = destination
+                        .filter(|id| *id != req.attachment)
+                        .map(|_| Instant::now() + DROP_DISPATCH_INTERVAL);
+                }
                 layout.workspace_motion = Some(motion);
                 layout.outside = destination != Some(req.attachment);
                 return Ok(true);
@@ -326,6 +411,13 @@ impl Runtime {
                 *last == motion,
                 "workspace release differs from the last ordered movement"
             );
+            if layout
+                .dispatch_for(req)
+                .is_some_and(|until| Instant::now() < until)
+                && !source_owns_capture(current)
+            {
+                return Err(deferred::awaiting_drop_target());
+            }
             if workspace.try_input(
                 input,
                 epoch,
@@ -417,5 +509,50 @@ mod tests {
         assert!(layout.accepts(q, 4, 1, &req));
         req.gesture.as_mut().unwrap().press = id(32);
         assert!(!layout.accepts(q, 4, 1, &req));
+    }
+
+    #[test]
+    fn dispatch_wake_follows_only_the_submitted_cross_window_release() {
+        let down = RequestId::new(8).unwrap();
+        let at = Instant::now() + DROP_DISPATCH_INTERVAL;
+        let mut layout = Gesture::new(down, Some(7), None);
+        layout.workspace_motion = Some(WorkspaceMotion {
+            signed: [660, 20],
+            attachment: Some(2),
+            point: ScreenPoint { x: 220, y: 80 },
+        });
+        layout.destination_dispatch = Some(at);
+        let mut req = InputRequest {
+            id: RequestId::new(11).unwrap(),
+            attachment: 1,
+            gesture: Some(PointerGestureSample {
+                press: down,
+                over: Some(MappedPointerPoint {
+                    attachment: 2,
+                    mapping_id: 13,
+                    point: [28, 20],
+                }),
+            }),
+            observe_root_drag: None,
+            observe_root_resize: false,
+            command: InputCommand::Button {
+                epoch: 3,
+                mapping_id: 12,
+                point: [660, 20],
+                button: anyremote_session::Button::Left,
+                down: false,
+            },
+        };
+        assert_eq!(layout.dispatch_for(&req), Some(at));
+        req.gesture
+            .as_mut()
+            .unwrap()
+            .over
+            .as_mut()
+            .unwrap()
+            .attachment = 1;
+        assert_eq!(layout.dispatch_for(&req), None);
+        req.gesture.as_mut().unwrap().over = None;
+        assert_eq!(layout.dispatch_for(&req), None);
     }
 }
