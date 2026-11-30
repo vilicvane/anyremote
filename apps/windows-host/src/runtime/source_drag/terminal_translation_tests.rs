@@ -99,6 +99,7 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
         let mut state = State::default();
         let p = press(&original);
         state.offered = Some(Offer {
+            workspace: None,
             layout_generation: None,
             query: p.query,
             original: original.clone(),

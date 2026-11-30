@@ -46,6 +46,7 @@ impl NativeHit {
 }
 
 struct Offer {
+    workspace: Option<anyremote_windows_control::DragWorkspace>,
     layout_generation: Option<u64>,
     query: Query,
     original: anyremote_windows_control::WindowSnapshot,
@@ -166,18 +167,33 @@ impl Runtime {
             Ok((hit, work)) => {
                 if hit.observe_root
                     && let Ok(before) = work.target.snapshot()
-                    && before.foreground
                 {
-                    self.hit_tests.drag.offered = Some(Offer {
-                        layout_generation: query.layout_generation.filter(|&generation| {
-                            self.landing_generation(query.connection, query.attachment)
-                                == Some(generation)
-                        }),
-                        query,
-                        original: before,
-                        anchor: work.screen,
-                        caption_child: hit.caption_child,
+                    let layout_generation = query.layout_generation.filter(|&generation| {
+                        self.landing_generation(query.connection, query.attachment)
+                            == Some(generation)
                     });
+                    let workspace = (layout_generation.is_some()
+                        && self.workspace_drag
+                        && self.desktop_catalog_revision().is_some()
+                        && self.display_fault.is_none())
+                    .then(|| {
+                        anyremote_windows_control::DragWorkspace::new(
+                            &self.tracker,
+                            &self.display_targets,
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                    if before.foreground || workspace.is_some() {
+                        self.hit_tests.drag.offered = Some(Offer {
+                            workspace,
+                            layout_generation,
+                            query,
+                            original: before,
+                            anchor: work.screen,
+                            caption_child: hit.caption_child,
+                        });
+                    }
                 }
                 ServerEvent::WindowHitTest {
                     supports_root_drag: self.hit_tests.drag.offered.is_some(),

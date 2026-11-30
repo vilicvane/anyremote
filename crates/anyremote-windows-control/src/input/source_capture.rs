@@ -28,7 +28,7 @@ fn visible_destination(target: &TrackedWindow, point: ScreenPoint) -> Result<boo
 }
 
 impl InputController {
-    fn source_capture(&self, current: &WindowSnapshot) -> Result<Option<HWND>, Error> {
+    pub(super) fn source_capture(&self, current: &WindowSnapshot) -> Result<Option<HWND>, Error> {
         let [(Button::Left, PointerTarget::Window(source, _))] = self.pointer_targets.as_slice()
         else {
             return Err(Error::StaleInput);

@@ -27,6 +27,8 @@ mod gesture;
 mod held_move_tests;
 mod root_motion;
 mod source_capture;
+mod workspace_drag;
+pub use workspace_drag::{DragWorkspace, WorkspaceDragInput};
 pub(crate) mod system_drag;
 use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
@@ -1893,6 +1895,14 @@ impl NativeKeyboard {
             return Err(Error::InvalidTarget("controller does not own the desktop"));
         };
         display.validate()?;
+        self.workspace_target(windows, hwnd)
+    }
+
+    fn workspace_target(
+        &self,
+        windows: &Arc<crate::window::Shared>,
+        hwnd: HWND,
+    ) -> Result<TrackedWindow, Error> {
         windows.check()?;
         if windows.input_desktop != self.desktop {
             return Err(Error::WrongDesktop);

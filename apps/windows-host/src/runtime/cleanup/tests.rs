@@ -371,6 +371,7 @@ fn broker_runtime_with_supervisor(
         desktop_ready_revision: Some(1),
         displays: DisplayTracker::new().unwrap(),
         desktop_authorized: live,
+        workspace_drag: false,
         display_targets: Vec::new(),
         announced_displays: Vec::new(),
         display_fault: None,

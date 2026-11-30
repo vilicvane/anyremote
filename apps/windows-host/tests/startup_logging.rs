@@ -10,6 +10,20 @@ use std::{
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[test]
+fn workspace_drag_requires_an_explicit_desktop_grant() {
+    let output = Command::new(env!("CARGO_BIN_EXE_anyremote-windows-host"))
+        .arg("--workspace-drag")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--workspace-drag requires --desktop")
+    );
+}
+
+#[test]
 fn startup_failure_is_written_before_redirected_handles_close() {
     let directory = std::env::temp_dir().join(format!(
         "anyremote-startup-logging-{}-{}",

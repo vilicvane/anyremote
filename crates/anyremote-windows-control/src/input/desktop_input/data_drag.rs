@@ -136,19 +136,7 @@ impl DisplayPress {
             return Err(Error::StaleInput);
         }
         self.drag.display_handoff(epoch, &current, receiver)?;
-        owner.desktop.ensure_active()?;
-        for button in Button::ALL {
-            // SAFETY: Only fixed physical button states are queried.
-            if (unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0)
-                != (button == Button::Left)
-            {
-                return Err(Error::ForeignInput(button.virtual_key()));
-            }
-        }
-        let mut cursor = POINT::default();
-        // SAFETY: Output points into caller-owned storage under per-monitor DPI.
-        unsafe { GetCursorPos(&mut cursor) }
-            .map_err(|e| Error::native("read desktop drag position", e))?;
+        let cursor = owner.held_drag_cursor()?;
         let landing = current_landing(
             display,
             self.drag.last_point(),
@@ -211,14 +199,44 @@ fn validate_points(
 fn target_at(owner: &InputController, point: POINT) -> Result<TrackedWindow, Error> {
     // SAFETY: Ordinary read-only hit test of a point on the authorized display.
     let hit = unsafe { WindowFromPoint(point) };
-    let keyboard = owner.keyboard.backend();
-    let root = keyboard.desktop_target(hit)?;
-    keyboard.eligible_target(&root.snapshot()?, &owner.keyboard_state().pressed)?;
-    // SAFETY: Verify the visible target after retaining its root.
-    if unsafe { WindowFromPoint(point) } != hit {
-        return Err(Error::StateChanged);
-    }
+    let root = owner.keyboard.backend().desktop_target(hit)?;
+    owner.check_drag_hit(hit, &root, point)?;
     Ok(root)
+}
+
+impl InputController {
+    pub(in crate::input) fn held_drag_cursor(&self) -> Result<POINT, Error> {
+        self.desktop.ensure_active()?;
+        for button in Button::ALL {
+            // SAFETY: Only fixed physical button states are queried.
+            if (unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0)
+                != (button == Button::Left)
+            {
+                return Err(Error::ForeignInput(button.virtual_key()));
+            }
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: Caller has selected physical coordinates for this thread.
+        unsafe { GetCursorPos(&mut cursor) }
+            .map_err(|e| Error::native("read desktop drag position", e))?;
+        Ok(cursor)
+    }
+
+    pub(in crate::input) fn check_drag_hit(
+        &self,
+        hit: HWND,
+        root: &TrackedWindow,
+        point: POINT,
+    ) -> Result<(), Error> {
+        self.keyboard
+            .backend()
+            .eligible_target(&root.snapshot()?, &self.keyboard_state().pressed)?;
+        // SAFETY: Verify the visible target after retaining its root.
+        if unsafe { WindowFromPoint(point) } != hit {
+            return Err(Error::StateChanged);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
