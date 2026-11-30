@@ -333,6 +333,58 @@ fn accepted_begin_click_up_does_not_wait_for_another_frame_or_foreground() {
 }
 
 #[test]
+fn typing_immediately_after_an_activation_click_waits_for_its_foreground_frame() {
+    let now = Instant::now();
+    let mut input = InputState::default();
+    input.focus(true);
+    let frame = header(2, 2);
+    let key = RawKey::from_win32_message(0x100, 0x36, 0x00070001).unwrap();
+    let key_up = RawKey::from_win32_message(0x101, 0x36, 0xc0070001).unwrap();
+    let (sequence, _) = input.begin_click(&frame, 20, Button::Left, now).unwrap();
+    assert!(!input.queue_key_after_click(&frame, key).unwrap());
+    input.queue_pointer(&frame, up()).unwrap();
+    assert!(input.queue_key_after_click(&frame, key).unwrap());
+    let mut foreign = frame.clone();
+    foreign.attachment += 1;
+    assert!(!input.queue_key_after_click(&foreign, key_up).unwrap());
+    input
+        .snapshot(Some(sequence), &state(input.epoch(), true))
+        .unwrap();
+    assert!(matches!(
+        input
+            .poll(
+                Some(&frame),
+                false,
+                &[crate::test_support::window(false, 2)],
+                now
+            )
+            .unwrap()
+            .as_slice(),
+        [PointerEffect::Send(InputCommand::Button {
+            down: false,
+            ..
+        })]
+    ));
+    assert!(input.queue_key_after_click(&frame, key_up).unwrap());
+    let shown = header(3, 2);
+    assert!(
+        input
+            .poll(
+                Some(&shown),
+                false,
+                &[crate::test_support::window(false, 2)],
+                now
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        input.poll(Some(&shown), true, &[crate::test_support::window(true, 2)], now).unwrap().as_slice(),
+        [PointerEffect::Key(d), PointerEffect::Key(u)] if *d == key && *u == key_up
+    ));
+}
+
+#[test]
 fn early_drag_up_releases_instead_of_replaying_unsendable_motion() {
     let mut input = InputState::default();
     input.focus(true);

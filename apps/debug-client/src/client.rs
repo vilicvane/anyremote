@@ -1857,6 +1857,7 @@ impl Client {
         )?;
         for effect in effects {
             match effect {
+                PointerEffect::Key(raw) => self.key(0, raw, self.core.foreground())?,
                 PointerEffect::Send(command) => {
                     self.core.send_input(vec![0], command, Instant::now())?
                 }

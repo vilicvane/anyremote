@@ -120,12 +120,28 @@ struct Gesture {
     layout: u64,
     size: [u32; 2],
     mapping: ViewMapping,
-    pointer: Pointer,
+    step: ActivationInput,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ActivationInput {
+    Pointer(Pointer),
+    Key(RawKey),
+}
+
+impl Gesture {
+    fn pointer(&self) -> Option<Pointer> {
+        match self.step {
+            ActivationInput::Pointer(pointer) => Some(pointer),
+            ActivationInput::Key(_) => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) enum PointerEffect {
     Send(InputCommand),
+    Key(RawKey),
     BeginClick { point: [i32; 2], button: Button },
     Release(&'static str),
 }
@@ -489,28 +505,75 @@ impl InputState {
     pub fn queue_pointer(&mut self, header: &VideoHeader, pointer: Pointer) -> Result<()> {
         let keep = match pointer {
             Pointer::Button { button, down, .. } => down || self.owns_button(button)
-                || self.gesture.iter().any(|g| matches!(g.pointer, Pointer::Button { button: b, down: true, .. } if b == button)),
-            Pointer::Move(_) => !self.buttons.is_empty() || self.gesture.iter().any(|g| matches!(g.pointer, Pointer::Button { down: true, .. })),
+                || self.gesture.iter().any(|g| matches!(g.pointer(), Some(Pointer::Button { button: b, down: true, .. }) if b == button)),
+            Pointer::Move(_) => !self.buttons.is_empty() || self.gesture.iter().any(|g| matches!(g.pointer(), Some(Pointer::Button { down: true, .. }))),
             Pointer::Wheel { .. } => false,
         };
         if !keep {
             return Ok(());
         }
+        self.queue_activation_input(header, ActivationInput::Pointer(pointer))
+    }
+
+    /// Preserve keyboard transitions immediately following a real activation
+    /// click until its own view has foreground and the input epoch is ready.
+    pub fn queue_key_after_click(&mut self, header: &VideoHeader, raw: RawKey) -> Result<bool> {
+        let Some(barrier) = self.phase.barrier() else {
+            return Ok(false);
+        };
+        if !self.focused || header.attachment != barrier.attachment {
+            return Ok(false);
+        }
+        let released = self
+            .gesture
+            .iter()
+            .rev()
+            .find_map(|step| match step.pointer() {
+                Some(Pointer::Button {
+                    button: Button::Left,
+                    down,
+                    ..
+                }) => Some(!down),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                matches!(self.phase, Handshake::Mapping { click: true, .. })
+                    && !self.owns_button(Button::Left)
+            });
+        if released {
+            self.queue_activation_input(header, ActivationInput::Key(raw))?;
+        }
+        Ok(released)
+    }
+
+    fn queue_activation_input(
+        &mut self,
+        header: &VideoHeader,
+        step: ActivationInput,
+    ) -> Result<()> {
         let value = Gesture {
             attachment: header.attachment,
             layout: header.mapping.layout_revision(),
             size: header.size,
             mapping: header.mapping.clone(),
-            pointer,
+            step,
         };
-        if matches!(pointer, Pointer::Move(_))
+        if matches!(step, ActivationInput::Pointer(Pointer::Move(_)))
             && let Some(last) = self.gesture.back_mut()
-            && matches!(last.pointer, Pointer::Move(_))
+            && matches!(last.pointer(), Some(Pointer::Move(_)))
         {
             *last = value;
             return Ok(());
         }
-        if self.gesture.len() >= GESTURE_LIMIT {
+        if self.gesture.len() >= KEY_LIMIT
+            || (value.pointer().is_some()
+                && self
+                    .gesture
+                    .iter()
+                    .filter(|g| g.pointer().is_some())
+                    .count()
+                    >= GESTURE_LIMIT)
+        {
             bail!("activation gesture overflow; held input must be released");
         }
         self.gesture.push_back(value);
@@ -598,11 +661,11 @@ impl InputState {
             let Some(first) = self.gesture.front() else {
                 return Ok(Vec::new());
             };
-            let Pointer::Button {
+            let Some(Pointer::Button {
                 point,
                 button,
                 down: true,
-            } = first.pointer
+            }) = first.pointer()
             else {
                 bail!("activation requires initial DOWN");
             };
@@ -614,16 +677,18 @@ impl InputState {
         };
         let mut effects = Vec::new();
         if click && !(fresh && foreground) {
-            if self.gesture.iter().enumerate().any(|(index, g)| index > 0 && matches!(g.pointer, Pointer::Button { button, down: false, .. } if self.owns_button(button))) {
+            if self.gesture.iter().enumerate().any(|(index, g)| index > 0 && matches!(g.pointer(), Some(Pointer::Button { button, down: false, .. }) if self.owns_button(button))) {
                 return Ok(vec![PointerEffect::Release("gesture_cancelled")]);
             }
             while self
                 .gesture
                 .front()
-                .is_some_and(|g| matches!(g.pointer, Pointer::Button { down: false, .. }))
+                .is_some_and(|g| matches!(g.pointer(), Some(Pointer::Button { down: false, .. })))
             {
                 let gesture = self.gesture.pop_front().context("UP exists")?;
-                if let Some(command) = self.pointer(header.mapping_id, gesture.pointer) {
+                if let Some(command) =
+                    self.pointer(header.mapping_id, gesture.pointer().expect("checked UP"))
+                {
                     effects.push(PointerEffect::Send(command));
                 }
             }
@@ -644,8 +709,13 @@ impl InputState {
         }
         self.phase = Handshake::Ready;
         while let Some(gesture) = self.gesture.pop_front() {
-            if let Some(command) = self.pointer(header.mapping_id, gesture.pointer) {
-                effects.push(PointerEffect::Send(command));
+            match gesture.step {
+                ActivationInput::Pointer(pointer) => {
+                    if let Some(command) = self.pointer(header.mapping_id, pointer) {
+                        effects.push(PointerEffect::Send(command));
+                    }
+                }
+                ActivationInput::Key(key) => effects.push(PointerEffect::Key(key)),
             }
         }
         Ok(effects)

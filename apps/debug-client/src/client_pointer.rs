@@ -379,6 +379,20 @@ impl Client {
                 )
             }
             PhysicalInput::Key(raw) => {
+                if self.core.input.arming()
+                    && self.core.remote_allowed()
+                    && self.view.viewer.has_input_focus()
+                    && let Some(header) = self.view.video.header()
+                {
+                    match self.core.input.queue_key_after_click(header, raw) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.core.release(Instant::now())?;
+                            return Err(error);
+                        }
+                    }
+                }
                 if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
                     && self.core.input.owns_button(Button::Left)
                     && crate::hit_test::drop_modifier(raw)
