@@ -112,11 +112,14 @@ impl Registry {
         let relevant = match event.kind {
             // A concurrent source makes it ambiguous which operation a shared
             // system receiver is servicing, even inside the same desktop.
-            EVENT_OBJECT_DRAGSTART | EVENT_OBJECT_DRAGENTER => true,
-            EVENT_OBJECT_DRAGLEAVE
-            | EVENT_OBJECT_DRAGCANCEL
-            | EVENT_OBJECT_DRAGCOMPLETE
-            | EVENT_OBJECT_DRAGDROPPED => event.thread == armed.thread,
+            EVENT_OBJECT_DRAGSTART => true,
+            // ENTER and LEAVE identify the drop target. The artwork is bound
+            // to the source press and its system capture for the entire drag.
+            EVENT_OBJECT_DRAGENTER => armed.visual.is_none(),
+            EVENT_OBJECT_DRAGLEAVE => armed.visual.is_none() && event.thread == armed.thread,
+            EVENT_OBJECT_DRAGCANCEL | EVENT_OBJECT_DRAGCOMPLETE | EVENT_OBJECT_DRAGDROPPED => {
+                event.thread == armed.thread
+            }
             EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND => true,
             EVENT_SYSTEM_FOREGROUND => event.hwnd != armed.root,
             EVENT_SYSTEM_DESKTOPSWITCH => true,

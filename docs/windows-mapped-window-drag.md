@@ -510,6 +510,14 @@ ID4 和 UI2 在 4K、200% 下仅映射 Terminal 的两扇窗口。客户端指�
 
 双机回归脚本支持将同一轮的两次松手一起验收。提供 `-AdjacentGesture` 与 `-AfterAdjacentRelease` 后，脚本检查第一次原生终点在现有标签右侧且窗口仍分开，第二次原生终点在该标签上且合并到原窗口，然后检查实际收键。两次之间的目标外框和合并前的标签位置必须稳定。
 
+### 鼠标停在已有标签时的拖影
+
+Host 按发起拖动的元素和同一次系统鼠标捕获跟踪拖影。Windows 的目标进入、离开事件可以来自另一扇窗口；输入路径用它们判断落点，拖影继续绘制系统提供的图像。以前两者共用目标检查，跨到另一扇 Terminal 的标签时，Host 会在鼠标仍按住时提前撤掉拖影。
+
+在 ID4 和 UI2 上，从副屏上目标标签的上方空隙进入标签中央，退回空隙，再次进入后松手。旧版从第一次进入开始丢失拖影；修正版在两次悬停和中间空隙都显示拖影，标签中央显示远端的 Move 标记。松手后透明层消失，原目标窗口包含 B、A 两个标签，只有 B 收到随后输入的 6。同窗从 B 拖过 A 时也可见拖影，最终原窗顺序为 A、B，两处捕获均已释放。[旧版悬停截图](../artifacts/drag-hover-20261130/redjoin-tabfirst.png) · [修正版同点截图](../artifacts/drag-hover-20261130/greenjoin-tabfirst.png)
+
+[Test-MappedDragFeedbackHover.ps1](../scripts/Test-MappedDragFeedbackHover.ps1) 的 `-ViewerGesture` 接收这五个停点的客户端采样，`-TargetTitle` 指定目标映射窗口。用相同断言检查此次旧、新两版，旧版在首次进入标签时失败。
+
 ### 截图快捷键接管鼠标
 
 测试机上注册了一个全局快捷键，分别模拟只复制画面，以及弹出选区窗口并接管捕获。第一种情况下，客户端忽略只在本地处理的按键，原拖动仍能完成跨窗投放。第二种情况下，客户端撤销拖影，Host 在独占工作区内核对原按下和系统拖放捕获，发起取消并释放按键。WinRT 源程序连续三次读回 Copy、None、Copy，接收窗只收到了两次数据，最后一次在原映射上完成。具体截图软件可通过不同方式处理全局热键，此处验证了上述两种行为。[源应用回调](../artifacts/detached-feedback-20261130/paired-dispatch16/release-xaml.log) · [接收窗投放记录](../artifacts/detached-feedback-20261130/paired-dispatch16/receiver.jsonl)

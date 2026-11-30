@@ -211,6 +211,25 @@ fn registry_is_single_slot_bounded_and_unarmed_is_idle() {
 }
 
 #[test]
+fn artwork_follows_one_source_across_target_transitions() {
+    let registry = Registry::default();
+    let armed = registry.arm(10, 1288, true).unwrap();
+    for i in 0..40 {
+        let mut enter = event(EVENT_OBJECT_DRAGENTER, 25, 110 + 2 * i);
+        enter.thread = if i % 2 == 0 { 1288 } else { 990 };
+        assert!(!registry.record(enter));
+        assert!(!registry.record(Event {
+            kind: EVENT_OBJECT_DRAGLEAVE,
+            ..enter
+        }));
+    }
+    assert!(registry.record(event(EVENT_OBJECT_DRAGCANCEL, 10, 200)));
+    let inbox = armed.inbox.lock().unwrap();
+    assert!(!inbox.overflow);
+    assert_eq!(inbox.len, 1);
+}
+
+#[test]
 fn a_concurrent_drag_source_is_visible_to_the_original_press() {
     let registry = Registry::default();
     let armed = registry.arm(10, 1288, false).unwrap();

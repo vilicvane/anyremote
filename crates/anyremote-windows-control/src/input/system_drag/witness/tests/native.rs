@@ -296,7 +296,10 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         );
         child.event(EVENT_OBJECT_DRAGENTER);
         wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
-        wait(&mut artwork, &tracker, receiver.0, Observation::InTarget);
+        assert_eq!(
+            artwork.observe(1, receiver.0).unwrap(),
+            Observation::SourceCaptured
+        );
         let after = tracked.snapshot().unwrap();
         assert_eq!(after.input_revision, before.input_revision);
         assert_eq!(after.layout_revision, before.layout_revision);
