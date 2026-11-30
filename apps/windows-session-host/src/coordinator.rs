@@ -55,6 +55,7 @@ impl Args {
                 flag.as_str(),
                 "--software"
                     | "--desktop"
+                    | "--workspace-drag"
                     | "--allow-clipboard-exchange"
                     | "--allow-app-audio"
                     | "--allow-app-search"
@@ -322,6 +323,11 @@ fn start(mut args: Args) -> Result<()> {
     let _: std::net::SocketAddr = listen.parse()?;
     let software = args.0.remove("--software").is_some();
     let desktop = args.0.remove("--desktop").is_some();
+    let workspace_drag = args.0.remove("--workspace-drag").is_some();
+    ensure!(
+        !workspace_drag || desktop,
+        "--workspace-drag requires --desktop"
+    );
     let clipboard_exchange = args.0.remove("--allow-clipboard-exchange").is_some();
     let app_audio = args.0.remove("--allow-app-audio").is_some();
     let app_search = args.0.remove("--allow-app-search").is_some();
@@ -510,6 +516,9 @@ fn start(mut args: Args) -> Result<()> {
         }
         if desktop {
             launch.args.push("--desktop".into());
+        }
+        if workspace_drag {
+            launch.args.push("--workspace-drag".into());
         }
         if clipboard_exchange {
             launch.args.push("--allow-clipboard-exchange".into());
