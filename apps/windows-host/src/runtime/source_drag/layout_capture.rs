@@ -279,13 +279,20 @@ impl Runtime {
             x: i32::try_from(i64::from(anchor[0]) + i64::from(signed[0]) - i64::from(down[0]))?,
             y: i32::try_from(i64::from(anchor[1]) + i64::from(signed[1]) - i64::from(down[1]))?,
         };
+        let point = layout
+            .workspace
+            .as_ref()
+            .unwrap()
+            .reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))?;
+        if moving
+            && (layout.workspace_motion.is_some() || press.submitted.is_some())
+            && let Some((root, _)) = &target
+        {
+            self.reveal_workspace_member(connection, req.attachment, generation, root, point)?;
+        }
         let press = self.hit_tests.drag.active.as_mut().unwrap();
         let layout = press.layout.as_mut().unwrap();
         let workspace = layout.workspace.as_ref().unwrap();
-        // A captured APP can extend beyond a physical output. Keep its exact
-        // frame point for routing; check its identity at the reachable pixel
-        // in try_input, for both the last movement and the release.
-        let point = workspace.reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))?;
         let motion = WorkspaceMotion {
             signed,
             attachment: destination,

@@ -172,6 +172,61 @@ impl Runtime {
         Some(layout.generation)
     }
 
+    /// When the physical work area cannot reproduce the client's spacing, two
+    /// mapped roots may overlap at a pixel which is exposed on the client.
+    /// Keep the original source foreground/capture; reveal only a member
+    /// obscured by another strong member of this same acknowledged layout.
+    pub(in crate::runtime) fn reveal_workspace_member(
+        &self,
+        connection: u64,
+        anchor: u64,
+        generation: u64,
+        target: &TrackedWindow,
+        point: anyremote_windows_control::ScreenPoint,
+    ) -> Result<()> {
+        let receipt = self.checked_layout(connection, anchor)?;
+        ensure!(
+            self.workspace_drag && receipt.generation == generation,
+            "workspace layout changed before revealing a landing"
+        );
+        let _physical = native::PhysicalPixels::new()?;
+        let pixel = POINT {
+            x: point.x,
+            y: point.y,
+        };
+        // SAFETY: read-only desktop hit test at the actual reachable pixel.
+        let root = unsafe { GetAncestor(WindowFromPoint(pixel), GA_ROOT) };
+        if root == target.hwnd() {
+            return Ok(());
+        }
+        let Some(blocker) = receipt.members.iter().find(|m| m.target.hwnd() == root) else {
+            return Ok(());
+        };
+        target.validate()?;
+        blocker.target.validate()?;
+        // SAFETY: neither position, size, focus nor topmost band changes.
+        // An asynchronous request cannot block the actor on an application.
+        unsafe {
+            SetWindowPos(
+                target.hwnd(),
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+            )
+        }?;
+        // Deliver input only after Windows itself reports the new identity.
+        // The normal bounded held-input queue rechecks the actual capture,
+        // mapping and hit on its observation wake before sending anything.
+        // SAFETY: repeat the physical read-only hit test after the ordering request.
+        if unsafe { GetAncestor(WindowFromPoint(pixel), GA_ROOT) } != target.hwnd() {
+            return Err(hit_test::awaiting_drop_target());
+        }
+        Ok(())
+    }
+
     /// Resolve the destination's own presented pixel. A local gap has no
     /// eligible screen destination, even if the source happens to hold capture.
     pub(in crate::runtime) fn layout_pixel(
