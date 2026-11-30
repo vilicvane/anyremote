@@ -904,6 +904,11 @@ impl Client {
             .context("viewport requires an authorized window attachment")?;
         let size = local.size.map(|v| v.clamp(64, 8192));
         let command = Control::SetWindowViewport {
+            workspace: self
+                .core
+                .workspace_displays
+                .then(|| self.view.viewer.workspace())
+                .transpose()?,
             attachment: target.attachment,
             size,
             dpi: local.dpi,

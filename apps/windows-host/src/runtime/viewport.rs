@@ -86,6 +86,8 @@ pub(super) struct Viewports {
     source: Option<Source>,
     parked: parked::Placements,
     displays: DisplayPool,
+    twins: Option<crate::remote_display::TwinDisplays>,
+    requested_workspace: Option<anyremote_session::ViewerWorkspace>,
     retry: Option<(Instant, u64)>,
 }
 
@@ -223,6 +225,18 @@ impl Runtime {
         size: [u32; 2],
         dpi: Option<u32>,
     ) -> Result<()> {
+        self.begin_display_viewport(connection, id, attachment, size, dpi, None)
+    }
+
+    pub(super) fn begin_display_viewport(
+        &mut self,
+        connection: u64,
+        id: RequestId,
+        attachment: u64,
+        size: [u32; 2],
+        dpi: Option<u32>,
+        workspace: Option<anyremote_session::ViewerWorkspace>,
+    ) -> Result<()> {
         self.require_selected(connection, attachment)?;
         ensure!(
             !self.viewport.busy(),
@@ -240,6 +254,7 @@ impl Runtime {
             .and_then(|dpi| crate::window_frame::read(target, &snapshot, dpi))
             .is_some_and(|frame| !frame.can_resize);
         self.viewport.retry = None;
+        self.viewport.requested_workspace = workspace;
         self.viewport.request = Some(Request {
             connection,
             id: Some(id),
@@ -252,6 +267,55 @@ impl Runtime {
             stage: Stage::Admission,
         });
         self.advance_viewport();
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn confirm_workspace_displays(
+        &mut self,
+        connection: u64,
+        workspace: &anyremote_session::ViewerWorkspace,
+    ) -> Result<()> {
+        ensure!(
+            self.workspace_drag
+                && self.ordinary_desktop_ready()
+                && !self.viewport.displays.in_use(),
+            "exclusive display workspace unavailable"
+        );
+        workspace.validate()?;
+        if self.viewport.twins.is_none() {
+            self.viewport.twins = Some(crate::remote_display::TwinDisplays::open(
+                &self.authority,
+                connection,
+            )?);
+        }
+        let twins = self
+            .viewport
+            .twins
+            .as_mut()
+            .expect("opened display workspace");
+        ensure!(
+            twins.connection == connection,
+            "another connection owns the remote displays"
+        );
+        twins.apply(&self.authority, &workspace.monitors)
+    }
+
+    pub(in crate::runtime) fn restore_workspace_displays(&mut self) -> Result<()> {
+        let Some(twins) = &mut self.viewport.twins else {
+            return Ok(());
+        };
+        if self.clients.contains_key(&twins.connection) && self.authority.allowed() {
+            return Ok(());
+        }
+        if self.viewport.source.is_some() || !self.viewport.parked.sources.is_empty() {
+            return Ok(());
+        }
+        match twins.restore(&self.authority) {
+            Ok(()) => {}
+            Err(error) if error.is::<EpochEnded>() => {}
+            Err(error) => return Err(error),
+        }
+        self.viewport.twins = None;
         Ok(())
     }
 
@@ -409,6 +473,15 @@ impl Runtime {
         }
         self.require_observed()?;
         self.require_selected(request.connection, request.attachment)?;
+        let twin = self.viewport.requested_workspace.clone();
+        if let Some(w) = &twin {
+            self.confirm_workspace_displays(request.connection, w)?;
+        } else {
+            ensure!(
+                self.viewport.twins.is_none(),
+                "this session owns a mirrored display topology"
+            );
+        }
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
         if self.viewport.source.is_none() {
@@ -420,6 +493,7 @@ impl Runtime {
             "viewport source differs from the selected root"
         );
         if request.dpi.is_some()
+            && twin.is_none()
             && !source.prepare_route(&mut self.viewport.displays, &self.authority)?
         {
             return Ok(());
@@ -498,6 +572,22 @@ impl Runtime {
             .as_mut()
             .context("viewport retired during scale observation")?
             .observed_dpi = Some(monitor_dpi);
+        let twin_monitor = self
+            .viewport
+            .requested_workspace
+            .as_ref()
+            .map(|workspace| {
+                let b = area.bounds;
+                workspace
+                    .monitors
+                    .iter()
+                    .find(|m| {
+                        m.bounds == [b.left, b.top, b.right, b.bottom] && m.dpi == monitor_dpi
+                    })
+                    .ok_or(anyremote_windows_control::Error::StateChanged)
+            })
+            .transpose()?;
+        let target_dpi = twin_monitor.map(|m| m.dpi).or(target_dpi);
         let snapshot = source.target.snapshot()?;
         if let Some(target_dpi) = target_dpi
             && (monitor_dpi != target_dpi
@@ -520,7 +610,22 @@ impl Runtime {
                 request.initial_fixed,
             )
         {
-            let plan = native::ResizePlan::new(&snapshot, size, area)?;
+            let plan = if let Some(monitor) = twin_monitor {
+                let [left, top, right, bottom] = monitor.work;
+                native::ResizePlan::fit_to(
+                    &snapshot,
+                    size,
+                    area,
+                    anyremote_windows_control::Rect {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                )?
+            } else {
+                native::ResizePlan::new(&snapshot, size, area)?
+            };
             if source.start_viewport_resize(plan, request.deadline)? == ResizeStart::Submitted {
                 let pending = self.viewport.request.as_mut().expect("live request");
                 pending.stage = Stage::Resizing(target_dpi, monitor_dpi);
@@ -651,12 +756,10 @@ impl Runtime {
                 }
             };
             reply.validate()?;
-            if target_dpi.is_some() {
-                source
-                    .display
-                    .as_mut()
-                    .context("remote display assignment retired")?
-                    .confirm_dpi(&self.authority, &source.target, actual)?;
+            if let Some(display) = &mut source.display
+                && target_dpi.is_some()
+            {
+                display.confirm_dpi(&self.authority, &source.target, actual)?;
             }
             Ok(Some(reply))
         })();

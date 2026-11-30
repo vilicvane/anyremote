@@ -15,6 +15,46 @@ pub(crate) fn revision() -> u64 {
 }
 
 impl Viewer {
+    pub(crate) fn workspace(&self) -> Result<anyremote_session::ViewerWorkspace> {
+        use anyremote_session::{ViewerWorkspace, WorkspaceMonitor};
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        let mut paths = anyremote_windows_control::observe_displays()?;
+        paths.sort_by(|a, b| (!a.primary, &a.device_name).cmp(&(!b.primary, &b.device_name)));
+        ensure!(
+            paths.first().is_some_and(|p| p.primary),
+            "missing primary display"
+        );
+        let mut monitors = Vec::with_capacity(paths.len());
+        for p in paths {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: re-read the work area on the PMv2 viewer thread and reject a changed handle.
+            unsafe { GetMonitorInfoW(p.monitor, &mut info).ok()? };
+            let r = info.rcMonitor;
+            let work = info.rcWork;
+            let bounds = [r.left, r.top, r.right, r.bottom];
+            ensure!(
+                bounds == [p.bounds.left, p.bounds.top, p.bounds.right, p.bounds.bottom],
+                "monitor changed during measurement"
+            );
+            monitors.push(WorkspaceMonitor {
+                bounds,
+                work: [work.left, work.top, work.right, work.bottom],
+                dpi: p.dpi[0],
+            });
+        }
+        let mut pt = POINT::default();
+        // SAFETY: self owns the surface until this synchronous measurement returns.
+        unsafe { ClientToScreen(self.surface, &mut pt).ok()? };
+        let workspace = ViewerWorkspace {
+            monitors,
+            anchor_origin: [pt.x, pt.y],
+        };
+        workspace.validate()?;
+        Ok(workspace)
+    }
     pub(crate) fn presented_anchor(
         &self,
         attachment: u64,

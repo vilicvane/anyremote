@@ -103,6 +103,7 @@ fn request(runtime: &mut Runtime, connection: u64, attachment: u64, id: u64) {
         request: ControlRequest {
             id: RequestId::new(id).unwrap(),
             command: Command::SetWindowViewport {
+                workspace: None,
                 attachment,
                 size: [640, 400],
                 dpi: 96,

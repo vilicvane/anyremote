@@ -215,7 +215,7 @@ fn correct(
     if Sample::read(target, &snapshot).ok().as_ref() != Some(after) {
         return Ok(first);
     }
-    let corrected = native::ResizePlan::new(&snapshot, plan.requested, plan.area)?;
+    let corrected = native::ResizePlan::fit_to(&snapshot, plan.requested, plan.area, plan.fit)?;
     if corrected.is_noop() || !claim_correction() {
         return Ok(first);
     }

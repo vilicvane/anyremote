@@ -36,12 +36,35 @@ static constexpr UINT MaxMonitors = 4;
 struct ScaleRequest { UINT Version, ScalePercent; };
 struct TopologyRequest { UINT Version, Count, ScalePercent[MaxMonitors]; };
 struct MonitorScaleRequest { UINT Version, Index, ScalePercent; };
+// Physical desktop pixels; connector zero is the primary at (0,0).
+struct Screen { LONG X, Y; UINT Width, Height, ScalePercent; };
+struct ScreenLayout { UINT Version, Count; Screen Screens[MaxMonitors]; };
+static constexpr ULONG GetScreensIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_WRITE_DATA);
+static constexpr ULONG SetScreensIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_WRITE_DATA);
+
+static bool Valid(const ScreenLayout& layout) {
+    if (layout.Version != 1 || !layout.Count || layout.Count > MaxMonitors ||
+        layout.Screens[0].X != 0 || layout.Screens[0].Y != 0) return false;
+    for (UINT i = 0; i < layout.Count; ++i) {
+        const auto& s = layout.Screens[i];
+        if (!s.Width || s.Width > 16384 || !s.Height || s.Height > 16384 ||
+            s.X < -65536 || s.X > 65536 || s.Y < -65536 || s.Y > 65536 ||
+            s.ScalePercent < 100 || s.ScalePercent > 500) return false;
+        for (UINT j = 0; j < i; ++j) {
+            const auto& t = layout.Screens[j];
+            if (s.X < t.X + static_cast<LONG>(t.Width) && t.X < s.X + static_cast<LONG>(s.Width) &&
+                s.Y < t.Y + static_cast<LONG>(t.Height) && t.Y < s.Y + static_cast<LONG>(s.Height)) return false;
+        }
+    }
+    return true;
+}
 struct DeviceContext {
     SRWLOCK lock;
     IDDCX_ADAPTER adapter;
     IDDCX_MONITOR monitors[MaxMonitors];
     DWORD session;
     UINT count, scales[MaxMonitors];
+    ScreenLayout current;
 };
 struct AdapterContext { DeviceContext* device; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DeviceContext, DeviceData);
@@ -127,22 +150,26 @@ struct Processor {
         Log("Swapchain.End", hr);
     }
 };
-struct MonitorContext { Processor* processor; DeviceContext* device; };
+struct MonitorContext { Processor* processor; DeviceContext* device; volatile LONG64 extent; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MonitorContext, MonitorData);
 
-static void Signal(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& s, bool monitor) {
-    s.totalSize = s.activeSize = {Width, Height};
-    s.vSyncFreq = {RefreshRate, 1}; s.hSyncFreq = {RefreshRate * Height, 1};
-    s.pixelRate = (UINT64)Width * Height * RefreshRate;
+static LONG64 Extent(UINT width, UINT height) {
+    return static_cast<LONG64>(width) << 32 | height;
+}
+static void Signal(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& s, bool monitor, LONG64 extent) {
+    const auto width = static_cast<UINT>(extent >> 32), height = static_cast<UINT>(extent);
+    s.totalSize = s.activeSize = {width, height};
+    s.vSyncFreq = {RefreshRate, 1}; s.hSyncFreq = {RefreshRate * height, 1};
+    s.pixelRate = (UINT64)width * height * RefreshRate;
     s.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
     s.AdditionalSignalInfo.videoStandard = 255;
     s.AdditionalSignalInfo.vSyncFreqDivider = monitor ? 0 : 1;
 }
-static NTSTATUS DefaultModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in, IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out) {
+static NTSTATUS DefaultModes(IDDCX_MONITOR monitor, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in, IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out) {
     out->DefaultMonitorModeBufferOutputCount = 1; out->PreferredMonitorModeIdx = 0;
     if (in->DefaultMonitorModeBufferInputCount) {
         auto& m = in->pDefaultMonitorModes[0]; m = {}; m.Size = sizeof(m);
-        m.Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER; Signal(m.MonitorVideoSignalInfo, true);
+        m.Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER; Signal(m.MonitorVideoSignalInfo, true, InterlockedCompareExchange64(&MonitorData(monitor)->extent, 0, 0));
     }
     return STATUS_SUCCESS;
 }
@@ -151,11 +178,11 @@ static NTSTATUS ParseDescription(const IDARG_IN_PARSEMONITORDESCRIPTION*, IDARG_
     out->MonitorModeBufferOutputCount = 0; out->PreferredMonitorModeIdx = 0;
     return STATUS_INVALID_PARAMETER;
 }
-static NTSTATUS TargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODES* in, IDARG_OUT_QUERYTARGETMODES* out) {
+static NTSTATUS TargetModes(IDDCX_MONITOR monitor, const IDARG_IN_QUERYTARGETMODES* in, IDARG_OUT_QUERYTARGETMODES* out) {
     out->TargetModeBufferOutputCount = 1;
     if (in->TargetModeBufferInputCount) {
         auto& m = in->pTargetModes[0]; m = {}; m.Size = sizeof(m);
-        Signal(m.TargetVideoSignalInfo.targetVideoSignalInfo, false);
+        Signal(m.TargetVideoSignalInfo.targetVideoSignalInfo, false, InterlockedCompareExchange64(&MonitorData(monitor)->extent, 0, 0));
     }
     return STATUS_SUCCESS;
 }
@@ -178,7 +205,7 @@ static NTSTATUS Unassign(IDDCX_MONITOR monitor) {
 static NTSTATUS Commit(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES* in) {
     Log("Adapter.CommitModes", in->PathCount); return STATUS_SUCCESS;
 }
-static NTSTATUS CreateMonitor(DeviceContext* data, UINT index) {
+static NTSTATUS CreateMonitor(DeviceContext* data, UINT index, LONG64 extent) {
     WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MonitorContext);
     attrs.EvtCleanupCallback = [](WDFOBJECT obj) { delete MonitorData(obj)->processor; MonitorData(obj)->processor = nullptr; };
     IDDCX_MONITOR_INFO info{}; info.Size = sizeof(info);
@@ -192,6 +219,7 @@ static NTSTATUS CreateMonitor(DeviceContext* data, UINT index) {
     NTSTATUS status = IddCxMonitorCreate(data->adapter, &create, &created);
     Log("Monitor.Create", status); if (!NT_SUCCESS(status)) return status;
     MonitorData(created.MonitorObject)->device = data;
+    InterlockedExchange64(&MonitorData(created.MonitorObject)->extent, extent);
     IDARG_OUT_MONITORARRIVAL arrival{};
     status = IddCxMonitorArrival(created.MonitorObject, &arrival);
     Log("Monitor.Arrival", status);
@@ -201,28 +229,61 @@ static NTSTATUS CreateMonitor(DeviceContext* data, UINT index) {
 }
 // Caller holds the configuration lock. Each update describes the whole session;
 // independent APP hosts must not race to replace only their own display path.
-static NTSTATUS Configure(DeviceContext* data, UINT count, const UINT* scales) {
+static NTSTATUS PublishScreens(DeviceContext* data, const ScreenLayout& layout) {
+    const UINT count = layout.Count;
     IDDCX_DISPLAYCONFIGPATH paths[MaxMonitors]{};
     for (UINT i = 0; i < count; ++i) {
+        const auto& screen = layout.Screens[i];
+        const auto extent = Extent(screen.Width, screen.Height);
+        // An EDID-less monitor publishes its monitor-mode list at arrival.
+        // Updating target modes alone cannot change that list on IddCx 1.4.
+        // Re-enumerate this connector only when its pixel extent changes.
+        if (data->monitors[i] && MonitorData(data->monitors[i])->extent != extent) {
+            auto old = data->monitors[i];
+            NTSTATUS status = IddCxMonitorDeparture(old);
+            Log("Monitor.Departure", status);
+            if (!NT_SUCCESS(status)) return status;
+            data->monitors[i] = nullptr;
+        }
         if (!data->monitors[i]) {
-            NTSTATUS status = CreateMonitor(data, i);
+            NTSTATUS status = CreateMonitor(data, i, extent);
             if (!NT_SUCCESS(status)) return status;
         }
         auto& path = paths[i]; path.Size = sizeof(path); path.MonitorObject = data->monitors[i];
-        path.Position = {static_cast<LONG>(i * Width), 0};
-        path.Resolution = {Width, Height}; path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-        path.RefreshRate = {RefreshRate, 1}; path.VSyncFreqDivider = 1; path.MonitorScaleFactor = scales[i];
+        path.Position = {screen.X, screen.Y};
+        path.Resolution = {screen.Width, screen.Height}; path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.RefreshRate = {RefreshRate, 1}; path.VSyncFreqDivider = 1; path.MonitorScaleFactor = screen.ScalePercent;
     }
     IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE config{}; config.PathCount = count; config.pPaths = paths;
     NTSTATUS status = IddCxAdapterDisplayConfigUpdate(data->adapter, &config);
     if (NT_SUCCESS(status)) {
         data->count = count;
-        for (UINT i = 0; i < count; ++i) data->scales[i] = scales[i];
+        for (UINT i = 0; i < count; ++i) data->scales[i] = layout.Screens[i].ScalePercent;
+        data->current = layout;
     }
     // Omitted paths are disabled by IddCx. Keep monitor identities until device
     // teardown, so a subsequent topology update reuses the same monitor objects.
     Log("Adapter.PathCountRequested", count); Log("Adapter.DisplayConfig", status);
     return status;
+}
+static NTSTATUS ConfigureScreens(DeviceContext* data, const ScreenLayout& layout) {
+    const auto original = data->current;
+    NTSTATUS result = PublishScreens(data, layout);
+    if (!NT_SUCCESS(result) && original.Count) {
+        NTSTATUS restored = PublishScreens(data, original);
+        Log("Adapter.Rollback", restored);
+        if (!NT_SUCCESS(restored)) data->count = 0;
+    }
+    return result;
+}
+static NTSTATUS Configure(DeviceContext* data, UINT count, const UINT* scales) {
+    ScreenLayout layout = data->current;
+    for (UINT i = 0; i < count; ++i) {
+        if (i >= layout.Count) layout.Screens[i] = {static_cast<LONG>(i * Width), 0, Width, Height, 100};
+        layout.Screens[i].ScalePercent = scales[i];
+    }
+    layout.Version = 1; layout.Count = count;
+    return Valid(layout) ? ConfigureScreens(data, layout) : STATUS_INVALID_PARAMETER;
 }
 static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t length, ULONG code) {
     auto data = DeviceData(device);
@@ -241,6 +302,32 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
         }, &session);
     Log("Control.CallerSession", session);
     if (NT_SUCCESS(status) && session == data->session) {
+        if (code == GetScreensIoctl) {
+            ScreenLayout* out = nullptr;
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(ScreenLayout), reinterpret_cast<void**>(&out), nullptr);
+            if (NT_SUCCESS(status)) {
+                AcquireSRWLockShared(&data->lock);
+                if (!data->adapter || !data->count) status = STATUS_DEVICE_NOT_READY;
+                else *out = data->current;
+                ReleaseSRWLockShared(&data->lock);
+            }
+            WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(ScreenLayout) : 0);
+            return;
+        }
+        if (code == SetScreensIoctl) {
+            ScreenLayout* in = nullptr;
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(ScreenLayout), reinterpret_cast<void**>(&in), nullptr);
+            if (NT_SUCCESS(status)) {
+                if (length != sizeof(ScreenLayout) || !Valid(*in)) status = STATUS_INVALID_PARAMETER;
+                else {
+                    AcquireSRWLockExclusive(&data->lock);
+                    status = data->adapter ? ConfigureScreens(data, *in) : STATUS_DEVICE_NOT_READY;
+                    ReleaseSRWLockExclusive(&data->lock);
+                }
+            }
+            WdfRequestComplete(request, status);
+            return;
+        }
         if (code == SetMonitorScaleIoctl) {
             MonitorScaleRequest* input = nullptr;
             status = WdfRequestRetrieveInputBuffer(request, sizeof(MonitorScaleRequest), reinterpret_cast<void**>(&input), nullptr);
@@ -340,7 +427,7 @@ static NTSTATUS PowerOn(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
 static NTSTATUS PowerOff(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     auto data = DeviceData(device);
     AcquireSRWLockExclusive(&data->lock);
-    data->adapter = nullptr; data->count = 0;
+    data->adapter = nullptr; data->count = 0; data->current = {};
     for (auto& monitor : data->monitors) monitor = nullptr;
     ReleaseSRWLockExclusive(&data->lock);
     return STATUS_SUCCESS;

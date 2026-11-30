@@ -398,6 +398,9 @@ pub enum Command {
     },
     /// Local physical client extent and effective DPI of the client's display.
     SetWindowViewport {
+        /// Physical desktop of the selected viewer on a negotiated exclusive workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<ViewerWorkspace>,
         attachment: u64,
         size: [u32; 2],
         dpi: u32,
@@ -405,6 +408,9 @@ pub enum Command {
     /// Front-to-back order of the visible mapped APP clients, relative to the
     /// selected client. Requires Welcome.mapped_window_layout.
     SetMappedWindowLayout {
+        /// Physical desktop of the selected viewer on a negotiated exclusive workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<ViewerWorkspace>,
         generation: u64,
         anchor: u64,
         windows: Vec<MappedWindowLayoutEntry>,
@@ -451,6 +457,66 @@ impl Command {
             }
             _ => serde_json::json!(self),
         }
+    }
+}
+
+/// One local monitor in oriented physical desktop pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMonitor {
+    /// Half-open desktop rectangle, relative to the primary display.
+    pub bounds: [i32; 4],
+    /// Usable portion of this monitor after shell reservations.
+    pub work: [i32; 4],
+    /// Effective DPI reported on the client.
+    pub dpi: u32,
+}
+
+/// A complete session topology. Connector zero corresponds to the primary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerWorkspace {
+    pub monitors: Vec<WorkspaceMonitor>,
+    /// Physical screen location of the presented root client area's first pixel.
+    pub anchor_origin: [i32; 2],
+}
+
+impl ViewerWorkspace {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=4).contains(&self.monitors.len()),
+            "unsupported monitor count"
+        );
+        anyhow::ensure!(
+            self.monitors[0].bounds[..2] == [0, 0],
+            "primary origin must be zero"
+        );
+        for (i, m) in self.monitors.iter().enumerate() {
+            let [l, t, r, b] = m.bounds;
+            let [wl, wt, wr, wb] = m.work;
+            anyhow::ensure!(
+                m.bounds.iter().all(|v| (-81920..=81920).contains(v))
+                    && (1..=16384).contains(&(r - l))
+                    && (1..=16384).contains(&(b - t))
+                    && wl >= l
+                    && wt >= t
+                    && wr <= r
+                    && wb <= b
+                    && wl < wr
+                    && wt < wb
+                    && (96..=480).contains(&m.dpi),
+                "invalid workspace monitor"
+            );
+            for other in &self.monitors[..i] {
+                let [x, y, u, v] = other.bounds;
+                anyhow::ensure!(r <= x || l >= u || b <= y || t >= v, "overlapping monitors");
+            }
+        }
+        anyhow::ensure!(
+            self.anchor_origin
+                .iter()
+                .all(|v| (-131072..=131072).contains(v)),
+            "invalid workspace anchor"
+        );
+        Ok(())
     }
 }
 
@@ -905,6 +971,9 @@ pub enum ServerEvent {
         /// Can arrange explicitly attached APP roots without selecting a view.
         #[serde(default, skip_serializing_if = "is_false")]
         mapped_window_layout: bool,
+        /// Can reproduce the client's display paths in this exclusive remote session.
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_displays: bool,
     },
     Windows {
         request_id: RequestId,

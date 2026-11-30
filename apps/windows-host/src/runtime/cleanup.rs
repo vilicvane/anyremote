@@ -319,7 +319,14 @@ impl Runtime {
             .map_or(CleanupResult::Complete, |broker| {
                 broker.borrow_mut().shutdown_cleanup()
             });
+        let displays = match self.restore_workspace_displays() {
+            Ok(()) => CleanupResult::Complete,
+            Err(error) => CleanupResult::Pending {
+                error: Self::failure(ErrorCode::CleanupPending, error),
+            },
+        };
         let captures = combine_terminal_cleanup(self.audio_cleanup(), self.microphone_cleanup());
+        let captures = combine_terminal_cleanup(captures, displays);
         combine_terminal_cleanup(
             combine_terminal_cleanup(local, broker),
             combine_terminal_cleanup(captures, parked),

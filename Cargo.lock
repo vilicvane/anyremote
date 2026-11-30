@@ -69,6 +69,7 @@ dependencies = [
  "anyremote-windows-audio",
  "anyremote-windows-audio-render",
  "anyremote-windows-capture",
+ "anyremote-windows-control",
  "anyremote-windows-exchange",
  "anyremote-windows-graphics",
  "anyremote-windows-passkey",

@@ -221,6 +221,7 @@ fn viewport_distinguishes_requested_display_scale_from_observed_legacy_window_dp
     let set = |attachment, size, dpi| ControlRequest {
         id: request(),
         command: Command::SetWindowViewport {
+            workspace: None,
             attachment,
             size,
             dpi,

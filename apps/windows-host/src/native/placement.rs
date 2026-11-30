@@ -152,6 +152,7 @@ pub(crate) struct ResizePlan {
     before: Before,
     offscreen_press: Option<[i32; 2]>,
     pub(crate) area: WorkArea,
+    pub(crate) fit: Rect,
     pub(crate) requested: [u32; 2],
     pub(crate) client: [u32; 2],
     pub(crate) outer: Rect,
@@ -191,6 +192,7 @@ impl ResizePlan {
         Ok(Self {
             before: before.into(),
             offscreen_press: None,
+            fit: area.work,
             area,
             requested: size,
             client: size,
@@ -202,6 +204,15 @@ impl ResizePlan {
         before: &WindowSnapshot,
         requested: [u32; 2],
         area: WorkArea,
+    ) -> Result<Self> {
+        Self::fit_to(before, requested, area, area.work)
+    }
+
+    pub(crate) fn fit_to(
+        before: &WindowSnapshot,
+        requested: [u32; 2],
+        area: WorkArea,
+        fit: Rect,
     ) -> Result<Self> {
         ensure!(
             !before.minimized && !before.maximized,
@@ -229,11 +240,7 @@ impl ResizePlan {
             outer.height() - client.height(),
         ];
         let desired = super::client_outer_extent(before, requested)?;
-        let outer = fit_outer_rect(
-            [i64::from(outer.left), i64::from(outer.top)],
-            desired,
-            area.work,
-        )?;
+        let outer = fit_outer_rect([i64::from(outer.left), i64::from(outer.top)], desired, fit)?;
         let client = [
             outer
                 .width()
@@ -250,6 +257,7 @@ impl ResizePlan {
             before: before.into(),
             offscreen_press: None,
             area,
+            fit,
             requested,
             client,
             outer,
@@ -304,6 +312,7 @@ impl ResizePlan {
         Ok(Self {
             before: before.into(),
             offscreen_press: Some(screen),
+            fit: area.work,
             area,
             requested: size,
             client: size,

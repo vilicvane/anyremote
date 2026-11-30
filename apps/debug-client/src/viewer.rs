@@ -644,6 +644,9 @@ unsafe extern "system" fn window_proc(
             let _ = fullscreen::refit(hwnd, false);
             return LRESULT(0);
         }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE if current().mapped_only.get() => {
+            layout::changed();
+        }
         WM_DPICHANGED => {
             // SAFETY: WM_DPICHANGED provides a live RECT for the duration of this callback.
             let suggested = unsafe { *(lparam.0 as *const RECT) };

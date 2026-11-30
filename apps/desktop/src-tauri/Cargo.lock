@@ -58,6 +58,7 @@ dependencies = [
  "anyremote-windows-audio",
  "anyremote-windows-audio-render",
  "anyremote-windows-capture",
+ "anyremote-windows-control",
  "anyremote-windows-exchange",
  "anyremote-windows-graphics",
  "anyremote-windows-passkey",
@@ -150,6 +151,15 @@ dependencies = [
  "anyhow",
  "anyremote-windows-graphics",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "anyremote-windows-control"
+version = "0.1.0"
+dependencies = [
+ "anyremote-input",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

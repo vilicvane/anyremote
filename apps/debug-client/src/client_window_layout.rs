@@ -12,6 +12,7 @@ pub(in crate::client) struct WindowLayout {
     anchor: u64,
     sent: Vec<MappedWindowLayoutEntry>,
     retry_after_frame: bool,
+    workspace: Option<anyremote_session::ViewerWorkspace>,
 }
 
 impl WindowLayout {
@@ -138,9 +139,15 @@ impl Client {
         let Some(entries) = viewer::layout::measure(anchor, viewers.into_iter()) else {
             return Ok(());
         };
+        let workspace = self
+            .core
+            .workspace_displays
+            .then(|| self.view.viewer.workspace())
+            .transpose()?;
         let state = &mut self.views.layout;
         state.sampled = Some(signature);
-        if state.same_layout(anchor, &entries)
+        if state.workspace == workspace
+            && state.same_layout(anchor, &entries)
             && !(state.retry_after_frame && state.sent != entries)
         {
             return Ok(());
@@ -150,6 +157,7 @@ impl Client {
             .checked_add(1)
             .context("window layout generation exhausted")?;
         let command = Control::SetMappedWindowLayout {
+            workspace: workspace.clone(),
             generation,
             anchor,
             windows: entries.clone(),
@@ -159,6 +167,7 @@ impl Client {
         state.generation = generation;
         state.anchor = anchor;
         state.sent = entries;
+        state.workspace = workspace;
         state.retry_after_frame = false;
         Ok(())
     }

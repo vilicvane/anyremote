@@ -147,11 +147,13 @@ pub(super) fn readback(
                 && match placement {
                     Placement::Arrange => !s.maximized,
                     Placement::Observe => m.plan.matches_observed_geometry(&s),
+                    Placement::Twin => true,
                 }
                 && s.owner.is_none()
                 && s.window == m.plan.outer
                 && [s.client.width(), s.client.height()] == m.plan.client
-                && crate::native::WorkArea::for_window(&m.target)? == m.plan.area,
+                && (placement == Placement::Twin
+                    || crate::native::WorkArea::for_window(&m.target)? == m.plan.area),
             "native layout did not settle at the planned geometry"
         );
         rects.push(s.client);

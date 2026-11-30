@@ -160,10 +160,15 @@ impl ControlRequest {
                 "invalid resize extent or attachment"
             ),
             Command::SetWindowViewport {
+                ref workspace,
                 attachment,
                 size,
                 dpi,
             } => {
+                if let Some(w) = workspace {
+                    w.validate()?;
+                }
+
                 anyhow::ensure!(
                     attachment != 0 && size.iter().all(|n| (64..=8192).contains(n)),
                     "invalid viewport extent or attachment"
@@ -171,10 +176,15 @@ impl ControlRequest {
                 validate_viewport_dpi(dpi)?;
             }
             Command::SetMappedWindowLayout {
+                ref workspace,
                 generation,
                 anchor,
                 ref windows,
             } => {
+                if let Some(w) = workspace {
+                    w.validate()?;
+                }
+
                 validate_mapped_window_layout(generation, anchor, windows)?;
             }
             Command::SetWindowMode {

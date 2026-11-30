@@ -317,6 +317,40 @@ mod native {
     }
 
     #[test]
+    fn client_taskbar_reservation_fits_the_window_on_the_actual_remote_monitor() {
+        if native_test_desktop::isolated(concat!(
+            module_path!(),
+            "::client_taskbar_reservation_fits_the_window_on_the_actual_remote_monitor"
+        )) {
+            return;
+        }
+        native_test_desktop::run(|| {
+            let _dpi = PhysicalPixels::new().unwrap();
+            let fixture = Fixture::new();
+            let area = WorkArea::for_window(&fixture.target).unwrap();
+            let original = fixture.target.snapshot().unwrap();
+            fixture.move_own(
+                area.work.left,
+                area.work.bottom - i32::try_from(original.window.height()).unwrap(),
+            );
+            let before = fixture.target.snapshot().unwrap();
+            let client_work = Rect {
+                bottom: area.work.bottom - 48,
+                ..area.work
+            };
+            let size = [before.client.width(), before.client.height()];
+            let plan = ResizePlan::fit_to(&before, size, area, client_work).unwrap();
+            assert_eq!(plan.outer.bottom, client_work.bottom);
+            apply_resize_plan(&fixture.target, &plan).unwrap();
+            fixture.seal();
+            let after = fixture.target.snapshot().unwrap();
+            assert_eq!(after.window, plan.outer);
+            assert_eq!([after.client.width(), after.client.height()], size);
+            assert_eq!(WorkArea::for_window(&fixture.target).unwrap(), area);
+        });
+    }
+
+    #[test]
     fn stale_baseline_or_work_area_is_rejected_before_any_write() {
         if native_test_desktop::isolated(concat!(
             module_path!(),

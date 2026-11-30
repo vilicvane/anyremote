@@ -29,9 +29,11 @@ pub(super) struct Receipt {
 pub(super) enum Placement {
     Arrange,
     Observe,
+    Twin,
 }
 
 pub(super) struct Transaction {
+    placement: Placement,
     connection: u64,
     request: RequestId,
     anchor: u64,
@@ -309,7 +311,7 @@ impl Runtime {
             ensure!(
                 target.id() == member.target.id()
                     && current.window == member.plan.outer
-                    && (layout.placement == Placement::Arrange
+                    && (layout.placement != Placement::Observe
                         || (member.plan.matches_observed_geometry(&current)
                             && WorkArea::for_window(&target)? == member.plan.area)),
                 "destination layout changed"
@@ -360,6 +362,7 @@ impl Runtime {
         connection: u64,
         anchor: u64,
         entries: &[Entry],
+        workspace: Option<&anyremote_session::ViewerWorkspace>,
     ) -> Result<(Placement, Vec<Member>)> {
         let active = self.active.as_ref().context("layout anchor retired")?;
         let anchor_index = entries
@@ -405,7 +408,9 @@ impl Runtime {
         let needs_native_layout = roots
             .iter()
             .any(|(_, s, work)| *work != area || s.maximized);
-        let placement = if needs_native_layout {
+        let placement = if workspace.is_some() {
+            Placement::Twin
+        } else if needs_native_layout {
             ensure!(
                 self.workspace_drag
                     && self.desktop_catalog_revision().is_some()
@@ -429,6 +434,29 @@ impl Runtime {
                 geometry::project(entries, &shapes, anchor_index, area.work, margin)?
             }
             Placement::Observe => shapes.into_iter().map(|(outer, _)| outer).collect(),
+            Placement::Twin => {
+                let origin = workspace.expect("twin layout").anchor_origin;
+                entries
+                    .iter()
+                    .zip(&shapes)
+                    .map(|(entry, (outer, client))| {
+                        let left = i64::from(origin[0])
+                            + i64::from(entry.origin[0])
+                            + i64::from(outer.left)
+                            - i64::from(client.left);
+                        let top = i64::from(origin[1])
+                            + i64::from(entry.origin[1])
+                            + i64::from(outer.top)
+                            - i64::from(client.top);
+                        Ok(anyremote_windows_control::Rect {
+                            left: i32::try_from(left)?,
+                            top: i32::try_from(top)?,
+                            right: i32::try_from(left + i64::from(outer.width()))?,
+                            bottom: i32::try_from(top + i64::from(outer.height()))?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
         };
         let members = roots
             .into_iter()
@@ -445,13 +473,14 @@ impl Runtime {
         Ok((placement, members))
     }
 
-    pub(in crate::runtime) fn begin_window_layout(
+    pub(in crate::runtime) fn begin_display_window_layout(
         &mut self,
         connection: u64,
         request: RequestId,
         generation: u64,
         anchor: u64,
         entries: Vec<Entry>,
+        workspace: Option<&anyremote_session::ViewerWorkspace>,
     ) -> Result<()> {
         self.require_observed()?;
         self.require_selected(connection, anchor)?;
@@ -494,7 +523,15 @@ impl Runtime {
         ensure!(generation > *last, "layout generation is stale");
         *last = generation;
         self.viewport.layout_receipt = None;
-        let (placement, members) = self.layout_members(connection, anchor, &entries)?;
+        if let Some(workspace) = workspace {
+            self.confirm_workspace_displays(connection, workspace)?;
+        } else {
+            ensure!(
+                self.viewport.twins.is_none(),
+                "workspace coordinates are required"
+            );
+        }
+        let (placement, members) = self.layout_members(connection, anchor, &entries, workspace)?;
         if placement == Placement::Observe {
             let windows = batch::readback(&members, anchor, placement)?;
             self.viewport.layout_receipt = Some(Receipt {
@@ -563,6 +600,7 @@ impl Runtime {
             return Err(e);
         }
         self.viewport.layout = Some(Transaction {
+            placement,
             connection,
             request,
             anchor,
@@ -618,7 +656,7 @@ impl Runtime {
                 self.state
                     .attachment(t.connection, member.entry.attachment)?;
             }
-            batch::readback(&t.members, t.anchor, Placement::Arrange)
+            batch::readback(&t.members, t.anchor, t.placement)
         });
         let event = match measured {
             Ok(windows) => {
@@ -627,7 +665,7 @@ impl Runtime {
                     anchor: t.anchor,
                     generation: t.generation,
                     members: std::mem::take(&mut t.members),
-                    placement: Placement::Arrange,
+                    placement: t.placement,
                 });
                 ServerEvent::MappedWindowLayout {
                     request_id: t.request,

@@ -266,6 +266,9 @@ fn free_connector(
 }
 
 impl DisplayPool {
+    pub(crate) fn in_use(&self) -> bool {
+        self.0.strong_count() != 0
+    }
     pub(crate) fn take_changed(&self) -> bool {
         self.0
             .upgrade()

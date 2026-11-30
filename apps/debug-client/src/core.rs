@@ -149,6 +149,7 @@ pub(crate) struct ClientCore {
     pub window_close: bool,
     pub mapped_pointer_gestures: bool,
     pub mapped_window_layout: bool,
+    pub workspace_displays: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -218,6 +219,7 @@ impl ClientCore {
             window_close: false,
             mapped_pointer_gestures: false,
             mapped_window_layout: false,
+            workspace_displays: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -1128,6 +1130,7 @@ impl ClientCore {
         self.window_close = false;
         self.mapped_pointer_gestures = false;
         self.mapped_window_layout = false;
+        self.workspace_displays = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1440,6 +1443,8 @@ impl ClientCore {
                 window_close,
                 mapped_pointer_gestures,
                 mapped_window_layout,
+
+                workspace_displays,
                 desktop_text,
                 microphone,
                 ..
@@ -1451,6 +1456,7 @@ impl ClientCore {
                 self.window_close = *window_close;
                 self.mapped_pointer_gestures = *mapped_pointer_gestures;
                 self.mapped_window_layout = *mapped_window_layout;
+                self.workspace_displays = *workspace_displays;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

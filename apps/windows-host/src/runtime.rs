@@ -506,6 +506,9 @@ pub(crate) fn run(
             let layout_finished = runtime.advance_window_layout();
             runtime.advance_parked_placements(viewport_display_changed || layout_finished);
             runtime.poll_cleanup(viewport_display_changed || layout_finished);
+            if runtime.authority.allowed() {
+                runtime.restore_workspace_displays().ok();
+            }
             runtime.confirm_session_cleanup()?;
             runtime.advance_window_attaches();
             runtime.advance_view_selection();
@@ -758,6 +761,12 @@ impl Runtime {
                             desktop_text: false,
                             mapped_pointer_gestures: false,
                             mapped_window_layout: self.authority.allowed(),
+                            workspace_displays: self.workspace_drag
+                                && crate::remote_display::TwinDisplays::open(
+                                    &self.authority,
+                                    connection,
+                                )
+                                .is_ok(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1076,18 +1085,34 @@ impl Runtime {
                 self.begin_window_mode(connection, request.id, attachment, generation, action)?;
             }
             Command::SetMappedWindowLayout {
+                workspace,
                 generation,
                 anchor,
                 windows,
             } => {
-                self.begin_window_layout(connection, request.id, generation, anchor, windows)?;
+                self.begin_display_window_layout(
+                    connection,
+                    request.id,
+                    generation,
+                    anchor,
+                    windows,
+                    workspace.as_ref(),
+                )?;
             }
             Command::SetWindowViewport {
+                workspace,
                 attachment,
                 size,
                 dpi,
             } => {
-                self.begin_viewport(connection, request.id, attachment, size, Some(dpi))?;
+                self.begin_display_viewport(
+                    connection,
+                    request.id,
+                    attachment,
+                    size,
+                    Some(dpi),
+                    workspace,
+                )?;
             }
             Command::RequestWindowClose { attachment } => {
                 self.close_mapped_root(connection, request.id, attachment)?;

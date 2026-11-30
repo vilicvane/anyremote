@@ -11,8 +11,10 @@ use std::{
     rc::{Rc, Weak},
 };
 mod topology;
+mod twin;
 use topology::Layout;
 pub(crate) use topology::{DisplayPool, Path, PathLease};
+pub(crate) use twin::TwinDisplays;
 use windows::{
     Win32::{
         Devices::{
