@@ -241,3 +241,25 @@ impl RelatedWindows {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod placement_tests {
+    use super::Anchor;
+
+    #[test]
+    fn project_a_related_client_from_its_source_pixels_to_the_local_monitor() {
+        let anchor = Anchor {
+            source: [182, 182, 1295, 809],
+            origin: [403, 199],
+            size: [1113, 627],
+        };
+        assert_eq!(anchor.project([0, 0, 1113, 627]), Some([221, 17]));
+        let scaled = Anchor {
+            source: [-1000, 300, 0, 1100],
+            origin: [50, -60],
+            size: [1500, 1200],
+        };
+        assert_eq!(scaled.project([-1330, 460, -330, 1260]), Some([-445, 180]));
+        assert_eq!(scaled.project([i32::MAX, 0, i32::MAX, 1]), None);
+    }
+}
