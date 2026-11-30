@@ -502,6 +502,14 @@ ID4 和 UI2 在 4K、200% 下仅映射 Terminal 的两扇窗口。客户端指�
 
 新 B 出现在目录时，另一扇映射可能仍在调整尺寸。Host 在此期间保留原打开请求，并在操作结束后重新检查窗口身份和授权；原生回归覆盖了这一时序。双机连续拆开、替换 B、再合并的过程中，各次新 B 均自动映射。最后一次合并后的实际按键和两处捕获由同一断言核实。[源窗口与标签](../artifacts/post-split-drag-20261130/tabreturn18/center.jsonl) · [后续输入](../artifacts/post-split-drag-20261130/tabreturn18/typed.jsonl)
 
+#### 重叠时区分标签和空标题栏
+
+在工作站的 200% 映射中，一次从前窗拖向后窗的松手实际到达 (1549,435)。随后在同一目标 HWND 读取 UI Automation 几何，标签横向占 [824,1320)，包含按钮的整个 Tab 控件占 [816,1450)。松手点在控件右侧 99 个物理像素。此几何采样晚于松手，不能用于判定同一连接的其他手势。[当时的松手回执](../artifacts/twin-displays-20261130/a9457/drop-report-01.out) · [目标控件回读](../artifacts/twin-displays-20261130/a9457/drop-roles-read.out)
+
+在 ID4 原版 Terminal 上按同一相对位置重叠放置两扇窗。从前窗的 B 拖到后窗标题栏，等 160 毫秒再松手，鼠标命中 A，B 仍然独立，并换了 HWND。把终点移到 A 标签文字的中央，保持相同等待，原 A 窗内出现 A、B 两页；两次均已释放鼠标。[标题栏空白](../artifacts/twin-displays-20261130/drop-row/native-physical21blank.log) · [标签中央](../artifacts/twin-displays-20261130/drop-row/native-physical21center.log) · [最终标签顺序](../artifacts/twin-displays-20261130/drop-row/read-physical.jsonl)
+
+双机回归脚本支持将同一轮的两次松手一起验收。提供 `-AdjacentGesture` 与 `-AfterAdjacentRelease` 后，脚本检查第一次原生终点在现有标签右侧且窗口仍分开，第二次原生终点在该标签上且合并到原窗口，然后检查实际收键。两次之间的目标外框和合并前的标签位置必须稳定。
+
 ### 截图快捷键接管鼠标
 
 测试机上注册了一个全局快捷键，分别模拟只复制画面，以及弹出选区窗口并接管捕获。第一种情况下，客户端忽略只在本地处理的按键，原拖动仍能完成跨窗投放。第二种情况下，客户端撤销拖影，Host 在独占工作区内核对原按下和系统拖放捕获，发起取消并释放按键。WinRT 源程序连续三次读回 Copy、None、Copy，接收窗只收到了两次数据，最后一次在原映射上完成。具体截图软件可通过不同方式处理全局热键，此处验证了上述两种行为。[源应用回调](../artifacts/detached-feedback-20261130/paired-dispatch16/release-xaml.log) · [接收窗投放记录](../artifacts/detached-feedback-20261130/paired-dispatch16/receiver.jsonl)
