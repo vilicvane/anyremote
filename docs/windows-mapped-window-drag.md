@@ -445,3 +445,19 @@ Host `83cfd7c` 在 Windows 确认接收按下之后，对该源线程新建一�
 窗口自然销毁时，实例可以暂时没有任何映射。一次真实单标签拆窗中，第 93 次目录发布关闭旧 B，客户端随即查到了一份缺少 B 的完整列表，第 116 次发布才出现新 B。客户端跨过这个空档等待实例后续的窗口事件。用两个发行包再次操作，旧窗口 16 和新窗口 289 分属不同的应用授权 ID。源端确认新 B 属于同一进程并已释放鼠标，客户端只自动映射新 B，画面可读到标签专属的正文。[旧版有序事件](../artifacts/drag-outside-20261129/follow-trace-01/replacement.jsonl) · [源端窗口及捕获](../artifacts/drag-outside-20261129/paired-final-replacement.json) · [客户端实际画面](../artifacts/mapped-drag-exit-20261129/de-final-single-picture/before.png)
 
 在普通多窗口编辑器中，从映射的编辑窗口按 Ctrl+N，新窗口在本地前台显示，原有其他窗口保留在列表。切回启动器后，再从源端新建窗口，三扇映射均保持后台。手动关闭所有编辑器映射后再创建第八扇编辑器窗口，启动器列出了它，本地仅保留原有的 Terminal 映射。[编辑器实际画面](../artifacts/mapped-drag-exit-20261129/de-final-editor-picture/before.png) · [后台窗口与前台状态](../artifacts/mapped-drag-exit-20261129/de-final-background-inventory/geometry.json) · [发行包验收记录](../artifacts/mapped-drag-exit-20261129/follow-acceptance.json)
+
+## 独占工作区内的单窗口拖动
+
+测试时，客户端从启动器只打开一扇带 A、B 两个标签的 Windows Terminal。远端 Host 以 `--desktop --workspace-drag` 授予该独占工作区拖动权限。按下来自 B 标签，窗外的最后一次移动和松手保留有符号的窗口相对坐标。Host 换算为实际显示器像素，在同一次系统拖动上交付松手。Terminal 自己拆出 B 后，新根通过目录和正常的 Attach 自动映射。[工作区授权](windows-session.md)
+
+在两台 Windows 测试机上，先让另一款应用占据远端前台，再从单窗映射的 B 标签向左快速拖出 76 像素。远端收到松手，原根只含 A，新根只含 B。客户端以原窗的实际呈现位置为基准摆放新窗，保留远端两窗之间的相对位移。本地 B 的客户区原点为 (221,17)，A 为 (403,199)。在 B 中第一次点击后立即输入 `6`，源端只有 B 收到。[客户端手势](../artifacts/mapped-drag-exit-20261129/de-rel-e8-left/trace.json) · [新窗位置](../artifacts/mapped-drag-exit-20261129/de-rel-e8-first/geometry.json) · [源端标签与输入](../artifacts/source-drag-feedback-20261130/read-left-key-a.jsonl)
+
+另一次将源窗放在远端主屏右下角，从标签栏拖到副屏的 (1980,673) 松手。客户端当时仍只映射 Terminal。Windows 自然拆窗，左键已抬起，源线程和前台线程均无鼠标捕获。B 自动映射，随后的首次点击和数字也只到了 B。[窗外轨迹](../artifacts/mapped-drag-exit-20261129/de-e8-edge-right/trace.json) · [实际松手位置](../artifacts/source-drag-feedback-20261130/read-edge-release.jsonl) · [后续输入](../artifacts/source-drag-feedback-20261130/read-edge-key.jsonl)
+
+单窗映射还用独立的 XAML 拖放源做了相同物理落点的对照。拖到源窗自己的绿色接收区，应用收到 Copy。两个停点的客户端截图显示灰色拖影依次经过两处像素，松手后两处都恢复底色。随后在窗外 76 像素的 (2908,291) 快速松手，落点显示壁纸时，源操作自行完成并返回 None。把另一个进程的接收窗口放在同一点，重复手势，此次源返回 Copy，接收进程恰好收到一次包含预期测试文本的 Drop。测试期间客户端始终只显示源应用。两笔窗外松手后远端左键与两条输入队列的鼠标捕获都已释放。[拖影逐帧取色](../artifacts/mapped-drag-exit-20261129/source-operation/de-e8-xaml-in-true/visual-samples.json) · [同像素两种投放结果](../artifacts/source-drag-feedback-20261130/paired-workspace-37ef57b.json)
+
+两扇 Terminal 都已映射时，点击后台的 B 并立即打字，需要等 B 的画面与实际前台相符。客户端按下时先确认 B 对应的窗口布局，保留同一笔点击之后的键盘顺序。Host 在提交键盘批次以前若发现窗口目录刚刚更新，会重新观察当前目标。实测连续四次从前台 A 转到 B，B 每次恰好多收到一个数字，A 始终为空。[首次点击](../artifacts/source-drag-feedback-20261130/read-f548-first.jsonl) · [第四次点击](../artifacts/source-drag-feedback-20261130/read-f548-bg3.jsonl)
+
+鼠标可以在选择 B 的第一次按下时直接起拖。实测从后台的单标签 B 向左拖出 62 像素，实际松手点为 (75,278)。原 B 被 Terminal 自己的新根替换，A 保持打开，源端鼠标捕获归零。向上拖过远端所有显示器时，Host 把请求点 (278,-62) 投到最近可达的 (278,0)。Terminal 再次替换 B，新映射的第一次点击后立即打出的数字只到 B。[后台首拖](../artifacts/mapped-drag-exit-20261129/de-f548-cold-left/trace.json) · [真实松手](../artifacts/source-drag-feedback-20261130/read-f548-left-up.jsonl) · [屏幕上缘](../artifacts/source-drag-feedback-20261130/read-f548-top-up.jsonl) · [随后输入](../artifacts/source-drag-feedback-20261130/read-f548-top-key.jsonl)
+
+单标签窗口被替换后，有一次第一次点击时源端光标仍停在上次松手点，B 也没有收到数字。该次未记录普通点击的逐请求回执，原因尚未确定。按相同窗口位置和层序复测，在原样发行客户端连续三次拆窗后，第一次点击均到达新的 B，B 各收到一个数字，A 没有收到输入。第二次在新窗出现后等了 21 秒再点击。[第一次复测](../artifacts/source-drag-feedback-20261130/read-rl548za.jsonl) · [延后点击](../artifacts/source-drag-feedback-20261130/read-rl548zb.jsonl) · [第三次复测](../artifacts/source-drag-feedback-20261130/read-rl548zc.jsonl)
