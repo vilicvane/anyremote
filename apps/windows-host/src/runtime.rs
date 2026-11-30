@@ -613,6 +613,33 @@ impl Runtime {
         self.check_observed()
     }
 
+    fn window_revision_advanced(&self) -> bool {
+        self.catalog_fault.is_none()
+            && self.observation_recovery.is_none()
+            && self.observed_desktop_revision == self.desktop_catalog_revision()
+            && self.observed != self.tracker.revision()
+    }
+
+    fn finish_key_observation(&mut self, connection: u64, request: u64) -> Result<()> {
+        // Focus changes can post a WinEvent just after a complete catalog read.
+        // Take one fresh observation before consuming the input sequence. The
+        // native receiver still validates the focused window for each key.
+        if !self.window_revision_advanced() {
+            return self.check_observed();
+        }
+        let previous = self.observed;
+        self.observe();
+        let result = self.check_observed();
+        crate::diagnostic!(
+            "{}",
+            serde_json::json!({
+                "event": "keyboard_catalog_refresh", "connection_id": connection, "request_id": request,
+                "previous_revision": previous, "observed_revision": self.observed, "ready": result.is_ok(),
+            })
+        );
+        result
+    }
+
     fn check_observed(&self) -> Result<()> {
         if self.catalog_fault.is_some()
             || self.observation_recovery.is_some()
@@ -1341,6 +1368,7 @@ impl Runtime {
         };
         let mut cleanup = None;
         let mut button_changed = false;
+        let mut rejection_code = ErrorCode::InputRejected;
         let previous_lease = self.state.snapshot().lease;
         let layout_up = request.gesture.is_some()
             && self.owns_layout_sample(connection, request)
@@ -1376,8 +1404,24 @@ impl Runtime {
                         "display observation is unavailable"
                     );
                 } else {
-                    self.require_observed()
-                        .map_err(|error| self.held_observation_error(held.as_ref(), error))?;
+                    self.observe();
+                    if matches!(&request.command, InputCommand::Keyboard { events, .. }
+                        if events.iter().all(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })))
+                    {
+                        if let Err(error) =
+                            self.finish_key_observation(connection, request.id.get())
+                        {
+                            if self.window_revision_advanced() {
+                                rejection_code = ErrorCode::Busy;
+                            }
+                            return Err(error.context(
+                                "keyboard batch not submitted during window observation",
+                            ));
+                        }
+                    } else {
+                        self.check_observed()
+                            .map_err(|error| self.held_observation_error(held.as_ref(), error))?;
+                    }
                     if let Some(active) = &self.active
                         && let ViewResources::Window(view) = &active.view
                     {
@@ -1655,7 +1699,7 @@ impl Runtime {
             Err(error) => (
                 None,
                 InputOutcome::Rejected {
-                    error: Self::failure(ErrorCode::InputRejected, error),
+                    error: Self::failure(rejection_code, error),
                 },
             ),
         };

@@ -41,6 +41,40 @@ fn prepared() -> Fixture {
     fixture
 }
 
+#[test]
+fn key_preflight_refreshes_a_superseded_catalog_before_consuming_input() {
+    if isolated("recovery::key_preflight_refreshes_a_superseded_catalog_before_consuming_input") {
+        return;
+    }
+    let mut fixture = prepared();
+    let host = &mut fixture.host;
+    let revision = host.tracker.revision();
+    let input = host.active.as_ref().unwrap().input_snapshot();
+    let generation = host.observation_generation;
+    assert!(host.window_revision_advanced());
+    let result = host.finish_key_observation(fixture.connection, 1);
+    assert!(host.observed >= revision);
+    assert_eq!(host.observation_generation, generation + 1);
+    if let Err(error) = result {
+        // Another real event may have reached the tracker during this read.
+        assert!(host.window_revision_advanced(), "{error:#}");
+    }
+    assert_eq!(host.active.as_ref().unwrap().input_snapshot(), input);
+    assert_eq!(
+        host.state.snapshot().lease,
+        LeaseState::Held { attachment: 1 }
+    );
+
+    // An incomplete catalog must finish its existing recovery. A keyboard
+    // request cannot take a second sample to revive a released controller.
+    native_test_desktop::location_marker(&host.tracker, &fixture.targets[0]);
+    host.observe_with(|_| Err(ControlError::StateChanged.into()));
+    assert!(host.observation_recovery.as_ref().unwrap().cleanup_started);
+    let generation = host.observation_generation;
+    assert!(host.finish_key_observation(fixture.connection, 2).is_err());
+    assert_eq!(host.observation_generation, generation);
+}
+
 fn fail(fixture: &mut Fixture, error: ControlError, proof: bool) {
     fixture.host.observe_with_gesture(
         |_| Err(error.into()),
