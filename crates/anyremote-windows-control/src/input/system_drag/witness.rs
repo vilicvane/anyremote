@@ -389,6 +389,11 @@ impl Witness {
         press: u64,
         receiver: HWND,
     ) -> Result<Observation, Error> {
+        // Workspace routing checks the actual landing on each input. Drop any
+        // target retained by a preceding mapped-window observation before we
+        // start ignoring ENTER/LEAVE. Keep the original source and capture.
+        self.target = None;
+        self.model.entered = None;
         let deadline = Instant::now() + Duration::from_millis(60);
         loop {
             let observation = self.observe_events(press, receiver, true)?;

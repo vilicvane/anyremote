@@ -310,6 +310,17 @@ fn real_hook_delivers_own_source_target_and_capture_lifecycle() {
         );
         child.event(EVENT_OBJECT_DRAGENTER);
         wait(&mut witness, &tracker, receiver.0, Observation::InTarget);
+        // Switch from a mapped target to independently validated workspace
+        // pixels with its LEAVE queued. The original source still owns the drag.
+        child.event(EVENT_OBJECT_DRAGLEAVE);
+        assert_eq!(
+            witness.observe_source(1, receiver.0).unwrap(),
+            Observation::SourceCaptured
+        );
+        assert_eq!(
+            witness.observe(1, receiver.0).unwrap(),
+            Observation::SourceCaptured
+        );
         // SAFETY: Releases only this private thread's own capture.
         unsafe { ReleaseCapture().unwrap() };
         child.event(EVENT_OBJECT_DRAGCOMPLETE);
