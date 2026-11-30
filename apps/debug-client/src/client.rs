@@ -1868,6 +1868,7 @@ impl Client {
                 }
             }
         }
+        self.finish_source_activation()?;
         self.apply_effects()
     }
     fn refresh_status(&mut self) {

@@ -9,12 +9,20 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc as channel,
 };
+use windows::Win32::Foundation::POINT;
 #[path = "layout/native.rs"]
 mod batch;
 mod geometry;
 #[cfg(test)]
 mod tests;
 use batch::Member;
+
+pub(super) struct Receipt {
+    connection: u64,
+    anchor: u64,
+    generation: u64,
+    members: Vec<Member>,
+}
 
 pub(super) struct Transaction {
     connection: u64,
@@ -125,8 +133,114 @@ impl Viewports {
 }
 
 impl Runtime {
+    fn checked_layout(&self, connection: u64, anchor: u64) -> Result<&Receipt> {
+        self.require_selected(connection, anchor)?;
+        let receipt = self
+            .viewport
+            .layout_receipt
+            .as_ref()
+            .filter(|r| r.connection == connection && r.anchor == anchor)
+            .context("no acknowledged layout for this selection")?;
+        for member in &receipt.members {
+            let id = self
+                .state
+                .attachment(connection, member.entry.attachment)?
+                .target
+                .window_id();
+            ensure!(
+                id == Some(member.target.id().value()),
+                "layout attachment was replaced"
+            );
+        }
+        Ok(receipt)
+    }
+
+    pub(in crate::runtime) fn landing_generation(
+        &self,
+        connection: u64,
+        anchor: u64,
+    ) -> Option<u64> {
+        let layout = self.checked_layout(connection, anchor).ok()?;
+        batch::readback(&layout.members, anchor).ok()?;
+        Some(layout.generation)
+    }
+
+    /// Resolve the destination's own presented pixel. A local gap has no
+    /// eligible screen destination, even if the source happens to hold capture.
+    pub(in crate::runtime) fn layout_pixel(
+        &self,
+        connection: u64,
+        anchor: u64,
+        generation: u64,
+        over: Option<anyremote_session::MappedPointerPoint>,
+    ) -> Result<Option<(TrackedWindow, anyremote_windows_control::ScreenPoint)>> {
+        use anyremote_windows_control::ScreenPoint;
+        let layout = self.checked_layout(connection, anchor)?;
+        ensure!(layout.generation == generation, "layout generation changed");
+        let _dpi = native::PhysicalPixels::new()?;
+        let Some(over) = over else {
+            return Ok(None);
+        };
+        let member = layout
+            .members
+            .iter()
+            .find(|m| m.entry.attachment == over.attachment)
+            .context("destination is outside the acknowledged layout")?;
+        let stream = if over.attachment == anchor {
+            &self
+                .active
+                .as_ref()
+                .context("source retired")?
+                .view
+                .window()?
+                .stream
+        } else {
+            &self
+                .parallel
+                .parked
+                .get(&over.attachment)
+                .context("destination detached")?
+                .stream
+        };
+        let (target, current) = stream.layout_root(over.mapping_id)?;
+        ensure!(
+            target.id() == member.target.id() && current.window == member.plan.outer,
+            "destination layout changed"
+        );
+        let (_, local) = stream.hit_point(over.mapping_id, over.point)?;
+        let point = POINT {
+            x: current
+                .client
+                .left
+                .checked_add(local.x)
+                .context("layout x overflow")?,
+            y: current
+                .client
+                .top
+                .checked_add(local.y)
+                .context("layout y overflow")?,
+        };
+        // SAFETY: value-only hit and parent queries on the current input desktop.
+        let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        Ok((hit == target.hwnd()).then_some((
+            target,
+            ScreenPoint {
+                x: point.x,
+                y: point.y,
+            },
+        )))
+    }
+
     pub(in crate::runtime) fn forget_layout_connection(&mut self, connection: u64) {
         self.viewport.layout_generations.remove(&connection);
+        if self
+            .viewport
+            .layout_receipt
+            .as_ref()
+            .is_some_and(|r| r.connection == connection)
+        {
+            self.viewport.layout_receipt = None;
+        }
         if let Some(t) = &self.viewport.layout
             && t.connection == connection
         {
@@ -187,7 +301,12 @@ impl Runtime {
             roots.push((target, before));
         }
         let area = area.context("empty layout")?;
-        let outers = geometry::project(entries, &shapes, anchor_index, area.work)?;
+        let dpi = roots[anchor_index].1.dpi;
+        // SAFETY: read the system drag threshold at the anchor's known DPI.
+        let margin = [SM_CXDRAG, SM_CYDRAG].map(|axis| unsafe {
+            windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(axis, dpi).max(1) as u32
+        });
+        let outers = geometry::project(entries, &shapes, anchor_index, area.work, margin)?;
         roots
             .into_iter()
             .zip(outers)
@@ -250,6 +369,7 @@ impl Runtime {
             .or_default();
         ensure!(generation > *last, "layout generation is stale");
         *last = generation;
+        self.viewport.layout_receipt = None;
         let members = self.layout_members(connection, anchor, &entries)?;
         let permit = self.authority.mode_permit(false)?;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -337,7 +457,7 @@ impl Runtime {
                 return false;
             }
         };
-        let t = self.viewport.layout.take().unwrap();
+        let mut t = self.viewport.layout.take().unwrap();
         let owned =
             self.viewport
                 .finish_layout_members(t.anchor, &t.members, entered && result.is_ok());
@@ -357,12 +477,20 @@ impl Runtime {
             batch::readback(&t.members, t.anchor)
         });
         let event = match measured {
-            Ok(windows) => ServerEvent::MappedWindowLayout {
-                request_id: t.request,
-                generation: t.generation,
-                anchor: t.anchor,
-                windows,
-            },
+            Ok(windows) => {
+                self.viewport.layout_receipt = Some(Receipt {
+                    connection: t.connection,
+                    anchor: t.anchor,
+                    generation: t.generation,
+                    members: std::mem::take(&mut t.members),
+                });
+                ServerEvent::MappedWindowLayout {
+                    request_id: t.request,
+                    generation: t.generation,
+                    anchor: t.anchor,
+                    windows,
+                }
+            }
             Err(e) => ServerEvent::Error {
                 request_id: t.request,
                 attachment: Some(t.anchor),

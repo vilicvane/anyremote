@@ -166,6 +166,87 @@ pub(super) fn reset(core: &mut ClientCore) -> (RequestId, u64, u64) {
     (input.id, sequence, core.input.epoch())
 }
 
+#[cfg(windows)]
+#[test]
+fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
+    let mut core = active();
+    let mut drag = crate::viewer::SourceDrag::test_press();
+    let hit = id(2);
+    core.wire = hit.get();
+    let source = core.attachment.clone().unwrap();
+    let target = Attachment {
+        id: 11,
+        target: ViewTarget::Window {
+            app_id: 2,
+            window_id: 21,
+        },
+        ..source
+    };
+    core.retained.insert(target.id, target.clone());
+    core.mapped_window_layout = true;
+    let now = Instant::now();
+    let epoch = drag.epoch;
+    let button = |down, point| InputCommand::Button {
+        epoch,
+        mapping_id: 7,
+        point,
+        button: anyremote_session::Button::Left,
+        down,
+    };
+    let down = core
+        .send_bound_input(vec![0], button(true, [18, 24]), Some(hit), None, now)
+        .unwrap();
+    drag.bind_landing(down, vec![source.id, target.id]);
+
+    let b = MappedPointerPoint {
+        attachment: target.id,
+        mapping_id: 38,
+        point: [140, 105],
+    };
+    assert!(drag.move_at(10, [466, 306], None));
+    // The OS delivered UP at B without a separate MOVE at the release pixel.
+    let release_point = drag
+        .finish_motion(10, [1097, 390], Some(b), [519, 205])
+        .unwrap();
+    assert_eq!(release_point, [1116, 236]);
+    for expected in [[695, 180], release_point] {
+        let (query, sample) = drag.next(true).unwrap();
+        assert_eq!(sample.point, expected);
+        let command = InputCommand::PointerMove {
+            epoch: drag.epoch,
+            mapping_id: 7,
+            point: sample.point,
+        };
+        core.send_bound_input(vec![0], command, Some(query), sample.landing, now)
+            .unwrap();
+    }
+    let up = button(false, release_point);
+    let landing = drag.landing(Some(b));
+    core.send_bound_input(vec![0], up.clone(), None, landing, now)
+        .unwrap();
+    let inputs: Vec<_> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Input(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs.len(), 4);
+    for (r, over) in inputs[1..].iter().zip([None, Some(b), Some(b)]) {
+        r.validate().unwrap();
+        assert_eq!(r.attachment, source.id);
+        assert_eq!(r.gesture, Some(PointerGestureSample { press: down, over }));
+    }
+    assert_eq!(inputs[2].observe_root_drag, Some(hit));
+    assert_eq!(inputs[3].command, up);
+    core.retained.remove(&target.id);
+    assert!(
+        core.send_bound_input(vec![0], up, None, landing, now)
+            .is_err()
+    );
+}
+
 #[test]
 fn mapped_pointer_keeps_the_press_origin_across_destinations_and_on_release() {
     use crate::input_state::Pointer;
@@ -308,6 +389,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
         .control(
             0,
             Command::WindowHitTest {
+                layout_generation: None,
                 attachment: 10,
                 mapping_id: 1,
                 window_id: 20,
@@ -327,6 +409,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             supports_root_drag: true,
             supports_ordered_release: false,
             supports_source_landing: false,
+            layout_generation: None,
             preserves_drag_modifiers: false,
         },
         now,

@@ -53,6 +53,10 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
+    pub(super) fn into_cleanup_queue(self) -> CleanupQueue {
+        CleanupQueue::new(self.thread, self.tid)
+    }
+
     pub(super) fn bind(origin: &PointerOrigin, capture: HWND) -> Result<Self, Error> {
         queues(origin, capture)?;
         let (pid, tid) = window_identity(capture)?;
@@ -134,6 +138,33 @@ impl Receiver {
         }
         alive(self.process.0)?;
         alive(self.thread.0)
+    }
+}
+
+/// Retains the receiver's original kernel thread. This observation can veto
+/// cleanup even if foreground and source are now attached to other queues.
+pub(super) struct CleanupQueue {
+    thread: OwnedHandle,
+    tid: u32,
+}
+
+impl CleanupQueue {
+    pub(super) fn new(thread: OwnedHandle, tid: u32) -> Self {
+        Self { thread, tid }
+    }
+
+    pub(super) fn ensure_idle(&self) -> Result<(), Error> {
+        // SAFETY: The retained handle has SYNCHRONIZE access. A dead thread
+        // cannot capture; its numeric ID must never attest a replacement.
+        match unsafe { WaitForSingleObject(self.thread.0, 0) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT if gui(self.tid)?.hwndCapture.0.is_null() => Ok(()),
+            WAIT_TIMEOUT => Err(Error::CleanupPending),
+            _ => Err(Error::native(
+                "observe retiring drag thread",
+                windows::core::Error::from_thread(),
+            )),
+        }
     }
 }
 

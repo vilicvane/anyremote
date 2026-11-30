@@ -547,7 +547,9 @@ fn expiry_scope_change_release_and_disconnect_cancel_the_queued_up() {
 fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
     with_pending(|runtime, target, scope, events| {
         runtime.hit_tests.drag.active = Some(Press {
+            layout: None,
             query: Query {
+                layout_generation: None,
                 connection: scope.connection,
                 request: scope.hit,
                 attachment: scope.attachment,

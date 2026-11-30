@@ -26,6 +26,9 @@ mod gesture;
 #[cfg(test)]
 mod held_move_tests;
 mod root_motion;
+mod source_capture;
+mod workspace_drag;
+pub use workspace_drag::{DragWorkspace, WorkspaceDragInput};
 pub(crate) mod system_drag;
 use capture::PointerOrigin;
 pub use desktop_input::DesktopInputController;
@@ -308,6 +311,7 @@ struct Gate {
     pointer_targets: Vec<PointerTarget>,
     scope: Vec<TrackedWindow>,
     gesture: DesktopGesture,
+    retiring_drag: Option<system_drag::RetiringDrag>,
 }
 impl Gate {
     fn clean(&self) -> bool {
@@ -367,8 +371,10 @@ pub struct InputController {
     buttons: Buttons,
     // Provenance only. Buttons remains the sole accepted-DOWN state.
     pointer_targets: Vec<(Button, PointerTarget)>,
+    captured_control: Option<source_capture::Position>,
     gesture: RefCell<DesktopGesture>,
     system_drag: RefCell<Option<system_drag::Drag>>,
+    retiring_drag: Option<system_drag::RetiringDrag>,
     observe_drag_visuals: bool,
     // Some providers emit their native drag lifecycle only while a UIA
     // client is listening. This subscription has no input authority.
@@ -431,8 +437,10 @@ impl InputController {
             }),
             buttons: Buttons::default(),
             pointer_targets: Vec::new(),
+            captured_control: None,
             gesture: RefCell::default(),
             system_drag: RefCell::default(),
+            retiring_drag: None,
             observe_drag_visuals: false,
             _drag_interest: drag_interest,
             scope,
@@ -690,6 +698,7 @@ impl InputController {
                     motion: Some(motion),
                 },
             )?;
+            self.captured_control = None;
             self.pointer_targets.push((
                 button,
                 PointerTarget::Window(target, WindowMotion::new(geometry)),
@@ -1067,6 +1076,7 @@ impl InputController {
                 },
             )?;
             if let Some((_, target)) = prepared {
+                self.captured_control = None;
                 self.pointer_targets.push((
                     button,
                     PointerTarget::Window(target, WindowMotion::new(geometry)),
@@ -1131,6 +1141,7 @@ impl InputController {
     }
 
     fn submit_button_up(&mut self, button: Button) -> Result<(), Error> {
+        self.captured_control = None;
         self.buttons.set(
             button,
             false,
@@ -1185,6 +1196,7 @@ impl InputController {
     /// If cancellation fails, buttons remain owned instead of completing a click.
     /// Failed releases stay owned and can be retried on the original desktop.
     pub fn release_all(&mut self) -> Result<(), CleanupError> {
+        self.captured_control = None;
         let keyboard = self.keyboard.release_all().err();
         let pointer = self.release_pointer().err();
         if keyboard.is_none() && pointer.is_none() {
@@ -1250,7 +1262,12 @@ impl InputController {
         };
         if !gate.buttons.is_empty() {
             let cancel = desktop.ensure_active().and_then(|()| {
-                cancel_pointer(&gate.pointer_targets, &gate.scope, &mut gate.gesture)
+                cancel_pointer(
+                    &gate.pointer_targets,
+                    &gate.scope,
+                    &mut gate.gesture,
+                    gate.retiring_drag.as_ref(),
+                )
             });
             if let Err(error) = cancel {
                 pointer = Some(error);
@@ -1263,6 +1280,9 @@ impl InputController {
                         false
                     }
                 });
+                if !gate.buttons.contains(&Button::Left) {
+                    gate.retiring_drag = None;
+                }
             }
         }
         if keyboard.is_none() && pointer.is_none() {
@@ -1280,11 +1300,15 @@ impl InputController {
     }
     fn release_pointer(&mut self) -> Result<(), Error> {
         // Cancellation never becomes permission for a normal system drop.
-        self.system_drag.borrow_mut().take();
         if self.buttons.is_empty() {
+            self.system_drag.get_mut().take();
+            self.retiring_drag = None;
             return Ok(());
         }
         self.desktop.ensure_active()?;
+        if let Some(drag) = self.system_drag.get_mut().take() {
+            self.retiring_drag = drag.retire();
+        }
         let origins: Vec<_> = self
             .pointer_targets
             .iter()
@@ -1294,6 +1318,7 @@ impl InputController {
             &origins,
             &self.scope.borrow(),
             &mut self.gesture.borrow_mut(),
+            self.retiring_drag.as_ref(),
         )?;
         let result = self.buttons.release_all(&mut NativeButtons {
             desktop: &self.desktop,
@@ -1301,6 +1326,9 @@ impl InputController {
         });
         self.pointer_targets
             .retain(|(button, _)| self.buttons.contains(*button));
+        if !self.buttons.contains(Button::Left) {
+            self.retiring_drag = None;
+        }
         result
     }
     fn check_epoch(&self, epoch: u64) -> Result<(), ControlError> {
@@ -1376,6 +1404,7 @@ impl InputController {
     }
 
     fn inject_pointer_motion(&mut self, prepared: PreparedMotion) -> Result<ScreenPoint, Error> {
+        self.captured_control = None;
         inject_mouse(prepared.input)?;
         let MotionDestination {
             point,
@@ -1730,6 +1759,14 @@ fn absolute_motion(POINT { x, y }: POINT) -> Result<MOUSEINPUT, Error> {
 impl Drop for InputController {
     fn drop(&mut self) {
         let _ = self.release_all();
+        // A desktop change can stop release_all before it retires the press.
+        // Transfer an already-bound receiver without observing the new desktop.
+        let retiring_drag = self.retiring_drag.take().or_else(|| {
+            self.system_drag
+                .get_mut()
+                .take()
+                .and_then(system_drag::Drag::into_bound_cleanup)
+        });
         let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
         let gate = Gate {
             active: false,
@@ -1745,6 +1782,7 @@ impl Drop for InputController {
                 .collect(),
             scope: self.scope.borrow().clone(),
             gesture: std::mem::take(self.gesture.get_mut()),
+            retiring_drag,
         };
         if gate.clean() {
             registry.remove(&self.desktop);
@@ -1758,9 +1796,13 @@ fn cancel_pointer(
     origins: &[PointerTarget],
     scope: &[TrackedWindow],
     gesture: &mut DesktopGesture,
+    retiring_drag: Option<&system_drag::RetiringDrag>,
 ) -> Result<(), Error> {
     if origins.is_empty() {
         return Err(Error::StaleTarget);
+    }
+    if let Some(drag) = retiring_drag {
+        drag.ensure_idle()?;
     }
     if matches!(origins[0], PointerTarget::Desktop(_)) {
         let origins = origins
@@ -1818,6 +1860,9 @@ fn cancel_pointer(
     if !gui_info(0)?.hwndCapture.0.is_null() {
         return Err(Error::CleanupPending);
     }
+    if let Some(drag) = retiring_drag {
+        drag.ensure_idle()?;
+    }
     Ok(())
 }
 
@@ -1850,6 +1895,14 @@ impl NativeKeyboard {
             return Err(Error::InvalidTarget("controller does not own the desktop"));
         };
         display.validate()?;
+        self.workspace_target(windows, hwnd)
+    }
+
+    fn workspace_target(
+        &self,
+        windows: &Arc<crate::window::Shared>,
+        hwnd: HWND,
+    ) -> Result<TrackedWindow, Error> {
         windows.check()?;
         if windows.input_desktop != self.desktop {
             return Err(Error::WrongDesktop);

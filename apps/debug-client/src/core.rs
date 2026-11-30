@@ -530,10 +530,20 @@ impl ClientCore {
                 ) => true,
                 _ => false,
             };
-            ensure!(
-                continuation && sample.over.is_none_or(|p| p.attachment == attachment),
-                "invalid source gesture continuation"
-            );
+            ensure!(continuation, "invalid source gesture continuation");
+            // SourceDrag already restricted this sample to the layout accepted
+            // for its DOWN. A queued sample must still belong to this connection.
+            if let Some(over) = sample.over.filter(|p| p.attachment != attachment) {
+                ensure!(
+                    self.mapped_window_layout
+                        && self
+                            .retained
+                            .get(&over.attachment)
+                            .is_some_and(|target| Some(target.connection_id) == self.connection_id
+                                && target.target.window_id().is_some()),
+                    "gesture destination is no longer a mapped window"
+                );
+            }
             InputBinding::Gesture(sample, hit)
         } else {
             hit.map_or(InputBinding::None, InputBinding::Root)
@@ -862,6 +872,25 @@ impl ClientCore {
         } else {
             self.activation_click(0, header, point, button, InputBinding::Begin(over), now)
         }
+    }
+
+    /// Bind the foreground-establishing DOWN to the same hit observation as
+    /// an already active source. BeginClick also starts a new keyboard epoch.
+    pub fn activate_source_press(
+        &mut self,
+        header: &anyremote_session::media::VideoHeader,
+        point: [i32; 2],
+        hit: RequestId,
+        now: Instant,
+    ) -> Result<RequestId> {
+        self.activation_click(
+            0,
+            header,
+            point,
+            anyremote_input::Button::Left,
+            InputBinding::Root(hit),
+            now,
+        )
     }
 
     fn activation_click(

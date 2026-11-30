@@ -252,6 +252,43 @@ fn only_cleaned_activation_resets_can_create_focus_recovery() {
 }
 
 #[test]
+fn background_drag_uses_one_activation_down_bound_to_its_presented_hit() {
+    let mut core = super::tests::active();
+    let now = Instant::now();
+    let frame = header(7, 1);
+    let point = [20, 20];
+    let hit = RequestId::new(
+        core.control(
+            0,
+            Command::WindowHitTest {
+                attachment: frame.attachment,
+                mapping_id: frame.mapping_id,
+                window_id: 20,
+                layout_generation: Some(1),
+                point,
+            },
+            now,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let prior_epoch = core.input.epoch();
+    let down = core.activate_source_press(&frame, point, hit, now).unwrap();
+    let inputs = take_input(&mut core);
+    assert_eq!(inputs.len(), 1);
+    let input = &inputs[0];
+    input.validate().unwrap();
+    assert_eq!(input.id, down);
+    assert_eq!(input.observe_root_drag, Some(hit));
+    assert!(
+        matches!(input.command, InputCommand::BeginClick { mapping_id: 7, epoch, point: [20, 20], .. }
+        if epoch == core.input.epoch() && epoch != prior_epoch)
+    );
+    assert!(core.input.arming());
+    assert!(core.input.owns_button(anyremote_input::Button::Left));
+}
+
+#[test]
 fn rejected_mapped_press_cannot_replay_or_cancel_the_next_physical_click() {
     use crate::input_state::Pointer;
     use anyremote_input::Button;

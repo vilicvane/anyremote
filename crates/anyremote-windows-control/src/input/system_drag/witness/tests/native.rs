@@ -60,6 +60,35 @@ impl Drop for Desktop {
 }
 
 struct Window(HWND);
+
+#[test]
+fn retiring_receiver_checks_its_own_queue_until_native_capture_ends() {
+    use crate::{input::system_drag::receiver::CleanupQueue, window::OwnedHandle};
+    use windows::Win32::System::Threading::{OpenThread, THREAD_SYNCHRONIZE};
+
+    std::thread::spawn(|| {
+        let _desktop = Desktop::new();
+        let window = Window::new(None);
+        // SAFETY: This test owns the thread and hidden HWND on its private desktop.
+        let tid = unsafe { GetCurrentThreadId() };
+        let queue = CleanupQueue::new(
+            // SAFETY: The test retains its own live thread with wait-only access.
+            OwnedHandle(unsafe { OpenThread(THREAD_SYNCHRONIZE, false, tid) }.unwrap()),
+            tid,
+        );
+        assert!(queue.ensure_idle().is_ok());
+        // SAFETY: Both calls affect only this thread's private queue.
+        unsafe { SetCapture(window.0) };
+        for _ in 0..2 {
+            assert!(matches!(queue.ensure_idle(), Err(Error::CleanupPending)));
+        }
+        // SAFETY: Only this fixture owns capture on this private input queue.
+        unsafe { ReleaseCapture() }.unwrap();
+        assert!(queue.ensure_idle().is_ok());
+    })
+    .join()
+    .unwrap();
+}
 impl Window {
     fn new(parent: Option<HWND>) -> Self {
         // SAFETY: Hidden STATIC windows belong only to this private UI thread.

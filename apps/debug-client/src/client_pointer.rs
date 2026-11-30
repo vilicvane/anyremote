@@ -15,6 +15,10 @@ pub(super) enum PointerRoute {
         test: HitTest,
         source: Option<Box<viewer::SourceDrag>>,
     },
+    Activating {
+        test: HitTest,
+        press: Box<viewer::SourceDrag>,
+    },
     Native(HitTest),
     Mapped(mapped::HeldPress),
     Source {
@@ -28,7 +32,7 @@ impl PointerRoute {
     pub(super) fn allows_text_input(&self) -> bool {
         match self {
             Self::Direct => true,
-            Self::Hit { .. } | Self::Native(_) => false,
+            Self::Hit { .. } | Self::Activating { .. } | Self::Native(_) => false,
             Self::Source { press, .. } => !press.moving_window(),
             Self::Mapped(active) => active
                 .projection
@@ -39,7 +43,9 @@ impl PointerRoute {
 
     pub(super) fn waiting(&self) -> Option<&HitTest> {
         match self {
-            Self::Hit { test, .. } | Self::Native(test) => Some(test),
+            Self::Hit { test, .. } | Self::Activating { test, .. } | Self::Native(test) => {
+                Some(test)
+            }
             _ => None,
         }
     }
@@ -217,23 +223,22 @@ impl Client {
             }
             _ => unreachable!(),
         };
-        if matches!(
-            pointer,
-            Pointer::Button {
-                button: Button::Left,
-                down: false,
-                ..
-            }
-        ) && local.press != 0
-            && let Some(screen) = local.screen
+        if let Pointer::Button {
+            button: Button::Left,
+            down: false,
+            point,
+        } = pointer
+            && local.press != 0
         {
-            self.physical_input(PhysicalInput::Motion {
-                point: final_move,
-                screen,
+            return self.physical_input(PhysicalInput::PrimaryUp {
+                legacy_point: point,
+                legacy_move: final_move,
+                screen: local.screen,
                 landing: local.landing,
                 press: local.press,
-            })?;
-        } else if let Some(p) = final_move {
+            });
+        }
+        if let Some(p) = final_move {
             self.physical_input(PhysicalInput::Pointer(
                 Pointer::Move(p),
                 local.press,
@@ -317,7 +322,9 @@ impl Client {
             }
             return Ok(());
         }
-        if let PointerRoute::Hit { test, .. } | PointerRoute::Native(test) = &mut self.pointer_route
+        if let PointerRoute::Hit { test, .. }
+        | PointerRoute::Activating { test, .. }
+        | PointerRoute::Native(test) = &mut self.pointer_route
         {
             if !test.push(input) {
                 self.cancel_pointer_gesture();
@@ -337,6 +344,40 @@ impl Client {
                 Some(origin),
                 None,
             ),
+            PhysicalInput::PrimaryUp {
+                press,
+                screen,
+                legacy_point,
+                legacy_move,
+                landing,
+            } => {
+                let point = if let Some(drag) = self.pointer_route.source() {
+                    let Some(point) = screen.and_then(|screen| {
+                        drag.finish_motion(press, screen, landing, legacy_point)
+                    }) else {
+                        self.cancel_pointer_gesture();
+                        return self.core.release(Instant::now());
+                    };
+                    point
+                } else {
+                    if let Some(point) = legacy_move
+                        && let Some(header) = self.view.video.header().cloned()
+                    {
+                        self.forward_pointer(&header, Pointer::Move(point))?;
+                    }
+                    legacy_point
+                };
+                (
+                    Pointer::Button {
+                        button: Button::Left,
+                        down: false,
+                        point,
+                    },
+                    press,
+                    None,
+                    landing,
+                )
+            }
             PhysicalInput::Key(raw) => {
                 if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
                     && self.core.input.owns_button(Button::Left)
@@ -362,9 +403,8 @@ impl Client {
             } => {
                 if self.core.input.owns_button(Button::Left)
                     && let Some(drag) = self.pointer_route.source()
-                    && let Some((_, original)) = drag.original_point(press, Some(screen))
+                    && drag.move_at(press, screen, landing)
                 {
-                    drag.queue(original, landing);
                     return self.flush_drag_motion(false);
                 }
                 let Some(point) = point else { return Ok(()) };
@@ -460,6 +500,7 @@ impl Client {
         self.core.control(
             0,
             Control::WindowHitTest {
+                layout_generation: self.views.layout.confirmed_generation(frame.attachment),
                 attachment: frame.attachment,
                 mapping_id: frame.mapping_id,
                 window_id: window,
@@ -531,48 +572,78 @@ impl Client {
             self.core.release(Instant::now())?;
             return Ok(());
         };
+        let active =
+            self.core.input.synchronized() && !self.core.input.arming() && self.core.foreground();
         if let ServerEvent::WindowHitTest {
             supports_root_drag: true,
             supports_ordered_release,
             supports_source_landing,
+            layout_generation,
             preserves_drag_modifiers,
             hit: anyremote_session::WindowHit::Client,
             mapping_id,
             ..
         } = event
             && (!test.chord || (*preserves_drag_modifiers && test.only_drag_modifiers))
-            && self.core.input.synchronized()
-            && !self.core.input.arming()
-            && self.core.foreground()
+            && (active
+                || (*supports_ordered_release
+                    && *supports_source_landing
+                    && !test.chord
+                    && layout_generation.is_some_and(|g| {
+                        self.views.layout.confirmed_generation(header.attachment) == Some(g)
+                    })))
             && self.input_geometry_ready()
             && let Some(request) = anyremote_session::RequestId::new(test.request)
             && let Some(mut tracking) = source.filter(|drag| drag.epoch == self.core.input.epoch())
         {
-            let pointer = Pointer::Button {
-                point: test.point,
-                button: Button::Left,
-                down: true,
-            };
-            if let Some(command) = self.core.input.pointer(*mapping_id, pointer) {
-                let down = self.core.send_bound_input(
-                    vec![0],
-                    command,
-                    Some(request),
-                    None,
-                    Instant::now(),
+            let now = Instant::now();
+            let down = if active {
+                let command = self
+                    .core
+                    .input
+                    .pointer(
+                        *mapping_id,
+                        Pointer::Button {
+                            point: test.point,
+                            button: Button::Left,
+                            down: true,
+                        },
+                    )
+                    .context("unable to begin observed source press")?;
+                self.core
+                    .send_bound_input(vec![0], command, Some(request), None, now)?
+            } else {
+                let down = self.core.activate_source_press(
+                    test.pressed_frame(),
+                    test.point,
+                    request,
+                    now,
                 )?;
-                tracking.supports_ordered_release = *supports_ordered_release;
-                tracking.landing_press = supports_source_landing.then_some(down);
-                tracking.preserves_drag_modifiers = *preserves_drag_modifiers;
-                self.pointer_route = PointerRoute::Source {
-                    press: tracking,
-                    follow: true,
-                };
-                for input in test.following {
-                    self.physical_input(input)?;
+                tracking.epoch = self.core.input.epoch();
+                down
+            };
+            tracking.supports_ordered_release = *supports_ordered_release;
+            if *supports_source_landing {
+                match layout_generation {
+                    None => tracking.bind_landing(down, Vec::new()),
+                    Some(generation) => {
+                        if let Some(members) =
+                            self.views.layout.members(header.attachment, *generation)
+                        {
+                            tracking.bind_landing(down, members);
+                        }
+                    }
                 }
+            }
+            tracking.preserves_drag_modifiers = *preserves_drag_modifiers;
+            if !active {
+                self.pointer_route = PointerRoute::Activating {
+                    test,
+                    press: tracking,
+                };
                 return Ok(());
             }
+            return self.continue_source_press(test, tracking);
         }
         if test.chord || !self.view.viewer.handles_hit(hit) {
             return self.finish_hit(test, &header, true);
@@ -607,6 +678,42 @@ impl Client {
             self.physical_input(input)?;
         }
         Ok(())
+    }
+
+    fn continue_source_press(
+        &mut self,
+        test: HitTest,
+        press: Box<viewer::SourceDrag>,
+    ) -> Result<()> {
+        self.pointer_route = PointerRoute::Source {
+            press,
+            follow: true,
+        };
+        for input in test.following {
+            self.physical_input(input)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_source_activation(&mut self) -> Result<()> {
+        let PointerRoute::Activating { test, press } = &self.pointer_route else {
+            return Ok(());
+        };
+        if self.hit_frame(test).is_none()
+            || press.epoch != self.core.input.epoch()
+            || !self.core.input.owns_button(Button::Left)
+        {
+            self.cancel_pointer_gesture();
+            return self.core.release(Instant::now());
+        }
+        if self.core.input.arming() || !self.core.input.synchronized() || !self.core.foreground() {
+            return Ok(());
+        }
+        let PointerRoute::Activating { test, press } = std::mem::take(&mut self.pointer_route)
+        else {
+            unreachable!()
+        };
+        self.continue_source_press(test, press)
     }
 
     pub(super) fn native_frame_result(

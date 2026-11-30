@@ -141,6 +141,7 @@ pub(crate) struct Settings {
     pub(crate) fixture: bool,
     pub(crate) software: bool,
     pub(crate) desktop: bool,
+    pub(crate) workspace_drag: bool,
     pub(crate) clipboard_exchange: bool,
     pub(crate) app_audio: bool,
     pub(crate) microphone_endpoint: Option<String>,
@@ -220,6 +221,7 @@ struct Runtime {
     desktop_ready_revision: Option<u64>,
     displays: DisplayTracker,
     desktop_authorized: bool,
+    workspace_drag: bool,
     clipboard_exchange: exchange::Exchanges,
     app_audio: bool,
     audio: crate::audio::Audio,
@@ -388,6 +390,7 @@ pub(crate) fn run(
             desktop_ready_revision: None,
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
+            workspace_drag: settings.workspace_drag && settings.desktop,
             clipboard_exchange: exchange::Exchanges::new(settings.clipboard_exchange),
             app_audio: settings.app_audio,
             audio: crate::audio::Audio::new()?,
@@ -1059,14 +1062,21 @@ impl Runtime {
                 self.begin_viewport(connection, request.id, attachment, size, Some(dpi))?;
             }
             Command::WindowHitTest {
+                layout_generation,
                 attachment,
                 mapping_id,
                 window_id,
                 point,
             } => {
-                self.begin_hit_test(
-                    connection, request.id, attachment, mapping_id, window_id, point,
-                )?;
+                self.begin_hit_test(hit_test::Query {
+                    connection,
+                    request: request.id,
+                    attachment,
+                    mapping: mapping_id,
+                    window: window_id,
+                    point,
+                    layout_generation,
+                })?;
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;
@@ -1332,6 +1342,9 @@ impl Runtime {
         let mut cleanup = None;
         let mut button_changed = false;
         let previous_lease = self.state.snapshot().lease;
+        let layout_up = request.gesture.is_some()
+            && self.owns_layout_sample(connection, request)
+            && matches!(request.command, InputCommand::Button { down: false, .. });
         // Native cleanup can release the button before the rejection is reported.
         let desktop_left_held = self.active.as_ref().is_some_and(|active| {
             active.identity.connection_id == connection
@@ -1426,6 +1439,11 @@ impl Runtime {
                 self.state.claim_control(connection, request.attachment)?;
             } else {
                 self.state.require_control(connection, request.attachment)?;
+            }
+            if request.gesture.is_some() && self.layout_control_input(connection, request)? {
+                button_changed =
+                    matches!(request.command, InputCommand::Button { down: false, .. });
+                return Ok(None);
             }
             if request.observe_root_drag.is_some()
                 && matches!(request.command, InputCommand::PointerMove { .. })
@@ -1559,9 +1577,10 @@ impl Runtime {
         // A failed motion must not leave an owned UP able to complete a
         // gesture at a point which the user's pointer already left.
         if result.is_err()
-            && held
-                .as_ref()
-                .is_some_and(|scope| self.owns_original_press(scope))
+            && (layout_up
+                || held
+                    .as_ref()
+                    .is_some_and(|scope| self.owns_original_press(scope)))
         {
             cleanup = Some(self.release_view());
         }
@@ -1607,6 +1626,22 @@ impl Runtime {
                     && active.identity.connection_id == connection
             })
             .and_then(ActiveAttachment::input_snapshot);
+        if layout_up && let Err(reason) = &result {
+            crate::diagnostic!(
+                "{}",
+                serde_json::json!({
+                    "event": "mapped_release_rejected",
+                    "attachment": request.attachment,
+                    "connection_id": connection,
+                    "press": request.gesture.map(|sample| sample.press),
+                    "request_id": request.id,
+                    "over": request.gesture.and_then(|sample| sample.over),
+                    "reason": reason.to_string(),
+                    "cleanup": cleanup,
+                    "owns_left_after_cleanup": state.as_ref().map(|input| input.buttons.contains(&anyremote_session::Button::Left)),
+                })
+            );
+        }
         if let Err(error) = &result
             && !matches!(cleanup, Some(CleanupResult::Pending { .. }))
             && let Some((mapping, point)) = viewport::unreachable_press(error, &request.command)

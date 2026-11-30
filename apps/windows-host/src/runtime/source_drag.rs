@@ -10,6 +10,8 @@ use resize::Motion;
 #[path = "source_drag/deferred.rs"]
 mod deferred;
 pub(in crate::runtime) use deferred::awaiting_drop_target;
+#[path = "source_drag/layout_capture.rs"]
+mod layout_capture;
 #[path = "source_drag/terminal_translation.rs"]
 mod terminal_translation;
 use terminal_translation::{Progress, Submitted, TerminalTranslation};
@@ -131,6 +133,7 @@ fn check_point_on_root(
 }
 
 struct Press {
+    layout: Option<layout_capture::Gesture>,
     query: Query,
     original: WindowSnapshot,
     anchor: [i32; 2],
@@ -678,6 +681,8 @@ impl Runtime {
             return;
         }
         let Some(Offer {
+            workspace,
+            layout_generation,
             query: q,
             original,
             anchor,
@@ -704,12 +709,38 @@ impl Runtime {
             _ => return,
         };
         if q.mapping == mapping && q.point == point {
-            let follow_root = !original.maximized
+            let was_front = original.foreground;
+            let original = if was_front {
+                original
+            } else {
+                let Some(now) = self
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.view.window().ok())
+                    .and_then(|v| v.target.snapshot().ok())
+                    .filter(|s| {
+                        workspace.is_some()
+                            && matches!(req.command, InputCommand::BeginClick { .. })
+                            && s.foreground
+                            && s.id == original.id
+                            && s.position_revision == original.position_revision
+                            && s.layout_matches(&original)
+                            && s.client == original.client
+                    })
+                else {
+                    return;
+                };
+                now
+            };
+            let follow_root = was_front
+                && !original.maximized
                 && self
                     .active
                     .as_ref()
                     .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
             state.active = Some(Press {
+                layout: layout_generation
+                    .map(|generation| layout_capture::Gesture::new(req.id, generation, workspace)),
                 query: q,
                 original,
                 anchor,

@@ -158,6 +158,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         fixture: false,
         software: false,
         desktop: false,
+        workspace_drag: false,
         clipboard_exchange: false,
         app_audio: false,
         microphone_endpoint: None,
@@ -191,6 +192,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "--fixture" => settings.fixture = true,
             "--software" => settings.software = true,
             "--desktop" => settings.desktop = true,
+            "--workspace-drag" => settings.workspace_drag = true,
             "--allow-app-search" => settings.launch_grants.app_search = true,
             "--allow-launch-by-path" => settings.launch_grants.launch_by_path = true,
             "--allow-clipboard-exchange" => settings.clipboard_exchange = true,
@@ -257,10 +259,14 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--allow-app-search] [--allow-launch-by-path] [--desktop [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--allow-app-search] [--allow-launch-by-path] [--desktop [--workspace-drag] [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }
+    anyhow::ensure!(
+        !settings.workspace_drag || settings.desktop,
+        "--workspace-drag requires --desktop on an exclusive workspace"
+    );
     *logs = log_directory
         .as_deref()
         .map(logging::Logs::open)

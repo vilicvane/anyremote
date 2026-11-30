@@ -247,6 +247,20 @@ fn alive(process: &ProcessLease) -> Result<bool> {
     }
 }
 
+/// Drag recipients in an explicitly granted workspace may include the shell
+/// and unlisted windows. Apply the ordinary login and integrity boundary to
+/// the actual hit, independently of directory membership.
+pub(crate) fn permits_drag_landing(
+    target: &anyremote_windows_control::TrackedWindow,
+) -> Result<bool> {
+    let snapshot = target.snapshot()?;
+    let process = ProcessLease::open(snapshot.pid)?;
+    // SAFETY: borrowed current process pseudo-handle.
+    let permitted = login(unsafe { GetCurrentProcess() })?.permits(&login(process.handle())?);
+    target.validate()?;
+    Ok(permitted && alive(&process)?)
+}
+
 /// Return eligible IDs from this exact tracker observation. Minimized ordinary
 /// roots remain eligible; this is catalog admission, never an input/capture grant.
 /// Other desktop/logon and inaccessible windows are omitted. An uncertain new

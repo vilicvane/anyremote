@@ -265,6 +265,32 @@ fn captured_drag_across_two_mappings() {
     assert!(down.modified && up.modified);
     assert_eq!((down.press, down.contact), (up.press, up.contact));
     assert_eq!(up.landing, Some(landing));
+    // Replay the actual queued native pair after User32 has released capture.
+    // There was no intervening WM_MOUSEMOVE. The video edge and B's own pixel
+    // are different coordinates from the final position relative to A.
+    let origin = down.origin.unwrap();
+    let mut held = a
+        .observe_drag(hit, down.press, 1, origin, &frame_a)
+        .unwrap();
+    held.bind_landing(
+        anyremote_session::RequestId::new(42).unwrap(),
+        vec![frame_a.attachment, frame_b.attachment],
+    );
+    let projected = origin.point(screen).unwrap();
+    assert!(
+        projected[0] >= frame_a.size[0] as i32
+            || projected[1] >= frame_a.size[1] as i32
+            || projected.iter().any(|axis| *axis < 0)
+    );
+    assert_eq!(up.screen, Some(screen));
+    assert_eq!(
+        held.finish_motion(up.press, screen, up.landing, origin.image),
+        Some(projected)
+    );
+    let (_, motion) = held.next(true).unwrap();
+    assert_eq!(motion.point, projected);
+    assert_eq!(motion.landing.unwrap().over, Some(landing));
+    assert!(held.next(true).is_none());
     b.set_picture(&desktop, b.source_crop(&desktop), None)
         .unwrap();
 

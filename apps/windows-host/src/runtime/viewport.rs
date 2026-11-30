@@ -79,6 +79,7 @@ enum ResizeStart {
 #[derive(Default)]
 pub(super) struct Viewports {
     layout: Option<layout::Transaction>,
+    layout_receipt: Option<layout::Receipt>,
     layout_generations: HashMap<u64, u64>,
     request: Option<Request>,
     pub(super) mode_request: Option<super::window_mode::Request>,

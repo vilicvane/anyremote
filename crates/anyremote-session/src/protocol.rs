@@ -414,6 +414,10 @@ pub enum Command {
     },
     /// Read-only hit test at the physical image pixel of an authorized mapping.
     WindowHitTest {
+        /// The viewer can report independent destination pixels from this
+        /// acknowledged layout if the Host echoes it for the source press.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout_generation: Option<u64>,
         attachment: u64,
         mapping_id: u64,
         window_id: u64,
@@ -474,9 +478,9 @@ pub struct PointerGestureSample {
 pub struct InputRequest {
     pub id: RequestId,
     pub attachment: u64,
-    /// A full mapped gesture, or a source-only MOVE/left UP following a
-    /// `supports_source_landing` offer. In the latter case only the original
-    /// attachment may be named. None inside the sample means no source target.
+    /// Physical landing for a mapped gesture or an offered source press. A
+    /// source press may name other members only of its acknowledged layout.
+    /// None inside the sample means the pointer is off those presented surfaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gesture: Option<PointerGestureSample>,
     /// Opt in on left DOWN using an eligible WindowHitTest offer. Following tagged
@@ -1014,6 +1018,11 @@ pub enum ServerEvent {
         /// for this press. This offer grants no input on another attachment.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_source_landing: bool,
+        /// Previously acknowledged mapped-window layout whose members can be
+        /// reported as landings for this press. Input ownership stays on the
+        /// source. Omission limits source-landing samples to the source or gap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout_generation: Option<u64>,
         /// Accepted Ctrl/Shift transitions retain this press and its ordered
         /// pointer route. Older Hosts end their observation on any key input.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
