@@ -274,6 +274,16 @@ fn point(value: LPARAM) -> [i32; 2] {
     [i32::from(value.0 as i16), i32::from((value.0 >> 16) as i16)]
 }
 
+fn release_surface_capture(hwnd: HWND) {
+    // SAFETY: Release only the current thread's capture of this surface.
+    if unsafe { GetCapture() } == hwnd {
+        current().releasing_capture.set(true);
+        // SAFETY: The checked capture belongs to this surface on this thread.
+        let _ = unsafe { ReleaseCapture() };
+        current().releasing_capture.set(false);
+    }
+}
+
 unsafe extern "system" fn surface_proc(
     hwnd: HWND,
     message: u32,
@@ -385,14 +395,7 @@ unsafe extern "system" fn surface_proc(
             // messages. Preserve the physical UP and its visible destination
             // before that work can change the stack or enqueue later input.
             if !down && wparam.0 & 0x73 == 0 {
-                // SAFETY: release only this input surface's capture.
-                unsafe {
-                    if GetCapture() == hwnd {
-                        current().releasing_capture.set(true);
-                        let _ = ReleaseCapture();
-                        current().releasing_capture.set(false);
-                    }
-                }
+                release_surface_capture(hwnd);
             }
             if !down && button == Button::Left {
                 current().left_press.set(None);
@@ -418,11 +421,16 @@ unsafe extern "system" fn surface_proc(
         WM_KILLFOCUS => {
             current().contact.set(0);
             current().left_press.set(None);
+            // A global hotkey can transfer focus without changing capture.
+            release_surface_capture(hwnd);
             enqueue(Event::Focus(false));
         }
         WM_CANCELMODE | WM_CAPTURECHANGED if !current().releasing_capture.get() => {
             current().contact.set(0);
             current().left_press.set(None);
+            if message == WM_CANCELMODE {
+                release_surface_capture(hwnd);
+            }
             enqueue(Event::CaptureLost);
         }
         WM_CLOSE => {

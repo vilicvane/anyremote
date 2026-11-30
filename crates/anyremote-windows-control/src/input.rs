@@ -1266,7 +1266,7 @@ impl InputController {
                     &gate.pointer_targets,
                     &gate.scope,
                     &mut gate.gesture,
-                    gate.retiring_drag.as_ref(),
+                    gate.retiring_drag.as_mut(),
                 )
             });
             if let Err(error) = cancel {
@@ -1318,7 +1318,7 @@ impl InputController {
             &origins,
             &self.scope.borrow(),
             &mut self.gesture.borrow_mut(),
-            self.retiring_drag.as_ref(),
+            self.retiring_drag.as_mut(),
         )?;
         let result = self.buttons.release_all(&mut NativeButtons {
             desktop: &self.desktop,
@@ -1796,12 +1796,12 @@ fn cancel_pointer(
     origins: &[PointerTarget],
     scope: &[TrackedWindow],
     gesture: &mut DesktopGesture,
-    retiring_drag: Option<&system_drag::RetiringDrag>,
+    mut retiring_drag: Option<&mut system_drag::RetiringDrag>,
 ) -> Result<(), Error> {
     if origins.is_empty() {
         return Err(Error::StaleTarget);
     }
-    if let Some(drag) = retiring_drag {
+    if let Some(drag) = retiring_drag.as_deref_mut() {
         drag.ensure_idle()?;
     }
     if matches!(origins[0], PointerTarget::Desktop(_)) {

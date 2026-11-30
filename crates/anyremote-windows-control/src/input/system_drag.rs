@@ -105,23 +105,85 @@ pub(super) struct Drag {
     press_position: Option<POINT>,
     position: ReceiverPosition,
     invalid: bool,
+    workspace: Option<Arc<[(TrackedDisplay, crate::DisplaySnapshot)]>>,
 }
 
 /// Keeps the accepted press subscribed to native end notifications while
-/// release is pending. The retained queue can only delay an owned button UP.
+/// release is pending. An injected Escape must also be released on this desktop.
 /// Neither an idle queue nor a cleanup UP reports a data-operation result.
 pub(super) struct RetiringDrag {
     _events: witness::Witness,
     queue: receiver::CleanupQueue,
+    escape_down: Option<std::time::Instant>,
 }
 
 impl RetiringDrag {
-    pub(super) fn ensure_idle(&self) -> Result<(), Error> {
-        self.queue.ensure_idle()
+    pub(super) fn ensure_idle(&mut self) -> Result<(), Error> {
+        let idle = self.queue.ensure_idle();
+        if let Some(since) = self.escape_down {
+            // End the key as soon as the receiver lets go. Bound the key hold
+            // even when the application ignores Escape. Only actual capture
+            // release permits the subsequent owned mouse UP.
+            if idle.is_err() && since.elapsed() < std::time::Duration::from_millis(120) {
+                return idle;
+            }
+            if inject_key(ESCAPE, false, 1) != 1 {
+                return Err(Error::InputRejected);
+            }
+            self.escape_down = None;
+        }
+        idle
     }
 }
 
+const ESCAPE: KeyIdentity = KeyIdentity {
+    virtual_key: VK_ESCAPE.0,
+    scan_code: 1,
+    extended: false,
+};
+
 impl Drag {
+    pub(super) fn bind_workspace(
+        &mut self,
+        epoch: u64,
+        source: &WindowSnapshot,
+        outputs: Arc<[(TrackedDisplay, crate::DisplaySnapshot)]>,
+    ) {
+        if self.epoch == epoch && self.root.id() == source.id && !self.invalid {
+            self.workspace = Some(outputs);
+        }
+    }
+
+    fn request_workspace_cancel(&mut self) -> Option<std::time::Instant> {
+        let outputs = self.workspace.as_ref()?;
+        let _dpi = DpiScope::new().ok()?;
+        let mut cursor = POINT::default();
+        // SAFETY: Read the physical cursor and key state on the original active desktop.
+        unsafe { GetCursorPos(&mut cursor) }.ok()?;
+        let (output, original) = outputs
+            .iter()
+            .find(|(_, s)| s.bounds.contains(cursor.x, cursor.y))?;
+        if output.snapshot().ok()? != *original || cursor != self.last_position {
+            return None;
+        }
+        let current = self.root.snapshot().ok()?;
+        let capture = self.receiver.as_ref()?.hwnd();
+        self.display_handoff(self.epoch, &current, capture).ok()?;
+        // SAFETY: Check the original foreground and physical keys immediately
+        // before the native cancellation. Never issue a modified Escape.
+        let unmodified_left = unsafe {
+            GetForegroundWindow() == current.hwnd
+                && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                && [VK_ESCAPE, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                    .into_iter()
+                    .all(|vk| GetAsyncKeyState(i32::from(vk.0)) >= 0)
+        };
+        if !unmodified_left {
+            return None;
+        }
+        (inject_key(ESCAPE, true, 1) == 1).then(std::time::Instant::now)
+    }
+
     pub(super) fn retire(mut self) -> Option<RetiringDrag> {
         if self.receiver.is_none() {
             // The user's UP or a disconnect may precede the first MOVE after
@@ -132,13 +194,17 @@ impl Drag {
             }
             self.bind_receiver(capture).ok()?;
         }
-        self.into_bound_cleanup()
+        let escape_down = self.request_workspace_cancel();
+        let mut retired = self.into_bound_cleanup()?;
+        retired.escape_down = escape_down;
+        Some(retired)
     }
 
     pub(super) fn into_bound_cleanup(self) -> Option<RetiringDrag> {
         Some(RetiringDrag {
             _events: self.witness,
             queue: self.receiver?.into_cleanup_queue(),
+            escape_down: None,
         })
     }
 
@@ -174,6 +240,7 @@ impl Drag {
             press_position,
             position: ReceiverPosition::BeforeMove,
             invalid: false,
+            workspace: None,
         })
     }
 

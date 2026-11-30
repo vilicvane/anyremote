@@ -738,6 +738,11 @@ impl Runtime {
                     .active
                     .as_ref()
                     .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
+            if let Some(workspace) = &workspace
+                && let Some(view) = self.active.as_mut().and_then(|a| a.view.window_mut().ok())
+            {
+                workspace.bind_interruption(&mut view.input, epoch, &original);
+            }
             state.active = Some(Press {
                 layout: (layout_generation.is_some() || workspace.is_some()).then(|| {
                     let generation = if q.presented_landings && workspace.is_some() {

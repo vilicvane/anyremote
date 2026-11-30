@@ -7,7 +7,7 @@ use crate::{DisplaySnapshot, Rect};
 /// This object neither acquires input ownership nor redirects keyboard input.
 pub struct DragWorkspace {
     windows: Arc<crate::window::Shared>,
-    outputs: Vec<(TrackedDisplay, DisplaySnapshot)>,
+    outputs: Arc<[(TrackedDisplay, DisplaySnapshot)]>,
     landing: RefCell<Option<TrackedWindow>>,
 }
 
@@ -37,9 +37,26 @@ impl DragWorkspace {
         }
         Ok(Self {
             windows,
-            outputs: bound,
+            outputs: bound.into(),
             landing: RefCell::default(),
         })
+    }
+
+    /// Bind interruption of this accepted left press to the same exclusive outputs.
+    /// If Windows later takes over its data drag, losing the client capture may
+    /// request native Escape. The application determines the operation's result.
+    pub fn bind_interruption(
+        &self,
+        owner: &mut InputController,
+        epoch: u64,
+        source: &WindowSnapshot,
+    ) {
+        if self.windows.input_desktop == owner.desktop
+            && owner.only_left_owned()
+            && let Some(drag) = owner.system_drag.get_mut().as_mut()
+        {
+            drag.bind_workspace(epoch, source, self.outputs.clone());
+        }
     }
 
     /// Resolve a signed physical point. For a local gap beyond every granted
