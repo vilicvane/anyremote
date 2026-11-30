@@ -1071,7 +1071,7 @@ impl Client {
             .begin_click(id, header, point, button, Instant::now())?;
         Ok(())
     }
-    fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<()> {
+    fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<bool> {
         let forwarding = forwarding
             && self.input_geometry_ready()
             && self.core.remote_allowed()
@@ -1079,14 +1079,17 @@ impl Client {
             && !self.core.switching.busy()
             && !self.core.input.arming();
         match self.core.input.observe(id, raw, forwarding) {
-            Ok(true) => self.core.flush_keys(Instant::now()),
+            Ok(true) => {
+                self.core.flush_keys(Instant::now())?;
+                Ok(true)
+            }
             Ok(false) => {
                 if id != 0 {
                     self.emit(
                         json!({"event":"input_ignored","id":id,"synchronized":self.core.input.synchronized(),"epoch":self.core.input.epoch()}),
                     )?;
                 }
-                Ok(())
+                Ok(false)
             }
             Err(error) => {
                 self.core.release(Instant::now())?;
@@ -1367,11 +1370,13 @@ impl Client {
                 message,
                 virtual_key,
                 lparam,
-            } => self.key(
-                id,
-                RawKey::from_win32_message(message, virtual_key, lparam.try_into()?)?,
-                true,
-            )?,
+            } => {
+                self.key(
+                    id,
+                    RawKey::from_win32_message(message, virtual_key, lparam.try_into()?)?,
+                    true,
+                )?;
+            }
             Command::Pointer { point } => self.pointer(id, Pointer::Move(point))?,
             Command::Button {
                 point,
@@ -1864,7 +1869,9 @@ impl Client {
         )?;
         for effect in effects {
             match effect {
-                PointerEffect::Key(raw) => self.key(0, raw, self.core.foreground())?,
+                PointerEffect::Key(raw) => {
+                    self.key(0, raw, self.core.foreground())?;
+                }
                 PointerEffect::Send(command) => {
                     self.core.send_input(vec![0], command, Instant::now())?
                 }

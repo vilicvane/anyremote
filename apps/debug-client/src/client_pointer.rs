@@ -393,21 +393,25 @@ impl Client {
                         }
                     }
                 }
-                if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
+                let preserves = matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
                     && self.core.input.owns_button(Button::Left)
-                    && crate::hit_test::drop_modifier(raw)
-                {
+                    && crate::hit_test::drop_modifier(raw);
+                if preserves {
                     self.flush_drag_motion(true)?;
-                } else {
-                    self.end_pointer_route();
                 }
-                return self.key(
+                let forwarded = self.key(
                     0,
                     raw,
                     self.core.input.focused()
                         && !self.core.input.arming()
                         && self.core.foreground(),
-                );
+                )?;
+                // A registered local hotkey can consume DOWN while Windows
+                // still delivers its unmatched UP to the focused surface.
+                if forwarded && !preserves {
+                    self.end_pointer_route();
+                }
+                return Ok(());
             }
             PhysicalInput::Motion {
                 screen,
