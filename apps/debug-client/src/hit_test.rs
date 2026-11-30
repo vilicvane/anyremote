@@ -284,6 +284,9 @@ impl ReleaseOrder {
 }
 
 impl HitTest {
+    pub fn pressed_frame(&self) -> &VideoHeader {
+        &self.frame
+    }
     pub fn new(
         request: u64,
         window: u64,

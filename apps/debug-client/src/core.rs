@@ -874,6 +874,25 @@ impl ClientCore {
         }
     }
 
+    /// Bind the foreground-establishing DOWN to the same hit observation as
+    /// an already active source. BeginClick also starts a new keyboard epoch.
+    pub fn activate_source_press(
+        &mut self,
+        header: &anyremote_session::media::VideoHeader,
+        point: [i32; 2],
+        hit: RequestId,
+        now: Instant,
+    ) -> Result<RequestId> {
+        self.activation_click(
+            0,
+            header,
+            point,
+            anyremote_input::Button::Left,
+            InputBinding::Root(hit),
+            now,
+        )
+    }
+
     fn activation_click(
         &mut self,
         id: u64,

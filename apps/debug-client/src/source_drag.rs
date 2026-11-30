@@ -24,16 +24,23 @@ struct Mark {
 }
 
 fn root(mapping: &ViewMapping, window: u64) -> Option<&Geometry> {
+    let (_, _, surfaces) = mapping.window()?;
+    if !surfaces
+        .iter()
+        .any(|s| s.window_id == window && s.foreground)
+    {
+        return None;
+    }
+    presented_root(mapping, window)
+}
+
+fn presented_root(mapping: &ViewMapping, window: u64) -> Option<&Geometry> {
     let (id, geometry, surfaces) = mapping.window()?;
     let mut matches = surfaces
         .iter()
         .filter(|surface| surface.window_id == window);
     let surface = matches.next()?;
-    (id == window
-        && matches.next().is_none()
-        && surface.enabled
-        && surface.foreground
-        && surface.geometry == *geometry)
+    (id == window && matches.next().is_none() && surface.enabled && surface.geometry == *geometry)
         .then_some(geometry)
 }
 
@@ -663,7 +670,9 @@ impl Viewer {
         header: &VideoHeader,
     ) -> Option<SourceDrag> {
         let (window, _, _) = header.mapping.window()?;
-        let geometry = root(&header.mapping, window)?;
+        // A background frame can identify the pressed pixel before BeginClick
+        // activates the remote root. Geometry feedback still requires root().
+        let geometry = presented_root(&header.mapping, window)?;
         let local = outer(self.hwnd)?;
         let (monitor, dpi) = display(self.hwnd);
         if monitor.0.is_null()
