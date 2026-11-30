@@ -20,6 +20,7 @@ struct Slot {
 }
 
 pub(super) struct Routes {
+    pub(super) detached_client: Option<u64>,
     slots: Vec<Slot>,
     cursor: usize,
     software: bool,
@@ -45,6 +46,7 @@ impl Routes {
         thread_id: u32,
     ) -> Self {
         Self {
+            detached_client: None,
             slots: vec![Slot {
                 worker: primary,
                 attachment: None,
@@ -299,12 +301,25 @@ impl Runtime {
                     view.input
                         .drag_visual()
                         .map(|v| crate::media_ipc::DragVisualSpec {
+                            detached: (self.media_routes.detached_client
+                                == Some(active.identity.connection_id))
+                            .then_some(id),
                             press: press.get(),
                             hwnd: v.hwnd.0 as usize as u64,
                             pid: v.pid,
                             thread_id: v.thread_id,
                         })
                 });
+            if let Some(old) = view
+                .stream
+                .drag_visual()
+                .filter(|s| s.detached.is_some() && Some(*s) != visual)
+                && let Some(client) = self.clients.get(&active.identity.connection_id)
+            {
+                client
+                    .events
+                    .publish_feedback(anyremote_session::drag_feedback::Packet::end(id, old.press));
+            }
             if let Err(error) = self.media_routes.drag_visual(id, &mut view.stream, visual) {
                 failed.push((id, error));
             }
@@ -358,6 +373,21 @@ impl Runtime {
                     continue;
                 }
             };
+            if let Output::Feedback(packet) = output {
+                if let Some(active) = self.active.as_ref().filter(|a| {
+                    a.identity.id == attachment && attachment == packet.header.attachment
+                }) && active
+                    .view
+                    .window()
+                    .ok()
+                    .and_then(|w| w.stream.drag_visual())
+                    .is_some_and(|s| s.detached.is_some() && s.press == packet.header.press)
+                    && let Some(client) = self.clients.get(&active.identity.connection_id)
+                {
+                    client.events.publish_feedback(packet);
+                }
+                continue;
+            }
             let unstable = self.observation_recovery.is_some() || self.catalog_fault.is_some();
             let result = (|| -> Result<Option<(u64, ServerEvent, VideoFrame)>> {
                 let Some(mut view) = self.view_mut(attachment) else {

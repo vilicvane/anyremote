@@ -389,6 +389,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
         .control(
             0,
             Command::WindowHitTest {
+                detached_feedback: false,
                 layout_generation: None,
                 attachment: 10,
                 mapping_id: 1,

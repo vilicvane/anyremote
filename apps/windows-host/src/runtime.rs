@@ -1089,6 +1089,7 @@ impl Runtime {
                 self.begin_viewport(connection, request.id, attachment, size, Some(dpi))?;
             }
             Command::WindowHitTest {
+                detached_feedback,
                 layout_generation,
                 attachment,
                 mapping_id,
@@ -1104,6 +1105,7 @@ impl Runtime {
                     point,
                     layout_generation,
                 })?;
+                self.media_routes.detached_client = detached_feedback.then_some(connection);
             }
             Command::RequestKeyframe { attachment } => {
                 self.state.attachment(connection, attachment)?;

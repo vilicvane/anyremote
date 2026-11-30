@@ -401,6 +401,11 @@ impl Worker {
         let Some(stream) = &mut configured.stream else {
             return Ok(());
         };
+        if let WorkerStream::Window(window) = stream
+            && let Some(packet) = window.take_feedback()
+        {
+            self.output.event(Event::Feedback(packet))?;
+        }
         if let Some(completion) = completion
             && let Some((revision, mut frame)) = stream.complete(completion)?
         {

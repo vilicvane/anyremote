@@ -17,6 +17,7 @@ pub(crate) struct Sender(Kind);
 #[derive(Clone)]
 enum Kind {
     Network {
+        feedback: tokio::sync::watch::Sender<Option<anyremote_session::drag_feedback::Packet>>,
         control: mpsc::Sender<Delivery>,
         input: mpsc::Sender<Delivery>,
         ordinary: Arc<Semaphore>,
@@ -52,6 +53,7 @@ pub(crate) fn channel() -> (Sender, mpsc::Receiver<Delivery>, mpsc::Receiver<Del
     let (input, input_output) = mpsc::channel(INPUT_CAPACITY);
     (
         Sender(Kind::Network {
+            feedback: tokio::sync::watch::channel(None).0,
             control,
             input,
             ordinary: Arc::new(Semaphore::new(ORDINARY_CAPACITY)),
@@ -74,6 +76,24 @@ fn is_catalog(event: &ServerEvent) -> bool {
 }
 
 impl Sender {
+    pub(crate) fn publish_feedback(&self, packet: anyremote_session::drag_feedback::Packet) {
+        match &self.0 {
+            Kind::Network { feedback, .. } => {
+                feedback.send_replace(Some(packet));
+            }
+            #[cfg(test)]
+            Kind::Fixture(_) => {}
+        }
+    }
+    pub(crate) fn feedback(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<anyremote_session::drag_feedback::Packet>> {
+        match &self.0 {
+            Kind::Network { feedback, .. } => feedback.subscribe(),
+            #[cfg(test)]
+            Kind::Fixture(_) => tokio::sync::watch::channel(None).1,
+        }
+    }
     pub(crate) fn reserve(&self, event: Outbound) -> Result<Reservation<'_>, ()> {
         let slot = match &self.0 {
             Kind::Network {
@@ -82,6 +102,7 @@ impl Sender {
                 ordinary,
                 catalog,
                 inputs,
+                ..
             } => {
                 let (queue, budget) = match &event {
                     Outbound::Input(_) => (input, inputs),

@@ -18,10 +18,12 @@ use tokio::{
 pub enum MediaPacket {
     Video(VideoFrame),
     Audio(AudioPacket),
+    DragFeedback(crate::drag_feedback::Packet),
 }
 
 enum Payload<'a> {
     Video(&'a VideoFrame),
+    DragFeedback(&'a crate::drag_feedback::Packet),
     Audio(&'a PcmFrame),
     AppAudio(&'a AudioPacket),
 }
@@ -33,6 +35,21 @@ pub struct MediaSender {
 }
 
 impl MediaSender {
+    pub async fn send_feedback(
+        &self,
+        packet: &crate::drag_feedback::Packet,
+        deadline: Instant,
+    ) -> Result<()> {
+        start(
+            &self.connection,
+            &self.credit,
+            Payload::DragFeedback(packet),
+            deadline,
+        )
+        .await?
+        .acknowledged()
+        .await
+    }
     /// Wait for transport acknowledgement. The Host supplies at most one
     /// outstanding frame per attachment. All video senders share four slots.
     pub async fn send(&mut self, frame: &VideoFrame, deadline: Instant) -> Result<()> {
@@ -112,6 +129,10 @@ async fn start(
             complete: false,
         };
         match payload {
+            Payload::DragFeedback(packet) => {
+                guard.stream.set_priority(-1)?;
+                crate::drag_feedback::write(&mut guard.stream, packet).await?;
+            }
             Payload::Video(frame) => {
                 guard.stream.set_priority(-2)?;
                 media::write_frame(&mut guard.stream, frame).await?;
@@ -185,7 +206,9 @@ impl MediaReceiver {
     pub async fn recv_with_timeout(&mut self, timeout: Duration) -> Result<VideoFrame> {
         match self.next_packet(timeout).await? {
             MediaPacket::Video(frame) => Ok(frame),
-            MediaPacket::Audio(_) => anyhow::bail!("unexpected audio on a video-only receiver"),
+            MediaPacket::Audio(_) | MediaPacket::DragFeedback(_) => {
+                anyhow::bail!("unexpected media on a video-only receiver")
+            }
         }
     }
     async fn next_packet(&mut self, timeout: Duration) -> Result<MediaPacket> {
@@ -210,6 +233,9 @@ async fn read(mut guard: ReceiveGuard, deadline: Instant) -> Result<MediaPacket>
         let mut magic = [0; 4];
         guard.stream.read_exact(&mut magic).await?;
         let packet = match magic {
+            crate::drag_feedback::MAGIC => {
+                MediaPacket::DragFeedback(crate::drag_feedback::read(&mut guard.stream).await?)
+            }
             media::MAGIC => MediaPacket::Video(media::read_payload(&mut guard.stream).await?),
             audio::MAGIC => MediaPacket::Audio(AudioPacket::Pcm(
                 audio::read_payload(&mut guard.stream).await?,

@@ -183,6 +183,7 @@ impl ControlRequest {
                 "invalid window mode attachment or generation"
             ),
             Command::WindowHitTest {
+                detached_feedback: _,
                 layout_generation,
                 attachment,
                 mapping_id,

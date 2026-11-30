@@ -414,6 +414,9 @@ pub enum Command {
     },
     /// Read-only hit test at the physical image pixel of an authorized mapping.
     WindowHitTest {
+        /// Render the authenticated native drag visual in a separate local layer.
+        #[serde(default, skip_serializing_if = "is_false")]
+        detached_feedback: bool,
         /// The viewer can report independent destination pixels from this
         /// acknowledged layout if the Host echoes it for the source press.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -153,6 +153,10 @@ impl SourceDrag {
         (self.monitor == next.monitor && self.dpi == next.dpi).then_some(next)
     }
 
+    pub fn feedback_origin(&self) -> crate::drag::PressOrigin {
+        self.origin
+    }
+
     pub fn moved_to(&mut self, point: [i32; 2]) {
         self.moved |= point != self.origin.image;
     }

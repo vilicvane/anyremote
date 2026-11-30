@@ -86,6 +86,7 @@ pub enum Incoming {
         reason: String,
     },
     Server(Box<ServerEvent>),
+    DragFeedback(anyremote_session::drag_feedback::Packet),
     MediaError(String),
     EndOfInput,
 }
@@ -263,6 +264,9 @@ async fn connected(
     readers.spawn(async move {
         loop {
             match media.recv_packet().await {
+                Ok(anyremote_session::MediaPacket::DragFeedback(packet)) => {
+                    media_events.send(Incoming::DragFeedback(packet)).await?
+                }
                 Ok(anyremote_session::MediaPacket::Audio(frame)) => media_audio.packet(frame),
                 Ok(anyremote_session::MediaPacket::Video(frame)) => {
                     if media_frames.push(frame) {

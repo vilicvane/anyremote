@@ -261,6 +261,7 @@ fn background_drag_uses_one_activation_down_bound_to_its_presented_hit() {
         core.control(
             0,
             Command::WindowHitTest {
+                detached_feedback: false,
                 attachment: frame.attachment,
                 mapping_id: frame.mapping_id,
                 window_id: 20,

@@ -272,6 +272,7 @@ fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates()
     let lookup = |point| ControlRequest {
         id: request(),
         command: Command::WindowHitTest {
+            detached_feedback: false,
             layout_generation: None,
             attachment: 9,
             mapping_id: 4,

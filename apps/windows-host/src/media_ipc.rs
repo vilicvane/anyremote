@@ -87,6 +87,8 @@ pub(crate) enum SceneSource {
 /// Its pixels do not extend the mapped canvas or participate in hit testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DragVisualSpec {
+    #[serde(default)]
+    pub detached: Option<u64>,
     pub press: u64,
     pub hwnd: u64,
     pub pid: u32,
@@ -162,6 +164,7 @@ pub(crate) enum Command {
 
 #[derive(Debug)]
 pub(crate) enum Event {
+    Feedback(anyremote_session::drag_feedback::Packet),
     Ready,
     Busy {
         active: bool,
@@ -192,6 +195,10 @@ pub(crate) enum Event {
 
 #[derive(Serialize, Deserialize)]
 enum EventHeader {
+    Feedback {
+        header: anyremote_session::drag_feedback::Header,
+        len: u32,
+    },
     Ready,
     Busy {
         active: bool,
@@ -256,6 +263,13 @@ pub(crate) fn read_command(reader: &mut impl Read) -> Result<Command> {
 
 pub(crate) fn write_event(writer: &mut impl Write, event: &Event) -> Result<()> {
     let header = match event {
+        Event::Feedback(p) => {
+            p.check_wire(p.compressed.len())?;
+            EventHeader::Feedback {
+                header: p.header,
+                len: p.compressed.len() as u32,
+            }
+        }
         Event::Ready => EventHeader::Ready,
         Event::Busy { active } => EventHeader::Busy { active: *active },
         Event::Applied { operation } => EventHeader::Applied {
@@ -288,6 +302,9 @@ pub(crate) fn write_event(writer: &mut impl Write, event: &Event) -> Result<()> 
         },
     };
     write_json(writer, &header)?;
+    if let Event::Feedback(p) = event {
+        writer.write_all(&p.compressed)?;
+    }
     if let Event::Frame { frame, .. } = event {
         writer.write_all(&frame.h264)?;
         if let Some(alpha) = &frame.alpha {
@@ -300,6 +317,15 @@ pub(crate) fn write_event(writer: &mut impl Write, event: &Event) -> Result<()> 
 
 pub(crate) fn read_event(reader: &mut impl Read) -> Result<Event> {
     Ok(match read_json(reader)? {
+        EventHeader::Feedback { header, len } => {
+            anyremote_session::drag_feedback::check_wire(header, len as usize)?;
+            let mut data = vec![0; len as usize];
+            reader.read_exact(&mut data)?;
+            Event::Feedback(anyremote_session::drag_feedback::Packet {
+                header,
+                compressed: data.into(),
+            })
+        }
         EventHeader::Ready => Event::Ready,
         EventHeader::Busy { active } => Event::Busy { active },
         EventHeader::Applied { operation } => Event::Applied { operation },

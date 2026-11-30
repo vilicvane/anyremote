@@ -21,6 +21,8 @@ use windows::{
     core::w,
 };
 
+#[path = "viewer_drag_feedback.rs"]
+mod feedback;
 #[path = "viewer_frame.rs"]
 mod frame;
 #[path = "viewer_fullscreen.rs"]
@@ -277,6 +279,18 @@ unsafe extern "system" fn surface_proc(
 ) -> LRESULT {
     let _scope = state::dispatch_scope(hwnd, message);
 
+    if message == WM_LBUTTONUP
+        || matches!(
+            message,
+            WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_DESTROY
+        )
+        || matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && wparam.0 == usize::from(VK_ESCAPE.0)
+    {
+        current().feedback.borrow_mut().end();
+    }
+    if message == WM_SETCURSOR && current().feedback.borrow().sync_cursor() {
+        return LRESULT(1);
+    }
     if let Some(result) = popup::message(hwnd, message, wparam, lparam) {
         return result;
     }
@@ -298,12 +312,13 @@ unsafe extern "system" fn surface_proc(
             }
             return LRESULT(0);
         }
-        WM_MOUSEMOVE => enqueue(Event::Move(SurfacePoint::capture(
-            hwnd,
-            point(lparam),
-            wparam,
-            false,
-        ))),
+        WM_MOUSEMOVE => {
+            let sample = SurfacePoint::capture(hwnd, point(lparam), wparam, false);
+            if let Some(screen) = sample.screen {
+                current().feedback.borrow().move_to(screen);
+            }
+            enqueue(Event::Move(sample));
+        }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let down = matches!(
@@ -1240,6 +1255,7 @@ impl Viewer {
     }
 
     pub fn hide_mapping(&self) {
+        self.end_feedback();
         let _scope = self.state.enter();
         popup::clear();
         self.state.left_press.set(None);
@@ -1305,6 +1321,7 @@ impl Viewer {
     }
 
     pub fn clear_surface(&self) {
+        self.end_feedback();
         let _scope = self.state.enter();
         popup::clear();
         self.state.presented.take();

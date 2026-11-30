@@ -168,6 +168,7 @@ async fn stalled_video_stream_allows_audio_and_another_attachment_to_arrive() ->
         let mut picture = None;
         for _ in 0..2 {
             match receiver.recv_packet().await? {
+                MediaPacket::DragFeedback(_) => panic!("unexpected drag feedback"),
                 MediaPacket::Audio(packet) => samples = Some(packet),
                 MediaPacket::Video(frame) => picture = Some(frame),
             }

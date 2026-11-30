@@ -183,6 +183,7 @@ fn verify_barrier(drag: bool) {
         let (events, mut event_rx) = mpsc::channel(8);
         if drag {
             let visual = crate::media_ipc::DragVisualSpec {
+                detached: None,
                 press: 27,
                 hwnd: 141,
                 pid: 17,

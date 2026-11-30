@@ -1,4 +1,5 @@
 //! A press-scoped visual-only WGC source. Losing it never retires the application stream.
+mod plane;
 mod worker;
 use crate::{media_ipc::DragVisualSpec, native};
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
@@ -87,6 +88,15 @@ impl DragVisual {
             return true;
         }
         dirty && self.frame.is_some()
+    }
+
+    pub fn take_feedback(&self) -> Option<anyremote_session::drag_feedback::Packet> {
+        let binding = &self.subscription.binding;
+        let packet = binding.detached.lock().unwrap().take()?;
+        if binding.closed() || self.spec().bounds().is_none() {
+            return None;
+        }
+        Some(packet)
     }
 
     pub fn pixels(&self) -> Option<(&Frame, [i32; 2], DragVisualSpec)> {

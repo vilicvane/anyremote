@@ -263,6 +263,10 @@ impl MediaStream {
         self.delivery.dirty(true);
     }
 
+    pub fn take_feedback(&self) -> Option<anyremote_session::drag_feedback::Packet> {
+        self.drag_visual.as_ref()?.take_feedback()
+    }
+
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
     }

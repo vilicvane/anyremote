@@ -125,6 +125,7 @@ fn only_a_read_only_hit_on_the_same_changed_window_can_use_a_new_frame() {
             );
         }
         let query = Command::WindowHitTest {
+            detached_feedback: false,
             layout_generation: None,
             attachment: identity.id,
             mapping_id: first,

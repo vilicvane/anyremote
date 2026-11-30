@@ -497,6 +497,7 @@ impl Client {
     }
 
     fn end_pointer_route(&mut self) {
+        self.view.viewer.end_feedback();
         self.stop_pointer_projection();
         self.pointer_route = PointerRoute::Direct;
     }
@@ -514,6 +515,7 @@ impl Client {
         self.core.control(
             0,
             Control::WindowHitTest {
+                detached_feedback: true,
                 layout_generation: self.views.layout.confirmed_generation(frame.attachment),
                 attachment: frame.attachment,
                 mapping_id: frame.mapping_id,
@@ -636,6 +638,12 @@ impl Client {
                 tracking.epoch = self.core.input.epoch();
                 down
             };
+            self.view.viewer.arm_feedback(
+                header.attachment,
+                down.get(),
+                test.press,
+                tracking.feedback_origin(),
+            );
             tracking.supports_ordered_release = *supports_ordered_release;
             if *supports_source_landing {
                 match layout_generation {

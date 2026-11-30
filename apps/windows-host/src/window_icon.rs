@@ -238,6 +238,54 @@ fn plane(bitmap: HBITMAP) -> Result<Plane> {
     }
 }
 
+/// Read the native cursor planes without scaling, losing destination-dependent
+/// inversion, or assuming that applications use a standard cursor resource.
+pub(crate) fn cursor_planes(
+    cursor: HCURSOR,
+) -> Result<(anyremote_session::drag_feedback::Cursor, Vec<u8>)> {
+    let mut info = ICONINFO::default();
+    // SAFETY: the system owns the cursor; GetIconInfo transfers its bitmap copies.
+    unsafe {
+        GetIconInfo(HICON(cursor.0), &mut info)?;
+    }
+    let mask = Bitmap(info.hbmMask);
+    let color = (!info.hbmColor.is_invalid()).then_some(Bitmap(info.hbmColor));
+    let mask = plane(mask.0)?;
+    let width = mask.width;
+    let height = if color.is_some() {
+        mask.height
+    } else {
+        mask.height / 2
+    };
+    let shape = anyremote_session::drag_feedback::Cursor {
+        size: [width as u32, height as u32],
+        hotspot: [info.xHotspot, info.yHotspot],
+        color: color.is_some(),
+    };
+    let mut bytes = if let Some(color) = color {
+        let color = plane(color.0)?;
+        ensure!(
+            (color.width, color.height) == (width, height),
+            "inconsistent cursor planes"
+        );
+        color.bgra
+    } else {
+        ensure!(height * 2 == mask.height, "invalid monochrome cursor");
+        Vec::new()
+    };
+    let start = bytes.len();
+    let stride = width.div_ceil(16) * 2;
+    bytes.resize(start + stride * mask.height, 0);
+    for (y, row) in mask.bgra.chunks_exact(width * 4).enumerate() {
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            if pixel[0] != 0 {
+                bytes[start + y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    Ok((shape, bytes))
+}
+
 fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
     BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {

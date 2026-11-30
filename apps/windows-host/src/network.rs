@@ -78,6 +78,8 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     let peer = link.peer_id.clone();
     let cancellation = Cancellation::new()?;
     let (events, control_output, input_output) = outbox::channel();
+    let mut feedback = events.feedback();
+    let feedback_sender = media_sender.clone();
     let (media, mut media_receiver) = mpsc::channel::<anyremote_session::media::VideoFrame>(1);
     let (reply, response) = oneshot::channel();
     bridge
@@ -126,6 +128,20 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     };
     let control_writer = write_events(control_send, control_output, "control reply deadline");
     let input_writer = write_events(input_send, input_output, "input reply deadline");
+    let feedback_writer = async {
+        while feedback.changed().await.is_ok() {
+            let packet = feedback.borrow_and_update().clone();
+            if let Some(packet) = packet {
+                if let Err(error) = feedback_sender
+                    .send_feedback(&packet, Instant::now() + Duration::from_secs(2))
+                    .await
+                {
+                    crate::diagnostic!("drag feedback stream: {error:#}");
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
     let video_writer = async {
         while let Some(frame) = media_receiver.recv().await {
             let result = media_sender
@@ -243,6 +259,7 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
         result=control_writer=>result,
         result=input_writer=>result,
         result=video_writer=>result,
+        result=feedback_writer=>result,
         _=connection.closed()=>Ok(()),
     };
     let _ = cancellation.cancel();

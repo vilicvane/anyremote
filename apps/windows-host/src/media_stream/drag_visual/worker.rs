@@ -14,7 +14,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-struct Signal(OwnedHandle);
+pub(super) struct Signal(OwnedHandle);
 
 impl Signal {
     fn new() -> Result<Self> {
@@ -28,7 +28,7 @@ impl Signal {
         HANDLE(self.0.as_raw_handle())
     }
 
-    fn notify(&self) {
+    pub(super) fn notify(&self) {
         // SAFETY: callers retain the event while signaling it.
         let _ = unsafe { SetEvent(self.handle()) };
     }
@@ -38,6 +38,7 @@ pub(super) struct Binding {
     pub(super) spec: DragVisualSpec,
     closed: AtomicBool,
     latest: Mutex<Option<Frame>>,
+    pub(super) detached: Mutex<Option<anyremote_session::drag_feedback::Packet>>,
 }
 
 impl Binding {
@@ -108,6 +109,7 @@ impl VisualWorker {
             spec,
             closed: AtomicBool::new(request.stop),
             latest: Mutex::default(),
+            detached: Mutex::default(),
         });
         if !request.stop {
             request.selected = Some(Arc::clone(&binding));
@@ -175,6 +177,8 @@ impl Drop for Subscription {
 fn run(shared: &Shared, device: Arc<Device>, wake: (u32, u32)) -> Result<()> {
     let _apartment = native::Apartment::new()?;
     let _pixels = native::PhysicalPixels::new()?;
+    let _cursor_notifications = super::plane::CursorEvents::new(shared.signal.clone());
+    let mut pixels = super::plane::Sampler::default();
     let mut current: Option<Arc<Binding>> = None;
     let mut capture: Option<Capture> = None;
     loop {
@@ -189,6 +193,7 @@ fn run(shared: &Shared, device: Arc<Device>, wake: (u32, u32)) -> Result<()> {
                 .is_some_and(|s| Arc::ptr_eq(s, binding))
             {
                 current = None;
+                pixels = Default::default();
                 drop(capture.take());
                 // Another press or shutdown may have arrived during native close.
                 continue;
@@ -214,8 +219,18 @@ fn run(shared: &Shared, device: Arc<Device>, wake: (u32, u32)) -> Result<()> {
             continue;
         }
         if let (Some(binding), Some(source)) = (&current, &mut capture) {
-            match source.try_frame() {
-                Ok(Some(frame)) if !binding.closed() => {
+            let received = source.try_frame();
+            if binding.spec.detached.is_some() && received.is_ok() && !binding.closed() {
+                if let Some(packet) = pixels.sample(
+                    binding.spec,
+                    received.as_ref().ok().and_then(Option::as_ref),
+                ) {
+                    *binding.detached.lock().unwrap() = Some(packet);
+                    native::wake_thread(wake.0, wake.1);
+                }
+            }
+            match received {
+                Ok(Some(frame)) if binding.spec.detached.is_none() && !binding.closed() => {
                     // Release the superseded GPU image outside the shared lock.
                     let previous = binding.latest.lock().unwrap().replace(frame);
                     drop(previous);
@@ -277,6 +292,7 @@ mod tests {
         .unwrap();
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         let spec = DragVisualSpec {
+            detached: None,
             press: 11,
             hwnd: 1,
             pid: 2,

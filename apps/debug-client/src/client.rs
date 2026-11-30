@@ -1603,6 +1603,7 @@ impl Client {
                 self.emit(json!({"event":"connected","id":id,"peer":peer}))?;
             }
             Incoming::Disconnected { id, reason } => {
+                self.view.viewer.end_feedback();
                 self.views.layout = Default::default();
                 self.views.resume = Default::default();
                 self.views.related = Default::default();
@@ -1672,6 +1673,12 @@ impl Client {
                         | AppExited { .. }
                 );
                 self.core.server(*event, Instant::now())?;
+            }
+            Incoming::DragFeedback(packet) => {
+                if let Err(error) = self.view.viewer.feedback(&packet) {
+                    self.view.viewer.end_feedback();
+                    self.error(0, "drag_feedback", format!("{error:#}"))?;
+                }
             }
             Incoming::MediaError(error) => {
                 // An unidentifiable stream error cannot be attributed to the selected window.
