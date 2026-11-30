@@ -7,6 +7,9 @@ Requires elevation, protected inputs and an installed, trusted remote display pa
 AllowTermServiceRestart explicitly permits the service reload needed for this provider.
 Refuses other logged-on users. Does not change RDP policy or service startup types.
 Keeps its protected control record and scheduled task for Return/Stop/Recover.
+.PARAMETER WorkspaceDrag
+Used with Desktop for an exclusively controlled workspace. A drag that began in a
+mapped app may reach other windows on the remote workspace, including unmapped ones.
 #>
 [CmdletBinding()]
 param(
@@ -25,6 +28,7 @@ param(
     [string]$Listen = '0.0.0.0:47990',
     [switch]$Software,
     [switch]$Desktop,
+    [switch]$WorkspaceDrag,
     [switch]$AllowAppSearch,
     [switch]$AllowLaunchByPath,
     [switch]$AllowAppAudio,
@@ -34,6 +38,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/WindowsSessionRunner.ps1"
+if ($WorkspaceDrag -and !$Desktop) { throw '-WorkspaceDrag requires explicit -Desktop.' }
 Assert-SessionInstallerAdministrator
 Initialize-SessionRunnerNative
 if (!$AllowTermServiceRestart) { throw 'This entry requires explicit -AllowTermServiceRestart.' }
@@ -81,6 +86,7 @@ try {
         '--credential-file', (Get-SessionInstallerPath $CredentialFile), '--user', $UserName, '--domain', $Domain, '--listen', $Listen)
     if ($Software) { $arguments += '--software' }
     if ($Desktop) { $arguments += '--desktop' }
+    if ($WorkspaceDrag) { $arguments += '--workspace-drag' }
     if ($AllowAppSearch) { $arguments += '--allow-app-search' }
     if ($AllowLaunchByPath) { $arguments += '--allow-launch-by-path' }
     if ($AllowAppAudio) { $arguments += '--allow-app-audio' }
