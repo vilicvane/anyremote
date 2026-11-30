@@ -306,6 +306,15 @@ mod tests {
     #[test]
     fn auto_attach_uses_process_lifetime_or_grant_and_coalesces_explicit_open() {
         let (mut core, mut follow) = following();
+        let source = &core.windows[0];
+        follow.remember_anchor(
+            source,
+            crate::related_windows::Anchor {
+                source: [100, 60, 900, 660],
+                origin: [50, 40],
+                size: [800, 600],
+            },
+        );
         let mut next = core.windows[0].clone();
         next.window_id = 21;
         next.app_id = 2;
@@ -331,6 +340,7 @@ mod tests {
         );
         assert!(!core.view_transition(), "popup");
         next.window_id = 23;
+        next.geometry.client = [180, 120, 980, 720];
         next.role = anyremote_session::WindowRole::Independent;
         next.parent_window_id = None;
         next.visible = false;
@@ -352,6 +362,7 @@ mod tests {
             },
         );
         assert!(follow.is_opening(Some(23)));
+        assert_eq!(follow.opening_origin(&next), Some([130, 100]));
         assert!(follow.expects(23));
         let wire = core.wire;
         core.request_view(77, 1, ViewAction::OpenWindow(23), Instant::now())
