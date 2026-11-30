@@ -125,8 +125,16 @@ impl Runtime {
             return Ok(());
         }
         // Existing cleanup is a separate operation. Its failure is terminal;
-        // only the following catalog/root reads can enter this wait queue.
+        // pending viewport work and unsettled catalog reads can wait before commit.
         self.check_window_attach(window_id)?;
+        // A returning tab can publish its replacement HWND while the other
+        // mapping is still restoring its viewport. Keep the actual open
+        // request through that transaction, before allocating any resources.
+        let viewport_busy = self.viewport.busy();
+        let mut budget = Duration::from_secs(1);
+        if viewport_busy {
+            budget += viewport::CHANGE_TIMEOUT;
+        }
         let mut pending = Pending {
             connection,
             request,
@@ -139,12 +147,16 @@ impl Runtime {
                 .map(|view| view.identity.id)
                 .chain(self.parallel.parked.keys().copied())
                 .collect(),
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Instant::now() + budget,
             after_observation: None,
             wait_stage: None,
         };
-        if !self.pending_attaches.queue.is_empty() {
-            pending.waiting("prior_open");
+        if viewport_busy || !self.pending_attaches.queue.is_empty() {
+            pending.waiting(if viewport_busy {
+                "viewport"
+            } else {
+                "prior_open"
+            });
             self.pending_attaches.queue.push_back(pending);
             return Ok(());
         }
@@ -220,7 +232,8 @@ impl Runtime {
             }
         }
         while let Some(p) = self.pending_attaches.queue.front() {
-            if p.after_observation == Some(self.observation_generation)
+            if self.viewport.busy()
+                || p.after_observation == Some(self.observation_generation)
                 || self.check_observed().is_err()
             {
                 break;

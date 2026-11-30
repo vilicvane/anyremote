@@ -404,6 +404,35 @@ fn same_strong_root_is_remeasured_after_its_own_native_geometry_change() {
     );
 }
 
+#[test]
+fn replacement_window_open_waits_for_the_existing_viewport() {
+    run(
+        "replacement_window_open_waits_for_the_existing_viewport",
+        || {
+            let mut fixture = Fixture::new();
+            fixture
+                .host
+                .viewport
+                .await_test_frame(fixture.connection, 1);
+            fixture.request(
+                980,
+                Command::Attach {
+                    window_id: fixture.targets[1].id().value(),
+                },
+            );
+            for _ in 0..2 {
+                fixture.host.advance_window_attaches();
+                assert!(terminal(&fixture.drain(), 980).is_empty());
+                fixture.assert_no_new_attachment();
+            }
+            fixture.host.viewport = Default::default();
+            fixture.seal();
+            fixture.host.advance_window_attaches();
+            fixture.assert_attached_once(980);
+        },
+    );
+}
+
 #[derive(Debug, Clone, Copy)]
 enum End {
     CloseAndReplace,

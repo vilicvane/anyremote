@@ -15,7 +15,7 @@ mod routing;
 #[cfg(test)]
 mod test_observation;
 
-const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
@@ -98,6 +98,25 @@ impl Viewports {
     pub(super) fn frame_waiting(&self) -> bool {
         self.request
             .is_some_and(|r| matches!(r.stage, Stage::Frame { .. }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn await_test_frame(&mut self, connection: u64, attachment: u64) {
+        self.request = Some(Request {
+            connection,
+            id: None,
+            attachment,
+            size: [640, 480],
+            initial_fixed: false,
+            dpi: None,
+            deadline: Instant::now() + CHANGE_TIMEOUT,
+            observed_dpi: None,
+            stage: Stage::Frame {
+                target_dpi: None,
+                floor: 1,
+                monitor_dpi: 96,
+            },
+        });
     }
 
     pub(super) fn busy(&self) -> bool {

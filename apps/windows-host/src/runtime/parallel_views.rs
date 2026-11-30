@@ -276,7 +276,6 @@ impl Runtime {
         if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
             CleanupPending::check(self.poll_cleanup(true))?;
         }
-        ensure!(!self.viewport.busy(), "viewport change is pending");
         Ok(())
     }
 
