@@ -1,8 +1,5 @@
 //! The bitmap is visual-only. The original viewer keeps native mouse capture
 //! and resolves the actual window under each point, including through the layer.
-#[path = "viewer_effect_ink.rs"]
-mod effect_ink;
-
 use super::*;
 use crate::drag::PressOrigin;
 use anyhow::Context;
@@ -119,7 +116,7 @@ impl<'a> ProjectedSprite<'a> {
             u64::from(size[0]) * u64::from(size[1]) <= 16 * 1024 * 1024,
             "scaled drag visual exceeds bounds"
         );
-        let mut pixels = if size == native {
+        let pixels = if size == native {
             Cow::Borrowed(bgra)
         } else {
             // Resize all four premultiplied channels together. No conversion
@@ -131,7 +128,6 @@ impl<'a> ProjectedSprite<'a> {
                     .into_raw(),
             )
         };
-        effect_ink::rasterize(native, bgra, size, &mut pixels);
         Ok(Self {
             size,
             offset: std::array::from_fn(|i| project(offset[i], i)),
@@ -424,11 +420,36 @@ mod sprite_tests {
             pixels: [2200, 1200],
             extent: [2200, 1200],
         };
-        for size in [[75, 37], [32, 32], [480, 79]] {
+        for size in [[75, 37], [32, 32], [124, 56], [480, 79]] {
             let rgba = vec![128; 4 * size[0] as usize * size[1] as usize];
             let projected = ProjectedSprite::new(origin, size, [-38, -12], &rgba).unwrap();
             assert_eq!((projected.size, projected.offset), (size, [-38, -12]));
             assert!(std::ptr::eq(projected.pixels.as_ptr(), rgba.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn native_hint_text_and_symbol_survive_a_one_to_one_projection_byte_for_byte() {
+        let origin = PressOrigin {
+            screen: [0; 2],
+            local: [0; 2],
+            image: [0; 2],
+            pixels: [3840, 2160],
+            extent: [3840, 2160],
+        };
+        for (size, bgra) in [
+            (
+                [75, 37],
+                include_bytes!("../tests/native-hints/move.bgra").as_slice(),
+            ),
+            (
+                [32, 32],
+                include_bytes!("../tests/native-hints/forbidden.bgra").as_slice(),
+            ),
+        ] {
+            let sprite = ProjectedSprite::new(origin, size, [-20, -40], bgra).unwrap();
+            assert_eq!(sprite.pixels.as_ref(), bgra);
+            assert_eq!((sprite.size, sprite.offset), (size, [-20, -40]));
         }
     }
 
