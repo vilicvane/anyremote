@@ -49,7 +49,7 @@ pub(super) fn supervise(
     let reader = thread::Builder::new()
         .name("drag-feedback-read".into())
         .spawn(move || {
-            while let Ok(Event::Feedback(packet)) = media_ipc::read_event(&mut output) {
+            while let Ok(Event::Feedback(0, packet)) = media_ipc::read_event(&mut output) {
                 if bound.closed()
                     || Some(packet.header.attachment) != bound.spec.detached
                     || packet.header.press != bound.spec.press
@@ -134,7 +134,7 @@ pub(crate) fn feedback_worker() -> Result<()> {
             Err(_) => std::process::exit(0),
         };
         if let Some(packet) = sampler.sample(spec, frame.as_ref()) {
-            media_ipc::write_event(&mut output, &Event::Feedback(packet))?;
+            media_ipc::write_event(&mut output, &Event::Feedback(0, packet))?;
             output.flush()?;
         }
         // SAFETY: this helper owns both its native message queue and the sampled handle.

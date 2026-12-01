@@ -314,9 +314,15 @@ impl Runtime {
                 .filter(|s| s.detached.is_some() && Some(*s) != visual)
                 && let Some(client) = self.clients.get(&active.identity.connection_id)
             {
-                client
-                    .events
-                    .publish_feedback(anyremote_session::drag_feedback::Packet::end(id, old.press));
+                let clear = anyremote_session::drag_feedback::Packet::end(id, old.press);
+                if view
+                    .drag_visual_press
+                    .is_some_and(|p| p.down.get() == old.press)
+                {
+                    client.events.publish_visual_sample(clear);
+                } else {
+                    client.events.publish_feedback(clear);
+                }
             }
             if let Err(error) = self.media_routes.drag_visual(id, &mut view.stream, visual) {
                 failed.push((id, error));
@@ -327,9 +333,8 @@ impl Runtime {
             if let Some(old) = view.stream.drag_visual().filter(|s| s.detached.is_some())
                 && let Some(client) = self.clients.get(&view.identity.connection_id)
             {
-                client
-                    .events
-                    .publish_feedback(anyremote_session::drag_feedback::Packet::end(id, old.press));
+                let clear = anyremote_session::drag_feedback::Packet::end(id, old.press);
+                client.events.publish_feedback(clear);
             }
             if let Err(error) = self.media_routes.drag_visual(id, &mut view.stream, None) {
                 failed.push((id, error));
@@ -378,18 +383,18 @@ impl Runtime {
                     continue;
                 }
             };
-            if let Output::Feedback(packet) = output {
+            if let Output::Feedback(revision, packet) = output {
                 if let Some(active) = self.active.as_ref().filter(|a| {
                     a.identity.id == attachment && attachment == packet.header.attachment
                 }) && active
                     .view
                     .window()
                     .ok()
-                    .and_then(|w| w.stream.drag_visual())
+                    .and_then(|w| w.stream.feedback_source(revision))
                     .is_some_and(|s| s.detached.is_some() && s.press == packet.header.press)
                     && let Some(client) = self.clients.get(&active.identity.connection_id)
                 {
-                    client.events.publish_feedback(packet);
+                    client.events.publish_visual_sample(packet);
                 }
                 continue;
             }

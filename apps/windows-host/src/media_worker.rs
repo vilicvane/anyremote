@@ -404,7 +404,8 @@ impl Worker {
         if let WorkerStream::Window(window) = stream
             && let Some(packet) = window.take_feedback()
         {
-            self.output.event(Event::Feedback(packet))?;
+            self.output
+                .event(Event::Feedback(configured.spec.revision, packet))?;
         }
         if let Some(completion) = completion
             && let Some((revision, mut frame)) = stream.complete(completion)?

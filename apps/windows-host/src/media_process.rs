@@ -45,7 +45,7 @@ const FRAME_CAPACITY: usize = 2;
 const MAX_LOG_LINE: usize = 64 * 1024;
 
 pub(crate) enum Output {
-    Feedback(anyremote_session::drag_feedback::Packet),
+    Feedback(u64, anyremote_session::drag_feedback::Packet),
     Frame {
         revision: u64,
         frame: Box<VideoFrame>,
@@ -96,9 +96,9 @@ impl Inbox {
             }
             return;
         }
-        if matches!(&notice, Notice::Event(Event::Feedback(_))) {
+        if matches!(&notice, Notice::Event(Event::Feedback(..))) {
             self.notices
-                .retain(|n| !matches!(n.notice, Notice::Event(Event::Feedback(_))));
+                .retain(|n| !matches!(n.notice, Notice::Event(Event::Feedback(..))));
         }
         let frame = matches!(&notice, Notice::Event(Event::Frame { .. }));
         if self.notices.len() == NOTICE_CAPACITY || (frame && self.frames == FRAME_CAPACITY) {
@@ -713,9 +713,9 @@ impl MediaProcess {
             Notice::Event(Event::Encoding { attachment }) => {
                 self.progress.begin_encoding(attachment, at, self.timeout)?;
             }
-            Notice::Event(Event::Feedback(p)) => {
-                self.output.retain(|o| !matches!(o, Output::Feedback(_)));
-                self.push_output(Output::Feedback(p))?;
+            Notice::Event(Event::Feedback(revision, p)) => {
+                self.output.retain(|o| !matches!(o, Output::Feedback(..)));
+                self.push_output(Output::Feedback(revision, p))?;
             }
             Notice::Event(Event::Encoded { attachment }) => {
                 self.progress.end_encoding(attachment)?;
@@ -901,7 +901,7 @@ impl Drop for MediaProcess {
 impl Output {
     fn attachment(&self) -> u64 {
         match self {
-            Self::Feedback(p) => p.header.attachment,
+            Self::Feedback(_, p) => p.header.attachment,
             Self::Frame { frame, .. } => frame.header.attachment,
             Self::Invalidated { attachment, .. } => *attachment,
         }

@@ -76,6 +76,39 @@ fn is_catalog(event: &ServerEvent) -> bool {
 }
 
 impl Sender {
+    /// A capture can be revoked and reacquired during one physical press. Number its
+    /// samples (including immediate clears) across helper restarts. Only the actor
+    /// owning the press may publish a terminal END.
+    pub(crate) fn publish_visual_sample(
+        &self,
+        mut packet: anyremote_session::drag_feedback::Packet,
+    ) {
+        match &self.0 {
+            Kind::Network { feedback, .. } => {
+                feedback.send_if_modified(|last| {
+                    let previous = last
+                        .as_ref()
+                        .filter(|p| {
+                            p.header.attachment == packet.header.attachment
+                                && p.header.press == packet.header.press
+                        })
+                        .map_or(0, |p| p.header.sequence);
+                    let Some(sequence) = previous
+                        .checked_add(1)
+                        .filter(|n| *n != anyremote_session::drag_feedback::END)
+                    else {
+                        return false;
+                    };
+                    packet.header.sequence = sequence;
+                    *last = Some(packet);
+                    true
+                });
+            }
+            #[cfg(test)]
+            Kind::Fixture(_) => {}
+        }
+    }
+
     pub(crate) fn publish_feedback(&self, packet: anyremote_session::drag_feedback::Packet) {
         match &self.0 {
             Kind::Network { feedback, .. } => {

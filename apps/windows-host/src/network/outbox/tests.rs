@@ -143,3 +143,27 @@ fn failed_or_abandoned_reservations_return_capacity_and_closed_lanes_fail() {
     drop(input);
     assert!(sender.try_send(Outbound::Input(input_reply())).is_err());
 }
+
+#[test]
+fn loss_and_reacquisition_of_a_visual_share_one_press_sequence() {
+    use anyremote_session::drag_feedback::{END, Packet};
+    let (tx, _, _) = channel();
+    let rx = tx.feedback();
+    let seq = || rx.borrow().as_ref().unwrap().header.sequence;
+    let sample = || {
+        let mut p = Packet::end(2, 7);
+        p.header.sequence = 1;
+        p
+    };
+    tx.publish_visual_sample(sample());
+    assert_eq!(seq(), 1);
+    tx.publish_visual_sample(Packet::end(2, 7));
+    assert_eq!(seq(), 2);
+    tx.publish_visual_sample(sample());
+    assert_eq!(seq(), 3);
+    tx.publish_feedback(Packet::end(2, 7));
+    tx.publish_visual_sample(sample());
+    assert_eq!(seq(), END);
+    tx.publish_visual_sample(Packet::end(2, 8));
+    assert_eq!(seq(), 1);
+}

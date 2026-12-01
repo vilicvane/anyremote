@@ -135,6 +135,12 @@ impl WindowStream {
         }
     }
 
+    pub fn feedback_source(&self, revision: u64) -> Option<crate::media_ipc::DragVisualSpec> {
+        (revision == self.scene.revision)
+            .then(|| self.drag_visual())
+            .flatten()
+    }
+
     pub fn set_drag_visual(
         &mut self,
         visual: Option<crate::media_ipc::DragVisualSpec>,

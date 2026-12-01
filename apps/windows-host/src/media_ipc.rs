@@ -164,7 +164,7 @@ pub(crate) enum Command {
 
 #[derive(Debug)]
 pub(crate) enum Event {
-    Feedback(anyremote_session::drag_feedback::Packet),
+    Feedback(u64, anyremote_session::drag_feedback::Packet),
     Ready,
     Busy {
         active: bool,
@@ -196,6 +196,7 @@ pub(crate) enum Event {
 #[derive(Serialize, Deserialize)]
 enum EventHeader {
     Feedback {
+        revision: u64,
         header: anyremote_session::drag_feedback::Header,
         len: u32,
     },
@@ -263,9 +264,10 @@ pub(crate) fn read_command(reader: &mut impl Read) -> Result<Command> {
 
 pub(crate) fn write_event(writer: &mut impl Write, event: &Event) -> Result<()> {
     let header = match event {
-        Event::Feedback(p) => {
+        Event::Feedback(revision, p) => {
             p.check_wire(p.compressed.len())?;
             EventHeader::Feedback {
+                revision: *revision,
                 header: p.header,
                 len: p.compressed.len() as u32,
             }
@@ -302,7 +304,7 @@ pub(crate) fn write_event(writer: &mut impl Write, event: &Event) -> Result<()> 
         },
     };
     write_json(writer, &header)?;
-    if let Event::Feedback(p) = event {
+    if let Event::Feedback(_, p) = event {
         writer.write_all(&p.compressed)?;
     }
     if let Event::Frame { frame, .. } = event {
@@ -317,14 +319,21 @@ pub(crate) fn write_event(writer: &mut impl Write, event: &Event) -> Result<()> 
 
 pub(crate) fn read_event(reader: &mut impl Read) -> Result<Event> {
     Ok(match read_json(reader)? {
-        EventHeader::Feedback { header, len } => {
+        EventHeader::Feedback {
+            revision,
+            header,
+            len,
+        } => {
             anyremote_session::drag_feedback::check_wire(header, len as usize)?;
             let mut data = vec![0; len as usize];
             reader.read_exact(&mut data)?;
-            Event::Feedback(anyremote_session::drag_feedback::Packet {
-                header,
-                compressed: data.into(),
-            })
+            Event::Feedback(
+                revision,
+                anyremote_session::drag_feedback::Packet {
+                    header,
+                    compressed: data.into(),
+                },
+            )
         }
         EventHeader::Ready => Event::Ready,
         EventHeader::Busy { active } => Event::Busy { active },
