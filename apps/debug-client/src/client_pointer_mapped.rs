@@ -445,6 +445,7 @@ impl Client {
             };
             self.follow_source_drag();
             self.remember_drop_target(request, drop_target.0, Some(drop_target.1));
+            self.sent_caption_up(drop_target.0, request);
         }
         Ok(())
     }

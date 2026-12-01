@@ -722,18 +722,17 @@ impl Runtime {
                         workspace.is_some()
                             && matches!(req.command, InputCommand::BeginClick { .. })
                             && s.foreground
-                            && s.id == original.id
-                            && s.position_revision == original.position_revision
-                            && s.layout_matches(&original)
-                            && s.client == original.client
+                            && crate::window_stream::same_landing(&original, s)
                     })
                 else {
                     return;
                 };
                 now
             };
-            let follow_root = was_front
-                && !original.maximized
+            // A successful BeginClick can establish the same foreground root
+            // as a warm DOWN. Native move/size and capture are still checked
+            // on each MOVE before following its window.
+            let follow_root = !original.maximized
                 && self
                     .active
                     .as_ref()
@@ -911,7 +910,13 @@ impl Runtime {
         let location_check = view
             .stream
             .drag_scene(
-                *mapping_id,
+                crate::window_stream::HeldFrame {
+                    id: *mapping_id,
+                    accepted_origin: (*mapping_id == q.mapping).then_some(original),
+                    captured_translation: root_captured
+                        && translating
+                        && original.position_revision < current.position_revision,
+                },
                 &current,
                 p,
                 |screen| check_point_on_root(&view.target, &current, screen),
@@ -920,9 +925,6 @@ impl Runtime {
                         || root_captured
                             && resize::capture_keeps_mapping(original, earlier, &current)
                 },
-                root_captured
-                    && translating
-                    && original.position_revision < current.position_revision,
             )
             .map_err(deferred::prewrite_error)?;
         // Keep the original intent through the controller's actual capture

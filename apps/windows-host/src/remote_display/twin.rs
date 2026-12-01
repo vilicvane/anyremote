@@ -1,6 +1,11 @@
 //! One IDD configuration shared by all APP views of an exclusive connection.
 use super::*;
 use anyremote_session::WorkspaceMonitor;
+use anyremote_windows_control::Rect;
+use windows::Win32::{
+    Foundation::RECT,
+    UI::WindowsAndMessaging::{SPI_SETWORKAREA, SystemParametersInfoW},
+};
 const GET: u32 = (0x22 << 16) | (2 << 14) | (0x812 << 2);
 const SET: u32 = (0x22 << 16) | (2 << 14) | (0x813 << 2);
 type Paths = [u32; 2 + MAX_PATHS * 5];
@@ -50,6 +55,45 @@ pub(crate) struct TwinDisplays {
     adapter: Adapter,
     original: Paths,
     last: Paths,
+    work: [Option<SavedWorkArea>; MAX_PATHS],
+}
+
+struct SavedWorkArea {
+    identity: MonitorIdentity,
+    bounds: Rect,
+    original: Rect,
+    applied: Rect,
+}
+
+impl SavedWorkArea {
+    fn owns(&self, identity: &MonitorIdentity, (bounds, work): (Rect, Rect)) -> bool {
+        self.identity == *identity && self.bounds == bounds && self.applied == work
+    }
+}
+
+fn monitor_work(path: &Path) -> Result<(Rect, Rect)> {
+    let area = crate::native::WorkArea::for_display(&path.snapshot)?;
+    Ok((area.bounds, area.work))
+}
+
+fn set_work(area: Rect) -> Result<()> {
+    let mut rect = RECT {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    };
+    // SAFETY: SPI selects the verified monitor containing this physical RECT.
+    // The pointer stays valid for the call and no persistent setting is written.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some((&raw mut rect).cast()),
+            Default::default(),
+        )?
+    };
+    Ok(())
 }
 
 impl TwinDisplays {
@@ -64,6 +108,7 @@ impl TwinDisplays {
             adapter,
             original,
             last: original,
+            work: Default::default(),
         })
     }
 
@@ -72,6 +117,7 @@ impl TwinDisplays {
         authority: &Authority,
         monitors: &[WorkspaceMonitor],
     ) -> Result<()> {
+        let _pixels = crate::native::PhysicalPixels::new()?;
         let wanted = request(monitors);
         authority.verify_display_grant(&self.adapter.grant, false)?;
         ensure!(
@@ -79,13 +125,46 @@ impl TwinDisplays {
             "remote display configuration changed externally"
         );
         if self.last != wanted {
+            self.restore_work(authority, false)?;
             self.adapter.submit(authority, SET, &wanted, false)?;
             self.last = wanted;
         }
-        self.verify(authority, &wanted, false)
+        let observed = self.verify(authority, &wanted, false)?;
+        for (path, monitor) in observed.0.iter().zip(monitors) {
+            let (bounds, current) = monitor_work(path)?;
+            let [left, top, right, bottom] = monitor.work;
+            let desired = Rect {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let slot = &mut self.work[path.connector];
+            if let Some(owned) = slot.as_ref() {
+                ensure!(
+                    owned.owns(&path.identity, (bounds, current)),
+                    "assigned monitor work area changed externally"
+                );
+            }
+            if current != desired {
+                let original = slot.as_ref().map_or(current, |s| s.original);
+                set_work(desired)?;
+                *slot = Some(SavedWorkArea {
+                    identity: path.identity.clone(),
+                    bounds,
+                    original,
+                    applied: desired,
+                });
+                ensure!(
+                    monitor_work(path)?.1 == desired,
+                    "assigned monitor did not apply the requested work area"
+                );
+            }
+        }
+        Ok(())
     }
 
-    fn verify(&mut self, authority: &Authority, expected: &Paths, cleanup: bool) -> Result<()> {
+    fn verify(&mut self, authority: &Authority, expected: &Paths, cleanup: bool) -> Result<Layout> {
         let observed = self.adapter.layout(authority, cleanup)?;
         let matches = observed.0.len() == expected[1] as usize
             && observed
@@ -103,11 +182,34 @@ impl TwinDisplays {
                         && s.dpi == [(p[4] * 96 + 50) / 100; 2]
                 });
         ensure!(matches, anyremote_windows_control::Error::StateChanged);
+        Ok(observed)
+    }
+
+    fn restore_work(&mut self, authority: &Authority, cleanup: bool) -> Result<()> {
+        if self.work.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let observed = self.adapter.layout(authority, cleanup)?;
+        for (connector, slot) in self.work.iter_mut().enumerate() {
+            if let Some(owned) = slot.as_ref()
+                && let Some(path) = observed.0.iter().find(|p| p.connector == connector)
+                && owned.owns(&path.identity, monitor_work(path)?)
+            {
+                set_work(owned.original)?;
+                ensure!(
+                    monitor_work(path)?.1 == owned.original,
+                    "assigned monitor work area restoration pending"
+                );
+            }
+            *slot = None;
+        }
         Ok(())
     }
 
     pub(crate) fn restore(&mut self, authority: &Authority) -> Result<()> {
+        let _pixels = crate::native::PhysicalPixels::new()?;
         authority.verify_display_grant(&self.adapter.grant, true)?;
+        self.restore_work(authority, true)?;
         if read(&self.adapter)? != self.last {
             return Ok(());
         }
@@ -116,13 +218,47 @@ impl TwinDisplays {
             self.last = self.original;
         }
         let original = self.original;
-        self.verify(authority, &original, true)
+        self.verify(authority, &original, true).map(drop)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_only_our_taskbar_reservation_on_the_same_offset_monitor() {
+        let bounds = Rect {
+            left: 3840,
+            top: 450,
+            right: 7680,
+            bottom: 2610,
+        };
+        let with_taskbar = Rect {
+            bottom: 2514,
+            ..bounds
+        };
+        let identity = MonitorIdentity {
+            interface: "second".into(),
+            instance: "assigned".into(),
+        };
+        let saved = SavedWorkArea {
+            identity: identity.clone(),
+            bounds,
+            original: with_taskbar,
+            applied: bounds,
+        };
+        assert!(saved.owns(&identity, (bounds, bounds)));
+        assert!(!saved.owns(&identity, (bounds, with_taskbar)));
+        assert!(!saved.owns(&identity, (Rect { top: 0, ..bounds }, bounds)));
+        assert!(!saved.owns(
+            &MonitorIdentity {
+                instance: "replaced".into(),
+                ..identity
+            },
+            (bounds, bounds)
+        ));
+    }
 
     #[test]
     fn update_keeps_negative_origins_and_per_monitor_extents_in_driver_order() {

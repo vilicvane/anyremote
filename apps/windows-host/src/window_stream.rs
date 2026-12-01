@@ -21,6 +21,12 @@ struct Mapping {
     origin: [i32; 2],
 }
 
+pub(crate) struct HeldFrame<'a> {
+    pub id: u64,
+    pub accepted_origin: Option<&'a WindowSnapshot>,
+    pub captured_translation: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MappingState {
     Current,
@@ -45,6 +51,23 @@ impl MappingState {
             Self::ChangedFrame
         }
     }
+}
+
+/// A held MOVE already has a receiver. A foreground change caused by its
+/// accepted DOWN can advance the input revision without moving a single pixel.
+pub(crate) fn same_landing(old: &WindowSnapshot, live: &WindowSnapshot) -> bool {
+    old.layout_matches(live)
+        && old.window == live.window
+        && old.client == live.client
+        && old.position_revision == live.position_revision
+        && old.owner == live.owner
+        && old.visible
+        && live.visible
+        && old.enabled
+        && live.enabled
+        && !old.minimized
+        && !live.minimized
+        && old.maximized == live.maximized
 }
 
 pub(crate) struct WindowStream {
@@ -374,6 +397,34 @@ impl WindowStream {
         self.mapped_point(mapping_id, point, Some(self.root.id()))
     }
 
+    /// For a captured press on its own root, the old foreground/input revision
+    /// is not the authority. The caller also checks current native hit/capture.
+    /// Keep strict scene arbitration whenever another surface is involved.
+    pub fn source_landing_point(&self, mapping_id: u64, point: [i32; 2]) -> Result<ClientPoint> {
+        if let Some(m) = self.mappings.iter().find(|m| m.id == mapping_id)
+            && let [old] = m.snapshots.as_slice()
+            && old.id == self.root.id()
+            && self.visible().len() == 1
+        {
+            let live = self.root.snapshot()?;
+            ensure!(
+                live.foreground && same_landing(old, &live),
+                anyremote_windows_control::Error::StaleGeometry
+            );
+            let local = translate_point(point, m.origin, [live.client.left, live.client.top])?;
+            ensure!(
+                local.x >= 0
+                    && local.y >= 0
+                    && (local.x as u32) < live.client.width()
+                    && (local.y as u32) < live.client.height(),
+                "landing outside source client"
+            );
+            Ok(local)
+        } else {
+            Ok(self.hit_point(mapping_id, point)?.1)
+        }
+    }
+
     fn mapped_point(
         &self,
         mapping_id: u64,
@@ -427,18 +478,17 @@ impl WindowStream {
     /// captured-translation check can admit this MOVE.
     pub fn drag_scene(
         &self,
-        mapping_id: u64,
+        frame: HeldFrame<'_>,
         now: &WindowSnapshot,
         point: ClientPoint,
         check_root: impl FnOnce([i32; 2]) -> Result<()>,
         native_change: impl FnOnce(&WindowSnapshot) -> bool,
-        captured_translation: bool,
     ) -> Result<Option<&WindowSnapshot>> {
         let visible = self.visible();
         let m = self
             .mappings
             .iter()
-            .find(|m| m.id == mapping_id)
+            .find(|m| m.id == frame.id)
             .context("held motion mapping is no longer retained")?;
         let old = m
             .snapshots
@@ -482,17 +532,21 @@ impl WindowStream {
                 );
             }
         }
+        let activated = !old.foreground
+            && frame
+                .accepted_origin
+                .is_some_and(|origin| origin.foreground && same_landing(old, origin));
         ensure!(
-            old.foreground
+            (old.foreground || activated)
                 && old.enabled
                 && old.visible
                 && !old.minimized
                 && old.maximized == now.maximized,
             "held motion was presented for an ineligible root"
         );
-        let location_check = !same_input(old, now) && !native_change(old);
+        let location_check = !same_landing(old, now) && !native_change(old);
         ensure!(
-            !location_check || captured_translation,
+            !location_check || frame.captured_translation,
             "held motion mapping changed (input {}->{}, position {}->{}, layout {}->{})",
             old.input_revision,
             now.input_revision,

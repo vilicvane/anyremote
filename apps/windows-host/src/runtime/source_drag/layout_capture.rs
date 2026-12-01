@@ -290,7 +290,8 @@ impl Runtime {
         }
         if destination == Some(req.attachment) {
             let (_, point) = self
-                .layout_pixel(connection, req.attachment, layout.generation, sample.over)?
+                .layout_pixel(connection, req.attachment, layout.generation, sample.over)
+                .map_err(deferred::prewrite_error)?
                 .context("source landing is covered")?;
             if moving {
                 ensure!(
@@ -326,8 +327,9 @@ impl Runtime {
             gesture.outside = false;
             return Ok(false);
         }
-        let point =
-            self.layout_pixel(connection, req.attachment, layout.generation, sample.over)?;
+        let point = self
+            .layout_pixel(connection, req.attachment, layout.generation, sample.over)
+            .map_err(deferred::prewrite_error)?;
         let press = self.hit_tests.drag.active.as_mut().unwrap();
         let layout = press.layout.as_mut().unwrap();
         let last = layout.last.take();
@@ -381,8 +383,9 @@ impl Runtime {
         let epoch = press.epoch;
         let anchor = press.anchor;
         let down = press.query.point;
-        let target =
-            self.layout_destination(connection, req.attachment, generation, sample.over)?;
+        let target = self
+            .layout_destination(connection, req.attachment, generation, sample.over)
+            .map_err(deferred::prewrite_error)?;
         let signed = match req.command {
             InputCommand::PointerMove { point, .. } | InputCommand::Button { point, .. } => point,
             _ => unreachable!(),

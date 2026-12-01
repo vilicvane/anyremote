@@ -78,6 +78,8 @@ pub(crate) struct SourceDrag {
     position_revision: u64,
     translation: Option<Geometry>,
     system_move_size: bool,
+    awaiting_foreground: bool,
+    caption_offered: bool,
     // The input lease remains on the source until physical UP. Only the
     // local top-level window's position follows the native screen samples.
     local_caption: bool,
@@ -143,6 +145,22 @@ impl Motion {
     }
 }
 impl SourceDrag {
+    pub fn awaits_foreground_frame(&mut self, header: &VideoHeader, foreground: bool) -> bool {
+        if !self.awaiting_foreground || self.attachment != header.attachment {
+            return false;
+        }
+        if foreground && root(&header.mapping, self.window).is_some() {
+            self.awaiting_foreground = false;
+            return false;
+        }
+        // Repainting can produce several mappings of the same background
+        // geometry before both the source directory and video report focus.
+        presented_root(&header.mapping, self.window) == Some(&self.source)
+    }
+
+    pub fn awaiting_caption_projection(&self) -> bool {
+        self.caption_offered && !self.local_caption && self.release_deadline.is_none()
+    }
     pub fn reobserve(&self, viewer: &Viewer, request: u64, frame: &VideoHeader) -> Option<Self> {
         let next = viewer.observe_drag(
             RequestId::new(request)?,
@@ -335,6 +353,7 @@ impl SourceDrag {
                     .is_none_or(|last| last.position_revision <= g.position_revision)
             {
                 self.system_move_size = true;
+                self.caption_offered |= tag.caption_drag;
                 if g.position_revision > self.position_revision && !self.local_caption {
                     self.translation = Some(g.clone());
                 }
@@ -541,6 +560,84 @@ impl NativePress {
 }
 
 impl Viewer {
+    /// Capture the intent at the physical UP; the caller waits for the source
+    /// to release its native move loop before changing the viewer's show state.
+    pub fn caption_snap_monitor(&self, point: [i32; 2]) -> Option<HMONITOR> {
+        let [x, y] = point;
+        let mut arranging = windows::core::BOOL::default();
+        // SAFETY: read-only queries in this viewer's physical screen space.
+        let monitor = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWINARRANGING,
+                0,
+                Some((&raw mut arranging).cast()),
+                Default::default(),
+            )
+            .ok()?;
+            MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL)
+        };
+        let bounds = monitor_details(monitor).ok()?.rcMonitor;
+        (arranging.as_bool()
+            && self
+                .state
+                .frame
+                .get()
+                .unwrap_or(frame::STANDARD)
+                .can_maximize
+            && at_top_edge(bounds, point))
+        .then_some(monitor)
+    }
+
+    pub fn place_caption_snap(&self, press: u64, monitor: HMONITOR) -> bool {
+        if self.native_press(press) != NativePress::Released {
+            return false;
+        }
+        let _scope = self.state.enter();
+        if display(self.hwnd).0 != monitor {
+            // The grip can cross a monitor boundary while most of the window
+            // remains on the old display. User32 maximizes on the HWND's monitor.
+            let Ok(info) = monitor_details(monitor) else {
+                return false;
+            };
+            let Some([w, h]) = outer(self.hwnd).and_then(size) else {
+                return false;
+            };
+            let area = info.rcWork;
+            let w = w.min(area.right - area.left);
+            let h = h.min(area.bottom - area.top);
+            let previous = self.state.exact_video_resize.replace(true);
+            // SAFETY: move only the released viewer into the chosen monitor's work area.
+            let placed = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    area.left,
+                    area.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+            };
+            self.state.exact_video_resize.set(previous);
+            if placed.is_err() || display(self.hwnd).0 != monitor {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn finish_caption_snap(&self, press: u64, monitor: HMONITOR) {
+        if self.native_press(press) != NativePress::Released || display(self.hwnd).0 != monitor {
+            return;
+        }
+        let _scope = self.state.enter();
+        // SAFETY: a confirmed local caption drag on this mapped HWND just
+        // ended. WM_SIZE takes the same mode-sync path as the maximize button.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+        }
+    }
+
     pub fn begin_caption_projection(&self, drag: &mut SourceDrag, header: &VideoHeader) {
         if self.native_press(drag.press) != NativePress::Held
             || header.attachment != drag.attachment
@@ -711,6 +808,8 @@ impl Viewer {
             position_revision: geometry.position_revision,
             translation: None,
             system_move_size: false,
+            awaiting_foreground: true,
+            caption_offered: false,
             local_caption: false,
             moved: false,
             release_deadline: None,
@@ -837,6 +936,10 @@ impl Viewer {
     }
 }
 
+fn at_top_edge(bounds: RECT, [x, y]: [i32; 2]) -> bool {
+    x >= bounds.left && x < bounds.right && y == bounds.top
+}
+
 #[cfg(test)]
 impl SourceDrag {
     pub(crate) fn test_press() -> Self {
@@ -870,6 +973,8 @@ impl SourceDrag {
             position_revision: 0,
             translation: None,
             system_move_size: false,
+            awaiting_foreground: false,
+            caption_offered: false,
             local_caption: false,
             moved: false,
             release_deadline: None,
@@ -1119,6 +1224,40 @@ mod tests {
             Some([-1210, 90])
         );
         assert_eq!(caption_position(rect, down, 96, [i32::MIN, 0], 192), None);
+    }
+
+    #[test]
+    fn caption_snap_uses_the_physical_top_of_the_monitor_under_the_release() {
+        let bounds = RECT {
+            left: 3840,
+            top: 450,
+            right: 7680,
+            bottom: 2610,
+        };
+        assert!(at_top_edge(bounds, [3840, 450]));
+        assert!(at_top_edge(bounds, [7679, 450]));
+        assert!(!at_top_edge(bounds, [7680, 450]));
+        assert!(!at_top_edge(bounds, [4700, 451]));
+        assert!(!at_top_edge(bounds, [4700, 0]));
+    }
+
+    #[test]
+    fn cold_caption_waits_for_both_foreground_observations_across_repaints() {
+        let mut press = SourceDrag::test_press();
+        let mut frame = crate::test_support::header(7, 1);
+        crate::test_support::surfaces(&mut frame)[0].foreground = false;
+        press.awaiting_foreground = true;
+        assert!(press.awaits_foreground_frame(&frame, false));
+        assert!(!press.awaiting_caption_projection());
+        let mut changed = frame.clone();
+        changed.mapping_id += 1;
+        assert!(press.awaits_foreground_frame(&changed, true));
+        changed.attachment += 1;
+        assert!(!press.awaits_foreground_frame(&changed, false));
+        crate::test_support::surfaces(&mut frame)[0].foreground = true;
+        assert!(press.awaits_foreground_frame(&frame, false));
+        assert!(!press.awaits_foreground_frame(&frame, true));
+        assert!(!press.awaits_foreground_frame(&frame, false));
     }
 
     #[test]

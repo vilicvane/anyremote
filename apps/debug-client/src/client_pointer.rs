@@ -5,6 +5,20 @@ use super::*;
 mod mapped;
 pub(super) use mapped::MappedInput;
 
+pub(super) struct CaptionSnap {
+    attachment: u64,
+    press: u64,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    stage: SnapStage,
+}
+
+#[derive(PartialEq, Eq)]
+enum SnapStage {
+    AwaitRelease,
+    Sent(anyremote_session::RequestId),
+    AwaitPlacement,
+}
+
 /// A pending arbitration owns its DOWN observation. The source keeps the input
 /// route when projection of its native window geometry can no longer continue.
 #[derive(Default)]
@@ -111,7 +125,46 @@ impl PointerRoute {
 }
 
 impl Client {
+    pub(super) fn finish_caption_snap(&mut self) {
+        let Some(snap) = self.caption_snap.as_ref() else {
+            return;
+        };
+        if snap.stage != SnapStage::AwaitPlacement {
+            return;
+        }
+        if self.view.attachment != Some(snap.attachment) || !self.core.remote_allowed() {
+            self.caption_snap = None;
+            return;
+        }
+        // In a twin workspace the source must occupy the released monitor
+        // before User32 maximizes it. A layout ACK for an older grip is stale.
+        if self.core.workspace_displays
+            && self.core.mapped_window_layout
+            && !self
+                .views
+                .layout
+                .current_placement(snap.attachment, viewer::layout::revision())
+        {
+            return;
+        }
+        self.view
+            .viewer
+            .finish_caption_snap(snap.press, snap.monitor);
+        self.caption_snap = None;
+    }
+
+    fn sent_caption_up(&mut self, source: u64, request: anyremote_session::RequestId) {
+        if let Some(snap) = self.caption_snap.as_mut()
+            && snap.attachment == source
+            && snap.stage == SnapStage::AwaitRelease
+        {
+            snap.stage = SnapStage::Sent(request);
+        }
+    }
     pub(super) fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
+        if matches!(event, viewer::Event::Button(_, _, true)) {
+            self.caption_snap = None;
+        }
         // Physical placement runs before either transport enqueues this sample.
         if let Some(drag) = self.pointer_route.projection()
             && drag.projects_caption()
@@ -122,7 +175,19 @@ impl Client {
                     .viewer
                     .project_caption_sample(drag, *sample, false),
                 viewer::Event::Button(sample, Button::Left, false) => {
-                    self.view.viewer.project_caption_sample(drag, *sample, true);
+                    if self.view.viewer.project_caption_sample(drag, *sample, true)
+                        && let Some(attachment) = self.view.attachment
+                        && let Some(monitor) = sample
+                            .screen
+                            .and_then(|p| self.view.viewer.caption_snap_monitor(p))
+                    {
+                        self.caption_snap = Some(CaptionSnap {
+                            attachment,
+                            press: sample.press,
+                            monitor,
+                            stage: SnapStage::AwaitRelease,
+                        });
+                    }
                     false
                 }
                 viewer::Event::Button(..) => false,
@@ -272,9 +337,16 @@ impl Client {
         }
         if let (Some(drag), Some(header)) =
             (self.pointer_route.projection(), self.view.video.header())
-            && (!self.core.foreground() || !self.view.viewer.follow_drag(drag, header))
         {
-            self.stop_pointer_projection();
+            if drag.awaits_foreground_frame(header, self.core.foreground()) {
+                return;
+            }
+            if self.core.foreground() && drag.awaiting_caption_projection() {
+                self.view.viewer.begin_caption_projection(drag, header);
+            }
+            if !self.core.foreground() || !self.view.viewer.follow_drag(drag, header) {
+                self.stop_pointer_projection();
+            }
         }
     }
 
@@ -517,6 +589,7 @@ impl Client {
     }
 
     pub(super) fn cancel_pointer_gesture(&mut self) {
+        self.caption_snap = None;
         self.released_input = None;
         self.mapped_input.clear();
         self.end_pointer_route();
@@ -805,6 +878,33 @@ impl Client {
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
+        if let ServerEvent::InputResult {
+            request_id,
+            attachment,
+            outcome,
+            cleanup,
+            state,
+            ..
+        } = event
+            && self.caption_snap.as_ref().is_some_and(|s| {
+                s.stage == SnapStage::Sent(*request_id) && s.attachment == *attachment
+            })
+            && let Some(mut snap) = self.caption_snap.take()
+            && self.view.attachment == Some(*attachment)
+            && self.core.remote_allowed()
+            && matches!(outcome, anyremote_session::InputOutcome::Accepted)
+            && cleanup.is_none()
+            && state
+                .as_ref()
+                .is_some_and(|s| s.keyboard.synchronized && s.buttons.is_empty())
+            && self
+                .view
+                .viewer
+                .place_caption_snap(snap.press, snap.monitor)
+        {
+            snap.stage = SnapStage::AwaitPlacement;
+            self.caption_snap = Some(snap);
+        }
         self.observe_drop_release(event)?;
         if self
             .released_input
@@ -943,6 +1043,7 @@ impl Client {
                     .expect("pending release")
                     .sent(request);
                 self.remember_drop_target(request, drop_target.0, drop_target.1);
+                self.sent_caption_up(drop_target.0, request);
             } else {
                 self.cancel_pointer_gesture();
                 self.core.release(Instant::now())?;

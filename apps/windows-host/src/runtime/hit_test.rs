@@ -255,18 +255,33 @@ impl Runtime {
             };
             let [x, y] = offer.anchor;
             view.target.snapshot().is_ok_and(|now| {
-                now.foreground
-                    && now.input_revision == offer.original.input_revision
-                    && now.position_revision == offer.original.position_revision
-                    && now.window == offer.original.window
-                    && now.layout_matches(&offer.original)
-                    && caption_receiver(view.target.hwnd(), POINT { x, y }, HWND(child as *mut _))
+                caption_press_matches(
+                    &offer.original,
+                    &now,
+                    offer.workspace.is_some()
+                        && matches!(request.command, InputCommand::BeginClick { .. }),
+                ) && caption_receiver(view.target.hwnd(), POINT { x, y }, HWND(child as *mut _))
             })
         });
         if !valid {
             offer.caption_child = None;
         }
     }
+}
+
+// BeginClick checks foreground after the native press. A still-background
+// caption at the pre-write check must retain its exact child observation.
+fn caption_press_matches(
+    original: &WindowSnapshot,
+    now: &WindowSnapshot,
+    activating: bool,
+) -> bool {
+    crate::window_stream::same_landing(original, now)
+        && if activating && !original.foreground {
+            now.foreground || now.input_revision == original.input_revision
+        } else {
+            now.foreground && now.input_revision == original.input_revision
+        }
 }
 
 /// A geometric child under a composition root can belong to a tab or another

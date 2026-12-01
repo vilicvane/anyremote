@@ -182,7 +182,11 @@ impl Client {
             return Ok(());
         }
         let modes = &mut self.view.modes;
-        if modes.wire.is_some() || modes.activation.is_some() || self.viewport.pending.is_some() {
+        if modes.wire.is_some()
+            || modes.activation.is_some()
+            || self.viewport.pending.is_some()
+            || self.views.layout.pending()
+        {
             return Ok(());
         }
         if let Some(change) = modes.local

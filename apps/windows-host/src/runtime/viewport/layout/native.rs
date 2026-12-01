@@ -13,6 +13,7 @@ pub(super) struct Member {
     pub entry: Entry,
     pub target: TrackedWindow,
     pub plan: crate::native::ResizePlan,
+    pub destination: Option<(WorkArea, u32)>,
 }
 
 /// EnumWindows is synchronous and ordered front to back. Collect only members
@@ -90,6 +91,9 @@ pub(super) fn apply(
             crate::native::WorkArea::for_window(&m.target)? == m.plan.area,
             "layout display changed"
         );
+        if let Some((destination, _)) = m.destination {
+            destination.validate()?;
+        }
         // Crossing a topmost band could promote a normal window or displace
         // another program's utility window. Only manage ordinary top-level roots.
         // SAFETY: reads the value of the extended style from the tracked window.
@@ -152,8 +156,8 @@ pub(super) fn readback(
                 && s.owner.is_none()
                 && s.window == m.plan.outer
                 && [s.client.width(), s.client.height()] == m.plan.client
-                && (placement == Placement::Twin
-                    || crate::native::WorkArea::for_window(&m.target)? == m.plan.area),
+                && crate::native::WorkArea::for_window(&m.target)?
+                    == m.destination.map_or(m.plan.area, |(area, _)| area),
             "native layout did not settle at the planned geometry"
         );
         rects.push(s.client);

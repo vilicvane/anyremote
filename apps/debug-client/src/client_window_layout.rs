@@ -16,6 +16,9 @@ pub(in crate::client) struct WindowLayout {
 }
 
 impl WindowLayout {
+    pub(in crate::client) fn current_placement(&self, anchor: u64, revision: u64) -> bool {
+        self.sampled == Some((anchor, revision)) && self.confirmed_generation(anchor).is_some()
+    }
     pub(in crate::client) fn pending(&self) -> bool {
         self.wire.is_some()
     }
@@ -207,5 +210,10 @@ mod tests {
         assert_eq!(layout.members(10, 7), Some(vec![11, 10]));
         assert!(layout.members(11, 7).is_none());
         assert!(layout.members(10, 6).is_none());
+        layout.sampled = Some((10, 32));
+        assert!(layout.current_placement(10, 32));
+        assert!(!layout.current_placement(10, 33));
+        layout.wire = Some(8);
+        assert!(!layout.current_placement(10, 32));
     }
 }

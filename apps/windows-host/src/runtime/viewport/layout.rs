@@ -95,7 +95,10 @@ impl Viewports {
         )?;
         source.placement.begin_update()?;
         ensure!(
-            source.placement.prepare_resize_plan(&member.plan)? == ResizePreparation::Prepared,
+            source
+                .placement
+                .prepare_placement(&member.plan, member.destination)?
+                == ResizePreparation::Prepared,
             "source changed before layout submission"
         );
         source.layout_write = Some(cancel.clone());
@@ -324,7 +327,11 @@ impl Runtime {
                 "workspace no longer available"
             );
         }
-        let (_, local) = stream.hit_point(over.mapping_id, over.point)?;
+        let local = if over.attachment == anchor {
+            stream.source_landing_point(over.mapping_id, over.point)?
+        } else {
+            stream.hit_point(over.mapping_id, over.point)?.1
+        };
         let point = ScreenPoint {
             x: current
                 .client
@@ -463,9 +470,34 @@ impl Runtime {
             .zip(outers)
             .zip(entries)
             .map(|(((target, before, work), outer), entry)| {
+                let mut destination = None;
+                if let Some(twin) = workspace
+                    && outer != before.window
+                {
+                    let area = WorkArea::for_rect(outer)?;
+                    if area != work {
+                        let bounds = area.bounds;
+                        let monitor = twin
+                            .monitors
+                            .iter()
+                            .find(|m| {
+                                m.bounds == [bounds.left, bounds.top, bounds.right, bounds.bottom]
+                                    && m.work
+                                        == [
+                                            area.work.left,
+                                            area.work.top,
+                                            area.work.right,
+                                            area.work.bottom,
+                                        ]
+                            })
+                            .context("layout destination left the confirmed twin workspace")?;
+                        destination = Some((area, monitor.dpi));
+                    }
+                }
                 Ok(Member {
                     entry: *entry,
                     target,
+                    destination,
                     plan: ResizePlan::translation(&before, work, outer)?,
                 })
             })

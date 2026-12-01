@@ -43,6 +43,7 @@ fn native_members_reorder_at_overlap_and_stale_binding_prevents_all_writes() {
                     size: [s.client.width(), s.client.height()],
                 },
                 target: targets[i].clone(),
+                destination: None,
                 plan: ResizePlan::translation(&s, WorkArea::for_window(&targets[i]).unwrap(), rect)
                     .unwrap(),
             }

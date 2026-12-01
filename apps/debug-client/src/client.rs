@@ -138,6 +138,7 @@ struct Client {
     desktop_picture: Option<(u64, u64)>,
     reported_attachment: Option<u64>,
     pointer_route: PointerRoute,
+    caption_snap: Option<pointer::CaptionSnap>,
     released_input: Option<crate::hit_test::ReleaseOrder>,
     mapped_input: pointer::MappedInput,
     viewport: ViewportState,
@@ -2118,6 +2119,7 @@ fn run_viewer(
         reported_attachment: None,
         pointer_route: PointerRoute::Direct,
         released_input: None,
+        caption_snap: None,
         mapped_input: Default::default(),
         viewport: ViewportState::default(),
         restoration: None,
@@ -2284,6 +2286,7 @@ impl ViewerPump {
             client.flush_selection_press()?;
         }
         client.sync_mapped_layout()?;
+        client.finish_caption_snap();
         client.sync_ime()?;
         client.refresh_status();
         if !client.running {

@@ -164,3 +164,34 @@ fn only_a_read_only_hit_on_the_same_changed_window_can_use_a_new_frame() {
         assert_eq!(root.state.presses.get(), 0);
     });
 }
+
+#[test]
+fn held_landing_survives_activation_but_not_a_move_disable_or_new_layout() {
+    use crate::window_stream::same_landing;
+    native_test_desktop::run(|| {
+        let tracker = WindowTracker::new().unwrap();
+        let window = Window::root();
+        let tracked = tracker.track(window.hwnd).unwrap();
+        let mut old = tracked.snapshot().unwrap();
+        old.visible = true;
+        old.enabled = true;
+        old.foreground = false;
+        let mut live = old.clone();
+        assert!(super::super::caption_press_matches(&old, &live, true));
+        assert!(!super::super::caption_press_matches(&old, &live, false));
+        live.input_revision += 1;
+        assert!(!super::super::caption_press_matches(&old, &live, true));
+        live.foreground = true;
+        assert!(super::super::caption_press_matches(&old, &live, true));
+        assert!(same_landing(&old, &live));
+        live.enabled = false;
+        assert!(!super::super::caption_press_matches(&old, &live, true));
+        assert!(!same_landing(&old, &live));
+        live.enabled = true;
+        live.position_revision += 1;
+        assert!(!same_landing(&old, &live));
+        live.position_revision = old.position_revision;
+        live.layout_revision += 1;
+        assert!(!same_landing(&old, &live));
+    });
+}

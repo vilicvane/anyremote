@@ -22,6 +22,19 @@ pub(crate) struct WorkArea {
 }
 
 impl WorkArea {
+    pub(crate) fn for_rect(rect: Rect) -> Result<Self> {
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+        let _pixels = super::PhysicalPixels::new()?;
+        let rect = windows::Win32::Foundation::RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        // SAFETY: read the monitor with the largest intersection with this physical outer rect.
+        Self::read(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) })
+    }
+
     fn read(monitor: HMONITOR) -> Result<Self> {
         let _pixels = super::PhysicalPixels::new()?;
         ensure!(!monitor.0.is_null(), "window has no monitor");

@@ -143,6 +143,7 @@ struct PendingResize {
     measured: Option<PlacementGeometry>,
     submitted: Option<Rect>,
     work_area: Option<[Rect; 2]>,
+    destination: Option<Display>,
 }
 
 impl PendingResize {
@@ -152,8 +153,11 @@ impl PendingResize {
             && [current.geometry.window.left, current.geometry.window.top]
                 == [anchor.left, anchor.top]
             && current.same_state(self.before)
-            && current.display == self.before.display
-            && current.geometry.dpi == self.before.geometry.dpi
+            && current.display == self.destination.unwrap_or(self.before.display)
+            && (current.geometry.dpi == self.before.geometry.dpi
+                || self
+                    .destination
+                    .is_some_and(|display| current.geometry.dpi == display.dpi))
             && self
                 .work_area
                 .is_none_or(|area| area == [current.bounds, current.work])
@@ -350,6 +354,7 @@ impl PlacementModel {
             measured: None,
             submitted: None,
             work_area: None,
+            destination: None,
         });
         Ok(ResizePreparation::Prepared)
     }
@@ -801,6 +806,14 @@ impl PlacementLease {
         &mut self,
         plan: &crate::native::ResizePlan,
     ) -> Result<ResizePreparation> {
+        self.prepare_placement(plan, None)
+    }
+
+    pub(super) fn prepare_placement(
+        &mut self,
+        plan: &crate::native::ResizePlan,
+        destination: Option<(crate::native::WorkArea, u32)>,
+    ) -> Result<ResizePreparation> {
         let before = self.target.snapshot()?;
         ensure!(plan.matches_before(&before), ControlError::StateChanged);
         ensure!(
@@ -828,7 +841,12 @@ impl PlacementLease {
         let resize = self.model.resize.as_mut().expect("prepared resize");
         resize.size = plan.client;
         resize.submitted = Some(plan.outer);
-        resize.work_area = Some([plan.area.bounds, plan.area.work]);
+        let area = destination.map_or(plan.area, |(area, _)| area);
+        resize.work_area = Some([area.bounds, area.work]);
+        resize.destination = destination.map(|(area, dpi)| Display {
+            device: area.device,
+            dpi,
+        });
         Ok(ResizePreparation::Prepared)
     }
 
@@ -1254,6 +1272,33 @@ mod tests {
             measured.then_some(applied.geometry),
         );
         applied
+    }
+
+    #[test]
+    fn cross_monitor_translation_matches_only_the_planned_display_and_work_area() {
+        let before = original();
+        let mut model = PlacementModel::new(before).unwrap();
+        let mut landed = translated_resize(&mut model, before, 1920, 0, false);
+        landed.display.device[0] += 1;
+        landed.bounds = Rect {
+            left: 1920,
+            top: 0,
+            right: 2944,
+            bottom: 768,
+        };
+        landed.work = landed.bounds;
+        let pending = model.resize.as_mut().unwrap();
+        assert!(!pending.matches(landed));
+        pending.destination = Some(landed.display);
+        pending.work_area = Some([landed.bounds, landed.work]);
+        assert!(pending.matches(landed));
+        let mut changed = landed;
+        changed.work.bottom -= 48;
+        assert!(!pending.matches(changed));
+        changed = landed;
+        changed.display = before.display;
+        assert!(!pending.matches(changed));
+        model.record_applied(landed).unwrap();
     }
 
     #[test]
