@@ -334,7 +334,7 @@ unsafe extern "system" fn surface_proc(
         }
         WM_MOUSEMOVE => {
             let sample = SurfacePoint::capture(hwnd, point(lparam), wparam, false);
-            if let Ok(mut feedback) = current().feedback.try_borrow_mut() {
+            if let Ok(feedback) = current().feedback.try_borrow() {
                 feedback.follow_pointer();
             }
             enqueue(Event::Move(sample));

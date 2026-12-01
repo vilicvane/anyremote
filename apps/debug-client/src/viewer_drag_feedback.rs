@@ -1,10 +1,11 @@
 //! The bitmap is visual-only. The original viewer keeps native mouse capture
 //! and resolves the actual window under each point, including through the layer.
 use super::*;
-#[path = "viewer_effect_plate.rs"]
-mod effect_plate;
+use crate::drag::PressOrigin;
+use anyhow::Context;
 use anyremote_session::drag_feedback::{self, Packet};
-use effect_plate::{EffectPlate, PlateScene};
+use image::{ImageBuffer, Rgba, imageops};
+use std::borrow::Cow;
 use windows::Win32::Foundation::SIZE;
 
 struct Bitmap(HBITMAP);
@@ -91,6 +92,50 @@ fn cursor(shape: drag_feedback::Cursor, color: &[u8], mask: &[u8]) -> Result<Cur
         Ok(Cursor(HCURSOR(icon.0)))
     }
 }
+// The detached packet is already in physical source pixels, including any
+// effect shown by Windows. Project it exactly like the source surface.
+struct ProjectedSprite<'a> {
+    size: [u32; 2],
+    offset: [i32; 2],
+    pixels: Cow<'a, [u8]>,
+}
+
+impl<'a> ProjectedSprite<'a> {
+    fn new(
+        origin: PressOrigin,
+        native: [u32; 2],
+        offset: [i32; 2],
+        bgra: &'a [u8],
+    ) -> Result<Self> {
+        let project = |n: i32, axis: usize| {
+            (f64::from(n) * f64::from(origin.extent[axis]) / f64::from(origin.pixels[axis])).round()
+                as i32
+        };
+        let size = std::array::from_fn(|i| project(native[i] as i32, i).max(1) as u32);
+        ensure!(
+            u64::from(size[0]) * u64::from(size[1]) <= 16 * 1024 * 1024,
+            "scaled drag visual exceeds bounds"
+        );
+        let pixels = if size == native {
+            Cow::Borrowed(bgra)
+        } else {
+            // Resize all four premultiplied channels together. No conversion
+            // of BGRA to straight-alpha RGBA is needed for this linear filter.
+            let image = ImageBuffer::<Rgba<u8>, _>::from_raw(native[0], native[1], bgra)
+                .context("invalid drag visual buffer")?;
+            Cow::Owned(
+                imageops::resize(&image, size[0], size[1], imageops::FilterType::Triangle)
+                    .into_raw(),
+            )
+        };
+        Ok(Self {
+            size,
+            offset: std::array::from_fn(|i| project(offset[i], i)),
+            pixels,
+        })
+    }
+}
+
 /// Only the first nonempty image places the body relative to the local pointer.
 #[derive(Default)]
 struct SpriteAnchor {
@@ -153,22 +198,18 @@ pub(super) struct Feedback {
     bound: Option<(u64, u64, u64)>, // attachment, accepted DOWN, local physical contact
     sequence: u64,
     presented_press: Option<(u64, u64)>,
-    scale: Option<crate::drag::PressOrigin>,
+    scale: Option<PressOrigin>,
     window: HWND,
     offset: [i32; 2],
     cursor: Option<Cursor>,
     controlling_cursor: bool,
     anchor: SpriteAnchor,
-    plate_scene: Option<PlateScene>,
-    plate_monitor: HMONITOR,
 }
 impl Feedback {
     pub fn end(&mut self) {
         self.bound = None;
         self.sequence = 0;
         self.anchor = SpriteAnchor::default();
-        self.plate_scene = None;
-        self.plate_monitor = HMONITOR::default();
         // SAFETY: the layer belongs exclusively to this UI thread. It never
         // owns focus or mouse capture; removing it does not disturb either.
         unsafe {
@@ -194,40 +235,13 @@ impl Feedback {
         }
         self.controlling_cursor
     }
-    fn paint_plate(&mut self, monitor: HMONITOR) -> Result<()> {
-        let mut dpi = 96;
-        let mut vertical = 96;
-        // SAFETY: the handle comes from MonitorFromPoint on the physical-pixel UI thread.
-        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical) }?;
-        let scene = self
-            .plate_scene
-            .take()
-            .expect("an effect plate was captured");
-        let rendered = scene.render(dpi);
-        let (picture, offset) = rendered
-            .as_ref()
-            .map_or((scene.original(), scene.origin), |(img, p)| (img, *p));
-        self.offset = offset;
-        let result = self.paint([picture.width(), picture.height()], picture.as_raw());
-        self.plate_scene = Some(scene);
-        if result.is_ok() {
-            self.plate_monitor = monitor;
-        }
-        result
-    }
-    pub fn follow_pointer(&mut self) {
+    pub fn follow_pointer(&self) {
         if !self.window.0.is_null() {
             // SAFETY: only move the input-transparent layer, with no activation.
             unsafe {
                 let mut p = POINT::default();
                 if GetCursorPos(&mut p).is_err() {
                     return;
-                }
-                if self.plate_scene.is_some() {
-                    let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-                    if monitor != self.plate_monitor && self.paint_plate(monitor).is_ok() {
-                        return;
-                    }
                 }
                 let _ = SetWindowPos(
                     self.window,
@@ -245,12 +259,7 @@ impl Feedback {
         let head = packet.header;
         let [len, color, _] = head.lengths()?;
         let scale = self.scale.expect("feedback has a bound press");
-        let project = |n: i32, axis: usize| {
-            (f64::from(n) * f64::from(scale.extent[axis]) / f64::from(scale.pixels[axis])).round()
-                as i32
-        };
         let [w, h] = head.sprite.size;
-        self.plate_scene = None;
         if w == 0 {
             if !self.window.0.is_null() {
                 // SAFETY: an empty preview can still have a visible system cursor.
@@ -259,51 +268,10 @@ impl Feedback {
                 }
             }
         } else {
-            let size = [
-                project(w as i32, 0).max(1) as u32,
-                project(h as i32, 1).max(1) as u32,
-            ];
-            ensure!(
-                u64::from(size[0]) * u64::from(size[1]) <= 16 * 1024 * 1024,
-                "scaled drag visual exceeds bounds"
-            );
-            let scaled;
-            let pixels = if size == [w, h] {
-                &raw[..len]
-            } else {
-                scaled = (0..size[1])
-                    .flat_map(|y| {
-                        (0..size[0]).map(move |x| {
-                            let src = ((u64::from(y) * u64::from(h) / u64::from(size[1]))
-                                * u64::from(w)
-                                + u64::from(x) * u64::from(w) / u64::from(size[0]))
-                                as usize
-                                * 4;
-                            <[u8; 4]>::try_from(&raw[src..src + 4]).unwrap()
-                        })
-                    })
-                    .flatten()
-                    .collect::<Vec<_>>();
-                &scaled
-            };
             let offset = self.anchor.update([w, h], &raw[..len], head.sprite.offset);
-            let origin = [project(offset[0], 0), project(offset[1], 1)];
-            self.offset = origin;
-            if let Some(plate) = EffectPlate::read([w, h], &raw[..len]) {
-                self.plate_scene = PlateScene::new(size, pixels, self.offset, [w, h], plate);
-            }
-            let mut p = POINT::default();
-            // SAFETY: the local physical pointer determines the display on which the tooltip appears.
-            let presented = self.plate_scene.is_some()
-                && unsafe { GetCursorPos(&mut p) }.is_ok()
-                && self
-                    .paint_plate(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) })
-                    .is_ok();
-            if !presented {
-                self.offset = origin;
-                self.plate_monitor = HMONITOR::default();
-                self.paint(size, pixels)?;
-            }
+            let sprite = ProjectedSprite::new(scale, [w, h], offset, &raw[..len])?;
+            self.offset = sprite.offset;
+            self.paint(sprite.size, &sprite.pixels)?;
         }
         let next = head
             .cursor
@@ -441,7 +409,39 @@ impl Viewer {
 
 #[cfg(test)]
 mod sprite_tests {
-    use super::SpriteAnchor;
+    use super::*;
+
+    #[test]
+    fn equal_physical_extents_preserve_the_native_effect_and_pixels() {
+        let origin = PressOrigin {
+            screen: [0; 2],
+            local: [0; 2],
+            image: [0; 2],
+            pixels: [2200, 1200],
+            extent: [2200, 1200],
+        };
+        for size in [[75, 37], [32, 32], [480, 79]] {
+            let rgba = vec![128; 4 * size[0] as usize * size[1] as usize];
+            let projected = ProjectedSprite::new(origin, size, [-38, -12], &rgba).unwrap();
+            assert_eq!((projected.size, projected.offset), (size, [-38, -12]));
+            assert!(std::ptr::eq(projected.pixels.as_ptr(), rgba.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn a_scaled_view_resamples_pixels_and_hotspot_together_once() {
+        let origin = PressOrigin {
+            screen: [0; 2],
+            local: [0; 2],
+            image: [0; 2],
+            pixels: [800, 400],
+            extent: [1200, 600],
+        };
+        let source = [0, 0, 0, 0, 240, 20, 4, 240];
+        let scaled = ProjectedSprite::new(origin, [2, 1], [-2, 2], &source).unwrap();
+        assert_eq!((scaled.size, scaled.offset), ([3, 2], [-3, 3]));
+        assert_eq!(scaled.pixels[4..8], [120, 10, 2, 120]);
+    }
 
     #[test]
     fn a_delayed_remote_cursor_cannot_move_the_body_or_its_effect_badge() {
