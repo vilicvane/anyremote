@@ -1,5 +1,8 @@
 //! The bitmap is visual-only. The original viewer keeps native mouse capture
 //! and resolves the actual window under each point, including through the layer.
+#[path = "viewer_effect_ink.rs"]
+mod effect_ink;
+
 use super::*;
 use crate::drag::PressOrigin;
 use anyhow::Context;
@@ -116,7 +119,7 @@ impl<'a> ProjectedSprite<'a> {
             u64::from(size[0]) * u64::from(size[1]) <= 16 * 1024 * 1024,
             "scaled drag visual exceeds bounds"
         );
-        let pixels = if size == native {
+        let mut pixels = if size == native {
             Cow::Borrowed(bgra)
         } else {
             // Resize all four premultiplied channels together. No conversion
@@ -128,6 +131,7 @@ impl<'a> ProjectedSprite<'a> {
                     .into_raw(),
             )
         };
+        effect_ink::rasterize(native, bgra, size, &mut pixels);
         Ok(Self {
             size,
             offset: std::array::from_fn(|i| project(offset[i], i)),
