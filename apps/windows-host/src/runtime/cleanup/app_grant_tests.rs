@@ -98,6 +98,7 @@ fn disabled_grants_and_unknown_ids_do_not_refresh_jobs_or_reserve_app_identity()
                 (
                     3,
                     Command::LaunchExecutable {
+                        workspace: None,
                         path: missing_image(),
                     },
                     ErrorCode::Unavailable,
@@ -105,6 +106,7 @@ fn disabled_grants_and_unknown_ids_do_not_refresh_jobs_or_reserve_app_identity()
                 (
                     4,
                     Command::LaunchApp {
+                        workspace: None,
                         launcher_id: "unknown-local-id".into(),
                     },
                     ErrorCode::UnknownLauncher,
@@ -140,6 +142,7 @@ fn granted_path_failure_retires_reserved_identity_without_reporting_a_launch() {
                 connection,
                 11,
                 Command::LaunchExecutable {
+                    workspace: None,
                     path: missing_image(),
                 },
             );
@@ -203,12 +206,14 @@ fn desktop_and_session_retirement_precede_application_admission() {
                     (
                         22,
                         Command::LaunchExecutable {
+                            workspace: None,
                             path: missing_image(),
                         },
                     ),
                     (
                         23,
                         Command::LaunchApp {
+                            workspace: None,
                             launcher_id: "unknown-local-id".into(),
                         },
                     ),
@@ -237,6 +242,7 @@ fn disconnected_request_cannot_consume_a_locally_granted_launch() {
                 connection,
                 30,
                 Command::LaunchExecutable {
+                    workspace: None,
                     path: missing_image(),
                 },
             );
@@ -328,6 +334,41 @@ fn desktop_window_is_listed_only_while_granted_and_cannot_be_closed_as_a_managed
             assert!(messages.iter().any(|e| matches!(e, ServerEvent::Windows {request_id,windows} if request_id.get()==43 && windows.iter().all(|w| w.window_id != native_id))));
             // SAFETY: this window still belongs to the fixture; CloseApp did not touch it.
             unsafe { DestroyWindow(window).unwrap() };
+        },
+    );
+}
+
+#[test]
+fn pending_first_launch_never_survives_disconnect_or_allocates_an_app() {
+    run(
+        "pending_first_launch_never_survives_disconnect_or_allocates_an_app",
+        || {
+            let (mut runtime, mut events, connection) = idle(true);
+            runtime.workspace_drag = true;
+            runtime.viewport.await_test_frame(connection, 1);
+            let command = Command::LaunchExecutable {
+                path: missing_image(),
+                workspace: Some(anyremote_session::ViewerWorkspace {
+                    anchor_origin: [0, 0],
+                    monitors: vec![anyremote_session::WorkspaceMonitor {
+                        bounds: [0, 0, 3840, 2160],
+                        work: [0, 0, 3840, 2064],
+                        dpi: 192,
+                    }],
+                }),
+            };
+            control(&mut runtime, connection, 5, command.clone());
+            assert!(runtime.workspace_launch.is_some());
+            assert!(drain(&mut events).is_empty());
+            control(&mut runtime, connection, 6, command);
+            assert!(
+                matches!(&drain(&mut events)[..], [ServerEvent::Error { request_id, .. }] if request_id.get()==6)
+            );
+            runtime.message(Message::Disconnect { connection });
+            runtime.advance_workspace_launch();
+            assert!(runtime.workspace_launch.is_none());
+            empty(&runtime);
+            assert_eq!(runtime.catalog.reserve_managed().unwrap(), 1);
         },
     );
 }

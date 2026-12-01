@@ -331,10 +331,16 @@ pub enum Command {
     /// Native admission still verifies the file and local-disk ownership.
     LaunchExecutable {
         path: String,
+        /// Confirm these exclusive displays before creating the managed process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<ViewerWorkspace>,
     },
     ListApps,
     LaunchApp {
         launcher_id: String,
+        /// Confirm these exclusive displays before creating the managed process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<ViewerWorkspace>,
     },
     /// Requests normal application close. It never authorizes process termination.
     /// Ask only the independent root of this retained attachment to close normally.
@@ -974,6 +980,9 @@ pub enum ServerEvent {
         /// Can reproduce the client's display paths in this exclusive remote session.
         #[serde(default, skip_serializing_if = "is_false")]
         workspace_displays: bool,
+        /// Launch requests can wait for the negotiated displays before process creation.
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_launch: bool,
     },
     Windows {
         request_id: RequestId,

@@ -206,6 +206,7 @@ struct Runtime {
     thread_id: u32,
     failed_clients: Vec<u64>,
     activation: Option<Activation>,
+    workspace_launch: Option<app_integration::PendingLaunch>,
     viewport: viewport::Viewports,
     hit_tests: hit_test::Worker,
     assets: catalog_assets::Assets,
@@ -367,6 +368,7 @@ pub(crate) fn run(
             thread_id,
             failed_clients: Vec::new(),
             activation: None,
+            workspace_launch: None,
             viewport: viewport::Viewports::default(),
             hit_tests: hit_test::Worker::new(thread_id)?,
             assets: catalog_assets::Assets::new(settings.software)?,
@@ -521,6 +523,7 @@ pub(crate) fn run(
             runtime.announce_asset_changes();
             runtime.advance_window_mode();
             runtime.advance_viewport();
+            runtime.advance_workspace_launch();
             runtime.video();
             for connection in std::mem::take(&mut runtime.failed_clients) {
                 runtime.disconnect(connection);
@@ -592,6 +595,7 @@ impl Runtime {
             .chain(self.held_move_deadline())
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
+            .chain(self.workspace_launch.as_ref().map(|launch| launch.next))
             .chain(self.view_selection_deadline())
             .chain(self.window_attach_deadline())
             .chain(self.audio_start_deadline())
@@ -748,6 +752,9 @@ impl Runtime {
                             cancellation,
                         },
                     );
+                    let workspace_displays = self.workspace_drag
+                        && crate::remote_display::TwinDisplays::open(&self.authority, connection)
+                            .is_ok();
                     self.control_event(
                         connection,
                         ServerEvent::Welcome {
@@ -761,12 +768,8 @@ impl Runtime {
                             desktop_text: false,
                             mapped_pointer_gestures: false,
                             mapped_window_layout: self.authority.allowed(),
-                            workspace_displays: self.workspace_drag
-                                && crate::remote_display::TwinDisplays::open(
-                                    &self.authority,
-                                    connection,
-                                )
-                                .is_ok(),
+                            workspace_displays,
+                            workspace_launch: workspace_displays,
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1327,6 +1330,13 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        if self
+            .workspace_launch
+            .as_ref()
+            .is_some_and(|p| p.connection == connection)
+        {
+            self.workspace_launch = None;
+        }
         self.forget_layout_connection(connection);
         self.drop_window_attaches(connection);
         self.cancel_held_moves(Some(connection), None, "connection ended");

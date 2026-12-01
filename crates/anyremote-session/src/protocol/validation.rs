@@ -113,11 +113,25 @@ impl ControlRequest {
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.command {
             Command::SearchApplications { ref query } => super::validate_application_query(query)?,
-            Command::LaunchExecutable { ref path } => super::validate_executable_path(path)?,
+            Command::LaunchExecutable {
+                ref path,
+                ref workspace,
+            } => {
+                super::validate_executable_path(path)?;
+                if let Some(w) = workspace {
+                    w.validate()?;
+                }
+            }
             Command::LaunchApp {
                 launcher_id: ref id,
+                ref workspace,
+            } => {
+                launcher_id(id)?;
+                if let Some(w) = workspace {
+                    w.validate()?;
+                }
             }
-            | Command::ReadLauncherIcon {
+            Command::ReadLauncherIcon {
                 launcher_id: ref id,
             } => launcher_id(id)?,
             Command::RequestWindowClose { attachment } => {

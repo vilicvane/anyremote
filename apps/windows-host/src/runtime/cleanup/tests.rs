@@ -349,6 +349,7 @@ fn broker_runtime_with_supervisor(
         thread_id: 0,
         failed_clients: Vec::new(),
         activation: None,
+        workspace_launch: None,
         viewport: Default::default(),
         hit_tests: hit_test::Worker::new(0).unwrap(),
         assets: catalog_assets::Assets::new(true).unwrap(),

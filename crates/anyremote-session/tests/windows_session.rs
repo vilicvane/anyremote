@@ -22,6 +22,7 @@ fn launcher_commands_are_configured_ids_not_paths_or_command_lines() {
             ControlRequest {
                 id: id(),
                 command: Command::LaunchApp {
+                    workspace: None,
                     launcher_id: launcher_id.into()
                 }
             }
@@ -33,6 +34,7 @@ fn launcher_commands_are_configured_ids_not_paths_or_command_lines() {
         ControlRequest {
             id: id(),
             command: Command::LaunchApp {
+                workspace: None,
                 launcher_id: "editor-1.local".into()
             }
         }

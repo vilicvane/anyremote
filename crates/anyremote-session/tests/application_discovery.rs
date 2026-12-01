@@ -121,7 +121,10 @@ fn executable_paths_remain_literal_and_are_never_parsed_as_command_lines() {
         r"C:\COM10\editor.exe",
     ] {
         validate_executable_path(path).unwrap();
-        let request = request(Command::LaunchExecutable { path: path.into() });
+        let request = request(Command::LaunchExecutable {
+            workspace: None,
+            path: path.into(),
+        });
         request.validate().unwrap();
         let wire = to_value(&request).unwrap();
         assert_eq!(wire["command"]["LaunchExecutable"]["path"], path);
@@ -168,7 +171,10 @@ fn executable_paths_remain_literal_and_are_never_parsed_as_command_lines() {
             validate_executable_path(path).is_err(),
             "unexpected path: {path:?}"
         );
-        let request = request(Command::LaunchExecutable { path: path.into() });
+        let request = request(Command::LaunchExecutable {
+            workspace: None,
+            path: path.into(),
+        });
         assert!(request.validate().is_err(), "unexpected request: {path:?}");
     }
 }
@@ -232,6 +238,7 @@ fn search_replies_are_bounded_unique_catalogs_with_nonzero_correlation() {
 #[test]
 fn path_launch_uses_the_existing_app_launched_reply() {
     let request = request(Command::LaunchExecutable {
+        workspace: None,
         path: r"C:\Tools\Editor.exe".into(),
     });
     request.validate().unwrap();
@@ -257,6 +264,7 @@ fn path_launch_uses_the_existing_app_launched_reply() {
 fn command_diagnostics_redact_query_and_path_without_changing_existing_commands() {
     for command in [
         Command::LaunchExecutable {
+            workspace: None,
             path: r"C:\Private\Example.exe".into(),
         },
         Command::SearchApplications {
@@ -277,5 +285,31 @@ fn command_diagnostics_redact_query_and_path_without_changing_existing_commands(
         Command::Activate { attachment: 4 },
     ] {
         assert_eq!(command.diagnostic(), to_value(command).unwrap());
+    }
+}
+
+#[test]
+fn first_launch_can_carry_the_complete_workspace_before_any_attachment() {
+    let display = json!({"monitors":[{"bounds":[0,0,3840,2160],"work":[0,0,3840,2064],"dpi":192}],"anchor_origin":[0,0]});
+    for (kind, mut fields) in [
+        ("LaunchApp", json!({"launcher_id":"terminal"})),
+        ("LaunchExecutable", json!({"path":r"C:\Apps\Terminal.exe"})),
+    ] {
+        for workspace in [
+            None,
+            Some(display.clone()),
+            Some(json!({"monitors":[],"anchor_origin":[0,0]})),
+        ] {
+            if let Some(w) = workspace.as_ref() {
+                fields["workspace"] = w.clone();
+            }
+            let wire = json!({"id":23,"command":{(kind):fields}});
+            let req: ControlRequest = from_value(wire.clone()).unwrap();
+            assert_eq!(
+                req.validate().is_ok(),
+                workspace.as_ref().is_none_or(|w| w == &display)
+            );
+            assert_eq!(to_value(req).unwrap(), wire);
+        }
     }
 }

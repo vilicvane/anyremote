@@ -900,7 +900,7 @@ impl Source {
     }
 }
 
-fn transient_observation(error: &anyhow::Error) -> bool {
+pub(super) fn transient_observation(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<anyremote_windows_control::Error>(),
         Some(anyremote_windows_control::Error::StateChanged)

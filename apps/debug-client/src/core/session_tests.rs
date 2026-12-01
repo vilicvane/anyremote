@@ -461,6 +461,7 @@ fn unknown_session_cannot_launch_attach_or_send_input() {
         core.control(
             1,
             Command::LaunchApp {
+                workspace: None,
                 launcher_id: "fixture".into()
             },
             now

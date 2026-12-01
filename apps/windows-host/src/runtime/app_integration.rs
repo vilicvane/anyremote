@@ -1,5 +1,13 @@
 use super::*;
 
+pub(super) struct PendingLaunch {
+    pub(super) connection: u64,
+    request: ControlRequest,
+    desktop_revision: u64,
+    deadline: Instant,
+    pub(super) next: Instant,
+}
+
 impl Runtime {
     pub(super) fn close_mapped_root(
         &mut self,
@@ -121,7 +129,10 @@ impl Runtime {
                     },
                 );
             }
-            Command::LaunchApp { launcher_id } => {
+            Command::LaunchApp {
+                launcher_id,
+                workspace,
+            } => {
                 if !self.applications.has_launcher(launcher_id) {
                     self.control_event(
                         connection,
@@ -133,13 +144,17 @@ impl Runtime {
                     );
                     return Ok(true);
                 }
+                if workspace.is_some() {
+                    self.begin_workspace_launch(connection, request)?;
+                    return Ok(true);
+                }
                 self.launch_managed_app(
                     connection,
                     request.id,
                     crate::applications::LaunchSource::Launcher(launcher_id),
                 )?;
             }
-            Command::LaunchExecutable { path } => {
+            Command::LaunchExecutable { path, workspace } => {
                 if !self.applications.launch_by_path_enabled() {
                     self.control_event(
                         connection,
@@ -152,6 +167,10 @@ impl Runtime {
                             ),
                         },
                     );
+                    return Ok(true);
+                }
+                if workspace.is_some() {
+                    self.begin_workspace_launch(connection, request)?;
                     return Ok(true);
                 }
                 self.launch_managed_app(
@@ -232,6 +251,107 @@ impl Runtime {
             _ => unreachable!(),
         }
         Ok(true)
+    }
+
+    fn begin_workspace_launch(&mut self, connection: u64, request: &ControlRequest) -> Result<()> {
+        ensure!(
+            self.workspace_launch.is_none(),
+            "another application is waiting for its displays"
+        );
+        let now = Instant::now();
+        ensure!(
+            self.workspace_drag,
+            "exclusive display workspace unavailable"
+        );
+        let pending = PendingLaunch {
+            desktop_revision: self
+                .desktop_ready_revision
+                .context("launch desktop unavailable")?,
+            connection,
+            request: request.clone(),
+            deadline: now + viewport::CHANGE_TIMEOUT,
+            next: now,
+        };
+        self.try_workspace_launch(pending)
+    }
+
+    pub(super) fn advance_workspace_launch(&mut self) {
+        if !self
+            .workspace_launch
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.next)
+        {
+            return;
+        }
+        let pending = self.workspace_launch.take().expect("due workspace launch");
+        let connection = pending.connection;
+        let request_id = pending.request.id;
+        if let Err(error) = self.try_workspace_launch(pending) {
+            self.control_event(
+                connection,
+                ServerEvent::Error {
+                    request_id,
+                    attachment: None,
+                    error: Self::failure(control_error_code(&error), error),
+                },
+            );
+        }
+    }
+
+    fn try_workspace_launch(&mut self, mut pending: PendingLaunch) -> Result<()> {
+        let now = Instant::now();
+        ensure!(
+            now < pending.deadline,
+            "timed out waiting for launch display DPI"
+        );
+        ensure!(
+            self.clients.contains_key(&pending.connection)
+                && self.authority.allowed()
+                && self.ordinary_desktop_ready()
+                && self.desktop_ready_revision == Some(pending.desktop_revision),
+            "launch authority retired"
+        );
+        let state = self.state.snapshot();
+        ensure!(
+            !matches!(state.lease, LeaseState::Releasing { .. })
+                && state
+                    .attachments
+                    .iter()
+                    .all(|a| a.connection_id == pending.connection)
+                && self
+                    .active
+                    .as_ref()
+                    .and_then(ActiveAttachment::input_snapshot)
+                    .is_none_or(|s| s.buttons.is_empty() && s.keyboard.pressed.is_empty()),
+            "workspace is busy with another view or input"
+        );
+        let (source, workspace) = match &pending.request.command {
+            Command::LaunchApp {
+                launcher_id,
+                workspace: Some(w),
+            } => (crate::applications::LaunchSource::Launcher(launcher_id), w),
+            Command::LaunchExecutable {
+                path,
+                workspace: Some(w),
+            } => (crate::applications::LaunchSource::Path(path), w),
+            _ => unreachable!("workspace launch"),
+        };
+        let prepare = if self.viewport.busy() {
+            Err(anyremote_windows_control::Error::StateChanged.into())
+        } else {
+            self.confirm_workspace_displays(pending.connection, workspace)
+        };
+        if let Err(error) = prepare {
+            if !viewport::transient_observation(&error) {
+                return Err(error);
+            }
+            // Windows can publish the new monitor bounds and DPI on separate turns.
+            // Retry only the display readback, before allocating an app or creating a process.
+            pending.next = (now + Duration::from_millis(25)).min(pending.deadline);
+            self.workspace_launch = Some(pending);
+            return Ok(());
+        }
+        self.launch_managed_app(pending.connection, pending.request.id, source)
     }
 
     fn launch_managed_app(

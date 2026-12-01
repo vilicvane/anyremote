@@ -150,6 +150,7 @@ pub(crate) struct ClientCore {
     pub mapped_pointer_gestures: bool,
     pub mapped_window_layout: bool,
     pub workspace_displays: bool,
+    pub workspace_launch: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -220,6 +221,7 @@ impl ClientCore {
             mapped_pointer_gestures: false,
             mapped_window_layout: false,
             workspace_displays: false,
+            workspace_launch: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -492,8 +494,10 @@ impl ClientCore {
         let pending = self.pending.get_mut(&wire.get()).expect("inserted request");
         pending.asset = asset;
         pending.action = match &command {
-            Command::LaunchApp { launcher_id } => Some(DesktopAction::Launch(launcher_id.clone())),
-            Command::LaunchExecutable { path } => {
+            Command::LaunchApp { launcher_id, .. } => {
+                Some(DesktopAction::Launch(launcher_id.clone()))
+            }
+            Command::LaunchExecutable { path, .. } => {
                 Some(DesktopAction::LaunchExecutable(path.clone()))
             }
             _ => None,
@@ -1131,6 +1135,7 @@ impl ClientCore {
         self.mapped_pointer_gestures = false;
         self.mapped_window_layout = false;
         self.workspace_displays = false;
+        self.workspace_launch = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1445,6 +1450,7 @@ impl ClientCore {
                 mapped_window_layout,
 
                 workspace_displays,
+                workspace_launch,
                 desktop_text,
                 microphone,
                 ..
@@ -1457,6 +1463,7 @@ impl ClientCore {
                 self.mapped_pointer_gestures = *mapped_pointer_gestures;
                 self.mapped_window_layout = *mapped_window_layout;
                 self.workspace_displays = *workspace_displays;
+                self.workspace_launch = *workspace_launch;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

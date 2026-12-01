@@ -894,6 +894,17 @@ impl Client {
         }
     }
 
+    fn launch_workspace(&self) -> Result<Option<anyremote_session::ViewerWorkspace>> {
+        if !self.core.workspace_displays {
+            return Ok(None);
+        }
+        ensure!(
+            self.core.workspace_launch,
+            "the remote host must be updated to prepare displays before launching"
+        );
+        self.view.viewer.workspace().map(Some)
+    }
+
     fn set_viewport(&mut self, id: u64, local: LocalViewport) -> Result<()> {
         ensure!(
             local.dpi != 0 && u16::try_from(local.dpi).is_ok(),
@@ -1212,8 +1223,15 @@ impl Client {
                 self.core.control(id, Control::ListApps, now)?;
             }
             Command::Launch { launcher_id } => {
-                self.core
-                    .control(id, Control::LaunchApp { launcher_id }, now)?;
+                let workspace = self.launch_workspace()?;
+                self.core.control(
+                    id,
+                    Control::LaunchApp {
+                        launcher_id,
+                        workspace,
+                    },
+                    now,
+                )?;
             }
             Command::CloseApp { app_id } => {
                 self.core.control(id, Control::CloseApp { app_id }, now)?;
@@ -1556,10 +1574,15 @@ impl Client {
                 connection_id,
                 action,
             } => {
-                if let Err(error) =
+                let workspace = if action.is_launch() {
+                    self.launch_workspace()
+                } else {
+                    Ok(None)
+                };
+                if let Err(error) = workspace.and_then(|workspace| {
                     self.core
-                        .desktop_action(id, connection_id, action, Instant::now())
-                    && let Some(observer) = &self.observer
+                        .desktop_action(id, connection_id, action, workspace, Instant::now())
+                }) && let Some(observer) = &self.observer
                 {
                     observer(EmbeddedEvent::Reply {
                         id,

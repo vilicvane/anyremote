@@ -10,7 +10,7 @@ pub enum DesktopAction {
 }
 
 impl DesktopAction {
-    pub(super) fn is_launch(&self) -> bool {
+    pub(crate) fn is_launch(&self) -> bool {
         matches!(self, Self::Launch(_) | Self::LaunchExecutable(_))
     }
 
@@ -57,6 +57,7 @@ impl ClientCore {
         id: u64,
         connection: u64,
         action: DesktopAction,
+        workspace: Option<anyremote_session::ViewerWorkspace>,
         now: Instant,
     ) -> Result<()> {
         ensure!(
@@ -76,13 +77,19 @@ impl ClientCore {
                     id,
                     Command::LaunchApp {
                         launcher_id: launcher.clone(),
+                        workspace,
                     },
                     now,
                 )?
             }
-            DesktopAction::LaunchExecutable(path) => {
-                self.control(id, Command::LaunchExecutable { path: path.clone() }, now)?
-            }
+            DesktopAction::LaunchExecutable(path) => self.control(
+                id,
+                Command::LaunchExecutable {
+                    path: path.clone(),
+                    workspace,
+                },
+                now,
+            )?,
             DesktopAction::CloseApp(app_id) => {
                 ensure!(
                     self.apps.iter().any(|a| a.app_id == *app_id

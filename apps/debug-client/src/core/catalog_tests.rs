@@ -69,7 +69,7 @@ fn a_search_only_authorizes_the_latest_matching_reply_on_its_grant() {
     let older = search(&mut core, 1, now).unwrap();
     let newer = search(&mut core, 2, now).unwrap();
     core.server(results(older, "Desk.a"), now).unwrap();
-    assert!(core.desktop_action(3, 1, launch(), now).is_err());
+    assert!(core.desktop_action(3, 1, launch(), None, now).is_err());
     core.server(results(newer, "Desk.b"), now).unwrap();
     assert!(core.take_effects().iter().any(|e| matches!(
         e,
@@ -96,7 +96,7 @@ fn a_search_only_authorizes_the_latest_matching_reply_on_its_grant() {
             .iter()
             .any(|e| matches!(e, Effect::SelectionResult(3, Err(_))))
     );
-    core.desktop_action(4, 1, launch(), now).unwrap();
+    core.desktop_action(4, 1, launch(), None, now).unwrap();
     let wire = RequestId::new(core.wire).unwrap();
     core.server(launched(wire, Some("Desk.b")), now).unwrap();
     assert!(
@@ -107,7 +107,7 @@ fn a_search_only_authorizes_the_latest_matching_reply_on_its_grant() {
     );
     core.revoke_intent().unwrap();
     assert!(core.control(5, icon(), now).is_err());
-    assert!(core.desktop_action(5, 1, launch(), now).is_err());
+    assert!(core.desktop_action(5, 1, launch(), None, now).is_err());
 }
 
 #[test]
@@ -115,19 +115,20 @@ fn path_launch_validates_permissions_target_and_grant_lifetime() {
     let mut core = tests::active();
     let now = Instant::now();
     let launch = || DesktopAction::LaunchExecutable(r"C:\Apps\项目\Writer.exe".into());
-    assert!(core.desktop_action(1, 1, launch(), now).is_err());
+    assert!(core.desktop_action(1, 1, launch(), None, now).is_err());
     core.launch_by_path = true;
-    assert!(core.desktop_action(1, 2, launch(), now).is_err());
+    assert!(core.desktop_action(1, 2, launch(), None, now).is_err());
     assert!(
         core.desktop_action(
             1,
             1,
             DesktopAction::LaunchExecutable("Writer.exe".into()),
+            None,
             now
         )
         .is_err()
     );
-    core.desktop_action(1, 1, launch(), now).unwrap();
+    core.desktop_action(1, 1, launch(), None, now).unwrap();
     core.server(
         launched(RequestId::new(core.wire).unwrap(), Some("Other")),
         now,
@@ -139,7 +140,7 @@ fn path_launch_validates_permissions_target_and_grant_lifetime() {
             .iter()
             .any(|e| matches!(e, Effect::SelectionResult(1, Err(_))))
     );
-    core.desktop_action(2, 1, launch(), now).unwrap();
+    core.desktop_action(2, 1, launch(), None, now).unwrap();
     let wire = RequestId::new(core.wire).unwrap();
     core.revoke_intent().unwrap();
     core.server(launched(wire, None), now).unwrap();
@@ -149,7 +150,7 @@ fn path_launch_validates_permissions_target_and_grant_lifetime() {
             .iter()
             .any(|e| matches!(e, Effect::AppLaunched { .. }))
     );
-    core.desktop_action(3, 1, launch(), now).unwrap();
+    core.desktop_action(3, 1, launch(), None, now).unwrap();
     core.server(launched(RequestId::new(core.wire).unwrap(), None), now)
         .unwrap();
     assert!(
@@ -157,11 +158,11 @@ fn path_launch_validates_permissions_target_and_grant_lifetime() {
             .iter()
             .any(|e| matches!(e, Effect::AppLaunched { id: 3, .. }))
     );
-    core.desktop_action(4, 1, DesktopAction::CloseApp(17), now)
+    core.desktop_action(4, 1, DesktopAction::CloseApp(17), None, now)
         .unwrap();
     // The attached external window is not a Host-managed process.
     assert!(
-        core.desktop_action(5, 1, DesktopAction::CloseApp(1), now)
+        core.desktop_action(5, 1, DesktopAction::CloseApp(1), None, now)
             .is_err()
     );
 }
@@ -177,6 +178,7 @@ fn timed_out_catalog_operations_do_not_end_an_active_view() {
         2,
         1,
         DesktopAction::LaunchExecutable(r"C:\apps\desk.exe".into()),
+        None,
         now,
     )
     .unwrap();
@@ -199,4 +201,43 @@ fn timed_out_catalog_operations_do_not_end_an_active_view() {
     assert_eq!(core.pending_count(), 1);
     assert!(core.search_results.is_empty());
     assert!(core.apps.is_empty());
+}
+
+#[test]
+fn launch_from_the_directory_sends_workspace_without_an_open_view() {
+    let mut core = tests::active();
+    core.attachment = None;
+    core.launch_by_path = true;
+    core.launchers.push(anyremote_session::LauncherInfo {
+        id: "native".into(),
+        label: "Native".into(),
+    });
+    let workspace = anyremote_session::ViewerWorkspace {
+        anchor_origin: [0, 0],
+        monitors: vec![anyremote_session::WorkspaceMonitor {
+            bounds: [0, 0, 3840, 2160],
+            work: [0, 0, 3840, 2064],
+            dpi: 192,
+        }],
+    };
+    for (i, action) in [
+        DesktopAction::Launch("native".into()),
+        DesktopAction::LaunchExecutable(r"C:\Apps\Writer.exe".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        core.desktop_action(
+            1 + i as u64,
+            1,
+            action,
+            Some(workspace.clone()),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(core.take_effects().iter().any(|e| matches!(e,
+            Effect::Control(ControlRequest { command: Command::LaunchApp { workspace: Some(w), .. } | Command::LaunchExecutable { workspace: Some(w), .. }, .. })
+            if w == &workspace)));
+        assert!(core.attachment.is_none());
+    }
 }
