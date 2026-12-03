@@ -675,7 +675,7 @@ impl Runtime {
         {
             return None;
         }
-        Some((press.original.id, press.submitted.as_ref()?.point))
+        Some((press.original.id, press.delivery.source()?.point))
     }
 
     // The two callbacks separate retained ownership and the single attempt.

@@ -290,7 +290,7 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
             observe_resize: false,
             caption_origin: false,
             motion: Motion::Translating,
-            submitted: None,
+            delivery: DeliveryLedger::default(),
         });
         assert!(state.prepare_release(8, &up).is_none());
         assert!(state.prepare_release(7, &foreign).is_none());

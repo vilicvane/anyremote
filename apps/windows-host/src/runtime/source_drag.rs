@@ -10,10 +10,13 @@ use resize::Motion;
 #[path = "source_drag/deferred.rs"]
 mod deferred;
 pub(in crate::runtime) use deferred::awaiting_drop_target;
+#[path = "source_drag/delivery.rs"]
+mod delivery;
 #[path = "source_drag/layout_capture.rs"]
 mod layout_capture;
 #[path = "source_drag/terminal_translation.rs"]
 mod terminal_translation;
+use delivery::{DeliveryLedger, MappedLanding, WorkspaceMotion};
 use terminal_translation::{Progress, Submitted, TerminalTranslation};
 #[cfg(test)]
 #[path = "source_drag/point_tests.rs"]
@@ -142,7 +145,7 @@ struct Press {
     observe_resize: bool,
     caption_origin: bool,
     motion: Motion,
-    submitted: Option<Submitted>,
+    delivery: DeliveryLedger,
 }
 
 impl Press {
@@ -154,8 +157,8 @@ impl Press {
             && current.window != self.original.window
             && current.position_revision > self.original.position_revision
             && self
-                .submitted
-                .as_ref()
+                .delivery
+                .source()
                 .is_some_and(|sent| TerminalTranslation::new(self, sent, current).is_some())
     }
 
@@ -174,14 +177,14 @@ impl Press {
             && !matches!(motion, Motion::Resizing(_))
         {
             if self
-                .submitted
-                .as_ref()
+                .delivery
+                .source()
                 .is_some_and(|s| s.position_aba(&current))
             {
                 return None;
             }
-            self.submitted
-                .as_ref()
+            self.delivery
+                .source()
                 .and_then(|s| TerminalTranslation::new(self, s, &current))
         } else {
             None
@@ -759,7 +762,7 @@ impl Runtime {
                 observe_resize: req.observe_root_resize,
                 caption_origin: caption_child.is_some(),
                 motion: Motion::Undecided,
-                submitted: None,
+                delivery: DeliveryLedger::default(),
             });
         }
     }
@@ -947,7 +950,7 @@ impl Runtime {
             {
                 SourcePointerMove::OutsideSource => {
                     // An ordered boundary sample owns no submitted native endpoint.
-                    if press.submitted.take().is_some() {
+                    if press.delivery.source().is_some() {
                         crate::diagnostic!(
                             "{}",
                             serde_json::json!({
@@ -956,6 +959,7 @@ impl Runtime {
                             })
                         );
                     }
+                    press.delivery.clear();
                     return Ok(());
                 }
                 SourcePointerMove::Submitted(point) => Some(point),
@@ -964,7 +968,9 @@ impl Runtime {
         };
         match delivered {
             Some(delivered) => {
-                press.submitted = Some(Submitted::applied(&current, delivered));
+                press
+                    .delivery
+                    .record_source(Submitted::applied(&current, delivered));
                 Ok(())
             }
             None => Err(deferred::awaiting_observation()),

@@ -565,7 +565,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
             follow_root: true,
             caption_origin: false,
             motion: Motion::Undecided,
-            submitted: None,
+            delivery: DeliveryLedger::default(),
         });
         queue_up(runtime, target, scope);
         next_seal(runtime, target);

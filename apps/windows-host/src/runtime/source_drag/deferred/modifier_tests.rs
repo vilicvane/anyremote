@@ -124,7 +124,7 @@ fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
             observe_resize: false,
             caption_origin: false,
             motion: Motion::Undecided,
-            submitted: None,
+            delivery: DeliveryLedger::default(),
         };
         for case in [
             "accepted",

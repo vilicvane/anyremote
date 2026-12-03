@@ -14,7 +14,7 @@ fn press(original: &WindowSnapshot) -> Press {
         observe_resize: false,
         caption_origin: false,
         motion: Motion::Undecided,
-        submitted: None,
+        delivery: DeliveryLedger::default(),
     }
 }
 
@@ -38,6 +38,8 @@ fn submitted(p: &Press, sample: &WindowSnapshot, delta: [i32; 2]) -> Submitted {
 }
 
 fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant) -> State {
+    let mut delivery = DeliveryLedger::default();
+    delivery.record_source(sent.clone());
     let armed = Press {
         layout: None,
         query: p.query,
@@ -48,7 +50,7 @@ fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant)
         observe_resize: p.observe_resize,
         caption_origin: p.caption_origin,
         motion: p.motion,
-        submitted: Some(sent.clone()),
+        delivery,
     };
     let motion = p.motion.observe(&p.original, &before_up, false).unwrap();
     let released = armed
@@ -81,7 +83,7 @@ fn caption_presentation_requires_a_captured_translation_along_an_applied_move() 
         let step = translated(&original, 10, 5, 1);
         p.caption_origin = true;
         assert!(!p.caption_feedback(&step, original.hwnd));
-        p.submitted = Some(submitted(&p, &original, [20, 10]));
+        p.delivery.record_source(submitted(&p, &original, [20, 10]));
         assert!(p.caption_feedback(&step, original.hwnd));
         assert!(!p.caption_feedback(&original, original.hwnd));
         assert!(!p.caption_feedback(&step, other.hwnd));
@@ -231,7 +233,7 @@ fn confirmed_root_loop_without_capture_at_up_tags_only_its_endpoint_frame() {
     samples(|original, other| {
         let now = Instant::now();
         let mut p = press(&original);
-        p.submitted = Some(submitted(&p, &original, [44, 22]));
+        p.delivery.record_source(submitted(&p, &original, [44, 22]));
         let up = RequestId::new(114).unwrap();
         // The source thread reported INMOVESIZE and this exact root, while
         // USER32 momentarily reported no capture before the actual button UP.
@@ -436,7 +438,7 @@ fn terminal_translation_uses_the_submitted_screen_point_and_original_press_lifet
             .is_none()
         );
         let mut armed = press(&original);
-        armed.submitted = Some(sent.clone());
+        armed.delivery.record_source(sent.clone());
         assert!(
             armed
                 .released(
