@@ -1,6 +1,14 @@
 use super::*;
 use crate::test_support::header;
 
+fn submit_pointer_effects(input: &mut InputState, effects: &[PointerEffect]) {
+    for effect in effects {
+        if let PointerEffect::Send(planned) = effect {
+            input.commit_pointer(planned.pointer());
+        }
+    }
+}
+
 #[test]
 fn selection_hit_waits_for_activation_and_a_currently_presented_input_revision() {
     use crate::test_support::{surfaces, window};
@@ -132,6 +140,103 @@ fn acknowledge_reset(input: &mut InputState) {
 }
 
 #[test]
+fn forwarded_input_is_distinct_from_local_arbitration() {
+    let mut input = InputState::default();
+    input.focus(true);
+    assert!(!input.has_forwarded_input());
+
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 1);
+    acknowledge_reset(&mut input);
+    assert!(!input.has_forwarded_input());
+
+    let key = RawKey {
+        key: anyremote_input::KeyIdentity {
+            virtual_key: 0x41,
+            scan_code: 0x1e,
+            extended: false,
+        },
+        down: true,
+        repeat: false,
+        repeat_count: 1,
+        system: false,
+    };
+    assert!(input.observe(7, key, true).unwrap());
+    assert!(!input.has_forwarded_input());
+    input.prepare().unwrap().unwrap();
+    assert!(!input.has_forwarded_input());
+    input.commit_keyboard(true);
+    assert!(input.has_forwarded_input());
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 2);
+    acknowledge_reset(&mut input);
+    assert!(!input.has_forwarded_input());
+
+    input.queue_pointer(&header(1, 1), down()).unwrap();
+    assert!(!input.has_forwarded_input());
+
+    assert!(matches!(
+        input.pointer(1, down()),
+        Some(InputCommand::Button { down: true, .. })
+    ));
+    assert!(input.has_forwarded_input());
+}
+
+#[test]
+fn failed_keyboard_submission_keeps_unsent_keys_out_of_remote_ownership() {
+    let mut input = InputState::default();
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 1);
+    acknowledge_reset(&mut input);
+    let key = RawKey::from_win32_message(0x100, 0x41, 0x1e0001).unwrap();
+    assert!(input.observe(7, key, true).unwrap());
+    input.prepare().unwrap().unwrap();
+
+    assert!(input.abort_prepared_keyboard().unwrap().is_empty());
+    assert!(!input.has_forwarded_input());
+    assert!(!input.has_unsent_keys());
+    assert!(!input.synchronized());
+    assert!(!input.arming());
+}
+
+#[test]
+fn remote_key_ownership_survives_reset_until_an_applied_empty_state() {
+    let mut input = InputState::default();
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 1);
+    acknowledge_reset(&mut input);
+    let key = RawKey::from_win32_message(0x100, 0x41, 0x1e0001).unwrap();
+    assert!(input.observe(7, key, true).unwrap());
+    input.prepare().unwrap().unwrap();
+    input.commit_keyboard(true);
+
+    let (reset, _) = input.invalidate().unwrap();
+    input.queue_reset(reset, 2);
+    let (_, InputCommand::Keyboard { sequence, .. }) = input.prepare().unwrap().unwrap() else {
+        panic!()
+    };
+    assert!(input.has_forwarded_input());
+    assert!(
+        !input
+            .snapshot(Some(sequence), &state(input.epoch(), true))
+            .unwrap()
+    );
+    assert!(!input.has_forwarded_input());
+}
+
+#[test]
+fn completed_cleanup_forgets_committed_buttons_and_keys() {
+    let mut input = InputState::default();
+    input.commit_pointer(down());
+    input.commit_keyboard(true);
+    assert!(input.has_forwarded_input());
+
+    input.confirm_release();
+    assert!(!input.has_forwarded_input());
+    assert!(!input.owns_button(Button::Left));
+}
+
+#[test]
 fn foreground_handshake_preserves_same_batch_first_click_and_up() {
     let mut input = begin_activation();
     input.queue_pointer(&header(1, 1), up()).unwrap();
@@ -163,10 +268,17 @@ fn foreground_handshake_preserves_same_batch_first_click_and_up() {
     assert!(matches!(
         &effects[..],
         [
-            PointerEffect::Send(InputCommand::Button { down: true, .. }),
-            PointerEffect::Send(InputCommand::Button { down: false, .. })
-        ]
+            PointerEffect::Send(down),
+            PointerEffect::Send(up)
+        ] if matches!(
+            (down.command(), up.command()),
+            (
+                InputCommand::Button { down: true, .. },
+                InputCommand::Button { down: false, .. }
+            )
+        )
     ));
+    submit_pointer_effects(&mut input, &effects);
     assert!(!input.arming());
     assert!(!input.owns_button(Button::Left));
 }
@@ -261,11 +373,14 @@ fn denied_focus_waits_for_a_real_click_even_after_a_new_frame_arrives() {
         .unwrap();
     assert!(matches!(
         &input.poll(Some(&frame), false, &windows, now).unwrap()[..],
-        [PointerEffect::Send(InputCommand::Button {
-            down: false,
-            button: anyremote_session::Button::Left,
-            ..
-        })]
+        [PointerEffect::Send(up)] if matches!(
+            up.command(),
+            InputCommand::Button {
+                down: false,
+                button: anyremote_session::Button::Left,
+                ..
+            }
+        )
     ));
     assert!(
         input
@@ -323,12 +438,16 @@ fn accepted_begin_click_up_does_not_wait_for_another_frame_or_foreground() {
         .unwrap();
     assert!(matches!(
         &effects[..],
-        [PointerEffect::Send(InputCommand::Button {
-            down: false,
-            point: [-100, -100],
-            ..
-        })]
+        [PointerEffect::Send(up)] if matches!(
+            up.command(),
+            InputCommand::Button {
+                down: false,
+                point: [-100, -100],
+                ..
+            }
+        )
     ));
+    submit_pointer_effects(&mut input, &effects);
     assert!(!input.owns_button(Button::Left));
 }
 
@@ -350,21 +469,22 @@ fn typing_immediately_after_an_activation_click_waits_for_its_foreground_frame()
     input
         .snapshot(Some(sequence), &state(input.epoch(), true))
         .unwrap();
+    let effects = input
+        .poll(
+            Some(&frame),
+            false,
+            &[crate::test_support::window(false, 2)],
+            now,
+        )
+        .unwrap();
     assert!(matches!(
-        input
-            .poll(
-                Some(&frame),
-                false,
-                &[crate::test_support::window(false, 2)],
-                now
-            )
-            .unwrap()
-            .as_slice(),
-        [PointerEffect::Send(InputCommand::Button {
-            down: false,
-            ..
-        })]
+        effects.as_slice(),
+        [PointerEffect::Send(up)] if matches!(
+            up.command(),
+            InputCommand::Button { down: false, .. }
+        )
     ));
+    submit_pointer_effects(&mut input, &effects);
     assert!(input.queue_key_after_click(&frame, key_up).unwrap());
     let shown = header(3, 2);
     assert!(
@@ -400,11 +520,12 @@ fn acknowledged_click_keeps_its_keyboard_barrier_after_an_early_up() {
     let result = input.poll(Some(&next), false, &[background], now).unwrap();
     assert!(matches!(
         result.as_slice(),
-        [PointerEffect::Send(InputCommand::Button {
-            down: false,
-            ..
-        })]
+        [PointerEffect::Send(up)] if matches!(
+            up.command(),
+            InputCommand::Button { down: false, .. }
+        )
     ));
+    submit_pointer_effects(&mut input, &result);
     assert!(input.click_in_progress());
     let key = RawKey::from_win32_message(0x100, 0x36, 0x00070001).unwrap();
     assert!(input.queue_key_after_click(&next, key).unwrap());

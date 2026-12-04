@@ -1,11 +1,10 @@
 use super::*;
 use anyremote_windows_control::{DragWorkspace, ScreenPoint};
 
-/// The DOWN request, the layout the peer acknowledged before contact, and
-/// the workspace grant bound to that contact. Native deliveries are owned by
-/// the press ledger, not by this route description.
-pub(super) struct Gesture {
-    down: RequestId,
+/// The layout the peer acknowledged before contact and the workspace grant
+/// bound to that contact. Gesture ownership stays in `GestureIdentity`;
+/// native deliveries are owned by the press ledger.
+pub(super) struct LandingGrant {
     generation: Option<u64>,
     workspace: Option<DragWorkspace>,
 }
@@ -26,28 +25,23 @@ fn source_owns_capture(source: &WindowSnapshot) -> bool {
     }
 }
 
-impl Gesture {
-    pub(super) fn new(
-        down: RequestId,
-        generation: Option<u64>,
-        workspace: Option<DragWorkspace>,
-    ) -> Self {
+impl LandingGrant {
+    pub(super) fn new(generation: Option<u64>, workspace: Option<DragWorkspace>) -> Self {
         Self {
-            down,
             generation,
             workspace,
         }
     }
 }
 
-impl Gesture {
-    fn accepts(&self, query: Query, epoch: u64, connection: u64, req: &InputRequest) -> bool {
+impl LandingGrant {
+    fn accepts(&self, identity: GestureIdentity, connection: u64, req: &InputRequest) -> bool {
         let Some(sample) = req.gesture else {
             return false;
         };
-        query.connection == connection
-            && query.attachment == req.attachment
-            && self.down == sample.press
+        identity.connection() == connection
+            && identity.attachment() == req.attachment
+            && identity.down() == sample.press
             && sample.press < req.id
             && match req.command {
                 InputCommand::PointerMove {
@@ -55,9 +49,9 @@ impl Gesture {
                     mapping_id,
                     ..
                 } => {
-                    req.observe_root_drag == Some(query.request)
-                        && incoming == epoch
-                        && mapping_id >= query.mapping
+                    req.observe_root_drag == Some(identity.hit())
+                        && incoming == identity.epoch()
+                        && mapping_id >= identity.mapping_floor()
                 }
                 InputCommand::Button {
                     epoch: incoming,
@@ -67,8 +61,8 @@ impl Gesture {
                     ..
                 } => {
                     req.observe_root_drag.is_none()
-                        && incoming == epoch
-                        && mapping_id >= query.mapping
+                        && incoming == identity.epoch()
+                        && mapping_id >= identity.mapping_floor()
                 }
                 _ => false,
             }
@@ -78,19 +72,16 @@ impl Gesture {
 impl Runtime {
     pub(super) fn dispatch_deadline(&self, request: &InputRequest) -> Option<Instant> {
         let press = self.hit_tests.drag.active.as_ref()?;
-        press
-            .delivery
-            .dispatch_for(request, press.layout.as_ref()?.down)
+        press.delivery.dispatch_for(request, press.identity.down())
     }
 
     pub(super) fn take_dispatch_wake(&mut self, request: &InputRequest, now: Instant) -> bool {
         let Some(press) = self.hit_tests.drag.active.as_mut() else {
             return false;
         };
-        let Some(down) = press.layout.as_ref().map(|layout| layout.down) else {
-            return false;
-        };
-        press.delivery.take_dispatch_wake(request, down, now)
+        press
+            .delivery
+            .take_dispatch_wake(request, press.identity.down(), now)
     }
 
     pub(in crate::runtime) fn missing_layout_landing(
@@ -100,8 +91,8 @@ impl Runtime {
     ) -> bool {
         req.gesture.is_none()
             && self.hit_tests.drag.active.as_ref().is_some_and(|press| {
-                press.query.connection == connection
-                    && press.query.attachment == req.attachment
+                press.identity.connection() == connection
+                    && press.identity.attachment() == req.attachment
                     && press.layout.is_some()
                     && press.delivery.outside(req.attachment)
                     && matches!(
@@ -123,7 +114,7 @@ impl Runtime {
         self.hit_tests.drag.active.as_ref().is_some_and(|p| {
             p.layout
                 .as_ref()
-                .is_some_and(|l| l.accepts(p.query, p.epoch, connection, req))
+                .is_some_and(|l| l.accepts(p.identity, connection, req))
         })
     }
     pub(in crate::runtime) fn layout_control_input(
@@ -160,11 +151,11 @@ impl Runtime {
                 && current.position_revision == press.original.position_revision,
             "source placement changed"
         );
-        let epoch = press.epoch;
+        let epoch = press.identity.epoch();
         let moving = matches!(req.command, InputCommand::PointerMove { .. });
         let displaced = if let InputCommand::PointerMove { point, .. } = req.command {
             let client =
-                anchored_client_point(press.anchor, point, press.query.point, current.client)?;
+                anchored_client_point(press.anchor, point, press.identity.point(), current.client)?;
             ScreenPoint {
                 x: current
                     .client
@@ -180,13 +171,10 @@ impl Runtime {
         } else {
             // The ordinary UP retains its legacy command point. Only its
             // semantic landing and the final ordered MOVE determine the endpoint.
-            press.delivery.mapped_point().map_or(
-                ScreenPoint {
-                    x: press.anchor[0],
-                    y: press.anchor[1],
-                },
-                |point| point,
-            )
+            press.delivery.mapped_point().unwrap_or(ScreenPoint {
+                x: press.anchor[0],
+                y: press.anchor[1],
+            })
         };
         let destination = sample.over.map(|p| p.attachment);
         if let Some(workspace) = &layout.workspace
@@ -284,9 +272,9 @@ impl Runtime {
         let sample = req.gesture.context("missing workspace landing")?;
         let destination = sample.over.map(|p| p.attachment);
         let moving = matches!(req.command, InputCommand::PointerMove { .. });
-        let epoch = press.epoch;
+        let epoch = press.identity.epoch();
         let anchor = press.anchor;
-        let down = press.query.point;
+        let down = press.identity.point();
         let target = self
             .layout_destination(connection, req.attachment, generation, sample.over)
             .map_err(deferred::prewrite_error)?;
@@ -310,8 +298,8 @@ impl Runtime {
             self.reveal_workspace_member(connection, req.attachment, generation, root, point)?;
         }
         let press = self.hit_tests.drag.active.as_mut().unwrap();
-        let down = press.layout.as_ref().unwrap().down;
         let workspace = press.layout.as_ref().unwrap().workspace.as_ref().unwrap();
+        let down = press.identity.down();
         let motion = WorkspaceMotion {
             signed,
             attachment: destination,
@@ -381,61 +369,100 @@ impl Runtime {
 mod tests {
     use super::*;
     use anyremote_session::{MappedPointerPoint, PointerGestureSample};
+    use anyremote_windows_control::WindowTracker;
+    use windows::core::w;
 
     #[test]
     fn layout_sample_is_owned_by_one_down_hit_epoch_and_attachment() {
-        let id = |v| RequestId::new(v).unwrap();
-        let q = Query {
-            connection: 1,
-            attachment: 2,
-            mapping: 20,
-            window: 9,
-            point: [7, 8],
-            request: id(30),
-            presented_landings: false,
-            layout_generation: Some(8),
-        };
-        let layout = Gesture::new(id(33), Some(8), None);
-        let command = InputCommand::PointerMove {
-            epoch: 4,
-            mapping_id: 22,
-            point: [400, 12],
-        };
-        let mut req = InputRequest {
-            id: id(35),
-            attachment: 2,
-            observe_root_drag: Some(id(30)),
-            observe_root_resize: false,
-            gesture: Some(PointerGestureSample {
-                press: id(33),
-                over: Some(MappedPointerPoint {
-                    attachment: 3,
-                    mapping_id: 1200,
-                    point: [13, 14],
+        crate::runtime::cleanup::tests::native_test_desktop::run(|| {
+            // SAFETY: a hidden HWND owned by this private test thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("layout landing fixture"),
+                    WS_OVERLAPPEDWINDOW,
+                    40,
+                    40,
+                    320,
+                    180,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let target = WindowTracker::new().unwrap().track(hwnd).unwrap();
+            let id = |v| RequestId::new(v).unwrap();
+            let identity = GestureIdentity::new(
+                Query {
+                    connection: 1,
+                    attachment: 2,
+                    mapping: 20,
+                    window: target.id().value(),
+                    point: [7, 8],
+                    request: id(30),
+                    presented_landings: false,
+                    layout_generation: Some(8),
+                    scene: 0,
+                },
+                id(33),
+                target.id(),
+                5,
+                4,
+                0,
+                0,
+                0,
+                Some(8),
+            );
+            let layout = LandingGrant::new(Some(8), None);
+            let mut req = InputRequest {
+                id: id(35),
+                attachment: 2,
+                observe_root_drag: Some(id(30)),
+                observe_root_resize: false,
+                gesture: Some(PointerGestureSample {
+                    press: id(33),
+                    over: Some(MappedPointerPoint {
+                        attachment: 3,
+                        mapping_id: 1200,
+                        point: [13, 14],
+                    }),
                 }),
-            }),
-            command,
-        };
-        assert!(layout.accepts(q, 4, 1, &req));
-        assert!(!layout.accepts(q, 5, 1, &req));
-        assert!(!layout.accepts(q, 4, 2, &req));
-        req.gesture.as_mut().unwrap().over = None;
-        assert!(layout.accepts(q, 4, 1, &req));
-        req.attachment = 3;
-        assert!(!layout.accepts(q, 4, 1, &req));
-        req.attachment = 2;
-        req.observe_root_drag = Some(id(29));
-        assert!(!layout.accepts(q, 4, 1, &req));
-        req.observe_root_drag = None;
-        req.command = InputCommand::Button {
-            epoch: 4,
-            mapping_id: 22,
-            point: [8, 8],
-            button: anyremote_session::Button::Left,
-            down: false,
-        };
-        assert!(layout.accepts(q, 4, 1, &req));
-        req.gesture.as_mut().unwrap().press = id(32);
-        assert!(!layout.accepts(q, 4, 1, &req));
+                command: InputCommand::PointerMove {
+                    epoch: 4,
+                    mapping_id: 22,
+                    point: [400, 12],
+                },
+            };
+            assert!(layout.accepts(identity, 1, &req));
+            let mut changed = identity;
+            changed.epoch = 5;
+            assert!(!layout.accepts(changed, 1, &req));
+            changed = identity;
+            changed.connection = 2;
+            assert!(!layout.accepts(changed, 1, &req));
+            req.gesture.as_mut().unwrap().over = None;
+            assert!(layout.accepts(identity, 1, &req));
+            req.attachment = 3;
+            assert!(!layout.accepts(identity, 1, &req));
+            req.attachment = 2;
+            req.observe_root_drag = Some(id(29));
+            assert!(!layout.accepts(identity, 1, &req));
+            req.observe_root_drag = None;
+            req.command = InputCommand::Button {
+                epoch: 4,
+                mapping_id: 22,
+                point: [8, 8],
+                button: anyremote_session::Button::Left,
+                down: false,
+            };
+            assert!(layout.accepts(identity, 1, &req));
+            req.gesture.as_mut().unwrap().press = id(32);
+            assert!(!layout.accepts(identity, 1, &req));
+            // SAFETY: destroy only the HWND created by this test.
+            unsafe { DestroyWindow(hwnd).unwrap() };
+        });
     }
 }

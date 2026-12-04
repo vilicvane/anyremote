@@ -305,20 +305,14 @@ fn rejected_mapped_press_cannot_replay_or_cancel_the_next_physical_click() {
         point: [20, 20],
     };
     let press = core.start_pointer(&first, over, Button::Left, now).unwrap();
-    let up = core
-        .input
-        .pointer(
+    let release = core
+        .continue_pointer(
             first.mapping_id,
             Pointer::Button {
                 point: over.point,
                 button: Button::Left,
                 down: false,
             },
-        )
-        .unwrap();
-    let release = core
-        .continue_pointer(
-            up,
             PointerGestureSample {
                 press,
                 over: Some(over),

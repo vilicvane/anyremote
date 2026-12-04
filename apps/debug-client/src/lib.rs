@@ -16,6 +16,8 @@ mod drag;
 #[cfg(any(windows, test))]
 mod frame_queue;
 #[cfg(any(windows, test))]
+mod gesture;
+#[cfg(any(windows, test))]
 mod hit_test;
 #[cfg(any(windows, test))]
 mod ime;

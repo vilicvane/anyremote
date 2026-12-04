@@ -85,6 +85,7 @@ impl Runtime {
                     })),
                 });
                 self.media_routes.bind(identity.id, &self.worker)?;
+                self.advance_input_scene("desktop attachment committed");
                 self.control_event(
                     connection,
                     ServerEvent::Attached {
@@ -102,6 +103,9 @@ impl Runtime {
 
     pub(super) fn observe_displays(&mut self, force: bool) {
         let changed = self.displays.take_changed();
+        if changed {
+            self.advance_input_scene("display topology notification");
+        }
         if changed {
             // A legacy HWND can keep its application DPI and client geometry
             // through a display scale change. Republish its monitor DPI too.
@@ -147,6 +151,9 @@ impl Runtime {
                 self.display_fault = None;
                 self.display_recovery = None;
                 if self.announced_displays != displays {
+                    if !changed {
+                        self.advance_input_scene("display topology changed");
+                    }
                     self.announced_displays = displays.clone();
                     self.broadcast(ServerEvent::DisplaysChanged { displays });
                 }

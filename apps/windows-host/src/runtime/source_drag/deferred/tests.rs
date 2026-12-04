@@ -70,15 +70,30 @@ fn seal(runtime: &mut Runtime) {
 }
 
 fn scope(runtime: &Runtime, target: &TrackedWindow) -> Scope {
+    let connection = *runtime.clients.keys().next().unwrap();
+    let app = runtime.catalog.members[&target.id().value()].app_id;
     Scope {
-        connection: *runtime.clients.keys().next().unwrap(),
-        attachment: 17,
-        hit: RequestId::new(19).unwrap(),
-        window: target.id().value(),
-        app: runtime.catalog.members[&target.id().value()].app_id,
-        mapping_floor: 23,
-        authority: runtime.authority.info().revision,
-        desktop: runtime.input_desktop.current().revision,
+        identity: GestureIdentity::new(
+            Query {
+                connection,
+                request: RequestId::new(19).unwrap(),
+                attachment: 17,
+                mapping: 23,
+                window: target.id().value(),
+                point: [10, 20],
+                layout_generation: None,
+                presented_landings: false,
+                scene: runtime.input_scene_generation,
+            },
+            RequestId::new(18).unwrap(),
+            target.id(),
+            app,
+            29,
+            runtime.authority.info().revision,
+            runtime.input_desktop.current().revision,
+            runtime.input_scene_generation,
+            None,
+        ),
         input: anyremote_session::InputSnapshot {
             keyboard: anyremote_session::KeyboardState {
                 epoch: 29,
@@ -93,13 +108,13 @@ fn scope(runtime: &Runtime, target: &TrackedWindow) -> Scope {
 fn motion(scope: &Scope, id: u64) -> InputRequest {
     InputRequest {
         id: RequestId::new(id).unwrap(),
-        attachment: scope.attachment,
+        attachment: scope.attachment(),
         gesture: None,
-        observe_root_drag: Some(scope.hit),
+        observe_root_drag: Some(scope.hit()),
         observe_root_resize: false,
         command: InputCommand::PointerMove {
             epoch: scope.input.keyboard.epoch,
-            mapping_id: scope.mapping_floor,
+            mapping_id: scope.mapping_floor(),
             point: [10, 20],
         },
     }
@@ -179,7 +194,7 @@ fn attempt(
         commits.borrow_mut().push(request.id.get());
     }
     runtime.input_event(
-        scope.connection,
+        scope.connection(),
         ServerEvent::InputResult {
             request_id: request.id,
             attachment: request.attachment,
@@ -209,7 +224,7 @@ fn prewrite_move_waits_for_a_real_seal_then_replies_once_in_order() {
         let reads = Cell::new(0);
         let commits = RefCell::new(Vec::new());
         runtime.input_with(
-            scope.connection,
+            scope.connection(),
             &motion(&scope, 31),
             |_| Some(scope.clone()),
             |rt, _, req| {
@@ -225,7 +240,7 @@ fn prewrite_move_waits_for_a_real_seal_then_replies_once_in_order() {
         let deadline = runtime.held_move_deadline().unwrap();
         for id in [32, 33] {
             runtime.input_with(
-                scope.connection,
+                scope.connection(),
                 &motion(&scope, id),
                 |_| Some(scope.clone()),
                 |_, _, _| panic!("MOVE overtook pending input"),
@@ -284,14 +299,14 @@ fn only_an_explicit_prewrite_error_with_unchanged_ownership_can_wait() {
         for field in 0..8 {
             let mut after = before.clone();
             match field {
-                0 => after.window = other.id().value(),
+                0 => after.identity_mut().root = other.id(),
                 1 => after.input.keyboard.synchronized = false,
                 2 => after.input.keyboard.epoch += 1,
                 3 => after.input.buttons.clear(),
-                4 => after.authority += 1,
-                5 => after.desktop += 1,
-                6 => after.app += 1,
-                _ => after.hit = RequestId::new(99).unwrap(),
+                4 => after.identity_mut().authority += 1,
+                5 => after.identity_mut().desktop += 1,
+                6 => after.identity_mut().app += 1,
+                _ => after.identity_mut().hit = RequestId::new(99).unwrap(),
             }
             assert!(
                 !prewrite_pending(Some(&before), Some(&after), &prewrite),
@@ -313,13 +328,13 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
         // Model a saturated held-MOVE lane while retaining the real event
         // sink. UP must not need a spare queue slot or a fresh catalog seal.
         let (sender, larger_events) = mpsc::channel(128);
-        runtime.clients.get_mut(&scope.connection).unwrap().events = sender.into();
+        runtime.clients.get_mut(&scope.connection()).unwrap().events = sender.into();
         drop(old_events);
         let mut events = larger_events;
         for command in [
             InputCommand::Button {
                 epoch: scope.input.keyboard.epoch,
-                mapping_id: scope.mapping_floor,
+                mapping_id: scope.mapping_floor(),
                 point: [10, 20],
                 button: anyremote_session::Button::Left,
                 down: false,
@@ -343,13 +358,13 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
             let mut stale = release.clone();
             stale.command = InputCommand::Button {
                 epoch: scope.input.keyboard.epoch - 1,
-                mapping_id: scope.mapping_floor,
+                mapping_id: scope.mapping_floor(),
                 point: [10, 20],
                 button: anyremote_session::Button::Left,
                 down: false,
             };
             runtime.input_with(
-                scope.connection,
+                scope.connection(),
                 &stale,
                 |_| Some(scope.clone()),
                 |_, _, _| panic!("old UP disturbed the current held gesture"),
@@ -358,7 +373,7 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
             assert!(runtime.hit_tests.drag.pending.is_some());
             let called = Cell::new(0);
             runtime.input_with(
-                scope.connection,
+                scope.connection(),
                 &release,
                 |_| Some(scope.clone()),
                 |rt, _, req| {
@@ -402,11 +417,20 @@ fn up_release_and_disconnect_do_not_wait_for_an_observation() {
         assert_eq!(replies(&mut events), [(43, false)]);
         runtime.hit_tests.drag.pending = Some(Pending::new(
             scope.clone(),
+            motion(&scope, 45),
+            runtime.observation_generation,
+            Instant::now(),
+        ));
+        runtime.advance_input_scene("mapped layout changed");
+        assert!(runtime.hit_tests.drag.pending.is_none());
+        assert_eq!(replies(&mut events), [(45, false)]);
+        runtime.hit_tests.drag.pending = Some(Pending::new(
+            scope.clone(),
             motion(&scope, 44),
             runtime.observation_generation,
             Instant::now(),
         ));
-        runtime.disconnect(scope.connection);
+        runtime.disconnect(scope.connection());
         assert!(runtime.hit_tests.drag.pending.is_none());
         assert_eq!(replies(&mut events), [(44, false)]);
     });
@@ -423,19 +447,19 @@ fn ordinary_untagged_input_keeps_the_single_immediate_dispatch() {
         let scope = scope(&runtime, &target);
         let mut request = motion(&scope, 81);
         request.observe_root_drag = None;
-        assert!(!scope.matches(scope.connection, &request));
+        assert!(!scope.matches(scope.connection(), &request));
         assert!(
             runtime
-                .held_motion_scope(scope.connection, &request)
+                .held_motion_scope(scope.connection(), &request)
                 .is_none()
         );
         let called = Cell::new(0);
         runtime.input_with(
-            scope.connection,
+            scope.connection(),
             &request,
             |_| panic!("ordinary input must not query held queue scope"),
             |_, connection, actual| {
-                assert_eq!(connection, scope.connection);
+                assert_eq!(connection, scope.connection());
                 assert_eq!(actual, &request);
                 called.set(called.get() + 1);
                 true
@@ -450,7 +474,7 @@ fn ordinary_untagged_input_keeps_the_single_immediate_dispatch() {
         // The unchanged real input path also delivers its ordinary rejection
         // immediately for this deliberately unattached target. No controller
         // or native input is created to test that behavior.
-        runtime.input(scope.connection, &request);
+        runtime.input(scope.connection(), &request);
         assert_eq!(replies(&mut events), [(81, false)]);
         assert!(runtime.hit_tests.drag.pending.is_none());
     });

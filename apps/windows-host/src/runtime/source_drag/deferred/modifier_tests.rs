@@ -39,7 +39,7 @@ fn modifier_transitions_between_moves_observe_wire_order_and_the_same_release() 
             control(scope, 103, false),
             motion(scope, 104),
         ] {
-            rt.input_with(scope.connection, &req, current, |_, _, _| {
+            rt.input_with(scope.connection(), &req, current, |_, _, _| {
                 panic!("overtook first MOVE")
             });
         }
@@ -68,7 +68,7 @@ fn modifier_cannot_hide_a_different_held_key_or_reauthorize_queued_up() {
     with_pending(|rt, target, scope, events| {
         let changed = Cell::new(false);
         rt.input_with(
-            scope.connection,
+            scope.connection(),
             &control(scope, 101, true),
             |_| Some(scope.clone()),
             |_, _, _| panic!("overtook MOVE"),
@@ -107,19 +107,9 @@ fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
     with_pending(|rt, target, scope, _events| {
         let make_press = || Press {
             layout: None,
-            query: Query {
-                presented_landings: false,
-                layout_generation: None,
-                connection: scope.connection,
-                attachment: scope.attachment,
-                window: scope.window,
-                point: [10, 20],
-                mapping: scope.mapping_floor,
-                request: scope.hit,
-            },
+            identity: scope.identity,
             original: target.snapshot().unwrap(),
             anchor: [10, 20],
-            epoch: scope.input.keyboard.epoch,
             follow_root: false,
             observe_resize: false,
             caption_origin: false,
@@ -171,11 +161,12 @@ fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
                 "foreign attachment" => req.attachment += 1,
                 _ => {}
             }
-            rt.record_drag_input(scope.connection, &req, case != "rejected");
+            rt.record_drag_input(scope.connection(), &req, case != "rejected", None)
+                .expect("bookkeeping without a delivered press cannot fail");
             assert_eq!(
-                rt.hit_tests.drag.active.as_ref().map(|p| p.query.request),
+                rt.hit_tests.drag.active.as_ref().map(|p| p.identity.hit()),
                 matches!(case, "accepted" | "modifier up" | "foreign attachment")
-                    .then_some(scope.hit),
+                    .then_some(scope.hit()),
                 "{case}"
             );
         }

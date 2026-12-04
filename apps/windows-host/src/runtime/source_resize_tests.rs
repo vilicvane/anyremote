@@ -110,18 +110,28 @@ fn resized(original: &WindowSnapshot, delta: [i32; 4], generation: u64) -> Windo
 
 fn release(measured: WindowSnapshot, at: Instant) -> Released {
     Released {
-        query: Query {
-            presented_landings: false,
-            layout_generation: None,
-            connection: 7,
-            request: RequestId::new(9).unwrap(),
-            attachment: 11,
-            mapping: 13,
-            window: measured.id.value(),
-            point: [10, 10],
-        },
+        identity: GestureIdentity::new(
+            Query {
+                presented_landings: false,
+                layout_generation: None,
+                connection: 7,
+                request: RequestId::new(9).unwrap(),
+                attachment: 11,
+                mapping: 13,
+                window: measured.id.value(),
+                point: [10, 10],
+                scene: 0,
+            },
+            RequestId::new(8).unwrap(),
+            measured.id,
+            5,
+            17,
+            0,
+            0,
+            0,
+            None,
+        ),
         up: RequestId::new(19).unwrap(),
-        epoch: 17,
         motion: Motion::Translating,
         measured,
         terminal: None,
@@ -282,11 +292,10 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
         state.released = Some(release(measured.clone(), now));
         state.active = Some(Press {
             layout: None,
-            query: state.released.as_ref().unwrap().query,
+            identity: state.released.as_ref().unwrap().identity,
             original: measured,
             anchor: [10, 10],
             follow_root: true,
-            epoch: 17,
             observe_resize: false,
             caption_origin: false,
             motion: Motion::Translating,

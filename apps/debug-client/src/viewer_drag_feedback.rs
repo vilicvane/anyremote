@@ -195,7 +195,7 @@ impl SpriteAnchor {
 
 #[derive(Default)]
 pub(super) struct Feedback {
-    bound: Option<(u64, u64, u64)>, // attachment, accepted DOWN, local physical contact
+    bound: Option<crate::gesture::Binding>,
     sequence: u64,
     presented_press: Option<(u64, u64)>,
     scale: Option<PressOrigin>,
@@ -351,13 +351,7 @@ impl Drop for Feedback {
     }
 }
 impl Viewer {
-    pub fn arm_feedback(
-        &self,
-        attachment: u64,
-        down: u64,
-        contact: u64,
-        origin: crate::drag::PressOrigin,
-    ) {
+    pub fn arm_feedback(&self, binding: crate::gesture::Binding, origin: crate::drag::PressOrigin) {
         let mut feedback = self.state.feedback.borrow_mut();
         feedback.end();
         feedback.presented_press = None;
@@ -365,10 +359,10 @@ impl Viewer {
             .state
             .left_press
             .get()
-            .is_some_and(|(p, _)| p == contact)
-            && self.state.cancelled_feedback_contact.get() != contact
+            .is_some_and(|(p, _)| p == binding.contact)
+            && self.state.cancelled_feedback_contact.get() != binding.contact
         {
-            feedback.bound = Some((attachment, down, contact));
+            feedback.bound = Some(binding);
             feedback.scale = Some(origin);
         }
     }
@@ -380,10 +374,9 @@ impl Viewer {
     }
     pub fn feedback(&self, p: &Packet) -> Result<()> {
         let mut feedback = self.state.feedback.borrow_mut();
-        let Some((_, _, contact)) = feedback
-            .bound
-            .filter(|(a, d, _)| (*a, *d) == (p.header.attachment, p.header.press))
-        else {
+        let Some(binding) = feedback.bound.filter(|binding| {
+            (binding.attachment, binding.down.get()) == (p.header.attachment, p.header.press)
+        }) else {
             return Ok(());
         };
         // SAFETY: read-only checks on the owned surface and physical button.
@@ -391,7 +384,7 @@ impl Viewer {
             GetCapture() == self.surface && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
         };
         if p.header.sequence == drag_feedback::END
-            || self.state.left_press.get().map(|v| v.0) != Some(contact)
+            || self.state.left_press.get().map(|v| v.0) != Some(binding.contact)
             || !held
         {
             feedback.end();

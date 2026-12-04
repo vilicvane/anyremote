@@ -14,20 +14,51 @@ const BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct Scope {
-    connection: u64,
-    attachment: u64,
-    hit: RequestId,
-    window: u64,
-    app: u64,
-    mapping_floor: u64,
-    authority: u64,
-    desktop: u64,
+    identity: GestureIdentity,
     input: anyremote_session::InputSnapshot,
 }
 
 impl Scope {
+    #[cfg(test)]
+    pub(super) fn test(identity: GestureIdentity, input: anyremote_session::InputSnapshot) -> Self {
+        Self { identity, input }
+    }
+
+    #[cfg(test)]
+    fn connection(&self) -> u64 {
+        self.identity.connection()
+    }
+
+    #[cfg(test)]
+    fn attachment(&self) -> u64 {
+        self.identity.attachment()
+    }
+
+    #[cfg(test)]
+    fn hit(&self) -> RequestId {
+        self.identity.hit()
+    }
+
+    #[cfg(test)]
+    fn mapping_floor(&self) -> u64 {
+        self.identity.mapping_floor()
+    }
+
+    #[cfg(test)]
+    fn window(&self) -> u64 {
+        self.identity.root().value()
+    }
+
+    #[cfg(test)]
+    fn identity_mut(&mut self) -> &mut GestureIdentity {
+        &mut self.identity
+    }
+
     fn belongs_to_press(&self, request: &InputRequest) -> bool {
-        if request.validate().is_err() || request.observe_root_drag.is_some_and(|id| id != self.hit)
+        if request.validate().is_err()
+            || request
+                .observe_root_drag
+                .is_some_and(|id| id != self.identity.hit())
         {
             return false;
         }
@@ -39,7 +70,7 @@ impl Scope {
                 button: anyremote_session::Button::Left,
                 down: false,
                 ..
-            } => *epoch == held && *mapping_id >= self.mapping_floor,
+            } => *epoch == held && *mapping_id >= self.identity.mapping_floor(),
             InputCommand::Button { epoch, .. }
             | InputCommand::PointerMove { epoch, .. }
             | InputCommand::Text { epoch, .. }
@@ -55,11 +86,12 @@ impl Scope {
 
     fn matches(&self, connection: u64, request: &InputRequest) -> bool {
         request.validate().is_ok()
-            && connection == self.connection
-            && request.attachment == self.attachment
-            && request.observe_root_drag == Some(self.hit)
+            && connection == self.identity.connection()
+            && request.attachment == self.identity.attachment()
+            && request.observe_root_drag == Some(self.identity.hit())
             && matches!(request.command, InputCommand::PointerMove { epoch, mapping_id, .. }
-                if epoch == self.input.keyboard.epoch && mapping_id >= self.mapping_floor)
+                if epoch == self.input.keyboard.epoch
+                    && mapping_id >= self.identity.mapping_floor())
     }
 
     /// Advance only the expected keys for an ordered modifier batch. The next
@@ -120,6 +152,16 @@ enum PendingText {
 }
 
 impl Pending {
+    #[cfg(test)]
+    pub(super) fn test_new(
+        scope: Scope,
+        request: InputRequest,
+        generation: u64,
+        now: Instant,
+    ) -> Self {
+        Self::new(scope, request, generation, now)
+    }
+
     fn new(scope: Scope, request: InputRequest, generation: u64, now: Instant) -> Self {
         Self {
             scope,
@@ -218,8 +260,8 @@ impl Pending {
         if !unchanged {
             return Err("held motion scope changed");
         }
-        let modifier = connection == self.scope.connection
-            && request.attachment == self.scope.attachment
+        let modifier = connection == self.scope.identity.connection()
+            && request.attachment == self.scope.identity.attachment()
             && self.scope.belongs_to_press(request)
             && drag_modifiers(&request.command, self.scope.input.keyboard.epoch).is_some();
         if self.scope.matches(connection, request) || modifier {
@@ -250,8 +292,8 @@ impl Pending {
 
     fn queue_release(&mut self, connection: u64, request: &InputRequest) -> bool {
         if self.has_release()
-            || self.scope.connection != connection
-            || self.scope.attachment != request.attachment
+            || self.scope.identity.connection() != connection
+            || self.scope.identity.attachment() != request.attachment
             || !self.scope.belongs_to_press(request)
             || !is_left_up(request)
         {
@@ -270,7 +312,7 @@ impl Pending {
     fn push_after_release(&mut self, request: &InputRequest) -> bool {
         if self.following.len() >= CAPACITY
             || request.validate().is_err()
-            || request.observe_root_drag == Some(self.scope.hit)
+            || request.observe_root_drag == Some(self.scope.identity.hit())
         {
             return false;
         }
@@ -299,10 +341,10 @@ impl Pending {
         crate::diagnostic!(
             "{}",
             serde_json::json!({
-                "event": "held_motion_queue", "connection_id": self.scope.connection,
-                "attachment": self.scope.attachment, "first_request_id": self.requests.front().map(|r| r.request.id),
+                "event": "held_motion_queue", "connection_id": self.scope.identity.connection(),
+                "attachment": self.scope.identity.attachment(), "first_request_id": self.requests.front().map(|r| r.request.id),
                 "count": self.requests.len(), "state": state,
-                "has_physical_up": self.has_release(), "hit_request_id": self.scope.hit,
+                "has_physical_up": self.has_release(), "hit_request_id": self.scope.identity.hit(),
             })
         );
     }
@@ -379,31 +421,48 @@ pub(super) fn prewrite_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl Runtime {
+    /// Invalidate every gesture-owned input state, release native ownership,
+    /// and give each already queued request one terminal reply. Keeping the
+    /// pending lane local preserves its private queue representation while the
+    /// scene fence remains callable from the parent runtime.
+    pub(in crate::runtime) fn invalidate_scene_input(
+        &mut self,
+        reason: &str,
+    ) -> Option<CleanupResult> {
+        let pending = self.hit_tests.drag.pending.take();
+        let owned = self.hit_tests.drag.active.is_some() || pending.is_some();
+        self.hit_tests.drag.invalidate();
+        if !owned {
+            return None;
+        }
+        let cleanup = self.release_view();
+        if let Some(pending) = pending {
+            pending.diagnostic(reason);
+            self.reject_pending_input(pending, reason, Some(cleanup.clone()));
+        }
+        Some(cleanup)
+    }
+
     pub(in crate::runtime) fn live_held_scope(&self) -> Option<Scope> {
         let press = self.hit_tests.drag.active.as_ref()?;
-        self.root_gesture_scope(press.query, &press.original, press.epoch, true)
+        self.root_gesture_scope(press.identity, &press.original, true)
             .map(|(scope, _)| scope)
     }
 
     fn root_gesture_scope(
         &self,
-        query: Query,
+        identity: GestureIdentity,
         original: &WindowSnapshot,
-        epoch: u64,
         left_held: bool,
     ) -> Option<(Scope, &TrackedWindow)> {
         let active = self.active.as_ref()?;
         let view = active.view.window().ok()?;
-        let member = self.catalog.members.get(&query.window)?;
+        let member = self.catalog.members.get(&identity.root().value())?;
         let input = active.input_snapshot()?;
-        if !self.authority.allowed()
-            || !self.ordinary_desktop_ready()
+        if !self.gesture_identity_current(&identity)
             || self.catalog_fault.is_some()
             || self.viewport.busy()
             || self.cleanup_recovery.is_some()
-            || active.identity.id != query.attachment
-            || active.identity.connection_id != query.connection
-            || active.identity.target.app_id() != Some(member.app_id)
             || member.role != WindowRole::Independent
             || member.snapshot.owner != original.owner
             || !member.snapshot.foreground
@@ -414,27 +473,12 @@ impl Runtime {
             || view.target.id() != original.id
             || member.target.id() != original.id
             || !input.keyboard.synchronized
-            || input.keyboard.epoch != epoch
+            || input.keyboard.epoch != identity.epoch()
             || view.input.owns_button(anyremote_input::Button::Left) != left_held
-            || self
-                .state
-                .require_control(query.connection, query.attachment)
-                .is_err()
-            || view.target.validate().is_err()
         {
             return None;
         }
-        let scope = Scope {
-            connection: query.connection,
-            attachment: query.attachment,
-            hit: query.request,
-            window: original.id.value(),
-            app: member.app_id,
-            mapping_floor: query.mapping,
-            authority: self.authority.info().revision,
-            desktop: self.input_desktop.current().revision,
-            input,
-        };
+        let scope = Scope { identity, input };
         Some((scope, &view.target))
     }
 
@@ -445,16 +489,15 @@ impl Runtime {
         &self,
         now: Instant,
     ) -> bool {
-        let Some((query, original, epoch, held)) = self.hit_tests.drag.observation_binding(now)
-        else {
+        let Some((identity, original, held)) = self.hit_tests.drag.observation_binding(now) else {
             return false;
         };
-        self.root_gesture_scope(query, original, epoch, held)
+        self.root_gesture_scope(identity, original, held)
             .is_some_and(|(scope, target)| {
                 let desktop = self.desktop_catalog_revision();
                 let desktop_active = desktop.is_some() && desktop == self.observed_desktop_revision;
                 self.catalog
-                    .retains_root_grant(scope.app, original, desktop_active)
+                    .retains_root_grant(scope.identity.app(), original, desktop_active)
                     && target.snapshot().is_ok_and(|current| {
                         resize::same_content_frame(original, &current)
                             && (!original.maximized
@@ -519,7 +562,8 @@ impl Runtime {
     pub(in crate::runtime) fn input(&mut self, connection: u64, request: &InputRequest) {
         if self.missing_layout_landing(connection, request) {
             let cleanup = self.request_input_release();
-            self.record_drag_input(connection, request, false);
+            self.record_drag_input(connection, request, false, None)
+                .expect("bookkeeping without a delivered press cannot fail");
             self.reject_queued_input(
                 connection,
                 request,
@@ -538,8 +582,8 @@ impl Runtime {
             return;
         }
         if let Some(pending) = &mut self.hit_tests.drag.pending
-            && pending.scope.connection == connection
-            && pending.scope.attachment == request.attachment
+            && pending.scope.identity.connection() == connection
+            && pending.scope.identity.attachment() == request.attachment
         {
             if let InputCommand::Text { epoch, command } = &request.command
                 && !pending.has_release()
@@ -550,7 +594,7 @@ impl Runtime {
                     serde_json::json!({
                         "event": "held_motion_text", "connection_id": connection,
                         "attachment": request.attachment, "request_id": request.id,
-                        "pending_hit": pending.scope.hit, "incoming": command_kind(&request.command),
+                        "pending_hit": pending.scope.identity.hit(), "incoming": command_kind(&request.command),
                         "state": disposition,
                     })
                 );
@@ -664,12 +708,12 @@ impl Runtime {
             return None;
         };
         let press = self.hit_tests.drag.active.as_ref()?;
-        if press.query.connection != connection
-            || press.query.attachment != request.attachment
-            || press.epoch != epoch
+        if press.identity.connection() != connection
+            || press.identity.attachment() != request.attachment
+            || press.identity.epoch() != epoch
             || request
                 .observe_root_drag
-                .is_some_and(|id| id != press.query.request)
+                .is_some_and(|id| id != press.identity.hit())
             || press.motion != Motion::Undecided
             || self.root_move_capture().is_ok()
         {
@@ -688,8 +732,8 @@ impl Runtime {
         mut attempt: impl FnMut(&mut Self, u64, &InputRequest) -> bool,
     ) {
         if let Some(pending) = &self.hit_tests.drag.pending
-            && pending.scope.connection == connection
-            && pending.scope.attachment == request.attachment
+            && pending.scope.identity.connection() == connection
+            && pending.scope.identity.attachment() == request.attachment
         {
             let unchanged = scope(self).as_ref() == Some(&pending.scope);
             let owns = unchanged || self.owns_original_press(&pending.scope);
@@ -716,7 +760,7 @@ impl Runtime {
                     "event": "held_motion_interrupted", "connection_id": connection,
                     "attachment": request.attachment, "request_id": request.id,
                     "first_request_id": pending.requests.front().map(|r| r.request.id),
-                    "pending_hit": pending.scope.hit, "incoming_hit": request.observe_root_drag,
+                    "pending_hit": pending.scope.identity.hit(), "incoming_hit": request.observe_root_drag,
                     "incoming": command_kind(&request.command), "state": reason,
                     "same_scope": unchanged, "owns_press": owns, "count": pending.requests.len(),
                     "time_left_us": pending.deadline().saturating_duration_since(now).as_micros() as u64,
@@ -725,7 +769,8 @@ impl Runtime {
             self.cancel_held_moves(Some(connection), Some(request.attachment), reason);
             if cancel {
                 let cleanup = self.release_view();
-                self.record_drag_input(connection, request, false);
+                self.record_drag_input(connection, request, false, None)
+                    .expect("bookkeeping without a delivered press cannot fail");
                 self.reject_queued_input(
                     connection,
                     request,
@@ -740,7 +785,8 @@ impl Runtime {
             // this native identity read. A known no-write never justifies a
             // panic or retargeting the request onto another active press.
             let Some(scope) = scope(self) else {
-                self.record_drag_input(connection, request, false);
+                self.record_drag_input(connection, request, false, None)
+                    .expect("bookkeeping without a delivered press cannot fail");
                 self.reject_queued_input(
                     connection,
                     request,
@@ -767,13 +813,13 @@ impl Runtime {
 
     pub(in crate::runtime) fn owns_original_press(&self, scope: &Scope) -> bool {
         self.hit_tests.drag.active.as_ref().is_some_and(|press| {
-            press.query.request == scope.hit
-                && press.epoch == scope.input.keyboard.epoch
-                && press.query.attachment == scope.attachment
-                && press.query.connection == scope.connection
+            press.identity.hit() == scope.identity.hit()
+                && press.identity.epoch() == scope.input.keyboard.epoch
+                && press.identity.attachment() == scope.identity.attachment()
+                && press.identity.connection() == scope.identity.connection()
         }) && self.active.as_ref().is_some_and(|active| {
-            active.identity.id == scope.attachment
-                && active.identity.connection_id == scope.connection
+            active.identity.id == scope.identity.attachment()
+                && active.identity.connection_id == scope.identity.connection()
                 && active.view.keyboard_state().epoch == scope.input.keyboard.epoch
                 && active.view.owns_button(anyremote_input::Button::Left)
         })
@@ -876,7 +922,7 @@ impl Runtime {
                 );
                 return;
             }
-            if !attempt(self, pending.scope.connection, &queued.request) {
+            if !attempt(self, pending.scope.identity.connection(), &queued.request) {
                 pending.requests.push_front(queued);
                 pending.after_observation = self.observation_generation;
                 self.hit_tests.drag.pending = Some(pending);
@@ -889,11 +935,11 @@ impl Runtime {
         if pending.following.is_empty() {
             return;
         }
-        let connection = pending.scope.connection;
+        let connection = pending.scope.identity.connection();
         let released = self.active.as_ref().is_some_and(|a| {
             let keys = a.view.keyboard_state();
             a.identity.connection_id == connection
-                && a.identity.id == pending.scope.attachment
+                && a.identity.id == pending.scope.identity.attachment()
                 && keys.synchronized
                 && keys.epoch == pending.scope.input.keyboard.epoch
                 && !a.view.owns_button(anyremote_input::Button::Left)
@@ -919,8 +965,8 @@ impl Runtime {
         reason: &str,
     ) {
         if self.hit_tests.drag.pending.as_ref().is_some_and(|p| {
-            connection.is_none_or(|id| id == p.scope.connection)
-                && attachment.is_none_or(|id| id == p.scope.attachment)
+            connection.is_none_or(|id| id == p.scope.identity.connection())
+                && attachment.is_none_or(|id| id == p.scope.identity.attachment())
         }) && let Some(pending) = self.hit_tests.drag.pending.take()
         {
             pending.diagnostic(reason);
@@ -940,7 +986,12 @@ impl Runtime {
             .map(|q| q.request)
             .chain(pending.following)
         {
-            self.reject_queued_input(pending.scope.connection, &request, reason, cleanup.clone());
+            self.reject_queued_input(
+                pending.scope.identity.connection(),
+                &request,
+                reason,
+                cleanup.clone(),
+            );
         }
     }
 

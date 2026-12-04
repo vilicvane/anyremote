@@ -1,22 +1,11 @@
 //! Ordered native input for a Host that accepts press-bound destinations.
 //! The origin is fixed at DOWN. Only the landing changes as the cursor moves.
 use super::*;
-use crate::{drag::PressOrigin, viewer::SurfacePoint};
-use anyremote_session::{MappedPointerPoint, PointerGestureSample, RequestId};
+use crate::viewer::SurfacePoint;
+#[cfg(test)]
+use anyremote_session::RequestId;
+use anyremote_session::{MappedPointerPoint, PointerGestureSample};
 use std::collections::VecDeque;
-
-pub(in crate::client) struct HeldPress {
-    contact: u64,
-    id: RequestId,
-    source: MappedPointerPoint,
-    origin: PressOrigin,
-    epoch: u64,
-    button: Button,
-    origin_released: bool,
-    last: ([i32; 2], Option<MappedPointerPoint>),
-    last_screen: [i32; 2],
-    pub(super) projection: Option<Box<viewer::SourceDrag>>,
-}
 
 enum Step {
     Down {
@@ -57,13 +46,13 @@ impl MappedInput {
         // down. Leave UP queued so it observes normal stream backpressure.
         if let Some(Step::Up(sample, button)) = self.steps.front()
             && let PointerRoute::Mapped(press) = route
-            && !press.origin_released
-            && sample.contact == press.contact
+            && !press.origin_released()
+            && sample.contact == press.contact()
             && owns_button(*button)
             && let Some(screen) = sample.screen
-            && screen != press.last_screen
-            && let Some(endpoint) = press.origin.point(screen)
-            && (endpoint, sample.landing) != press.last
+            && press
+                .mapped_release_displacement(sample.contact, screen, sample.landing)
+                .is_some()
         {
             return Some(Step::Move(*sample));
         }
@@ -83,7 +72,7 @@ impl Client {
             input,
         })
     }
-    pub(super) fn uses_mapped_input(&self) -> bool {
+    fn supports_mapped_input(&self) -> bool {
         self.observer.is_some()
             && self.core.mapped_pointer_gestures
             && self
@@ -91,6 +80,14 @@ impl Client {
                 .attachment
                 .as_ref()
                 .is_some_and(|a| a.target.window_id().is_some())
+    }
+
+    /// A mapped DOWN may start only while no root, activation, native-frame or
+    /// released-projection owner still exists. Other routes keep their own
+    /// physical ordering and can queue a later press behind their release.
+    pub(super) fn routes_mapped_pointer(&self) -> bool {
+        self.supports_mapped_input()
+            && owns_mapped_pointer(&self.pointer_route, self.released_input.is_some())
     }
 
     /// A changed/retired mapped target is distinct from a true local gap.
@@ -103,23 +100,14 @@ impl Client {
             .and_then(|slot| slot.video.header())
             .context("drag destination retired")?;
         ensure!(
-            frame.attachment == over.attachment
-                && self.core.accepts_view_frame(frame)
-                && frame.mapping.window().is_some()
-                && frame.mapping_id >= over.mapping_id,
+            eligible_landing(frame, over) && self.core.accepts_view_frame(frame),
             "drag destination is no longer an eligible mapping"
         );
-        if frame.mapping_id == over.mapping_id {
-            ensure!(
-                in_view(over.point, frame.size, &frame.mapping),
-                "drag destination is outside the mapped pixels"
-            );
-        }
         Ok(())
     }
 
     pub(in crate::client) fn native_key(&mut self, key: RawKey) -> Result<()> {
-        if self.uses_mapped_input()
+        if self.supports_mapped_input()
             && (matches!(self.pointer_route, PointerRoute::Mapped(_))
                 || !self.mapped_input.steps.is_empty())
         {
@@ -174,15 +162,13 @@ impl Client {
 
     pub(super) fn drain_mapped_input(&mut self) -> Result<()> {
         if let PointerRoute::Mapped(active) = &self.pointer_route
-            && (self.core.attached().ok() != Some(active.source.attachment)
-                || self.core.input.epoch() != active.epoch
+            && (self.core.attached().ok() != Some(active.source_point().attachment)
+                || self.core.input.epoch() != active.epoch()
                 || !self.core.remote_allowed()
                 || !self.core.input.focused()
                 || self.core.switching.busy())
         {
-            // Epoch changes already run the authoritative input cleanup.
-            self.cancel_pointer_gesture();
-            return Ok(());
+            return self.abandon_pointer_gesture();
         }
         while !self.mapped_input.steps.is_empty()
             && self.core.pending_count() < 128
@@ -207,10 +193,7 @@ impl Client {
     }
 
     fn abort_mapped_input(&mut self, reason: &str) -> Result<()> {
-        self.cancel_pointer_gesture();
-        if self.core.attachment.is_some() && self.core.remote_allowed() {
-            self.core.release(Instant::now())?;
-        }
+        self.abandon_pointer_gesture()?;
         self.error(0, "pointer_gesture", reason)
     }
 
@@ -301,30 +284,42 @@ impl Client {
             return Ok(());
         }
         self.check_landing(Some(over))?;
+        let mut press = match self.view.viewer.observe_mapped_drag(
+            sample.contact,
+            self.core.input.epoch(),
+            button,
+            origin,
+            over,
+            frame,
+        ) {
+            Some(press) => press,
+            None => {
+                // No native DOWN request exists. Keep any real forwarded keys
+                // owned, but never manufacture a remote button release.
+                self.abandon_pointer_gesture()?;
+                return self.error(
+                    0,
+                    "pointer_gesture",
+                    "mapped press has no stable source presentation",
+                );
+            }
+        };
         let id = self
             .core
             .start_pointer(frame, over, button, Instant::now())?;
-        let epoch = self.core.input.epoch();
-        let projection = if sample.press != 0 && button == Button::Left {
+        press.set_epoch(self.core.input.epoch());
+        if !press.promote_mapped(id) {
+            // The native DOWN request exists. Never leave it without the
+            // client owner which owns its continuation and release.
+            self.abandon_pointer_gesture()?;
+            return self.error(0, "pointer_gesture", "mapped press was already promoted");
+        }
+        if let Some(binding) = press.binding() {
             self.view
                 .viewer
-                .observe_drag(id, sample.press, epoch, origin, frame)
-                .map(Box::new)
-        } else {
-            None
-        };
-        self.pointer_route = PointerRoute::Mapped(HeldPress {
-            id,
-            epoch,
-            button,
-            origin_released: false,
-            contact: sample.contact,
-            source: over,
-            origin,
-            projection,
-            last: (over.point, Some(over)),
-            last_screen: origin.screen,
-        });
+                .arm_feedback(binding, press.feedback_origin());
+        }
+        self.pointer_route = PointerRoute::Mapped(Box::new(press));
         Ok(())
     }
 
@@ -347,18 +342,14 @@ impl Client {
                 },
                 None => Pointer::Move(over.point),
             };
-            let command = self
-                .core
-                .input
-                .pointer(over.mapping_id, pointer)
+            self.core
+                .send_pointer(vec![0], over.mapping_id, pointer, Instant::now())?
                 .context("source no longer owns the remaining chord")?;
-            self.core.send_input(vec![0], command, Instant::now())?;
             if !self.core.input.has_pressed_buttons() {
                 self.pointer_route = PointerRoute::Direct;
             }
         } else if change.is_some() {
-            self.cancel_pointer_gesture();
-            self.core.release(Instant::now())?;
+            self.abandon_pointer_gesture()?;
         }
         Ok(())
     }
@@ -371,34 +362,33 @@ impl Client {
         let PointerRoute::Mapped(active) = &self.pointer_route else {
             return Ok(());
         };
-        ensure!(sample.contact == active.contact, "pointer capture changed");
+        ensure!(
+            sample.contact == active.contact(),
+            "pointer capture changed"
+        );
         if let Some((button, down)) = change {
             ensure!(
                 self.core.input.owns_button(button) != down,
                 "mouse button state is inconsistent with this press"
             );
         }
-        if active.origin_released {
-            return self.finish_source_chord(active.source.attachment, sample, change);
+        if active.origin_released() {
+            return self.finish_source_chord(active.source_point().attachment, sample, change);
         }
         self.check_landing(sample.landing)?;
         let PointerRoute::Mapped(active) = &mut self.pointer_route else {
             unreachable!()
         };
         let screen = sample.screen.context("pointer position unavailable")?;
-        let point = active
-            .origin
-            .point(screen)
-            .context("pointer coordinates unavailable")?;
-        let over = sample.landing;
-        active.last_screen = screen;
-        if change.is_none() && active.last == (point, over) {
+        let motion = active.mapped_motion(sample.contact, screen, sample.landing);
+        if change.is_none() && motion.is_none() {
             return Ok(());
         }
-        active.last = (point, over);
-        if let Some(projection) = &mut active.projection {
-            projection.moved_to(point);
-        }
+        let point = motion
+            .map(|motion| motion.point)
+            .or_else(|| active.point_at(screen))
+            .context("pointer coordinates unavailable")?;
+        let over = sample.landing;
         let pointer = match change {
             Some((button, down)) => Pointer::Button {
                 point,
@@ -407,39 +397,33 @@ impl Client {
             },
             None => Pointer::Move(point),
         };
-        let command = self
-            .core
-            .input
-            .pointer(active.source.mapping_id, pointer)
-            .context("source no longer owns pointer button")?;
         let request = self.core.continue_pointer(
-            command,
+            active.source_point().mapping_id,
+            pointer,
             PointerGestureSample {
-                press: active.id,
+                press: active.down().context("mapped press has no DOWN")?,
                 over,
             },
             Instant::now(),
         )?;
-        if change == Some((active.button, false)) {
+        if change == Some((active.button(), false)) {
             if self.core.input.has_pressed_buttons() {
-                active.projection = None;
-                active.origin_released = true;
+                active.mark_origin_released();
+                active.stop_following();
                 return Ok(());
             }
             let drop_target = (
-                active.source.attachment,
+                active.source_point().attachment,
                 PointerGestureSample {
-                    press: active.id,
+                    press: active.down().context("mapped press has no DOWN")?,
                     over,
                 },
             );
-            self.pointer_route = if let Some(mut press) = active.projection.take()
-                && press.release(sample.press, Instant::now())
-            {
-                PointerRoute::Source {
-                    press,
-                    follow: true,
-                }
+            let PointerRoute::Mapped(mut press) = std::mem::take(&mut self.pointer_route) else {
+                unreachable!("mapped press was checked")
+            };
+            self.pointer_route = if press.release(sample.press, Instant::now()) {
+                PointerRoute::Source(press)
             } else {
                 PointerRoute::Direct
             };
@@ -451,9 +435,73 @@ impl Client {
     }
 }
 
+fn eligible_landing(frame: &VideoHeader, over: MappedPointerPoint) -> bool {
+    frame.attachment == over.attachment
+        && frame.mapping.window().is_some()
+        && frame.mapping_id >= over.mapping_id
+        && in_view(over.point, frame.size, &frame.mapping)
+}
+
+fn owns_mapped_pointer(route: &PointerRoute, release_pending: bool) -> bool {
+    !release_pending && matches!(route, PointerRoute::Direct | PointerRoute::Mapped(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_pointer_routing_requires_an_unowned_press() {
+        let mapped = PointerRoute::Mapped(Box::new(viewer::SourceDrag::test_mapped(
+            RequestId::new(9).unwrap(),
+            5,
+            1,
+            crate::drag::PressOrigin {
+                screen: [0, 0],
+                local: [0, 0],
+                image: [0, 0],
+                pixels: [100, 100],
+                extent: [100, 100],
+            },
+            MappedPointerPoint {
+                attachment: 10,
+                mapping_id: 7,
+                point: [0, 0],
+            },
+        )));
+        let source = PointerRoute::Source(Box::new(viewer::SourceDrag::test_press()));
+        assert!(owns_mapped_pointer(&PointerRoute::Direct, false));
+        assert!(owns_mapped_pointer(&mapped, false));
+        assert!(!owns_mapped_pointer(&mapped, true));
+        assert!(!owns_mapped_pointer(&source, false));
+    }
+
+    #[test]
+    fn a_newer_mapping_must_still_contain_the_observed_landing_pixel() {
+        let frame = crate::test_support::header(7, 1);
+        let over = MappedPointerPoint {
+            attachment: frame.attachment,
+            mapping_id: frame.mapping_id,
+            point: [40, 30],
+        };
+        assert!(eligible_landing(&frame, over));
+
+        let mut newer = frame.clone();
+        newer.mapping_id += 1;
+        assert!(eligible_landing(&newer, over));
+
+        let mut cropped = newer.clone();
+        cropped.size = [20, 20];
+        assert!(!eligible_landing(&cropped, over));
+
+        let mut older = frame.clone();
+        older.mapping_id -= 1;
+        assert!(!eligible_landing(&older, over));
+
+        let mut replaced = frame.clone();
+        replaced.attachment += 1;
+        assert!(!eligible_landing(&replaced, over));
+    }
 
     #[test]
     fn release_only_displacement_precedes_up_without_retargeting_a_stationary_pointer() {
@@ -468,24 +516,19 @@ mod tests {
             point: [80, 7],
         };
         for over in [Some(destination), None] {
-            let mut route = PointerRoute::Mapped(HeldPress {
-                contact: 5,
-                id: RequestId::new(99).unwrap(),
-                source,
-                origin: PressOrigin {
+            let mut route = PointerRoute::Mapped(Box::new(viewer::SourceDrag::test_mapped(
+                RequestId::new(99).unwrap(),
+                5,
+                1,
+                crate::drag::PressOrigin {
                     screen: [-210, 30],
                     local: [10, 10],
                     image: source.point,
                     pixels: [50, 100],
                     extent: [100, 100],
                 },
-                epoch: 1,
-                button: Button::Left,
-                origin_released: false,
-                last: (source.point, Some(source)),
-                last_screen: [-210, 30],
-                projection: None,
-            });
+                source,
+            )));
             let mut up = SurfacePoint::default();
             up.contact = 5;
             up.screen = Some([-290, 30]);
@@ -500,8 +543,7 @@ mod tests {
             let PointerRoute::Mapped(active) = &mut route else {
                 unreachable!()
             };
-            active.last = ([-30, 10], over);
-            active.last_screen = up.screen.unwrap();
+            assert!(active.mapped_motion(5, up.screen.unwrap(), over).is_some());
             assert!(
                 matches!(queue.next_step(&route, |_| true), Some(Step::Up(p, Button::Left)) if p.landing == over)
             );

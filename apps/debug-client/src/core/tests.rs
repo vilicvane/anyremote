@@ -185,7 +185,7 @@ fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
     core.retained.insert(target.id, target.clone());
     core.mapped_window_layout = true;
     let now = Instant::now();
-    let epoch = drag.epoch;
+    let epoch = drag.epoch();
     let button = |down, point| InputCommand::Button {
         epoch,
         mapping_id: 7,
@@ -213,7 +213,7 @@ fn ordered_source_drag_sends_the_second_views_pixel_through_the_input_queue() {
         let (query, sample) = drag.next(true).unwrap();
         assert_eq!(sample.point, expected);
         let command = InputCommand::PointerMove {
-            epoch: drag.epoch,
+            epoch: drag.epoch(),
             mapping_id: 7,
             point: sample.point,
         };
@@ -292,9 +292,13 @@ fn mapped_pointer_keeps_the_press_origin_across_destinations_and_on_release() {
             },
             None => Pointer::Move(point),
         };
-        let cmd = core.input.pointer(a.mapping_id, pointer).unwrap();
-        core.continue_pointer(cmd, PointerGestureSample { press, over }, now)
-            .unwrap();
+        core.continue_pointer(
+            a.mapping_id,
+            pointer,
+            PointerGestureSample { press, over },
+            now,
+        )
+        .unwrap();
     }
     assert!(!core.input.has_pressed_buttons());
     let sent: Vec<_> = core
@@ -356,6 +360,170 @@ fn mapped_pointer_keeps_the_press_origin_across_destinations_and_on_release() {
     assert!(!core.mapped_pointer_gestures);
     assert!(!core.input.has_pressed_buttons());
     assert!(core.start_pointer(&frame, a, Button::Left, now).is_err());
+}
+
+#[test]
+fn pointer_ownership_changes_only_after_successful_submission() {
+    use crate::input_state::Pointer;
+    use anyremote_input::Button;
+
+    let now = Instant::now();
+    let mut core = active();
+    let down = Pointer::Button {
+        point: [20, 20],
+        button: Button::Left,
+        down: true,
+    };
+    let up = Pointer::Button {
+        point: [20, 20],
+        button: Button::Left,
+        down: false,
+    };
+
+    core.wire = u64::MAX;
+    assert!(core.send_pointer(vec![0], 7, down, now).is_err());
+    assert!(!core.input.owns_button(Button::Left));
+    assert!(core.take_effects().is_empty());
+
+    core.wire = 0;
+    assert!(core.send_pointer(vec![0], 7, down, now).unwrap().is_some());
+    assert!(core.input.owns_button(Button::Left));
+    assert_eq!(core.take_effects().len(), 2);
+
+    core.wire = u64::MAX;
+    assert!(core.send_pointer(vec![0], 7, up, now).is_err());
+    assert!(core.input.owns_button(Button::Left));
+    assert!(core.take_effects().is_empty());
+}
+
+#[test]
+fn keyboard_ownership_changes_only_after_successful_submission() {
+    let now = Instant::now();
+    let mut core = active();
+    let (reset_id, sequence, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputResult {
+            request_id: reset_id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    core.take_effects();
+
+    let key = anyremote_input::RawKey::from_win32_message(0x100, 65, (30 << 16) | 1).unwrap();
+    assert!(core.input.observe(7, key, true).unwrap());
+    core.wire = u64::MAX;
+    assert!(core.flush_keys(now).is_err());
+    assert!(!core.input.has_forwarded_input());
+    assert!(!core.input.has_unsent_keys());
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Input(_)))
+    );
+
+    core.wire = 0;
+    let (reset_id, sequence, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputResult {
+            request_id: reset_id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    core.take_effects();
+    assert!(core.input.observe(8, key, true).unwrap());
+    core.flush_keys(now).unwrap();
+    let request = core
+        .take_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Input(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert!(core.input.has_forwarded_input());
+    let InputCommand::Keyboard { sequence, .. } = request.command else {
+        panic!()
+    };
+    let mut held = state(epoch, true);
+    held.keyboard.pressed.push(key.key.into());
+    core.server(
+        ServerEvent::InputResult {
+            request_id: request.id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(held),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.input.has_forwarded_input());
+}
+
+#[test]
+fn activation_click_admission_precedes_local_press_state() {
+    use anyremote_input::Button;
+
+    let now = Instant::now();
+    let mut core = active();
+    let frame = header(7, 1);
+    core.wire = u64::MAX;
+
+    assert!(
+        core.begin_click(0, &frame, [20, 20], Button::Left, now)
+            .is_err()
+    );
+    assert!(!core.input.owns_button(Button::Left));
+    assert!(!core.input.arming());
+    assert!(core.take_effects().is_empty());
+}
+
+#[test]
+fn queued_activation_click_does_not_fail_when_keyframe_has_no_request_slot() {
+    use anyremote_input::Button;
+
+    let now = Instant::now();
+    let mut core = active();
+    let frame = header(7, 1);
+    for _ in 0..255 {
+        core.control(0, Command::RequestKeyframe { attachment: 10 }, now)
+            .unwrap();
+    }
+    core.take_effects();
+
+    core.begin_click(0, &frame, [20, 20], Button::Left, now)
+        .unwrap();
+
+    assert!(core.connected());
+    assert_eq!(core.pending_count(), 256);
+    assert!(core.input.owns_button(Button::Left));
+    let effects = core.take_effects();
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Input(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Control(_)))
+    );
 }
 
 #[test]
@@ -750,7 +918,7 @@ fn rejected_motion_requires_cleanup_when_ownership_is_held_or_uncertain() {
         scan_code: 30,
         extended: false,
     };
-    for (mut core, _) in [
+    for (index, (mut core, _)) in [
         reject_motion(Motion::ButtonHeld, rejected, idle),
         reject_motion(Motion::ObservedDrag, rejected, idle),
         reject_motion(Motion::HoverWithKeyHeld, rejected, idle),
@@ -769,8 +937,11 @@ fn rejected_motion_requires_cleanup_when_ownership_is_held_or_uncertain() {
         reject_motion(Motion::Hover, rejected, |e| Some(state(e + 1, true))),
         reject_motion(Motion::Hover, rejected, |_| None),
         reject_motion(Motion::Hover, ErrorCode::NotForeground, idle),
-    ] {
-        assert!(!core.input.synchronized());
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!core.input.synchronized(), "case {index}");
         assert_eq!(
             core.take_effects()
                 .iter()

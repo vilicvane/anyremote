@@ -356,6 +356,7 @@ impl Runtime {
         } else {
             self.parallel.parked.insert(identity.id, view);
         }
+        self.advance_input_scene("window attachment committed");
         self.control_event(
             connection,
             ServerEvent::Attached {
@@ -387,6 +388,7 @@ impl Runtime {
             .is_some_and(|view| view.identity.id == attachment)
         {
             self.supersede_view_selection();
+            self.advance_input_scene("selected view confirmed");
             self.control_event(
                 connection,
                 ServerEvent::ViewSelected {
@@ -486,6 +488,7 @@ impl Runtime {
         self.active = Some(next);
         self.worker = worker;
         self.worker_error = None;
+        self.advance_input_scene("selected view changed");
         self.publish_input_cleanup(CleanupResult::Complete);
         self.control_event(
             connection,

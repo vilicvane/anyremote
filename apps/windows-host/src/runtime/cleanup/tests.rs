@@ -352,6 +352,7 @@ fn broker_runtime_with_supervisor(
         workspace_launch: None,
         viewport: Default::default(),
         hit_tests: hit_test::Worker::new(0).unwrap(),
+        input_scene_generation: 0,
         assets: catalog_assets::Assets::new(true).unwrap(),
         asset_changes: None,
         attention: None,

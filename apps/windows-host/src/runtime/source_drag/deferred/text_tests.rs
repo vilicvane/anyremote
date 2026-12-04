@@ -37,7 +37,7 @@ fn pending_move_then_text_then_up_use_wire_order_and_independent_text_authority(
         with_pending(move |runtime, target, scope, events| {
             let epoch = scope.input.keyboard.epoch;
             let deadline = runtime.held_move_deadline();
-            runtime.input(scope.connection, &text(scope, 101, epoch, command));
+            runtime.input(scope.connection(), &text(scope, 101, epoch, command));
             queue_up(runtime, target, scope);
             assert!(events.try_recv().is_err());
             assert_eq!(runtime.held_move_deadline(), deadline);
@@ -88,7 +88,7 @@ fn text_cleanup_rechecks_its_own_generation_and_cannot_discard_held_motion() {
     with_pending(|runtime, target, scope, events| {
         let epoch = scope.input.keyboard.epoch;
         runtime.input(
-            scope.connection,
+            scope.connection(),
             &text(
                 scope,
                 101,
@@ -100,7 +100,7 @@ fn text_cleanup_rechecks_its_own_generation_and_cannot_discard_held_motion() {
         // With no earlier text operation, even an old-epoch Close goes directly
         // to the text handler. The modeled attachment has no real text lease.
         runtime.input(
-            scope.connection,
+            scope.connection(),
             &text(scope, 99, epoch - 1, TextCommand::Close { generation: 9 }),
         );
         assert_eq!(
@@ -108,23 +108,23 @@ fn text_cleanup_rechecks_its_own_generation_and_cannot_discard_held_motion() {
             anyremote_text::FailureKind::StaleContext
         );
         runtime.input(
-            scope.connection,
+            scope.connection(),
             &text(scope, 102, epoch, TextCommand::Open { window_id: 7 }),
         );
         runtime.input(
-            scope.connection,
+            scope.connection(),
             &text(scope, 103, epoch, TextCommand::Snapshot { generation: 9 }),
         );
         assert_eq!(text_failure(events, 103), anyremote_text::FailureKind::Busy);
         // This Close must come after the earlier Open. It still gets a slot.
         runtime.input(
-            scope.connection,
+            scope.connection(),
             &text(scope, 104, epoch - 1, TextCommand::Close { generation: 9 }),
         );
         assert!(events.try_recv().is_err());
         for id in 105..105 + CAPACITY as u64 - 1 {
             runtime.input_with(
-                scope.connection,
+                scope.connection(),
                 &motion(scope, id),
                 |_| Some(scope.clone()),
                 |_, _, _| panic!("MOVE overtook prior text"),

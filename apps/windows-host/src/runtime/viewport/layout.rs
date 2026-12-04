@@ -348,6 +348,7 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn forget_layout_connection(&mut self, connection: u64) {
+        self.advance_input_scene("mapped window layout forgotten");
         self.viewport.layout_generations.remove(&connection);
         if self
             .viewport
@@ -554,6 +555,7 @@ impl Runtime {
             .or_default();
         ensure!(generation > *last, "layout generation is stale");
         *last = generation;
+        self.advance_input_scene("mapped window layout started");
         self.viewport.layout_receipt = None;
         if let Some(workspace) = workspace {
             self.confirm_workspace_displays(connection, workspace)?;
@@ -573,6 +575,7 @@ impl Runtime {
                 members,
                 placement,
             });
+            self.advance_input_scene("mapped window layout observed");
             self.control_event(
                 connection,
                 ServerEvent::MappedWindowLayout {
@@ -672,6 +675,7 @@ impl Runtime {
             }
         };
         let mut t = self.viewport.layout.take().unwrap();
+        self.advance_input_scene("mapped window layout completed");
         let owned =
             self.viewport
                 .finish_layout_members(t.anchor, &t.members, entered && result.is_ok());

@@ -139,9 +139,7 @@ enum Refresh {
 /// only when the same surface still presents the same client-relative point.
 pub(crate) struct ReleaseOrder {
     phase: ReleasePhase,
-    pub landing: Option<PointerGestureSample>,
-    pub epoch: u64,
-    pub frame: VideoHeader,
+    ticket: crate::gesture::Release,
     pub deadline: Instant,
     pub following: VecDeque<Input>,
 }
@@ -156,6 +154,19 @@ enum ReleasePhase {
 }
 
 impl ReleaseOrder {
+    pub fn from_gesture(ticket: crate::gesture::Release, now: Instant) -> Self {
+        Self {
+            phase: ReleasePhase::Moving {
+                pending: ticket.pending.clone(),
+                up: ticket.up,
+            },
+            ticket,
+            deadline: now + Duration::from_secs(2),
+            following: VecDeque::new(),
+        }
+    }
+
+    #[cfg(test)]
     pub fn new(
         up: Pointer,
         landing: Option<PointerGestureSample>,
@@ -164,14 +175,32 @@ impl ReleaseOrder {
         frame: &VideoHeader,
         now: Instant,
     ) -> Self {
-        Self {
-            phase: ReleasePhase::Moving { pending, up },
-            landing,
-            epoch,
-            frame: frame.clone(),
-            deadline: now + Duration::from_secs(2),
-            following: VecDeque::new(),
-        }
+        Self::from_gesture(
+            crate::gesture::Release {
+                up,
+                landing,
+                pending,
+                epoch,
+                frame: frame.clone(),
+            },
+            now,
+        )
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.ticket.epoch
+    }
+
+    pub fn landing(&self) -> Option<PointerGestureSample> {
+        self.ticket.landing
+    }
+
+    pub fn attachment(&self) -> u64 {
+        self.ticket.frame.attachment
+    }
+
+    pub fn mapping_id(&self) -> u64 {
+        self.ticket.frame.mapping_id
     }
 
     pub fn ready_up(&self) -> Option<Pointer> {
@@ -205,14 +234,14 @@ impl ReleaseOrder {
         else {
             return true;
         };
-        if *attachment != self.frame.attachment {
+        if *attachment != self.ticket.frame.attachment {
             return true;
         }
         let accepted = matches!(outcome, anyremote_session::InputOutcome::Accepted)
             && cleanup.is_none()
             && state
                 .as_ref()
-                .is_some_and(|s| s.keyboard.synchronized && s.keyboard.epoch == self.epoch);
+                .is_some_and(|s| s.keyboard.synchronized && s.keyboard.epoch == self.ticket.epoch);
         let down = state
             .as_ref()
             .is_some_and(|s| s.buttons.contains(&anyremote_session::Button::Left));
@@ -237,14 +266,14 @@ impl ReleaseOrder {
     }
 
     pub fn same_point(&self, input: Input, current: &VideoHeader) -> bool {
-        let Some((root, old, _)) = self.frame.mapping.window() else {
+        let Some((root, old, _)) = self.ticket.frame.mapping.window() else {
             return false;
         };
         let Some((now_root, now, _)) = current.mapping.window() else {
             return false;
         };
-        if self.frame.attachment != current.attachment
-            || self.frame.size != current.size
+        if self.ticket.frame.attachment != current.attachment
+            || self.ticket.frame.size != current.size
             || root != now_root
             || old.layout_revision != now.layout_revision
         {
@@ -271,7 +300,7 @@ impl ReleaseOrder {
             });
             Some((s.window_id, s.enabled, g.layout_revision, local))
         };
-        at(&self.frame) == at(current)
+        at(&self.ticket.frame) == at(current)
     }
 
     pub fn push(&mut self, input: Input, current: &VideoHeader) -> bool {

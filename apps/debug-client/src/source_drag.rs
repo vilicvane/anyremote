@@ -1,10 +1,11 @@
 //! Follow only the source geometry published for the initiating client-area press.
 use super::*;
-use anyremote_session::{
-    Geometry, MappedPointerPoint, PointerGestureSample, RequestId, ServerEvent, media::ViewMapping,
-};
+use crate::gesture::{Gesture, Motion};
+#[cfg(test)]
+use anyremote_session::PointerGestureSample;
+use anyremote_session::{Geometry, MappedPointerPoint, RequestId, ServerEvent, media::ViewMapping};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::Gdi::{
@@ -55,16 +56,7 @@ fn edges(g: &Geometry) -> [i64; 4] {
 }
 
 pub(crate) struct SourceDrag {
-    hit: RequestId,
-    press: u64,
-    pub epoch: u64,
-    pub supports_ordered_release: bool,
-    /// Physical landings are bound to the actual DOWN, not the preceding hit.
-    landing_press: Option<RequestId>,
-    pub(crate) presented_landings: bool,
-    layout_members: Vec<u64>,
-    pub preserves_drag_modifiers: bool,
-    origin: crate::drag::PressOrigin,
+    gesture: Gesture,
     attachment: u64,
     window: u64,
     source: Geometry,
@@ -83,66 +75,8 @@ pub(crate) struct SourceDrag {
     // The input lease remains on the source until physical UP. Only the
     // local top-level window's position follows the native screen samples.
     local_caption: bool,
-    moved: bool,
+    follow: bool,
     release_deadline: Option<Instant>,
-    motion: Motion,
-}
-
-#[derive(Default)]
-struct Motion {
-    last_screen: Option<[i32; 2]>,
-    inflight: Vec<RequestId>,
-    pending: VecDeque<SourceMotion>,
-    last: Option<SourceMotion>,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SourceMotion {
-    pub point: [i32; 2],
-    pub landing: Option<PointerGestureSample>,
-    // The viewer can observe a surface crossing even with an older Host.
-    // It still sends only the destination information negotiated for this press.
-    surface: Option<(u64, u64)>,
-}
-impl Motion {
-    fn queue(&mut self, sample: SourceMotion) {
-        // Coalesce within the same destination. A leave and re-entry must
-        // survive network backpressure even when the cursor returns to its
-        // original pixel. The physical UP always carries its own landing.
-        let mut tail = self.pending.iter().rev().copied();
-        if let Some(middle) = tail.next()
-            && middle.surface == sample.surface
-            && (middle.point == sample.point
-                || tail.next().or(self.last).is_some_and(|start| {
-                    start.surface == middle.surface
-                        && crate::drag::redundant_move(start.point, middle.point, sample.point)
-                }))
-        {
-            *self.pending.back_mut().expect("matched a pending move") = sample;
-        } else {
-            // Bound motion, as the native message queue does. Never queue
-            // button transitions here or infer their location from this list.
-            if self.pending.len() == 32 {
-                self.pending.pop_front();
-            }
-            self.pending.push_back(sample);
-        }
-    }
-
-    fn next(&mut self, terminal: bool) -> Option<SourceMotion> {
-        if self.inflight.len() >= 4 && !terminal {
-            return None;
-        }
-        while let Some(sample) = self.pending.pop_front() {
-            let duplicate = self
-                .last
-                .is_some_and(|last| last.point == sample.point && last.landing == sample.landing);
-            self.last = Some(sample);
-            if !duplicate {
-                return Some(sample);
-            }
-        }
-        None
-    }
 }
 impl SourceDrag {
     pub fn awaits_foreground_frame(&mut self, header: &VideoHeader, foreground: bool) -> bool {
@@ -164,35 +98,129 @@ impl SourceDrag {
     pub fn reobserve(&self, viewer: &Viewer, request: u64, frame: &VideoHeader) -> Option<Self> {
         let next = viewer.observe_drag(
             RequestId::new(request)?,
-            self.press,
-            self.epoch,
-            self.origin,
+            self.gesture.contact(),
+            self.gesture.epoch(),
+            self.gesture.origin(),
             frame,
         )?;
         (self.monitor == next.monitor && self.dpi == next.dpi).then_some(next)
     }
 
     pub fn feedback_origin(&self) -> crate::drag::PressOrigin {
-        self.origin
+        self.gesture.origin()
     }
 
-    pub fn moved_to(&mut self, point: [i32; 2]) {
-        self.moved |= point != self.origin.image;
+    pub fn contact(&self) -> u64 {
+        self.gesture.contact()
     }
+
+    pub fn epoch(&self) -> u64 {
+        self.gesture.epoch()
+    }
+
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.gesture.set_epoch(epoch);
+    }
+
+    pub fn hit(&self) -> Option<RequestId> {
+        self.gesture.hit()
+    }
+
+    pub fn down(&self) -> Option<RequestId> {
+        self.gesture.down()
+    }
+
+    pub fn button(&self) -> anyremote_input::Button {
+        self.gesture.button()
+    }
+
+    pub fn source_point(&self) -> MappedPointerPoint {
+        self.gesture.source()
+    }
+
+    pub fn point_at(&self, screen: [i32; 2]) -> Option<[i32; 2]> {
+        self.gesture.origin().point(screen)
+    }
+
+    pub fn binding(&self) -> Option<crate::gesture::Binding> {
+        self.gesture.binding()
+    }
+
+    pub fn preserves_drag_modifiers(&self) -> bool {
+        self.gesture.preserves_drag_modifiers()
+    }
+
+    pub fn origin_released(&self) -> bool {
+        self.gesture.origin_released()
+    }
+
+    pub fn mark_origin_released(&mut self) {
+        self.gesture.mark_origin_released();
+    }
+
+    pub fn follows_source(&self) -> bool {
+        self.follow
+    }
+
+    pub fn stop_following(&mut self) {
+        self.follow = false;
+    }
+
+    pub fn mapped_motion(
+        &mut self,
+        contact: u64,
+        screen: [i32; 2],
+        over: Option<MappedPointerPoint>,
+    ) -> Option<Motion> {
+        self.gesture.mapped_motion(contact, screen, over)
+    }
+
+    pub fn mapped_release_displacement(
+        &self,
+        contact: u64,
+        screen: [i32; 2],
+        over: Option<MappedPointerPoint>,
+    ) -> Option<Motion> {
+        self.gesture
+            .mapped_release_displacement(contact, screen, over)
+    }
+
+    #[cfg(test)]
     pub fn bind_landing(&mut self, down: RequestId, members: Vec<u64>) {
-        self.landing_press = Some(down);
-        self.layout_members = members;
+        let gesture = &mut self.gesture;
+        assert!(gesture.promote(
+            down,
+            gesture.supports_ordered_release(),
+            gesture.presented_landings(),
+            members,
+            gesture.preserves_drag_modifiers(),
+        ));
     }
 
+    pub fn promote(
+        &mut self,
+        down: RequestId,
+        supports_ordered_release: bool,
+        presented_landings: bool,
+        members: Vec<u64>,
+        preserves_drag_modifiers: bool,
+    ) -> bool {
+        self.gesture.promote(
+            down,
+            supports_ordered_release,
+            presented_landings,
+            members,
+            preserves_drag_modifiers,
+        )
+    }
+
+    pub fn promote_mapped(&mut self, down: RequestId) -> bool {
+        self.gesture.promote_mapped(down)
+    }
+
+    #[cfg(test)]
     pub fn landing(&self, over: Option<MappedPointerPoint>) -> Option<PointerGestureSample> {
-        Some(PointerGestureSample {
-            press: self.landing_press?,
-            over: over.filter(|p| {
-                self.presented_landings
-                    || p.attachment == self.attachment
-                    || self.layout_members.contains(&p.attachment)
-            }),
-        })
+        self.gesture.landing(over)
     }
 
     pub fn move_at(
@@ -201,29 +229,14 @@ impl SourceDrag {
         screen: [i32; 2],
         over: Option<MappedPointerPoint>,
     ) -> bool {
-        let Some((_, point)) = self.original_point(press, Some(screen)) else {
-            return false;
-        };
-        self.motion.last_screen = Some(screen);
-        self.queue(point, over);
-        true
+        self.gesture
+            .root_motion(press, screen, over, self.release_deadline.is_none())
     }
-
-    fn queue(&mut self, point: [i32; 2], over: Option<MappedPointerPoint>) {
-        if self.release_deadline.is_none() {
-            self.moved_to(point);
-            self.motion.queue(SourceMotion {
-                point,
-                landing: self.landing(over),
-                surface: over.map(|p| (p.attachment, p.mapping_id)),
-            });
-        }
-    }
-    pub fn next(&mut self, terminal: bool) -> Option<(RequestId, SourceMotion)> {
+    pub fn next(&mut self, terminal: bool) -> Option<(RequestId, Motion)> {
         if self.release_deadline.is_some() {
             return None;
         }
-        Some((self.hit, self.motion.next(terminal)?))
+        self.gesture.next_root(terminal)
     }
 
     /// Submit the final position from the physical UP, including when Windows
@@ -236,85 +249,65 @@ impl SourceDrag {
         over: Option<MappedPointerPoint>,
         legacy_point: [i32; 2],
     ) -> Option<[i32; 2]> {
-        let (_, point) = self.original_point(press, Some(screen))?;
-        // A different window can appear under a stationary pointer. UP names
-        // what was visible then, but it must not invent a move to that window.
-        if screen != self.motion.last_screen.unwrap_or(self.origin.screen) {
-            self.queue(point, over);
-        }
-        let in_source = over.is_some_and(|p| p.attachment == self.attachment);
-        Some(
-            if (self.presented_landings || !self.layout_members.is_empty())
-                && !in_source
-                && !self.moving_window()
-                && !self.projects_caption()
-            {
-                point
-            } else {
-                legacy_point
-            },
+        self.gesture.finish_root(
+            press,
+            screen,
+            over,
+            legacy_point,
+            !self.moving_window() && !self.projects_caption(),
         )
     }
     pub fn sent(&mut self, id: RequestId) {
-        self.motion.inflight.push(id);
+        self.gesture.sent(id);
     }
+    #[cfg(test)]
     pub fn release_dependencies(&mut self) -> Vec<RequestId> {
-        let pending = std::mem::take(&mut self.motion.inflight);
-        if self.supports_ordered_release {
-            Vec::new()
-        } else {
-            pending
-        }
+        self.gesture.release_dependencies()
     }
     pub fn acknowledged(&mut self, event: &ServerEvent) -> Option<bool> {
-        let ServerEvent::InputResult {
-            attachment,
-            request_id,
-            outcome,
-            ..
-        } = event
-        else {
-            return None;
-        };
-        if *attachment != self.attachment {
-            return None;
-        }
-        let index = self
-            .motion
-            .inflight
-            .iter()
-            .position(|id| id == request_id)?;
-        self.motion.inflight.swap_remove(index);
-        Some(matches!(outcome, anyremote_session::InputOutcome::Accepted))
+        self.gesture.acknowledged(event)
     }
+    #[cfg(test)]
     pub fn original_point(
         &self,
         press: u64,
         screen: Option<[i32; 2]>,
     ) -> Option<(RequestId, [i32; 2])> {
-        if press != self.press || self.release_deadline.is_some() {
+        if press != self.gesture.contact()
+            || self.release_deadline.is_some()
+            || self.gesture.released()
+        {
             return None;
         }
-        Some((self.hit, self.origin.point(screen?)?))
+        Some((self.gesture.hit()?, self.gesture.origin().point(screen?)?))
     }
 
     /// A source move or resize measured while held can arrive after button-up.
     /// Keep matching control marks and presented frames without sending input.
     pub fn release(&mut self, press: u64, now: Instant) -> bool {
         if self.local_caption
-            || self.press != press
+            || self.gesture.contact() != press
             || self.release_deadline.is_some()
-            || (!self.moved && !self.system_move_size)
+            || (!self.gesture.moved() && !self.system_move_size)
+            || !self.gesture.release(press)
         {
             return false;
         }
-        self.motion.pending.clear();
         self.release_deadline = Some(now + Duration::from_secs(2));
         true
     }
 
     pub fn release_deadline(&self) -> Option<Instant> {
         self.release_deadline
+    }
+
+    pub fn release_order(
+        &mut self,
+        up: crate::input_state::Pointer,
+        over: Option<MappedPointerPoint>,
+        frame: &VideoHeader,
+    ) -> crate::gesture::Release {
+        self.gesture.release_order(up, over, frame)
     }
 
     /// Only a source-confirmed system move/size loop takes the press away from
@@ -335,7 +328,7 @@ impl SourceDrag {
         } = event
         {
             let g = &window.geometry;
-            if tag.press == self.hit
+            if Some(tag.press) == self.gesture.hit()
                 && tag.attachment == self.attachment
                 && window.window_id == self.window
                 && window.foreground
@@ -383,13 +376,13 @@ impl SourceDrag {
         }
         let change = match (root_drag, root_resize) {
             (Some(id), None)
-                if *id == self.hit
+                if Some(*id) == self.gesture.hit()
                     && geometry.layout_revision == self.source.layout_revision
                     && size(geometry.window) == size(self.source.window) =>
             {
                 Change::Move
             }
-            (None, Some(id)) if *id == self.hit => Change::Resize,
+            (None, Some(id)) if Some(*id) == self.gesture.hit() => Change::Resize,
             _ => return false,
         };
         self.system_move_size = true;
@@ -409,12 +402,13 @@ impl SourceDrag {
 
     fn destination(&self, new: [i32; 4]) -> Option<[i32; 4]> {
         size(new)?;
+        let origin = self.gesture.origin();
         let edge = |i: usize| {
             let axis = i % 2;
             let delta = i64::from(new[i]) - i64::from(self.source.window[i]);
             let scaled = delta
-                .checked_mul(i64::from(self.origin.extent[axis]))?
-                .checked_div(i64::from(self.origin.pixels[axis]))?;
+                .checked_mul(i64::from(origin.extent[axis]))?
+                .checked_div(i64::from(origin.pixels[axis]))?;
             i32::try_from(i64::from(self.local[i]).checked_add(scaled)?).ok()
         };
         let bounds = [edge(0)?, edge(1)?, edge(2)?, edge(3)?];
@@ -441,7 +435,7 @@ impl SourceDrag {
             && g.position_revision > self.position_revision
             && g.position_revision >= geometry.position_revision
             && g.layout_revision == geometry.layout_revision
-            && Crop::for_frame(header, true).size == self.origin.pixels
+            && Crop::for_frame(header, true).size == self.gesture.origin().pixels
         {
             self.position_revision = g.position_revision;
             return self
@@ -458,7 +452,7 @@ impl SourceDrag {
             && mark.size == header.size
             && geometry.layout_revision == self.source.layout_revision
             && size(geometry.window) == size(self.source.window)
-            && Crop::for_frame(header, true).size == self.origin.pixels
+            && Crop::for_frame(header, true).size == self.gesture.origin().pixels
         {
             let to = mark.geometry.window;
             self.position_revision = mark.geometry.position_revision;
@@ -478,7 +472,7 @@ impl SourceDrag {
         if mark.geometry != *geometry
             || mark.size != header.size
             || (mark.change == Change::Move
-                && Crop::for_frame(header, true).size != self.origin.pixels)
+                && Crop::for_frame(header, true).size != self.gesture.origin().pixels)
         {
             return Follow::End;
         }
@@ -639,7 +633,7 @@ impl Viewer {
     }
 
     pub fn begin_caption_projection(&self, drag: &mut SourceDrag, header: &VideoHeader) {
-        if self.native_press(drag.press) != NativePress::Held
+        if self.native_press(drag.contact()) != NativePress::Held
             || header.attachment != drag.attachment
             || !root(&header.mapping, drag.window)
                 .is_some_and(|g| g.layout_revision == drag.source.layout_revision)
@@ -670,10 +664,10 @@ impl Viewer {
         if !drag.local_caption {
             return true;
         }
-        if sample.press != drag.press || self.newer_surface_press(drag.press) {
+        if sample.press != drag.contact() || self.newer_surface_press(drag.contact()) {
             return false;
         }
-        match self.native_press(drag.press) {
+        match self.native_press(drag.contact()) {
             NativePress::Held if !up => (),
             NativePress::Released if up => (),
             // User32 can drain physical UP before the actor reads the preceding MOVE.
@@ -689,8 +683,13 @@ impl Viewer {
         }
         // SAFETY: only the viewer's own PMv2 window is measured and moved.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        let Some([x, y]) = caption_position(drag.local, drag.origin.screen, drag.dpi, screen, dpi)
-        else {
+        let Some([x, y]) = caption_position(
+            drag.local,
+            drag.gesture.origin().screen,
+            drag.dpi,
+            screen,
+            dpi,
+        ) else {
             return false;
         };
         if drag.last_local[..2] == [x, y] {
@@ -773,12 +772,37 @@ impl Viewer {
         origin: crate::drag::PressOrigin,
         header: &VideoHeader,
     ) -> Option<SourceDrag> {
+        let source = MappedPointerPoint {
+            attachment: header.attachment,
+            mapping_id: header.mapping_id,
+            point: origin.image,
+        };
+        self.observe_source(Gesture::root(hit, press, epoch, origin, source), header)
+    }
+
+    pub fn observe_mapped_drag(
+        &self,
+        contact: u64,
+        epoch: u64,
+        button: anyremote_input::Button,
+        origin: crate::drag::PressOrigin,
+        over: MappedPointerPoint,
+        header: &VideoHeader,
+    ) -> Option<SourceDrag> {
+        self.observe_source(
+            Gesture::mapped_pending(contact, epoch, button, origin, over),
+            header,
+        )
+    }
+
+    fn observe_source(&self, gesture: Gesture, header: &VideoHeader) -> Option<SourceDrag> {
         let (window, _, _) = header.mapping.window()?;
         // A background frame can identify the pressed pixel before BeginClick
         // activates the remote root. Geometry feedback still requires root().
         let geometry = presented_root(&header.mapping, window)?;
         let local = outer(self.hwnd)?;
         let (monitor, dpi) = display(self.hwnd);
+        let origin = gesture.origin();
         if monitor.0.is_null()
             || dpi == 0
             || self.source_crop(header).size != origin.pixels
@@ -787,15 +811,7 @@ impl Viewer {
             return None;
         }
         Some(SourceDrag {
-            hit,
-            press,
-            epoch,
-            supports_ordered_release: false,
-            landing_press: None,
-            presented_landings: false,
-            layout_members: Vec::new(),
-            preserves_drag_modifiers: false,
-            origin,
+            gesture,
             attachment: header.attachment,
             window,
             source: geometry.clone(),
@@ -811,9 +827,8 @@ impl Viewer {
             awaiting_foreground: true,
             caption_offered: false,
             local_caption: false,
-            moved: false,
+            follow: true,
             release_deadline: None,
-            motion: Motion::default(),
         })
     }
 
@@ -841,10 +856,10 @@ impl Viewer {
         {
             return false;
         }
-        let newer = self.newer_surface_press(drag.press);
+        let newer = self.newer_surface_press(drag.contact());
         match (
             drag.release_deadline.is_some(),
-            self.native_press(drag.press),
+            self.native_press(drag.contact()),
         ) {
             (false, NativePress::Held) | (true, NativePress::Released) => (),
             // The physical button may already be up before WM_LBUTTONUP is dispatched,
@@ -945,22 +960,25 @@ impl SourceDrag {
     pub(crate) fn test_press() -> Self {
         let sample = crate::test_support::header(1, 1);
         let source = sample.mapping.window().unwrap().1.clone();
+        let origin = crate::drag::PressOrigin {
+            screen: [-550, 72],
+            local: [27, 36],
+            image: [18, 24],
+            pixels: [100, 100],
+            extent: [150, 150],
+        };
         SourceDrag {
-            hit: RequestId::new(2).unwrap(),
-            supports_ordered_release: false,
-            landing_press: None,
-            presented_landings: false,
-            layout_members: Vec::new(),
-            preserves_drag_modifiers: false,
-            press: 10,
-            epoch: 4,
-            origin: crate::drag::PressOrigin {
-                screen: [-550, 72],
-                local: [27, 36],
-                image: [18, 24],
-                pixels: [100, 100],
-                extent: [150, 150],
-            },
+            gesture: Gesture::root(
+                RequestId::new(2).unwrap(),
+                10,
+                4,
+                origin,
+                MappedPointerPoint {
+                    attachment: 10,
+                    mapping_id: sample.mapping_id,
+                    point: origin.image,
+                },
+            ),
             attachment: 10,
             window: 20,
             source,
@@ -976,10 +994,33 @@ impl SourceDrag {
             awaiting_foreground: false,
             caption_offered: false,
             local_caption: false,
-            moved: false,
+            follow: true,
             release_deadline: None,
-            motion: Motion::default(),
         }
+    }
+
+    fn queue(&mut self, point: [i32; 2], over: Option<MappedPointerPoint>) {
+        self.gesture.queue_point(point, over);
+    }
+
+    pub(crate) fn test_mapped(
+        down: RequestId,
+        contact: u64,
+        epoch: u64,
+        origin: crate::drag::PressOrigin,
+        source: MappedPointerPoint,
+    ) -> Self {
+        let mut press = Self::test_press();
+        press.gesture = Gesture::mapped(
+            down,
+            contact,
+            epoch,
+            anyremote_input::Button::Left,
+            origin,
+            source,
+        );
+        press.attachment = source.attachment;
+        press
     }
 }
 
@@ -991,7 +1032,7 @@ mod tests {
     fn only_a_host_ordering_this_press_can_receive_up_before_the_final_move_reply() {
         for ordered in [false, true] {
             let mut drag = SourceDrag::test_press();
-            drag.supports_ordered_release = ordered;
+            assert!(drag.promote(RequestId::new(5).unwrap(), ordered, true, vec![], false));
             let ids: Vec<_> = (10..15).map(|n| RequestId::new(n).unwrap()).collect();
             for id in &ids[..4] {
                 drag.sent(*id);
@@ -1022,7 +1063,7 @@ mod tests {
             ..source
         };
         assert!(d.landing(Some(source)).is_none());
-        d.landing_press = Some(down);
+        assert!(d.promote(down, true, false, vec![], false));
         for i in 7..11 {
             d.sent(RequestId::new(i).unwrap());
         }
@@ -1095,14 +1136,17 @@ mod tests {
         let mut drag = SourceDrag::test_press();
         let edge = [0, 0];
         let screen = [-610, 12];
-        let physical = drag.origin.point(screen).unwrap();
+        let physical = drag.gesture.origin().point(screen).unwrap();
         assert!(physical.into_iter().all(|axis| axis < 0));
-        assert_eq!(drag.finish_motion(drag.press + 1, screen, None, edge), None);
+        assert_eq!(
+            drag.finish_motion(drag.contact() + 1, screen, None, edge),
+            None
+        );
         assert!(drag.next(true).is_none());
         let down = RequestId::new(8).unwrap();
         drag.bind_landing(down, vec![drag.attachment]);
         assert_eq!(
-            drag.finish_motion(drag.press, screen, None, edge),
+            drag.finish_motion(drag.contact(), screen, None, edge),
             Some(physical)
         );
         let (_, last) = drag.next(true).unwrap();
@@ -1117,7 +1161,7 @@ mod tests {
         assert!(drag.next(true).is_none());
         let mut legacy = SourceDrag::test_press();
         assert_eq!(
-            legacy.finish_motion(legacy.press, screen, None, edge),
+            legacy.finish_motion(legacy.contact(), screen, None, edge),
             Some(edge)
         );
         assert_eq!(legacy.next(true).unwrap().1.point, physical);
@@ -1136,41 +1180,16 @@ mod tests {
             vec![drag.attachment, other.attachment],
         );
         let screen = [-490, 132];
-        assert!(drag.move_at(drag.press, screen, None));
+        assert!(drag.move_at(drag.contact(), screen, None));
         let (_, sample) = drag.next(true).unwrap();
         assert_eq!(
-            drag.finish_motion(drag.press, screen, Some(other), [99, 25]),
+            drag.finish_motion(drag.contact(), screen, Some(other), [99, 25]),
             Some(sample.point)
         );
         assert!(drag.next(true).is_none());
         assert_eq!(drag.landing(Some(other)).unwrap().over, Some(other));
     }
 
-    #[test]
-    fn high_rate_motion_has_four_credits_and_one_immediate_final_position() {
-        let mut state = Motion::default();
-        let motion = |x| SourceMotion {
-            point: [x, 0],
-            landing: None,
-            surface: None,
-        };
-        for i in 1..=4 {
-            state.queue(motion(i));
-            assert_eq!(state.next(false), Some(motion(i)));
-            state.inflight.push(RequestId::new(i as u64).unwrap());
-        }
-        for i in 5..4096 {
-            state.queue(motion(i));
-            assert!(state.next(false).is_none());
-        }
-        state.inflight.swap_remove(2);
-        assert_eq!(state.next(false), Some(motion(4095)));
-        state.inflight.push(RequestId::new(5).unwrap());
-        state.queue(motion(4096));
-        assert_eq!(state.next(true), Some(motion(4096)));
-        state.queue(motion(4096));
-        assert_eq!(state.next(true), None);
-    }
     #[test]
     fn a_drag_returning_to_its_first_pixel_replays_the_turn_before_up() {
         let mut drag = SourceDrag::test_press();
@@ -1202,7 +1221,7 @@ mod tests {
         assert_eq!(drag.destination([0, 0, 100, 100]), Some(drag.local));
         assert_eq!(
             drag.original_point(10, Some([-490, 132])),
-            Some((drag.hit, [58, 64]))
+            Some((drag.hit().unwrap(), [58, 64]))
         );
         assert!(drag.original_point(11, Some([-490, 132])).is_none());
     }
@@ -1272,7 +1291,7 @@ mod tests {
         let mut event = ServerEvent::WindowChanged {
             window,
             root_translation: Some(anyremote_session::RootTranslation {
-                press: d.hit,
+                press: d.hit().unwrap(),
                 attachment: d.attachment,
                 caption_drag: true,
             }),
@@ -1292,11 +1311,11 @@ mod tests {
         assert!(!d.observe(&event));
         d.local_caption = true;
         assert!(
-            !d.release(d.press, Instant::now()),
+            !d.release(d.contact(), Instant::now()),
             "a late source frame must not pull the local window back"
         );
         d.local_caption = false;
-        assert!(d.release(d.press, Instant::now()));
+        assert!(d.release(d.contact(), Instant::now()));
         let ServerEvent::WindowChanged {
             root_translation: Some(tag),
             ..
@@ -1322,11 +1341,11 @@ mod tests {
             mapping: mapped.mapping.clone(),
             size: mapped.size,
         };
-        drag.observe(&event(1, 99, Some(drag.hit)));
+        drag.observe(&event(1, 99, Some(drag.hit().unwrap())));
         drag.observe(&event(1, 10, RequestId::new(7)));
         assert!(drag.confirmed.is_empty());
         for i in 1..=65 {
-            drag.observe(&event(i, 10, Some(drag.hit)));
+            drag.observe(&event(i, 10, Some(drag.hit().unwrap())));
         }
         assert_eq!(drag.confirmed.len(), 32);
         assert!(!drag.confirmed.contains_key(&33));
@@ -1355,7 +1374,7 @@ mod tests {
             attachment: h.attachment,
             mapping_id: h.mapping_id,
             root_drag: None,
-            root_resize: Some(drag.hit),
+            root_resize: Some(drag.hit().unwrap()),
             mapping: h.mapping.clone(),
             size: h.size,
         }
@@ -1397,14 +1416,14 @@ mod tests {
             }),
         };
         let unrelated = event(RequestId::new(99).unwrap());
-        let actual = event(d.hit);
+        let actual = event(d.hit().unwrap());
         d.observe(&unrelated);
         assert!(!d.moving_window());
         assert!(matches!(d.frame(&old), Follow::Wait));
         d.observe(&actual);
         assert!(matches!(d.frame(&old), Follow::Apply([96, 43, 260, 225])));
         let stale = ServerEvent::Mapping {
-            root_drag: Some(d.hit),
+            root_drag: Some(d.hit().unwrap()),
             root_resize: None,
             attachment: d.attachment,
             mapping_id: old.mapping_id,
@@ -1416,7 +1435,7 @@ mod tests {
         d.observe(&actual);
         assert!(matches!(d.frame(&old), Follow::Wait));
         assert!(d.moving_window());
-        assert!(d.release(d.press, Instant::now()));
+        assert!(d.release(d.contact(), Instant::now()));
         assert!(!d.moving_window());
     }
 
@@ -1431,7 +1450,7 @@ mod tests {
         d.observe(&unrelated);
         let mut ambiguous = marked(&h, &d);
         if let ServerEvent::Mapping { root_drag, .. } = &mut ambiguous {
-            *root_drag = Some(d.hit);
+            *root_drag = Some(d.hit().unwrap());
         }
         d.observe(&ambiguous);
         assert!(!d.moving_window());
@@ -1526,31 +1545,32 @@ mod tests {
     #[test]
     fn a_newly_presented_destination_keeps_its_own_frame_without_a_layout_receipt() {
         let mut drag = SourceDrag::test_press();
-        drag.bind_landing(RequestId::new(11).unwrap(), vec![]);
         let b = MappedPointerPoint {
             attachment: drag.attachment + 1,
             mapping_id: 29,
             point: [36, 21],
         };
+        drag.bind_landing(RequestId::new(11).unwrap(), vec![]);
         assert_eq!(drag.landing(Some(b)).unwrap().over, None);
-        drag.presented_landings = true;
-        assert_eq!(drag.landing(Some(b)).unwrap().over, Some(b));
-        assert_eq!(drag.landing(None).unwrap().over, None);
+        let mut presented = SourceDrag::test_press();
+        assert!(presented.promote(RequestId::new(11).unwrap(), true, true, vec![], false));
+        assert_eq!(presented.landing(Some(b)).unwrap().over, Some(b));
+        assert_eq!(presented.landing(None).unwrap().over, None);
     }
 
     #[test]
     fn short_resize_only_accepts_the_bound_final_geometry_after_up_without_sending_input() {
         let mut d = SourceDrag::test_press();
         let now = Instant::now();
-        assert!(!d.release(d.press, now));
+        assert!(!d.release(d.contact(), now));
         d.queue([320, 24], None);
-        assert!(!d.release(d.press + 1, now));
-        assert!(d.release(d.press, now));
+        assert!(!d.release(d.contact() + 1, now));
+        assert!(d.release(d.contact(), now));
         let deadline = d.release_deadline().unwrap();
         assert!(deadline > now && deadline <= now + Duration::from_secs(2));
         d.queue([400, 22], None);
         assert!(d.next(true).is_none());
-        assert!(d.original_point(d.press, Some([300, 20])).is_none());
+        assert!(d.original_point(d.contact(), Some([300, 20])).is_none());
         let last = frame(9, [0, 0, 100, 100]); // returned to the DOWN dimensions
         assert!(matches!(d.frame(&last), Follow::Wait));
         let mut movement = marked(&last, &d);
@@ -1625,17 +1645,17 @@ mod tests {
             };
             d.queue([62, 46], None);
             if mark_before_up {
-                d.observe(&mark(Some(d.hit)));
+                d.observe(&mark(Some(d.hit().unwrap())));
             }
-            assert!(d.release(d.press, Instant::now()));
+            assert!(d.release(d.contact(), Instant::now()));
             if !mark_before_up {
                 d.observe(&mark(None));
                 d.observe(&mark(RequestId::new(99)));
                 assert!(matches!(d.frame(&last), Follow::Wait));
-                d.observe(&mark(Some(d.hit)));
+                d.observe(&mark(Some(d.hit().unwrap())));
             }
             assert!(matches!(d.frame(&last), Follow::Apply([96, 43, 260, 225])));
-            d.observe(&mark(Some(d.hit)));
+            d.observe(&mark(Some(d.hit().unwrap())));
             assert!(matches!(d.frame(&last), Follow::Wait));
             d.queue([63, 47], None);
             assert!(d.next(true).is_none());

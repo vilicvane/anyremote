@@ -12,11 +12,14 @@ mod deferred;
 pub(in crate::runtime) use deferred::awaiting_drop_target;
 #[path = "source_drag/delivery.rs"]
 mod delivery;
+#[path = "source_drag/identity.rs"]
+mod identity;
 #[path = "source_drag/layout_capture.rs"]
 mod layout_capture;
 #[path = "source_drag/terminal_translation.rs"]
 mod terminal_translation;
 use delivery::{DeliveryLedger, MappedLanding, WorkspaceMotion};
+use identity::{DeliveredPress, GestureIdentity};
 use terminal_translation::{Progress, Submitted, TerminalTranslation};
 #[cfg(test)]
 #[path = "source_drag/point_tests.rs"]
@@ -136,16 +139,23 @@ fn check_point_on_root(
 }
 
 struct Press {
-    layout: Option<layout_capture::Gesture>,
-    query: Query,
+    identity: GestureIdentity,
+    layout: Option<layout_capture::LandingGrant>,
     original: WindowSnapshot,
     anchor: [i32; 2],
-    epoch: u64,
     follow_root: bool,
     observe_resize: bool,
     caption_origin: bool,
     motion: Motion,
     delivery: DeliveryLedger,
+}
+
+/// A native DOWN exists, but its gesture owner could not be installed. The
+/// caller must reject the request and report the actual cleanup result.
+#[derive(Debug)]
+pub(in crate::runtime) struct PromotionFailure {
+    pub(in crate::runtime) error: anyhow::Error,
+    pub(in crate::runtime) cleanup: CleanupResult,
 }
 
 impl Press {
@@ -193,9 +203,8 @@ impl Press {
             return None;
         }
         Some(Released {
-            query: self.query,
+            identity: self.identity,
             up,
-            epoch: self.epoch,
             motion,
             measured: current,
             terminal,
@@ -217,7 +226,7 @@ impl Press {
         let keys = view.input.keyboard_state();
         if !self.follow_root
             || !keys.synchronized
-            || keys.epoch != self.epoch
+            || keys.epoch != self.identity.epoch()
             || !view.input.owns_button(anyremote_input::Button::Left)
         {
             return None;
@@ -230,9 +239,8 @@ impl Press {
 }
 
 struct Released {
-    query: Query,
+    identity: GestureIdentity,
     up: RequestId,
-    epoch: u64,
     motion: Motion,
     measured: WindowSnapshot,
     terminal: Option<TerminalTranslation>,
@@ -276,15 +284,15 @@ impl Released {
         owns_left: bool,
     ) -> Option<(Option<RequestId>, Option<RequestId>)> {
         if !keys.synchronized
-            || keys.epoch != self.epoch
+            || keys.epoch != self.identity.epoch()
             || owns_left
             || !self.matches(current, now)
         {
             return None;
         }
         match self.motion {
-            Motion::Translating => Some((Some(self.query.request), None)),
-            Motion::Resizing(_) => Some((None, Some(self.query.request))),
+            Motion::Translating => Some((Some(self.identity.hit()), None)),
+            Motion::Resizing(_) => Some((None, Some(self.identity.hit()))),
             Motion::Undecided => None,
         }
     }
@@ -299,16 +307,25 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn invalidate(&mut self) {
+        self.offered = None;
+        self.active = None;
+        self.released = None;
+        self.pending = None;
+    }
+
     /// A hover or an outstanding hit query has no bound gesture to preserve.
-    fn observation_binding(&self, now: Instant) -> Option<(Query, &WindowSnapshot, u64, bool)> {
+    fn observation_binding(
+        &self,
+        now: Instant,
+    ) -> Option<(GestureIdentity, &WindowSnapshot, bool)> {
         if let Some(press) = &self.active {
-            return Some((press.query, &press.original, press.epoch, true));
+            return Some((press.identity, &press.original, true));
         }
         let last = self.released.as_ref()?;
         (now.saturating_duration_since(last.at) <= Released::LIFETIME).then_some((
-            last.query,
+            last.identity,
             &last.measured,
-            last.epoch,
             false,
         ))
     }
@@ -329,12 +346,12 @@ impl State {
         };
         let press = self.active.as_ref()?;
         if req.validate().is_err()
-            || press.epoch != epoch
-            || press.query.connection != connection
-            || press.query.attachment != req.attachment
+            || press.identity.epoch() != epoch
+            || press.identity.connection() != connection
+            || press.identity.attachment() != req.attachment
             || req
                 .observe_root_drag
-                .is_some_and(|hit| hit != press.query.request)
+                .is_some_and(|hit| hit != press.identity.hit())
         {
             return None;
         }
@@ -352,18 +369,19 @@ impl State {
         let Some(last) = &self.released else {
             return;
         };
-        if connection != last.query.connection || req.attachment != last.query.attachment {
+        if connection != last.identity.connection() || req.attachment != last.identity.attachment()
+        {
             return;
         }
         let still_released = input.is_some_and(|(keys, owns_left)| {
-            keys.synchronized && keys.epoch == last.epoch && !owns_left
+            keys.synchronized && keys.epoch == last.identity.epoch() && !owns_left
         });
         let measured_up = req.id == last.up
             && matches!(req.command, InputCommand::Button {
                 epoch, button: anyremote_session::Button::Left, down: false, ..
-            } if epoch == last.epoch);
+            } if epoch == last.identity.epoch());
         let hover = req.observe_root_drag.is_none()
-            && matches!(req.command, InputCommand::PointerMove { epoch, .. } if epoch == last.epoch);
+            && matches!(req.command, InputCommand::PointerMove { epoch, .. } if epoch == last.identity.epoch());
         if !still_released || measured_up && !applied || applied && !measured_up && !hover {
             // Actual cleanup/epoch changes always end the proof. A failed
             // unrelated request cannot do so merely by reaching this callback;
@@ -402,7 +420,7 @@ impl State {
         let released = self.released.as_mut()?;
         if let Some(terminal) = &mut released.terminal {
             if !keys.synchronized
-                || keys.epoch != released.epoch
+                || keys.epoch != released.identity.epoch()
                 || owns_left
                 || now.saturating_duration_since(released.at) > Released::LIFETIME
             {
@@ -466,19 +484,19 @@ impl Runtime {
         window: &anyremote_session::WindowInfo,
     ) -> Option<anyremote_session::RootTranslation> {
         let drag = &self.hit_tests.drag;
-        let query = drag
+        let identity = drag
             .active
             .as_ref()
-            .map(|p| p.query)
-            .or_else(|| drag.released.as_ref().map(|p| p.query))?;
+            .map(|p| p.identity)
+            .or_else(|| drag.released.as_ref().map(|p| p.identity))?;
         let active = self.active.as_ref()?;
-        if connection != query.connection
-            || query.attachment != active.identity.id
+        if connection != identity.connection()
+            || identity.attachment() != active.identity.id
             || self
                 .state
-                .require_control(connection, query.attachment)
+                .require_control(connection, identity.attachment())
                 .is_err()
-            || query.window != window.window_id
+            || identity.root().value() != window.window_id
             || !self.authority.allowed()
             || !self.ordinary_desktop_ready()
             || self.viewport.busy()
@@ -525,8 +543,8 @@ impl Runtime {
             false
         };
         Some(anyremote_session::RootTranslation {
-            attachment: query.attachment,
-            press: query.request,
+            attachment: identity.attachment(),
+            press: identity.hit(),
             caption_drag,
         })
     }
@@ -537,7 +555,7 @@ impl Runtime {
         let Some(last) = self.hit_tests.drag.released.as_ref() else {
             return;
         };
-        if last.query.connection != connection
+        if last.identity.connection() != connection
             || Instant::now().saturating_duration_since(last.at) > Released::LIFETIME
         {
             return;
@@ -545,7 +563,7 @@ impl Runtime {
         let Some(view) = self
             .active
             .as_ref()
-            .filter(|a| a.identity.id == last.query.attachment)
+            .filter(|a| a.identity.id == last.identity.attachment())
             .and_then(|a| a.view.window().ok())
         else {
             return;
@@ -579,10 +597,10 @@ impl Runtime {
             return;
         };
         if let Some(press) = &self.hit_tests.drag.active
-            && press.query.connection == connection
-            && press.query.attachment == request.attachment
-            && request.observe_root_drag == Some(press.query.request)
-            && epoch == press.epoch
+            && press.identity.connection() == connection
+            && press.identity.attachment() == request.attachment
+            && request.observe_root_drag == Some(press.identity.hit())
+            && epoch == press.identity.epoch()
         {
             // record_drag_input clears this press after the failure. Log the
             // first cause without reading another HWND or recording the point.
@@ -591,7 +609,8 @@ impl Runtime {
                 serde_json::json!({
                     "event": "held_motion_rejected", "connection_id": connection,
                     "attachment": request.attachment, "request_id": request.id,
-                    "hit_request_id": press.query.request, "mapping_id": mapping_id,
+                    "hit_request_id": press.identity.hit(), "down_request_id": press.identity.down(),
+                    "mapping_id": mapping_id,
                     "error": error.to_string(),
                 })
             );
@@ -636,9 +655,10 @@ impl Runtime {
         connection: u64,
         req: &InputRequest,
         applied: bool,
-    ) {
+        delivered: Option<DeliveredPress>,
+    ) -> std::result::Result<(), PromotionFailure> {
         if self.hit_tests.drag.released.as_ref().is_some_and(|last| {
-            last.query.connection == connection && last.query.attachment == req.attachment
+            last.identity.connection() == connection && last.identity.attachment() == req.attachment
         }) {
             let input = self
                 .active
@@ -660,110 +680,111 @@ impl Runtime {
                 input.as_ref().map(|(keys, left)| (keys, *left)),
             );
         }
-        let state = &mut self.hit_tests.drag;
-        if let Some(press) = &state.active
-            && press.query.connection == connection
-            && press.query.attachment == req.attachment
         {
-            let continues = matches!(req.command, InputCommand::PointerMove { .. })
-                || drag_modifiers(&req.command, press.epoch).is_some();
-            if !applied || !continues {
-                state.active = None;
+            let state = &mut self.hit_tests.drag;
+            if let Some(press) = &state.active
+                && press.identity.connection() == connection
+                && press.identity.attachment() == req.attachment
+            {
+                let continues = matches!(req.command, InputCommand::PointerMove { .. })
+                    || drag_modifiers(&req.command, press.identity.epoch()).is_some();
+                if !applied || !continues {
+                    state.active = None;
+                }
             }
         }
-        if matches!(req.command, InputCommand::PointerMove { .. }) {
-            return;
-        }
-        let Some(hit) = req.observe_root_drag.filter(|_| applied) else {
-            return;
+        let Some(delivered) = delivered else {
+            return Ok(());
         };
-        if !state.offered.as_ref().is_some_and(|offer| {
-            let q = offer.query;
-            q.connection == connection && q.attachment == req.attachment && q.request == hit
-        }) {
-            return;
+        let identity = delivered.identity();
+        if !applied
+            || identity.down() != req.id
+            || identity.connection() != connection
+            || identity.attachment() != req.attachment
+            || req.observe_root_drag != Some(identity.hit())
+        {
+            return Err(self
+                .fail_delivered_promotion("delivered press does not match the accepted request"));
         }
+        let offered = self.hit_tests.drag.offered.take();
         let Some(Offer {
             workspace,
-            layout_generation,
-            query: q,
+            layout_generation: _,
+            query,
             original,
             anchor,
             caption_child,
-        }) = state.offered.take()
+        }) = offered
         else {
-            return;
+            return Err(self.fail_delivered_promotion("delivered press lost its root drag offer"));
         };
-        let (point, epoch, mapping) = match &req.command {
-            InputCommand::BeginClick {
-                point,
-                epoch,
-                mapping_id,
-                button: anyremote_session::Button::Left,
-                ..
-            }
-            | InputCommand::Button {
-                point,
-                epoch,
-                mapping_id,
-                button: anyremote_session::Button::Left,
-                down: true,
-            } => (*point, *epoch, *mapping_id),
-            _ => return,
-        };
-        if q.mapping == mapping && q.point == point {
-            let was_front = original.foreground;
-            let original = if was_front {
-                original
-            } else {
-                let Some(now) = self
-                    .active
-                    .as_ref()
-                    .and_then(|a| a.view.window().ok())
-                    .and_then(|v| v.target.snapshot().ok())
-                    .filter(|s| {
-                        workspace.is_some()
-                            && matches!(req.command, InputCommand::BeginClick { .. })
-                            && s.foreground
-                            && crate::window_stream::same_landing(&original, s)
-                    })
-                else {
-                    return;
-                };
-                now
+        if query != identity.query() {
+            return Err(self.fail_delivered_promotion(
+                "delivered press no longer matches its root drag offer",
+            ));
+        }
+        let was_front = original.foreground;
+        let original = if was_front {
+            original
+        } else {
+            let Some(now) = self
+                .active
+                .as_ref()
+                .and_then(|a| a.view.window().ok())
+                .and_then(|v| v.target.snapshot().ok())
+                .filter(|s| {
+                    workspace.is_some()
+                        && matches!(req.command, InputCommand::BeginClick { .. })
+                        && s.foreground
+                        && crate::window_stream::same_landing(&original, s)
+                })
+            else {
+                return Err(self.fail_delivered_promotion(
+                    "delivered press did not establish the offered source root",
+                ));
             };
-            // A successful BeginClick can establish the same foreground root
-            // as a warm DOWN. Native move/size and capture are still checked
-            // on each MOVE before following its window.
-            let follow_root = !original.maximized
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
-            if let Some(workspace) = &workspace
-                && let Some(view) = self.active.as_mut().and_then(|a| a.view.window_mut().ok())
-            {
-                workspace.bind_interruption(&mut view.input, epoch, &original);
-            }
-            state.active = Some(Press {
-                layout: (layout_generation.is_some() || workspace.is_some()).then(|| {
-                    let generation = if q.presented_landings && workspace.is_some() {
-                        None
-                    } else {
-                        layout_generation
-                    };
-                    layout_capture::Gesture::new(req.id, generation, workspace)
-                }),
-                query: q,
-                original,
-                anchor,
-                epoch,
-                follow_root,
-                observe_resize: req.observe_root_resize,
-                caption_origin: caption_child.is_some(),
-                motion: Motion::Undecided,
-                delivery: DeliveryLedger::default(),
-            });
+            now
+        };
+        // A successful BeginClick can establish the same foreground root as a
+        // warm DOWN. Native move/size and capture are still checked on each
+        // MOVE before following its window.
+        let follow_root = !original.maximized
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
+        if let Some(workspace) = &workspace
+            && let Some(view) = self.active.as_mut().and_then(|a| a.view.window_mut().ok())
+        {
+            workspace.bind_interruption(&mut view.input, identity.epoch(), &original);
+        }
+        self.hit_tests.drag.active = Some(Press {
+            identity,
+            layout: (identity.layout_generation().is_some() || workspace.is_some()).then(|| {
+                let generation = if identity.presented_landings() && workspace.is_some() {
+                    None
+                } else {
+                    identity.layout_generation()
+                };
+                layout_capture::LandingGrant::new(generation, workspace)
+            }),
+            original,
+            anchor,
+            follow_root,
+            observe_resize: req.observe_root_resize,
+            caption_origin: caption_child.is_some(),
+            motion: Motion::Undecided,
+            delivery: DeliveryLedger::default(),
+        });
+        Ok(())
+    }
+
+    fn fail_delivered_promotion(&mut self, message: &'static str) -> PromotionFailure {
+        self.hit_tests.invalidate_drag();
+        let cleanup = self.release_view();
+        PromotionFailure {
+            error: anyhow::anyhow!(message),
+            cleanup,
         }
     }
 
@@ -784,25 +805,25 @@ impl Runtime {
             return;
         };
         let state = &mut self.hit_tests.drag;
-        let q = if let Some(press) = &state.active {
-            press.query
+        let identity = if let Some(press) = &state.active {
+            press.identity
         } else if let Some(last) = &state.released {
-            last.query
+            last.identity
         } else {
             return;
         };
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        if connection != q.connection
-            || *attachment != q.attachment
-            || q.attachment != active.identity.id
-            || *window_id != q.window
+        if connection != identity.connection()
+            || *attachment != identity.attachment()
+            || identity.attachment() != active.identity.id
+            || *window_id != identity.root().value()
             || !self.authority.allowed()
             || self.viewport.busy()
             || !surfaces
                 .iter()
-                .any(|s| s.window_id == q.window && s.foreground && s.enabled)
+                .any(|s| s.window_id == identity.root().value() && s.foreground && s.enabled)
         {
             return;
         }
@@ -825,9 +846,9 @@ impl Runtime {
             if let Some(motion) = press.observed(view, &current) {
                 press.motion = motion;
                 if matches!(motion, Motion::Resizing(_)) {
-                    *root_resize = Some(q.request);
+                    *root_resize = Some(identity.hit());
                 } else {
-                    *root_drag = Some(q.request);
+                    *root_drag = Some(identity.hit());
                 }
             }
         } else {
@@ -864,13 +885,13 @@ impl Runtime {
             .active
             .as_mut()
             .context("root drag has expired")?;
-        let q = press.query;
+        let q = press.identity.query();
         let original = &press.original;
         ensure!(
             q.connection == connection
                 && q.attachment == req.attachment
                 && Some(q.request) == req.observe_root_drag
-                && press.epoch == *epoch
+                && press.identity.epoch() == *epoch
                 && *mapping_id >= q.mapping,
             "stale root press"
         );

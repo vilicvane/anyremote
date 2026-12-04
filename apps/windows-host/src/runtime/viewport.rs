@@ -253,6 +253,7 @@ impl Runtime {
             .ok()
             .and_then(|dpi| crate::window_frame::read(target, &snapshot, dpi))
             .is_some_and(|frame| !frame.can_resize);
+        self.advance_input_scene("window viewport started");
         self.viewport.retry = None;
         self.viewport.requested_workspace = workspace;
         self.viewport.request = Some(Request {
@@ -288,15 +289,19 @@ impl Runtime {
                 connection,
             )?);
         }
+        ensure!(
+            self.viewport
+                .twins
+                .as_ref()
+                .is_some_and(|twins| twins.connection == connection),
+            "another connection owns the remote displays"
+        );
+        self.advance_input_scene("twin display configuration started");
         let twins = self
             .viewport
             .twins
             .as_mut()
             .expect("opened display workspace");
-        ensure!(
-            twins.connection == connection,
-            "another connection owns the remote displays"
-        );
         twins.apply(&self.authority, &workspace.monitors)
     }
 
@@ -315,6 +320,7 @@ impl Runtime {
             Err(error) if error.is::<EpochEnded>() => {}
             Err(error) => return Err(error),
         }
+        self.advance_input_scene("twin display configuration restored");
         self.viewport.twins = None;
         Ok(())
     }
@@ -765,6 +771,7 @@ impl Runtime {
         })();
         match result {
             Ok(event) => {
+                self.advance_input_scene("window viewport completed");
                 self.viewport.request = None;
                 if let Some(event) = event {
                     self.control_event(request.connection, event);
@@ -780,6 +787,7 @@ impl Runtime {
     }
 
     fn fail_viewport(&mut self, request: Request, error: anyhow::Error) {
+        self.advance_input_scene("window viewport failed");
         // Observation can itself retire a source and settle this request.
         let Some(current) = self.viewport.request.take() else {
             return;
@@ -801,6 +809,7 @@ impl Runtime {
     }
 
     pub(super) fn retire_viewport(&mut self, connection: u64, attachment: u64) -> Result<bool> {
+        self.advance_input_scene("window viewport retired");
         self.cancel_window_mode(connection, attachment);
         if let Some(request) = self.viewport.request.take()
             && let Some(id) = request.id

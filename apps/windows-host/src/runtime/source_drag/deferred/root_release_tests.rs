@@ -20,10 +20,10 @@ fn with_pending(
         seal(&mut runtime);
         let scope = scope(&runtime, &target);
         let (sender, mut events) = mpsc::channel(128);
-        runtime.clients.get_mut(&scope.connection).unwrap().events = sender.into();
+        runtime.clients.get_mut(&scope.connection()).unwrap().events = sender.into();
         drop(old_events);
         runtime.input_with(
-            scope.connection,
+            scope.connection(),
             &motion(&scope, 100),
             |_| Some(scope.clone()),
             |rt, _, request| {
@@ -49,7 +49,7 @@ fn left_up(scope: &Scope) -> InputRequest {
     request.observe_root_drag = None;
     request.command = InputCommand::Button {
         epoch: scope.input.keyboard.epoch,
-        mapping_id: scope.mapping_floor,
+        mapping_id: scope.mapping_floor(),
         point: [10, 20],
         button: anyremote_session::Button::Left,
         down: false,
@@ -64,7 +64,12 @@ fn a_long_drag_expires_only_input_that_has_actually_waited_the_full_budget() {
         let second_received = first_deadline - BUDGET / 2;
         let pending = runtime.hit_tests.drag.pending.as_mut().unwrap();
         pending
-            .queue_move(scope.connection, &motion(scope, 101), true, second_received)
+            .queue_move(
+                scope.connection(),
+                &motion(scope, 101),
+                true,
+                second_received,
+            )
             .unwrap();
         assert_eq!(pending.deadline(), first_deadline);
 
@@ -83,11 +88,21 @@ fn a_long_drag_expires_only_input_that_has_actually_waited_the_full_budget() {
         let second_deadline = second_received + BUDGET;
         assert_eq!(pending.deadline(), second_deadline);
         assert_eq!(
-            pending.queue_move(scope.connection, &motion(scope, 102), true, first_deadline),
+            pending.queue_move(
+                scope.connection(),
+                &motion(scope, 102),
+                true,
+                first_deadline
+            ),
             Ok(())
         );
         assert_eq!(
-            pending.queue_move(scope.connection, &motion(scope, 103), true, second_deadline),
+            pending.queue_move(
+                scope.connection(),
+                &motion(scope, 103),
+                true,
+                second_deadline
+            ),
             Err("held motion deadline expired")
         );
     });
@@ -99,7 +114,7 @@ fn a_queue_interruption_identifies_the_incoming_sample_and_the_actual_deadline()
         let pending = runtime.hit_tests.drag.pending.as_mut().unwrap();
         let before = pending.deadline() - Duration::from_millis(900);
         let mut request = motion(scope, 101);
-        let conn = scope.connection;
+        let conn = scope.connection();
         assert_eq!(pending.queue_move(conn, &request, true, before), Ok(()));
         assert_eq!(
             pending.queue_move(conn, &request, false, before),
@@ -136,7 +151,7 @@ fn a_queue_interruption_identifies_the_incoming_sample_and_the_actual_deadline()
 
 fn queue_up(runtime: &mut Runtime, target: &TrackedWindow, scope: &Scope) {
     assert!(
-        runtime.queue_ordered_release_if(scope.connection, &left_up(scope), |_, pending| {
+        runtime.queue_ordered_release_if(scope.connection(), &left_up(scope), |_, pending| {
             target.validate().is_ok() && pending == scope // Modeled same native root loop.
         })
     );
@@ -184,7 +199,7 @@ fn input_after_up_waits_in_order_and_cancellation_completes_each_request_once() 
         text.command = InputCommand::Text {
             epoch: scope.input.keyboard.epoch,
             command: anyremote_session::TextCommand::Open {
-                window_id: scope.window,
+                window_id: scope.window(),
             },
         };
         let mut hover = motion(scope, 202);
@@ -197,7 +212,7 @@ fn input_after_up_waits_in_order_and_cancellation_completes_each_request_once() 
         let mut up = left_up(scope);
         up.id = RequestId::new(204).unwrap();
         for request in [&text, &hover, &down, &up] {
-            runtime.input(scope.connection, request);
+            runtime.input(scope.connection(), request);
         }
         assert!(events.try_recv().is_err());
         let queued = &runtime.hit_tests.drag.pending.as_ref().unwrap().following;
@@ -206,8 +221,8 @@ fn input_after_up_waits_in_order_and_cancellation_completes_each_request_once() 
             [201, 202, 203, 204]
         );
         runtime.cancel_held_moves(
-            Some(scope.connection),
-            Some(scope.attachment),
+            Some(scope.connection()),
+            Some(scope.attachment()),
             "view retired",
         );
         for id in [100, 200, 201, 202, 203, 204] {
@@ -238,7 +253,7 @@ fn full_move_lane_keeps_one_root_up_last_until_a_new_real_seal() {
         let deadline = runtime.held_move_deadline();
         for id in 101..100 + CAPACITY as u64 {
             runtime.input_with(
-                scope.connection,
+                scope.connection(),
                 &motion(scope, id),
                 |_| Some(scope.clone()),
                 |_, _, _| panic!("queued MOVE entered native input"),
@@ -268,11 +283,13 @@ fn full_move_lane_keeps_one_root_up_last_until_a_new_real_seal() {
                 .len(),
             CAPACITY + 1
         );
-        assert!(!runtime.queue_ordered_release_if(scope.connection, &left_up(scope), |_, _| true));
+        assert!(
+            !runtime.queue_ordered_release_if(scope.connection(), &left_up(scope), |_, _| true)
+        );
         let mut duplicate = left_up(scope);
         duplicate.id = RequestId::new(201).unwrap();
-        runtime.input(scope.connection, &duplicate);
-        runtime.input(scope.connection, &motion(scope, 202));
+        runtime.input(scope.connection(), &duplicate);
+        runtime.input(scope.connection(), &motion(scope, 202));
         assert_eq!(replies(events), [(201, false), (202, false)]);
         runtime.advance_held_moves_with(
             |_| Some(scope.clone()),
@@ -317,7 +334,7 @@ fn full_move_lane_keeps_one_root_up_last_until_a_new_real_seal() {
 fn typed_native_no_write_keeps_the_original_deadline_and_up_behind_moves() {
     with_pending(|runtime, target, scope, events| {
         runtime.input_with(
-            scope.connection,
+            scope.connection(),
             &motion(scope, 101),
             |_| Some(scope.clone()),
             |_, _, _| panic!("MOVE overtook no-write"),
@@ -362,10 +379,10 @@ fn typed_native_no_write_keeps_the_original_deadline_and_up_behind_moves() {
 fn terminal_slot_requires_same_press_left_up_and_live_scope() {
     with_pending(|runtime, target, scope, events| {
         let up = left_up(scope);
-        assert!(!runtime.queue_ordered_release_if(scope.connection, &up, |_, _| false));
+        assert!(!runtime.queue_ordered_release_if(scope.connection(), &up, |_, _| false));
         for changed in 0..7 {
             let mut request = up.clone();
-            let mut connection = scope.connection;
+            let mut connection = scope.connection();
             match changed {
                 0 => connection += 1,
                 1 => request.attachment += 1,
@@ -382,7 +399,7 @@ fn terminal_slot_requires_same_press_left_up_and_live_scope() {
                 }
                 5 => {
                     if let InputCommand::Button { mapping_id, .. } = &mut request.command {
-                        *mapping_id = scope.mapping_floor - 1;
+                        *mapping_id = scope.mapping_floor() - 1;
                     }
                 }
                 _ => {
@@ -412,7 +429,7 @@ fn terminal_slot_requires_same_press_left_up_and_live_scope() {
             *epoch -= 1;
         }
         runtime.input_with(
-            scope.connection,
+            scope.connection(),
             &stale,
             |_| Some(scope.clone()),
             |_, _, _| panic!("old epoch UP reached controller"),
@@ -428,7 +445,7 @@ fn content_up_waits_for_the_last_move_and_then_the_drop_target_without_resending
     with_pending(|runtime, target, scope, events| {
         for id in 101..=103 {
             runtime.input_with(
-                scope.connection,
+                scope.connection(),
                 &motion(scope, id),
                 |_| Some(scope.clone()),
                 |_, _, _| panic!("MOVE overtook pending input"),
@@ -438,7 +455,7 @@ fn content_up_waits_for_the_last_move_and_then_the_drop_target_without_resending
         // reserves its slot; it does not authorize an injection at the old pixel.
         assert!(runtime.root_move_capture().is_err());
         assert!(runtime.queue_ordered_release_if(
-            scope.connection,
+            scope.connection(),
             &left_up(scope),
             |_, bound| bound == scope
         ));
@@ -518,7 +535,7 @@ fn expiry_scope_change_release_and_disconnect_cancel_the_queued_up() {
                     release.command = InputCommand::Release;
                     let called = Cell::new(0);
                     runtime.input_with(
-                        scope.connection,
+                        scope.connection(),
                         &release,
                         |_| Some(scope.clone()),
                         |rt, _, request| {
@@ -530,7 +547,7 @@ fn expiry_scope_change_release_and_disconnect_cancel_the_queued_up() {
                     );
                     assert_eq!(called.get(), 1);
                 }
-                _ => runtime.disconnect(scope.connection),
+                _ => runtime.disconnect(scope.connection()),
             }
             assert!(runtime.hit_tests.drag.pending.is_none());
             assert_eq!(replies(events), [(100, false), (200, false)], "end {ended}");
@@ -548,19 +565,9 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
     with_pending(|runtime, target, scope, events| {
         runtime.hit_tests.drag.active = Some(Press {
             layout: None,
-            query: Query {
-                presented_landings: false,
-                layout_generation: None,
-                connection: scope.connection,
-                request: scope.hit,
-                attachment: scope.attachment,
-                mapping: scope.mapping_floor,
-                window: scope.window,
-                point: [10, 20],
-            },
+            identity: scope.identity,
             original: target.snapshot().unwrap(),
             anchor: [10, 20],
-            epoch: scope.input.keyboard.epoch,
             observe_resize: false,
             follow_root: true,
             caption_origin: false,
@@ -597,7 +604,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
 fn authority_revoked_between_moves_rejects_the_remaining_move_and_up() {
     with_pending(|runtime, target, scope, events| {
         runtime.input_with(
-            scope.connection,
+            scope.connection(),
             &motion(scope, 101),
             |_| Some(scope.clone()),
             |_, _, _| panic!("MOVE overtook the pending gesture"),

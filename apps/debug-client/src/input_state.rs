@@ -139,8 +139,28 @@ impl Gesture {
 }
 
 #[derive(Debug)]
+pub(crate) struct PlannedPointer {
+    command: InputCommand,
+    pointer: Pointer,
+}
+
+impl PlannedPointer {
+    pub(crate) fn command(&self) -> &InputCommand {
+        &self.command
+    }
+
+    pub(crate) fn into_command(self) -> InputCommand {
+        self.command
+    }
+
+    pub(crate) fn pointer(&self) -> Pointer {
+        self.pointer
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum PointerEffect {
-    Send(InputCommand),
+    Send(PlannedPointer),
     Key(RawKey),
     BeginClick { point: [i32; 2], button: Button },
     Release(&'static str),
@@ -149,6 +169,8 @@ pub(crate) enum PointerEffect {
 pub(crate) struct InputState {
     keyboard: Keyboard,
     acknowledged_keys: Vec<anyremote_input::KeyIdentity>,
+    keyboard_in_flight: bool,
+    remote_keys: bool,
     keys: VecDeque<(KeyboardEvent, u64)>,
     epoch: u64,
     focused: bool,
@@ -162,6 +184,8 @@ impl Default for InputState {
         Self {
             keyboard: Keyboard::new(),
             acknowledged_keys: Vec::new(),
+            keyboard_in_flight: false,
+            remote_keys: false,
             keys: VecDeque::new(),
             epoch: 0,
             focused: false,
@@ -257,6 +281,13 @@ impl InputState {
     pub fn has_pressed_buttons(&self) -> bool {
         !self.buttons.is_empty()
     }
+
+    /// True when this connection has remote input which an explicit Release
+    /// would have to return. Local hit/native arbitration which never created
+    /// a button or key request must not manufacture one.
+    pub fn has_forwarded_input(&self) -> bool {
+        !self.buttons.is_empty() || self.remote_keys
+    }
     pub fn click_in_progress(&self) -> bool {
         !self.gesture.is_empty()
             || matches!(
@@ -292,7 +323,45 @@ impl InputState {
         };
         self.epoch = epoch;
         self.acknowledged_keys.clear();
+        self.keyboard_in_flight = false;
         Ok(reset)
+    }
+
+    /// Abandon a prepared keyboard batch which never entered the ordered
+    /// request queue. Committed buttons and possible remote key ownership are
+    /// deliberately preserved for the caller's explicit cleanup decision.
+    pub fn abort_prepared_keyboard(&mut self) -> Result<Vec<u64>> {
+        self.phase = Handshake::Dormant;
+        self.gesture.clear();
+        self.reset_sender()?;
+        Ok(self
+            .keys
+            .drain(..)
+            .map(|(_, id)| id)
+            .filter(|id| *id != 0)
+            .collect())
+    }
+
+    /// Record that a prepared keyboard command entered the ordered request
+    /// queue. A reset does not prove that its remote cleanup has completed.
+    pub fn commit_keyboard(&mut self, forwarded: bool) {
+        self.remote_keys |= forwarded;
+    }
+
+    /// A completed native cleanup observed an empty remote keyboard.
+    pub fn confirm_release(&mut self) {
+        self.buttons.clear();
+        if !self.keyboard_in_flight {
+            self.remote_keys = false;
+            self.acknowledged_keys.clear();
+        }
+    }
+
+    /// A disconnected connection can no longer carry an explicit cleanup.
+    pub fn forget_forwarded_input(&mut self) {
+        self.buttons.clear();
+        self.remote_keys = false;
+        self.acknowledged_keys.clear();
     }
 
     pub fn queue_reset(&mut self, reset: KeyboardEvent, id: u64) {
@@ -411,6 +480,7 @@ impl InputState {
         let reset = self.reset_sender()?;
         let batch = self.keyboard.prepare(&[reset])?;
         let sequence = batch.sequence();
+        self.keyboard_in_flight = true;
         self.buttons.clear();
         self.buttons.push(button);
         self.phase = Handshake::ClickAck(Barrier {
@@ -461,6 +531,7 @@ impl InputState {
             Err(anyremote_input::Error::InFlight) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        self.keyboard_in_flight = true;
         let command = InputCommand::Keyboard {
             sequence: batch.sequence(),
             events: batch.events().iter().cloned().map(Into::into).collect(),
@@ -481,10 +552,17 @@ impl InputState {
             return Ok(true);
         }
         if let Some(sequence) = sequence {
-            if self.keyboard.acknowledge(sequence, state)?
-                == anyremote_input::Acknowledgment::Applied
-            {
-                self.acknowledged_keys.clone_from(&state.pressed);
+            match self.keyboard.acknowledge(sequence, state) {
+                Ok(anyremote_input::Acknowledgment::Applied) => {
+                    self.acknowledged_keys.clone_from(&state.pressed);
+                    self.remote_keys = !state.pressed.is_empty();
+                    self.keyboard_in_flight = false;
+                }
+                Ok(anyremote_input::Acknowledgment::Stale) => {}
+                Err(error) => {
+                    self.keyboard_in_flight = false;
+                    return Err(error.into());
+                }
             }
             if self.keyboard.is_synchronized() {
                 self.phase = match self.phase {
@@ -508,6 +586,11 @@ impl InputState {
                     phase => phase,
                 };
             }
+        } else if !self.keyboard_in_flight {
+            // An unsolicited synchronized observation can reveal ownership,
+            // but it cannot acknowledge a sent batch or disprove an earlier
+            // one which raced this independent reply.
+            self.remote_keys |= !state.pressed.is_empty();
         }
         Ok(false)
     }
@@ -590,8 +673,19 @@ impl InputState {
         Ok(())
     }
 
-    pub fn pointer(&mut self, mapping: u64, pointer: Pointer) -> Option<InputCommand> {
-        Some(match pointer {
+    /// Build the wire command without changing local ownership. A caller must
+    /// commit only after the command has been accepted by the submission path.
+    pub fn pointer_command(&self, mapping: u64, pointer: Pointer) -> Option<PlannedPointer> {
+        self.pointer_command_with(mapping, pointer, &self.buttons)
+    }
+
+    fn pointer_command_with(
+        &self,
+        mapping: u64,
+        pointer: Pointer,
+        buttons: &[Button],
+    ) -> Option<PlannedPointer> {
+        let command = match pointer {
             Pointer::Move(point) => InputCommand::PointerMove {
                 epoch: self.epoch,
                 mapping_id: mapping,
@@ -602,15 +696,8 @@ impl InputState {
                 button,
                 down,
             } => {
-                if !down && !self.owns_button(button) {
+                if !down && !buttons.contains(&button) {
                     return None;
-                }
-                if down {
-                    if !self.owns_button(button) {
-                        self.buttons.push(button);
-                    }
-                } else {
-                    self.buttons.retain(|b| *b != button);
                 }
                 InputCommand::Button {
                     epoch: self.epoch,
@@ -631,7 +718,20 @@ impl InputState {
                 delta,
                 horizontal,
             },
-        })
+        };
+        Some(PlannedPointer { command, pointer })
+    }
+
+    /// Record ownership for a command which was actually submitted.
+    pub fn commit_pointer(&mut self, pointer: Pointer) {
+        Self::record_planned_button(&mut self.buttons, pointer);
+    }
+
+    #[cfg(test)]
+    pub fn pointer(&mut self, mapping: u64, pointer: Pointer) -> Option<InputCommand> {
+        let planned = self.pointer_command(mapping, pointer)?;
+        self.commit_pointer(pointer);
+        Some(planned.command)
     }
 
     pub fn poll(
@@ -686,6 +786,10 @@ impl InputState {
             return Ok(Vec::new());
         };
         let mut effects = Vec::new();
+        // A poll can plan several ordered commands before the caller submits
+        // any of them. Predict button ownership across that batch without
+        // committing it; each planned command commits after its own submit.
+        let mut planned_buttons = self.buttons.clone();
         if click && !(fresh && foreground) {
             if self.gesture.iter().enumerate().any(|(index, g)| index > 0 && matches!(g.pointer(), Some(Pointer::Button { button, down: false, .. }) if self.owns_button(button))) {
                 return Ok(vec![PointerEffect::Release("gesture_cancelled")]);
@@ -696,10 +800,12 @@ impl InputState {
                 .is_some_and(|g| matches!(g.pointer(), Some(Pointer::Button { down: false, .. })))
             {
                 let gesture = self.gesture.pop_front().context("UP exists")?;
-                if let Some(command) =
-                    self.pointer(header.mapping_id, gesture.pointer().expect("checked UP"))
+                let pointer = gesture.pointer().expect("checked UP");
+                if let Some(planned) =
+                    self.pointer_command_with(header.mapping_id, pointer, &planned_buttons)
                 {
-                    effects.push(PointerEffect::Send(command));
+                    Self::record_planned_button(&mut planned_buttons, pointer);
+                    effects.push(PointerEffect::Send(planned));
                 }
             }
         }
@@ -725,14 +831,30 @@ impl InputState {
         while let Some(gesture) = self.gesture.pop_front() {
             match gesture.step {
                 ActivationInput::Pointer(pointer) => {
-                    if let Some(command) = self.pointer(header.mapping_id, pointer) {
-                        effects.push(PointerEffect::Send(command));
+                    if let Some(planned) =
+                        self.pointer_command_with(header.mapping_id, pointer, &planned_buttons)
+                    {
+                        Self::record_planned_button(&mut planned_buttons, pointer);
+                        effects.push(PointerEffect::Send(planned));
                     }
                 }
                 ActivationInput::Key(key) => effects.push(PointerEffect::Key(key)),
             }
         }
         Ok(effects)
+    }
+
+    fn record_planned_button(buttons: &mut Vec<Button>, pointer: Pointer) {
+        let Pointer::Button { button, down, .. } = pointer else {
+            return;
+        };
+        if down {
+            if !buttons.contains(&button) {
+                buttons.push(button);
+            }
+        } else {
+            buttons.retain(|owned| *owned != button);
+        }
     }
 }
 

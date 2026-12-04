@@ -48,6 +48,7 @@ impl Runtime {
             "original window placement grant expired"
         );
         self.admit_mode_generation(&target, generation)?;
+        self.advance_input_scene("window mode started");
         self.viewport.mode_request = Some(Request {
             connection,
             id,
@@ -116,6 +117,7 @@ impl Runtime {
                 );
             }
             Err(error) => {
+                self.advance_input_scene("window mode failed");
                 let submitted = self
                     .viewport
                     .mode_request
@@ -173,6 +175,7 @@ impl Runtime {
             .mode_request
             .is_some_and(|r| (r.connection, r.attachment) == (connection, attachment))
         {
+            self.advance_input_scene("window mode cancelled");
             let request = self
                 .viewport
                 .mode_request

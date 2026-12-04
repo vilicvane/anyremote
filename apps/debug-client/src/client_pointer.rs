@@ -34,19 +34,26 @@ pub(super) enum PointerRoute {
         press: Box<viewer::SourceDrag>,
     },
     Native(HitTest),
-    Mapped(mapped::HeldPress),
-    Source {
-        press: Box<viewer::SourceDrag>,
-        follow: bool,
-    },
+    Mapped(Box<viewer::SourceDrag>),
+    Source(Box<viewer::SourceDrag>),
 }
 impl PointerRoute {
+    /// True once a request carrying native DOWN has been created. Pending hit
+    /// and native-frame arbitration only owns a local physical press.
+    pub(super) fn owns_delivered_press(&self) -> bool {
+        match self {
+            Self::Activating { .. } | Self::Mapped(_) => true,
+            Self::Source(press) => press.release_deadline().is_none(),
+            Self::Direct | Self::Hit { .. } | Self::Native(_) => false,
+        }
+    }
+
     /// Geometry may still follow the source for two seconds after physical UP.
     /// That observation no longer owns the keyboard or the local foreground.
     pub(super) fn holds_pointer_focus(&self) -> bool {
         match self {
             Self::Direct => false,
-            Self::Source { press, .. } => press.release_deadline().is_none(),
+            Self::Source(press) => press.release_deadline().is_none(),
             _ => true,
         }
     }
@@ -57,11 +64,7 @@ impl PointerRoute {
         match self {
             Self::Direct => true,
             Self::Hit { .. } | Self::Activating { .. } | Self::Native(_) => false,
-            Self::Source { press, .. } => !press.moving_window(),
-            Self::Mapped(active) => active
-                .projection
-                .as_ref()
-                .is_none_or(|press| !press.moving_window()),
+            Self::Source(press) | Self::Mapped(press) => !press.moving_window(),
         }
     }
 
@@ -75,32 +78,27 @@ impl PointerRoute {
     }
     fn source(&mut self) -> Option<&mut viewer::SourceDrag> {
         match self {
-            Self::Source { press, .. } => Some(press),
+            Self::Source(press) => Some(press),
             _ => None,
         }
     }
     /// Both wire input routes can carry the same press-bound visual feedback.
     fn projection(&mut self) -> Option<&mut viewer::SourceDrag> {
         match self {
-            Self::Mapped(active) => active.projection.as_deref_mut(),
-            Self::Source {
-                press,
-                follow: true,
-            } => Some(press),
+            Self::Mapped(press) | Self::Source(press) if press.follows_source() => Some(press),
             _ => None,
         }
     }
 
     /// Consume geometry once; an offer is useful only to the currently followed press.
     fn caption_offer(&mut self, event: &ServerEvent) -> Option<&mut viewer::SourceDrag> {
-        let (press, follow) = match self {
-            Self::Source { press, follow } => (press.as_mut(), *follow),
-            Self::Mapped(active) => (active.projection.as_deref_mut()?, true),
+        let press = match self {
+            Self::Source(press) | Self::Mapped(press) => press.as_mut(),
             _ => return None,
         };
         // Input and IME still need to observe a native move/size after
         // an external change stops its visual projection.
-        (press.observe(event) && follow).then_some(press)
+        (press.follows_source() && press.observe(event)).then_some(press)
     }
 
     /// Stop moving the local HWND while retaining the source's ownership of UP.
@@ -108,23 +106,37 @@ impl PointerRoute {
         let caption = self
             .projection()
             .is_some_and(|drag| drag.projects_caption());
-        match self {
-            Self::Mapped(active) => active.projection = None,
-            Self::Source { follow, .. } => *follow = false,
-            _ => {}
+        if let Self::Mapped(press) | Self::Source(press) = self {
+            press.stop_following();
         }
         caption
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Source { press, .. } => press.release_deadline(),
+            Self::Source(press) => press.release_deadline(),
             _ => self.waiting().map(|test| test.deadline),
         }
     }
 }
 
 impl Client {
+    /// Drop the local gesture owner and return only input which really exists
+    /// on the remote side. Preflight failures before native DOWN must not send
+    /// a synthetic Release; delivered presses and forwarded keys always do.
+    pub(super) fn abandon_pointer_gesture(&mut self) -> Result<()> {
+        let release = interruption_requires_release(
+            self.released_input.is_some(),
+            &self.pointer_route,
+            &self.core.input,
+        );
+        self.cancel_pointer_gesture();
+        if release {
+            self.core.release(Instant::now())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_caption_snap(&mut self) {
         let Some(snap) = self.caption_snap.as_ref() else {
             return;
@@ -197,7 +209,7 @@ impl Client {
                 self.stop_pointer_projection();
             }
         }
-        if self.uses_mapped_input() {
+        if self.routes_mapped_pointer() {
             return self.mapped_pointer_event(event);
         }
         self.ordinary_pointer(event)
@@ -212,8 +224,7 @@ impl Client {
             if let viewer::Event::Button(_, button, false) = event
                 && self.core.input.owns_button(button)
             {
-                self.cancel_pointer_gesture();
-                self.core.release(Instant::now())?;
+                self.abandon_pointer_gesture()?;
             }
             return Ok(());
         }
@@ -277,8 +288,7 @@ impl Client {
                 final_move = motion;
                 let Some(point) = endpoint else {
                     if held {
-                        self.cancel_pointer_gesture();
-                        self.core.release(Instant::now())?;
+                        self.abandon_pointer_gesture()?;
                     }
                     return Ok(());
                 };
@@ -324,12 +334,12 @@ impl Client {
     }
 
     pub(super) fn follow_source_drag(&mut self) {
-        if let PointerRoute::Source { press, .. } = &self.pointer_route
+        if let PointerRoute::Source(press) = &self.pointer_route
             && (!self.core.remote_allowed()
                 || self.core.switching.busy()
                 || !self.core.input.focused()
                 || !self.core.input.synchronized()
-                || self.core.input.epoch() != press.epoch
+                || self.core.input.epoch() != press.epoch()
                 || self.core.input.arming())
         {
             self.end_pointer_route();
@@ -365,7 +375,7 @@ impl Client {
         };
         while let Some((hit, sample)) = drag.next(terminal) {
             let command = InputCommand::PointerMove {
-                epoch: drag.epoch,
+                epoch: drag.epoch(),
                 mapping_id: header.mapping_id,
                 point: sample.point,
             };
@@ -382,7 +392,7 @@ impl Client {
     }
 
     pub(super) fn physical_input(&mut self, input: PhysicalInput) -> Result<()> {
-        if matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
+        if matches!(&self.pointer_route, PointerRoute::Source(press) if press.preserves_drag_modifiers())
             && self.core.input.owns_button(Button::Left)
             && self.should_wait_for_keys()
         {
@@ -399,8 +409,7 @@ impl Client {
                 .header()
                 .is_none_or(|h| !release.push(input, h))
             {
-                self.cancel_pointer_gesture();
-                self.core.release(Instant::now())?;
+                self.abandon_pointer_gesture()?;
             }
             return Ok(());
         }
@@ -409,8 +418,7 @@ impl Client {
         | PointerRoute::Native(test) = &mut self.pointer_route
         {
             if !test.push(input) {
-                self.cancel_pointer_gesture();
-                self.core.release(Instant::now())?;
+                self.abandon_pointer_gesture()?;
             }
             return Ok(());
         }
@@ -437,8 +445,7 @@ impl Client {
                     let Some(point) = screen.and_then(|screen| {
                         drag.finish_motion(press, screen, landing, legacy_point)
                     }) else {
-                        self.cancel_pointer_gesture();
-                        return self.core.release(Instant::now());
+                        return self.abandon_pointer_gesture();
                     };
                     point
                 } else {
@@ -475,7 +482,7 @@ impl Client {
                         }
                     }
                 }
-                let preserves = matches!(&self.pointer_route, PointerRoute::Source { press, .. } if press.preserves_drag_modifiers)
+                let preserves = matches!(&self.pointer_route, PointerRoute::Source(press) if press.preserves_drag_modifiers())
                     && self.core.input.owns_button(Button::Left)
                     && crate::hit_test::drop_modifier(raw);
                 if preserves {
@@ -523,7 +530,7 @@ impl Client {
                 ..
             }
         );
-        if release && matches!(self.pointer_route, PointerRoute::Source { .. }) {
+        if release && matches!(self.pointer_route, PointerRoute::Source(_)) {
             self.flush_drag_motion(true)?;
         } else if !matches!(pointer, Pointer::Move(_)) {
             self.end_pointer_route();
@@ -555,18 +562,14 @@ impl Client {
             return Ok(());
         }
         if release
-            && matches!(self.pointer_route, PointerRoute::Source { .. })
+            && matches!(self.pointer_route, PointerRoute::Source(_))
             && self.core.input.synchronized()
             && !self.core.input.arming()
         {
             let now = Instant::now();
             if let Some(drag) = self.pointer_route.source() {
-                self.released_input = Some(crate::hit_test::ReleaseOrder::new(
-                    pointer,
-                    drag.landing(landing),
-                    drag.release_dependencies(),
-                    drag.epoch,
-                    &header,
+                self.released_input = Some(crate::hit_test::ReleaseOrder::from_gesture(
+                    drag.release_order(pointer, landing, &header),
                     now,
                 ));
                 if drag.release(press, now) {
@@ -662,18 +665,17 @@ impl Client {
         };
         if source
             .as_ref()
-            .is_some_and(|s| s.epoch == self.core.input.epoch())
+            .is_some_and(|s| s.epoch() == self.core.input.epoch())
             && test.await_frame(event, self.view.video.header(), Instant::now())
         {
             self.pointer_route = PointerRoute::Hit { test, source };
             return Ok(());
         }
         let Some((header, hit)) = self.hit_frame(&test).zip(test.result(event)) else {
-            self.cancel_pointer_gesture();
+            self.abandon_pointer_gesture()?;
             if let ServerEvent::Error { error, .. } = event {
                 self.error(0, "window_hit", &error.message)?;
             }
-            self.core.release(Instant::now())?;
             return Ok(());
         };
         let active =
@@ -691,8 +693,7 @@ impl Client {
         } = event
             && (!test.chord || (*preserves_drag_modifiers && test.only_drag_modifiers))
             && (active
-                || (*supports_ordered_release
-                    && *supports_source_landing
+                || (source_landing_enabled(*supports_ordered_release, *supports_source_landing)
                     && !test.chord
                     && (*presented_landings
                         || layout_generation.is_some_and(|g| {
@@ -700,24 +701,47 @@ impl Client {
                         }))))
             && self.input_geometry_ready()
             && let Some(request) = anyremote_session::RequestId::new(test.request)
-            && let Some(mut tracking) = source.filter(|drag| drag.epoch == self.core.input.epoch())
+            && let Some(mut tracking) =
+                source.filter(|drag| drag.epoch() == self.core.input.epoch())
         {
             let now = Instant::now();
+            let members =
+                if source_landing_enabled(*supports_ordered_release, *supports_source_landing) {
+                    match layout_generation.filter(|_| !*presented_landings) {
+                        None => Some(Vec::new()),
+                        Some(generation) => {
+                            self.views.layout.members(header.attachment, generation)
+                        }
+                    }
+                } else {
+                    Some(Vec::new())
+                };
+            let Some(members) = members else {
+                // The hit reply named a layout generation which no longer
+                // describes the presented members. No native DOWN exists yet,
+                // so discard the local press without manufacturing a release.
+                self.abandon_pointer_gesture()?;
+                return Ok(());
+            };
+            ensure!(
+                tracking.hit() == Some(request) && tracking.down().is_none(),
+                "source press owner does not match the pending hit"
+            );
             let down = if active {
-                let command = self
-                    .core
-                    .input
-                    .pointer(
+                self.core
+                    .send_bound_pointer(
+                        vec![0],
                         *mapping_id,
                         Pointer::Button {
                             point: test.point,
                             button: Button::Left,
                             down: true,
                         },
-                    )
-                    .context("unable to begin observed source press")?;
-                self.core
-                    .send_bound_input(vec![0], command, Some(request), None, now)?
+                        Some(request),
+                        None,
+                        now,
+                    )?
+                    .context("unable to begin observed source press")?
             } else {
                 let down = self.core.activate_source_press(
                     test.pressed_frame(),
@@ -725,30 +749,30 @@ impl Client {
                     request,
                     now,
                 )?;
-                tracking.epoch = self.core.input.epoch();
+                tracking.set_epoch(self.core.input.epoch());
                 down
             };
-            self.view.viewer.arm_feedback(
-                header.attachment,
-                down.get(),
-                test.press,
-                tracking.feedback_origin(),
-            );
-            tracking.supports_ordered_release = *supports_ordered_release;
-            if *supports_source_landing {
-                tracking.presented_landings = *presented_landings;
-                match layout_generation.filter(|_| !*presented_landings) {
-                    None => tracking.bind_landing(down, Vec::new()),
-                    Some(generation) => {
-                        if let Some(members) =
-                            self.views.layout.members(header.attachment, generation)
-                        {
-                            tracking.bind_landing(down, members);
-                        }
-                    }
-                }
+            if !tracking.promote(
+                down,
+                *supports_ordered_release,
+                *presented_landings,
+                members,
+                *preserves_drag_modifiers,
+            ) {
+                // The native DOWN request exists, so cleanup must run even
+                // though this state is unreachable without a programming error.
+                self.abandon_pointer_gesture()?;
+                return self.error(
+                    0,
+                    "pointer_gesture",
+                    "source press owner was already promoted",
+                );
             }
-            tracking.preserves_drag_modifiers = *preserves_drag_modifiers;
+            if let Some(binding) = tracking.binding() {
+                self.view
+                    .viewer
+                    .arm_feedback(binding, tracking.feedback_origin());
+            }
             if !active {
                 self.pointer_route = PointerRoute::Activating {
                     test,
@@ -785,7 +809,7 @@ impl Client {
             )?;
         } else {
             test.consume_local_press();
-            self.core.release(Instant::now())?;
+            self.abandon_pointer_gesture()?;
         }
         for input in test.following {
             self.physical_input(input)?;
@@ -798,10 +822,7 @@ impl Client {
         test: HitTest,
         press: Box<viewer::SourceDrag>,
     ) -> Result<()> {
-        self.pointer_route = PointerRoute::Source {
-            press,
-            follow: true,
-        };
+        self.pointer_route = PointerRoute::Source(press);
         for input in test.following {
             self.physical_input(input)?;
         }
@@ -813,11 +834,10 @@ impl Client {
             return Ok(());
         };
         if self.hit_frame(test).is_none()
-            || press.epoch != self.core.input.epoch()
+            || press.epoch() != self.core.input.epoch()
             || !self.core.input.owns_button(Button::Left)
         {
-            self.cancel_pointer_gesture();
-            return self.core.release(Instant::now());
+            return self.abandon_pointer_gesture();
         }
         if self.core.input.arming() || !self.core.input.synchronized() || !self.core.foreground() {
             return Ok(());
@@ -845,8 +865,7 @@ impl Client {
         {
             self.finish_hit(test, &header, remote)
         } else {
-            self.cancel_pointer_gesture();
-            self.core.release(Instant::now())
+            self.abandon_pointer_gesture()
         }
     }
 
@@ -911,12 +930,12 @@ impl Client {
             .as_mut()
             .is_some_and(|r| !r.observe(event))
         {
-            self.cancel_pointer_gesture();
+            self.abandon_pointer_gesture()?;
         }
         if let Some(projection) = self.pointer_route.caption_offer(event)
             && self.core.remote_allowed()
             && self.core.input.focused()
-            && self.core.input.epoch() == projection.epoch
+            && self.core.input.epoch() == projection.epoch()
             && !self.core.switching.busy()
             && let Some(header) = self.view.video.header()
         {
@@ -951,7 +970,7 @@ impl Client {
     pub(super) fn check_pointer_route(&mut self) -> Result<()> {
         self.drain_mapped_input()?;
         self.drain_after_release()?;
-        if matches!(&self.pointer_route, PointerRoute::Source { press, .. }
+        if matches!(&self.pointer_route, PointerRoute::Source(press)
             if press.release_deadline().is_some_and(|end| Instant::now() >= end))
         {
             self.end_pointer_route();
@@ -972,15 +991,14 @@ impl Client {
                     !(test.current(h, Instant::now()) || (pending_query && test.translated(h)))
                 })
         }) {
-            self.cancel_pointer_gesture();
-            self.core.release(Instant::now())?;
+            self.abandon_pointer_gesture()?;
         }
         if let PointerRoute::Hit {
             test,
             source: Some(source),
         } = &self.pointer_route
             && test.awaiting_frame()
-            && source.epoch == self.core.input.epoch()
+            && source.epoch() == self.core.input.epoch()
             && let Some(frame) = self
                 .eligible_hit_frame(test)
                 .filter(|h| test.translated(h))
@@ -995,8 +1013,7 @@ impl Client {
                 unreachable!("query issued for a pending source press")
             };
             let Some(next) = source.reobserve(&self.view.viewer, request, &frame) else {
-                self.cancel_pointer_gesture();
-                return self.core.release(Instant::now());
+                return self.abandon_pointer_gesture();
             };
             **source = next;
             test.reissued(request, &frame);
@@ -1011,9 +1028,9 @@ impl Client {
         let valid = self.core.remote_allowed()
             && self.core.input.focused()
             && self.core.input.synchronized()
-            && self.core.input.epoch() == r.epoch
+            && self.core.input.epoch() == r.epoch()
             && !self.core.switching.busy()
-            && self.view.attachment == Some(r.frame.attachment);
+            && self.view.attachment == Some(r.attachment());
         if valid && r.finished() {
             // Geometry may still follow the released press. Fresh input uses
             // the frame it arrives on, just as it does when no drag preceded it.
@@ -1021,23 +1038,22 @@ impl Client {
             return Ok(());
         }
         if !valid || Instant::now() >= r.deadline {
-            self.cancel_pointer_gesture();
-            self.core.release(Instant::now())?;
+            self.abandon_pointer_gesture()?;
             return Ok(());
         }
         if let Some(up) = r.ready_up() {
             // The final sampled MOVE is already on the same ordered stream.
             // Older Hosts need its acknowledgment before they can accept UP.
-            let drop_target = (r.frame.attachment, r.landing);
-            let command = self.core.input.pointer(r.frame.mapping_id, up);
-            if let Some(command) = command {
-                let request = self.core.send_bound_input(
-                    vec![0],
-                    command,
-                    None,
-                    r.landing,
-                    Instant::now(),
-                )?;
+            let drop_target = (r.attachment(), r.landing());
+            let request = self.core.send_bound_pointer(
+                vec![0],
+                r.mapping_id(),
+                up,
+                None,
+                r.landing(),
+                Instant::now(),
+            )?;
+            if let Some(request) = request {
                 self.released_input
                     .as_mut()
                     .expect("pending release")
@@ -1045,8 +1061,7 @@ impl Client {
                 self.remember_drop_target(request, drop_target.0, drop_target.1);
                 self.sent_caption_up(drop_target.0, request);
             } else {
-                self.cancel_pointer_gesture();
-                self.core.release(Instant::now())?;
+                self.abandon_pointer_gesture()?;
             }
             return Ok(());
         }
@@ -1075,8 +1090,7 @@ impl Client {
             .iter()
             .any(|input| !r.same_point(*input, header))
         {
-            self.cancel_pointer_gesture();
-            self.core.release(Instant::now())?;
+            self.abandon_pointer_gesture()?;
             return Ok(());
         }
         self.follow_source_drag();
@@ -1092,18 +1106,145 @@ impl Client {
     }
 }
 
+fn interruption_requires_release(
+    release_pending: bool,
+    route: &PointerRoute,
+    input: &crate::input_state::InputState,
+) -> bool {
+    release_pending || route.owns_delivered_press() || input.has_forwarded_input()
+}
+
+fn source_landing_enabled(ordered_release: bool, source_landing: bool) -> bool {
+    ordered_release && source_landing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn native_interruption_releases_only_input_which_reached_the_remote_side() {
+        let frame = crate::test_support::header(1, 1);
+        let pending_hit = PointerRoute::Hit {
+            test: HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()),
+            source: Some(Box::new(viewer::SourceDrag::test_press())),
+        };
+        assert!(!interruption_requires_release(
+            false,
+            &pending_hit,
+            &crate::input_state::InputState::default(),
+        ));
+
+        let mut source = viewer::SourceDrag::test_press();
+        assert!(source.promote(
+            anyremote_session::RequestId::new(6).unwrap(),
+            true,
+            true,
+            Vec::new(),
+            true,
+        ));
+        assert!(interruption_requires_release(
+            false,
+            &PointerRoute::Source(Box::new(source)),
+            &crate::input_state::InputState::default(),
+        ));
+
+        let mut forwarded = crate::input_state::InputState::default();
+        assert!(
+            forwarded
+                .pointer(
+                    1,
+                    Pointer::Button {
+                        point: [18, 24],
+                        button: Button::Left,
+                        down: true,
+                    },
+                )
+                .is_some()
+        );
+        assert!(interruption_requires_release(
+            false,
+            &PointerRoute::Direct,
+            &forwarded,
+        ));
+        assert!(interruption_requires_release(
+            true,
+            &PointerRoute::Direct,
+            &crate::input_state::InputState::default(),
+        ));
+    }
+
+    #[test]
+    fn source_landing_requires_the_ordered_release_it_depends_on() {
+        assert!(source_landing_enabled(true, true));
+        assert!(!source_landing_enabled(false, true));
+        assert!(!source_landing_enabled(true, false));
+        assert!(!source_landing_enabled(false, false));
+    }
+
+    #[test]
+    fn only_a_promoted_route_owns_a_delivered_remote_press() {
+        let frame = crate::test_support::header(1, 1);
+        let test = HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now());
+        assert!(!PointerRoute::Direct.owns_delivered_press());
+        assert!(
+            !PointerRoute::Hit {
+                test: HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()),
+                source: Some(Box::new(viewer::SourceDrag::test_press())),
+            }
+            .owns_delivered_press()
+        );
+        assert!(!PointerRoute::Native(test).owns_delivered_press());
+
+        let mut source = viewer::SourceDrag::test_press();
+        assert!(source.promote(
+            anyremote_session::RequestId::new(6).unwrap(),
+            true,
+            true,
+            Vec::new(),
+            true,
+        ));
+        let mut route = PointerRoute::Source(Box::new(source));
+        assert!(route.owns_delivered_press());
+        let PointerRoute::Source(press) = &mut route else {
+            unreachable!()
+        };
+        assert!(press.move_at(10, [-540, 72], None));
+        assert!(press.release(10, Instant::now()));
+        assert!(!route.owns_delivered_press());
+
+        let mapped = viewer::SourceDrag::test_mapped(
+            anyremote_session::RequestId::new(7).unwrap(),
+            10,
+            4,
+            crate::drag::PressOrigin {
+                screen: [0, 0],
+                local: [0, 0],
+                image: [0, 0],
+                pixels: [100, 100],
+                extent: [100, 100],
+            },
+            anyremote_session::MappedPointerPoint {
+                attachment: 10,
+                mapping_id: 1,
+                point: [0, 0],
+            },
+        );
+        assert!(PointerRoute::Mapped(Box::new(mapped)).owns_delivered_press());
+        assert!(
+            PointerRoute::Activating {
+                test: HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()),
+                press: Box::new(viewer::SourceDrag::test_press()),
+            }
+            .owns_delivered_press()
+        );
+    }
+
+    #[test]
     fn source_hit_projects_the_live_caption_without_retiring_its_input() {
         // The ordinary Host returns WindowHitTest::Client with supports_root_drag.
         // This route owns the press even when mapped_pointer_gestures is unavailable.
-        let mut route = PointerRoute::Source {
-            press: Box::new(viewer::SourceDrag::test_press()),
-            follow: true,
-        };
+        let mut route = PointerRoute::Source(Box::new(viewer::SourceDrag::test_press()));
         let mut window = crate::test_support::window(true, 1);
         window.geometry.window = [12, 0, 112, 100];
         window.geometry.client = window.geometry.window;

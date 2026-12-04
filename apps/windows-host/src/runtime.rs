@@ -209,6 +209,7 @@ struct Runtime {
     workspace_launch: Option<app_integration::PendingLaunch>,
     viewport: viewport::Viewports,
     hit_tests: hit_test::Worker,
+    input_scene_generation: u64,
     assets: catalog_assets::Assets,
     asset_changes: Option<catalog_asset_changes::Changes>,
     attention: Option<shell_attention::Observer>,
@@ -371,6 +372,7 @@ pub(crate) fn run(
             workspace_launch: None,
             viewport: viewport::Viewports::default(),
             hit_tests: hit_test::Worker::new(thread_id)?,
+            input_scene_generation: 0,
             assets: catalog_assets::Assets::new(settings.software)?,
             asset_changes: match catalog_asset_changes::Changes::new() {
                 Ok(changes) => Some(changes),
@@ -1057,6 +1059,7 @@ impl Runtime {
                 if self.viewport.manages_placement() {
                     return self.begin_viewport(connection, request.id, attachment, size, None);
                 }
+                self.advance_input_scene("window resize started");
                 let target = self
                     .active
                     .as_ref()
@@ -1071,6 +1074,7 @@ impl Runtime {
                     "native input cleanup remains pending: {cleanup:?}"
                 );
                 let size = native::resize(&target, size)?;
+                self.advance_input_scene("window resize completed");
                 self.control_event(
                     connection,
                     ServerEvent::Resized {
@@ -1138,6 +1142,7 @@ impl Runtime {
                     point,
                     layout_generation,
                     presented_landings,
+                    scene: self.input_scene_generation,
                 })?;
                 self.media_routes.detached_hit =
                     detached_feedback.then_some((connection, attachment, request.id));
@@ -1172,6 +1177,10 @@ impl Runtime {
             view.drag_visual_press = None;
         }
         self.cancel_held_moves(None, None, "input ownership is being released");
+        // A view release ends every offered, delivered and released gesture
+        // bound to it. Queued moves above already received terminal replies;
+        // no later request may observe their former press or landing.
+        self.hit_tests.invalidate_drag();
         if let Some(a) = &self.active {
             self.cancel_microphone_attachment(a.identity.connection_id, a.identity.id);
         }
@@ -1264,6 +1273,7 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
+        self.advance_input_scene("attachment retired");
         self.cancel_held_moves(Some(connection), Some(attachment), "attachment retired");
         self.retire_view_selection(connection, attachment);
         self.forget_view_input(attachment);
@@ -1330,6 +1340,7 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        self.advance_input_scene("connection ended");
         if self
             .workspace_launch
             .as_ref()
@@ -1412,6 +1423,7 @@ impl Runtime {
         };
         let mut cleanup = None;
         let mut button_changed = false;
+        let mut delivered = None;
         let mut rejection_code = ErrorCode::InputRejected;
         let previous_lease = self.state.snapshot().lease;
         let layout_up = request.gesture.is_some()
@@ -1425,7 +1437,7 @@ impl Runtime {
                 && active.view.owns_button(anyremote_input::Button::Left)
         });
         self.measure_released_motion(connection, request);
-        let result = (|| -> Result<Option<u64>> {
+        let mut result = (|| -> Result<Option<u64>> {
             request.validate()?;
             let release_only = matches!(
                 request.command,
@@ -1553,10 +1565,10 @@ impl Runtime {
                     self.media_routes.detached_hit == Some((connection, request.attachment, hit))
                 }),
             };
-            let active = self.active.as_mut().expect("attachment checked");
             match &request.command {
                 InputCommand::Keyboard { sequence, events } => {
                     let events = events.iter().cloned().map(Into::into).collect::<Vec<_>>();
+                    let active = self.active.as_mut().expect("attachment checked");
                     active.view.keyboard(*sequence, &events)?;
                     Ok(Some(*sequence))
                 }
@@ -1567,10 +1579,21 @@ impl Runtime {
                     point,
                     button,
                 } => {
+                    let candidate = self.gesture_candidate(connection, request)?;
+                    let active = self.active.as_mut().expect("attachment checked");
                     active.begin_click(*sequence, *epoch, *mapping_id, *point, (*button).into())?;
                     if let ViewResources::Window(view) = &mut active.view {
                         view.drag_visual_press =
                             (*button == anyremote_session::Button::Left).then_some(drag_press);
+                    }
+                    if let Some(identity) = candidate {
+                        if let Some(press) = self.validate_delivered_press(identity) {
+                            delivered = Some(press);
+                        } else {
+                            cleanup = Some(self.release_view());
+                            self.hit_tests.invalidate_drag();
+                            anyhow::bail!("input scene changed while delivering the press");
+                        }
                     }
                     Ok(Some(*sequence))
                 }
@@ -1579,6 +1602,7 @@ impl Runtime {
                     mapping_id,
                     point,
                 } => {
+                    let active = self.active.as_mut().expect("attachment checked");
                     active.move_pointer(*epoch, *mapping_id, *point)?;
                     Ok(None)
                 }
@@ -1589,7 +1613,9 @@ impl Runtime {
                     button,
                     down,
                 } => {
-                    button_changed = active.view.owns_button((*button).into()) != *down;
+                    let active = self.active.as_mut().expect("attachment checked");
+                    let was_down = active.view.owns_button((*button).into());
+                    button_changed = was_down != *down;
                     if *button == anyremote_session::Button::Left
                         && !down
                         && let ViewResources::Window(view) = &mut active.view
@@ -1607,11 +1633,26 @@ impl Runtime {
                             return Err(hit_test::awaiting_drop_target());
                         }
                     } else {
+                        let candidate = (*button == anyremote_session::Button::Left && *down)
+                            .then(|| self.gesture_candidate(connection, request))
+                            .transpose()?
+                            .flatten();
+                        let active = self.active.as_mut().expect("attachment checked");
                         active.button(*epoch, *mapping_id, *point, (*button).into(), *down)?;
+                        if let Some(identity) = candidate {
+                            if let Some(press) = self.validate_delivered_press(identity) {
+                                delivered = Some(press);
+                            } else {
+                                cleanup = Some(self.release_view());
+                                self.hit_tests.invalidate_drag();
+                                anyhow::bail!("input scene changed while delivering the press");
+                            }
+                        }
                     }
                     if button_changed
                         && *down
                         && *button == anyremote_session::Button::Left
+                        && let Some(active) = self.active.as_mut()
                         && let ViewResources::Window(view) = &mut active.view
                     {
                         view.drag_visual_press = Some(drag_press);
@@ -1625,6 +1666,7 @@ impl Runtime {
                     delta,
                     horizontal,
                 } => {
+                    let active = self.active.as_mut().expect("attachment checked");
                     active.wheel(*epoch, *mapping_id, *point, *delta, *horizontal)?;
                     Ok(None)
                 }
@@ -1642,6 +1684,11 @@ impl Runtime {
                 );
             }
             return false;
+        }
+        if let Err(failure) = self.record_drag_input(connection, request, result.is_ok(), delivered)
+        {
+            cleanup = Some(failure.cleanup);
+            result = Err(failure.error);
         }
         if let Err(error) = &result {
             self.report_drag_failure(connection, request, error);
@@ -1678,7 +1725,6 @@ impl Runtime {
         {
             cleanup = Some(self.release_view());
         }
-        self.record_drag_input(connection, request, result.is_ok());
         if result.is_ok()
             && matches!(
                 request.command,

@@ -4,7 +4,7 @@
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use crate::{
     attachment_switch::{AttachmentSwitch, Plan, Selection, SelectionTarget, Step},
-    input_state::{FocusRecovery, InputState},
+    input_state::{FocusRecovery, InputState, PlannedPointer, Pointer},
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
@@ -409,6 +409,60 @@ impl ClientCore {
         );
         Ok(RequestId::new(self.wire).expect("incremented from zero"))
     }
+
+    /// Admission for stateful input which must not mutate before it has a
+    /// request slot. The normal request path still owns overflow recovery.
+    fn ensure_request_slot(&self) -> Result<()> {
+        ensure!(self.connected(), "not connected");
+        ensure!(
+            self.pending.len() < 256,
+            "request queue is full; input was not started"
+        );
+        self.wire
+            .checked_add(1)
+            .context("wire request ID exhausted")?;
+        Ok(())
+    }
+
+    fn retire_failed_activation(&mut self, had_forwarded_input: bool, now: Instant) {
+        let cleanup = if had_forwarded_input {
+            self.release(now)
+        } else {
+            self.invalidate().map(|_| ())
+        };
+        if let Err(error) = cleanup {
+            self.log(json!({
+                "event": "activation_cleanup_failed",
+                "message": error.to_string(),
+            }));
+        }
+    }
+
+    /// A cleanup observation proves an empty remote state only for input which
+    /// preceded it. An independently delivered observation must not erase a
+    /// newer command already committed to the ordered request queue.
+    fn confirm_input_release(
+        &mut self,
+        wire: Option<u64>,
+        state: Option<&anyremote_session::InputSnapshot>,
+        cleanup: Option<&CleanupResult>,
+    ) {
+        let Some(state) = state else {
+            return;
+        };
+        if !matches!(cleanup, Some(CleanupResult::Complete))
+            || state.keyboard.epoch != self.input.epoch()
+            || !state.buttons.is_empty()
+            || !state.keyboard.pressed.is_empty()
+            || self.pending.iter().any(|(id, pending)| {
+                pending.epoch == Some(self.input.epoch()) && wire.is_none_or(|wire| *id > wire)
+            })
+        {
+            return;
+        }
+        self.input.confirm_release();
+    }
+
     pub fn control(&mut self, id: u64, command: Command, now: Instant) -> Result<u64> {
         ControlRequest {
             id: RequestId::new(1).expect("nonzero"),
@@ -530,9 +584,19 @@ impl ClientCore {
         landing: Option<PointerGestureSample>,
         now: Instant,
     ) -> Result<RequestId> {
+        let binding = self.bound_input_binding(&command, hit, landing)?;
+        self.submit_input(ids, command, binding, now)
+    }
+
+    fn bound_input_binding(
+        &self,
+        command: &InputCommand,
+        hit: Option<RequestId>,
+        landing: Option<PointerGestureSample>,
+    ) -> Result<InputBinding> {
         let binding = if let Some(sample) = landing {
             let attachment = self.attached()?;
-            let continuation = match (&command, hit) {
+            let continuation = match (command, hit) {
                 (InputCommand::PointerMove { .. }, Some(query)) => query < sample.press,
                 (
                     InputCommand::Button {
@@ -562,12 +626,67 @@ impl ClientCore {
         } else {
             hit.map_or(InputBinding::None, InputBinding::Root)
         };
-        self.submit_input(ids, command, binding, now)
+        Ok(binding)
+    }
+
+    /// Submit one pointer command and commit its local ownership only after
+    /// the request has entered the ordered input queue.
+    fn submit_pointer(
+        &mut self,
+        ids: Vec<u64>,
+        planned: PlannedPointer,
+        binding: InputBinding,
+        now: Instant,
+    ) -> Result<RequestId> {
+        let pointer = planned.pointer();
+        let request = self.submit_input(ids, planned.into_command(), binding, now)?;
+        self.input.commit_pointer(pointer);
+        Ok(request)
+    }
+
+    pub fn send_pointer(
+        &mut self,
+        ids: Vec<u64>,
+        mapping: u64,
+        pointer: Pointer,
+        now: Instant,
+    ) -> Result<Option<RequestId>> {
+        let Some(planned) = self.input.pointer_command(mapping, pointer) else {
+            return Ok(None);
+        };
+        self.submit_pointer(ids, planned, InputBinding::None, now)
+            .map(Some)
+    }
+
+    pub fn send_bound_pointer(
+        &mut self,
+        ids: Vec<u64>,
+        mapping: u64,
+        pointer: Pointer,
+        hit: Option<RequestId>,
+        landing: Option<PointerGestureSample>,
+        now: Instant,
+    ) -> Result<Option<RequestId>> {
+        let Some(planned) = self.input.pointer_command(mapping, pointer) else {
+            return Ok(None);
+        };
+        let binding = self.bound_input_binding(planned.command(), hit, landing)?;
+        self.submit_pointer(ids, planned, binding, now).map(Some)
+    }
+
+    pub(crate) fn send_planned_pointer(
+        &mut self,
+        ids: Vec<u64>,
+        planned: PlannedPointer,
+        now: Instant,
+    ) -> Result<RequestId> {
+        self.submit_pointer(ids, planned, InputBinding::None, now)
     }
 
     pub fn continue_pointer(
         &mut self,
-        command: InputCommand,
+        mapping: u64,
+        pointer: Pointer,
         sample: PointerGestureSample,
         now: Instant,
     ) -> Result<RequestId> {
@@ -575,7 +694,11 @@ impl ClientCore {
             self.mapped_pointer_gestures,
             "mapped pointer gestures unavailable"
         );
-        self.submit_input(vec![0], command, InputBinding::Gesture(sample, None), now)
+        let planned = self
+            .input
+            .pointer_command(mapping, pointer)
+            .context("pointer command does not belong to the current input state")?;
+        self.submit_pointer(vec![0], planned, InputBinding::Gesture(sample, None), now)
     }
 
     fn submit_input(
@@ -830,7 +953,41 @@ impl ClientCore {
             && !self.switching.busy()
             && let Some((ids, command)) = self.input.prepare()?
         {
-            self.send_input(ids, command, now)?;
+            let forwarded = matches!(
+                &command,
+                InputCommand::Keyboard { events, .. }
+                    if events
+                        .iter()
+                        .any(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. }))
+            );
+            let had_forwarded_input = self.input.has_forwarded_input();
+            if let Err(error) = self.send_input(ids.clone(), command, now) {
+                let queued = match self.input.abort_prepared_keyboard() {
+                    Ok(queued) => queued,
+                    Err(abort) => {
+                        self.log(json!({
+                            "event": "keyboard_abort_failed",
+                            "message": abort.to_string(),
+                        }));
+                        Vec::new()
+                    }
+                };
+                for id in ids.into_iter().chain(queued).filter(|id| *id != 0) {
+                    self.error(
+                        id,
+                        "input_not_submitted",
+                        "queued keyboard input was not submitted",
+                    );
+                }
+                if had_forwarded_input && let Err(cleanup) = self.release(now) {
+                    self.log(json!({
+                        "event": "keyboard_cleanup_failed",
+                        "message": cleanup.to_string(),
+                    }));
+                }
+                return Err(error);
+            }
+            self.input.commit_keyboard(forwarded);
         }
         Ok(())
     }
@@ -871,18 +1028,18 @@ impl ClientCore {
         );
         let point = over.point;
         if self.input.synchronized() && !self.input.arming() && self.foreground() {
-            let command = self
+            let planned = self
                 .input
-                .pointer(
+                .pointer_command(
                     header.mapping_id,
-                    crate::input_state::Pointer::Button {
+                    Pointer::Button {
                         point,
                         button,
                         down: true,
                     },
                 )
                 .context("cannot start pointer gesture")?;
-            self.submit_input(vec![0], command, InputBinding::Begin(over), now)
+            self.submit_pointer(vec![0], planned, InputBinding::Begin(over), now)
         } else {
             self.activation_click(0, header, point, button, InputBinding::Begin(over), now)
         }
@@ -919,6 +1076,10 @@ impl ClientCore {
         self.require_remote()?;
         let attachment = self.attached()?;
         ensure!(
+            !self.input_view_changing(),
+            "view selection is awaiting native cleanup"
+        );
+        ensure!(
             header.attachment == attachment,
             "displayed mapping belongs to another attachment"
         );
@@ -928,10 +1089,19 @@ impl ClientCore {
             .context("activation clicks require a window view")?;
         let target = crate::input_gate::hit_surface(point, header.size, surfaces)
             .context("click has no captured native target")?;
-        self.resume_after_cleanup = None;
+        self.ensure_request_slot()?;
+        let had_forwarded_input = self.input.has_forwarded_input();
         let (sequence, cancelled) =
-            self.input
-                .begin_click(header, target.window_id, button, now)?;
+            match self
+                .input
+                .begin_click(header, target.window_id, button, now)
+            {
+                Ok(click) => click,
+                Err(error) => {
+                    self.retire_failed_activation(had_forwarded_input, now);
+                    return Err(error);
+                }
+            };
         for id in cancelled {
             self.error(
                 id,
@@ -939,7 +1109,7 @@ impl ClientCore {
                 "queued input invalidated by activation click",
             );
         }
-        let press = self.submit_input(
+        let press = match self.submit_input(
             vec![id],
             InputCommand::BeginClick {
                 sequence,
@@ -950,8 +1120,26 @@ impl ClientCore {
             },
             binding,
             now,
-        )?;
-        self.control(0, Command::RequestKeyframe { attachment }, now)?;
+        ) {
+            Ok(press) => press,
+            Err(error) => {
+                self.retire_failed_activation(had_forwarded_input, now);
+                return Err(error);
+            }
+        };
+        self.resume_after_cleanup = None;
+        if self.ensure_request_slot().is_ok()
+            && let Err(error) = self.control(0, Command::RequestKeyframe { attachment }, now)
+        {
+            // BeginClick is already on the ordered input queue. A keyframe is
+            // only a latency hint and must not make the caller believe that
+            // the native DOWN was not submitted.
+            self.log(json!({
+                "event": "keyframe_request_failed",
+                "attachment": attachment,
+                "message": error.to_string(),
+            }));
+        }
         Ok(press)
     }
 
@@ -1117,6 +1305,7 @@ impl ClientCore {
         }
     }
     pub fn on_disconnected(&mut self, reason: &str) -> Result<()> {
+        self.input.forget_forwarded_input();
         self.input_desktop = None;
         self.desktop_ready_revision = None;
         self.retained.clear();
@@ -1773,6 +1962,7 @@ impl ClientCore {
                 cleanup,
                 ..
             } if relevant_input => {
+                self.confirm_input_release(wire, state.as_ref(), cleanup.as_ref());
                 if let Some(pending) = pending
                     .as_ref()
                     .filter(|p| p.epoch == Some(self.input.epoch()))
@@ -1841,6 +2031,7 @@ impl ClientCore {
                 resume_after_mapping,
                 ..
             } if relevant_input => {
+                self.confirm_input_release(wire, Some(state), cleanup.as_ref());
                 let repeated_cleanup = !state.keyboard.synchronized
                     && self
                         .resume_after_cleanup

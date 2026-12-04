@@ -13,7 +13,7 @@ pub(super) use source_drag::awaiting_drop_target;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Query {
     pub(super) connection: u64,
     pub(super) request: RequestId,
@@ -23,6 +23,7 @@ pub(super) struct Query {
     pub(super) point: [i32; 2],
     pub(super) layout_generation: Option<u64>,
     pub(super) presented_landings: bool,
+    pub(super) scene: u64,
 }
 
 struct Work {
@@ -97,6 +98,12 @@ impl Drop for Worker {
     }
 }
 
+impl Worker {
+    pub(super) fn invalidate_drag(&mut self) {
+        self.drag.invalidate();
+    }
+}
+
 impl Runtime {
     fn hit_target(&self, query: Query) -> Result<Work> {
         ensure!(!self.viewport.busy(), "window viewport is changing");
@@ -134,6 +141,10 @@ impl Runtime {
             self.hit_tests.pending.is_none(),
             "another hit test is pending"
         );
+        let query = Query {
+            scene: self.input_scene_generation,
+            ..query
+        };
         self.publish_released_translation(query.connection);
         let work = self.hit_target(query)?;
         self.hit_tests
@@ -165,7 +176,15 @@ impl Runtime {
         // other GUI thread was answering. Validate the original binding again.
         self.hit_tests.drag.offered = None;
         let event =
-            match result.and_then(|hit| self.hit_target(query).map(|work| (hit, work))) {
+            match result
+                .and_then(|hit| self.hit_target(query).map(|work| (hit, work)))
+                .and_then(|resolved| {
+                    ensure!(
+                        query.scene == self.input_scene_generation,
+                        "input scene changed during hit test"
+                    );
+                    Ok(resolved)
+                }) {
                 Ok((hit, work)) => {
                     if hit.observe_root
                         && let Ok(before) = work.target.snapshot()

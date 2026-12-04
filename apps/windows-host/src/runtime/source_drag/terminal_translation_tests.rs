@@ -6,10 +6,29 @@ use anyremote_windows_control::ScreenPoint;
 fn press(original: &WindowSnapshot) -> Press {
     Press {
         layout: None,
-        query: release(original.clone(), Instant::now()).query,
+        identity: GestureIdentity::new(
+            Query {
+                connection: 7,
+                request: RequestId::new(9).unwrap(),
+                attachment: 11,
+                mapping: 13,
+                window: original.id.value(),
+                point: [10, 10],
+                layout_generation: None,
+                presented_landings: false,
+                scene: 0,
+            },
+            RequestId::new(8).unwrap(),
+            original.id,
+            5,
+            17,
+            0,
+            0,
+            0,
+            None,
+        ),
         original: original.clone(),
         anchor: [original.client.left + 50, original.client.top + 50],
-        epoch: 17,
         follow_root: true,
         observe_resize: false,
         caption_origin: false,
@@ -42,10 +61,9 @@ fn pending(p: &Press, sent: &Submitted, before_up: WindowSnapshot, now: Instant)
     delivery.record_source(sent.clone());
     let armed = Press {
         layout: None,
-        query: p.query,
+        identity: p.identity,
         original: p.original.clone(),
         anchor: p.anchor,
-        epoch: p.epoch,
         follow_root: p.follow_root,
         observe_resize: p.observe_resize,
         caption_origin: p.caption_origin,
@@ -103,7 +121,7 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
         state.offered = Some(Offer {
             workspace: None,
             layout_generation: None,
-            query: p.query,
+            query: p.identity.query(),
             original: original.clone(),
             anchor: p.anchor,
             caption_child: None,
@@ -111,10 +129,10 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
         assert!(state.observation_binding(now).is_none());
 
         state.active = Some(p);
-        let (query, source, epoch, held) = state.observation_binding(now).unwrap();
-        assert_eq!(query.window, original.id.value());
+        let (identity, source, held) = state.observation_binding(now).unwrap();
+        assert_eq!(identity.root(), original.id);
         assert_eq!(source.id, original.id);
-        assert_eq!(epoch, 17);
+        assert_eq!(identity.epoch(), 17);
         assert!(held);
 
         // The real final MOVE can have been accepted while the native outer
@@ -124,10 +142,10 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
         let end = translated(&original, 44, 22, 2);
         let sent = submitted(&p, &measured, [44, 22]);
         let mut state = pending(&p, &sent, measured.clone(), now);
-        let (query, retained, epoch, held) = state.observation_binding(now).unwrap();
-        assert_eq!(query.request, p.query.request);
+        let (identity, retained, held) = state.observation_binding(now).unwrap();
+        assert_eq!(identity.hit(), p.identity.hit());
         assert_eq!(retained.window, measured.window);
-        assert_eq!(epoch, p.epoch);
+        assert_eq!(identity.epoch(), p.identity.epoch());
         assert!(!held);
         assert!(resize::same_frame(retained, &end));
         assert!(!resize::same_frame(retained, &other));
@@ -143,7 +161,7 @@ fn catalog_recovery_keeps_the_bound_press_or_its_unexpired_terminal_geometry() {
         let frame = crate::window_stream::geometry(&end, [0, 0]);
         assert_eq!(
             state.take_released_tags(&end, &frame, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
         assert!(state.observation_binding(now).is_none());
     });
@@ -165,7 +183,7 @@ fn directory_and_picture_share_one_native_trajectory_but_only_the_picture_spends
             observe(&mut state, &original, PlacementConsumer::Directory),
             None
         );
-        let expected = Some((Some(p.query.request), None));
+        let expected = Some((Some(p.identity.hit()), None));
         assert_eq!(
             observe(&mut state, &end, PlacementConsumer::Directory),
             expected
@@ -219,7 +237,7 @@ fn fast_up_before_first_translation_waits_for_the_applied_endpoint_frame() {
         let frame = crate::window_stream::geometry(&end, [0, 0]);
         assert_eq!(
             state.take_released_tags(&end, &frame, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
         assert_eq!(
             state.take_released_tags(&end, &frame, now, &keys(), false),
@@ -265,7 +283,7 @@ fn confirmed_root_loop_without_capture_at_up_tags_only_its_endpoint_frame() {
         let frame = crate::window_stream::geometry(&end, [0, 0]);
         assert_eq!(
             state.take_released_tags(&end, &frame, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
         assert_eq!(
             state.take_released_tags(&end, &frame, now, &keys(), false),
@@ -285,7 +303,7 @@ fn halfway_measurement_does_not_spend_the_distinct_strict_endpoint() {
         let at_up = translated(&original, 20, 10, 2);
         let mut state = pending(&p, &sent, at_up.clone(), now);
         for (sample, expected) in [
-            (at_up, Some((Some(p.query.request), None))),
+            (at_up, Some((Some(p.identity.hit()), None))),
             (translated(&original, 30, 16, 3), None),
         ] {
             let frame = crate::window_stream::geometry(&sample, [0, 0]);
@@ -299,7 +317,7 @@ fn halfway_measurement_does_not_spend_the_distinct_strict_endpoint() {
         let frame = crate::window_stream::geometry(&end, [0, 0]);
         assert_eq!(
             state.take_released_tags(&end, &frame, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
     });
 }
@@ -388,7 +406,7 @@ fn one_move_clamped_to_the_top_edge_follows_only_the_observed_21_pixel_translati
             let frame = crate::window_stream::geometry(&end, [0, 0]);
             assert_eq!(
                 state.take_released_tags(&end, &frame, now, &keys(), false),
-                accepted.then_some((Some(p.query.request), None))
+                accepted.then_some((Some(p.identity.hit()), None))
             );
         }
     });
@@ -421,7 +439,7 @@ fn terminal_translation_uses_the_submitted_screen_point_and_original_press_lifet
             let frame = crate::window_stream::geometry(&end, [0, 0]);
             assert_eq!(
                 state.take_released_tags(&end, &frame, now, &keys(), false),
-                Some((Some(p.query.request), None))
+                Some((Some(p.identity.hit()), None))
             );
         }
         let sent = submitted(&p, &original, [44, 22]);
@@ -505,7 +523,7 @@ fn native_limit_measured_before_up_still_tags_once_without_reaching_requested_en
         let mut state = pending(&p, &sent, limited.clone(), now);
         assert_eq!(
             state.take_released_tags(&limited, &frame, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
         assert!(
             state.released.is_some(),
@@ -542,13 +560,13 @@ fn reverse_translation_can_return_to_origin_but_not_overshoot_or_reenter() {
         let frame = crate::window_stream::geometry(&at_up, [0, 0]);
         assert_eq!(
             state.take_released_tags(&at_up, &frame, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
         let end = translated(&original, 0, 0, 3);
         let endframe = crate::window_stream::geometry(&end, [0, 0]);
         assert_eq!(
             state.take_released_tags(&end, &endframe, now, &keys(), false),
-            Some((Some(p.query.request), None))
+            Some((Some(p.identity.hit()), None))
         );
         let mut state = pending(&p, &sent, at_up, now);
         let overshot = translated(&original, -1, 0, 3);

@@ -1149,9 +1149,12 @@ impl Client {
             Pointer::Button { point, down, .. } => (point, !down),
         };
         let mapping = self.pointer_context(point, release)?;
-        if let Some(command) = self.core.input.pointer(mapping, pointer) {
-            self.core.send_input(vec![id], command, Instant::now())?;
-        } else if id != 0 {
+        if self
+            .core
+            .send_pointer(vec![id], mapping, pointer, Instant::now())?
+            .is_none()
+            && id != 0
+        {
             self.emit(json!({"event":"input_ignored","id":id,"epoch":self.core.input.epoch()}))?;
         }
         Ok(())
@@ -1805,8 +1808,7 @@ impl Client {
                         self.activate(0)?;
                     }
                 } else {
-                    self.cancel_pointer_gesture();
-                    self.core.release(Instant::now())?;
+                    self.abandon_pointer_gesture()?;
                 }
                 self.emit(
                     json!({"event":"focus","focused":focused,"epoch":self.core.input.epoch()}),
@@ -1856,13 +1858,11 @@ impl Client {
                 )?;
             }
             viewer::Event::CaptureLost => {
-                self.cancel_pointer_gesture();
-                if self.core.attachment.is_some()
-                    && self.core.input.focused()
-                    && !self.core.switching.busy()
-                {
-                    self.core.release(Instant::now())?;
-                }
+                // Focus loss and capture transfer can arrive in either order,
+                // and a screenshot tool may cause only one of them. Both end
+                // the same local contact; release only input which really
+                // reached the remote side, and make repeated events harmless.
+                self.abandon_pointer_gesture()?;
             }
             viewer::Event::Close | viewer::Event::Unmap => self.running = false,
             event => self.native_pointer(event)?,
@@ -1902,7 +1902,8 @@ impl Client {
                     self.key(0, raw, self.core.foreground())?;
                 }
                 PointerEffect::Send(command) => {
-                    self.core.send_input(vec![0], command, Instant::now())?
+                    self.core
+                        .send_planned_pointer(vec![0], command, Instant::now())?;
                 }
                 PointerEffect::BeginClick { point, button } => {
                     self.begin_click(0, point, button)?

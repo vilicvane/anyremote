@@ -354,14 +354,18 @@ impl Runtime {
         attachment: u64,
     ) -> Result<u64> {
         self.require_selected(connection, attachment)?;
-        let stream = &mut self
-            .active
-            .as_mut()
-            .context("window attachment retired before capture barrier")?
-            .view
-            .window_mut()?
-            .stream;
-        self.media_routes.viewport_barrier(attachment, stream)
+        let floor = {
+            let stream = &mut self
+                .active
+                .as_mut()
+                .context("window attachment retired before capture barrier")?
+                .view
+                .window_mut()?
+                .stream;
+            self.media_routes.viewport_barrier(attachment, stream)?
+        };
+        self.advance_input_scene("window capture barrier");
+        Ok(floor)
     }
 
     pub(super) fn video_views(&mut self) {
