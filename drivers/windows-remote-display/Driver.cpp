@@ -32,15 +32,19 @@ static constexpr ULONG SetScaleIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METH
 // 0x802/0x803 belong to the optional frame-phase diagnostic.
 static constexpr ULONG SetTopologyIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_WRITE_DATA);
 static constexpr ULONG SetMonitorScaleIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_WRITE_DATA);
-static constexpr UINT MaxMonitors = 4;
+static constexpr UINT LegacyMaxMonitors = 4;
+static constexpr UINT MaxMonitors = 8;
 struct ScaleRequest { UINT Version, ScalePercent; };
-struct TopologyRequest { UINT Version, Count, ScalePercent[MaxMonitors]; };
+struct TopologyRequest { UINT Version, Count, ScalePercent[LegacyMaxMonitors]; };
 struct MonitorScaleRequest { UINT Version, Index, ScalePercent; };
 // Physical desktop pixels; connector zero is the primary at (0,0).
 struct Screen { LONG X, Y; UINT Width, Height, ScalePercent; };
+struct LegacyScreenLayout { UINT Version, Count; Screen Screens[LegacyMaxMonitors]; };
 struct ScreenLayout { UINT Version, Count; Screen Screens[MaxMonitors]; };
 static constexpr ULONG GetScreensIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_WRITE_DATA);
 static constexpr ULONG SetScreensIoctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_WRITE_DATA);
+static constexpr ULONG GetScreensV2Ioctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x814, METHOD_BUFFERED, FILE_WRITE_DATA);
+static constexpr ULONG SetScreensV2Ioctl = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x815, METHOD_BUFFERED, FILE_WRITE_DATA);
 
 static bool Valid(const ScreenLayout& layout) {
     if (layout.Version != 1 || !layout.Count || layout.Count > MaxMonitors ||
@@ -302,7 +306,7 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
         }, &session);
     Log("Control.CallerSession", session);
     if (NT_SUCCESS(status) && session == data->session) {
-        if (code == GetScreensIoctl) {
+        if (code == GetScreensV2Ioctl) {
             ScreenLayout* out = nullptr;
             status = WdfRequestRetrieveOutputBuffer(request, sizeof(ScreenLayout), reinterpret_cast<void**>(&out), nullptr);
             if (NT_SUCCESS(status)) {
@@ -314,7 +318,7 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
             WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(ScreenLayout) : 0);
             return;
         }
-        if (code == SetScreensIoctl) {
+        if (code == SetScreensV2Ioctl) {
             ScreenLayout* in = nullptr;
             status = WdfRequestRetrieveInputBuffer(request, sizeof(ScreenLayout), reinterpret_cast<void**>(&in), nullptr);
             if (NT_SUCCESS(status)) {
@@ -323,6 +327,45 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
                     AcquireSRWLockExclusive(&data->lock);
                     status = data->adapter ? ConfigureScreens(data, *in) : STATUS_DEVICE_NOT_READY;
                     ReleaseSRWLockExclusive(&data->lock);
+                }
+            }
+            WdfRequestComplete(request, status);
+            return;
+        }
+        if (code == GetScreensIoctl) {
+            LegacyScreenLayout* out = nullptr;
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(LegacyScreenLayout), reinterpret_cast<void**>(&out), nullptr);
+            if (NT_SUCCESS(status)) {
+                AcquireSRWLockShared(&data->lock);
+                if (!data->adapter || !data->count) status = STATUS_DEVICE_NOT_READY;
+                else if (data->count > LegacyMaxMonitors) status = STATUS_BUFFER_TOO_SMALL;
+                else {
+                    out->Version = data->current.Version;
+                    out->Count = data->current.Count;
+                    for (UINT i = 0; i < LegacyMaxMonitors; ++i) out->Screens[i] = data->current.Screens[i];
+                }
+                ReleaseSRWLockShared(&data->lock);
+            }
+            WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(LegacyScreenLayout) : 0);
+            return;
+        }
+        if (code == SetScreensIoctl) {
+            LegacyScreenLayout* in = nullptr;
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(LegacyScreenLayout), reinterpret_cast<void**>(&in), nullptr);
+            if (NT_SUCCESS(status)) {
+                if (length != sizeof(LegacyScreenLayout) || !in->Count || in->Count > LegacyMaxMonitors) {
+                    status = STATUS_INVALID_PARAMETER;
+                } else {
+                    ScreenLayout expanded{};
+                    expanded.Version = in->Version;
+                    expanded.Count = in->Count;
+                    for (UINT i = 0; i < in->Count; ++i) expanded.Screens[i] = in->Screens[i];
+                    if (!Valid(expanded)) status = STATUS_INVALID_PARAMETER;
+                    else {
+                        AcquireSRWLockExclusive(&data->lock);
+                        status = data->adapter ? ConfigureScreens(data, expanded) : STATUS_DEVICE_NOT_READY;
+                        ReleaseSRWLockExclusive(&data->lock);
+                    }
                 }
             }
             WdfRequestComplete(request, status);
@@ -356,7 +399,7 @@ static void DeviceControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t l
             TopologyRequest* input = nullptr;
             status = WdfRequestRetrieveInputBuffer(request, sizeof(TopologyRequest), reinterpret_cast<void**>(&input), nullptr);
             if (NT_SUCCESS(status)) {
-                bool valid = length == sizeof(TopologyRequest) && input->Version == 1 && input->Count >= 1 && input->Count <= MaxMonitors;
+                bool valid = length == sizeof(TopologyRequest) && input->Version == 1 && input->Count >= 1 && input->Count <= LegacyMaxMonitors;
                 if (valid) for (UINT i = 0; i < input->Count; ++i)
                     valid = valid && input->ScalePercent[i] >= 100 && input->ScalePercent[i] <= 500;
                 if (!valid) status = STATUS_INVALID_PARAMETER;

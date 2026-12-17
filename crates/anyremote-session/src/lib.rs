@@ -5,10 +5,16 @@ pub mod audio;
 pub mod drag_feedback;
 pub mod exchange;
 pub mod media;
+pub mod pairing;
 pub mod protocol;
 pub mod state;
 pub mod transport;
 
+pub use pairing::{
+    AuthorizedClient, ImportedCredential, IssuedPairingCode, PAIRING_ALPN, PAIRING_BUNDLE_FORMAT,
+    PairedRemote, PairingBundle, ParsedPairingUri, ServerTrust, format_pairing_uri,
+    normalize_pairing_code, pair_online, parse_pairing_uri,
+};
 pub use protocol::*;
 pub use state::SessionState;
 pub use transport::{

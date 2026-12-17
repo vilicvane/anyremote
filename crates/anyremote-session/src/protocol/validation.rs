@@ -246,7 +246,7 @@ fn validate_mapped_window_layout(
     windows: &[super::MappedWindowLayoutEntry],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        generation != 0 && (1..=4).contains(&windows.len()),
+        generation != 0 && (1..=super::MAX_MAPPED_WINDOWS).contains(&windows.len()),
         "invalid mapped window layout"
     );
     anyhow::ensure!(
@@ -934,5 +934,82 @@ impl ServerEvent {
             _ => (),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::super::{
+        Command, ControlRequest, MAX_MAPPED_WINDOWS, MAX_WORKSPACE_MONITORS,
+        MappedWindowLayoutEntry, RequestId, ViewerWorkspace, WorkspaceMonitor,
+    };
+
+    #[test]
+    fn layout_and_workspace_accept_expanded_window_and_monitor_capacities() {
+        let monitors: Vec<WorkspaceMonitor> = (0..MAX_WORKSPACE_MONITORS)
+            .map(|i| {
+                let left = (i as i32) * 1920;
+                WorkspaceMonitor {
+                    bounds: [left, 0, left + 1920, 1080],
+                    work: [left, 0, left + 1920, 1040],
+                    dpi: 96,
+                }
+            })
+            .collect();
+        let workspace = ViewerWorkspace {
+            monitors,
+            anchor_origin: [0, 0],
+        };
+        workspace.validate().unwrap();
+
+        let mut too_many_monitors = workspace.clone();
+        let extra_left = (MAX_WORKSPACE_MONITORS as i32) * 1920;
+        too_many_monitors.monitors.push(WorkspaceMonitor {
+            bounds: [extra_left, 0, extra_left + 1920, 1080],
+            work: [extra_left, 0, extra_left + 1920, 1040],
+            dpi: 96,
+        });
+        assert!(too_many_monitors.validate().is_err());
+
+        let windows: Vec<MappedWindowLayoutEntry> = (0..MAX_MAPPED_WINDOWS)
+            .map(|i| MappedWindowLayoutEntry {
+                attachment: (i as u64) + 1,
+                mapping_id: (i as u64) + 100,
+                origin: [(i as i32) * 120, 0],
+                size: [400, 300],
+            })
+            .collect();
+        ControlRequest {
+            id: RequestId::new(1).unwrap(),
+            command: Command::SetMappedWindowLayout {
+                generation: 1,
+                anchor: 1,
+                windows: windows.clone(),
+                workspace: Some(workspace),
+            },
+        }
+        .validate()
+        .unwrap();
+
+        let mut too_many_windows = windows;
+        too_many_windows.push(MappedWindowLayoutEntry {
+            attachment: (MAX_MAPPED_WINDOWS as u64) + 1,
+            mapping_id: 999,
+            origin: [2400, 0],
+            size: [400, 300],
+        });
+        assert!(
+            ControlRequest {
+                id: RequestId::new(2).unwrap(),
+                command: Command::SetMappedWindowLayout {
+                    generation: 2,
+                    anchor: 1,
+                    windows: too_many_windows,
+                    workspace: None,
+                },
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 
 pub const PROTOCOL_VERSION: u32 = 4;
+pub const MAX_MAPPED_WINDOWS: usize = 16;
+pub const MAX_WORKSPACE_MONITORS: usize = 8;
 
 fn is_false(value: &bool) -> bool {
     !value
@@ -488,7 +490,7 @@ pub struct ViewerWorkspace {
 impl ViewerWorkspace {
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            (1..=4).contains(&self.monitors.len()),
+            (1..=MAX_WORKSPACE_MONITORS).contains(&self.monitors.len()),
             "unsupported monitor count"
         );
         anyhow::ensure!(

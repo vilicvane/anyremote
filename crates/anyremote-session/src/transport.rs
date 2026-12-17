@@ -5,10 +5,11 @@
 //! uses a disposable stream; cancellation resets/stops only that stream.
 
 mod media_io;
-mod tls;
+pub(crate) mod tls;
 pub use media_io::{AudioSender, MediaPacket, MediaReceiver, MediaSender};
-pub use tls::{Identity, generate_identity_pair};
+pub use tls::{Identity, fingerprint, generate_identity_pair};
 
+use crate::pairing::{PAIRING_ALPN, ServerTrust, serve_pairing_connection};
 use anyhow::{Context, Result, ensure};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use serde::{Serialize, de::DeserializeOwned};
@@ -20,11 +21,12 @@ use tokio::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ABANDONED: u32 = 1;
-const VIDEO_STREAMS: usize = 4;
+const UNAUTHORIZED: u32 = 2;
+const VIDEO_STREAMS: usize = 8;
 const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 
-fn transport_config() -> Arc<TransportConfig> {
+pub(crate) fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
         // Control and input remain open. One disposable lower-priority
@@ -45,55 +47,92 @@ fn transport_config() -> Arc<TransportConfig> {
 
 pub struct Server {
     endpoint: Endpoint,
+    trust: Arc<ServerTrust>,
 }
+
 impl Server {
     pub fn bind(address: SocketAddr, identity: &Identity) -> Result<Self> {
+        Self::bind_with_trust(address, ServerTrust::legacy_identity(identity.clone()))
+    }
+
+    pub fn bind_with_trust(address: SocketAddr, trust: Arc<ServerTrust>) -> Result<Self> {
         Ok(Self {
-            endpoint: Endpoint::server(tls::server_config(identity)?, address)?,
+            endpoint: Endpoint::server(tls::server_config_with_trust(trust.clone())?, address)?,
+            trust,
         })
     }
+
+    pub fn trust(&self) -> &Arc<ServerTrust> {
+        &self.trust
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.endpoint.local_addr()?)
     }
+
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"server stopped");
     }
+
     pub async fn accept(&self) -> Result<Link> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .context("server endpoint closed")?;
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let connection = incoming.await.context("authenticate QUIC client")?;
-            let mut guard = ConnectionGuard(Some(connection.clone()));
-            let peer_id = tls::peer_identity(&connection)?;
-            let mut channels = [None, None];
-            for _ in 0..2 {
-                let (send, mut recv) = connection.accept_bi().await?;
-                let mut tag = [0; 4];
-                recv.read_exact(&mut tag).await?;
+        loop {
+            let incoming = self
+                .endpoint
+                .accept()
+                .await
+                .context("server endpoint closed")?;
+            let link = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                let connection = incoming.await.context("authenticate QUIC client")?;
+                let alpn = tls::negotiated_alpn(&connection);
+                if alpn.as_deref() == Some(PAIRING_ALPN) && self.trust.allows_pairing_protocol() {
+                    tokio::spawn(serve_pairing_connection(connection, self.trust.clone()));
+                    return Ok::<Option<Link>, anyhow::Error>(None);
+                }
+                let mut guard = ConnectionGuard(Some(connection.clone()));
                 ensure!(
-                    tag[..3] == [b'A', b'R', 1] && tag[3] < 2,
-                    "unsupported channel/version"
+                    alpn.as_deref() == Some(tls::session_alpn().as_slice()),
+                    "unsupported session ALPN protocol"
                 );
-                let slot = &mut channels[usize::from(tag[3])];
-                ensure!(slot.is_none(), "duplicate session channel");
-                *slot = Some(Channel { send, recv });
-            }
-            guard.0 = None;
-            Ok(Link {
-                connection,
-                control: channels[0].take().expect("validated control"),
-                input: channels[1].take().expect("validated input"),
-                peer_id,
-                media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
-                audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
-                _endpoint: self.endpoint.clone(),
+                let paired_client = match self.trust.confirm_session_client(&connection) {
+                    Ok(paired) => paired,
+                    Err(error) => {
+                        connection.close(UNAUTHORIZED.into(), b"unauthorized client");
+                        guard.0 = None;
+                        return Err(error);
+                    }
+                };
+                let peer_id = tls::peer_identity(&connection)?;
+                let mut channels = [None, None];
+                for _ in 0..2 {
+                    let (send, mut recv) = connection.accept_bi().await?;
+                    let mut tag = [0; 4];
+                    recv.read_exact(&mut tag).await?;
+                    ensure!(
+                        tag[..3] == [b'A', b'R', 1] && tag[3] < 2,
+                        "unsupported channel/version"
+                    );
+                    let slot = &mut channels[usize::from(tag[3])];
+                    ensure!(slot.is_none(), "duplicate session channel");
+                    *slot = Some(Channel { send, recv });
+                }
+                guard.0 = None;
+                Ok(Some(Link {
+                    connection,
+                    control: channels[0].take().expect("validated control"),
+                    input: channels[1].take().expect("validated input"),
+                    peer_id,
+                    paired_client,
+                    media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
+                    audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
+                    _endpoint: self.endpoint.clone(),
+                }))
             })
-        })
-        .await
-        .context("session handshake deadline expired")?
+            .await
+            .context("session handshake deadline expired")??;
+            if let Some(link) = link {
+                return Ok(link);
+            }
+        }
     }
 }
 
@@ -101,15 +140,18 @@ pub struct Channel {
     pub send: SendStream,
     pub recv: RecvStream,
 }
+
 pub struct Link {
     pub connection: Connection,
     pub control: Channel,
     pub input: Channel,
     pub peer_id: String,
+    pub paired_client: bool,
     media_credit: Arc<Semaphore>,
     audio_credit: Arc<Semaphore>,
     _endpoint: Endpoint,
 }
+
 impl Link {
     pub fn media_sender(&self) -> MediaSender {
         MediaSender {
@@ -117,9 +159,11 @@ impl Link {
             credit: self.media_credit.clone(),
         }
     }
+
     pub fn media_receiver(&self) -> MediaReceiver {
         MediaReceiver::new(self.connection.clone())
     }
+
     pub fn audio_sender(&self) -> AudioSender {
         AudioSender {
             connection: self.connection.clone(),
@@ -154,6 +198,7 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
             control,
             input: Channel { send, recv },
             peer_id,
+            paired_client: false,
             media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
             audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
             _endpoint: endpoint,
@@ -164,6 +209,7 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
 }
 
 struct ConnectionGuard(Option<Connection>);
+
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         if let Some(connection) = &self.0 {
@@ -185,6 +231,7 @@ pub async fn write_message<W: AsyncWrite + Unpin, T: Serialize>(
     writer.write_all(&bytes).await?;
     Ok(())
 }
+
 pub async fn read_message<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
     read_message_with_timeout(reader, Duration::from_secs(10)).await
 }
