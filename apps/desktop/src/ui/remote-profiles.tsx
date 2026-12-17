@@ -22,6 +22,24 @@ function Back({ onClick, name }: { onClick: () => void; name: string }) {
   );
 }
 
+function parsePastedPairingUri(value: string): {
+  code?: string;
+  name?: string;
+} | null {
+  const trimmed = value.trim();
+  if (!trimmed.toLowerCase().startsWith('anyremote://pair?')) return null;
+  try {
+    const query = trimmed.slice('anyremote://pair?'.length);
+    const params = new URLSearchParams(query);
+    return {
+      code: params.get('code') ?? undefined,
+      name: params.get('name') ?? undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function RemoteForm({
   remotes,
   profile,
@@ -38,11 +56,20 @@ function RemoteForm({
   removed: () => void;
 }) {
   const id = useId();
+  const canPair = !profile && !!remotes.pair;
+  const [formMode, setFormMode] = useState<'pair' | 'file'>(
+    canPair ? 'pair' : 'file',
+  );
   const first = useRef<HTMLInputElement>(null);
+  const pairingInputRef = useRef<HTMLInputElement>(null);
+  const pairingCodeRef = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLButtonElement>(null);
   const [name, setName] = useState(profile?.name ?? '');
   const [address, setAddress] = useState(profile?.address ?? '');
+  const [pairingInput, setPairingInput] = useState('');
+  const [pairingCode, setPairingCode] = useState('');
   const [identity, setIdentity] = useState(profile?.identityPath ?? '');
+  const [isBundle, setIsBundle] = useState(false);
   const [auto, setAuto] = useState(profile?.autoConnect ?? true);
   const [working, setWorking] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -82,11 +109,55 @@ function RemoteForm({
     await work(async () => {
       const path = await remotes.pickIdentity();
       if (!live.current) return;
-      if (path) setIdentity(path);
+      if (path) {
+        setIdentity(path);
+        if (remotes.inspectIdentity) {
+          try {
+            const info = await remotes.inspectIdentity(path);
+            if (live.current) {
+              setIsBundle(info.isBundle);
+              if (info.isBundle) {
+                if (!name.trim() && info.suggestedName) {
+                  setName(info.suggestedName);
+                }
+                if (!address.trim() && info.suggestedAddress) {
+                  setAddress(info.suggestedAddress);
+                }
+              }
+            }
+          } catch {
+            if (live.current) setIsBundle(false);
+          }
+        }
+      }
       picker.current?.focus();
     });
   }
   async function save() {
+    if (formMode === 'pair' && remotes.pair) {
+      const trimmedInput = pairingInput.trim();
+      if (!trimmedInput) {
+        setError('请输入远端连接地址或粘贴 anyremote://pair?... 配对链接。');
+        pairingInputRef.current?.focus();
+        return;
+      }
+      const isUri = trimmedInput.toLowerCase().startsWith('anyremote://pair?');
+      if (!isUri && !pairingCode.trim()) {
+        setError('请输入被控端显示的 12 位一次性配对码。');
+        pairingCodeRef.current?.focus();
+        return;
+      }
+      await work(async () => {
+        const result = await remotes.pair!({
+          name: name.trim() || undefined,
+          pairingInput: trimmedInput,
+          pairingCode: pairingCode.trim() || undefined,
+          autoConnect: auto,
+        });
+        if (live.current) await saved(result);
+      });
+      return;
+    }
     if (!identity) {
       setError('请选择这个远端的客户端身份文件。');
       picker.current?.focus();
@@ -189,6 +260,40 @@ function RemoteForm({
             void save();
           }}
         >
+          {canPair && (
+            <div
+              className="remote-mode-tabs"
+              role="tablist"
+              aria-label="添加方式"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={formMode === 'pair'}
+                className="remote-mode-tab"
+                disabled={working}
+                onClick={() => {
+                  setError('');
+                  setFormMode('pair');
+                }}
+              >
+                配对码连接
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={formMode === 'file'}
+                className="remote-mode-tab"
+                disabled={working}
+                onClick={() => {
+                  setError('');
+                  setFormMode('file');
+                }}
+              >
+                导入配对包 / 身份文件
+              </button>
+            </div>
+          )}
           <div className="remote-field">
             <label htmlFor={id + '-name'}>名称</label>
             <input
@@ -196,43 +301,104 @@ function RemoteForm({
               id={id + '-name'}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="工作电脑"
-              required
+              placeholder={
+                formMode === 'pair' ? '可选（默认采用远端主机名）' : '工作电脑'
+              }
+              required={formMode === 'file'}
               autoComplete="off"
             />
           </div>
-          <div className="remote-field">
-            <label htmlFor={id + '-address'}>连接地址</label>
-            <input
-              id={id + '-address'}
-              value={address}
-              onChange={(e) => setAddress(e.target.value)}
-              placeholder="192.168.1.10:47990"
-              required
-              disabled={active}
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </div>
-          <div className="remote-field">
-            <label htmlFor={id + '-identity'}>身份文件</label>
-            <button
-              ref={picker}
-              id={id + '-identity'}
-              type="button"
-              className="identity-picker"
-              title={identity || undefined}
-              aria-label={identity ? '更换身份文件' : '选择身份文件'}
-              disabled={active}
-              aria-disabled={working || active}
-              onClick={() => void pick()}
-            >
-              <FileKey2 aria-hidden="true" />
-              <span>
-                {identity ? identity.split(/[\\/]/).pop() : '选择 client.json…'}
-              </span>
-            </button>
-          </div>
+          {formMode === 'pair' ? (
+            <>
+              <div className="remote-field">
+                <label htmlFor={id + '-pair-input'}>地址或链接</label>
+                <input
+                  ref={pairingInputRef}
+                  id={id + '-pair-input'}
+                  value={pairingInput}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setPairingInput(nextVal);
+                    const parsed = parsePastedPairingUri(nextVal);
+                    if (parsed) {
+                      if (parsed.code && !pairingCode.trim()) {
+                        setPairingCode(parsed.code.toUpperCase());
+                      }
+                      if (parsed.name && !name.trim()) {
+                        setName(parsed.name);
+                      }
+                    }
+                  }}
+                  placeholder="192.168.1.10:47990 或 anyremote://pair?..."
+                  required
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+              <div className="remote-field">
+                <label htmlFor={id + '-pair-code'}>一次性配对码</label>
+                <input
+                  ref={pairingCodeRef}
+                  id={id + '-pair-code'}
+                  value={pairingCode}
+                  onChange={(e) => setPairingCode(e.target.value.toUpperCase())}
+                  placeholder="ABCD-EFGH-JKLM"
+                  required={
+                    !pairingInput
+                      .trim()
+                      .toLowerCase()
+                      .startsWith('anyremote://pair?')
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="remote-field">
+                <label htmlFor={id + '-address'}>连接地址</label>
+                <input
+                  id={id + '-address'}
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  placeholder="192.168.1.10:47990"
+                  required
+                  disabled={active}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+              <div className="remote-field">
+                <label htmlFor={id + '-identity'}>身份文件</label>
+                <button
+                  ref={picker}
+                  id={id + '-identity'}
+                  type="button"
+                  className="identity-picker"
+                  title={identity || undefined}
+                  aria-label={identity ? '更换身份文件' : '选择身份文件'}
+                  disabled={active}
+                  aria-disabled={working || active}
+                  onClick={() => void pick()}
+                >
+                  <FileKey2 aria-hidden="true" />
+                  <span>
+                    {identity
+                      ? identity.split(/[\\/]/).pop()
+                      : remotes.inspectIdentity
+                        ? '选择 .anyremote.json 或 client.json…'
+                        : '选择 client.json…'}
+                  </span>
+                </button>
+              </div>
+              {isBundle && (
+                <p className="remote-field-note">
+                  已识别单文件配对包，保存后将自动提取并托管客户端身份。
+                </p>
+              )}
+            </>
+          )}
           <label className="remote-check">
             <input
               type="checkbox"
@@ -281,7 +447,7 @@ function RemoteForm({
           aria-disabled={working}
           className="launcher-footer-button launcher-primary"
         >
-          {profile ? '保存' : '保存并连接'}
+          {profile ? '保存' : formMode === 'pair' ? '配对并连接' : '保存并连接'}
         </button>
       </footer>
     </div>
@@ -299,11 +465,13 @@ export function RemoteProfiles({
   remotes,
   backends,
   startWithForm,
+  onOpenServer,
   close,
 }: {
   remotes: Remotes;
   backends: Backend[];
   startWithForm: boolean;
+  onOpenServer?: () => void;
   close: () => void;
 }) {
   const [page, setPage] = useState<Page>(
@@ -391,7 +559,7 @@ export function RemoteProfiles({
   ];
   return (
     <main
-      className="launcher"
+      className="launcher launcher-page-transition"
       aria-label="远端连接"
       onKeyDown={(e) => {
         if (
@@ -435,9 +603,40 @@ export function RemoteProfiles({
         <>
           <header className="remote-page-heading" data-tauri-drag-region>
             <Back onClick={close} name="返回搜索" />
-            <h1 ref={heading} tabIndex={-1}>
-              管理远端
-            </h1>
+            {onOpenServer ? (
+              <>
+                <h1 ref={heading} tabIndex={-1} className="launcher-sr">
+                  管理远端
+                </h1>
+                <div
+                  className="remote-header-tabs"
+                  role="tablist"
+                  aria-label="管理视图"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={true}
+                    className="remote-header-tab"
+                  >
+                    远端连接
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={false}
+                    className="remote-header-tab"
+                    onClick={onOpenServer}
+                  >
+                    本机被控
+                  </button>
+                </div>
+              </>
+            ) : (
+              <h1 ref={heading} tabIndex={-1}>
+                管理远端
+              </h1>
+            )}
             <button
               className="launcher-footer-button"
               onClick={() => {

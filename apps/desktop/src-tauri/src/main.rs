@@ -12,6 +12,8 @@ macro_rules! diagnostic {
 mod host;
 mod icons;
 mod launcher;
+#[cfg(windows)]
+mod local_server;
 mod model;
 #[cfg(windows)]
 mod preview_bitmap;
@@ -61,6 +63,9 @@ fn main() {
                     app.manage(std::sync::Arc::new(task_view::TaskView::new(
                         config_dir.clone(),
                     )));
+                    let local_server = local_server::LocalServer::new(config_dir.clone());
+                    local_server.initialize(app.handle());
+                    app.manage(local_server);
                     let profiles = profile_commands::Profiles::new(config_dir);
                     profiles.initialize(app.handle());
                     app.manage(profiles);
@@ -107,12 +112,37 @@ fn main() {
                 profile_commands::disconnect_remote_profile,
                 #[cfg(windows)]
                 profile_commands::pick_remote_identity,
+                #[cfg(windows)]
+                profile_commands::pair_remote_profile,
+                #[cfg(windows)]
+                profile_commands::inspect_remote_identity,
+                #[cfg(windows)]
+                local_server::get_local_server_snapshot,
+                #[cfg(windows)]
+                local_server::save_local_server_config,
+                #[cfg(windows)]
+                local_server::generate_local_pairing_code,
+                #[cfg(windows)]
+                local_server::clear_local_pairing_code,
+                #[cfg(windows)]
+                local_server::export_local_pairing_bundle,
+                #[cfg(windows)]
+                local_server::revoke_local_authorized_client,
+                #[cfg(windows)]
+                local_server::disconnect_local_server_clients,
+                #[cfg(windows)]
+                local_server::control_local_server_session,
+                #[cfg(windows)]
+                local_server::setup_local_server_service,
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {
                 if matches!(event, tauri::RunEvent::Exit) {
                     #[cfg(windows)]
-                    app.state::<host::Host>().shutdown();
+                    {
+                        app.state::<host::Host>().shutdown();
+                        app.state::<local_server::LocalServer>().shutdown();
+                    }
                     launcher::shutdown(app);
                 }
             });

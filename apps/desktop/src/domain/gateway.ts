@@ -2,21 +2,47 @@ import type {
   Artwork,
   AssetKind,
   DirectorySnapshot,
+  InspectedCredential,
+  LocalServerSnapshot,
   MediaAction,
+  PairRemoteDraft,
   Progress,
   RemoteProfile,
   RemoteProfileDraft,
   RemoteLaunchTarget,
   RemoteSearchResults,
+  ServerConfigDraft,
+  SetupServiceDraft,
 } from './model';
 
 export interface RemoteProfiles {
   list(): Promise<RemoteProfile[]>;
   save(draft: RemoteProfileDraft): Promise<RemoteProfile>;
+  pair?(draft: PairRemoteDraft): Promise<RemoteProfile>;
+  inspectIdentity?(path: string): Promise<InspectedCredential>;
   remove(id: string): Promise<void>;
   connect(id: string): Promise<void>;
   disconnect(id: string): Promise<void>;
   pickIdentity(): Promise<string | null>;
+}
+
+export type LocalServerSessionAction =
+  'rearmExclusive' | 'returnControl' | 'restart';
+
+export interface LocalServerGateway {
+  snapshot(): Promise<LocalServerSnapshot>;
+  saveConfig(draft: ServerConfigDraft): Promise<LocalServerSnapshot>;
+  generatePairingCode(): Promise<LocalServerSnapshot>;
+  clearPairingCode(): Promise<LocalServerSnapshot>;
+  exportPairingBundle(deviceName: string): Promise<string | null>;
+  revokeClient(clientId: string): Promise<LocalServerSnapshot>;
+  disconnectClients(): Promise<LocalServerSnapshot>;
+  controlSession(
+    action: LocalServerSessionAction,
+  ): Promise<LocalServerSnapshot>;
+  setupService(draft: SetupServiceDraft): Promise<LocalServerSnapshot>;
+  subscribeOpen?(listener: () => void): Promise<() => void>;
+  subscribeChanged?(listener: () => void): Promise<() => void>;
 }
 
 export interface WindowAssets {
@@ -55,6 +81,7 @@ export interface ClientGateway {
   readonly environment: 'desktop' | 'browser';
   readonly windowAssets?: WindowAssets;
   readonly remotes?: RemoteProfiles;
+  readonly localServer?: LocalServerGateway;
   readonly clipboard?: ClipboardExchange;
   setMicrophone?(token: string, enabled: boolean): Promise<void>;
   snapshot(): Promise<DirectorySnapshot>;

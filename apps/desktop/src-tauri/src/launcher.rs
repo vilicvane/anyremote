@@ -64,7 +64,26 @@ pub fn initialize(
     });
 
     let map = MenuItem::with_id(app, "map-remote-app", "映射远端应用…", true, None::<&str>)?;
+    #[cfg(windows)]
+    let server = MenuItem::with_id(
+        app,
+        "local-server-settings",
+        "本机被控设置…",
+        true,
+        None::<&str>,
+    )?;
+    #[cfg(windows)]
+    let disconnect_server = MenuItem::with_id(
+        app,
+        "disconnect-local-server",
+        "断开当前远端控制",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "退出 AnyRemote", true, None::<&str>)?;
+    #[cfg(windows)]
+    let menu = Menu::with_items(app, &[&map, &server, &disconnect_server, &quit])?;
+    #[cfg(not(windows))]
     let menu = Menu::with_items(app, &[&map, &quit])?;
     TrayIconBuilder::with_id("anyremote")
         .icon(crate::icons::brand())
@@ -73,6 +92,10 @@ pub fn initialize(
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "map-remote-app" => show_or_report(app),
+            #[cfg(windows)]
+            "local-server-settings" => show_server_or_report(app),
+            #[cfg(windows)]
+            "disconnect-local-server" => crate::local_server::disconnect_from_tray(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -215,6 +238,28 @@ pub(crate) fn set_launcher_page(view: WebviewWindow, page: LauncherPage) -> Resu
 pub fn show_or_report(app: &AppHandle) {
     if let Err(error) = show(app) {
         diagnostic!("Cannot activate launcher: {error}");
+    }
+}
+
+#[cfg(windows)]
+pub fn show_server(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
+    ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    window
+        .set_always_on_top(false)
+        .map_err(|error| error.to_string())?;
+    window.unminimize().map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    window
+        .emit("open-local-server", ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+pub fn show_server_or_report(app: &AppHandle) {
+    if let Err(error) = show_server(app) {
+        diagnostic!("Cannot activate local server settings: {error}");
     }
 }
 

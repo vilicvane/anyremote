@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type {
   ClientGateway,
   ClipboardExchange,
+  LocalServerGateway,
   RemoteProfiles,
   WindowAssets,
 } from '../domain/gateway';
@@ -11,6 +12,8 @@ import {
   snapshotSchema,
   assetKindSchema,
   artworkSchema,
+  inspectedCredentialSchema,
+  localServerSnapshotSchema,
   remoteProfileSchema,
   remoteSearchResultsSchema,
   type RemoteLaunchTarget,
@@ -28,10 +31,54 @@ export class DesktopGateway implements ClientGateway {
       remoteProfileSchema.parse(
         await invoke('save_remote_profile', { id, draft }),
       ),
+    pair: async (draft) =>
+      remoteProfileSchema.parse(await invoke('pair_remote_profile', { draft })),
+    inspectIdentity: async (path) =>
+      inspectedCredentialSchema.parse(
+        await invoke('inspect_remote_identity', { path }),
+      ),
     remove: (id) => invoke('remove_remote_profile', { id }),
     connect: (id) => invoke('connect_remote_profile', { id }),
     disconnect: (id) => invoke('disconnect_remote_profile', { id }),
     pickIdentity: () => invoke('pick_remote_identity'),
+  };
+  readonly localServer: LocalServerGateway = {
+    snapshot: async () =>
+      localServerSnapshotSchema.parse(
+        await invoke('get_local_server_snapshot'),
+      ),
+    saveConfig: async (draft) =>
+      localServerSnapshotSchema.parse(
+        await invoke('save_local_server_config', { draft }),
+      ),
+    generatePairingCode: async () =>
+      localServerSnapshotSchema.parse(
+        await invoke('generate_local_pairing_code'),
+      ),
+    clearPairingCode: async () =>
+      localServerSnapshotSchema.parse(await invoke('clear_local_pairing_code')),
+    exportPairingBundle: (deviceName) =>
+      invoke<string | null>('export_local_pairing_bundle', { deviceName }),
+    revokeClient: async (clientId) =>
+      localServerSnapshotSchema.parse(
+        await invoke('revoke_local_authorized_client', { clientId }),
+      ),
+    disconnectClients: async () =>
+      localServerSnapshotSchema.parse(
+        await invoke('disconnect_local_server_clients'),
+      ),
+    controlSession: async (action) =>
+      localServerSnapshotSchema.parse(
+        await invoke('control_local_server_session', { action }),
+      ),
+    setupService: async (draft) =>
+      localServerSnapshotSchema.parse(
+        await invoke('setup_local_server_service', { draft }),
+      ),
+    subscribeOpen: async (listener) =>
+      listen('open-local-server', () => listener()),
+    subscribeChanged: async (listener) =>
+      listen('local-server-changed', () => listener()),
   };
   async setMicrophone(token: string, enabled: boolean): Promise<void> {
     await invoke('set_remote_microphone', { token, enabled });

@@ -6,7 +6,7 @@ mod picker;
 mod tests;
 
 #[cfg(windows)]
-pub(crate) use picker::pick_identity_file;
+pub(crate) use picker::{pick_identity_file, save_pairing_bundle_file};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -101,6 +101,10 @@ impl ProfileStore {
             config_dir,
             transaction: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn config_dir(&self) -> &Path {
+        &self.config_dir
     }
 
     /// A missing config represents an empty directory. An unreadable or malformed

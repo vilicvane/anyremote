@@ -1,0 +1,1556 @@
+//! Local AnyRemote Server management from the unified desktop application.
+//!
+//! Supports zero-elevation user-session `DirectDesktop` hosting out of the box,
+//! as well as seamless delegation to the `AnyRemoteServer` Windows System Service
+//! for boot persistence and `ExclusiveVirtual` (IDD twin-screen) session hosting.
+
+use crate::{host::authorize, profiles::save_pairing_bundle_file};
+use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::Mutex,
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tempfile::NamedTempFile;
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0},
+        Security::{
+            Authorization::ConvertSidToStringSidW,
+            Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
+                CryptProtectData,
+            },
+            GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+            FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        },
+        System::{
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+                REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+                RegSetValueExW,
+            },
+            Services::{
+                CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+                SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+                SERVICE_STATUS,
+            },
+            Threading::{
+                CREATE_NO_WINDOW, CreateEventW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+                OpenProcessToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+            },
+        },
+        UI::{
+            Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+            WindowsAndMessaging::SW_HIDE,
+        },
+    },
+    core::{PCWSTR, PWSTR},
+};
+
+const SERVICE_ROOT: &str = r"C:\ProgramData\AnyRemote\Server";
+const SERVICE_NAME: &str = "AnyRemoteServer";
+const SERVER_CONFIG_FILE: &str = "server-config.json";
+const HOST_STATUS_FILE: &str = "host-status.json";
+const SERVICE_STATUS_FILE: &str = "service-status.json";
+const SERVICE_COMMAND_FILE: &str = "service-command.json";
+const STOP_HOST_SIGNAL: &str = "stop-host.signal";
+const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerMode {
+    #[default]
+    DirectDesktop,
+    ExclusiveVirtual,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: ServerMode,
+    pub server_name: String,
+    pub listen_address: String,
+    pub allow_desktop: bool,
+    pub allow_app_search: bool,
+    pub allow_launch_by_path: bool,
+    pub allow_app_audio: bool,
+    pub allow_clipboard_exchange: bool,
+    #[serde(default)]
+    pub auto_rearm_exclusive: bool,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+    #[serde(default)]
+    pub owner_sid: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        let server_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Windows 主机".to_owned());
+        let exclusive_user = std::env::var("USERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let exclusive_domain = std::env::var("USERDOMAIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(".".to_owned()));
+        Self {
+            enabled: false,
+            mode: ServerMode::DirectDesktop,
+            server_name,
+            listen_address: "0.0.0.0:47990".to_owned(),
+            allow_desktop: true,
+            allow_app_search: true,
+            allow_launch_by_path: false,
+            allow_app_audio: true,
+            allow_clipboard_exchange: true,
+            auto_rearm_exclusive: false,
+            exclusive_user,
+            exclusive_domain,
+            owner_sid: current_user_sid().ok(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfigDraft {
+    pub enabled: bool,
+    pub mode: ServerMode,
+    pub server_name: String,
+    pub listen_address: String,
+    pub allow_desktop: bool,
+    pub allow_app_search: bool,
+    pub allow_launch_by_path: bool,
+    pub allow_app_audio: bool,
+    pub allow_clipboard_exchange: bool,
+    pub auto_rearm_exclusive: bool,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+    #[serde(default)]
+    pub auto_start_user_login: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveClientRecord {
+    peer_id: String,
+    paired_client: bool,
+    remote_address: String,
+    connected_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostStatusRecord {
+    pid: u32,
+    listen: String,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+    active_clients: Vec<ActiveClientRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ServicePhase {
+    Stopped,
+    DirectStarting,
+    DirectRunning,
+    ExclusiveStarting,
+    ExclusiveReady,
+    PausedLocalTakeover,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceStatusRecord {
+    service_pid: u32,
+    service_running: bool,
+    phase: ServicePhase,
+    active_mode: Option<ServerMode>,
+    updated_at_ms: u64,
+    run_id: Option<String>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePairingView {
+    pub code: String,
+    pub uri: String,
+    pub addresses: Vec<String>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedClientView {
+    pub id: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub paired_at_ms: u64,
+    pub last_connected_at_ms: Option<u64>,
+    pub online: bool,
+    pub remote_address: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExclusiveReadiness {
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub idd_installed: bool,
+    pub session_host_present: bool,
+    pub provider_present: bool,
+    pub credential_configured: bool,
+    pub rds_allowed: bool,
+    pub pwsh_available: bool,
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServerSnapshot {
+    pub config: ServerConfig,
+    pub status: &'static str,
+    pub status_detail: String,
+    pub auto_start_user_login: bool,
+    pub server_fingerprint: String,
+    pub candidate_addresses: Vec<String>,
+    pub active_client_count: usize,
+    pub active_pairing: Option<ActivePairingView>,
+    pub authorized_clients: Vec<AuthorizedClientView>,
+    pub exclusive_readiness: ExclusiveReadiness,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupServiceDraft {
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_rds: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct DirectChildState {
+    child: Child,
+    config: ServerConfig,
+}
+
+struct CachedPairing {
+    code: String,
+    expires_at_ms: u64,
+}
+
+struct StateWatcher {
+    stop_event: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StateWatcher {
+    fn drop(&mut self) {
+        if self.stop_event != 0 {
+            // SAFETY: signal and close owned manual-reset stop event after joining watcher thread.
+            unsafe {
+                let _ = SetEvent(HANDLE(self.stop_event as *mut core::ffi::c_void));
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if self.stop_event != 0 {
+            // SAFETY: close owned stop event handle once thread has exited.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.stop_event as *mut core::ffi::c_void));
+            }
+            self.stop_event = 0;
+        }
+    }
+}
+
+pub(crate) struct LocalServer {
+    user_root: PathBuf,
+    direct_child: Mutex<Option<DirectChildState>>,
+    cached_pairing: Mutex<Option<CachedPairing>>,
+    watcher: Mutex<Option<StateWatcher>>,
+    op_lock: Mutex<()>,
+}
+
+fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    let mut out: Vec<u16> = text.as_ref().encode_wide().collect();
+    out.push(0);
+    out
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let parent = path.parent().ok_or("无效的配置文件路径。")?;
+    fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    let mut temp = NamedTempFile::new_in(parent).map_err(|e| format!("无法写入临时文件：{e}"))?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)
+        .map_err(|e| format!("序列化配置失败：{e}"))?;
+    temp.write_all(b"\n")
+        .map_err(|e| format!("写入配置失败：{e}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| format!("同步配置失败：{e}"))?;
+    temp.persist(path)
+        .map_err(|e| format!("保存配置失败：{e}"))?;
+    Ok(())
+}
+
+fn current_user_sid() -> Result<String, String> {
+    let mut token = HANDLE::default();
+    // SAFETY: open current process token with read-only TOKEN_QUERY access.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(|e| format!("无法读取当前用户令牌：{e}"))?;
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            // SAFETY: close owned token handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = TokenGuard(token);
+    let mut buf = [0usize; 64];
+    let mut returned = 0u32;
+    // SAFETY: query TokenUser into aligned local buffer large enough for maximum SID.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(&buf) as u32,
+            &mut returned,
+        )
+    }
+    .map_err(|e| format!("无法读取用户 SID：{e}"))?;
+    let mut str_ptr = PWSTR::null();
+    // SAFETY: convert valid SID from TokenUser output into LocalAlloc UTF-16 string.
+    unsafe {
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        ConvertSidToStringSidW(user.User.Sid, &mut str_ptr)
+    }
+    .map_err(|e| format!("无法转换用户 SID：{e}"))?;
+    // SAFETY: read terminated UTF-16 SID string and free LocalAlloc buffer once.
+    let sid = unsafe {
+        let text = str_ptr.to_string().map_err(|e| e.to_string());
+        let _ = LocalFree(Some(HLOCAL(str_ptr.0.cast())));
+        text?
+    };
+    Ok(sid)
+}
+
+fn query_windows_service() -> (bool, bool) {
+    // SAFETY: read-only connection to local Service Control Manager.
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+        return (false, false);
+    };
+    let name_w = wide(SERVICE_NAME);
+    // SAFETY: open AnyRemoteServer service with read-only status permission.
+    let result = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) } {
+        Ok(svc) => {
+            let mut status = SERVICE_STATUS::default();
+            // SAFETY: query live service status into local struct.
+            let ok = unsafe { QueryServiceStatus(svc, &mut status) }.is_ok();
+            // SAFETY: close owned service handle.
+            let _ = unsafe { CloseServiceHandle(svc) };
+            let running = ok
+                && (status.dwCurrentState == SERVICE_RUNNING
+                    || status.dwCurrentState == SERVICE_START_PENDING);
+            (true, running)
+        }
+        Err(_) => (false, false),
+    };
+    // SAFETY: close owned SCM handle.
+    let _ = unsafe { CloseServiceHandle(scm) };
+    result
+}
+
+fn query_rds_allowed() -> bool {
+    let subkey = wide(r"SYSTEM\CurrentControlSet\Control\Terminal Server");
+    let value = wide("fDenyTSConnections");
+    let mut key = HKEY::default();
+    // SAFETY: read-only query of HKLM Terminal Server policy value.
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut data = [0u8; 4];
+        let mut len = 4u32;
+        let ok = RegQueryValueExW(
+            key,
+            PCWSTR(value.as_ptr()),
+            None,
+            None,
+            Some(data.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(key);
+        ok && len == 4 && u32::from_le_bytes(data) == 0
+    }
+}
+
+fn query_idd_installed() -> bool {
+    let subkey =
+        wide(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+    let mut key = HKEY::default();
+    // SAFETY: read-only open of display adapter class registry key.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let desc_name = wide("DriverDesc");
+    let mut found = false;
+    for index in 0..32 {
+        let child = wide(format!("{index:04}"));
+        let mut child_key = HKEY::default();
+        // SAFETY: read-only open of numbered display adapter subkey.
+        if unsafe {
+            RegOpenKeyExW(
+                key,
+                PCWSTR(child.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut child_key,
+            )
+        }
+        .is_ok()
+        {
+            let mut buf = [0u8; 256];
+            let mut len = buf.len() as u32;
+            // SAFETY: query DriverDesc UTF-16 bytes into bounded stack buffer.
+            if unsafe {
+                RegQueryValueExW(
+                    child_key,
+                    PCWSTR(desc_name.as_ptr()),
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                )
+            }
+            .is_ok()
+                && len >= 2
+            {
+                let units: Vec<u16> = buf[..(len as usize & !1)]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect();
+                let text = String::from_utf16_lossy(&units).to_ascii_lowercase();
+                if text.contains("anyremote") {
+                    found = true;
+                }
+            }
+            // SAFETY: close child display registry key.
+            let _ = unsafe { RegCloseKey(child_key) };
+            if found {
+                break;
+            }
+        }
+    }
+    // SAFETY: close display class registry key.
+    let _ = unsafe { RegCloseKey(key) };
+    found
+}
+
+fn query_user_autostart() -> bool {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide("AnyRemote");
+    let mut key = HKEY::default();
+    // SAFETY: read-only check of HKCU Run entry for AnyRemote.
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut len = 0u32;
+        let exists = RegQueryValueExW(key, PCWSTR(name.as_ptr()), None, None, None, Some(&mut len))
+            .is_ok()
+            && len > 2;
+        let _ = RegCloseKey(key);
+        exists
+    }
+}
+
+fn set_user_autostart(enabled: bool) -> Result<(), String> {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide("AnyRemote");
+    let mut key = HKEY::default();
+    // SAFETY: open current user's Run registry key with KEY_SET_VALUE access.
+    unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        .map_err(|e| format!("无法打开自启动注册表项：{e}"))?;
+    }
+    let res = if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cmd = format!("\"{}\" --background", exe.display());
+        let cmd_w = wide(cmd);
+        let bytes: &[u8] =
+            // SAFETY: cmd_w is an initialized Vec<u16> slice reinterpreted as bytes for REG_SZ.
+            unsafe { std::slice::from_raw_parts(cmd_w.as_ptr().cast(), cmd_w.len() * 2) };
+        // SAFETY: write UTF-16 NUL-terminated command string to HKCU Run\AnyRemote.
+        unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)).ok() }
+            .map_err(|e| format!("无法设置开机自启：{e}"))
+    } else {
+        // SAFETY: remove HKCU Run\AnyRemote if present.
+        let _ = unsafe { RegDeleteValueW(key, PCWSTR(name.as_ptr())) };
+        Ok(())
+    };
+    // SAFETY: close HKCU Run registry handle.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    res
+}
+
+fn find_host_binary_and_repo() -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Ok(explicit) = std::env::var("ANYREMOTE_HOST_EXECUTABLE") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return (Some(path), None);
+        }
+    }
+    let mut repo_root = None;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("anyremote-windows-host.exe");
+            if sibling.is_file() {
+                for ancestor in dir.ancestors().take(6) {
+                    if ancestor
+                        .join("scripts")
+                        .join("Start-WindowsSession.ps1")
+                        .is_file()
+                    {
+                        repo_root = Some(ancestor.to_path_buf());
+                        break;
+                    }
+                }
+                return (Some(sibling), repo_root);
+            }
+        }
+        for ancestor in exe.ancestors().take(7) {
+            if ancestor
+                .join("scripts")
+                .join("Start-WindowsSession.ps1")
+                .is_file()
+            {
+                repo_root = Some(ancestor.to_path_buf());
+            }
+            for profile in ["release", "debug"] {
+                let candidate = ancestor
+                    .join("target")
+                    .join(profile)
+                    .join("anyremote-windows-host.exe");
+                if candidate.is_file() {
+                    return (Some(candidate), repo_root);
+                }
+            }
+        }
+    }
+    let staged = Path::new(SERVICE_ROOT)
+        .join("protected")
+        .join("bin")
+        .join("anyremote-windows-host.exe");
+    if staged.is_file() {
+        return (Some(staged), repo_root);
+    }
+    (None, repo_root)
+}
+
+fn candidate_endpoints(listen: &str) -> Vec<String> {
+    let port = listen
+        .parse::<SocketAddr>()
+        .map(|a| a.port())
+        .unwrap_or(47990);
+    if let Ok(addr) = listen.parse::<SocketAddr>()
+        && !addr.ip().is_unspecified()
+    {
+        return vec![addr.to_string()];
+    }
+    let mut ips: Vec<IpAddr> = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("198.51.100.1:443").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_loopback()
+        && !local.ip().is_unspecified()
+        && seen.insert(local.ip())
+    {
+        ips.push(local.ip());
+    }
+    if let Ok(host) = std::env::var("COMPUTERNAME")
+        && let Ok(addrs) = (host.as_str(), port).to_socket_addrs()
+    {
+        for addr in addrs {
+            let ip = addr.ip();
+            if let IpAddr::V4(v4) = ip
+                && !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && seen.insert(ip)
+            {
+                ips.push(ip);
+            }
+        }
+    }
+    if ips.is_empty() {
+        vec![format!("127.0.0.1:{port}")]
+    } else {
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, port).to_string())
+            .collect()
+    }
+}
+
+fn dpapi_encrypt_machine_password(password: &str) -> Result<Vec<u8>, String> {
+    struct ZeroizeWide(Vec<u16>);
+    impl Drop for ZeroizeWide {
+        fn drop(&mut self) {
+            for unit in &mut self.0 {
+                // SAFETY: volatile zeroization of owned password UTF-16 buffer.
+                unsafe {
+                    std::ptr::write_volatile(unit, 0);
+                }
+            }
+        }
+    }
+    let utf16 = ZeroizeWide(password.encode_utf16().collect());
+    if utf16.0.is_empty() || utf16.0.len() >= 255 || utf16.0.contains(&0) {
+        return Err("Windows 登录密码不能为空且长度不能超过 254 个字符。".into());
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: (utf16.0.len() * 2) as u32,
+        pbData: utf16.0.as_ptr().cast_mut().cast(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: encrypt live UTF-16 bytes using machine-scoped DPAPI without UI prompts.
+    unsafe {
+        CryptProtectData(
+            &input,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    }
+    .map_err(|e| format!("加密 Windows 凭据失败：{e}"))?;
+    // SAFETY: copy initialized ciphertext bytes and free LocalAlloc buffer once.
+    let bytes = unsafe {
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        slice
+    };
+    Ok(bytes)
+}
+
+fn run_elevated_and_wait(executable: &Path, arguments: &str) -> Result<(), String> {
+    let verb = wide("runas");
+    let file = wide(executable);
+    let params = wide(arguments);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: launch elevated setup command via standard Windows UAC prompt.
+    unsafe { ShellExecuteExW(&mut info) }
+        .map_err(|_| "未完成管理员授权（UAC），系统服务配置已取消。".to_owned())?;
+    if info.hProcess.is_invalid() {
+        return Err("未能获取系统服务配置进程句柄。".into());
+    }
+    // SAFETY: wait on owned child process handle, read exit code, and close handle.
+    let code = unsafe {
+        let waited = WaitForSingleObject(info.hProcess, INFINITE);
+        let mut exit_code = 1u32;
+        if waited == WAIT_OBJECT_0 {
+            let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
+        }
+        let _ = CloseHandle(info.hProcess);
+        exit_code
+    };
+    if code != 0 {
+        return Err(format!("系统服务配置返回错误代码 {code}。"));
+    }
+    Ok(())
+}
+
+impl LocalServer {
+    pub(crate) fn new(app_config_dir: PathBuf) -> Self {
+        let user_root = app_config_dir.join("server");
+        Self {
+            user_root,
+            direct_child: Mutex::new(None),
+            cached_pairing: Mutex::new(None),
+            watcher: Mutex::new(None),
+            op_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn initialize(&self, app: &AppHandle) {
+        let _ = fs::create_dir_all(&self.user_root);
+        self.start_state_watcher(app.clone());
+        let (_, service_running) = query_windows_service();
+        if service_running {
+            return;
+        }
+        let config = self.load_config();
+        if config.enabled
+            && config.mode == ServerMode::DirectDesktop
+            && let Err(error) = self.ensure_user_direct_host(&config)
+        {
+            diagnostic!("Cannot start local direct host on startup: {error}");
+        }
+    }
+
+    fn start_state_watcher(&self, app: AppHandle) {
+        // SAFETY: create anonymous manual-reset event handle owned by StateWatcher.
+        let Ok(stop_handle) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            return;
+        };
+        let stop_raw = stop_handle.0 as isize;
+        let user_dir = self.user_root.clone();
+        let svc_dir = Path::new(SERVICE_ROOT).join("state");
+        let thread = std::thread::spawn(move || {
+            let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            let mut handles = vec![HANDLE(stop_raw as *mut core::ffi::c_void)];
+            let mut watches = Vec::new();
+            for dir in [user_dir, svc_dir] {
+                if dir.is_dir() {
+                    let w = wide(&dir);
+                    // SAFETY: register Win32 directory change notification for existing state directory.
+                    let notified =
+                        unsafe { FindFirstChangeNotificationW(PCWSTR(w.as_ptr()), false, flags) };
+                    if let Ok(h) = notified
+                        && !h.is_invalid()
+                    {
+                        handles.push(h);
+                        watches.push(h);
+                    }
+                }
+            }
+            if watches.is_empty() {
+                return;
+            }
+            loop {
+                // SAFETY: block on stop event + directory notification handles with zero polling timers.
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                if idx == 0 || idx >= handles.len() {
+                    break;
+                }
+                let _ = app.emit("local-server-changed", ());
+                // SAFETY: re-arm notification handle before next wait iteration.
+                if unsafe { FindNextChangeNotification(handles[idx]) }.is_err() {
+                    break;
+                }
+            }
+            for h in watches {
+                // SAFETY: close owned directory notification handle on thread exit.
+                let _ = unsafe { FindCloseChangeNotification(h) };
+            }
+        });
+        *self.watcher.lock().unwrap_or_else(|p| p.into_inner()) = Some(StateWatcher {
+            stop_event: stop_raw,
+            thread: Some(thread),
+        });
+    }
+
+    fn stop_direct_child(&self) {
+        let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut state) = guard.take() {
+            let (_, state_dir) = self.active_paths();
+            let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
+            for _ in 0..20 {
+                if state.child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = state.child.kill();
+            let _ = state.child.wait();
+            let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
+            let _ = fs::remove_file(state_dir.join(HOST_STATUS_FILE));
+        }
+    }
+
+    pub(crate) fn restart_watcher(&self, app: &AppHandle) {
+        let _ = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.start_state_watcher(app.clone());
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let _ = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.stop_direct_child();
+    }
+
+    /// Returns `(identity_path, state_dir)` using `C:\ProgramData\AnyRemote\Server`
+    /// whenever the system service directory is accessible, or falling back to
+    /// the user's app config directory for zero-UAC DirectDesktop mode.
+    fn active_paths(&self) -> (PathBuf, PathBuf) {
+        let svc_root = Path::new(SERVICE_ROOT);
+        let svc_id = svc_root.join("protected").join("server.json");
+        let svc_state = svc_root.join("state");
+        if svc_id.is_file() && svc_state.is_dir() {
+            return (svc_id, svc_state);
+        }
+        (self.user_root.join("server.json"), self.user_root.clone())
+    }
+
+    fn open_trust(&self, server_name: &str) -> Result<std::sync::Arc<ServerTrust>, String> {
+        let (identity_path, state_dir) = self.active_paths();
+        fs::create_dir_all(&state_dir).map_err(|e| format!("无法创建被控状态目录：{e}"))?;
+        let identity = if identity_path.is_file() {
+            Identity::load(&identity_path).map_err(|e| format!("无法读取服务器身份：{e}"))?
+        } else {
+            let generated =
+                Identity::generate_server().map_err(|e| format!("无法生成服务器身份：{e}"))?;
+            generated
+                .save_atomic(&identity_path)
+                .map_err(|e| format!("无法保存服务器身份：{e}"))?;
+            generated
+        };
+        ServerTrust::open_directory(identity, server_name.to_owned(), state_dir)
+            .map_err(|e| format!("无法打开被控信任存储：{e}"))
+    }
+
+    fn load_config(&self) -> ServerConfig {
+        let (_, state_dir) = self.active_paths();
+        let path = state_dir.join(SERVER_CONFIG_FILE);
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ServerConfig>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn ensure_user_direct_host(&self, config: &ServerConfig) -> Result<(), String> {
+        let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.as_mut() {
+            if existing.child.try_wait().ok().flatten().is_none() && existing.config == *config {
+                return Ok(());
+            }
+            let (_, state_dir) = self.active_paths();
+            let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
+            for _ in 0..20 {
+                if existing.child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = existing.child.kill();
+            let _ = existing.child.wait();
+            let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
+            *guard = None;
+        }
+        if !config.enabled || config.mode != ServerMode::DirectDesktop {
+            return Ok(());
+        }
+        let (host_bin, _) = find_host_binary_and_repo();
+        let host_bin = host_bin.ok_or("未找到 anyremote-windows-host.exe，请先完成构建或安装。")?;
+        let (identity_path, state_dir) = self.active_paths();
+        let _ = self.open_trust(&config.server_name)?;
+        let launchers_path = state_dir.join("launchers.json");
+        if !launchers_path.is_file()
+            || fs::read(&launchers_path)
+                .ok()
+                .is_some_and(|b| b.trim_ascii() == br#"{"launchers":[]}"#)
+        {
+            let _ = fs::write(&launchers_path, b"[]\n");
+        }
+
+        let mut cmd = Command::new(&host_bin);
+        cmd.creation_flags(CREATE_NO_WINDOW.0)
+            .arg("--listen")
+            .arg(&config.listen_address)
+            .arg("--identity")
+            .arg(&identity_path)
+            .arg("--launchers")
+            .arg(&launchers_path)
+            .arg("--state-directory")
+            .arg(&state_dir)
+            .arg("--server-name")
+            .arg(&config.server_name);
+        if config.allow_desktop {
+            cmd.arg("--desktop");
+        }
+        if config.allow_app_search {
+            cmd.arg("--allow-app-search");
+        }
+        if config.allow_launch_by_path {
+            cmd.arg("--allow-launch-by-path");
+        }
+        if config.allow_app_audio {
+            cmd.arg("--allow-app-audio");
+        }
+        if config.allow_clipboard_exchange {
+            cmd.arg("--allow-clipboard-exchange");
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动本机被控服务进程：{e}"))?;
+        *guard = Some(DirectChildState {
+            child,
+            config: config.clone(),
+        });
+        Ok(())
+    }
+
+    fn readiness(&self) -> ExclusiveReadiness {
+        let (service_installed, service_running) = query_windows_service();
+        let idd_installed = query_idd_installed();
+        let rds_allowed = query_rds_allowed();
+        let pwsh_available = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").is_file()
+            || Command::new("pwsh.exe")
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .arg("-Version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+
+        let (host_bin, _) = find_host_binary_and_repo();
+        let source_dir = host_bin.as_ref().and_then(|p| p.parent());
+        let protected_bin = Path::new(SERVICE_ROOT).join("protected").join("bin");
+        let session_host_present = protected_bin
+            .join("anyremote-windows-session-host.exe")
+            .is_file()
+            || source_dir.is_some_and(|d| d.join("anyremote-windows-session-host.exe").is_file());
+        let provider_present = protected_bin
+            .join("anyremote_windows_session_provider.dll")
+            .is_file()
+            || source_dir
+                .is_some_and(|d| d.join("anyremote_windows_session_provider.dll").is_file());
+        let credential_configured = Path::new(SERVICE_ROOT)
+            .join("protected")
+            .join("credential.dpapi")
+            .is_file();
+
+        let ready = service_installed
+            && service_running
+            && idd_installed
+            && session_host_present
+            && provider_present
+            && credential_configured
+            && rds_allowed
+            && pwsh_available;
+
+        ExclusiveReadiness {
+            service_installed,
+            service_running,
+            idd_installed,
+            session_host_present,
+            provider_present,
+            credential_configured,
+            rds_allowed,
+            pwsh_available,
+            ready,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<LocalServerSnapshot, String> {
+        let config = self.load_config();
+        let trust = self.open_trust(&config.server_name)?;
+        let (_, state_dir) = self.active_paths();
+        let readiness = self.readiness();
+
+        // Check if our user-mode child is still alive.
+        let mut user_child_alive = false;
+        {
+            let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = guard.as_mut() {
+                if existing.child.try_wait().ok().flatten().is_none() {
+                    user_child_alive = true;
+                } else {
+                    *guard = None;
+                }
+            }
+        }
+
+        let host_status = fs::read(state_dir.join(HOST_STATUS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<HostStatusRecord>(&b).ok());
+        let svc_status = fs::read(state_dir.join(SERVICE_STATUS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ServiceStatusRecord>(&b).ok());
+
+        let active_clients_raw = host_status
+            .as_ref()
+            .map(|h| h.active_clients.as_slice())
+            .unwrap_or(&[]);
+
+        let (status, status_detail) = if !config.enabled {
+            ("stopped", "本机被控未开启".to_owned())
+        } else if readiness.service_running
+            && let Some(svc) = &svc_status
+            && svc.service_running
+        {
+            match svc.phase {
+                ServicePhase::PausedLocalTakeover => (
+                    "pausedLocalTakeover",
+                    "本机控制台已接回 · 点击「重新进入独占待命」可恢复虚拟屏被控".to_owned(),
+                ),
+                ServicePhase::Error => (
+                    "error",
+                    svc.last_error
+                        .clone()
+                        .unwrap_or_else(|| "被控服务启动失败".to_owned()),
+                ),
+                ServicePhase::DirectStarting | ServicePhase::ExclusiveStarting => (
+                    "starting",
+                    if config.mode == ServerMode::ExclusiveVirtual {
+                        "正在准备虚拟屏独占会话…".to_owned()
+                    } else {
+                        "正在启动当前桌面直连服务…".to_owned()
+                    },
+                ),
+                ServicePhase::DirectRunning | ServicePhase::ExclusiveReady => {
+                    if !active_clients_raw.is_empty() {
+                        (
+                            "connected",
+                            format!("已连接 {} 台远端控制设备", active_clients_raw.len()),
+                        )
+                    } else if config.mode == ServerMode::ExclusiveVirtual {
+                        ("running", "虚拟屏独占会话待命中".to_owned())
+                    } else {
+                        ("running", "当前桌面直连运行中".to_owned())
+                    }
+                }
+                ServicePhase::Stopped => ("stopped", "本机被控已停止".to_owned()),
+            }
+        } else if config.mode == ServerMode::ExclusiveVirtual && !readiness.service_running {
+            (
+                "error",
+                "虚拟屏独占会话需要先启用系统服务并保存 Windows 登录凭据".to_owned(),
+            )
+        } else if user_child_alive || host_status.is_some() {
+            if !active_clients_raw.is_empty() {
+                (
+                    "connected",
+                    format!("已连接 {} 台远端控制设备", active_clients_raw.len()),
+                )
+            } else {
+                ("running", "当前桌面直连运行中".to_owned())
+            }
+        } else {
+            ("starting", "正在启动本机被控…".to_owned())
+        };
+
+        let candidate_addresses = candidate_endpoints(&config.listen_address);
+        let primary_addr = candidate_addresses
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1:47990".to_owned());
+
+        let now = unix_now_ms();
+        let live_expiry = trust.active_pairing_expiry_ms();
+        let active_pairing = {
+            let mut cached = self
+                .cached_pairing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(exp) = live_expiry
+                && let Some(entry) = cached.as_ref()
+                && entry.expires_at_ms == exp
+                && now < exp
+            {
+                Some(ActivePairingView {
+                    code: entry.code.clone(),
+                    uri: format_pairing_uri(
+                        &primary_addr,
+                        trust.server_fingerprint(),
+                        &entry.code,
+                        &config.server_name,
+                    ),
+                    addresses: candidate_addresses.clone(),
+                    expires_at_ms: exp,
+                })
+            } else {
+                *cached = None;
+                None
+            }
+        };
+
+        let authorized_clients = trust
+            .list_clients()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|c| {
+                let live = active_clients_raw
+                    .iter()
+                    .find(|a| a.peer_id.eq_ignore_ascii_case(&c.fingerprint));
+                AuthorizedClientView {
+                    id: c.id,
+                    name: c.name,
+                    fingerprint: c.fingerprint,
+                    paired_at_ms: c.paired_at_ms,
+                    last_connected_at_ms: c.last_connected_at_ms,
+                    online: live.is_some(),
+                    remote_address: live.map(|a| a.remote_address.clone()),
+                }
+            })
+            .collect();
+
+        Ok(LocalServerSnapshot {
+            config,
+            status,
+            status_detail,
+            auto_start_user_login: query_user_autostart(),
+            server_fingerprint: trust.server_fingerprint().to_owned(),
+            candidate_addresses,
+            active_client_count: active_clients_raw.len(),
+            active_pairing,
+            authorized_clients,
+            exclusive_readiness: readiness,
+        })
+    }
+
+    pub(crate) fn save_config(
+        &self,
+        draft: ServerConfigDraft,
+    ) -> Result<LocalServerSnapshot, String> {
+        let _guard = self.op_lock.lock().map_err(|_| "被控配置正在更新中。")?;
+        let name = draft.server_name.trim().to_owned();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err("请填写有效的本机名称。".into());
+        }
+        if !draft.allow_desktop && !draft.allow_app_search && !draft.allow_launch_by_path {
+            return Err("请至少保留一项访问权限（桌面与窗口发现、应用搜索或按路径启动）。".into());
+        }
+        let listen: SocketAddr = draft
+            .listen_address
+            .trim()
+            .parse()
+            .ok()
+            .filter(|a: &SocketAddr| a.port() != 0)
+            .ok_or("监听地址格式无效，请输入例如 0.0.0.0:47990。")?;
+
+        if let Some(autostart) = draft.auto_start_user_login {
+            set_user_autostart(autostart)?;
+        }
+
+        let previous = self.load_config();
+        let next = ServerConfig {
+            enabled: draft.enabled,
+            mode: draft.mode,
+            server_name: name,
+            listen_address: listen.to_string(),
+            allow_desktop: draft.allow_desktop,
+            allow_app_search: draft.allow_app_search,
+            allow_launch_by_path: draft.allow_launch_by_path,
+            allow_app_audio: draft.allow_app_audio,
+            allow_clipboard_exchange: draft.allow_clipboard_exchange,
+            auto_rearm_exclusive: draft.auto_rearm_exclusive,
+            exclusive_user: draft
+                .exclusive_user
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or(previous.exclusive_user),
+            exclusive_domain: draft
+                .exclusive_domain
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or(previous.exclusive_domain),
+            owner_sid: previous.owner_sid.or_else(|| current_user_sid().ok()),
+        };
+
+        let (_, state_dir) = self.active_paths();
+        write_json_atomic(&state_dir.join(SERVER_CONFIG_FILE), &next)?;
+
+        let (_, service_running) = query_windows_service();
+        if service_running && state_dir.starts_with(SERVICE_ROOT) {
+            // Ensure no duplicate user-mode direct child holds the UDP port.
+            self.stop_direct_child();
+        } else if next.mode == ServerMode::DirectDesktop {
+            self.ensure_user_direct_host(&next)?;
+        } else {
+            self.stop_direct_child();
+        }
+
+        self.snapshot()
+    }
+
+    pub(crate) fn generate_pairing_code(&self) -> Result<LocalServerSnapshot, String> {
+        let _guard = self.op_lock.lock().map_err(|_| "被控配置正忙。")?;
+        let config = self.load_config();
+        let trust = self.open_trust(&config.server_name)?;
+        let issued = trust
+            .issue_pairing_code(Duration::from_secs(300))
+            .map_err(|e| format!("生成配对码失败：{e}"))?;
+        {
+            let mut cached = self
+                .cached_pairing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *cached = Some(CachedPairing {
+                code: issued.code,
+                expires_at_ms: issued.expires_at_ms,
+            });
+        }
+        self.snapshot()
+    }
+
+    pub(crate) fn clear_pairing_code(&self) -> Result<LocalServerSnapshot, String> {
+        let _guard = self.op_lock.lock().map_err(|_| "被控配置正忙。")?;
+        let config = self.load_config();
+        let trust = self.open_trust(&config.server_name)?;
+        trust.clear_pairing_code().map_err(|e| e.to_string())?;
+        *self
+            .cached_pairing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.snapshot()
+    }
+
+    pub(crate) fn revoke_client(&self, client_id: &str) -> Result<LocalServerSnapshot, String> {
+        let _guard = self.op_lock.lock().map_err(|_| "被控配置正忙。")?;
+        let config = self.load_config();
+        let trust = self.open_trust(&config.server_name)?;
+        trust
+            .revoke_client(client_id)
+            .map_err(|e| format!("吊销设备失败：{e}"))?;
+        self.snapshot()
+    }
+
+    pub(crate) fn disconnect_clients(&self) -> Result<LocalServerSnapshot, String> {
+        let (_, state_dir) = self.active_paths();
+        let _ = fs::write(state_dir.join(DISCONNECT_CLIENTS_SIGNAL), b"disconnect");
+        self.snapshot()
+    }
+
+    pub(crate) fn send_service_action(&self, action: &str) -> Result<LocalServerSnapshot, String> {
+        let (_, state_dir) = self.active_paths();
+        let cmd = serde_json::json!({
+            "id": unix_now_ms(),
+            "action": action,
+        });
+        write_json_atomic(&state_dir.join(SERVICE_COMMAND_FILE), &cmd)?;
+        self.snapshot()
+    }
+
+    pub(crate) async fn setup_service(
+        &self,
+        draft: SetupServiceDraft,
+    ) -> Result<LocalServerSnapshot, String> {
+        let (host_bin, repo_root) = find_host_binary_and_repo();
+        let host_bin = host_bin.ok_or("未找到 anyremote-windows-host.exe，无法安装系统服务。")?;
+        let owner_sid = current_user_sid()?;
+
+        // Persist user/domain choice before migrating/configuring service.
+        let mut cfg = self.load_config();
+        if let Some(u) = draft.exclusive_user.filter(|s| !s.trim().is_empty()) {
+            cfg.exclusive_user = Some(u.trim().to_owned());
+        }
+        if let Some(d) = draft.exclusive_domain.filter(|s| !s.trim().is_empty()) {
+            cfg.exclusive_domain = Some(d.trim().to_owned());
+        }
+        cfg.owner_sid = Some(owner_sid.clone());
+        let (_, current_state_dir) = self.active_paths();
+        let _ = self.open_trust(&cfg.server_name)?;
+        write_json_atomic(&current_state_dir.join(SERVER_CONFIG_FILE), &cfg)?;
+
+        let cred_temp_path = if let Some(password) = draft.password.filter(|s| !s.is_empty()) {
+            let encrypted = dpapi_encrypt_machine_password(&password)?;
+            fs::create_dir_all(&self.user_root).map_err(|e| e.to_string())?;
+            let path = self
+                .user_root
+                .join(format!(".cred-setup-{}.dpapi", unix_now_ms()));
+            fs::write(&path, &encrypted).map_err(|e| format!("无法暂存加密凭据：{e}"))?;
+            Some(path)
+        } else {
+            None
+        };
+
+        // Stop any user-mode direct host before the service claims the listen port.
+        self.stop_direct_child();
+
+        let source_bin_dir = host_bin.parent().map(Path::to_path_buf);
+        let seed_dir = self.user_root.clone();
+        let enable_rds = draft.enable_rds;
+        let cred_for_cleanup = cred_temp_path.clone();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut args = format!(
+                "--setup-service --config-root \"{SERVICE_ROOT}\" --owner-sid \"{owner_sid}\" --seed-state-dir \"{}\"",
+                seed_dir.display()
+            );
+            if let Some(bin_dir) = source_bin_dir {
+                args.push_str(&format!(" --source-bin-dir \"{}\"", bin_dir.display()));
+            }
+            if let Some(repo) = repo_root {
+                args.push_str(&format!(" --repo-root \"{}\"", repo.display()));
+            }
+            if let Some(cred) = cred_temp_path {
+                args.push_str(&format!(" --dpapi-credential-file \"{}\"", cred.display()));
+            }
+            if enable_rds {
+                args.push_str(" --enable-rds");
+            }
+            run_elevated_and_wait(&host_bin, &args)
+        })
+        .await
+        .map_err(|e| format!("等待系统服务安装失败：{e}"))?;
+
+        if let Some(cred) = cred_for_cleanup {
+            let _ = fs::remove_file(cred);
+        }
+        outcome?;
+        std::thread::sleep(Duration::from_millis(250));
+        self.snapshot()
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn get_local_server_snapshot(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.snapshot()
+}
+
+#[tauri::command]
+pub(crate) async fn save_local_server_config(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+    draft: ServerConfigDraft,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.save_config(draft)
+}
+
+#[tauri::command]
+pub(crate) async fn generate_local_pairing_code(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.generate_pairing_code()
+}
+
+#[tauri::command]
+pub(crate) async fn clear_local_pairing_code(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.clear_pairing_code()
+}
+
+#[tauri::command]
+pub(crate) async fn export_local_pairing_bundle(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+    device_name: String,
+) -> Result<Option<PathBuf>, String> {
+    authorize(&view, None)?;
+    let config = server.load_config();
+    let safe_file: String = config
+        .server_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let default_name = format!(
+        "{}.anyremote.json",
+        if safe_file.trim().is_empty() {
+            "remote"
+        } else {
+            safe_file.trim()
+        }
+    );
+    let Some(destination) = save_pairing_bundle_file(view, default_name).await? else {
+        return Ok(None);
+    };
+    let trust = server.open_trust(&config.server_name)?;
+    let addresses = candidate_endpoints(&config.listen_address);
+    let (_, bundle) = trust
+        .issue_pairing_bundle(&device_name, addresses)
+        .map_err(|e| format!("生成配对包失败：{e}"))?;
+    bundle
+        .save_atomic(&destination)
+        .map_err(|e| format!("保存配对包失败：{e}"))?;
+    Ok(Some(destination))
+}
+
+#[tauri::command]
+pub(crate) async fn revoke_local_authorized_client(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+    client_id: String,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.revoke_client(&client_id)
+}
+
+#[tauri::command]
+pub(crate) async fn disconnect_local_server_clients(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    server.disconnect_clients()
+}
+
+#[tauri::command]
+pub(crate) async fn control_local_server_session(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+    action: String,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    if !matches!(
+        action.as_str(),
+        "rearmExclusive" | "returnControl" | "restart"
+    ) {
+        return Err("不支持的会话操作。".into());
+    }
+    server.send_service_action(&action)
+}
+
+#[tauri::command]
+pub(crate) async fn setup_local_server_service(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+    draft: SetupServiceDraft,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    let snapshot = server.setup_service(draft).await?;
+    server.restart_watcher(view.app_handle());
+    Ok(snapshot)
+}
+
+pub(crate) fn disconnect_from_tray(app: &AppHandle) {
+    if let Some(server) = app.try_state::<LocalServer>() {
+        let _ = server.disconnect_clients();
+        let _ = server.send_service_action("returnControl");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn user_state_pairing_and_revocation_round_trip() {
+        let temp = TempDir::new().expect("tempdir");
+        let server = LocalServer {
+            user_root: temp.path().join("server"),
+            direct_child: Mutex::new(None),
+            cached_pairing: Mutex::new(None),
+            watcher: Mutex::new(None),
+            op_lock: Mutex::new(()),
+        };
+        let (_, state_dir) = (
+            server.user_root.join("server.json"),
+            server.user_root.clone(),
+        );
+        fs::create_dir_all(&state_dir).expect("state dir");
+        let id = Identity::generate_server().expect("server identity");
+        id.save_atomic(&server.user_root.join("server.json"))
+            .expect("save identity");
+        let trust =
+            ServerTrust::open_directory(id, "LAB-HOST".to_owned(), state_dir).expect("trust");
+        let issued = trust
+            .issue_pairing_code(Duration::from_secs(300))
+            .expect("issue code");
+        assert_eq!(issued.code.len(), 14);
+        assert!(trust.active_pairing_expiry_ms().is_some());
+
+        let (client, bundle) = trust
+            .issue_pairing_bundle("Laptop", vec!["192.168.1.9:47990".to_owned()])
+            .expect("issue bundle");
+        assert_eq!(bundle.name, "LAB-HOST");
+        assert_eq!(trust.list_clients().expect("list").len(), 1);
+
+        assert!(trust.revoke_client(&client.id).expect("revoke"));
+        assert!(trust.list_clients().expect("list after revoke").is_empty());
+        drop(server);
+    }
+}

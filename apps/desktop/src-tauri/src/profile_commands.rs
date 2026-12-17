@@ -5,12 +5,40 @@ use crate::{
     profiles::{Profile, ProfileDraft, ProfileStore},
     remote::RemoteConfig,
 };
-use std::{path::PathBuf, sync::Mutex};
+use anyremote_session::{ImportedCredential, pair_online, parse_pairing_uri};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+use uuid::Uuid;
 
 pub(crate) struct Profiles {
     store: ProfileStore,
     changes: Mutex<()>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairProfileDraft {
+    #[serde(default)]
+    pub name: String,
+    pub pairing_input: String,
+    #[serde(default)]
+    pub pairing_code: String,
+    #[serde(default = "default_auto_connect")]
+    pub auto_connect: bool,
+}
+
+fn default_auto_connect() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InspectedCredential {
+    pub path: PathBuf,
+    pub is_bundle: bool,
+    pub suggested_name: Option<String>,
+    pub suggested_address: Option<String>,
 }
 
 fn config(profile: &Profile) -> RemoteConfig {
@@ -20,6 +48,13 @@ fn config(profile: &Profile) -> RemoteConfig {
         profile.address,
         profile.identity_path.clone(),
     )
+}
+
+fn local_client_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Windows 客户端".to_owned())
 }
 
 impl Profiles {
@@ -60,6 +95,18 @@ impl Profiles {
             .lock()
             .map_err(|_| "远端配置暂时不可用。".into())
     }
+
+    fn store_managed_identity(
+        &self,
+        identity: &anyremote_session::Identity,
+    ) -> Result<PathBuf, String> {
+        let dir = self.store.config_dir().join("identities");
+        let file = dir.join(format!("{}.json", Uuid::new_v4()));
+        identity
+            .save_atomic(&file)
+            .map_err(|error| format!("无法保存配对身份文件：{error}"))?;
+        Ok(file)
+    }
 }
 
 #[tauri::command]
@@ -77,15 +124,117 @@ pub(crate) async fn save_remote_profile(
     host: State<'_, Host>,
     profiles: State<'_, Profiles>,
     id: Option<String>,
-    draft: ProfileDraft,
+    mut draft: ProfileDraft,
 ) -> Result<Profile, String> {
     authorize(&view, None)?;
     let _change = profiles.changing()?;
+    if let Ok(ImportedCredential::Bundle(bundle)) = ImportedCredential::load(&draft.identity_path) {
+        if draft.name.trim().is_empty() {
+            draft.name = bundle.name;
+        }
+        if draft.address.trim().is_empty()
+            && let Some(first_addr) = bundle.addresses.first()
+        {
+            draft.address = first_addr.clone();
+        }
+        draft.identity_path = profiles.store_managed_identity(&bundle.identity)?;
+    }
     let profile = profiles.store.save(id.as_deref(), draft, |profile| {
         host.check_remote_update(&config(profile))
     })?;
     host.install_remote(view.app_handle(), config(&profile), false)?;
     Ok(profile)
+}
+
+#[tauri::command]
+pub(crate) async fn pair_remote_profile(
+    view: WebviewWindow,
+    host: State<'_, Host>,
+    profiles: State<'_, Profiles>,
+    draft: PairProfileDraft,
+) -> Result<Profile, String> {
+    authorize(&view, None)?;
+    let input = draft.pairing_input.trim();
+    let (address, expected_fp, code, uri_name) = if input
+        .to_ascii_lowercase()
+        .starts_with("anyremote://pair?")
+    {
+        let parsed = parse_pairing_uri(input).map_err(|e| e.to_string())?;
+        (
+            parsed.address,
+            parsed.server_fingerprint,
+            parsed.code,
+            parsed.name,
+        )
+    } else {
+        let address: SocketAddr = input
+            .parse()
+            .ok()
+            .filter(|addr: &SocketAddr| addr.port() != 0)
+            .ok_or("请输入有效的连接地址（例如 192.168.1.10:47990）或粘贴 anyremote://pair?... 配对链接。")?;
+        let code = if !draft.pairing_code.trim().is_empty() {
+            draft.pairing_code.trim().to_owned()
+        } else {
+            return Err("请输入被控端显示的 12 位一次性配对码。".into());
+        };
+        (address, None, code, None)
+    };
+
+    let paired = pair_online(
+        address,
+        &code,
+        expected_fp.as_deref(),
+        &local_client_device_name(),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+
+    let _change = profiles.changing()?;
+    let identity_path = profiles.store_managed_identity(&paired.identity)?;
+    let chosen_name = if !draft.name.trim().is_empty() {
+        draft.name.trim().to_owned()
+    } else if let Some(name) = uri_name.filter(|s| !s.trim().is_empty()) {
+        name
+    } else if !paired.server_name.trim().is_empty() {
+        paired.server_name
+    } else {
+        address.to_string()
+    };
+    let profile = profiles.store.save(
+        None,
+        ProfileDraft {
+            name: chosen_name,
+            address: address.to_string(),
+            identity_path,
+            auto_connect: draft.auto_connect,
+        },
+        |profile| host.check_remote_update(&config(profile)),
+    )?;
+    host.install_remote(view.app_handle(), config(&profile), false)?;
+    Ok(profile)
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_remote_identity(
+    view: WebviewWindow,
+    path: PathBuf,
+) -> Result<InspectedCredential, String> {
+    authorize(&view, None)?;
+    match ImportedCredential::load(&path) {
+        Ok(ImportedCredential::Bundle(bundle)) => Ok(InspectedCredential {
+            path,
+            is_bundle: true,
+            suggested_name: Some(bundle.name),
+            suggested_address: bundle.addresses.into_iter().next(),
+        }),
+        Ok(ImportedCredential::Identity(_)) => Ok(InspectedCredential {
+            path,
+            is_bundle: false,
+            suggested_name: None,
+            suggested_address: None,
+        }),
+        Err(error) => Err(format!("无法读取该文件：{error}")),
+    }
 }
 
 #[tauri::command]

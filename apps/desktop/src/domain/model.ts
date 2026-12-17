@@ -23,6 +23,120 @@ export const remoteProfileSchema = z.object({
 });
 export type RemoteProfile = z.infer<typeof remoteProfileSchema>;
 export type RemoteProfileDraft = Omit<RemoteProfile, 'id'> & { id?: string };
+
+export interface PairRemoteDraft {
+  name?: string;
+  pairingInput: string;
+  pairingCode?: string;
+  autoConnect: boolean;
+}
+
+export const inspectedCredentialSchema = z.object({
+  path: z.string(),
+  isBundle: z.boolean(),
+  suggestedName: z.string().nullable().optional(),
+  suggestedAddress: z.string().nullable().optional(),
+});
+export type InspectedCredential = z.infer<typeof inspectedCredentialSchema>;
+
+export const serverModeSchema = z.enum(['directDesktop', 'exclusiveVirtual']);
+export type ServerMode = z.infer<typeof serverModeSchema>;
+
+export const serverConfigSchema = z.object({
+  enabled: z.boolean(),
+  mode: serverModeSchema,
+  serverName: z.string(),
+  listenAddress: z.string(),
+  allowDesktop: z.boolean(),
+  allowAppSearch: z.boolean(),
+  allowLaunchByPath: z.boolean(),
+  allowAppAudio: z.boolean(),
+  allowClipboardExchange: z.boolean(),
+  autoRearmExclusive: z.boolean(),
+  exclusiveUser: z.string().nullable().optional(),
+  exclusiveDomain: z.string().nullable().optional(),
+  ownerSid: z.string().nullable().optional(),
+});
+export type ServerConfig = z.infer<typeof serverConfigSchema>;
+
+export interface ServerConfigDraft {
+  enabled: boolean;
+  mode: ServerMode;
+  serverName: string;
+  listenAddress: string;
+  allowDesktop: boolean;
+  allowAppSearch: boolean;
+  allowLaunchByPath: boolean;
+  allowAppAudio: boolean;
+  allowClipboardExchange: boolean;
+  autoRearmExclusive: boolean;
+  exclusiveUser?: string | null;
+  exclusiveDomain?: string | null;
+  autoStartUserLogin?: boolean;
+}
+
+export const activePairingViewSchema = z.object({
+  code: z.string(),
+  uri: z.string(),
+  addresses: z.array(z.string()),
+  expiresAtMs: z.number().nonnegative(),
+});
+export type ActivePairingView = z.infer<typeof activePairingViewSchema>;
+
+export const authorizedClientViewSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  fingerprint: z.string(),
+  pairedAtMs: z.number().nonnegative(),
+  lastConnectedAtMs: z.number().nonnegative().nullable().optional(),
+  online: z.boolean(),
+  remoteAddress: z.string().nullable().optional(),
+});
+export type AuthorizedClientView = z.infer<typeof authorizedClientViewSchema>;
+
+export const exclusiveReadinessSchema = z.object({
+  serviceInstalled: z.boolean(),
+  serviceRunning: z.boolean(),
+  iddInstalled: z.boolean(),
+  sessionHostPresent: z.boolean(),
+  providerPresent: z.boolean(),
+  credentialConfigured: z.boolean(),
+  rdsAllowed: z.boolean(),
+  pwshAvailable: z.boolean(),
+  ready: z.boolean(),
+});
+export type ExclusiveReadiness = z.infer<typeof exclusiveReadinessSchema>;
+
+export const localServerStatusSchema = z.enum([
+  'stopped',
+  'starting',
+  'running',
+  'connected',
+  'pausedLocalTakeover',
+  'error',
+]);
+export type LocalServerStatus = z.infer<typeof localServerStatusSchema>;
+
+export const localServerSnapshotSchema = z.object({
+  config: serverConfigSchema,
+  status: localServerStatusSchema,
+  statusDetail: z.string(),
+  autoStartUserLogin: z.boolean(),
+  serverFingerprint: z.string(),
+  candidateAddresses: z.array(z.string()),
+  activeClientCount: z.number().int().nonnegative(),
+  activePairing: activePairingViewSchema.nullable(),
+  authorizedClients: z.array(authorizedClientViewSchema),
+  exclusiveReadiness: exclusiveReadinessSchema,
+});
+export type LocalServerSnapshot = z.infer<typeof localServerSnapshotSchema>;
+
+export interface SetupServiceDraft {
+  password?: string;
+  exclusiveUser?: string;
+  exclusiveDomain?: string;
+  enableRds: boolean;
+}
 export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),
   value: z.number().int().min(0).max(100),

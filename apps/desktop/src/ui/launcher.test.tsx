@@ -15,12 +15,17 @@ import type {
   AssetKind,
   Backend,
   DirectorySnapshot,
+  InspectedCredential,
+  LocalServerSnapshot,
+  PairRemoteDraft,
   RemoteProfileDraft,
   RemoteProfile,
+  ServerConfigDraft,
 } from '../domain/model';
 import type {
   ClientGateway,
   ClipboardExchange,
+  LocalServerGateway,
   OpenedWindow,
 } from '../domain/gateway';
 import type { RemoteLaunchTarget, RemoteSearchResults } from '../domain/model';
@@ -1459,5 +1464,242 @@ describe('Carbon launcher', () => {
     expect(
       within(preview()).getByAltText('Workspace notes.txt的缩略图'),
     ).toBeInTheDocument();
+  });
+});
+
+describe('online pairing and unified local server panel', () => {
+  it('supports one-time pairing links/codes and auto-fills single-file pairing bundles', async () => {
+    const { replace, gateway, user } = await setup();
+    const pair = vi.fn(
+      async (draft: PairRemoteDraft): Promise<RemoteProfile> => ({
+        id: 'paired-1',
+        name: draft.name ?? '客厅主机',
+        address: '192.168.1.25:47990',
+        identityPath: 'C:/managed/paired-1.json',
+        autoConnect: draft.autoConnect,
+      }),
+    );
+    const inspectIdentity = vi.fn(
+      async (path: string): Promise<InspectedCredential> => ({
+        path,
+        isBundle: true,
+        suggestedName: '工作室渲染机',
+        suggestedAddress: '10.0.0.8:47990',
+      }),
+    );
+    Object.assign(gateway.remotes, { pair, inspectIdentity });
+    replace({
+      ...remoteDirectory,
+      backends: [],
+      applications: [],
+      windows: [],
+      mappings: [],
+    });
+
+    await user.click(screen.getByRole('button', { name: '添加远端' }));
+    expect(
+      screen.getByRole('tab', { name: '配对码连接', selected: true }),
+    ).toBeInTheDocument();
+
+    const uri =
+      'anyremote://pair?addr=192.168.1.25:47990&fp=abcd1234&code=wxyz-2345-6789&name=%E5%AE%A2%E5%8E%85%E4%B8%BB%E6%9C%BA';
+    const addrField = screen.getByLabelText('地址或链接');
+    fireEvent.change(addrField, { target: { value: uri } });
+    expect(screen.getByLabelText('一次性配对码')).toHaveValue('WXYZ-2345-6789');
+    expect(screen.getByLabelText('名称')).toHaveValue('客厅主机');
+
+    await user.click(screen.getByRole('button', { name: '配对并连接' }));
+    expect(pair).toHaveBeenCalledExactlyOnceWith({
+      name: '客厅主机',
+      pairingInput: uri,
+      pairingCode: 'WXYZ-2345-6789',
+      autoConnect: true,
+    });
+    expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('paired-1');
+    expect(query()).toHaveFocus();
+
+    // Verify bundle auto-fill on the file import tab.
+    await user.click(screen.getByRole('button', { name: '添加远端' }));
+    await user.click(
+      screen.getByRole('tab', { name: '导入配对包 / 身份文件' }),
+    );
+    gateway.remotes.pickIdentity.mockResolvedValueOnce(
+      'C:/downloads/studio.anyremote.json',
+    );
+    await user.click(screen.getByRole('button', { name: '选择身份文件' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('名称')).toHaveValue('工作室渲染机'),
+    );
+    expect(screen.getByLabelText('连接地址')).toHaveValue('10.0.0.8:47990');
+    await user.click(screen.getByRole('button', { name: '保存并连接' }));
+    expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
+      name: '工作室渲染机',
+      address: '10.0.0.8:47990',
+      identityPath: 'C:/downloads/studio.anyremote.json',
+      autoConnect: true,
+    });
+  });
+
+  it('manages local server modes, pairing codes, client revocation and exclusive re-arming', async () => {
+    const { replace, gateway, user } = await setup();
+    let openServerFromTray!: () => void;
+    let serverState: LocalServerSnapshot = {
+      config: {
+        enabled: false,
+        mode: 'directDesktop',
+        serverName: 'WORKSTATION',
+        listenAddress: '0.0.0.0:47990',
+        allowDesktop: true,
+        allowAppSearch: true,
+        allowLaunchByPath: false,
+        allowAppAudio: true,
+        allowClipboardExchange: true,
+        autoRearmExclusive: false,
+        exclusiveUser: 'vilicvane',
+        exclusiveDomain: '.',
+      },
+      status: 'stopped',
+      statusDetail: '本机被控未开启',
+      autoStartUserLogin: false,
+      serverFingerprint: '0123456789abcdef0123456789abcdef',
+      candidateAddresses: ['192.168.1.50:47990'],
+      activeClientCount: 0,
+      activePairing: null,
+      authorizedClients: [
+        {
+          id: 'client-1',
+          name: 'MacBook',
+          fingerprint: 'fedcba9876543210fedcba9876543210',
+          pairedAtMs: 1700000000000,
+          online: true,
+          remoteAddress: '192.168.1.60:55112',
+        },
+      ],
+      exclusiveReadiness: {
+        serviceInstalled: true,
+        serviceRunning: true,
+        iddInstalled: true,
+        sessionHostPresent: true,
+        providerPresent: true,
+        credentialConfigured: true,
+        rdsAllowed: true,
+        pwshAvailable: true,
+        ready: true,
+      },
+    };
+
+    const localServer: LocalServerGateway = {
+      snapshot: vi.fn(async () => serverState),
+      saveConfig: vi.fn(async (draft: ServerConfigDraft) => {
+        serverState = {
+          ...serverState,
+          config: { ...serverState.config, ...draft },
+          status: draft.enabled ? 'running' : 'stopped',
+          statusDetail: draft.enabled ? '当前桌面直连运行中' : '本机被控未开启',
+        };
+        return serverState;
+      }),
+      generatePairingCode: vi.fn(async () => {
+        serverState = {
+          ...serverState,
+          activePairing: {
+            code: 'ABCD-EFGH-JKLM',
+            uri: 'anyremote://pair?addr=192.168.1.50:47990&fp=0123&code=ABCD-EFGH-JKLM&name=WORKSTATION',
+            addresses: ['192.168.1.50:47990'],
+            expiresAtMs: Date.now() + 300_000,
+          },
+        };
+        return serverState;
+      }),
+      clearPairingCode: vi.fn(async () => {
+        serverState = { ...serverState, activePairing: null };
+        return serverState;
+      }),
+      exportPairingBundle: vi.fn(
+        async () => 'C:/temp/WORKSTATION.anyremote.json',
+      ),
+      revokeClient: vi.fn(async (clientId: string) => {
+        serverState = {
+          ...serverState,
+          authorizedClients: serverState.authorizedClients.filter(
+            (c) => c.id !== clientId,
+          ),
+        };
+        return serverState;
+      }),
+      disconnectClients: vi.fn(async () => serverState),
+      controlSession: vi.fn(async () => {
+        serverState = {
+          ...serverState,
+          status: 'running',
+          statusDetail: '虚拟屏独占会话待命中',
+        };
+        return serverState;
+      }),
+      setupService: vi.fn(async () => serverState),
+      subscribeOpen: vi.fn(async (listener: () => void) => {
+        openServerFromTray = listener;
+        return () => {};
+      }),
+    };
+
+    Object.assign(gateway, { localServer });
+    replace(remoteDirectory);
+    await waitFor(() =>
+      expect(localServer.subscribeOpen).toHaveBeenCalledOnce(),
+    );
+
+    // Open via tray callback and verify ordinary-window mode.
+    act(() => openServerFromTray());
+    expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('remotes');
+    expect(
+      await screen.findByRole('button', { name: '开启被控' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '开启被控' }));
+    expect(localServer.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: true, mode: 'directDesktop' }),
+    );
+    expect(
+      await screen.findByRole('button', { name: '停止被控' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '生成一次性配对码' }));
+    expect(await screen.findByLabelText('当前配对码')).toHaveTextContent(
+      'ABCD-EFGH-JKLM',
+    );
+
+    await user.click(screen.getByRole('button', { name: '吊销 MacBook' }));
+    expect(localServer.revokeClient).toHaveBeenCalledExactlyOnceWith(
+      'client-1',
+    );
+    await waitFor(() =>
+      expect(screen.queryByText('MacBook')).not.toBeInTheDocument(),
+    );
+
+    // Simulate local physical takeover and re-arming exclusive mode.
+    serverState = {
+      ...serverState,
+      config: { ...serverState.config, mode: 'exclusiveVirtual' },
+      status: 'pausedLocalTakeover',
+      statusDetail: '本机控制台已接回',
+    };
+    await user.click(screen.getByRole('button', { name: '刷新被控状态' }));
+    const rearm = await screen.findByRole('button', {
+      name: '重新进入独占待命',
+    });
+    await user.click(rearm);
+    expect(localServer.controlSession).toHaveBeenCalledExactlyOnceWith(
+      'rearmExclusive',
+    );
+
+    // Switch tab to remote connections and Escape back to search.
+    await user.click(screen.getByRole('tab', { name: '远端连接' }));
+    expect(
+      await screen.findByRole('button', { name: '添加远端' }),
+    ).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('search');
+    expect(query()).toHaveFocus();
   });
 });

@@ -35,6 +35,7 @@ import { AppIcon } from './primitives';
 import type { RunAction } from './window-card';
 import { WindowThumbnail } from './window-thumbnail';
 import { RemoteProfiles } from './remote-profiles';
+import { ServerPanel } from './server-panel';
 import { RemoteMenu } from './remote-menu';
 import { useWindowAssets } from './use-window-assets';
 import type { VisibleWindowAssets } from '../state/window-assets';
@@ -208,7 +209,9 @@ export function Launcher({
   const [menuDisplayId, setMenuDisplayId] = useState<string>();
   const returnToMenuButton = useRef<string | null>(null);
   const pageScroll = useRef<number | null>(null);
-  const [remotePage, setRemotePage] = useState<'add' | 'manage' | null>(null);
+  const [remotePage, setRemotePage] = useState<
+    'add' | 'manage' | 'server' | null
+  >(null);
   const [transfers, setTransfers] = useState(new Map<string, string>());
   const [notice, setNotice] = useState<{ token: string; text: string } | null>(
     null,
@@ -393,6 +396,31 @@ export function Launcher({
       leave();
     };
   }, []);
+
+  useEffect(() => {
+    const localServer = gateway.localServer;
+    if (!localServer?.subscribeOpen) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void localServer
+      .subscribeOpen(() => {
+        if (disposed) return;
+        interaction.current++;
+        setTargetId(null);
+        setMenuId(null);
+        setRemotePage('server');
+        void gateway.setLauncherPage?.('remotes');
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [gateway, gateway.localServer]);
 
   useLayoutEffect(() => {
     if (targetId && firstActionId) {
@@ -802,12 +830,24 @@ export function Launcher({
     );
   }
 
-  if (remotePage && profiles)
+  if (remotePage === 'server' && gateway.localServer)
+    return (
+      <ServerPanel
+        localServer={gateway.localServer}
+        onOpenRemotes={profiles ? () => setRemotePage('manage') : undefined}
+        close={() => navigateRemotePage(null)}
+      />
+    );
+
+  if ((remotePage === 'add' || remotePage === 'manage') && profiles)
     return (
       <RemoteProfiles
         remotes={profiles}
         backends={snapshot.backends}
         startWithForm={remotePage === 'add'}
+        onOpenServer={
+          gateway.localServer ? () => setRemotePage('server') : undefined
+        }
         close={() => navigateRemotePage(null)}
       />
     );
@@ -875,6 +915,15 @@ export function Launcher({
             onClick={() => navigateRemotePage('manage')}
           >
             管理远端
+          </button>
+        )}
+        {gateway.localServer && (
+          <button
+            type="button"
+            className="launcher-footer-button remote-manage"
+            onClick={() => navigateRemotePage('server')}
+          >
+            本机被控
           </button>
         )}
       </div>
