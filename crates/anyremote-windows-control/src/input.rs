@@ -611,6 +611,29 @@ impl InputController {
         self.buttons.contains(button)
     }
 
+    /// Reports whether the source window's UI queue, the foreground UI queue, or
+    /// this controller's witnessed out-of-process drag broker currently holds
+    /// native mouse capture for an owned left-button drag on `source`.
+    ///
+    /// This read-only query sends no window messages and confers no input
+    /// authority; subsequent movement or release calls revalidate live capture.
+    pub fn has_active_drag_capture(&self, source: &WindowSnapshot) -> bool {
+        if gui_info(source.thread_id).is_ok_and(|info| !info.hwndCapture.0.is_null())
+            || gui_info(0).is_ok_and(|info| !info.hwndCapture.0.is_null())
+        {
+            return true;
+        }
+
+        self.only_left_owned()
+            && self.target().id() == source.id
+            && self
+                .system_drag
+                .borrow()
+                .as_ref()
+                .and_then(system_drag::Drag::detached_broker_capture)
+                .is_some()
+    }
+
     /// Starts the user's explicit click on a visible, enabled target that need
     /// not yet be foreground. Never call this for hover, focus, or a synthetic
     /// activation gesture: it inserts exactly the requested real button DOWN.
@@ -891,9 +914,16 @@ impl InputController {
             gui_info(current.thread_id)?.hwndCapture,
             gui_info(0)?.hwndCapture,
         ];
-        let route = system_drag::capture_route(captures, |hwnd| {
-            self.keyboard.backend().contains_native(hwnd)
-        })?;
+        let route = system_drag::capture_route_with_broker(
+            captures,
+            || {
+                self.system_drag
+                    .borrow()
+                    .as_ref()
+                    .and_then(system_drag::Drag::detached_broker_capture)
+            },
+            |hwnd| self.keyboard.backend().contains_native(hwnd),
+        )?;
         let system_drag::CaptureRoute::System(receiver) = route else {
             return Ok(false);
         };
@@ -1501,9 +1531,20 @@ impl InputController {
         let _dpi = DpiScope::new()?;
         let source_gui = gui_info(current.thread_id)?;
         let captures = [source_gui.hwndCapture, gui_info(0)?.hwndCapture];
-        let route = system_drag::capture_route(captures, |capture| {
-            self.keyboard.backend().contains_native(capture)
-        })?;
+        let route = system_drag::capture_route_with_broker(
+            captures,
+            || {
+                (allow_system && self.only_left_owned())
+                    .then(|| {
+                        self.system_drag
+                            .borrow()
+                            .as_ref()
+                            .and_then(system_drag::Drag::detached_broker_capture)
+                    })
+                    .flatten()
+            },
+            |capture| self.keyboard.backend().contains_native(capture),
+        )?;
         let handed_off = self
             .system_drag
             .borrow()
@@ -1643,23 +1684,36 @@ impl InputController {
         }
         let source = target.capture_for_cleanup()?.unwrap_or_default();
         let foreground = gui_info(0)?.hwndCapture;
-        let route = system_drag::capture_route([source, foreground], |capture| {
-            let member = self
-                .scope
-                .borrow()
-                .iter()
-                .find(|member| belongs(member.hwnd(), capture))
-                .cloned();
-            if let Some(member) = member {
-                member.validate_cleanup_identity()?;
-                if endpoint.is_some() && !belongs(target.hwnd(), capture) {
-                    return Err(Error::OutsideTarget);
+        let route = system_drag::capture_route_with_broker(
+            [source, foreground],
+            || {
+                (button == Button::Left && self.only_left_owned())
+                    .then(|| {
+                        self.system_drag
+                            .borrow()
+                            .as_ref()
+                            .and_then(system_drag::Drag::detached_broker_capture)
+                    })
+                    .flatten()
+            },
+            |capture| {
+                let member = self
+                    .scope
+                    .borrow()
+                    .iter()
+                    .find(|member| belongs(member.hwnd(), capture))
+                    .cloned();
+                if let Some(member) = member {
+                    member.validate_cleanup_identity()?;
+                    if endpoint.is_some() && !belongs(target.hwnd(), capture) {
+                        return Err(Error::OutsideTarget);
+                    }
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })?;
+            },
+        )?;
         let handed_off = self
             .system_drag
             .borrow()

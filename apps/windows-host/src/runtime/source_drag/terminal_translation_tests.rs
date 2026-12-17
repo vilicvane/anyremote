@@ -107,6 +107,15 @@ fn caption_presentation_requires_a_captured_translation_along_an_applied_move() 
         assert!(!p.caption_feedback(&step, other.hwnd));
         assert!(!p.caption_feedback(&translated(&original, -10, 5, 1), original.hwnd));
         assert!(!p.caption_feedback(&resized(&original, [0, 0, 20, 0], 1), original.hwnd));
+
+        // Native move/size rounding can overshoot a 3px pointer delta by 1px,
+        // and work-area clamping can cap the submitted point while the window
+        // continues along the requested direction.
+        p.delivery.record_source(submitted(&p, &original, [3, 1]));
+        assert!(p.caption_feedback(&translated(&original, 4, 1, 1), original.hwnd));
+        p.delivery.record_source(submitted(&p, &original, [0, 137]));
+        assert!(p.caption_feedback(&translated(&original, 0, 200, 1), original.hwnd));
+
         p.caption_origin = false;
         assert!(!p.caption_feedback(&step, original.hwnd));
     });

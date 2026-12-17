@@ -387,3 +387,7 @@
 --- 5170167 ---
 
 139. [agent] 系统拖放接收方除独立进程 DataExchangeHost 外同步支持原线程 ole32!DoDragDrop（CLIPBRDWNDCLASS），客户端补齐多视图切换的事件驱动延迟选择队列与后台首点平移场景兼容，被控服务完善保护目录继承校验、会话提供器轮换退场与已注册 TIP 路径解析；双虚拟机已完成双模式服务、12 位在线配对与即时吊销、6 窗并发映射及 StageShield 空白隔离跨窗 OLE 拖放验收。[双机联调与 OLE 拖放交接](./139.md)
+
+--- 35bddc8 ---
+
+140. [user] 实测反馈映射的 Terminal 窗口只能拖动一小段距离，且 Notepad 标签页拖动无反馈。[agent] 根窗口系统移动手势改为校验已生效的布局代数而非起拖前静态矩形，标题栏平移反馈兼容 User32 取整超调与工作区钳制；`anyremote-windows-control` 与 `windows-host` 接入脱离 Win32 线程捕获队列的 WinUI 3 `DataExchangeHost` 进程外拖放路由、`StageShield` 捕获判定与 `DragVisualWindow` 浮动拖影采集，并支持同进程多子线程窗口源内释放；双虚拟机已通过 Terminal 双路径长距／越界拖动、Notepad 标签拖影与拆窗及 6 窗 OLE 回归。[整窗长距拖动与 WinUI 标签拖影](./140.md)

@@ -115,10 +115,15 @@ impl Observer {
         if !active {
             return None;
         }
-        let capture = gui_info(thread).ok()?.hwndCapture;
-        if capture.0.is_null() || gui_info(0).ok()?.hwndCapture != capture {
+        let source_capture = gui_info(thread).ok()?.hwndCapture;
+        let foreground_capture = gui_info(0).ok()?.hwndCapture;
+        let capture = if !source_capture.0.is_null() && source_capture == foreground_capture {
+            source_capture
+        } else if source_capture.0.is_null() && foreground_capture.0.is_null() {
+            self.witness.detached_broker_capture()?
+        } else {
             return None;
-        }
+        };
         if self.receiver.is_none() {
             if !super::receiver::receiver_class(capture) {
                 return None;

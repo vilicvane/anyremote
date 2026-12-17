@@ -93,6 +93,20 @@ pub(super) fn capture_route(
     }
 }
 
+pub(super) fn capture_route_with_broker(
+    captures: [HWND; 2],
+    detached_broker: impl FnOnce() -> Option<HWND>,
+    authorized: impl FnMut(HWND) -> Result<bool, Error>,
+) -> Result<CaptureRoute, Error> {
+    let route = capture_route(captures, authorized)?;
+    if route == CaptureRoute::None
+        && let Some(broker) = detached_broker()
+    {
+        return Ok(CaptureRoute::System(broker));
+    }
+    Ok(route)
+}
+
 pub(super) struct Drag {
     root: TrackedWindow,
     thread: u32,
@@ -188,7 +202,10 @@ impl Drag {
         if self.receiver.is_none() {
             // The user's UP or a disconnect may precede the first MOVE after
             // Windows took capture. Bind only the live receiver of this root.
-            let capture = gui_info(self.thread).ok()?.hwndCapture;
+            let mut capture = gui_info(self.thread).ok()?.hwndCapture;
+            if capture.0.is_null() {
+                capture = self.detached_broker_capture()?;
+            }
             if capture.0.is_null() || belongs(self.root.hwnd(), capture) {
                 return None;
             }
@@ -268,6 +285,13 @@ impl Drag {
         self.receiver.is_some()
     }
 
+    pub(super) fn detached_broker_capture(&self) -> Option<HWND> {
+        if self.invalid {
+            return None;
+        }
+        self.witness.detached_broker_capture()
+    }
+
     /// A removed family member must own neither the accepted press nor its
     /// current route. A pending witness only retains the existing press. MOVE
     /// and UP must still obtain their own Ready observation before a write.
@@ -282,7 +306,11 @@ impl Drag {
             gui_info(current.thread_id)?.hwndCapture,
             gui_info(0)?.hwndCapture,
         ];
-        let route = capture_route(captures, |capture| Ok(belongs(current.hwnd, capture)))?;
+        let route = capture_route_with_broker(
+            captures,
+            || self.detached_broker_capture(),
+            |capture| Ok(belongs(current.hwnd, capture)),
+        )?;
         retain_root_press(route, self.handed_off(), |receiver| {
             self.route(epoch, current, receiver, self.last_position)
         })
@@ -448,9 +476,10 @@ impl Drag {
         let _dpi = DpiScope::new()?;
         // SAFETY: Inspect the current hit without sending a message or moving the pointer.
         let hit = unsafe { WindowFromPoint(cursor) };
+        let mut hit_pid = 0;
         // SAFETY: Read the native owner of this hit, including an embedded child HWND.
-        let same_source = belongs(current.hwnd, hit)
-            && unsafe { GetWindowThreadProcessId(hit, None) } == self.thread;
+        unsafe { GetWindowThreadProcessId(hit, Some(&mut hit_pid)) };
+        let same_source = belongs(current.hwnd, hit) && hit_pid == current.pid;
         source_release(
             self.position == ReceiverPosition::Submitted,
             Some(endpoint),
@@ -488,9 +517,10 @@ impl Drag {
             foreground,
             captures,
             |capture| {
-                // SAFETY: Read-only thread query; the retained root is revalidated.
-                Ok(belongs(current.hwnd, capture)
-                    && unsafe { GetWindowThreadProcessId(capture, None) } == self.thread)
+                let mut capture_pid = 0;
+                // SAFETY: Read-only process query; the retained root is revalidated.
+                unsafe { GetWindowThreadProcessId(capture, Some(&mut capture_pid)) };
+                Ok(belongs(current.hwnd, capture) && capture_pid == current.pid)
             },
         )?;
         self.scope(epoch, current)?;

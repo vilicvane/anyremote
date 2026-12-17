@@ -178,6 +178,16 @@ impl Runtime {
         Ok(receipt)
     }
 
+    pub(in crate::runtime) fn active_layout_generation(
+        &self,
+        connection: u64,
+        anchor: u64,
+    ) -> Option<u64> {
+        self.checked_layout(connection, anchor)
+            .ok()
+            .map(|layout| layout.generation)
+    }
+
     pub(in crate::runtime) fn landing_generation(
         &self,
         connection: u64,

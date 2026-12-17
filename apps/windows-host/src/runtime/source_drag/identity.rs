@@ -290,7 +290,8 @@ impl Runtime {
             desktop_ready: self.ordinary_desktop_ready(),
             desktop: self.input_desktop.current().revision,
             scene: self.input_scene_generation,
-            layout_generation: self.landing_generation(identity.connection, identity.attachment),
+            layout_generation: self
+                .active_layout_generation(identity.connection, identity.attachment),
             viewport_busy: self.viewport.busy(),
         })
     }

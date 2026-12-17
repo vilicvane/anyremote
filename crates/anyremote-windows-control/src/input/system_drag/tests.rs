@@ -97,6 +97,31 @@ fn ordinary_capture_and_ended_capture_preserve_owned_release_routes() {
 }
 
 #[test]
+fn detached_broker_fallback_activates_only_when_win32_queues_report_no_capture() {
+    let root = hwnd(1);
+    let broker = hwnd(9);
+    let none = HWND::default();
+
+    assert_eq!(
+        capture_route_with_broker([none, none], || Some(broker), |h| Ok(h == root)).unwrap(),
+        CaptureRoute::System(broker)
+    );
+    assert_eq!(
+        capture_route_with_broker([none, none], || None, |h| Ok(h == root)).unwrap(),
+        CaptureRoute::None
+    );
+    assert_eq!(
+        capture_route_with_broker(
+            [root, root],
+            || panic!("scoped capture must not query detached broker"),
+            |h| Ok(h == root)
+        )
+        .unwrap(),
+        CaptureRoute::Scoped
+    );
+}
+
+#[test]
 fn foreign_capture_never_becomes_an_ordinary_owned_up() {
     let root = hwnd(1);
     let receiver = hwnd(3);

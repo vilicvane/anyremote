@@ -1686,34 +1686,36 @@ impl Runtime {
             }
             return false;
         }
+        if let Err(error) = &result {
+            self.report_drag_failure(connection, request, error);
+        }
         if let Err(failure) = self.record_drag_input(connection, request, result.is_ok(), delivered)
         {
             cleanup = Some(failure.cleanup);
             result = Err(failure.error);
         }
-        if let Err(error) = &result {
-            self.report_drag_failure(connection, request, error);
-            if desktop_left_held {
-                let step = match request.command {
-                    InputCommand::PointerMove { mapping_id, .. } => Some(("move", mapping_id)),
-                    InputCommand::Button {
-                        button: anyremote_session::Button::Left,
-                        down: false,
-                        mapping_id,
-                        ..
-                    } => Some(("up", mapping_id)),
-                    _ => None,
-                };
-                if let Some((step, mapping_id)) = step {
-                    crate::diagnostic!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "desktop_drag_rejected", "connection_id": connection,
-                            "attachment": request.attachment, "request_id": request.id,
-                            "step": step, "mapping_id": mapping_id, "error": error.to_string(),
-                        })
-                    );
-                }
+        if let Err(error) = &result
+            && desktop_left_held
+        {
+            let step = match request.command {
+                InputCommand::PointerMove { mapping_id, .. } => Some(("move", mapping_id)),
+                InputCommand::Button {
+                    button: anyremote_session::Button::Left,
+                    down: false,
+                    mapping_id,
+                    ..
+                } => Some(("up", mapping_id)),
+                _ => None,
+            };
+            if let Some((step, mapping_id)) = step {
+                crate::diagnostic!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "desktop_drag_rejected", "connection_id": connection,
+                        "attachment": request.attachment, "request_id": request.id,
+                        "step": step, "mapping_id": mapping_id, "error": error.to_string(),
+                    })
+                );
             }
         }
         // A failed motion must not leave an owned UP able to complete a

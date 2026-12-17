@@ -34,6 +34,52 @@ fn both_gui_queues_must_report_the_same_capture_and_source_active_root() {
 }
 
 #[test]
+fn detached_broker_queue_requires_active_root_empty_win32_queues_and_live_broker_capture() {
+    let root = hwnd(1);
+    let receiver = hwnd(2);
+    let detached = GUITHREADINFO {
+        hwndActive: root,
+        hwndCapture: HWND::default(),
+        ..Default::default()
+    };
+    let broker = GUITHREADINFO {
+        hwndCapture: receiver,
+        ..Default::default()
+    };
+
+    assert!(detached_broker_queue_matches(
+        root, receiver, &detached, &detached, &broker
+    ));
+    assert!(!detached_broker_queue_matches(
+        root,
+        receiver,
+        &detached,
+        &detached,
+        &GUITHREADINFO::default()
+    ));
+    assert!(!detached_broker_queue_matches(
+        root,
+        receiver,
+        &GUITHREADINFO {
+            hwndCapture: hwnd(3),
+            ..detached
+        },
+        &detached,
+        &broker
+    ));
+    assert!(!detached_broker_queue_matches(
+        root,
+        receiver,
+        &GUITHREADINFO {
+            hwndActive: hwnd(3),
+            ..detached
+        },
+        &detached,
+        &broker
+    ));
+}
+
+#[test]
 fn matching_image_names_never_substitute_for_the_original_file_identity() {
     let identity = |name: &str, volume, id| ImageIdentity {
         name: name.into(),

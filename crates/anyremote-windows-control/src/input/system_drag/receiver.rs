@@ -65,7 +65,7 @@ impl Receiver {
     }
 
     pub(super) fn bind(origin: &PointerOrigin, capture: HWND) -> Result<Self, Error> {
-        queues(origin, capture)?;
+        queues(origin, capture, receiver_class(capture))?;
         let (pid, tid) = window_identity(capture)?;
         let process = open_process(pid)?;
         let thread = open_thread(tid)?;
@@ -157,7 +157,11 @@ impl Receiver {
                 "unexpected system drag receiver window",
             ));
         }
-        queues(&self.origin, self.hwnd())?;
+        queues(
+            &self.origin,
+            self.hwnd(),
+            self.kind == ReceiverKind::OutOfProcessBroker,
+        )?;
         if window_identity(self.hwnd())? != (self.pid, self.tid) {
             return Err(Error::StaleTarget);
         }
@@ -249,19 +253,29 @@ fn gui(tid: u32) -> Result<GUITHREADINFO, Error> {
     Ok(value)
 }
 
-fn queues(origin: &PointerOrigin, capture: HWND) -> Result<(), Error> {
+fn queues(origin: &PointerOrigin, capture: HWND, allow_detached_broker: bool) -> Result<(), Error> {
     origin.validate_hit()?;
     let root = origin.window().hwnd();
     // SAFETY: Foreground queries neither activate nor message a window.
     let before = unsafe { GetForegroundWindow() };
     let source = gui(origin.thread_id())?;
     let foreground = gui(0)?;
-    // SAFETY: Recheck after the two GUI observations to reject focus handoff.
+    let broker = if allow_detached_broker {
+        let (_, tid) = window_identity(capture)?;
+        Some(gui(tid)?)
+    } else {
+        None
+    };
+    // SAFETY: Recheck after the GUI observations to reject focus handoff.
     let after = unsafe { GetForegroundWindow() };
     if before != root || after != root {
         return Err(Error::NotForeground);
     }
-    if !queue_matches(root, capture, &source, &foreground) {
+    let matched = queue_matches(root, capture, &source, &foreground)
+        || broker.as_ref().is_some_and(|broker| {
+            detached_broker_queue_matches(root, capture, &source, &foreground, broker)
+        });
+    if !matched {
         return Err(Error::StateChanged);
     }
     origin.validate_hit()?;
@@ -281,6 +295,23 @@ fn queue_matches(
         && foreground.hwndActive == root
         && source.hwndCapture == capture
         && foreground.hwndCapture == capture
+}
+
+fn detached_broker_queue_matches(
+    root: HWND,
+    capture: HWND,
+    source: &GUITHREADINFO,
+    foreground: &GUITHREADINFO,
+    broker: &GUITHREADINFO,
+) -> bool {
+    !root.0.is_null()
+        && !capture.0.is_null()
+        && root != capture
+        && source.hwndActive == root
+        && foreground.hwndActive == root
+        && source.hwndCapture.0.is_null()
+        && foreground.hwndCapture.0.is_null()
+        && broker.hwndCapture == capture
 }
 
 fn alive(handle: HANDLE) -> Result<(), Error> {

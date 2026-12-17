@@ -381,6 +381,75 @@ impl Witness {
             .is_some_and(|visual| visual.lock().unwrap_or_else(|e| e.into_inner()).admit(hwnd))
     }
 
+    /// Discovers a live out-of-process drag broker capture (`"DragWindow"`)
+    /// when a detached lifted-input queue leaves the source and foreground
+    /// Win32 thread queues reporting no mouse capture.
+    pub(super) fn detached_broker_capture(&self) -> Option<HWND> {
+        if !self.committed || self.model.invalid || self.model.ended.is_some() {
+            return None;
+        }
+
+        let (overflow, len, events) = {
+            let inbox = self.armed.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            (inbox.overflow, inbox.len, inbox.events)
+        };
+        if overflow {
+            return None;
+        }
+
+        let mut candidate = self
+            .model
+            .capture
+            .map(|capture| (capture.hwnd, capture.thread));
+        for event in events[..len].iter().copied().flatten() {
+            let elapsed = event.time.wrapping_sub(self.boundary);
+            let fresh = elapsed > 0 && elapsed < (1 << 31);
+            match event.kind {
+                EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH => return None,
+                EVENT_OBJECT_DRAGCANCEL | EVENT_OBJECT_DRAGCOMPLETE | EVENT_OBJECT_DRAGDROPPED => {
+                    return None;
+                }
+                EVENT_SYSTEM_CAPTURESTART => {
+                    if !fresh || event.hwnd == 0 || candidate.is_some() {
+                        return None;
+                    }
+                    if !super::receiver::receiver_class(HWND(event.hwnd as _)) {
+                        return None;
+                    }
+                    candidate = Some((event.hwnd, event.thread));
+                }
+                EVENT_SYSTEM_CAPTUREEND | EVENT_OBJECT_DESTROY => {
+                    if candidate.is_some_and(|(hwnd, _)| hwnd == event.hwnd) {
+                        candidate = None;
+                    } else if event.kind == EVENT_SYSTEM_CAPTUREEND {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (hwnd, tid) = candidate?;
+        if self.receiver.is_some_and(|bound| bound != hwnd) {
+            return None;
+        }
+
+        let capture = HWND(hwnd as _);
+        if !super::receiver::receiver_class(capture) {
+            return None;
+        }
+
+        // SAFETY: Read-only thread identity query of a candidate capture HWND.
+        if unsafe { GetWindowThreadProcessId(capture, None) } != tid {
+            return None;
+        }
+        if crate::input::gui_info(tid).ok()?.hwndCapture != capture {
+            return None;
+        }
+
+        Some(capture)
+    }
+
     pub(super) fn observe(&mut self, press: u64, receiver: HWND) -> Result<Observation, Error> {
         self.observe_events(press, receiver, false)
     }
@@ -541,6 +610,8 @@ impl Witness {
                         && self.receiver_thread == Some(self.armed.thread)
                         && self.transfer.direct_handoff()
                         && super::receiver::ole_clipboard_class(HWND(receiver as _)))
+                    || (self.transfer.direct_handoff()
+                        && super::receiver::receiver_class(HWND(receiver as _)))
             })
         {
             Ok(Observation::SourceCaptured)

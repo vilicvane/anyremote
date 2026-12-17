@@ -158,18 +158,46 @@ pub(in crate::runtime) struct PromotionFailure {
     pub(in crate::runtime) cleanup: CleanupResult,
 }
 
+fn caption_translation_agrees(
+    anchor: [i32; 2],
+    original: anyremote_windows_control::Rect,
+    submitted: anyremote_windows_control::ScreenPoint,
+    current: anyremote_windows_control::Rect,
+) -> bool {
+    let req_dx = i64::from(submitted.x) - i64::from(anchor[0]);
+    let req_dy = i64::from(submitted.y) - i64::from(anchor[1]);
+    if req_dx == 0 && req_dy == 0 {
+        return false;
+    }
+
+    let act_dx = i64::from(current.left) - i64::from(original.left);
+    let act_dy = i64::from(current.top) - i64::from(original.top);
+    let axis_ok = |req: i64, act: i64| (req >= 0 && act >= -4) || (req <= 0 && act <= 4);
+    let axis_moved = |req: i64, act: i64| (req > 0 && act > 0) || (req < 0 && act < 0);
+
+    axis_ok(req_dx, act_dx)
+        && axis_ok(req_dy, act_dy)
+        && (axis_moved(req_dx, act_dx) || axis_moved(req_dy, act_dy))
+}
+
 impl Press {
     /// Called only while input still owns this press and the same root is in
     /// its native move loop. A child caption can also belong to a tab or pane.
     fn caption_feedback(&self, current: &WindowSnapshot, capture: HWND) -> bool {
         self.caption_origin
             && capture == self.original.hwnd
+            && resize::same_frame(&self.original, current)
+            && self.original.layout_matches(current)
             && current.window != self.original.window
             && current.position_revision > self.original.position_revision
-            && self
-                .delivery
-                .source()
-                .is_some_and(|sent| TerminalTranslation::new(self, sent, current).is_some())
+            && self.delivery.source().is_some_and(|sent| {
+                caption_translation_agrees(
+                    self.anchor,
+                    self.original.window,
+                    sent.point,
+                    current.window,
+                )
+            })
     }
 
     fn released(

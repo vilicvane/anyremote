@@ -25,18 +25,6 @@ fn source_owns_capture(source: &WindowSnapshot) -> bool {
     }
 }
 
-fn has_active_capture(source: &WindowSnapshot) -> bool {
-    let gui = |thread| {
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: read-only query of the specified UI queue's capture handle.
-        unsafe { GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndCapture.is_invalid() }
-    };
-    gui(source.thread_id) || gui(0)
-}
-
 fn current_physical_cursor() -> Option<ScreenPoint> {
     let _dpi = native::PhysicalPixels::new().ok()?;
     let mut pt = POINT::default();
@@ -305,7 +293,11 @@ impl Runtime {
             .as_ref()
             .unwrap()
             .reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))?;
-        let captured = has_active_capture(current);
+        let captured = self
+            .active
+            .as_ref()
+            .and_then(|active| active.view.window().ok())
+            .is_some_and(|view| view.input.has_active_drag_capture(current));
         let cursor = current_physical_cursor();
         let shield_landing = if let Some((root, _)) = &target {
             self.hit_tests.drag.shield.prepare_mapped(cursor, point);

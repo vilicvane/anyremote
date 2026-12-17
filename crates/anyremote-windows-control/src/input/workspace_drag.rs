@@ -157,9 +157,11 @@ impl DragWorkspace {
                 let Some(drag) = binding.as_mut() else {
                     return Ok(false);
                 };
-                let system = match system_drag::capture_route(before, |h| {
-                    Ok(belongs(current.hwnd, h))
-                })? {
+                let system = match system_drag::capture_route_with_broker(
+                    before,
+                    || drag.detached_broker_capture(),
+                    |h| Ok(belongs(current.hwnd, h)),
+                )? {
                     system_drag::CaptureRoute::System(receiver) => {
                         match drag.display_handoff(epoch, &current, receiver) {
                             Err(Error::CleanupPending | Error::StateChanged) => return Ok(false),
@@ -201,7 +203,15 @@ impl DragWorkspace {
             if mapped.is_some_and(|w| w.id() != landing.id()) {
                 return Err(Error::OutsideTarget);
             }
-            if captures()? != before || owner.held_drag_cursor()? != cursor {
+            let broker_intact = !system
+                || before != [HWND::default(); 2]
+                || owner
+                    .system_drag
+                    .borrow()
+                    .as_ref()
+                    .and_then(system_drag::Drag::detached_broker_capture)
+                    .is_some();
+            if captures()? != before || !broker_intact || owner.held_drag_cursor()? != cursor {
                 return Err(Error::StateChanged);
             }
             landing.validate()?;
