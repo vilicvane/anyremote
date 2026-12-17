@@ -183,6 +183,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             repo_root: None,
             seed_state_dir: None,
             dpapi_credential_file: None,
+            pwsh_path: None,
             enable_rds: false,
         };
         while let Some(arg) = args.next() {
@@ -213,6 +214,11 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                     opts.dpapi_credential_file = Some(PathBuf::from(
                         args.next()
                             .context("--dpapi-credential-file needs a file path")?,
+                    ));
+                }
+                "--pwsh-path" => {
+                    opts.pwsh_path = Some(PathBuf::from(
+                        args.next().context("--pwsh-path needs pwsh.exe path")?,
                     ));
                 }
                 "--enable-rds" => opts.enable_rds = true,

@@ -295,6 +295,10 @@ impl InputState {
                 Handshake::ClickAck(_) | Handshake::Mapping { click: true, .. }
             )
     }
+
+    pub fn activation_in_flight(&self) -> bool {
+        matches!(self.phase, Handshake::Activating { .. })
+    }
     pub fn reconcile_released(&mut self, held: impl FnMut(anyremote_input::KeyIdentity) -> bool) {
         self.keyboard.reconcile_released(held);
     }

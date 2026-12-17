@@ -36,6 +36,41 @@ fn contact(p: SurfacePoint, mapped: bool) -> u64 {
     if mapped { p.contact } else { p.press }
 }
 
+fn translated_selection_scene(old: &VideoHeader, next: &VideoHeader) -> bool {
+    let (Some((id, _, before)), Some((root, _, after))) =
+        (old.mapping.window(), next.mapping.window())
+    else {
+        return false;
+    };
+    if next.mapping_id <= old.mapping_id
+        || next.attachment != old.attachment
+        || next.stream_id != old.stream_id
+        || next.generation != old.generation
+        || next.size != old.size
+        || id != root
+        || before.len() != after.len()
+    {
+        return false;
+    }
+    let [x, y] = old.mapping.origin();
+    let [nx, ny] = next.mapping.origin();
+    let delta = [i64::from(nx) - i64::from(x), i64::from(ny) - i64::from(y)];
+    let moved = |a: &[i32], b: &[i32]| {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .all(|(i, (&u, &v))| i64::from(v) - i64::from(u) == delta[i % 2])
+    };
+    before.iter().zip(after).all(|(a, b)| {
+        a.window_id == b.window_id
+            && a.enabled == b.enabled
+            && b.geometry.layout_revision >= a.geometry.layout_revision
+            && moved(&a.geometry.client, &b.geometry.client)
+            && moved(&a.geometry.window, &b.geometry.window)
+            && moved(&a.geometry.capture_origin, &b.geometry.capture_origin)
+    })
+}
+
 impl SelectionPress {
     pub fn start(
         point: SurfacePoint,
@@ -122,8 +157,7 @@ impl SelectionPress {
             && self.frame.generation == frame.generation
             && self.frame.size == frame.size
             && (same_mapping(&self.frame.mapping, &frame.mapping)
-                || (self.waiting_for_layout
-                    && crate::hit_test::translated_scene(&self.frame, frame)))
+                || (self.waiting_for_layout && translated_selection_scene(&self.frame, frame)))
     }
 
     pub fn observe(&mut self, event: &Event, frame: &VideoHeader, now: Instant) -> bool {
@@ -297,6 +331,9 @@ mod tests {
         let mut press = SelectionPress::start(point, Button::Left, false, &original, now).unwrap();
         assert!(!press.matches(&changed, now));
         press.waiting_for_layout = true;
+        assert!(press.matches(&changed, now));
+        surfaces(&mut changed)[0].geometry.layout_revision += 1;
+        surfaces(&mut changed)[0].foreground = true;
         assert!(press.matches(&changed, now));
         surfaces(&mut changed)[0].enabled = false;
         assert!(!press.matches(&changed, now));

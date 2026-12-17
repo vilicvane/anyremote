@@ -97,6 +97,8 @@ pub struct ServerConfig {
     pub exclusive_domain: Option<String>,
     #[serde(default)]
     pub owner_sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwsh_path: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -126,6 +128,7 @@ impl Default for ServerConfig {
             exclusive_user,
             exclusive_domain,
             owner_sid: current_user_sid().ok(),
+            pwsh_path: None,
         }
     }
 }
@@ -502,7 +505,20 @@ fn query_idd_installed() -> bool {
     }
     // SAFETY: close display class registry key.
     let _ = unsafe { RegCloseKey(key) };
-    found
+    if found {
+        return true;
+    }
+    fs::read_dir(r"C:\Windows\System32\DriverStore\FileRepository")
+        .ok()
+        .is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("anyremoteremotedisplay.inf_")
+            })
+        })
 }
 
 fn query_user_autostart() -> bool {
@@ -978,11 +994,18 @@ impl LocalServer {
         Ok(())
     }
 
-    fn readiness(&self) -> ExclusiveReadiness {
+    fn readiness(&self, config: &ServerConfig) -> ExclusiveReadiness {
         let (service_installed, service_running) = query_windows_service();
         let idd_installed = query_idd_installed();
         let rds_allowed = query_rds_allowed();
-        let pwsh_available = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").is_file()
+        let bundled_pwsh = Path::new(SERVICE_ROOT)
+            .join("protected")
+            .join("pwsh")
+            .join("pwsh.exe");
+        let pwsh_available = config.pwsh_path.as_ref().is_some_and(|p| p.is_file())
+            || bundled_pwsh.is_file()
+            || Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").is_file()
+            || Path::new(r"C:\Program Files\PowerShell\7-preview\pwsh.exe").is_file()
             || Command::new("pwsh.exe")
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .arg("-Version")
@@ -1032,7 +1055,7 @@ impl LocalServer {
         let config = self.load_config();
         let trust = self.open_trust(&config.server_name)?;
         let (_, state_dir) = self.active_paths();
-        let readiness = self.readiness();
+        let readiness = self.readiness(&config);
 
         // Check if our user-mode child is still alive.
         let mut user_child_alive = false;
@@ -1232,6 +1255,7 @@ impl LocalServer {
                 .filter(|s| !s.is_empty())
                 .or(previous.exclusive_domain),
             owner_sid: previous.owner_sid.or_else(|| current_user_sid().ok()),
+            pwsh_path: previous.pwsh_path,
         };
 
         let (_, state_dir) = self.active_paths();

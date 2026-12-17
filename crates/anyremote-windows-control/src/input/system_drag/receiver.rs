@@ -39,6 +39,12 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverKind {
+    OutOfProcessBroker,
+    InThreadOle,
+}
+
 pub(super) struct Receiver {
     origin: PointerOrigin,
     hwnd: HWND,
@@ -47,9 +53,10 @@ pub(super) struct Receiver {
     desktop: Arc<Desktop>,
     pid: u32,
     tid: u32,
+    kind: ReceiverKind,
     // Pin the original system file against write/replacement for the lease.
     // The retained process cannot be confused with a reused numeric PID.
-    _image: OwnedHandle,
+    _image: Option<OwnedHandle>,
 }
 
 impl Receiver {
@@ -67,19 +74,30 @@ impl Receiver {
             return Err(Error::StaleTarget);
         }
         let hit = origin.validate_hit()?;
-        let (source_pid, _) = window_identity(hit)?;
+        let (source_pid, source_tid) = window_identity(hit)?;
         let source = open_process(source_pid)?;
         if process_scope(source.0)? != process_scope(process.0)? {
             return Err(Error::InvalidTarget(
                 "system drag receiver has another logon/session",
             ));
         }
-        let image = system_image()?;
-        if !matches_image(process.0, image.0)? {
-            return Err(Error::InvalidTarget(
-                "capture is not the original system drag image",
-            ));
-        }
+        // SAFETY: Both handles are live owned kernel process handles opened above.
+        let same_source_process = unsafe { CompareObjectHandles(process.0, source.0) }.as_bool();
+        let (kind, image) = if (pid, tid) == (source_pid, source_tid)
+            && tid == origin.thread_id()
+            && same_source_process
+            && ole_clipboard_class(capture)
+        {
+            (ReceiverKind::InThreadOle, None)
+        } else {
+            let image = system_image()?;
+            if !matches_image(process.0, image.0)? {
+                return Err(Error::InvalidTarget(
+                    "capture is not the original system drag image",
+                ));
+            }
+            (ReceiverKind::OutOfProcessBroker, Some(image))
+        };
         let (_, _, desktop) = origin.window().pointer_origin_identity()?;
         same_desktop(&thread, tid, &desktop)?;
         // Do not install a marker or send a message to the system window.
@@ -93,6 +111,7 @@ impl Receiver {
             desktop,
             pid,
             tid,
+            kind,
             _image: image,
         };
         receiver.validate()?;
@@ -127,7 +146,13 @@ impl Receiver {
         if window_identity(self.hwnd())? != (self.pid, self.tid) {
             return Err(Error::StaleTarget);
         }
-        if !receiver_class(self.hwnd()) {
+        let valid_class = match self.kind {
+            ReceiverKind::OutOfProcessBroker => receiver_class(self.hwnd()),
+            ReceiverKind::InThreadOle => {
+                self.tid == self.origin.thread_id() && ole_clipboard_class(self.hwnd())
+            }
+        };
+        if !valid_class {
             return Err(Error::InvalidTarget(
                 "unexpected system drag receiver window",
             ));
@@ -177,6 +202,17 @@ pub(super) fn receiver_class(hwnd: HWND) -> bool {
             .iter()
             .copied()
             .eq("DragWindow".encode_utf16())
+}
+
+pub(super) fn ole_clipboard_class(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    // SAFETY: Read-only class query with a bounded writable buffer.
+    let length = unsafe { GetClassNameW(hwnd, &mut class) };
+    length > 0
+        && class[..length as usize]
+            .iter()
+            .copied()
+            .eq("CLIPBRDWNDCLASS".encode_utf16())
 }
 
 fn open_thread(tid: u32) -> Result<OwnedHandle, Error> {

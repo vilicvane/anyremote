@@ -40,6 +40,10 @@ pub(in crate::client) struct Modes {
 }
 
 impl Modes {
+    pub(in crate::client) fn in_flight(&self) -> bool {
+        self.wire.is_some() || self.activation.is_some()
+    }
+
     pub(in crate::client) fn observe(&mut self, mode: Option<WindowMode>, opening: bool) {
         let Some(mode) = mode else { return };
         if self.catalog == Some(mode) {
@@ -178,6 +182,7 @@ impl Client {
         if self.view.attachment != Some(target.attachment)
             || self.restoration.is_some()
             || self.core.input_view_changing()
+            || self.views.deferred_api_view.is_some()
         {
             return Ok(());
         }

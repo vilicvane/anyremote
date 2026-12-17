@@ -36,8 +36,9 @@ use windows::{
         },
         System::{
             Registry::{
-                HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-                RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegSetValueExW,
+                HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+                REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
+                RegQueryValueExW, RegSetValueExW,
             },
             Services::*,
             Threading::{
@@ -171,6 +172,7 @@ pub struct SetupOptions {
     pub repo_root: Option<PathBuf>,
     pub seed_state_dir: Option<PathBuf>,
     pub dpapi_credential_file: Option<PathBuf>,
+    pub pwsh_path: Option<PathBuf>,
     pub enable_rds: bool,
 }
 
@@ -190,11 +192,11 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
     let state_dir = root.join("state");
 
     let readonly_user_sddl = format!(
-        "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;{})",
+        "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;{})",
         opts.owner_sid
     );
     let readonly_leaf_sddl = format!(
-        "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;{})",
+        "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{})",
         opts.owner_sid
     );
     let admin_only_leaf_sddl = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
@@ -203,7 +205,14 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         opts.owner_sid
     );
 
-    create_protected_dir(root, &readonly_user_sddl)?;
+    fs::create_dir_all(root)?;
+    let mut ancestor = PathBuf::new();
+    for (index, component) in root.components().enumerate() {
+        ancestor.push(component);
+        if index >= 3 {
+            apply_sddl(&ancestor, &readonly_user_sddl)?;
+        }
+    }
     create_protected_dir(&protected_dir, &readonly_user_sddl)?;
     create_protected_dir(&bin_dir, &readonly_user_sddl)?;
     create_protected_dir(&scripts_dir, &readonly_user_sddl)?;
@@ -228,7 +237,8 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         "anyremote-windows-session-host.exe",
         "anyremote_windows_session_provider.dll",
         "anyremote-windows-input-broker.exe",
-        "anyremote_windows_text_service.dll",
+        "anyremote_windows_text_tip.dll",
+        "anyremote-windows-text-service.exe",
     ] {
         let candidate = source_bin.join(optional_bin);
         let dest = bin_dir.join(optional_bin);
@@ -309,6 +319,12 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         ServerConfig::default()
     };
     config.owner_sid = Some(opts.owner_sid.clone());
+    if let Some(pwsh) = &opts.pwsh_path
+        && pwsh.is_file()
+    {
+        let _ = apply_sddl(pwsh, &readonly_leaf_sddl);
+        config.pwsh_path = Some(pwsh.clone());
+    }
     write_json_atomic(&config_path, &config)?;
 
     if let Some(cred_tmp) = &opts.dpapi_credential_file
@@ -375,6 +391,14 @@ fn enable_terminal_server_connections() -> Result<()> {
         let _ = RegCloseKey(key);
         res.ok()?;
     }
+    let _ = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance -Namespace root/cimv2/TerminalServices -ClassName Win32_TerminalServiceSetting) | Invoke-CimMethod -MethodName SetAllowTSConnections -Arguments @{AllowTSConnections=1;ModifyFirewallException=0} | Out-Null",
+        ])
+        .output();
     Ok(())
 }
 
@@ -617,13 +641,24 @@ enum ActiveChild {
         run_dir: PathBuf,
         run_id: String,
         config_snapshot: ServerConfig,
+        _run_watch: Option<DirectoryWatch>,
     },
 }
 
-fn find_pwsh() -> Option<PathBuf> {
-    let standard = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
-    if standard.is_file() {
-        return Some(standard);
+fn find_pwsh(protected_dir: &Path, configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = configured
+        && explicit.is_file()
+    {
+        return Some(explicit.to_path_buf());
+    }
+    for candidate in [
+        protected_dir.join("pwsh").join("pwsh.exe"),
+        PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        PathBuf::from(r"C:\Program Files\PowerShell\7-preview\pwsh.exe"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
     Command::new("pwsh.exe")
         .arg("-Version")
@@ -661,50 +696,217 @@ fn stop_direct_child(state_dir: &Path, child: Process) {
     let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
 }
 
-fn stop_exclusive_run(scripts_dir: &Path, control_record: &Path) {
-    let invoke = scripts_dir.join("Invoke-WindowsSession.ps1");
-    if let Some(pwsh) = find_pwsh()
-        && invoke.is_file()
-        && control_record.is_file()
-    {
-        let _ = Command::new(&pwsh)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&invoke)
-            .args(["-Action", "Return", "-ControlRecord"])
-            .arg(control_record)
-            .output();
-        let _ = Command::new(&pwsh)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&invoke)
-            .args(["-Action", "Stop", "-ControlRecord"])
-            .arg(control_record)
-            .output();
+fn retire_provider_registrations(pwsh: &Path, scripts_dir: &Path, provider_record: Option<&Path>) {
+    let runner = scripts_dir.join("WindowsSessionRunner.ps1");
+    let uninstaller = scripts_dir.join("Uninstall-WindowsSessionProvider.ps1");
+    if !runner.is_file() {
+        return;
     }
+    let record_arg = provider_record
+        .filter(|p| p.is_file())
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+. '{}'
+$rec = '{}'
+$keys = @(
+    'SOFTWARE\Classes\CLSID\{{0A735592-0A79-45E3-A0B0-F8CCED661197}}',
+    'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\AnyRemoteSession'
+)
+$reg = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+try {{
+    if (@(Get-Process anyremote-windows-session-host -ErrorAction SilentlyContinue).Count -eq 0) {{
+        Get-Process anyremote-windows-host -ErrorAction SilentlyContinue |
+            Where-Object {{ $_.SessionId -gt 0 -and $_.Path -like '*\protected\runs\run-*\anyremote-windows-host.exe' }} |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+    }}
+    $hasKeys = $false
+    foreach ($k in $keys) {{
+        $sub = $reg.OpenSubKey($k)
+        if ($sub) {{ $sub.Dispose(); $hasKeys = $true }}
+    }}
+    if (!$hasKeys) {{ exit 0 }}
+    if (!$rec -and @(Get-Process anyremote-windows-session-host -ErrorAction SilentlyContinue).Count -gt 0) {{
+        exit 0
+    }}
+    $svc = Get-Service TermService
+    $deps = @($svc.DependentServices | Where-Object Status -eq Running | ForEach-Object Name)
+    try {{
+        foreach ($d in $deps) {{
+            $dep = Get-Service $d
+            $dep.Stop()
+            $dep.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        }}
+        if ($svc.Status -ne 'Stopped') {{
+            $null = Stop-SessionRunnerService 'TermService'
+        }}
+        if ($rec -and (Test-Path -LiteralPath $rec)) {{
+            $st = Get-Content -LiteralPath $rec -Raw | ConvertFrom-Json
+            if ($st.phase -ne 'removed') {{
+                & '{}' -Record $rec | Out-Null
+            }}
+        }} else {{
+            foreach ($k in $keys) {{
+                $sub = $reg.OpenSubKey($k)
+                if ($sub) {{
+                    $owned = $null -ne $sub.GetValue('AnyRemoteInstallRun')
+                    $sub.Dispose()
+                    if ($owned) {{ $reg.DeleteSubKeyTree($k, $false) }}
+                }}
+            }}
+        }}
+    }} finally {{
+        Start-SessionRunnerService 'TermService'
+        foreach ($d in $deps) {{ Start-SessionRunnerService $d }}
+    }}
+}} finally {{
+    $reg.Dispose()
+}}
+"#,
+        runner.display().to_string().replace('\'', "''"),
+        record_arg.replace('\'', "''"),
+        uninstaller.display().to_string().replace('\'', "''"),
+    );
+    let _ = Command::new(pwsh)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output();
 }
 
-fn find_owner_console_session(owner_sid: Option<&str>) -> Result<Session> {
-    for snap in anyremote_windows_session::enumerate()? {
-        if let Ok(session) = Session::open(snap.session_id)
-            && let Ok(live) = session.read()
-            && live.is_console()
-            && owner_sid.is_none_or(|sid| session.identity().user_sid.eq_ignore_ascii_case(sid))
+fn stop_exclusive_run(
+    protected_dir: &Path,
+    scripts_dir: &Path,
+    control_record: &Path,
+    pwsh_override: Option<&Path>,
+) {
+    let invoke = scripts_dir.join("Invoke-WindowsSession.ps1");
+    let Some(pwsh) = find_pwsh(protected_dir, pwsh_override) else {
+        return;
+    };
+    let mut provider_rec: Option<PathBuf> = None;
+    if control_record.is_file() {
+        if let Ok(bytes) = fs::read(control_record)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
         {
-            return Ok(session);
+            provider_rec = val
+                .get("provider_record")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from);
+        }
+        if invoke.is_file() {
+            let _ = Command::new(&pwsh)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&invoke)
+                .args(["-Action", "Return", "-ControlRecord"])
+                .arg(control_record)
+                .output();
+            let _ = Command::new(&pwsh)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&invoke)
+                .args(["-Action", "Stop", "-ControlRecord"])
+                .arg(control_record)
+                .output();
         }
     }
-    bail!("未找到当前登录的本地控制台用户会话")
+    retire_provider_registrations(&pwsh, scripts_dir, provider_rec.as_deref());
+}
+
+fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session> {
+    let mut fallback: Option<Session> = None;
+    for snap in anyremote_windows_session::enumerate()? {
+        if snap.session_id == 0 {
+            continue;
+        }
+        if let Ok(session) = Session::open(snap.session_id)
+            && let Ok(live) = session.read()
+            && owner_sid.is_none_or(|sid| session.identity().user_sid.eq_ignore_ascii_case(sid))
+        {
+            if live.is_console() {
+                return Ok(session);
+            }
+            if fallback.is_none() {
+                fallback = Some(session);
+            }
+        }
+    }
+    fallback.context("未找到当前登录的本地用户会话")
+}
+
+fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
+    let subkey = wide(format!(
+        r"Software\Classes\CLSID\{{{:?}}}\InprocServer32",
+        anyremote_windows_text::service_support::CLSID
+    ));
+    let mut key = HKEY::default();
+    // SAFETY: read-only open of the TIP COM registration key if present.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    }
+    .is_ok()
+    {
+        let mut kind = Default::default();
+        let mut bytes = vec![0u8; 2048];
+        let mut len = bytes.len() as u32;
+        // SAFETY: query default value into bounded caller-owned buffer and close key.
+        let status = unsafe {
+            let res = RegQueryValueExW(
+                key,
+                PCWSTR::null(),
+                None,
+                Some(&mut kind),
+                Some(bytes.as_mut_ptr()),
+                Some(&mut len),
+            );
+            let _ = RegCloseKey(key);
+            res
+        };
+        if status.is_ok() && kind == REG_SZ && len >= 2 {
+            let words = len as usize / 2;
+            let mut u16s = Vec::with_capacity(words);
+            for &chunk in bytes[..words * 2].as_chunks::<2>().0 {
+                u16s.push(u16::from_le_bytes(chunk));
+            }
+            if let Some(end) = u16s.iter().position(|&c| c == 0) {
+                u16s.truncate(end);
+            }
+            let text = String::from_utf16_lossy(&u16s);
+            let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text).trim();
+            let candidate = PathBuf::from(cleaned);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let staged = protected_dir
+        .join("bin")
+        .join("anyremote_windows_text_tip.dll");
+    staged.is_file().then_some(staged)
 }
 
 fn start_direct_host(
@@ -712,7 +914,7 @@ fn start_direct_host(
     state_dir: &Path,
     config: &ServerConfig,
 ) -> Result<Process> {
-    let session = find_owner_console_session(config.owner_sid.as_deref())?;
+    let session = find_owner_user_session(config.owner_sid.as_deref())?;
     let host_exe = protected_dir.join("bin").join("anyremote-windows-host.exe");
     ensure!(
         host_exe.is_file(),
@@ -748,10 +950,7 @@ fn start_direct_host(
     if config.allow_clipboard_exchange {
         launch.args.push("--allow-clipboard-exchange".into());
     }
-    let tip = protected_dir
-        .join("bin")
-        .join("anyremote_windows_text_service.dll");
-    if tip.is_file() {
+    if let Some(tip) = resolve_tip_dll(protected_dir) {
         launch.args.extend(["--text-service".into(), tip.into()]);
     }
     Ok(session.launch(&launch)?)
@@ -762,10 +961,10 @@ fn start_exclusive_run(
     state_dir: &Path,
     config: &ServerConfig,
 ) -> Result<(PathBuf, PathBuf, String)> {
-    let pwsh = find_pwsh().context("虚拟屏独占模式需要安装 PowerShell 7 (pwsh.exe)")?;
-    let start_script = protected_dir
-        .join("scripts")
-        .join("Start-WindowsSession.ps1");
+    let pwsh = find_pwsh(protected_dir, config.pwsh_path.as_deref())
+        .context("虚拟屏独占模式需要 PowerShell 7 (pwsh.exe)")?;
+    let scripts_dir = protected_dir.join("scripts");
+    let start_script = scripts_dir.join("Start-WindowsSession.ps1");
     ensure!(
         start_script.is_file(),
         "缺少 Start-WindowsSession.ps1 会话编排脚本"
@@ -793,8 +992,11 @@ fn start_exclusive_run(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(".");
-    let session = find_owner_console_session(config.owner_sid.as_deref())?;
+    let session = find_owner_user_session(config.owner_sid.as_deref())?;
     let session_id = session.identity().session_id;
+
+    retire_provider_registrations(&pwsh, &scripts_dir, None);
+
     let run_dir = protected_dir
         .join("runs")
         .join(format!("run-{}", unix_now_ms()));
@@ -854,8 +1056,7 @@ fn start_exclusive_run(
     if config.allow_clipboard_exchange {
         cmd.arg("-AllowClipboardExchange");
     }
-    let tip = bin_dir.join("anyremote_windows_text_service.dll");
-    if tip.is_file() {
+    if let Some(tip) = resolve_tip_dll(protected_dir) {
         cmd.arg("-TextService").arg(&tip);
     }
 
@@ -965,7 +1166,12 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     }
                     ServiceAction::ReturnControl => {
                         if let Some(ActiveChild::Exclusive { control_record, .. }) = active.take() {
-                            stop_exclusive_run(&scripts_dir, &control_record);
+                            stop_exclusive_run(
+                                &protected_dir,
+                                &scripts_dir,
+                                &control_record,
+                                config.pwsh_path.as_deref(),
+                            );
                             paused_takeover = true;
                         }
                     }
@@ -981,7 +1187,12 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                                 stop_direct_child(&state_dir, process);
                             }
                             Some(ActiveChild::Exclusive { control_record, .. }) => {
-                                stop_exclusive_run(&scripts_dir, &control_record);
+                                stop_exclusive_run(
+                                    &protected_dir,
+                                    &scripts_dir,
+                                    &control_record,
+                                    config.pwsh_path.as_deref(),
+                                );
                             }
                             None => {}
                         }
@@ -1023,13 +1234,23 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     else {
                         unreachable!()
                     };
-                    stop_exclusive_run(&scripts_dir, &control_record);
+                    stop_exclusive_run(
+                        &protected_dir,
+                        &scripts_dir,
+                        &control_record,
+                        config.pwsh_path.as_deref(),
+                    );
                 } else if let Some(was_takeover) = exclusive_run_ended_or_taken_over(run_dir) {
                     let ActiveChild::Exclusive { control_record, .. } = active.take().unwrap()
                     else {
                         unreachable!()
                     };
-                    stop_exclusive_run(&scripts_dir, &control_record);
+                    stop_exclusive_run(
+                        &protected_dir,
+                        &scripts_dir,
+                        &control_record,
+                        config.pwsh_path.as_deref(),
+                    );
                     if was_takeover && !config.auto_rearm_exclusive {
                         paused_takeover = true;
                     } else {
@@ -1098,11 +1319,34 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             Ok((control_record, run_dir, run_id)) => {
                                 last_error = None;
                                 next_retry_after = None;
+                                let run_watch = DirectoryWatch::start(&run_dir).ok();
+                                if let Some(watch) = &run_watch {
+                                    let mut run_rx = watch.receiver.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("anyremote-run-wake".into())
+                                        .spawn(move || {
+                                            if let Ok(rt) =
+                                                tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all()
+                                                    .build()
+                                            {
+                                                rt.block_on(async move {
+                                                    while run_rx.changed().await.is_ok() {
+                                                        // SAFETY: signal owned manual-reset service wake event.
+                                                        let _ = unsafe {
+                                                            SetEvent(HANDLE(wake_raw as *mut _))
+                                                        };
+                                                    }
+                                                });
+                                            }
+                                        });
+                                }
                                 active = Some(ActiveChild::Exclusive {
                                     control_record,
                                     run_dir,
                                     run_id,
                                     config_snapshot: config.clone(),
+                                    _run_watch: run_watch,
                                 });
                             }
                             Err(error) => {
@@ -1150,9 +1394,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         if let Some(ActiveChild::Direct { process, .. }) = &active {
             wait_handles.push(process.handle());
         }
-        let timeout_ms = if matches!(active, Some(ActiveChild::Exclusive { .. })) {
-            1500
-        } else if let Some(at) = next_retry_after {
+        let timeout_ms = if let Some(at) = next_retry_after {
             at.saturating_duration_since(Instant::now())
                 .as_millis()
                 .clamp(100, 30_000) as u32
@@ -1163,10 +1405,19 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         let _ = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
     }
 
+    let final_config: ServerConfig = fs::read(state_dir.join(SERVER_CONFIG_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     match active.take() {
         Some(ActiveChild::Direct { process, .. }) => stop_direct_child(&state_dir, process),
         Some(ActiveChild::Exclusive { control_record, .. }) => {
-            stop_exclusive_run(&scripts_dir, &control_record);
+            stop_exclusive_run(
+                &protected_dir,
+                &scripts_dir,
+                &control_record,
+                final_config.pwsh_path.as_deref(),
+            );
         }
         None => {}
     }

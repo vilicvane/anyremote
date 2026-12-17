@@ -1562,7 +1562,25 @@ impl Client {
                 {
                     self.views.related.closing(&self.core, attachment);
                 }
-                if let Err(error) =
+                if self.views.deferred_api_view.is_some() {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::Reply {
+                            id,
+                            result: Err("another view operation is in progress".to_owned()),
+                        });
+                    }
+                } else if matches!(
+                    action,
+                    crate::core::ViewAction::Select(_) | crate::core::ViewAction::OpenWindow(_)
+                ) && self.core.remote_allowed()
+                    && self.core.connection_id == Some(connection_id)
+                    && !self.core.switching.busy()
+                    && !self.core.view_transition()
+                    && !self.core.duplicate(id)
+                    && self.host_view_busy()
+                {
+                    self.defer_api_view(id, connection_id, action);
+                } else if let Err(error) =
                     self.core
                         .request_view(id, connection_id, action, Instant::now())
                     && let Some(observer) = &self.observer
@@ -1619,6 +1637,7 @@ impl Client {
                 connection_id,
                 intent,
             } => {
+                self.reject_deferred_api_view("a newer view selection replaced this request");
                 if let Err(error) = self.select_mapping(id, connection_id, intent)
                     && let Some(observer) = self.observer.clone()
                 {
@@ -1641,6 +1660,7 @@ impl Client {
             }
             Incoming::Disconnected { id, reason } => {
                 self.view.viewer.end_feedback();
+                self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
                 self.views.resume = Default::default();
                 self.views.related = Default::default();
@@ -2305,6 +2325,7 @@ impl ViewerPump {
                 .advance(&mut client.core, viewport_pending)?;
             if !viewport_pending
                 && client.views.close_requests.is_empty()
+                && client.views.deferred_api_view.is_none()
                 && matches!(client.pointer_route, PointerRoute::Direct)
                 && client.released_input.is_none()
                 && !client.core.input.has_pressed_buttons()

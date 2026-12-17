@@ -25,6 +25,13 @@ pub(super) struct ViewSlot {
     pub modes: window_mode::Modes,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DeferredViewRequest {
+    pub id: u64,
+    pub connection_id: u64,
+    pub action: ViewAction,
+}
+
 pub(super) struct Views {
     pub(super) layout: window_layout::WindowLayout,
     parked: BTreeMap<u64, ViewSlot>,
@@ -32,6 +39,7 @@ pub(super) struct Views {
     // if the user closes the first mapped window during a native resize loop.
     idle: Option<ViewSlot>,
     pub(super) close_requests: std::collections::BTreeSet<u64>,
+    pub(super) deferred_api_view: Option<DeferredViewRequest>,
     focus_request: Option<u64>,
     native_selection: Option<u64>,
     follow: ForegroundFollow,
@@ -55,6 +63,7 @@ impl Views {
             layout: Default::default(),
             idle: None,
             close_requests: Default::default(),
+            deferred_api_view: None,
             focus_request: None,
             native_selection: None,
             follow: ForegroundFollow::default(),
@@ -784,6 +793,11 @@ impl Client {
             selecting && self.core.remote_allowed(),
             self.core.mapped_pointer_gestures,
         ) {
+            if self.views.layout.pending()
+                && let Some(press) = &mut view.selection_press
+            {
+                press.waiting_for_layout = true;
+            }
             return Ok(());
         }
         match event {
@@ -886,18 +900,66 @@ impl Client {
         }
     }
 
+    pub(in crate::client) fn host_view_busy(&self) -> bool {
+        self.views.layout.pending()
+            || self.viewport.pending.is_some()
+            || self.restoration.as_ref().is_some_and(|r| !r.failed)
+            || self.core.input.activation_in_flight()
+            || std::iter::once(&self.view)
+                .chain(self.views.parked.values())
+                .any(|s| s.modes.in_flight())
+    }
+
+    pub(in crate::client) fn defer_api_view(
+        &mut self,
+        id: u64,
+        connection_id: u64,
+        action: ViewAction,
+    ) {
+        self.views.deferred_api_view = Some(DeferredViewRequest {
+            id,
+            connection_id,
+            action,
+        });
+    }
+
+    pub(in crate::client) fn reject_deferred_api_view(&mut self, message: impl Into<String>) {
+        if let Some(req) = self.views.deferred_api_view.take()
+            && let Some(observer) = &self.observer
+        {
+            observer(EmbeddedEvent::Reply {
+                id: req.id,
+                result: Err(message.into()),
+            });
+        }
+    }
+
     pub(super) fn flush_view_requests(&mut self) -> Result<()> {
         self.finish_drop_focus()?;
         self.follow_foreground();
         if !self.core.remote_allowed() {
             self.forget_selection_presses();
+            self.reject_deferred_api_view("remote control is not active");
             self.views.close_requests.clear();
             self.views.focus_request = None;
             self.views.native_selection = None;
             return Ok(());
         }
-        if self.core.view_transition() || self.core.switching.busy() || self.views.layout.pending()
-        {
+        if self.core.view_transition() || self.core.switching.busy() || self.host_view_busy() {
+            return Ok(());
+        }
+        if let Some(req) = self.views.deferred_api_view.take() {
+            self.views.resume = Default::default();
+            if let Err(error) =
+                self.core
+                    .request_view(req.id, req.connection_id, req.action, Instant::now())
+                && let Some(observer) = &self.observer
+            {
+                observer(EmbeddedEvent::Reply {
+                    id: req.id,
+                    result: Err(error.to_string()),
+                });
+            }
             return Ok(());
         }
         self.views.native_selection = None;

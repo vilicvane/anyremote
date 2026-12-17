@@ -62,6 +62,8 @@ pub struct ServerConfig {
     pub exclusive_domain: Option<String>,
     #[serde(default)]
     pub owner_sid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwsh_path: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -84,6 +86,7 @@ impl Default for ServerConfig {
             exclusive_user: None,
             exclusive_domain: None,
             owner_sid: None,
+            pwsh_path: None,
         }
     }
 }

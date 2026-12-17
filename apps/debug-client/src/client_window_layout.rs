@@ -158,6 +158,7 @@ impl Client {
             || self.core.switching.busy()
             || self.core.view_transition()
             || !self.views.close_requests.is_empty()
+            || self.views.deferred_api_view.is_some()
             || self.views.focus_request.is_some()
             || self.views.native_selection.is_some()
             || !self.input_geometry_ready()

@@ -535,10 +535,13 @@ impl Witness {
         // This source need not implement a drop-target provider. The alternate
         // proof never supplies ENTER or an accepted drop destination.
         if observation == Observation::Pending
-            && self
-                .model
-                .capture
-                .is_some_and(|capture| self.transfer.witnessed(capture))
+            && self.model.capture.is_some_and(|capture| {
+                self.transfer.witnessed(capture)
+                    || (capture.thread == self.armed.thread
+                        && self.receiver_thread == Some(self.armed.thread)
+                        && self.transfer.direct_handoff()
+                        && super::receiver::ole_clipboard_class(HWND(receiver as _)))
+            })
         {
             Ok(Observation::SourceCaptured)
         } else {

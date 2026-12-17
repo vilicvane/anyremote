@@ -30,6 +30,15 @@ impl Transfer {
                 motion.origin.thread_id(),
                 receiver,
             );
+        } else if matches!(
+            event.kind,
+            EVENT_SYSTEM_CAPTURESTART
+                | EVENT_SYSTEM_CAPTUREEND
+                | EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_DESKTOPSWITCH
+        ) && event.hwnd != receiver
+        {
+            self.chain.ambiguous = true;
         }
     }
 
@@ -41,6 +50,13 @@ impl Transfer {
                     .validate_hit()
                     .is_ok_and(|h| h.0 as usize == motion.hwnd)
         })
+    }
+
+    pub(super) fn direct_handoff(&self) -> bool {
+        self.motion.is_none()
+            && !self.chain.ambiguous
+            && self.chain.start.is_none()
+            && self.chain.end.is_none()
     }
 }
 
@@ -150,5 +166,23 @@ mod tests {
         let mut missing = Chain::default();
         missing.event(capture(EVENT_SYSTEM_CAPTUREEND, 12, 3, 116), 100, 12, 3, 24);
         assert!(!missing.spans(110, 120));
+    }
+
+    #[test]
+    fn direct_handoff_rejects_any_unrecorded_capture_or_focus_transition() {
+        let mut clean = Transfer::default();
+        clean.event(capture(EVENT_SYSTEM_CAPTURESTART, 24, 3, 120), 100, 24);
+        assert!(clean.direct_handoff());
+
+        for interfering in [
+            capture(EVENT_SYSTEM_CAPTURESTART, 12, 3, 105),
+            capture(EVENT_SYSTEM_CAPTUREEND, 12, 3, 110),
+            capture(EVENT_SYSTEM_FOREGROUND, 99, 31, 111),
+            capture(EVENT_SYSTEM_DESKTOPSWITCH, 0, 0, 111),
+        ] {
+            let mut t = Transfer::default();
+            t.event(interfering, 100, 24);
+            assert!(!t.direct_handoff(), "{interfering:?}");
+        }
     }
 }
