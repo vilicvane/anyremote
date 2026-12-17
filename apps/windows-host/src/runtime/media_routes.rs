@@ -5,7 +5,7 @@
 use super::*;
 use tokio::sync::mpsc::error::TrySendError;
 
-pub(super) const MAX_VIEWS: usize = 4;
+pub(super) const MAX_VIEWS: usize = anyremote_session::MAX_MAPPED_WINDOWS;
 
 struct Pending {
     connection: u64,

@@ -25,6 +25,26 @@ fn source_owns_capture(source: &WindowSnapshot) -> bool {
     }
 }
 
+fn has_active_capture(source: &WindowSnapshot) -> bool {
+    let gui = |thread| {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: read-only query of the specified UI queue's capture handle.
+        unsafe { GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndCapture.is_invalid() }
+    };
+    gui(source.thread_id) || gui(0)
+}
+
+fn current_physical_cursor() -> Option<ScreenPoint> {
+    let _dpi = native::PhysicalPixels::new().ok()?;
+    let mut pt = POINT::default();
+    // SAFETY: read-only query of the physical cursor coordinate.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).ok()? };
+    Some(ScreenPoint { x: pt.x, y: pt.y })
+}
+
 impl LandingGrant {
     pub(super) fn new(generation: Option<u64>, workspace: Option<DragWorkspace>) -> Self {
         Self {
@@ -32,9 +52,7 @@ impl LandingGrant {
             workspace,
         }
     }
-}
 
-impl LandingGrant {
     fn accepts(&self, identity: GestureIdentity, connection: u64, req: &InputRequest) -> bool {
         let Some(sample) = req.gesture else {
             return false;
@@ -136,9 +154,9 @@ impl Runtime {
         let layout = press.layout.as_ref().context("layout offer ended")?;
         if layout.workspace.is_some() {
             ensure!(
-                self.workspace_drag
-                    && self.desktop_catalog_revision().is_some()
-                    && self.display_fault.is_none(),
+                self.ordinary_desktop_ready()
+                    && self.display_fault.is_none()
+                    && !self.display_targets.is_empty(),
                 "workspace grant expired"
             );
         }
@@ -211,13 +229,9 @@ impl Runtime {
                     "missing source motion"
                 );
             }
-            self.hit_tests
-                .drag
-                .active
-                .as_mut()
-                .unwrap()
-                .delivery
-                .return_to_source();
+            let state = &mut self.hit_tests.drag;
+            state.shield.hide();
+            state.active.as_mut().unwrap().delivery.return_to_source();
             return Ok(false);
         }
         let point = self
@@ -291,13 +305,34 @@ impl Runtime {
             .as_ref()
             .unwrap()
             .reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))?;
-        if moving
-            && press.delivery.has_landing()
-            && let Some((root, _)) = &target
-        {
-            self.reveal_workspace_member(connection, req.attachment, generation, root, point)?;
-        }
-        let press = self.hit_tests.drag.active.as_mut().unwrap();
+        let captured = has_active_capture(current);
+        let cursor = current_physical_cursor();
+        let shield_landing = if let Some((root, _)) = &target {
+            self.hit_tests.drag.shield.prepare_mapped(cursor, point);
+            if moving && captured {
+                self.reveal_workspace_member(connection, req.attachment, generation, root, point)?;
+            }
+            None
+        } else if captured {
+            Some(
+                self.hit_tests
+                    .drag
+                    .shield
+                    .prepare_blank(&self.tracker, cursor, point)
+                    .map_err(deferred::prewrite_error)?,
+            )
+        } else {
+            self.hit_tests.drag.shield.hide();
+            None
+        };
+        let mapped_family = self.mapped_family_ids(connection);
+        let workspace_drag = self.workspace_drag;
+        let super::State {
+            active: active_press,
+            shield,
+            ..
+        } = &mut self.hit_tests.drag;
+        let press = active_press.as_mut().unwrap();
         let workspace = press.layout.as_ref().unwrap().workspace.as_ref().unwrap();
         let down = press.identity.down();
         let motion = WorkspaceMotion {
@@ -307,38 +342,77 @@ impl Runtime {
         };
         let input = &mut self.active.as_mut().unwrap().view.window_mut()?.input;
         use anyremote_windows_control::WorkspaceDragInput;
-        let permits =
-            |w: &TrackedWindow| native::desktop_windows::permits_drag_landing(w).unwrap_or(false);
-        let mapped = target.as_ref().map(|(root, _)| root);
+        let shield_ids = shield.tracked_ids();
+        let permits = |w: &TrackedWindow| {
+            shield_ids.contains(&Some(w.id()))
+                || mapped_family.contains(&w.id())
+                || (workspace_drag
+                    && native::desktop_windows::permits_drag_landing(w).unwrap_or(false))
+        };
+        let mapped = target
+            .as_ref()
+            .map(|(root, _)| root)
+            .or(shield_landing.as_ref());
         if moving {
             press.delivery.clear();
-            if workspace.try_input(
+            let applied = match workspace.try_input(
                 input,
                 epoch,
                 current,
                 WorkspaceDragInput::Move(point),
                 mapped,
                 permits,
-            )? {
+            ) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    shield.hide();
+                    return Err(error.into());
+                }
+            };
+            if applied {
+                if target.is_some() {
+                    shield.hide();
+                } else {
+                    shield.finish_blank_move(point);
+                }
                 press
                     .delivery
                     .record_workspace(req.attachment, motion, Instant::now());
                 return Ok(true);
             }
         } else if press.delivery.workspace_motion().is_some() {
-            press
-                .delivery
-                .check_workspace_release(req, down, &motion, Instant::now(), || {
-                    source_owns_capture(current)
-                })?;
-            if workspace.try_input(
+            if let Err(error) =
+                press
+                    .delivery
+                    .check_workspace_release(req, down, &motion, Instant::now(), || {
+                        source_owns_capture(current)
+                    })
+            {
+                if !super::deferred::is_deferred(&error) {
+                    shield.hide();
+                }
+                return Err(error);
+            }
+            let applied = match workspace.try_input(
                 input,
                 epoch,
                 current,
                 WorkspaceDragInput::Release(point),
                 mapped,
                 permits,
-            )? {
+            ) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    shield.hide();
+                    return Err(error.into());
+                }
+            };
+            if applied {
+                if target.is_some() {
+                    shield.hide();
+                } else {
+                    shield.retire_after_release(point);
+                }
                 self.active
                     .as_mut()
                     .unwrap()

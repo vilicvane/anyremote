@@ -76,7 +76,8 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
         return;
     }
     let _apartment = native::Apartment::new().unwrap();
-    let mut windows: Vec<_> = (0..5).map(|_| Window::new()).collect();
+    let max = media_routes::MAX_VIEWS;
+    let mut windows: Vec<_> = (0..=max).map(|_| Window::new()).collect();
     let (mut runtime, peer, mut events, _) = broker_runtime(false, false);
     runtime.input_broker.take();
     drop(peer);
@@ -96,7 +97,7 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
         runtime.catalog.authorize(target.clone(), false).unwrap();
     }
     while events.try_recv().is_ok() {}
-    for (index, target) in targets[..4].iter().enumerate() {
+    for (index, target) in targets[..max].iter().enumerate() {
         runtime
             .attach_window(
                 connection,
@@ -105,15 +106,15 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
             )
             .unwrap();
     }
-    assert_eq!(runtime.view_count(), 4);
+    assert_eq!(runtime.view_count(), max);
     assert_eq!(runtime.active.as_ref().unwrap().identity.id, 1);
-    assert_eq!(runtime.parallel.parked.len(), 3);
+    assert_eq!(runtime.parallel.parked.len(), max - 1);
     assert!(
         runtime
             .attach_window(
                 connection,
-                RequestId::new(110).unwrap(),
-                targets[4].id().value()
+                RequestId::new(200).unwrap(),
+                targets[max].id().value()
             )
             .is_err()
     );
@@ -121,7 +122,7 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
         runtime
             .attach_window(
                 connection,
-                RequestId::new(111).unwrap(),
+                RequestId::new(201).unwrap(),
                 targets[0].id().value()
             )
             .is_err()
@@ -132,7 +133,9 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
             _ => None,
         })
         .collect();
-    assert_eq!(replies, [true, false, false, false]);
+    let mut expected_replies = vec![false; max];
+    expected_replies[0] = true;
+    assert_eq!(replies, expected_replies);
 
     // Retain a previously observed per-view epoch/sequence without injecting
     // input. Every replay check below executes before any native reset call.
@@ -217,9 +220,9 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
     runtime.retire(connection, 2).unwrap();
     assert!(runtime.active.is_none());
     assert_eq!(runtime.state.snapshot().selected_attachment, None);
-    assert_eq!(runtime.parallel.parked.len(), 3);
+    assert_eq!(runtime.parallel.parked.len(), max - 1);
     runtime
-        .select_view(connection, RequestId::new(123).unwrap(), 3)
+        .select_view(connection, RequestId::new(223).unwrap(), 3)
         .unwrap();
     assert_eq!(runtime.active.as_ref().unwrap().identity.id, 3);
     while events.try_recv().is_ok() {}
@@ -228,13 +231,13 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
     drop(windows.remove(3));
     assert!(
         runtime
-            .select_view(connection, RequestId::new(124).unwrap(), 4)
+            .select_view(connection, RequestId::new(224).unwrap(), 4)
             .is_err()
     );
     assert!(runtime.active.is_none());
     assert_eq!(runtime.state.snapshot().selected_attachment, None);
     assert_eq!(runtime.state.snapshot().lease, LeaseState::Available);
-    assert_eq!(runtime.parallel.parked.len(), 3);
+    assert_eq!(runtime.parallel.parked.len(), max - 1);
     assert!(
         runtime.state.claim_control(connection, 3).is_err(),
         "old input cannot replay after failed selection"
@@ -252,7 +255,7 @@ fn parallel_views_keep_streams_and_transfer_only_after_actual_cleanup() {
             .any(|event| matches!(event, Outbound::Control(ServerEvent::ViewSelected { .. })))
     );
     runtime
-        .select_view(connection, RequestId::new(125).unwrap(), 3)
+        .select_view(connection, RequestId::new(225).unwrap(), 3)
         .unwrap();
     runtime.disconnect(connection);
     assert_eq!(runtime.view_count(), 0);

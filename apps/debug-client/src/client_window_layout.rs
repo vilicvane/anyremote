@@ -3,32 +3,56 @@
 use super::*;
 use anyremote_session::{ErrorCode, MappedWindowLayoutEntry, WindowRole};
 
+fn screen_rect(base: [i32; 2], entry: &MappedWindowLayoutEntry) -> [i64; 4] {
+    let left = i64::from(base[0]) + i64::from(entry.origin[0]);
+    let top = i64::from(base[1]) + i64::from(entry.origin[1]);
+    [
+        left,
+        top,
+        left + i64::from(entry.size[0]),
+        top + i64::from(entry.size[1]),
+    ]
+}
+
+fn rects_overlap(a: [i64; 4], b: [i64; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
 #[derive(Default)]
 pub(in crate::client) struct WindowLayout {
     generation: u64,
-    sampled: Option<(u64, u64)>,
+    sampled_revision: Option<u64>,
+    deferred_overlap_reorder: bool,
     wire: Option<u64>,
     confirmed: bool,
     anchor: u64,
+    anchor_origin: [i32; 2],
     sent: Vec<MappedWindowLayoutEntry>,
     retry_after_frame: bool,
+    retry_busy: bool,
     workspace: Option<anyremote_session::ViewerWorkspace>,
 }
 
 impl WindowLayout {
-    pub(in crate::client) fn current_placement(&self, anchor: u64, revision: u64) -> bool {
-        self.sampled == Some((anchor, revision)) && self.confirmed_generation(anchor).is_some()
+    pub(in crate::client) fn current_placement(&self, attachment: u64, revision: u64) -> bool {
+        self.sampled_revision == Some(revision)
+            && !self.deferred_overlap_reorder
+            && self.confirmed_generation(attachment).is_some()
     }
+
     pub(in crate::client) fn pending(&self) -> bool {
         self.wire.is_some()
     }
 
-    pub(in crate::client) fn confirmed_generation(&self, anchor: u64) -> Option<u64> {
-        (self.confirmed && !self.pending() && self.anchor == anchor).then_some(self.generation)
+    pub(in crate::client) fn confirmed_generation(&self, attachment: u64) -> Option<u64> {
+        (self.confirmed
+            && !self.pending()
+            && self.sent.iter().any(|entry| entry.attachment == attachment))
+        .then_some(self.generation)
     }
 
-    pub(in crate::client) fn members(&self, anchor: u64, generation: u64) -> Option<Vec<u64>> {
-        (self.confirmed_generation(anchor) == Some(generation))
+    pub(in crate::client) fn members(&self, attachment: u64, generation: u64) -> Option<Vec<u64>> {
+        (self.confirmed_generation(attachment) == Some(generation))
             .then(|| self.sent.iter().map(|entry| entry.attachment).collect())
     }
 
@@ -59,8 +83,8 @@ impl WindowLayout {
                 self.confirmed = true;
             }
             ServerEvent::Error { error, .. } => {
-                self.retry_after_frame =
-                    matches!(error.code, ErrorCode::StaleGeometry | ErrorCode::Busy);
+                self.retry_busy = error.code == ErrorCode::Busy;
+                self.retry_after_frame = error.code == ErrorCode::StaleGeometry;
             }
             _ => bail!("unexpected reply to mapped window layout"),
         }
@@ -68,12 +92,59 @@ impl WindowLayout {
         Ok(())
     }
 
-    fn same_layout(&self, anchor: u64, entries: &[MappedWindowLayoutEntry]) -> bool {
-        self.anchor == anchor
+    fn same_member_geometries(
+        &self,
+        anchor_origin: [i32; 2],
+        entries: &[MappedWindowLayoutEntry],
+    ) -> bool {
+        self.confirmed
             && self.sent.len() == entries.len()
-            && self.sent.iter().zip(entries).all(|(a, b)| {
-                a.attachment == b.attachment && a.origin == b.origin && a.size == b.size
+            && entries.iter().all(|entry| {
+                let target_rect = screen_rect(anchor_origin, entry);
+                self.sent.iter().any(|sent| {
+                    sent.attachment == entry.attachment
+                        && sent.mapping_id == entry.mapping_id
+                        && sent.size == entry.size
+                        && screen_rect(self.anchor_origin, sent) == target_rect
+                })
             })
+    }
+
+    fn same_stage_placement(
+        &self,
+        anchor_origin: [i32; 2],
+        entries: &[MappedWindowLayoutEntry],
+    ) -> bool {
+        if !self.same_member_geometries(anchor_origin, entries) {
+            return false;
+        }
+        for i in 0..entries.len() {
+            let rect_i = screen_rect(anchor_origin, &entries[i]);
+            let Some(sent_i) = self
+                .sent
+                .iter()
+                .position(|s| s.attachment == entries[i].attachment)
+            else {
+                return false;
+            };
+            for entry_j in &entries[(i + 1)..] {
+                let rect_j = screen_rect(anchor_origin, entry_j);
+                if !rects_overlap(rect_i, rect_j) {
+                    continue;
+                }
+                let Some(sent_j) = self
+                    .sent
+                    .iter()
+                    .position(|s| s.attachment == entry_j.attachment)
+                else {
+                    return false;
+                };
+                if sent_i >= sent_j {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -102,10 +173,13 @@ impl Client {
         let Some(anchor) = self.core.attachment.as_ref().map(|a| a.id) else {
             return Ok(());
         };
+        let selecting_active =
+            self.view.attachment == Some(anchor) && self.view.selection_press.is_some();
         let revision = viewer::layout::revision();
-        let signature = (anchor, revision);
         let state = &self.views.layout;
-        if state.sampled == Some(signature)
+        if state.sampled_revision == Some(revision)
+            && (!state.deferred_overlap_reorder || selecting_active)
+            && !state.retry_busy
             && !(state.retry_after_frame
                 && state.sent.iter().any(|w| {
                     self.views
@@ -118,9 +192,6 @@ impl Client {
         }
         let mut viewers = Vec::new();
         for slot in std::iter::once(&self.view).chain(self.views.parked.values()) {
-            // A click on a parked viewer selects a new layout anchor. Its DOWN
-            // is still local until flush_selection_press replays it. Arrange
-            // that anchor before asking the Host to classify the press.
             let selecting = slot.attachment == Some(anchor) && slot.selection_press.is_some();
             if (!selecting && slot.selection_press.is_some()) || slot.viewer.layout_busy(selecting)
             {
@@ -139,7 +210,9 @@ impl Client {
                 viewers.push((id, &slot.viewer));
             }
         }
-        let Some(entries) = viewer::layout::measure(anchor, viewers.into_iter()) else {
+        let Some((anchor_origin, entries)) =
+            viewer::layout::measure_with_origin(anchor, viewers.into_iter())
+        else {
             return Ok(());
         };
         let workspace = self
@@ -148,12 +221,21 @@ impl Client {
             .then(|| self.view.viewer.workspace())
             .transpose()?;
         let state = &mut self.views.layout;
-        state.sampled = Some(signature);
-        if state.workspace == workspace
-            && state.same_layout(anchor, &entries)
-            && !(state.retry_after_frame && state.sent != entries)
-        {
-            return Ok(());
+        state.sampled_revision = Some(revision);
+        let same_monitors = state.workspace.as_ref().map(|w| &w.monitors)
+            == workspace.as_ref().map(|w| &w.monitors);
+        if same_monitors && !state.retry_busy {
+            if state.same_stage_placement(anchor_origin, &entries) {
+                state.deferred_overlap_reorder = false;
+                return Ok(());
+            }
+            if selecting_active && state.same_member_geometries(anchor_origin, &entries) {
+                // Every mapped window is already at its confirmed physical screen
+                // position; replay the pending selection press immediately and
+                // reconcile background z-order once the interaction finishes.
+                state.deferred_overlap_reorder = true;
+                return Ok(());
+            }
         }
         let generation = state
             .generation
@@ -167,11 +249,14 @@ impl Client {
         };
         state.wire = Some(self.core.control(0, command, Instant::now())?);
         state.confirmed = false;
+        state.deferred_overlap_reorder = false;
         state.generation = generation;
         state.anchor = anchor;
+        state.anchor_origin = anchor_origin;
         state.sent = entries;
         state.workspace = workspace;
         state.retry_after_frame = false;
+        state.retry_busy = false;
         Ok(())
     }
 }
@@ -181,18 +266,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn press_uses_only_the_anchor_and_members_of_a_confirmed_generation() {
-        let entry = |id| MappedWindowLayoutEntry {
+    fn confirmed_generation_spans_stage_members_without_redundant_anchor_invalidation() {
+        let entry = |id, x| MappedWindowLayoutEntry {
             attachment: id,
             mapping_id: id + 4,
-            origin: [0, 0],
+            origin: [x, 0],
             size: [160, 100],
         };
         let mut layout = WindowLayout {
             generation: 7,
             wire: Some(5),
             anchor: 10,
-            sent: vec![entry(11), entry(10)],
+            anchor_origin: [200, 100],
+            sent: vec![entry(11, 300), entry(10, 0)],
             ..Default::default()
         };
         let reply = |id, windows| ServerEvent::MappedWindowLayout {
@@ -204,16 +290,66 @@ mod tests {
         assert!(layout.members(10, 7).is_none());
         layout.reply(&reply(4, layout.sent.clone())).unwrap();
         assert!(layout.members(10, 7).is_none());
-        assert!(layout.reply(&reply(5, vec![entry(11), entry(12)])).is_err());
+        assert!(
+            layout
+                .reply(&reply(5, vec![entry(11, 300), entry(12, 0)]))
+                .is_err()
+        );
         assert!(layout.members(10, 7).is_none());
         layout.reply(&reply(5, layout.sent.clone())).unwrap();
         assert_eq!(layout.members(10, 7), Some(vec![11, 10]));
-        assert!(layout.members(11, 7).is_none());
+        assert_eq!(layout.members(11, 7), Some(vec![11, 10]));
+        assert!(layout.members(12, 7).is_none());
         assert!(layout.members(10, 6).is_none());
-        layout.sampled = Some((10, 32));
-        assert!(layout.current_placement(10, 32));
-        assert!(!layout.current_placement(10, 33));
-        layout.wire = Some(8);
-        assert!(!layout.current_placement(10, 32));
+
+        // Switching anchor from 10 ([200,100]) to 11 ([500,100]) with non-overlapping
+        // side-by-side windows preserves the exact same stage placement.
+        let from_11 = vec![entry(11, 0), entry(10, -300)];
+        assert!(layout.same_stage_placement([500, 100], &from_11));
+        let reordered_non_overlapping = vec![entry(10, -300), entry(11, 0)];
+        assert!(layout.same_stage_placement([500, 100], &reordered_non_overlapping));
+
+        // Overlapping windows detect z-order reversal while keeping geometry match.
+        let mut overlapping = WindowLayout {
+            confirmed: true,
+            generation: 8,
+            anchor: 10,
+            anchor_origin: [200, 100],
+            sent: vec![entry(10, 0), entry(11, 80)],
+            ..Default::default()
+        };
+        let flipped_overlap = vec![entry(11, 0), entry(10, -80)];
+        assert!(overlapping.same_member_geometries([280, 100], &flipped_overlap));
+        assert!(!overlapping.same_stage_placement([280, 100], &flipped_overlap));
+
+        overlapping.sampled_revision = Some(32);
+        assert!(overlapping.current_placement(10, 32));
+        assert!(overlapping.current_placement(11, 32));
+        assert!(!overlapping.current_placement(10, 33));
+        overlapping.wire = Some(9);
+        assert!(!overlapping.current_placement(10, 32));
+    }
+
+    #[test]
+    fn busy_error_marks_immediate_retry_without_waiting_for_new_video_mapping() {
+        let mut layout = WindowLayout {
+            generation: 3,
+            wire: Some(12),
+            anchor: 1,
+            ..Default::default()
+        };
+        layout
+            .reply(&ServerEvent::Error {
+                request_id: anyremote_session::RequestId::new(12).unwrap(),
+                attachment: Some(1),
+                error: anyremote_session::Failure {
+                    code: ErrorCode::Busy,
+                    message: "busy".into(),
+                },
+            })
+            .unwrap();
+        assert!(!layout.pending());
+        assert!(layout.retry_busy);
+        assert!(!layout.retry_after_frame);
     }
 }

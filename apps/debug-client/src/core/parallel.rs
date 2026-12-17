@@ -647,4 +647,42 @@ mod tests {
         .unwrap();
         assert_eq!(core.attachment.as_ref().unwrap().id, 11);
     }
+
+    #[test]
+    fn retains_up_to_max_window_views_and_uses_exact_twin_coordinates_for_tear_outs() {
+        let mut core = super::super::tests::active();
+        core.workspace_displays = true;
+        core.attachment = None;
+        for index in 0..(MAX_WINDOW_VIEWS as u64) {
+            opened(&mut core, 100 + index, 10 + index, index == 0);
+        }
+        assert_eq!(core.retained.len(), MAX_WINDOW_VIEWS);
+        assert!(
+            core.request_view(999, 1, ViewAction::OpenWindow(500), Instant::now())
+                .is_err()
+        );
+
+        let (mut twin_core, mut follow) = following();
+        twin_core.workspace_displays = true;
+        follow.remember_anchor(
+            &twin_core.windows[0],
+            crate::related_windows::Anchor {
+                source: [0, 0, 800, 600],
+                origin: [100, 100],
+                size: [400, 300],
+            },
+        );
+        let mut torn_out = twin_core.windows[0].clone();
+        torn_out.window_id = 88;
+        torn_out.geometry.client = [-1640, 220, -840, 820];
+        deliver(
+            &mut twin_core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: torn_out.clone(),
+            },
+        );
+        assert!(follow.is_opening(Some(88)));
+        assert_eq!(follow.opening_origin(&torn_out), Some([-1640, 220]));
+    }
 }

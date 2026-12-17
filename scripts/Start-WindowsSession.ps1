@@ -25,6 +25,8 @@ param(
     [Parameter(Mandatory)][string]$Domain,
     [string]$TextService,
     [string]$InputBroker,
+    [string]$StateDirectory,
+    [string]$ServerName,
     [string]$Listen = '0.0.0.0:47990',
     [switch]$Software,
     [switch]$Desktop,
@@ -94,6 +96,8 @@ try {
     if ($VirtualMicrophoneEndpoint) { $arguments += @('--virtual-microphone-endpoint', $VirtualMicrophoneEndpoint) }
     if ($TextService) { $arguments += @('--text-service', $TextService) }
     if ($InputBroker) { $arguments += @('--input-broker', $InputBroker) }
+    if ($StateDirectory) { $arguments += @('--state-directory', (Get-SessionInstallerPath $StateDirectory)) }
+    if ($ServerName) { $arguments += @('--server-name', $ServerName) }
     $task = Start-SessionRunnerTask $control $state.coordinator $arguments
     $state.task = $task
     Save-SessionInstallRecord $record $state

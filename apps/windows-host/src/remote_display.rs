@@ -39,7 +39,8 @@ use windows::{
 const INTERFACE: GUID = GUID::from_u128(0xc50f9cb7_9a82_4ec7_a83e_29df11750d92);
 const SET_SCALE: u32 = (0x22 << 16) | (2 << 14) | (0x811 << 2);
 const SET_TOPOLOGY: u32 = (0x22 << 16) | (2 << 14) | (0x810 << 2);
-const MAX_PATHS: usize = 4;
+const MAX_PATHS: usize = anyremote_session::MAX_WORKSPACE_MONITORS;
+const LEGACY_MAX_PATHS: usize = 4;
 const STANDARD_PERCENT: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
 struct Device(HANDLE);

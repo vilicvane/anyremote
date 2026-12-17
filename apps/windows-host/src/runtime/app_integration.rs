@@ -260,7 +260,7 @@ impl Runtime {
         );
         let now = Instant::now();
         ensure!(
-            self.workspace_drag,
+            self.has_workspace_displays(),
             "exclusive display workspace unavailable"
         );
         let pending = PendingLaunch {

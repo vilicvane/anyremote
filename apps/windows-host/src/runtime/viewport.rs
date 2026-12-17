@@ -79,6 +79,7 @@ enum ResizeStart {
 #[derive(Default)]
 pub(super) struct Viewports {
     layout: Option<layout::Transaction>,
+    pending_layout: Option<layout::PendingLayout>,
     layout_receipt: Option<layout::Receipt>,
     layout_generations: HashMap<u64, u64>,
     request: Option<Request>,
@@ -138,6 +139,7 @@ impl Viewports {
             .chain(self.mode_request.map(|request| request.deadline))
             .chain(self.parked.deadline())
             .chain(self.layout.as_ref().and_then(|layout| layout.deadline))
+            .chain(self.pending_layout.as_ref().map(|pending| pending.deadline))
             .min()
     }
 
@@ -271,23 +273,48 @@ impl Runtime {
         Ok(())
     }
 
+    pub(in crate::runtime) fn has_workspace_displays(&self) -> bool {
+        !self.viewport.displays.in_use()
+            && (self.workspace_drag
+                || self
+                    .authority
+                    .remote_display_grant()
+                    .ok()
+                    .flatten()
+                    .is_some())
+    }
+
+    pub(in crate::runtime) fn open_workspace_displays(&mut self, connection: u64) -> bool {
+        if !self.has_workspace_displays() {
+            return false;
+        }
+        if self.viewport.twins.is_none() {
+            self.viewport.twins =
+                crate::remote_display::TwinDisplays::open(&self.authority, connection).ok();
+        }
+        self.viewport
+            .twins
+            .as_ref()
+            .is_some_and(|twins| twins.connection == connection)
+    }
+
     pub(in crate::runtime) fn confirm_workspace_displays(
         &mut self,
         connection: u64,
         workspace: &anyremote_session::ViewerWorkspace,
     ) -> Result<()> {
         ensure!(
-            self.workspace_drag
-                && self.ordinary_desktop_ready()
-                && !self.viewport.displays.in_use(),
+            self.has_workspace_displays() && self.ordinary_desktop_ready(),
             "exclusive display workspace unavailable"
         );
         workspace.validate()?;
+        let mut opened = false;
         if self.viewport.twins.is_none() {
             self.viewport.twins = Some(crate::remote_display::TwinDisplays::open(
                 &self.authority,
                 connection,
             )?);
+            opened = true;
         }
         ensure!(
             self.viewport
@@ -296,13 +323,16 @@ impl Runtime {
                 .is_some_and(|twins| twins.connection == connection),
             "another connection owns the remote displays"
         );
-        self.advance_input_scene("twin display configuration started");
         let twins = self
             .viewport
             .twins
             .as_mut()
             .expect("opened display workspace");
-        twins.apply(&self.authority, &workspace.monitors)
+        let mutated = twins.apply(&self.authority, &workspace.monitors)?;
+        if opened || mutated {
+            self.advance_input_scene("twin display configuration applied");
+        }
+        Ok(())
     }
 
     pub(in crate::runtime) fn restore_workspace_displays(&mut self) -> Result<()> {

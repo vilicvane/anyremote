@@ -84,7 +84,11 @@ fn restore(state: &mut Restoration, original: u32, current: Scale) -> u64 {
     sequence
 }
 
-fn request(leases: &Reservations, count: usize, observed: &[u32]) -> Option<[u32; MAX_PATHS + 2]> {
+fn request(
+    leases: &Reservations,
+    count: usize,
+    observed: &[u32],
+) -> Option<[u32; LEGACY_MAX_PATHS + 2]> {
     topology_request(count, 144, observed.iter().copied(), &leases.restorations).unwrap()
 }
 
@@ -129,7 +133,10 @@ fn growth_cannot_overwrite_a_parked_restoration_with_stale_readback() {
         RestoreAction::Complete
     );
     leases.release(1).unwrap();
-    assert_eq!(leases.holders, [true, false, true, false]);
+    let mut expected_holders = [false; MAX_PATHS];
+    expected_holders[0] = true;
+    expected_holders[2] = true;
+    assert_eq!(leases.holders, expected_holders);
     assert_eq!(
         request(&leases, 3, &[168, 144]),
         Some([1, 3, 175, 150, 150, 0])
@@ -186,8 +193,8 @@ fn all_owner_cleanup_then_connector_reuse_has_no_leftover_hint_or_renumbering() 
         leases.restorations[connector].accepted(sequence);
     }
     // Out-of-order shutdown cannot shrink the topology ahead of another owner.
-    for connector in [2, 0, 3, 1] {
-        assert_eq!(request(&leases, 1, &[96, 96, 96, 96]), None);
+    for connector in [2, 7, 0, 5, 3, 6, 1, 4] {
+        assert_eq!(request(&leases, 1, &[96; LEGACY_MAX_PATHS]), None);
         assert_eq!(
             leases.restorations[connector]
                 .restore(scale(96, 0), scale(96, 3))

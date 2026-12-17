@@ -6,12 +6,14 @@ use crate::{
     windows_session::{self, StartupControl},
 };
 use anyhow::{Context, Result, ensure};
-use anyremote_session::{CleanupResult, Identity, Server};
+use anyremote_session::{CleanupResult, Identity, Server, ServerTrust};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 pub(crate) fn run(
     settings: runtime::Settings,
     identity: Option<PathBuf>,
+    state_directory: Option<PathBuf>,
+    server_name: Option<String>,
     explicit_broker: Option<PathBuf>,
     listen: SocketAddr,
 ) -> Result<()> {
@@ -43,10 +45,33 @@ pub(crate) fn run(
             settings.windows.len() + settings.app_windows.len() <= 64,
             "at most 64 explicitly authorized windows are supported"
         );
-        let identity = Identity::load(&identity.context("--identity server.json is required")?)?;
-        // Binding reserves the address, but no accept/serve task exists yet.
-        // Port conflicts therefore fail before runas or any native input owner.
-        let server = Server::bind(listen, &identity)?;
+        let resolved_name = server_name.unwrap_or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Windows 主机".to_owned())
+        });
+        let server = if let Some(state_dir) = &state_directory {
+            let loaded_identity = if let Some(path) = &identity {
+                Identity::load(path)?
+            } else {
+                let default_id_path = state_dir.join("server.json");
+                if default_id_path.is_file() {
+                    Identity::load(&default_id_path)?
+                } else {
+                    let generated = Identity::generate_server()?;
+                    generated.save_atomic(&default_id_path)?;
+                    generated
+                }
+            };
+            let trust =
+                ServerTrust::open_directory(loaded_identity, resolved_name, state_dir.clone())?;
+            Server::bind_with_trust(listen, trust)?
+        } else {
+            let identity =
+                Identity::load(&identity.context("--identity server.json is required")?)?;
+            Server::bind(listen, &identity)?
+        };
         if let Some(path) = broker {
             if let Some(control) = &control {
                 control.require_console()?;
@@ -101,7 +126,7 @@ pub(crate) fn run(
             Ok(Err(error)) => return Err(crate::join_failed_startup(thread, Some(error))),
             Err(_) => return Err(crate::join_failed_startup(thread, None)),
         };
-        let served = network::serve(server, bridge.clone()).await;
+        let served = network::serve(server, bridge.clone(), state_directory).await;
         let _ = bridge.send(runtime::Message::Stop).await;
         let cleanup = thread
             .join()

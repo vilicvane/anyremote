@@ -6,14 +6,34 @@ use windows::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{SPI_SETWORKAREA, SystemParametersInfoW},
 };
-const GET: u32 = (0x22 << 16) | (2 << 14) | (0x812 << 2);
-const SET: u32 = (0x22 << 16) | (2 << 14) | (0x813 << 2);
+
+const GET_V1: u32 = (0x22 << 16) | (2 << 14) | (0x812 << 2);
+const SET_V1: u32 = (0x22 << 16) | (2 << 14) | (0x813 << 2);
+const GET_V2: u32 = (0x22 << 16) | (2 << 14) | (0x814 << 2);
+const SET_V2: u32 = (0x22 << 16) | (2 << 14) | (0x815 << 2);
+
 type Paths = [u32; 2 + MAX_PATHS * 5];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriverAbi {
+    V1,
+    V2,
+}
+
+impl DriverAbi {
+    fn max_monitors(self) -> usize {
+        match self {
+            Self::V1 => LEGACY_MAX_PATHS,
+            Self::V2 => MAX_PATHS,
+        }
+    }
+}
+
 fn request(monitors: &[WorkspaceMonitor]) -> Paths {
-    let mut paths = Paths::default();
+    let mut paths = [0u32; 2 + MAX_PATHS * 5];
     paths[0] = 1;
     paths[1] = monitors.len() as u32;
+
     for (dst, m) in paths[2..].as_chunks_mut::<5>().0.iter_mut().zip(monitors) {
         let [l, t, r, b] = m.bounds;
         dst.copy_from_slice(&[
@@ -24,37 +44,101 @@ fn request(monitors: &[WorkspaceMonitor]) -> Paths {
             (m.dpi * 100 + 48) / 96,
         ]);
     }
+
     paths
 }
 
-fn read(adapter: &Adapter) -> Result<Paths> {
-    let mut current = Paths::default();
-    let mut len = 0;
-    // SAFETY: this session-bound device fills one fixed-size, initialized output buffer.
-    unsafe {
-        DeviceIoControl(
-            adapter.device.0,
-            GET,
-            None,
-            0,
-            Some(current.as_mut_ptr().cast()),
-            size_of_val(&current) as u32,
-            Some(&mut len),
-            None,
-        )?;
+fn read_with_abi(adapter: &Adapter, abi: DriverAbi) -> Result<Paths> {
+    match abi {
+        DriverAbi::V2 => {
+            let mut current = [0u32; 2 + MAX_PATHS * 5];
+            let mut len = 0;
+            // SAFETY: this session-bound device fills one fixed-size, initialized output buffer.
+            unsafe {
+                DeviceIoControl(
+                    adapter.device.0,
+                    GET_V2,
+                    None,
+                    0,
+                    Some(current.as_mut_ptr().cast()),
+                    size_of_val(&current) as u32,
+                    Some(&mut len),
+                    None,
+                )?;
+            }
+            ensure!(
+                len as usize == size_of_val(&current)
+                    && current[0] == 1
+                    && (1..=MAX_PATHS as u32).contains(&current[1]),
+                "invalid remote IDD v2 layout"
+            );
+            Ok(current)
+        }
+        DriverAbi::V1 => {
+            let mut legacy = [0u32; 2 + LEGACY_MAX_PATHS * 5];
+            let mut len = 0;
+            // SAFETY: this session-bound device fills one fixed-size, initialized output buffer.
+            unsafe {
+                DeviceIoControl(
+                    adapter.device.0,
+                    GET_V1,
+                    None,
+                    0,
+                    Some(legacy.as_mut_ptr().cast()),
+                    size_of_val(&legacy) as u32,
+                    Some(&mut len),
+                    None,
+                )?;
+            }
+            ensure!(
+                len as usize == size_of_val(&legacy)
+                    && legacy[0] == 1
+                    && (1..=LEGACY_MAX_PATHS as u32).contains(&legacy[1]),
+                "invalid remote IDD layout"
+            );
+            let mut current = [0u32; 2 + MAX_PATHS * 5];
+            current[..legacy.len()].copy_from_slice(&legacy);
+            Ok(current)
+        }
     }
-    ensure!(
-        len as usize == size_of_val(&current) && current[0] == 1 && (1..=4).contains(&current[1]),
-        "invalid remote IDD layout"
-    );
-    Ok(current)
+}
+
+fn probe_abi(adapter: &Adapter) -> Result<(DriverAbi, Paths)> {
+    if let Ok(paths) = read_with_abi(adapter, DriverAbi::V2) {
+        return Ok((DriverAbi::V2, paths));
+    }
+
+    let paths = read_with_abi(adapter, DriverAbi::V1)?;
+    Ok((DriverAbi::V1, paths))
+}
+
+fn submit_with_abi(
+    adapter: &Adapter,
+    authority: &Authority,
+    abi: DriverAbi,
+    wanted: &Paths,
+    cleanup: bool,
+) -> Result<()> {
+    match abi {
+        DriverAbi::V2 => adapter.submit(authority, SET_V2, wanted, cleanup),
+        DriverAbi::V1 => {
+            ensure!(
+                wanted[1] as usize <= LEGACY_MAX_PATHS,
+                "installed remote display driver supports at most 4 monitors; update driver for up to 8"
+            );
+            let legacy = &wanted[..2 + LEGACY_MAX_PATHS * 5];
+            adapter.submit(authority, SET_V1, legacy, cleanup)
+        }
+    }
 }
 
 pub(crate) struct TwinDisplays {
     pub(crate) connection: u64,
+    abi: DriverAbi,
     adapter: Adapter,
     original: Paths,
     last: Paths,
+    confirmed: Option<Vec<WorkspaceMonitor>>,
     work: [Option<SavedWorkArea>; MAX_PATHS],
 }
 
@@ -102,33 +186,55 @@ impl TwinDisplays {
             .remote_display_grant()?
             .context("exclusive remote display required")?;
         let adapter = Adapter::open(authority, grant)?;
-        let original = read(&adapter)?;
+        let (abi, original) = probe_abi(&adapter)?;
         Ok(Self {
             connection,
+            abi,
             adapter,
             original,
             last: original,
-            work: Default::default(),
+            confirmed: None,
+            work: std::array::from_fn(|_| None),
         })
     }
 
+    /// Synchronize the remote twin outputs and work areas to `monitors`.
+    /// Returns `Ok(true)` when native display or work-area configuration changed,
+    /// and `Ok(false)` when the already-confirmed configuration remained valid.
     pub(crate) fn apply(
         &mut self,
         authority: &Authority,
         monitors: &[WorkspaceMonitor],
-    ) -> Result<()> {
-        let _pixels = crate::native::PhysicalPixels::new()?;
-        let wanted = request(monitors);
+    ) -> Result<bool> {
         authority.verify_display_grant(&self.adapter.grant, false)?;
         ensure!(
-            read(&self.adapter)? == self.last,
+            monitors.len() <= self.abi.max_monitors(),
+            "client monitor count ({}) exceeds installed remote display capacity ({})",
+            monitors.len(),
+            self.abi.max_monitors()
+        );
+
+        let tracker_changed = self.adapter.tracker.take_changed();
+        if !tracker_changed && self.confirmed.as_deref() == Some(monitors) {
+            return Ok(false);
+        }
+
+        let _pixels = crate::native::PhysicalPixels::new()?;
+        let wanted = request(monitors);
+        ensure!(
+            read_with_abi(&self.adapter, self.abi)? == self.last,
             "remote display configuration changed externally"
         );
+
+        let mut mutated = false;
         if self.last != wanted {
             self.restore_work(authority, false)?;
-            self.adapter.submit(authority, SET, &wanted, false)?;
+            submit_with_abi(&self.adapter, authority, self.abi, &wanted, false)?;
             self.last = wanted;
+            self.confirmed = None;
+            mutated = true;
         }
+
         let observed = self.verify(authority, &wanted, false)?;
         for (path, monitor) in observed.0.iter().zip(monitors) {
             let (bounds, current) = monitor_work(path)?;
@@ -159,9 +265,13 @@ impl TwinDisplays {
                     monitor_work(path)?.1 == desired,
                     "assigned monitor did not apply the requested work area"
                 );
+                mutated = true;
             }
         }
-        Ok(())
+
+        let _ = self.adapter.tracker.take_changed();
+        self.confirmed = Some(monitors.to_vec());
+        Ok(mutated || tracker_changed)
     }
 
     fn verify(&mut self, authority: &Authority, expected: &Paths, cleanup: bool) -> Result<Layout> {
@@ -209,12 +319,13 @@ impl TwinDisplays {
     pub(crate) fn restore(&mut self, authority: &Authority) -> Result<()> {
         let _pixels = crate::native::PhysicalPixels::new()?;
         authority.verify_display_grant(&self.adapter.grant, true)?;
+        self.confirmed = None;
         self.restore_work(authority, true)?;
-        if read(&self.adapter)? != self.last {
+        if read_with_abi(&self.adapter, self.abi)? != self.last {
             return Ok(());
         }
         if self.last != self.original {
-            self.adapter.submit(authority, SET, &self.original, true)?;
+            submit_with_abi(&self.adapter, authority, self.abi, &self.original, true)?;
             self.last = self.original;
         }
         let original = self.original;
@@ -278,6 +389,6 @@ mod tests {
         assert_eq!(&wire[..7], &[1, 2, 0, 0, 3840, 2160, 200]);
         assert_eq!(wire[7] as i32, -1024);
         assert_eq!(&wire[8..12], &[450, 1024, 768, 125]);
-        assert_eq!(&wire[12..], &[0; 10]);
+        assert_eq!(&wire[12..], &[0; 30]);
     }
 }

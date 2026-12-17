@@ -68,6 +68,10 @@ mod remote_display;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
+mod server_state;
+#[cfg(windows)]
+mod service;
+#[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod text;
@@ -156,8 +160,78 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         }
         return media_worker::run(software, diagnostics);
     }
+    if std::env::args().nth(1).as_deref() == Some("--service") {
+        args.next();
+        let mut config_root = service::default_service_root();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--config-root" => {
+                    config_root =
+                        PathBuf::from(args.next().context("--config-root needs a directory")?);
+                }
+                _ => anyhow::bail!("unknown --service argument: {arg}"),
+            }
+        }
+        return service::run_service_dispatcher(config_root);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--setup-service") {
+        args.next();
+        let mut opts = service::SetupOptions {
+            config_root: service::default_service_root(),
+            owner_sid: String::new(),
+            source_bin_dir: None,
+            repo_root: None,
+            seed_state_dir: None,
+            dpapi_credential_file: None,
+            enable_rds: false,
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--config-root" => {
+                    opts.config_root =
+                        PathBuf::from(args.next().context("--config-root needs a directory")?);
+                }
+                "--owner-sid" => {
+                    opts.owner_sid = args.next().context("--owner-sid needs a SID")?;
+                }
+                "--source-bin-dir" => {
+                    opts.source_bin_dir = Some(PathBuf::from(
+                        args.next().context("--source-bin-dir needs a directory")?,
+                    ));
+                }
+                "--repo-root" => {
+                    opts.repo_root = Some(PathBuf::from(
+                        args.next().context("--repo-root needs a directory")?,
+                    ));
+                }
+                "--seed-state-dir" => {
+                    opts.seed_state_dir = Some(PathBuf::from(
+                        args.next().context("--seed-state-dir needs a directory")?,
+                    ));
+                }
+                "--dpapi-credential-file" => {
+                    opts.dpapi_credential_file = Some(PathBuf::from(
+                        args.next()
+                            .context("--dpapi-credential-file needs a file path")?,
+                    ));
+                }
+                "--enable-rds" => opts.enable_rds = true,
+                _ => anyhow::bail!("unknown --setup-service argument: {arg}"),
+            }
+        }
+        return service::setup_service(opts);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--uninstall-service") {
+        ensure!(
+            std::env::args().len() == 2,
+            "--uninstall-service takes no additional arguments"
+        );
+        return service::uninstall_service();
+    }
     let mut listen: SocketAddr = "127.0.0.1:4433".parse()?;
     let mut identity: Option<PathBuf> = None;
+    let mut state_directory: Option<PathBuf> = None;
+    let mut server_name: Option<String> = None;
     let mut log_directory: Option<PathBuf> = None;
     let mut input_broker: Option<PathBuf> = None;
     let mut settings = runtime::Settings {
@@ -186,6 +260,16 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             }
             "--identity" => {
                 identity = Some(args.next().context("--identity needs server.json")?.into())
+            }
+            "--state-directory" => {
+                state_directory = Some(
+                    args.next()
+                        .context("--state-directory needs a directory")?
+                        .into(),
+                )
+            }
+            "--server-name" => {
+                server_name = Some(args.next().context("--server-name needs a name")?)
             }
             "--window" => {
                 let hwnd = args.next().context("--window needs a decimal HWND")?;
@@ -280,7 +364,14 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         .as_deref()
         .map(logging::Logs::open)
         .transpose()?;
-    startup::run(settings, identity, input_broker, listen)
+    startup::run(
+        settings,
+        identity,
+        state_directory,
+        server_name,
+        input_broker,
+        listen,
+    )
 }
 
 #[cfg(windows)]

@@ -46,7 +46,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     for _ in 1..MAX_VIEWS {
         routes.add_test_worker(Rc::new(RefCell::new(MediaProcess::idle_test_worker())));
     }
-    for id in 1..=4 {
+    for id in 1..=(MAX_VIEWS as u64) {
         let worker = routes.acquire().unwrap();
         routes.bind(id, &worker).unwrap();
         let (mapping, frame) = frame(id);
@@ -59,7 +59,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     ));
     let (mapping, duplicate) = frame(1);
     assert!(routes.queue(1, mapping, duplicate).is_err());
-    let (events, mut event_rx) = mpsc::channel(8);
+    let (events, mut event_rx) = mpsc::channel(MAX_VIEWS + 4);
     let (media, mut media_rx) = mpsc::channel(1);
     let clients = HashMap::from([(
         1,
@@ -72,7 +72,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
         },
     )]);
     let mut ids = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..MAX_VIEWS {
         assert!(routes.flush(&clients).is_empty());
         // Unrelated wakes while this connection is backpressured must not
         // change which attachment receives the next available video credit.
@@ -89,7 +89,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
         assert_eq!(actual.h264, vec![attachment as u8]);
         ids.push(attachment);
     }
-    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(ids, (1..=(MAX_VIEWS as u64)).collect::<Vec<_>>());
     let (mapping, picture) = frame(2);
     routes.queue(1, mapping, picture).unwrap();
     routes.retire(2);
@@ -99,7 +99,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
         "retired pending pixels must not publish"
     );
     let reused = routes.acquire().unwrap();
-    routes.bind(5, &reused).unwrap();
+    routes.bind((MAX_VIEWS as u64) + 1, &reused).unwrap();
     assert!(routes.worker(2).is_none());
     routes.shutdown();
 }

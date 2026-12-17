@@ -402,6 +402,10 @@ pub(in crate::runtime) fn awaiting_drop_target() -> anyhow::Error {
     ProvenNoWrite("ordered release awaits native drop target or stable endpoint").into()
 }
 
+pub(super) fn is_deferred(error: &anyhow::Error) -> bool {
+    error.is::<ProvenNoWrite>()
+}
+
 pub(super) fn prewrite_read<T>(
     read: impl FnOnce() -> std::result::Result<T, anyremote_windows_control::Error>,
 ) -> Result<T> {

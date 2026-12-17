@@ -22,7 +22,7 @@ mod catalog;
 pub(crate) use catalog::AssetRead;
 mod parallel;
 pub(crate) use parallel::ViewAction;
-pub(crate) const MAX_WINDOW_VIEWS: usize = 4;
+pub(crate) const MAX_WINDOW_VIEWS: usize = anyremote_session::MAX_MAPPED_WINDOWS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Connection {

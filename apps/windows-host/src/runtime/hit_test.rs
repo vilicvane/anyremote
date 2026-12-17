@@ -102,6 +102,14 @@ impl Worker {
     pub(super) fn invalidate_drag(&mut self) {
         self.drag.invalidate();
     }
+
+    pub(super) fn poll_shield(&mut self) {
+        self.drag.shield.poll_retire();
+    }
+
+    pub(super) fn shield_deadline(&self) -> Option<Instant> {
+        self.drag.shield.retire_deadline()
+    }
 }
 
 impl Runtime {
@@ -137,6 +145,7 @@ impl Runtime {
     }
 
     pub(super) fn begin_hit_test(&mut self, query: Query) -> Result<()> {
+        self.hit_tests.drag.shield.hide();
         ensure!(
             self.hit_tests.pending.is_none(),
             "another hit test is pending"
@@ -194,9 +203,9 @@ impl Runtime {
                                 == Some(generation)
                         });
                         let workspace = ((layout_generation.is_some() || query.presented_landings)
-                            && self.workspace_drag
-                            && self.desktop_catalog_revision().is_some()
-                            && self.display_fault.is_none())
+                            && self.ordinary_desktop_ready()
+                            && self.display_fault.is_none()
+                            && !self.display_targets.is_empty())
                         .then(|| {
                             anyremote_windows_control::DragWorkspace::new(
                                 &self.tracker,
@@ -209,7 +218,10 @@ impl Runtime {
                             self.hit_tests.drag.offered = Some(Offer {
                                 workspace,
                                 layout_generation,
-                                query,
+                                query: Query {
+                                    layout_generation,
+                                    ..query
+                                },
                                 original: before,
                                 anchor: work.screen,
                                 caption_child: hit.caption_child,

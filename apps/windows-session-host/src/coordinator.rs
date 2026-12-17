@@ -357,10 +357,26 @@ fn start(mut args: Args) -> Result<()> {
         None => InputBackend::MediumOnly,
     };
     let text_service = args.0.remove("--text-service").map(PathBuf::from);
+    let state_directory = args.0.remove("--state-directory").map(PathBuf::from);
+    let server_name = args.0.remove("--server-name");
     args.finish()?;
     if let Some(path) = &text_service {
         native::protected(path)?;
         ensure!(path.is_file(), "text service must be an existing DLL file");
+    }
+    if let Some(dir) = &state_directory {
+        native::no_reparse(dir)?;
+        ensure!(
+            dir.is_dir(),
+            "state directory must be an existing directory"
+        );
+    }
+    if let Some(name) = &server_name {
+        let text = name.to_str().context("server name must be Unicode")?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 128 && !text.chars().any(char::is_control),
+            "invalid server name"
+        );
     }
     let session = Session::open(session_id)?;
     let original = session.read()?;
@@ -540,6 +556,12 @@ fn start(mut args: Args) -> Result<()> {
         if let Some(path) = text_service {
             // TIP registration names this exact installed path; never copy or install it here.
             launch.args.extend(["--text-service".into(), path.into()]);
+        }
+        if let Some(dir) = state_directory {
+            launch.args.extend(["--state-directory".into(), dir.into()]);
+        }
+        if let Some(name) = server_name {
+            launch.args.extend(["--server-name".into(), name]);
         }
         let prepared_cutoff = if high {
             launch_agent(&mut journal, &events, &session, &launch, &mut host)?;

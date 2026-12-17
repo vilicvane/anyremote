@@ -71,6 +71,7 @@ impl Anchor {
 #[derive(Default)]
 pub(super) struct RelatedWindows {
     scope: Option<(u64, u64, u64)>,
+    workspace_displays: bool,
     watches: Vec<Watch>,
     pending: VecDeque<u64>,
     opening: Option<u64>,
@@ -89,11 +90,11 @@ impl RelatedWindows {
 
     pub fn opening_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
         self.is_opening(Some(window.window_id)).then_some(())?;
-        self.watches
-            .iter()
-            .find(|w| w.instance.includes(window))?
-            .anchor?
-            .project(window.geometry.client)
+        let watch = self.watches.iter().find(|w| w.instance.includes(window))?;
+        if self.workspace_displays {
+            return Some([window.geometry.client[0], window.geometry.client[1]]);
+        }
+        watch.anchor?.project(window.geometry.client)
     }
 
     pub fn is_opening(&self, id: Option<u64>) -> bool {
@@ -116,8 +117,11 @@ impl RelatedWindows {
         if self.scope != scope {
             *self = Self {
                 scope,
+                workspace_displays: core.workspace_displays,
                 ..Self::default()
             };
+        } else {
+            self.workspace_displays = core.workspace_displays;
         }
         scope.is_some()
     }

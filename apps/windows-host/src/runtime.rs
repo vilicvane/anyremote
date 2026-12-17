@@ -448,6 +448,7 @@ pub(crate) fn run(
         }
     };
     let ready_delivered = ready.send(Ok(bridge)).is_ok();
+    runtime.observe_displays(true);
     let loop_result = (|| -> Result<()> {
         ensure!(
             ready_delivered,
@@ -502,6 +503,7 @@ pub(crate) fn run(
             runtime.observe_apps(false);
             runtime.observe_input_desktop(true)?;
             runtime.observe_displays(false);
+            runtime.hit_tests.poll_shield();
             runtime.observe();
             runtime.advance_held_moves();
             runtime.announce_attention();
@@ -609,6 +611,7 @@ impl Runtime {
                     .and_then(|broker| broker.borrow().deadline()),
             )
             .chain(self.broker_attach_wait.as_ref().map(|wait| wait.deadline))
+            .chain(self.hit_tests.shield_deadline())
             .min()
             .map_or(INFINITE, |deadline| {
                 deadline
@@ -754,9 +757,7 @@ impl Runtime {
                             cancellation,
                         },
                     );
-                    let workspace_displays = self.workspace_drag
-                        && crate::remote_display::TwinDisplays::open(&self.authority, connection)
-                            .is_ok();
+                    let workspace_displays = self.open_workspace_displays(connection);
                     self.control_event(
                         connection,
                         ServerEvent::Welcome {

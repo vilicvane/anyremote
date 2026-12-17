@@ -63,7 +63,8 @@ impl DeliveryLedger {
         }
     }
 
-    pub(super) fn has_landing(&self) -> bool {
+    #[cfg(test)]
+    fn has_landing(&self) -> bool {
         self.last.is_some()
     }
 

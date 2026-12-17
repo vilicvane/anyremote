@@ -131,10 +131,18 @@ impl Viewer {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn measure<'a>(
     anchor: u64,
     viewers: impl Iterator<Item = (u64, &'a Viewer)>,
 ) -> Option<Vec<MappedWindowLayoutEntry>> {
+    measure_with_origin(anchor, viewers).map(|(_, entries)| entries)
+}
+
+pub(crate) fn measure_with_origin<'a>(
+    anchor: u64,
+    viewers: impl Iterator<Item = (u64, &'a Viewer)>,
+) -> Option<([i32; 2], Vec<MappedWindowLayoutEntry>)> {
     let mut pending = Vec::new();
     for (attachment, viewer) in viewers {
         if viewer.hidden_from_layout() {
@@ -154,7 +162,7 @@ pub(crate) fn measure<'a>(
         ];
     }
     if pending.len() == 1 {
-        return Some(vec![pending[0].1]);
+        return Some((origin, vec![pending[0].1]));
     }
     // Start at an owned root and walk toward the back, starting over at the
     // first sibling. That keeps us on the viewer's desktop, including in tests.
@@ -168,7 +176,7 @@ pub(crate) fn measure<'a>(
             if let Some(i) = pending.iter().position(|(root, _)| *root == hwnd) {
                 ordered.push(pending.swap_remove(i).1);
                 if pending.is_empty() {
-                    return Some(ordered);
+                    return Some((origin, ordered));
                 }
             }
             hwnd = GetWindow(hwnd, GW_HWNDNEXT).ok()?;

@@ -135,12 +135,7 @@ pub(super) fn apply(
     Ok(())
 }
 
-pub(super) fn readback(
-    members: &[Member],
-    anchor: u64,
-    placement: Placement,
-) -> Result<Vec<Entry>> {
-    let order = order(members)?;
+pub(super) fn geometry_intact(members: &[Member], placement: Placement) -> Result<Vec<Rect>> {
     let mut rects = Vec::<Rect>::with_capacity(members.len());
     for m in members {
         let s = m.target.snapshot()?;
@@ -162,6 +157,16 @@ pub(super) fn readback(
         );
         rects.push(s.client);
     }
+    Ok(rects)
+}
+
+pub(super) fn readback(
+    members: &[Member],
+    anchor: u64,
+    placement: Placement,
+) -> Result<Vec<Entry>> {
+    let order = order(members)?;
+    let rects = geometry_intact(members, placement)?;
     ensure!(
         placement == Placement::Observe || order.iter().copied().eq(0..members.len()),
         "native order changed before layout readback"

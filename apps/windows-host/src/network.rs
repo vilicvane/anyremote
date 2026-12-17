@@ -1,9 +1,16 @@
-use crate::runtime::{Bridge, Message};
+use crate::{
+    runtime::{Bridge, Message},
+    server_state::{
+        DISCONNECT_CLIENTS_SIGNAL, DirectoryWatch, HostStatusTracker, STOP_HOST_SIGNAL,
+    },
+};
 use anyhow::{Context, Result};
 use anyremote_session::{ControlRequest, InputRequest, Link, Server, read_message, write_message};
 use anyremote_windows_video::Cancellation;
 use std::{
     io::BufRead,
+    path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -14,11 +21,24 @@ use tokio::{
 
 pub(crate) mod outbox;
 
-pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
+pub(crate) async fn serve(
+    server: Server,
+    bridge: Bridge,
+    state_directory: Option<PathBuf>,
+) -> Result<()> {
+    let local_listen = server.local_addr()?.to_string();
+    let status_tracker = state_directory
+        .as_ref()
+        .map(|dir| HostStatusTracker::new(dir.clone(), local_listen.clone()))
+        .transpose()?;
+    let mut dir_watch = state_directory
+        .as_deref()
+        .map(DirectoryWatch::start)
+        .transpose()?;
     bridge.send(Message::Listening).await?;
     println!(
         "{}",
-        serde_json::json!({"event":"ready","pid":std::process::id(),"listen":server.local_addr()?.to_string(),"session_id":bridge.session_id,"windows":bridge.targets})
+        serde_json::json!({"event":"ready","pid":std::process::id(),"listen":local_listen,"session_id":bridge.session_id,"windows":bridge.targets})
     );
     let (quit_tx, quit_rx) = oneshot::channel();
     std::thread::spawn(move || {
@@ -48,11 +68,27 @@ pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
             _=bridge.stopped()=>break,
             _=tokio::signal::ctrl_c()=>break,
             _=&mut quit=>break,
+            changed = async {
+                match &mut dir_watch {
+                    Some(watch) => watch.receiver.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if changed && let Some(tracker) = &status_tracker {
+                    if tracker.take_signal(STOP_HOST_SIGNAL) {
+                        break;
+                    }
+                    if tracker.take_signal(DISCONNECT_CLIENTS_SIGNAL) {
+                        tracker.disconnect_all(b"disconnected by local operator");
+                    }
+                    tracker.disconnect_revoked(server.trust());
+                }
+            },
             accepted=&mut accepting=>{
                 match accepted {
                     Ok(link)=>{
                         if clients.len()>=16 {link.connection.close(1_u32.into(),b"host connection limit");}
-                        else {clients.spawn(client(link,bridge.clone()));}
+                        else {clients.spawn(client(link,bridge.clone(),status_tracker.clone()));}
                     }
                     Err(error)=>crate::diagnostic!("{}",serde_json::json!({"event":"accept_error","error":error.to_string()})),
                 }
@@ -65,17 +101,27 @@ pub(crate) async fn serve(server: Server, bridge: Bridge) -> Result<()> {
     }
     clients.abort_all();
     while clients.join_next().await.is_some() {}
+    if let Some(tracker) = &status_tracker {
+        tracker.clear_on_exit();
+    }
     Ok(())
 }
 
-async fn client(link: Link, bridge: Bridge) -> Result<()> {
+async fn client(
+    link: Link,
+    bridge: Bridge,
+    status_tracker: Option<Arc<HostStatusTracker>>,
+) -> Result<()> {
     let connection = link.connection.clone();
+    let remote_address = connection.remote_address().to_string();
+    let paired_client = link.paired_client;
     let audio_sender = link.audio_sender();
     let (microphone, mut microphone_route) =
         tokio::sync::watch::channel::<Option<crate::microphone::Route>>(None);
     let (audio, audio_receiver) = mpsc::channel(4);
     let mut media_sender = link.media_sender();
     let peer = link.peer_id.clone();
+    let peer_for_status = peer.clone();
     let cancellation = Cancellation::new()?;
     let (events, control_output, input_output) = outbox::channel();
     let mut feedback = events.feedback();
@@ -96,6 +142,33 @@ async fn client(link: Link, bridge: Bridge) -> Result<()> {
     let id = response
         .await
         .context("host rejected session registration")?;
+    if let Some(tracker) = &status_tracker {
+        let closer_conn = connection.clone();
+        tracker.client_connected(
+            id,
+            peer_for_status,
+            paired_client,
+            remote_address,
+            Arc::new(move |code, reason| {
+                closer_conn.close(code.into(), reason);
+            }),
+        );
+    }
+    struct DisconnectStatusGuard {
+        id: u64,
+        tracker: Option<Arc<HostStatusTracker>>,
+    }
+    impl Drop for DisconnectStatusGuard {
+        fn drop(&mut self) {
+            if let Some(tracker) = &self.tracker {
+                tracker.client_disconnected(self.id);
+            }
+        }
+    }
+    let _status_guard = DisconnectStatusGuard {
+        id,
+        tracker: status_tracker,
+    };
     let control_send = link.control.send;
     let mut control_receive = link.control.recv;
     let input_send = link.input.send;

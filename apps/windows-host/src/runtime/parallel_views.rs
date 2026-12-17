@@ -21,7 +21,7 @@ pub(super) struct Views {
 
 pub(super) struct Passive {
     pub(super) identity: anyremote_session::Attachment,
-    target: TrackedWindow,
+    pub(super) target: TrackedWindow,
     previous: WindowSnapshot,
     family_foreground: bool,
     pub(super) stream: WindowStream,

@@ -115,6 +115,14 @@ impl Runtime {
             }
         }
         if !self.desktop_authorized {
+            if force || changed {
+                if let Ok(targets) = self.displays.refresh() {
+                    self.display_targets = targets;
+                    self.display_fault = None;
+                } else {
+                    self.display_targets.clear();
+                }
+            }
             return;
         }
         let now = Instant::now();

@@ -304,6 +304,7 @@ pub(super) struct State {
     active: Option<Press>,
     released: Option<Released>,
     pending: Option<deferred::Pending>,
+    pub(super) shield: crate::native::StageShield,
 }
 
 impl State {
@@ -312,6 +313,7 @@ impl State {
         self.active = None;
         self.released = None;
         self.pending = None;
+        self.shield.hide();
     }
 
     /// A hover or an outstanding hit query has no bound gesture to preserve.
@@ -690,6 +692,10 @@ impl Runtime {
                     || drag_modifiers(&req.command, press.identity.epoch()).is_some();
                 if !applied || !continues {
                     state.active = None;
+                    if !applied || !matches!(req.command, InputCommand::Button { down: false, .. })
+                    {
+                        state.shield.hide();
+                    }
                 }
             }
         }

@@ -36,7 +36,7 @@ impl Layout {
         count: usize,
         added_dpi: u32,
         restorations: &[Restoration; MAX_PATHS],
-    ) -> Result<Option<[u32; MAX_PATHS + 2]>> {
+    ) -> Result<Option<[u32; LEGACY_MAX_PATHS + 2]>> {
         topology_request(
             count,
             added_dpi,
@@ -51,15 +51,18 @@ fn topology_request(
     added_dpi: u32,
     observed: impl Iterator<Item = u32>,
     restorations: &[Restoration; MAX_PATHS],
-) -> Result<Option<[u32; MAX_PATHS + 2]>> {
-    ensure!((1..=MAX_PATHS).contains(&count), "invalid IDD path count");
+) -> Result<Option<[u32; LEGACY_MAX_PATHS + 2]>> {
+    ensure!(
+        (1..=LEGACY_MAX_PATHS).contains(&count),
+        "invalid IDD path count"
+    );
     // 0x810 replaces every driver hint, unlike 0x811. Native readback may still
     // contain the old DPI after another path's restoration was accepted. Only
     // the existing controller's frame/restore proof may retire that intent.
     if restorations.iter().any(Restoration::unconfirmed) {
         return Ok(None);
     }
-    let mut request = [0; MAX_PATHS + 2];
+    let mut request = [0; LEGACY_MAX_PATHS + 2];
     request[0] = 1;
     request[1] = count as u32;
     for (slot, dpi) in request[2..2 + count]
@@ -558,7 +561,10 @@ mod tests {
         assert_eq!(free_connector(1, 2, &held).unwrap(), Some(0));
         held[0] = true;
         assert_eq!(free_connector(1, 2, &held).unwrap(), Some(2));
-        assert_eq!(free_connector(0, 4, &[true; 4]).unwrap(), None);
+        assert_eq!(
+            free_connector(0, MAX_PATHS, &[true; MAX_PATHS]).unwrap(),
+            None
+        );
         assert!(free_connector(2, 2, &held).is_err());
     }
 
