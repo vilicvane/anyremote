@@ -529,7 +529,13 @@ export function Launcher({
       const launch = gateway.launchApplication?.bind(gateway);
       const send = gateway.runRemoteCommand?.bind(gateway);
       if (scope && launch) {
-        openResult(entry.id, intent, () => launch(scope, target));
+        openResult(entry.id, intent, () => {
+          const settling =
+            target.kind === 'launcher' ? search.settle(scope) : undefined;
+          return settling
+            ? settling.then(() => launch(scope, target))
+            : launch(scope, target);
+        });
       } else if (target.kind === 'launcher' && send) {
         run(entry.id, async () => {
           await send(target.token);
@@ -1027,35 +1033,42 @@ export function Launcher({
                 </section>
               ))
             )}
-            {!visible.length && (query.trim() || !catalog.length) && (
-              <div className="launcher-empty">
-                <Search aria-hidden="true" />
-                <span role="status">
-                  {pathQuery
-                    ? pathQuery.path
-                      ? '已连接的远端均未允许按路径启动'
-                      : '请输入远端本地磁盘上 .exe 文件的完整路径'
-                    : query.trim()
-                      ? search.pending
-                        ? '正在搜索应用…'
-                        : search.failed.length
-                          ? '应用搜索未完成'
-                          : '没有找到窗口或应用'
-                      : profiles
-                        ? '尚未连接远端'
-                        : '暂无可用窗口'}
-                </span>
-                {profiles && !query.trim() && !catalog.length && (
-                  <button
-                    type="button"
-                    className="remote-link"
-                    onClick={() => navigateRemotePage('add')}
-                  >
-                    添加远端 <kbd aria-hidden="true">↵</kbd>
-                  </button>
-                )}
-              </div>
-            )}
+            {!visible.length &&
+              (query.trim() || !catalog.length) &&
+              !(
+                query.trim() &&
+                !pathQuery &&
+                search.pending &&
+                !search.slowPending
+              ) && (
+                <div className="launcher-empty">
+                  <Search aria-hidden="true" />
+                  <span role="status">
+                    {pathQuery
+                      ? pathQuery.path
+                        ? '已连接的远端均未允许按路径启动'
+                        : '请输入远端本地磁盘上 .exe 文件的完整路径'
+                      : query.trim()
+                        ? search.pending
+                          ? '正在搜索应用…'
+                          : search.failed.length
+                            ? '应用搜索未完成'
+                            : '没有找到窗口或应用'
+                        : profiles
+                          ? '尚未连接远端'
+                          : '暂无可用窗口'}
+                  </span>
+                  {profiles && !query.trim() && !catalog.length && (
+                    <button
+                      type="button"
+                      className="remote-link"
+                      onClick={() => navigateRemotePage('add')}
+                    >
+                      添加远端 <kbd aria-hidden="true">↵</kbd>
+                    </button>
+                  )}
+                </div>
+              )}
           </div>
           {(search.failed.length > 0 || search.truncated) && (
             <div className="launcher-search-note" role="status">

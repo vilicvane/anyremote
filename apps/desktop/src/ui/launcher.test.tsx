@@ -410,6 +410,133 @@ describe('remote application launch', () => {
       token: 'r1-launch-1-1-regedit',
     });
   });
+
+  it('keeps matching searched app rows and icons mounted without empty-state flicker across keystrokes and settles pending search on Enter', async () => {
+    vi.stubGlobal('IntersectionObserver', VisibleRowObserver);
+    try {
+      const { user, gateway, launch, search, replace, directory } =
+        await setupAppSearch();
+      const emptyRemote = {
+        ...directory(['工作站']),
+        applications: [],
+        windows: [],
+        mappings: [],
+      };
+      const iconRead = vi.fn(
+        async (id: string, kind: AssetKind): Promise<Artwork> =>
+          kind === 'Icon'
+            ? {
+                kind: 'image',
+                value: { width: 48, height: 48, url: `/${id}.png` },
+              }
+            : { kind: 'unavailable' },
+      );
+      Object.assign(gateway, {
+        windowAssets: { read: iconRead, subscribe: async () => () => {} },
+      });
+      replace(emptyRemote);
+
+      const pendingSearches = new Map<
+        string,
+        (result: RemoteSearchResults) => void
+      >();
+      search.mockImplementation(
+        (_scope, text) =>
+          new Promise((resolve) => {
+            pendingSearches.set(text, resolve);
+          }),
+      );
+
+      const calc = { token: 'r1-launch-1-1-calc', label: 'Calculator' };
+      const cmd = { token: 'r1-launch-1-1-cmd', label: 'Command Prompt' };
+      const code = {
+        token: 'r1-launch-1-1-vscode',
+        label: 'Visual Studio Code',
+      };
+
+      await user.type(query(), 'c');
+      expect(screen.queryByText('正在搜索应用…')).toBeNull();
+
+      await act(async () =>
+        pendingSearches.get('c')!({
+          applications: [calc, cmd, code],
+          truncated: false,
+        }),
+      );
+      const codeRow = screen.getByRole('option', {
+        name: /Visual Studio Code/,
+      });
+      await waitFor(() =>
+        expect(codeRow.querySelector('img')).toHaveAttribute(
+          'src',
+          `/${code.token}.png`,
+        ),
+      );
+
+      await user.type(query(), 'o');
+      expect(screen.queryByText('Calculator')).toBeNull();
+      expect(screen.queryByText('正在搜索应用…')).toBeNull();
+      expect(
+        screen.getByRole('option', { name: /Command Prompt/ }),
+      ).toBeVisible();
+      expect(screen.getByRole('option', { name: /Visual Studio Code/ })).toBe(
+        codeRow,
+      );
+      expect(codeRow.querySelector('img')).toHaveAttribute(
+        'src',
+        `/${code.token}.png`,
+      );
+
+      await act(async () =>
+        pendingSearches.get('co')!({
+          applications: [cmd, code],
+          truncated: false,
+        }),
+      );
+
+      await user.type(query(), 'de');
+      expect(screen.queryByText('Command Prompt')).toBeNull();
+      expect(screen.queryByText('正在搜索应用…')).toBeNull();
+      expect(screen.getByRole('option', { name: /Visual Studio Code/ })).toBe(
+        codeRow,
+      );
+      expect(codeRow.querySelector('img')).toHaveAttribute(
+        'src',
+        `/${code.token}.png`,
+      );
+
+      await user.keyboard('{Enter}');
+      expect(launch).not.toHaveBeenCalled();
+
+      const pendingCodeTerm = pendingSearches.has('code') ? 'code' : 'cod';
+      await act(async () =>
+        pendingSearches.get(pendingCodeTerm)!({
+          applications: [code],
+          truncated: false,
+        }),
+      );
+      if (pendingCodeTerm === 'cod' && pendingSearches.has('code')) {
+        await act(async () =>
+          pendingSearches.get('code')!({
+            applications: [code],
+            truncated: false,
+          }),
+        );
+      }
+
+      await waitFor(() =>
+        expect(launch).toHaveBeenCalledExactlyOnceWith('scope-1', {
+          kind: 'launcher',
+          token: code.token,
+        }),
+      );
+      expect(
+        iconRead.mock.calls.filter(([id]) => id === code.token),
+      ).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 function preview() {
   return screen.getByRole('region', { name: '窗口预览' });

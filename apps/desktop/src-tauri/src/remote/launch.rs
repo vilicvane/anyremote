@@ -59,6 +59,7 @@ pub(super) struct Observation {
     launch_by_path: bool,
     search: Option<(u64, Reply<ApplicationSearch>)>,
     search_results: BTreeSet<String>,
+    icon_results: BTreeSet<String>,
     pending: Option<Launch>,
     // Current directory and launch acknowledgements are delivered independently.
     // Retain one mappable root per process-lifetime app from the same connection.
@@ -72,6 +73,10 @@ impl Observation {
 
     pub(super) fn accepts_launcher_id(&self, id: &str) -> bool {
         self.search_results.contains(id)
+    }
+
+    pub(super) fn accepts_launcher_icon_id(&self, id: &str) -> bool {
+        self.search_results.contains(id) || self.icon_results.contains(id)
     }
 
     pub(super) fn observe(&mut self, source: &EmbeddedDirectory) {
@@ -118,6 +123,7 @@ impl Observation {
         if !self.app_search {
             self.search = None;
             self.search_results.clear();
+            self.icon_results.clear();
         }
         self.roots.clear();
         for w in source
@@ -201,6 +207,7 @@ impl Observation {
                     "launch-{session}-{connection}-{}",
                     launcher.id
                 ));
+                self.icon_results.insert(launcher.id.clone());
                 self.search_results.insert(launcher.id);
                 LaunchEntry {
                     token,
@@ -753,12 +760,16 @@ mod tests {
         }
         let (pending, _result) = oneshot::channel();
         state.launch.begin_search(3, pending);
+        // Read-only launcher icon fetches from the previous keystroke remain valid
+        // within the same Grant while launch execution requires the latest search.
+        assert!(state.launch.accepts_launcher_icon_id("current"));
         assert!(
             state
                 .launch_action(attempt, session, target(token))
                 .is_err()
         );
         state.launch.clear();
+        assert!(!state.launch.accepts_launcher_icon_id("current"));
         state
             .launch
             .searched(attempt, session, 3, vec![application("late")], false);

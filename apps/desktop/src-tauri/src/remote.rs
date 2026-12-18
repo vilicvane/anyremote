@@ -346,6 +346,10 @@ impl Observation {
     fn accepts_launcher(&self, id: &str) -> bool {
         self.launchers.contains(id) || self.launch.accepts_launcher_id(id)
     }
+
+    fn accepts_launcher_icon(&self, id: &str) -> bool {
+        self.launchers.contains(id) || self.launch.accepts_launcher_icon_id(id)
+    }
 }
 
 impl Observer {
@@ -475,7 +479,7 @@ impl Observer {
                             AssetTarget::LauncherIcon(launcher) => {
                                 source.launcher_icons
                                     && (source.launchers.iter().any(|l| l.id == *launcher)
-                                        || launch.accepts_launcher_id(launcher))
+                                        || launch.accepts_launcher_icon_id(launcher))
                             }
                         }
                 });

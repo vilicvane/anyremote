@@ -38,7 +38,7 @@ impl super::Observer {
                     && match &target {
                         AssetTarget::Window(..) => true,
                         AssetTarget::LauncherIcon(launcher) => {
-                            state.launcher_icons && state.accepts_launcher(launcher)
+                            state.launcher_icons && state.accepts_launcher_icon(launcher)
                         }
                     }
             });
@@ -125,7 +125,7 @@ impl super::RemoteSession {
             } else if kind == WindowAssetKind::Icon
                 && let Some(launcher) = key.strip_prefix(&format!("launch-{session}-{connection}-"))
             {
-                if !state.accepts_launcher(launcher) {
+                if !state.accepts_launcher_icon(launcher) {
                     return Err("远端应用已不可用。".into());
                 }
                 if !state.launcher_icons {
@@ -183,7 +183,7 @@ impl super::RemoteSession {
                     if !state.allowed
                         || state.connection != Some((session, connection))
                         || !state.reads.contains_key(&id)
-                        || matches!(&target, AssetTarget::LauncherIcon(id) if !state.launcher_icons || !state.accepts_launcher(id))
+                        || matches!(&target, AssetTarget::LauncherIcon(id) if !state.launcher_icons || !state.accepts_launcher_icon(id))
                     {
                         return Err("窗口已变化。".into());
                     }
