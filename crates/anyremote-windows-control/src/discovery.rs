@@ -7,11 +7,13 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{GetLastError, HWND, LPARAM, SetLastError, WIN32_ERROR},
+        Foundation::{
+            ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, SetLastError, WIN32_ERROR,
+        },
         System::StationsAndDesktops::{EnumDesktopWindows, HDESK},
         UI::WindowsAndMessaging::*,
     },
-    core::BOOL,
+    core::{BOOL, HRESULT},
 };
 
 const LIMIT: usize = 4096;
@@ -149,17 +151,35 @@ pub(crate) fn enumerate_all_bands() -> Result<Vec<HWND>, Error> {
     if desktop_root.0.is_null() {
         return Err(Error::StateChanged);
     }
+    enumerate_band_chain(
+        |previous| {
+            // SAFETY: FindWindowExW(None, prev, None, None) walks direct top-level
+            // children of the calling thread's desktop in global Z-order without
+            // sending messages to application window procedures.
+            unsafe {
+                SetLastError(WIN32_ERROR(0));
+                FindWindowExW(None, previous, None, None)
+            }
+        },
+        // SAFETY: Read-only parent query against the thread's desktop root.
+        |hwnd| unsafe { GetAncestor(hwnd, GA_PARENT) == desktop_root },
+        // SAFETY: IsWindow tolerates destroyed handles; GetAncestor is read-only.
+        |prev| unsafe {
+            IsWindow(Some(prev)).as_bool() && GetAncestor(prev, GA_PARENT) == desktop_root
+        },
+    )
+}
+
+fn enumerate_band_chain(
+    mut find_next: impl FnMut(Option<HWND>) -> windows::core::Result<HWND>,
+    mut is_desktop_child: impl FnMut(HWND) -> bool,
+    mut anchor_still_valid: impl FnMut(HWND) -> bool,
+) -> Result<Vec<HWND>, Error> {
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
     let mut previous: Option<HWND> = None;
     loop {
-        // SAFETY: FindWindowExW(None, prev, None, None) walks direct top-level
-        // children of the calling thread's desktop in global Z-order without
-        // sending messages to application window procedures.
-        let next = unsafe {
-            SetLastError(WIN32_ERROR(0));
-            FindWindowExW(None, previous, None, None)
-        };
+        let next = find_next(previous);
         match next {
             Ok(hwnd) if !hwnd.0.is_null() => {
                 if ordered.len() == LIMIT {
@@ -168,23 +188,26 @@ pub(crate) fn enumerate_all_bands() -> Result<Vec<HWND>, Error> {
                 if !seen.insert(hwnd.0 as usize) {
                     return Err(Error::StateChanged);
                 }
-                // SAFETY: Read-only parent query against the thread's desktop root.
-                if unsafe { GetAncestor(hwnd, GA_PARENT) } == desktop_root {
+                if is_desktop_child(hwnd) {
                     ordered.push(hwnd);
                 }
                 previous = Some(hwnd);
             }
             _ => {
-                let err = windows::core::Error::from_thread();
+                let err = match next {
+                    Err(err) => err,
+                    Ok(_) => windows::core::Error::from_thread(),
+                };
+                // Concurrent destruction or reparenting of `previous` mid-scan causes
+                // FindWindowExW to fail with ERROR_INVALID_WINDOW_HANDLE or stop early.
+                if previous.is_some_and(|prev| {
+                    err.code() == HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0)
+                        || !anchor_still_valid(prev)
+                }) {
+                    return Err(Error::StateChanged);
+                }
                 if err.code().0 != 0 {
                     return Err(Error::native("enumerate desktop z-order bands", err));
-                }
-                // SAFETY: IsWindow tolerates destroyed handles; a vanished anchor
-                // could truncate FindWindowExW before reaching lower siblings.
-                if let Some(prev) = previous
-                    && unsafe { !IsWindow(Some(prev)).as_bool() }
-                {
-                    return Err(Error::StateChanged);
                 }
                 break;
             }
@@ -319,5 +342,48 @@ mod tests {
             order_chain(1, &members, |_| Some(4)),
             Err(Error::StateChanged)
         ));
+    }
+
+    #[test]
+    fn mid_scan_anchor_destruction_or_reparenting_maps_to_state_changed() {
+        let h1 = HWND(1usize as *mut _);
+        let h2 = HWND(2usize as *mut _);
+
+        // FindWindowExW returning ERROR_INVALID_WINDOW_HANDLE (0x80070578) when `previous` dies mid-call.
+        let invalid_hwnd_err =
+            windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0));
+        let res = enumerate_band_chain(
+            |prev| match prev {
+                None => Ok(h1),
+                Some(_) => Err(invalid_hwnd_err.clone()),
+            },
+            |_| true,
+            |_| false,
+        );
+        assert!(matches!(res, Err(Error::StateChanged)));
+
+        // Reparented anchor causing FindWindowExW to return end-of-list (HRESULT 0) early.
+        let res = enumerate_band_chain(
+            |prev| match prev {
+                None => Ok(h1),
+                Some(_) => Err(windows::core::Error::empty()),
+            },
+            |_| true,
+            |_| false,
+        );
+        assert!(matches!(res, Err(Error::StateChanged)));
+
+        // Clean complete scan succeeds.
+        let res = enumerate_band_chain(
+            |prev| match prev {
+                None => Ok(h1),
+                Some(p) if p == h1 => Ok(h2),
+                _ => Err(windows::core::Error::empty()),
+            },
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(res, vec![h1, h2]);
     }
 }
