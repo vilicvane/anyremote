@@ -5,7 +5,10 @@ use windows::Win32::{
     Foundation::{LPARAM, RECT, WPARAM},
     Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
     System::{
-        Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx,
+            CoUninitialize,
+        },
         Threading::GetCurrentThreadId,
     },
     UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -22,6 +25,8 @@ pub(crate) use stage_shield::StageShield;
 pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
 pub(crate) struct Apartment;
+
+pub(crate) struct SingleThreadedApartment;
 
 /// Retains the selected process lifetime so a reused PID cannot inherit a grant.
 pub(crate) struct ProcessLease {
@@ -128,6 +133,21 @@ impl Apartment {
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: balances the successful initialization on this same runtime thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+impl SingleThreadedApartment {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: initializes a private STA on a dedicated worker thread for Shell icon handlers.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok() }?;
+        Ok(Self)
+    }
+}
+
+impl Drop for SingleThreadedApartment {
+    fn drop(&mut self) {
+        // SAFETY: balances the successful STA initialization on this worker thread.
         unsafe { CoUninitialize() };
     }
 }

@@ -803,7 +803,7 @@ impl Applications {
                         label: &launcher.label,
                         executable,
                         arguments,
-                        directory: directory.as_deref(),
+                        directory: directory.as_deref().or_else(|| executable.parent()),
                     }),
                     LauncherTarget::AppUserModelId(aumid) => LaunchPlan::Packaged {
                         launcher_id,

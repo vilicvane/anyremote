@@ -537,6 +537,76 @@ describe('remote application launch', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('shows establishing status instead of mapped until the first window frame presents', async () => {
+    const { replace } = await setupAppSearch();
+    const openingDirectory: DirectorySnapshot = {
+      ...remoteDirectory,
+      windows: [
+        {
+          ...remoteDirectory.windows[0]!,
+          title: 'Visual Studio Code',
+          opening: true,
+        },
+      ],
+      mappings: [],
+    };
+    replace(openingDirectory);
+
+    const row = screen.getByRole('option', { name: /Visual Studio Code/ });
+    expect(row).toHaveTextContent('正在建立映射…');
+    expect(row).not.toHaveTextContent('已映射');
+
+    replace({
+      ...openingDirectory,
+      revision: 2,
+      windows: [{ ...openingDirectory.windows[0]!, opening: false }],
+      mappings: [{ windowId: openingDirectory.windows[0]!.id }],
+    });
+    expect(
+      screen.getByRole('option', { name: /Visual Studio Code/ }),
+    ).toHaveTextContent('已映射');
+    expect(screen.queryByText('正在建立映射…')).toBeNull();
+  });
+
+  it('searches normalized ASCII pinyin preedit without flashing empty state and reports connecting status truthfully', async () => {
+    const { replace, search, directory } = await setupAppSearch();
+    const connecting = directory(['工作站']);
+    connecting.applications = [];
+    connecting.windows = [];
+    connecting.mappings = [];
+    connecting.backends[0]!.status = 'connecting';
+    replace(connecting);
+
+    fireEvent.change(query(), { target: { value: 'code' } });
+    expect(screen.getByText('正在连接远端…')).toBeInTheDocument();
+    expect(screen.queryByText('没有找到窗口或应用')).toBeNull();
+
+    const online = directory(['工作站']);
+    online.applications = [];
+    online.windows = [];
+    online.mappings = [];
+    search.mockImplementation(async (_scope, text) => ({
+      applications:
+        text === 'code'
+          ? [{ token: 'r1-launch-1-1-vscode', label: 'Visual Studio Code' }]
+          : [],
+      truncated: false,
+    }));
+    replace(online);
+    fireEvent.change(query(), { target: { value: '' } });
+
+    // Simulate Microsoft Pinyin composing "co'de" and "ji'shi'ben"
+    fireEvent.compositionStart(query());
+    fireEvent.change(query(), { target: { value: "ji'shi'ben" } });
+    expect(screen.queryByText('没有找到窗口或应用')).toBeNull();
+
+    fireEvent.change(query(), { target: { value: "co'de" } });
+    expect(
+      await screen.findByRole('option', { name: /Visual Studio Code/ }),
+    ).toBeInTheDocument();
+    fireEvent.compositionEnd(query());
+  });
 });
 function preview() {
   return screen.getByRole('region', { name: '窗口预览' });

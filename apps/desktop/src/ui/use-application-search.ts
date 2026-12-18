@@ -12,10 +12,12 @@ type CachedBackendSearch = {
   latestTerm: string;
   latestApplications: RemoteSearchResults['applications'];
   history: Map<string, RemoteSearchResults['applications']>;
+  knownTokens: Set<string>;
 };
 
 const SLOW_SEARCH_MS = 120;
 const MAX_HISTORY_TERMS = 24;
+const MAX_KNOWN_TOKENS = 256;
 
 function normalizeTerm(value: string) {
   return value.normalize('NFKC').toLocaleLowerCase().trim();
@@ -126,9 +128,7 @@ export function useApplicationSearch(
     byBackend: Map<string, CachedBackendSearch>;
   }>();
 
-  if (!enabled && state) {
-    setState(undefined);
-  } else if (state) {
+  if (state) {
     const liveIds = new Set(
       remotes
         .filter((backend) => backend.status !== 'offline')
@@ -183,10 +183,21 @@ export function useApplicationSearch(
                 if (oldest === undefined) break;
                 history.delete(oldest);
               }
+              const knownTokens = new Set(prior?.knownTokens ?? []);
+              for (const app of answer.applications) {
+                knownTokens.delete(app.token);
+                knownTokens.add(app.token);
+              }
+              while (knownTokens.size > MAX_KNOWN_TOKENS) {
+                const oldest = knownTokens.values().next().value;
+                if (oldest === undefined) break;
+                knownTokens.delete(oldest);
+              }
               nextByBackend.set(backendId, {
                 latestTerm: term,
                 latestApplications: answer.applications,
                 history,
+                knownTokens,
               });
             }
 
@@ -202,6 +213,17 @@ export function useApplicationSearch(
       current = false;
     };
   }, [gateway, enabled, targets, answers, queryKey, requestKey, term]);
+
+  const knownTokens = useMemo(() => {
+    const map = new Map<string, readonly string[]>();
+    if (!state) return map;
+    for (const [backendId, cached] of state.byBackend) {
+      if (cached.knownTokens.size) {
+        map.set(backendId, Array.from(cached.knownTokens));
+      }
+    }
+    return map;
+  }, [state]);
 
   const applications = useMemo(
     () =>
@@ -251,6 +273,7 @@ export function useApplicationSearch(
 
   return {
     applications,
+    knownTokens,
     pending,
     slowPending,
     settle,

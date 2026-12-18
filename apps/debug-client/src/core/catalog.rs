@@ -29,12 +29,14 @@ impl AssetRead {
         &self,
         windows: &[WindowInfo],
         launchers: &[LauncherInfo],
-        results: &[LauncherInfo],
+        icon_results: &std::collections::BTreeSet<String>,
         icons: bool,
     ) -> bool {
         match self {
             Self::Window(window, _) => ClientCore::has_asset_window(windows, *window),
-            Self::LauncherIcon(id) => icons && launchers.iter().chain(results).any(|l| &l.id == id),
+            Self::LauncherIcon(id) => {
+                icons && (launchers.iter().any(|l| &l.id == id) || icon_results.contains(id))
+            }
         }
     }
 
@@ -47,7 +49,7 @@ impl AssetRead {
             && self.authorized(
                 &core.windows,
                 &core.launchers,
-                &core.search_results,
+                &core.icon_results,
                 core.launcher_icons,
             )
         {
@@ -88,8 +90,10 @@ impl AssetRead {
     }
 }
 
+const MAX_DISCOVERED_ICON_IDS: usize = 2048;
+
 impl ClientCore {
-    pub(super) fn clear_search(&mut self) {
+    pub(super) fn supersede_search(&mut self) {
         self.search_results.clear();
         if let Some(wire) = self
             .pending
@@ -103,6 +107,11 @@ impl ClientCore {
                 "application search retired",
             );
         }
+    }
+
+    pub(super) fn clear_search(&mut self) {
+        self.supersede_search();
+        self.icon_results.clear();
         self.retire_asset_reads(false);
     }
 
@@ -113,6 +122,13 @@ impl ClientCore {
                 truncated,
                 ..
             } if self.app_search && self.remote_allowed() && self.connection_id.is_some() => {
+                for app in &applications {
+                    if self.icon_results.len() < MAX_DISCOVERED_ICON_IDS
+                        || self.icon_results.contains(&app.id)
+                    {
+                        self.icon_results.insert(app.id.clone());
+                    }
+                }
                 self.search_results.clone_from(&applications);
                 self.effects.push(Effect::ApplicationSearchResults {
                     id,

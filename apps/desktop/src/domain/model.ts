@@ -220,6 +220,7 @@ const windowSchema = z.object({
   applicationId: id,
   title: z.string(),
   subtitle: z.string(),
+  opening: z.boolean().optional(),
   progress: progressSchema.nullable(),
   thumbnail: thumbnailSchema.nullable(),
 });

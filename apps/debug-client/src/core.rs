@@ -177,6 +177,7 @@ pub(crate) struct ClientCore {
     pub app_search: bool,
     pub launch_by_path: bool,
     search_results: Vec<LauncherInfo>,
+    icon_results: std::collections::BTreeSet<String>,
     authority: authority::Authority,
     effects: Vec<Effect>,
 }
@@ -193,13 +194,14 @@ impl ClientCore {
     fn retire_asset_reads(&mut self, revoke_all: bool) {
         let windows = &self.windows;
         let launchers = &self.launchers;
-        let results = &self.search_results;
+        let icon_results = &self.icon_results;
         let launcher_icons = self.launcher_icons;
         let retired: Vec<_> = self
             .pending
             .extract_if(|_, p| {
                 p.asset.as_ref().is_some_and(|asset| {
-                    revoke_all || !asset.authorized(windows, launchers, results, launcher_icons)
+                    revoke_all
+                        || !asset.authorized(windows, launchers, icon_results, launcher_icons)
                 })
             })
             .flat_map(|(_, p)| p.ids)
@@ -248,6 +250,7 @@ impl ClientCore {
             app_search: false,
             launch_by_path: false,
             search_results: Vec::new(),
+            icon_results: std::collections::BTreeSet::new(),
             authority: authority::Authority::default(),
             effects: Vec::new(),
         }
@@ -549,7 +552,7 @@ impl ClientCore {
                 self.app_search,
                 "remote does not support application search"
             );
-            self.clear_search();
+            self.supersede_search();
         }
         if matches!(command, Command::LaunchExecutable { .. }) {
             ensure!(
@@ -563,7 +566,7 @@ impl ClientCore {
                 asset.authorized(
                     &self.windows,
                     &self.launchers,
-                    &self.search_results,
+                    &self.icon_results,
                     self.launcher_icons
                 ),
                 "asset is not in the authorized directory"
@@ -1345,6 +1348,7 @@ impl ClientCore {
         self.app_search = false;
         self.launch_by_path = false;
         self.search_results.clear();
+        self.icon_results.clear();
         self.launchers.clear();
         self.clipboard_exchange = false;
         self.app_audio = false;

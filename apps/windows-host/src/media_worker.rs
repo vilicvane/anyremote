@@ -554,6 +554,12 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
         diagnostics,
         thread,
     };
+    // Pre-warm D3D11 and the supervised H.264 encoder while idle so the user's
+    // first window mapping does not pay cold GPU/MFT initialization latency.
+    let _ = output.work(|| {
+        let _ = worker.initialize_media();
+        Ok(())
+    });
     loop {
         let result = output.work(|| {
             // SAFETY: dispatches this thread's WGC messages only; it owns no input HWND.

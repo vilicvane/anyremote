@@ -20,7 +20,8 @@ use windows::{
         UI::{
             Shell::{
                 FOLDERID_AppsFolder, IShellItemImageFactory, KF_FLAG_DONT_VERIFY,
-                SHCreateItemInKnownFolder, SHDefExtractIconW, SIIGBF_ICONONLY,
+                SHCreateItemFromParsingName, SHCreateItemInKnownFolder, SHDefExtractIconW,
+                SIIGBF_ICONONLY,
             },
             WindowsAndMessaging::*,
         },
@@ -139,7 +140,33 @@ pub(crate) fn read_apps_folder_icon(aumid: &str, edge: u32) -> Result<Option<Ico
         return Ok(None);
     };
 
-    // SAFETY: requests an icon-only DIB scaled within edge x edge; returned HBITMAP is owned by Bitmap.
+    shell_factory_icon(&factory, edge)
+}
+
+pub(crate) fn read_shell_file_icon_wide(wide_path: &[u16], edge: u32) -> Result<Option<Icon>> {
+    ensure!(
+        (1..=MAX_EDGE).contains(&edge),
+        "icon edge outside supported range"
+    );
+    if wide_path.is_empty() {
+        return Ok(None);
+    }
+
+    // SAFETY: wide_path is a NUL-terminated path pinned by local_executable::Image.
+    let Ok(factory) = (unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+        )
+    }) else {
+        return Ok(None);
+    };
+
+    shell_factory_icon(&factory, edge)
+}
+
+fn shell_factory_icon(factory: &IShellItemImageFactory, edge: u32) -> Result<Option<Icon>> {
+    // SAFETY: requests an icon-only DIB scaled to fit edge x edge; returned HBITMAP is owned by Bitmap.
     let Ok(raw_bitmap) = (unsafe {
         factory.GetImage(
             SIZE {
@@ -159,7 +186,7 @@ pub(crate) fn read_apps_folder_icon(aumid: &str, edge: u32) -> Result<Option<Ico
     let plane = plane(bitmap.0)?;
     let width = plane.width as u32;
     let height = plane.height as u32;
-    if width == 0 || height == 0 || width > edge || height > edge {
+    if width == 0 || height == 0 || width > MAX_EDGE * 4 || height > MAX_EDGE * 4 {
         return Ok(None);
     }
 
@@ -173,15 +200,35 @@ pub(crate) fn read_apps_folder_icon(aumid: &str, edge: u32) -> Result<Option<Ico
     }
 
     let mut rgba = vec![0u8; (edge * edge * 4) as usize];
-    let offset_x = ((edge - width) / 2) as usize;
-    let offset_y = ((edge - height) / 2) as usize;
+    if width <= edge && height <= edge {
+        let offset_x = ((edge - width) / 2) as usize;
+        let offset_y = ((edge - height) / 2) as usize;
 
-    for (y, row) in plane.bgra.chunks_exact(plane.width * 4).enumerate() {
-        let dst_row_start = ((offset_y + y) * (edge as usize) + offset_x) * 4;
-        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-            let alpha = if all_zero_alpha { 255 } else { px[3] };
-            let dst = dst_row_start + x * 4;
-            rgba[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], alpha]);
+        for (y, row) in plane.bgra.chunks_exact(plane.width * 4).enumerate() {
+            let dst_row_start = ((offset_y + y) * (edge as usize) + offset_x) * 4;
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                let alpha = if all_zero_alpha { 255 } else { px[3] };
+                let dst = dst_row_start + x * 4;
+                rgba[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], alpha]);
+            }
+        }
+    } else {
+        let max_dim = width.max(height);
+        let dst_w = ((width * edge + max_dim / 2) / max_dim).clamp(1, edge);
+        let dst_h = ((height * edge + max_dim / 2) / max_dim).clamp(1, edge);
+        let offset_x = ((edge - dst_w) / 2) as usize;
+        let offset_y = ((edge - dst_h) / 2) as usize;
+
+        for dy in 0..dst_h as usize {
+            let sy = ((dy * plane.height) / dst_h as usize).min(plane.height - 1);
+            let dst_row_start = ((offset_y + dy) * (edge as usize) + offset_x) * 4;
+            for dx in 0..dst_w as usize {
+                let sx = ((dx * plane.width) / dst_w as usize).min(plane.width - 1);
+                let px = pixels[sy * plane.width + sx];
+                let alpha = if all_zero_alpha { 255 } else { px[3] };
+                let dst = dst_row_start + dx * 4;
+                rgba[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], alpha]);
+            }
         }
     }
 
@@ -511,6 +558,11 @@ fn render(icon: &OwnedIcon, edge: u32, background: u8) -> Result<Vec<u8>> {
 }
 
 fn straight_rgba(black: &[u8], white: &[u8]) -> Option<Vec<u8>> {
+    // `has_inversion` already rejected legacy AND/XOR screen-inversion planes on
+    // the unscaled icon. Allow up to 4 LSBs of per-channel rounding divergence
+    // produced by GDI `DrawIconEx` bilinear scaling onto black vs. white DIBs.
+    const MAX_CHANNEL_ROUNDING_DIFF: u16 = 4;
+
     let mut rgba = Vec::with_capacity(black.len());
     for (black, white) in black
         .as_chunks::<4>()
@@ -518,21 +570,24 @@ fn straight_rgba(black: &[u8], white: &[u8]) -> Option<Vec<u8>> {
         .iter()
         .zip(white.as_chunks::<4>().0)
     {
-        let difference = u16::from(white[0].checked_sub(black[0])?);
-        // A source-over icon has the same background contribution in RGB.
-        if (1..3).any(|i| white[i].checked_sub(black[i]).map(u16::from) != Some(difference)) {
+        let d0 = u16::from(white[0].checked_sub(black[0])?);
+        let d1 = u16::from(white[1].checked_sub(black[1])?);
+        let d2 = u16::from(white[2].checked_sub(black[2])?);
+        let min_d = d0.min(d1).min(d2);
+        let max_d = d0.max(d1).max(d2);
+        if max_d - min_d > MAX_CHANNEL_ROUNDING_DIFF {
             return None;
         }
+
+        let difference = (d0 + d1 + d2 + 1) / 3;
         let alpha = 255 - difference;
         for &channel in [black[2], black[1], black[0]].iter() {
-            if u16::from(channel) > alpha {
+            let value = u16::from(channel);
+            if value > alpha + MAX_CHANNEL_ROUNDING_DIFF {
                 return None;
             }
-            rgba.push(
-                (u16::from(channel) * 255 + alpha / 2)
-                    .checked_div(alpha)
-                    .unwrap_or(0) as u8,
-            );
+            let clamped = value.min(alpha);
+            rgba.push((clamped * 255 + alpha / 2).checked_div(alpha).unwrap_or(0) as u8);
         }
         rgba.push(alpha as u8);
     }

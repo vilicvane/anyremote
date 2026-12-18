@@ -18,6 +18,9 @@ pub(super) struct PendingAsset {
 
 pub(super) type AssetReads = HashMap<u64, PendingAsset>;
 
+const MAX_PENDING_ASSET_READS: usize = 64;
+const MAX_CACHED_LAUNCHER_ICONS: usize = 256;
+
 impl super::Observer {
     pub(super) fn complete_asset(
         &self,
@@ -42,6 +45,14 @@ impl super::Observer {
                         }
                     }
             });
+            if current.is_some()
+                && let AssetTarget::LauncherIcon(launcher) = &target
+                && state.launcher_icon_cache.len() < MAX_CACHED_LAUNCHER_ICONS
+            {
+                state
+                    .launcher_icon_cache
+                    .insert(launcher.clone(), asset.clone());
+            }
             (read, current)
         };
         let result =
@@ -96,7 +107,9 @@ impl super::RemoteSession {
                 Ok(asset) => return Ok(asset),
                 Err(error)
                     if attempt < ASSET_OBSERVATION_RETRIES
-                        && error.contains("window changed during observation") =>
+                        && (error.contains("window changed during observation")
+                            || error.contains("catalog asset workers are busy")
+                            || error.contains("thumbnail capture is busy")) =>
                 {
                     tokio::time::sleep(ASSET_OBSERVATION_RETRY_DELAY).await;
                 }
@@ -131,6 +144,9 @@ impl super::RemoteSession {
                 if !state.launcher_icons {
                     return Ok(WindowAsset::Unavailable(kind));
                 }
+                if let Some(cached) = state.launcher_icon_cache.get(launcher) {
+                    return Ok(cached.clone());
+                }
                 AssetTarget::LauncherIcon(launcher.to_owned())
             } else {
                 return Err("目标所属连接已变化。".into());
@@ -145,7 +161,7 @@ impl super::RemoteSession {
                     None,
                 )
             } else {
-                if state.reads.len() >= 16 {
+                if state.reads.len() >= MAX_PENDING_ASSET_READS {
                     return Err("窗口资产请求已满。".into());
                 }
                 state.next_id = state.next_id.checked_add(1).ok_or("操作标识已耗尽。")?;

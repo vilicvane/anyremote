@@ -204,7 +204,7 @@ pub(crate) fn executable_friendly_name(path: &Path) -> Option<String> {
         .and_then(sanitize_app_name)
 }
 
-fn version_description(path: &Path) -> Option<String> {
+pub(crate) fn version_description(path: &Path) -> Option<String> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     if wide.len() <= 1 || wide[..wide.len() - 1].contains(&0) {
         return None;

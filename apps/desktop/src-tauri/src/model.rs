@@ -144,6 +144,8 @@ pub struct RemoteWindow {
     pub application_id: String,
     pub title: String,
     pub subtitle: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opening: bool,
     pub progress: Option<Progress>,
     pub thumbnail: Option<WindowThumbnail>,
 }

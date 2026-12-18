@@ -139,7 +139,7 @@ impl Assets {
             }
             ensure!(!cancel.cancelled(), "launcher icon request was cancelled");
             let _pixels = native::PhysicalPixels::new()?;
-            let _apartment = native::Apartment::new()?;
+            let _apartment = native::SingleThreadedApartment::new()?;
             let image = match &launcher.target {
                 crate::applications::LauncherTarget::Executable { executable, .. } => {
                     window_icon::read_executable(executable, 48)?
@@ -241,7 +241,13 @@ fn read(
     software: bool,
 ) -> Result<WindowAsset> {
     let _pixels = native::PhysicalPixels::new()?;
-    let _apartment = native::Apartment::new()?;
+    let _sta;
+    let _mta;
+    if matches!(kind, WindowAssetKind::Icon) {
+        _sta = native::SingleThreadedApartment::new()?;
+    } else {
+        _mta = native::Apartment::new()?;
+    }
     target.validate()?;
     let asset = match kind {
         WindowAssetKind::Icon => window_icon::read(target, 48)?.map(|image| {

@@ -204,7 +204,7 @@ it('bounds cached frames across searches and prefers recently revisited windows'
   expect(store.get('32', 'Thumbnail')?.kind).toBe('image');
 });
 
-it('loads a launcher fallback only after the current window icon is unavailable', async () => {
+it('loads a launcher fallback only after the current window icon is unavailable and caches loaded icons across visibility changes', async () => {
   const reads: string[] = [];
   const store = new VisibleWindowAssets({
     subscribe: async () => () => {},
@@ -215,15 +215,52 @@ it('loads a launcher fallback only after the current window icon is unavailable'
         : { kind: 'image', value: { url: id, width: 1, height: 1 } };
     },
   });
-  store.setCatalog(grants(['no-icon', 'live', 'launcher']));
+  store.setCatalog(grants(['no-icon', 'live', 'launcher', 'unused-fallback']));
   store.show([{ iconId: 'no-icon', fallbackIconId: 'launcher' }]);
   await vi.waitFor(() =>
     expect(store.get('launcher', 'Icon')?.kind).toBe('image'),
   );
-  store.show([{ iconId: 'live', fallbackIconId: 'launcher' }]);
+  store.show([{ iconId: 'live', fallbackIconId: 'unused-fallback' }]);
   await vi.waitFor(() => expect(store.get('live', 'Icon')?.kind).toBe('image'));
-  expect(store.get('launcher', 'Icon')).toBeUndefined();
+  expect(store.get('unused-fallback', 'Icon')).toBeUndefined();
+  expect(store.get('launcher', 'Icon')?.kind).toBe('image');
+
+  store.show([]);
+  store.show([{ iconId: 'live', fallbackIconId: 'unused-fallback' }]);
+  await Promise.resolve();
   expect(reads).toEqual(['no-icon/Icon', 'launcher/Icon', 'live/Icon']);
+});
+
+it('retries transient icon read errors instead of permanently caching unavailable', async () => {
+  vi.useFakeTimers();
+  try {
+    let attempts = 0;
+    const store = new VisibleWindowAssets({
+      subscribe: async () => () => {},
+      read: async (id, kind) => {
+        if (kind !== 'Icon') return { kind: 'unavailable' };
+        attempts += 1;
+        if (attempts < 2) throw new Error('catalog asset workers are busy');
+        return {
+          kind: 'image',
+          value: { url: `/${id}.png`, width: 48, height: 48 },
+        };
+      },
+    });
+    store.setCatalog(grants(['vscode']));
+    store.show([{ iconId: 'vscode' }]);
+    await Promise.resolve();
+    expect(store.get('vscode', 'Icon')).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(store.get('vscode', 'Icon')).toEqual({
+      kind: 'image',
+      value: { url: '/vscode.png', width: 48, height: 48 },
+    });
+    expect(attempts).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('drops an old-grant frame when the same window is granted again before capture completes', async () => {

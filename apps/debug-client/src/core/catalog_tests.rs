@@ -111,6 +111,70 @@ fn a_search_only_authorizes_the_latest_matching_reply_on_its_grant() {
 }
 
 #[test]
+fn subsequent_search_queries_do_not_abort_disclosed_launcher_icon_reads() {
+    let mut core = tests::active();
+    let now = Instant::now();
+    core.app_search = true;
+    core.launcher_icons = true;
+
+    let first_search = search(&mut core, 1, now).unwrap();
+    core.server(results(first_search, "Desk.a"), now).unwrap();
+    let _ = core.take_effects();
+
+    // Start reading Desk.a's icon, then immediately type the next search character.
+    let icon_wire = RequestId::new(
+        core.control(
+            2,
+            Command::ReadLauncherIcon {
+                launcher_id: "Desk.a".into(),
+            },
+            now,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let second_search = search(&mut core, 3, now).unwrap();
+    core.server(results(second_search, "Desk.b"), now).unwrap();
+
+    // The in-flight Desk.a icon reply must complete instead of being aborted.
+    core.server(
+        ServerEvent::LauncherIcon {
+            request_id: icon_wire,
+            launcher_id: "Desk.a".into(),
+            image: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.take_effects().iter().any(|e| matches!(
+        e,
+        Effect::LauncherIcon {
+            id: 2,
+            connection_id: 1,
+            launcher_id,
+            ..
+        } if launcher_id == "Desk.a"
+    )));
+
+    // Desk.a can still have its icon read on Backspace before a new reply lands,
+    // while launching still requires the latest confirmed search grant.
+    assert!(
+        core.control(
+            4,
+            Command::ReadLauncherIcon {
+                launcher_id: "Desk.a".into(),
+            },
+            now,
+        )
+        .is_ok()
+    );
+    assert!(
+        core.desktop_action(5, 1, DesktopAction::Launch("Desk.a".into()), None, now)
+            .is_err()
+    );
+}
+
+#[test]
 fn path_launch_validates_permissions_target_and_grant_lifetime() {
     let mut core = tests::active();
     let now = Instant::now();

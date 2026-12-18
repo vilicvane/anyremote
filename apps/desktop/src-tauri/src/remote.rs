@@ -143,14 +143,25 @@ impl RemoteConfig {
 
     #[cfg(test)]
     fn project(&self, attempt: Attempt, source: &EmbeddedDirectory) -> Directory {
-        self.project_with_tray(attempt, source, &std::collections::BTreeSet::new())
+        self.project_state(attempt, source, &std::collections::BTreeSet::new(), None)
     }
 
+    #[cfg(test)]
     fn project_with_tray(
         &self,
         attempt: Attempt,
         source: &EmbeddedDirectory,
         enabled_tray_icons: &std::collections::BTreeSet<String>,
+    ) -> Directory {
+        self.project_state(attempt, source, enabled_tray_icons, None)
+    }
+
+    fn project_state(
+        &self,
+        attempt: Attempt,
+        source: &EmbeddedDirectory,
+        enabled_tray_icons: &std::collections::BTreeSet<String>,
+        presented_attachments: Option<&std::collections::BTreeSet<u64>>,
     ) -> Directory {
         let (Some(session), Some(connection)) = (source.session_id, source.connection_id) else {
             return self.initial_directory();
@@ -201,11 +212,25 @@ impl RemoteConfig {
                 }
             });
             let id = attempt.window(session, connection, info.window_id);
-            if source.remote_allowed
-                && source.attachments.iter().any(|a| {
-                    a.connection_id == connection && a.target.window_id() == Some(info.window_id)
+            let attached_id = source
+                .remote_allowed
+                .then(|| {
+                    source.attachments.iter().find_map(|a| {
+                        (a.connection_id == connection
+                            && a.target.window_id() == Some(info.window_id))
+                        .then_some(a.id)
+                    })
                 })
-            {
+                .flatten();
+            let (is_mapped, is_opening) = match (attached_id, presented_attachments) {
+                (Some(aid), Some(presented)) => {
+                    let ready = presented.contains(&aid);
+                    (ready, !ready)
+                }
+                (Some(_), None) => (true, false),
+                (None, _) => (false, false),
+            };
+            if is_mapped {
                 directory.mappings.push(Mapping {
                     window_id: id.clone(),
                 });
@@ -219,6 +244,7 @@ impl RemoteConfig {
                     info.title.clone()
                 },
                 subtitle: String::new(),
+                opening: is_opening,
                 thumbnail: None,
                 progress: None,
             });
@@ -322,6 +348,8 @@ struct Observation {
     next_id: u64,
     pending: Option<PendingMapping>,
     reads: AssetReads,
+    launcher_icon_cache: std::collections::HashMap<String, anyremote_session::WindowAsset>,
+    presented_attachments: std::collections::BTreeSet<u64>,
     exchange_attachment: Option<u64>,
     transfer: Option<exchange::Transfer>,
     file_drop: file_drop::State,
@@ -360,14 +388,37 @@ impl Observer {
         attachment: u64,
         frame: presentation::Frame,
     ) {
-        let mut observed = self.observed.lock().unwrap();
-        if observed.allowed && observed.connection == Some((session, connection)) {
+        let newly_presented = {
+            let mut observed = self.observed.lock().unwrap();
+            if !observed.allowed || observed.connection != Some((session, connection)) {
+                return;
+            }
             let admitted = observed.attachments.iter().any(|a| {
                 a.connection_id == connection
                     && a.id == attachment
                     && frame.target.matches(a.target)
             });
+            let is_ready_window = matches!(frame.target, Target::Window(_))
+                && matches!(
+                    frame.state,
+                    anyremote_debug_client::WindowPresentation::Ready { .. }
+                );
             observed.presentation.event(attachment, frame, admitted);
+            if is_ready_window && admitted && observed.presented_attachments.insert(attachment) {
+                observed.last_source.as_ref().map(|source| {
+                    self.config.project_state(
+                        self.attempt,
+                        source,
+                        &observed.enabled_tray_icons,
+                        Some(&observed.presented_attachments),
+                    )
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(projected) = newly_presented {
+            (self.publish)(projected);
         }
     }
 
@@ -383,6 +434,8 @@ impl Observer {
             observed.allowed = false;
             observed.launcher_icons = false;
             observed.launchers.clear();
+            observed.launcher_icon_cache.clear();
+            observed.presented_attachments.clear();
             observed.exchange_attachment = None;
             observed.file_drop.update(None);
             observed.transfer = None;
@@ -433,6 +486,8 @@ impl Observer {
                 );
                 if authority_changed {
                     observed.reads.clear();
+                    observed.launcher_icon_cache.clear();
+                    observed.presented_attachments.clear();
                 }
                 if let Some(pending) = observed.pending.take_if(|p| {
                     connection_changed
@@ -467,7 +522,14 @@ impl Observer {
                 let drop_changed = observed.file_drop.update(grant);
                 observed.microphone.observe(&source);
                 observed.launch.observe(&source);
-                let Observation { reads, launch, .. } = &mut *observed;
+                let Observation {
+                    reads,
+                    launcher_icon_cache,
+                    presented_attachments,
+                    presentation,
+                    launch,
+                    ..
+                } = &mut *observed;
                 reads.retain(|_, read| {
                     source.remote_allowed
                         && match &read.target {
@@ -483,11 +545,28 @@ impl Observer {
                             }
                         }
                 });
+                launcher_icon_cache.retain(|launcher, _| {
+                    source.remote_allowed
+                        && source.launcher_icons
+                        && (source.launchers.iter().any(|l| l.id == *launcher)
+                            || launch.accepts_launcher_icon_id(launcher))
+                });
+                presented_attachments
+                    .retain(|id| source.remote_allowed && source.attachments.iter().any(|a| a.id == *id));
+                for a in &source.attachments {
+                    if Some(a.connection_id) == source.connection_id
+                        && let Some(window_id) = a.target.window_id()
+                        && presentation.has_ready_frame(Target::Window(window_id), a.id)
+                    {
+                        presented_attachments.insert(a.id);
+                    }
+                }
                 observed.last_source = Some((*source).clone());
-                let projected = self.config.project_with_tray(
+                let projected = self.config.project_state(
                     self.attempt,
                     &source,
                     &observed.enabled_tray_icons,
+                    Some(&observed.presented_attachments),
                 );
                 drop(observed);
                 if drop_changed {
@@ -743,7 +822,7 @@ impl RemoteSession {
             runtime,
             mapping_operation: Arc::default(),
             thumbnail_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            metadata_slots: Arc::new(tokio::sync::Semaphore::new(5)),
+            metadata_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 
@@ -774,6 +853,7 @@ impl RemoteSession {
             let Observation {
                 last_source,
                 enabled_tray_icons,
+                presented_attachments,
                 ..
             } = &mut *observed;
             let Some(source) = last_source.as_ref() else {
@@ -796,10 +876,12 @@ impl RemoteSession {
                 enabled_tray_icons.remove(&raw_id);
             }
             let watch_list: Vec<String> = enabled_tray_icons.iter().cloned().collect();
-            let projected =
-                self.observer
-                    .config
-                    .project_with_tray(self.attempt(), source, enabled_tray_icons);
+            let projected = self.observer.config.project_state(
+                self.attempt(),
+                source,
+                enabled_tray_icons,
+                Some(presented_attachments),
+            );
             ((session, connection), raw_id, watch_list, projected)
         };
 
@@ -823,10 +905,11 @@ impl RemoteSession {
                     observed.enabled_tray_icons.insert(raw_icon_id);
                 }
                 observed.last_source.as_ref().map(|source| {
-                    self.observer.config.project_with_tray(
+                    self.observer.config.project_state(
                         self.attempt(),
                         source,
                         &observed.enabled_tray_icons,
+                        Some(&observed.presented_attachments),
                     )
                 })
             };

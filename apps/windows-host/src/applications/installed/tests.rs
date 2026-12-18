@@ -262,7 +262,7 @@ fn queries_and_catalog_work_cannot_grow_the_snapshot() {
             ),
         );
     }
-    let installed = Installed::new(entries, false);
+    let installed = Installed::new(entries, BTreeMap::new(), HashSet::new(), false);
     assert_eq!(installed.search("").0.len(), MAX_RESULTS);
     assert!(installed.search("").1);
     assert_eq!(
@@ -355,6 +355,141 @@ fn equal_labels_keep_distinct_sources_and_targets_without_replacing_configuratio
     let installed = scan.finish();
     assert!(installed.get(&reserved).is_none());
     assert_eq!(installed.search("Same").0.len(), 1);
+}
+
+#[test]
+fn app_paths_deduplicates_against_start_menu_shortcuts_retains_aliases_and_skips_windows_apps() {
+    std::thread::spawn(|| {
+        let files = Files::new();
+        let code_exe = files.executable("Code.exe");
+        let player_exe = files.executable("wmplayer.exe");
+        // SAFETY: fresh thread apartment, balanced after fixture COM creation.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        shortcut(
+            &files.0.join("Visual Studio Code.lnk"),
+            &code_exe,
+            "",
+            &files.0,
+        );
+        shortcut(
+            &files.0.join("Windows Media Player.lnk"),
+            &player_exe,
+            "",
+            &files.0,
+        );
+        // SAFETY: all creation COM objects have been dropped on this same thread.
+        unsafe {
+            CoUninitialize();
+        }
+
+        let registry = RegistryFixture::new();
+        registry.value("code.exe", &code_exe.display().to_string(), REG_SZ);
+        registry.value("MPLAYER2.EXE", &player_exe.display().to_string(), REG_SZ);
+
+        let mut scan = Scan::new(HashSet::new());
+        shortcuts::discover_test_directory(&mut scan, &files.0);
+        registry::discover_test_key(&mut scan, registry.key);
+        let installed = scan.finish();
+
+        let code_matches = installed.search("code").0;
+        assert_eq!(code_matches.len(), 1);
+        assert_eq!(code_matches[0].label, "Visual Studio Code");
+
+        let alias_matches = installed.search("mplayer2").0;
+        assert_eq!(alias_matches.len(), 1);
+        assert_eq!(alias_matches[0].label, "Windows Media Player");
+
+        assert!(is_packaged_windows_apps_path(Path::new(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2605.34.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe"
+        )));
+        assert!(!is_packaged_windows_apps_path(&code_exe));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn search_ranks_exact_and_prefix_matches_ahead_of_substring_and_ignores_aumid_publisher_hash_noise()
+{
+    let files = Files::new();
+    let explorer_exe = files.executable("explorer.exe");
+    let iexplore_exe = files.executable("iexplore.exe");
+    let iediag_exe = files.executable("iediagcmd.exe");
+
+    let mut scan = Scan::new(HashSet::new());
+    scan.add(
+        "start-menu/user/File Explorer.lnk",
+        "File Explorer".into(),
+        explorer_exe,
+        None,
+    );
+    scan.add(
+        "start-menu/common/Internet Explorer.lnk",
+        "Internet Explorer".into(),
+        iexplore_exe,
+        None,
+    );
+    scan.add(
+        "app-paths/hklm/native/iediagcmd.exe",
+        "Diagnostics utility for Internet Explorer".into(),
+        iediag_exe.clone(),
+        None,
+    );
+    let diag_id = identifier(
+        "app-paths/hklm/native/iediagcmd.exe",
+        &local::canonical(&iediag_exe, false)
+            .unwrap()
+            .to_string_lossy()
+            .to_lowercase(),
+    );
+    scan.app_path_only.insert(diag_id);
+    scan.add_packaged(
+        "apps-folder",
+        "Game Bar".into(),
+        "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe!App".into(),
+    );
+    scan.add_packaged(
+        "apps-folder",
+        "Settings".into(),
+        "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+            .into(),
+    );
+    scan.add_packaged(
+        "apps-folder",
+        "Snipping Tool".into(),
+        "Microsoft.ScreenSketch_8wekyb3d8bbwe!App".into(),
+    );
+
+    let installed = scan.finish();
+
+    let explorer_labels: Vec<_> = installed
+        .search("explorer")
+        .0
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert_eq!(
+        explorer_labels,
+        vec![
+            "File Explorer",
+            "Internet Explorer",
+            "Diagnostics utility for Internet Explorer",
+        ]
+    );
+
+    // Publisher hash `_8wekyb3d8bbwe` and generic `Microsoft.` prefix must not pollute searches.
+    assert!(installed.search("8wekyb3d8bbwe").0.is_empty());
+    let s_labels: Vec<_> = installed
+        .search("s")
+        .0
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert_eq!(s_labels[0], "Settings");
+    assert_eq!(s_labels[1], "Snipping Tool");
+    assert!(!s_labels.contains(&"Game Bar".to_owned()));
 }
 
 #[test]

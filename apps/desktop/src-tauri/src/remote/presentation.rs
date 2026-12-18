@@ -268,6 +268,10 @@ impl Observation {
         })
     }
 
+    pub(super) fn has_ready_frame(&self, target: Target, attachment: u64) -> bool {
+        self.ready(target, attachment).is_some()
+    }
+
     fn result(&self, selected: Option<u64>) -> Option<Result<(u64, u64), String>> {
         let open = self.opening.as_ref()?;
         if let Some(error) = &open.failure {

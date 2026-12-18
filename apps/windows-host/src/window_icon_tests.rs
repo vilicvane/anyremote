@@ -109,6 +109,18 @@ fn native_monochrome_transparency_and_inversion_are_distinct() {
     let white = rasterize(&mono_icon(0, 255), 48).unwrap().unwrap();
     assert!(white.rgba.iter().all(|&value| value == 255));
     assert!(rasterize(&mono_icon(255, 255), 48).unwrap().is_none());
+
+    // GDI DrawIconEx bilinear scaling can round (white - black) by ±1..±2 across
+    // RGB channels and slightly overshoot premultiplied channel vs alpha by 1 LSB.
+    let black_px = [10u8, 20, 205, 255];
+    let white_px = [61u8, 70, 255, 255];
+    let recovered = straight_rgba(&black_px, &white_px).expect("tolerate 1-LSB GDI rounding");
+    assert_eq!(recovered[3], 205);
+    assert_eq!(recovered[0], 255);
+
+    // Large per-channel divergence or inverted white < black must still reject.
+    assert!(straight_rgba(&[10, 20, 30, 255], &[60, 80, 30, 255]).is_none());
+    assert!(straight_rgba(&[50, 50, 50, 255], &[49, 49, 49, 255]).is_none());
 }
 
 #[derive(Clone, Copy)]

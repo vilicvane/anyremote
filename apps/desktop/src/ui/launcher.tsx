@@ -109,7 +109,12 @@ function primaryLabel(entry: LauncherItem | undefined) {
 }
 
 function hasWindowActions(entry?: LauncherItem) {
-  return !!(entry?.mapped || entry?.closeApp || entry?.returnControl);
+  return !!(
+    entry?.mapped ||
+    entry?.window?.window.opening ||
+    entry?.closeApp ||
+    entry?.returnControl
+  );
 }
 
 function windowActions(
@@ -119,7 +124,7 @@ function windowActions(
   microphone: DirectorySnapshot['backends'][number]['microphone'],
 ): LauncherAction[] {
   const actions: LauncherAction[] = [];
-  if (entry.mapped)
+  if (entry.mapped || entry.window?.window.opening)
     actions.push({ id: 'close', label: '取消映射', group: '映射', icon: X });
   if (exchange) {
     if (transferring)
@@ -229,6 +234,8 @@ export function Launcher({
     real && snapshot.backends.length === 1 ? snapshot.backends[0] : undefined;
   const hasOnline =
     real && snapshot.backends.some((b) => b.status === 'online');
+  const anyConnecting =
+    real && snapshot.backends.some((b) => b.status === 'connecting');
   const chooseOffline =
     !!profiles &&
     !query &&
@@ -239,11 +246,20 @@ export function Launcher({
       ? () => profiles.connect(remote.id)
       : undefined;
   const pathQuery = real ? executableQuery(query) : undefined;
+  const asciiComposingQuery =
+    composing && /^[a-z0-9\s'\u2019]+$/i.test(query)
+      ? query.replace(/['\u2019]/g, '')
+      : '';
+  const searchQuery = composing ? asciiComposingQuery : query;
   const search = useApplicationSearch(
     gateway,
     snapshot.backends,
-    real && !pathQuery && !composing && !remotePage && !/[\\/]/.test(query)
-      ? query
+    real &&
+      !pathQuery &&
+      !remotePage &&
+      (!composing || asciiComposingQuery.trim().length > 0) &&
+      !/[\\/]/.test(searchQuery)
+      ? searchQuery
       : '',
   );
   const catalog = useMemo(
@@ -253,20 +269,39 @@ export function Launcher({
   const assetGrants = useMemo(() => {
     const grants = new Map<string, string>();
     for (const { backend, items } of catalog) {
-      const scope = backend.commands.launchScope ?? backend.id;
+      // Window and launcher icon IDs are bound to `(attempt, session, connection)`.
+      // Strip the trailing desktop revision from `launch-scope-<s>-<c>-<g>-<d>`
+      // so desktop switches or clearing search never evict valid cached icons.
+      const rawScope = backend.commands.launchScope;
+      const connectionScope = rawScope
+        ? (rawScope.match(/^(.*launch-scope-\d+-\d+)-\d+-\d+$/)?.[1] ??
+          rawScope)
+        : backend.id;
       for (const entry of items) {
-        if (entry.iconId) grants.set(entry.iconId, scope);
-        if (entry.fallbackIconId) grants.set(entry.fallbackIconId, scope);
+        if (entry.iconId) grants.set(entry.iconId, connectionScope);
+        if (entry.fallbackIconId)
+          grants.set(entry.fallbackIconId, connectionScope);
+      }
+      const discoveredTokens = search.knownTokens.get(backend.id);
+      if (discoveredTokens && backend.status !== 'offline') {
+        for (const token of discoveredTokens) {
+          grants.set(token, connectionScope);
+        }
       }
     }
     return grants;
-  }, [catalog]);
-  const groups = query.trim()
+  }, [catalog, search.knownTokens]);
+  const filterQuery =
+    composing && asciiComposingQuery ? asciiComposingQuery : query;
+  const groups = filterQuery.trim()
     ? catalog.flatMap((group) => {
         const items = group.items.filter(
           (entry) =>
             entry.matchedByRemote ||
-            matches(`${entry.title} ${entry.subtitle} ${group.label}`, query),
+            matches(
+              `${entry.title} ${entry.subtitle} ${group.label}`,
+              filterQuery,
+            ),
         );
         return items.length ? [{ ...group, items }] : [];
       })
@@ -378,8 +413,12 @@ export function Launcher({
     interaction.current++;
     pageScroll.current = null;
     returnToMenuButton.current = null;
+    const hadComposition = composingRef.current;
     composingRef.current = false;
     pointerRef.current = '';
+    if (hadComposition && document.activeElement === queryRef.current) {
+      queryRef.current?.blur();
+    }
     queryRef.current?.focus({ preventScroll: true });
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
   }, [activationCounter]);
@@ -826,7 +865,12 @@ export function Launcher({
         </span>
         <span className="launcher-accessory">
           <span className="launcher-status">
-            {entry.mapped && <span>已映射</span>}
+            {entry.mapped ? (
+              <span>已映射</span>
+            ) : entry.window?.window.opening ||
+              (entry.window && pending.has(entry.id)) ? (
+              <span>正在建立映射…</span>
+            ) : null}
           </span>
           {progress && (
             <span
@@ -1034,6 +1078,7 @@ export function Launcher({
               ))
             )}
             {!visible.length &&
+              !composing &&
               (query.trim() || !catalog.length) &&
               !(
                 query.trim() &&
@@ -1049,11 +1094,17 @@ export function Launcher({
                         ? '已连接的远端均未允许按路径启动'
                         : '请输入远端本地磁盘上 .exe 文件的完整路径'
                       : query.trim()
-                        ? search.pending
-                          ? '正在搜索应用…'
-                          : search.failed.length
-                            ? '应用搜索未完成'
-                            : '没有找到窗口或应用'
+                        ? real && !hasOnline
+                          ? anyConnecting
+                            ? '正在连接远端…'
+                            : snapshot.backends.length
+                              ? '远端当前离线'
+                              : '尚未连接远端'
+                          : search.pending
+                            ? '正在搜索应用…'
+                            : search.failed.length
+                              ? '应用搜索未完成'
+                              : '没有找到窗口或应用'
                         : profiles
                           ? '尚未连接远端'
                           : '暂无可用窗口'}

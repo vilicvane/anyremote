@@ -424,3 +424,50 @@ fn desktop_discovered_windows_prefer_managed_label_then_source_app_name_then_pid
         "Code Insiders"
     );
 }
+
+#[test]
+fn attached_window_stays_opening_until_first_frame_presents() {
+    let config = RemoteConfig::profile(
+        "work".into(),
+        "Work".into(),
+        ([127, 0, 0, 1], 4713).into(),
+        "test.json".into(),
+    );
+    let published = Arc::new(Mutex::new(Vec::<Directory>::new()));
+    let sink = published.clone();
+    let remote = RemoteSession::new(
+        config,
+        Attempt(1),
+        move |dir| sink.lock().unwrap().push(dir),
+        |_, _| {},
+    );
+
+    let dir = source();
+    let attachment = dir.attachments[0].clone();
+    let window_id = attachment.target.window_id().unwrap();
+    remote
+        .observer
+        .event(EmbeddedEvent::Directory(Box::new(dir)));
+    {
+        let history = published.lock().unwrap();
+        let latest = history.last().unwrap();
+        assert!(latest.mappings.is_empty());
+        assert!(latest.windows[0].opening);
+    }
+
+    remote.observer.event(EmbeddedEvent::WindowPresentation {
+        session_id: 11,
+        connection_id: 21,
+        attachment: attachment.id,
+        window_id,
+        generation: 1,
+        state: anyremote_debug_client::WindowPresentation::Ready { mapping_id: 1 },
+    });
+    {
+        let history = published.lock().unwrap();
+        let latest = history.last().unwrap();
+        assert_eq!(latest.mappings.len(), 1);
+        assert_eq!(latest.mappings[0].window_id, latest.windows[0].id);
+        assert!(!latest.windows[0].opening);
+    }
+}

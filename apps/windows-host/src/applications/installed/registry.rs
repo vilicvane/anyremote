@@ -95,11 +95,10 @@ fn enumerate(scan: &mut Scan, root: HKEY, view: REG_SAM_FLAGS, source: &str) {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(&value);
-        scan.add(
+        scan.add_app_path(
             &format!("{source}/{}", label.to_lowercase()),
-            label.trim_end_matches(".exe").to_owned(),
+            &label,
             PathBuf::from(value),
-            None,
         );
     }
 }
