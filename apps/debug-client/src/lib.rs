@@ -58,6 +58,8 @@ pub use embedded::{
     DisplayFocus, EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent,
     WindowPresentation,
 };
+#[cfg(windows)]
+pub use viewer::mapped_window_client_point;
 
 #[cfg(any(windows, test))]
 mod core;

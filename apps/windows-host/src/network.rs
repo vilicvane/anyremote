@@ -274,12 +274,47 @@ async fn client(
                 );
                 Ok(())
             };
-            let _ = anyremote_windows_exchange::server(
+            let on_files_published = async |paths: Vec<PathBuf>| {
+                if request.drop_client_point.is_none() {
+                    return;
+                }
+                let (reply, resolved) = oneshot::channel();
+                if bridge
+                    .send(Message::ResolveDropTarget {
+                        connection: id,
+                        request,
+                        reply,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Ok(Some((hwnd_raw, screen_point))) = resolved.await else {
+                    return;
+                };
+                let delivery = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || {
+                        crate::direct_drop::deliver_to_shell_window(
+                            windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                            screen_point,
+                            &paths,
+                        )
+                    }),
+                )
+                .await;
+                if let Ok(Ok(Err(error))) = delivery {
+                    crate::diagnostic!("direct file drop fallback to clipboard: {error:#}");
+                }
+            };
+            let _ = anyremote_windows_exchange::server_with_drop(
                 stream,
                 request.direction,
                 permit.native,
                 permit.scope,
                 verify,
+                on_files_published,
             )
             .await;
             bridge

@@ -34,6 +34,8 @@ mod compositor;
 #[cfg(windows)]
 mod desktop_stream;
 #[cfg(windows)]
+mod direct_drop;
+#[cfg(windows)]
 mod encoder_worker;
 #[cfg(windows)]
 mod family;

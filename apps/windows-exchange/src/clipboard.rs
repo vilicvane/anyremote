@@ -1,9 +1,10 @@
 use crate::{
     Scope,
     files::{Staged, wide_path},
+    image_codec::{self, ClipboardImage},
 };
 use anyhow::{Context, Result, ensure};
-use anyremote_session::exchange::{MAX_FILES, MAX_TEXT};
+use anyremote_session::exchange::{MAX_FILES, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS_RGBA, MAX_TEXT};
 use std::{mem::size_of, path::PathBuf};
 use windows::{
     Win32::{
@@ -14,16 +15,27 @@ use windows::{
     core::w,
 };
 
+const DIB: u32 = 8;
 const UNICODE_TEXT: u32 = 13;
 const FILE_DROP: u32 = 15;
+const DIBV5: u32 = 17;
 
 pub(crate) enum Content {
     Text(String),
+    Image(ClipboardImage),
     Files(Vec<PathBuf>),
 }
 pub(crate) enum Received {
     Text(String),
+    Image(ClipboardImage),
     Files(Staged),
+}
+
+fn png_format() -> Result<u32> {
+    // SAFETY: static wide literal; Windows returns a session-stable clipboard atom.
+    let format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    ensure!(format != 0, "cannot register PNG clipboard format");
+    Ok(format)
 }
 
 struct Window(HWND);
@@ -82,6 +94,19 @@ impl Drop for Locked {
     }
 }
 struct Allocation(HGLOBAL);
+impl Allocation {
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        // SAFETY: allocates movable global storage owned by this guard until handed to User32.
+        unsafe {
+            let allocation = Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len())?);
+            let dst = GlobalLock(allocation.0).cast::<u8>();
+            ensure!(!dst.is_null(), "cannot allocate clipboard data");
+            let _lock = Locked(allocation.0);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            Ok(allocation)
+        }
+    }
+}
 impl Drop for Allocation {
     fn drop(&mut self) {
         // SAFETY: untransferred movable global allocation belongs to this worker.
@@ -91,12 +116,29 @@ impl Drop for Allocation {
     }
 }
 
+unsafe fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    // SAFETY: caller holds the open clipboard guard for the current window station.
+    unsafe {
+        let memory = HGLOBAL(GetClipboardData(format)?.0);
+        let bytes = GlobalSize(memory);
+        ensure!(
+            (1..=max_bytes).contains(&bytes),
+            "clipboard payload size out of range"
+        );
+        let data = GlobalLock(memory).cast::<u8>();
+        ensure!(!data.is_null(), "cannot lock clipboard payload");
+        let _lock = Locked(memory);
+        Ok(std::slice::from_raw_parts(data, bytes).to_vec())
+    }
+}
+
 pub(crate) fn read(scope: &Scope) -> Result<Content> {
+    let png = png_format()?;
     let window = Window::new()?;
     let _open = window.open()?;
     scope.check()?;
     // SAFETY: these clipboard handles belong to the currently opened station.
-    // DragQueryFile specifies its output capacity, and GlobalSize bounds text.
+    // DragQueryFile specifies its output capacity, and GlobalSize bounds buffers.
     unsafe {
         if IsClipboardFormatAvailable(FILE_DROP).is_ok() {
             let drop = HDROP(GetClipboardData(FILE_DROP)?.0);
@@ -118,9 +160,27 @@ pub(crate) fn read(scope: &Scope) -> Result<Content> {
             }
             return Ok(Content::Files(paths));
         }
+
+        if IsClipboardFormatAvailable(png).is_ok() {
+            let raw = read_clipboard_bytes(png, MAX_IMAGE_BYTES as usize)?;
+            if let Ok(image) = image_codec::decode_png(&raw) {
+                return Ok(Content::Image(image));
+            }
+        }
+
+        let max_dib = (MAX_IMAGE_PIXELS_RGBA as usize).saturating_add(4096);
+        for dib_format in [DIBV5, DIB] {
+            if IsClipboardFormatAvailable(dib_format).is_ok() {
+                let raw = read_clipboard_bytes(dib_format, max_dib)?;
+                if let Ok(image) = image_codec::decode_dib(&raw) {
+                    return Ok(Content::Image(image));
+                }
+            }
+        }
+
         let memory = HGLOBAL(
             GetClipboardData(UNICODE_TEXT)
-                .context("clipboard contains no Unicode text or files")?
+                .context("clipboard contains no Unicode text, image, or files")?
                 .0,
         );
         let bytes = GlobalSize(memory);
@@ -146,19 +206,26 @@ pub(crate) fn read(scope: &Scope) -> Result<Content> {
 }
 
 pub(crate) fn publish(content: &Received, scope: &Scope) -> Result<()> {
-    let (format, bytes) = match content {
+    let entries: Vec<(u32, Allocation)> = match content {
         Received::Text(text) => {
             ensure!(
                 text.len() as u64 <= MAX_TEXT && !text.contains('\0'),
                 "invalid clipboard text"
             );
-            (
-                UNICODE_TEXT,
-                text.encode_utf16()
-                    .chain(Some(0))
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            )
+            let bytes = text
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            vec![(UNICODE_TEXT, Allocation::from_bytes(&bytes)?)]
+        }
+        Received::Image(image) => {
+            let png = png_format()?;
+            let dibv5 = image_codec::encode_dibv5(image.width, image.height, &image.rgba)?;
+            vec![
+                (png, Allocation::from_bytes(&image.png)?),
+                (DIBV5, Allocation::from_bytes(&dibv5)?),
+            ]
         }
         Received::Files(batch) => {
             let header = DROPFILES {
@@ -180,24 +247,21 @@ pub(crate) fn publish(content: &Received, scope: &Scope) -> Result<()> {
                 );
             }
             bytes.extend([0, 0]);
-            (FILE_DROP, bytes)
+            vec![(FILE_DROP, Allocation::from_bytes(&bytes)?)]
         }
     };
+
     let window = Window::new()?;
-    // SAFETY: prepare the complete allocation before opening or emptying the
-    // clipboard. User32 owns it only after SetClipboardData succeeds.
+    // SAFETY: prepare complete allocations before opening or emptying the
+    // clipboard. User32 takes ownership of each handle once SetClipboardData succeeds.
     unsafe {
-        let allocation = Allocation(GlobalAlloc(GMEM_MOVEABLE, bytes.len())?);
-        let dst = GlobalLock(allocation.0).cast::<u8>();
-        ensure!(!dst.is_null(), "cannot allocate clipboard data");
-        let lock = Locked(allocation.0);
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        drop(lock);
         let _open = window.open()?;
         scope.begin_publication()?;
         EmptyClipboard()?;
-        SetClipboardData(format, Some(HANDLE(allocation.0.0)))?;
-        std::mem::forget(allocation);
+        for (format, allocation) in entries {
+            SetClipboardData(format, Some(HANDLE(allocation.0.0)))?;
+            std::mem::forget(allocation);
+        }
     }
     Ok(())
 }

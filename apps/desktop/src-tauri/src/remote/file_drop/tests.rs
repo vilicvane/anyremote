@@ -30,8 +30,8 @@ fn changing_attachment_or_regranting_same_id_cannot_reuse_consent() {
     let mut state = State::default();
     let initial = grant(3, 4);
     state.update(Some(initial.clone()));
-    let prompt = state.begin(1, initial.key).unwrap();
-    assert!(state.begin(1, initial.key).is_none());
+    let prompt = state.begin(1, initial.key, None).unwrap();
+    assert!(state.begin(1, initial.key, None).is_none());
     assert!(state.owns(&prompt));
     state.update(Some(Grant {
         title: "新标题".into(),
@@ -42,7 +42,7 @@ fn changing_attachment_or_regranting_same_id_cannot_reuse_consent() {
     assert!(!state.owns(&prompt));
     state.update(Some(initial.clone()));
     assert!(!state.owns(&prompt));
-    let next = state.begin(2, initial.key).unwrap();
+    let next = state.begin(2, initial.key, Some([40, 50])).unwrap();
     state.retire(1);
     assert!(state.owns(&next));
     state.update(None);
@@ -83,7 +83,14 @@ fn shell_drop_payload_preserves_unicode_and_bounds_the_batch() {
             PathBuf::from(r"C:\第二份.txt")
         ]
     );
-    assert!(Files(hdrop(&[r"C:\a"; 17])).paths().is_err());
+    assert!(
+        Files(hdrop(&vec![
+            r"C:\a";
+            anyremote_session::exchange::MAX_FILES + 1
+        ]))
+        .paths()
+        .is_err()
+    );
 }
 
 fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {

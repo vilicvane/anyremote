@@ -1,6 +1,9 @@
-use anyhow::{Context, Result, ensure};
-use anyremote_session::exchange::{FileItem, MAX_BYTES, MAX_FILES, Manifest, valid_name};
+use anyhow::{Context, Result, bail, ensure};
+use anyremote_session::exchange::{
+    FileItem, MAX_BYTES, MAX_FILES, MAX_PATH_DEPTH, Manifest, valid_name, valid_relative_path,
+};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     os::windows::{
         ffi::OsStrExt,
@@ -23,6 +26,11 @@ pub(crate) struct SourceFile {
     pub file: File,
 }
 
+pub(crate) struct SourceBatch {
+    pub directories: Vec<String>,
+    pub files: Vec<SourceFile>,
+}
+
 /// A clipboard recipient publishes the paths only after every item, digest
 /// and stream FIN has been verified. Dropping an unpublished batch rolls back.
 pub(crate) struct Staged {
@@ -31,6 +39,7 @@ pub(crate) struct Staged {
     _directory_handle: File,
     pub directory: tempfile::TempDir,
     pub paths: Vec<PathBuf>,
+    top_seen: HashSet<String>,
 }
 impl Staged {
     pub fn new() -> Result<Self> {
@@ -39,25 +48,52 @@ impl Staged {
         let directory = tempfile::Builder::new()
             .prefix("AnyRemote-")
             .tempdir_in(root)?;
-        let handle = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(directory.path())?;
-        ensure!(
-            handle.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "invalid clipboard staging directory"
-        );
-        check_handle(&handle, directory.path())?;
+        let handle = open_ordinary_dir(directory.path())?;
         Ok(Self {
             _directory_handle: handle,
             directory,
             paths: Vec::new(),
+            top_seen: HashSet::new(),
         })
     }
-    pub fn create(&mut self, name: &str) -> Result<File> {
-        ensure!(valid_name(name), "invalid clipboard file name");
-        let path = self.directory.path().join(name);
+
+    fn record_top_level(&mut self, rel_path: &str) {
+        if let Some(top) = rel_path.split('/').next().filter(|s| !s.is_empty())
+            && self.top_seen.insert(top.to_uppercase())
+        {
+            self.paths.push(self.directory.path().join(top));
+        }
+    }
+
+    fn ensure_subdir(&self, rel_dir: &str) -> Result<PathBuf> {
+        ensure!(
+            valid_relative_path(rel_dir),
+            "invalid clipboard directory path"
+        );
+        let mut current = self.directory.path().to_path_buf();
+        for segment in rel_dir.split('/') {
+            current.push(segment);
+            if !current.exists() {
+                fs::create_dir(&current)?;
+            }
+            let _dir_handle = open_ordinary_dir(&current)?;
+        }
+        Ok(current)
+    }
+
+    pub fn create_dir(&mut self, rel_dir: &str) -> Result<()> {
+        self.ensure_subdir(rel_dir)?;
+        self.record_top_level(rel_dir);
+        Ok(())
+    }
+
+    pub fn create(&mut self, rel_file: &str) -> Result<File> {
+        ensure!(valid_relative_path(rel_file), "invalid clipboard file name");
+        let path = if let Some((parent_rel, leaf)) = rel_file.rsplit_once('/') {
+            self.ensure_subdir(parent_rel)?.join(leaf)
+        } else {
+            self.directory.path().join(rel_file)
+        };
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -66,10 +102,29 @@ impl Staged {
             .share_mode(FILE_SHARE_DELETE.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&path)?;
+        ensure!(
+            file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "reparse point rejected in staging area"
+        );
         check_handle(&file, &path)?;
-        self.paths.push(path);
+        self.record_top_level(rel_file);
         Ok(file)
     }
+}
+
+fn open_ordinary_dir(path: &Path) -> Result<File> {
+    let handle = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = handle.metadata()?;
+    ensure!(
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        "ordinary directory required"
+    );
+    check_handle(&handle, path)?;
+    Ok(handle)
 }
 
 fn checked_local_path(path: &Path) -> Result<()> {
@@ -145,12 +200,97 @@ fn check_handle(file: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn sources(paths: Vec<PathBuf>) -> Result<Vec<SourceFile>> {
+fn open_source_file(path: &Path, rel_name: String, total: &mut u64) -> Result<SourceFile> {
+    // Keep one handle from validation to EOF. No write/delete sharing while
+    // streaming, and never follow a reparse point at the final name.
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_SEQUENTIAL_SCAN.0)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        "ordinary file required"
+    );
+    check_handle(&file, path)?;
+    let size = metadata.len();
+    ensure!(size <= MAX_BYTES - *total, "file byte limit exceeded");
+    *total += size;
+    Ok(SourceFile {
+        item: FileItem {
+            name: rel_name,
+            size,
+        },
+        file,
+    })
+}
+
+fn collect_directory(
+    dir_path: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    total: &mut u64,
+    batch: &mut SourceBatch,
+) -> Result<()> {
+    ensure!(depth <= MAX_PATH_DEPTH, "directory nesting exceeds limit");
+    let _dir_guard = open_ordinary_dir(dir_path)?;
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 file name"))?;
+        ensure!(valid_name(&name), "invalid clipboard entry name");
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if entries.is_empty() {
+        ensure!(
+            batch.directories.len().saturating_add(batch.files.len()) < MAX_FILES,
+            "clipboard file entry count exceeds limit"
+        );
+        batch.directories.push(rel_prefix.to_owned());
+        return Ok(());
+    }
+
+    for (child_name, child_path) in entries {
+        let sym = fs::symlink_metadata(&child_path)?;
+        ensure!(
+            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "reparse path is not an ordinary file or directory"
+        );
+        let child_rel = format!("{rel_prefix}/{child_name}");
+        if sym.is_dir() {
+            collect_directory(&child_path, &child_rel, depth + 1, total, batch)?;
+        } else if sym.is_file() {
+            ensure!(depth < MAX_PATH_DEPTH, "directory nesting exceeds limit");
+            ensure!(
+                batch.directories.len().saturating_add(batch.files.len()) < MAX_FILES,
+                "clipboard file entry count exceeds limit"
+            );
+            let source = open_source_file(&child_path, child_rel, total)?;
+            batch.files.push(source);
+        } else {
+            bail!("ordinary file or directory required");
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn sources(paths: Vec<PathBuf>) -> Result<SourceBatch> {
     ensure!(
         (1..=MAX_FILES).contains(&paths.len()),
         "invalid clipboard file count"
     );
-    let mut files = Vec::with_capacity(paths.len());
+    let mut batch = SourceBatch {
+        directories: Vec::new(),
+        files: Vec::new(),
+    };
     let mut total = 0;
     for path in paths {
         checked_local_path(&path)?;
@@ -160,32 +300,30 @@ pub(crate) fn sources(paths: Vec<PathBuf>) -> Result<Vec<SourceFile>> {
             .context("invalid file name")?
             .to_owned();
         ensure!(valid_name(&name), "invalid clipboard file name");
-        // Keep one handle from validation to EOF. No write/delete sharing
-        // while streaming, and never follow a reparse point at the final name.
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_SEQUENTIAL_SCAN.0)
-            .open(&path)?;
-        let metadata = file.metadata()?;
+        let sym = fs::symlink_metadata(&path)?;
         ensure!(
-            metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "ordinary file required"
+            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "reparse path is not an ordinary file path"
         );
-        check_handle(&file, &path)?;
-        let size = metadata.len();
-        ensure!(size <= MAX_BYTES - total, "file byte limit exceeded");
-        total += size;
-        files.push(SourceFile {
-            item: FileItem { name, size },
-            file,
-        });
+        if sym.is_dir() {
+            collect_directory(&path, &name, 1, &mut total, &mut batch)?;
+        } else if sym.is_file() {
+            ensure!(
+                batch.directories.len().saturating_add(batch.files.len()) < MAX_FILES,
+                "clipboard file entry count exceeds limit"
+            );
+            let source = open_source_file(&path, name, &mut total)?;
+            batch.files.push(source);
+        } else {
+            bail!("ordinary file or directory required");
+        }
     }
     Manifest::Files {
-        files: files.iter().map(|f| f.item.clone()).collect(),
+        directories: batch.directories.clone(),
+        files: batch.files.iter().map(|f| f.item.clone()).collect(),
     }
     .validate()?;
-    Ok(files)
+    Ok(batch)
 }
 
 pub(crate) fn wide_path(path: &Path) -> Vec<u16> {

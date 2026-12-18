@@ -156,6 +156,18 @@ struct Picture {
 #[path = "viewer_pointer.rs"]
 mod pointer;
 pub(crate) use pointer::SurfacePoint;
+
+/// Resolves a physical screen coordinate on a viewer-owned HWND to the
+/// currently presented remote APP attachment and its physical client offset.
+pub fn mapped_window_client_point(hwnd: isize, screen: [i32; 2]) -> Option<(u64, [i32; 2])> {
+    pointer::window_client_point(
+        POINT {
+            x: screen[0],
+            y: screen[1],
+        },
+        HWND(hwnd as *mut _),
+    )
+}
 #[path = "viewer_layout.rs"]
 pub(crate) mod layout;
 

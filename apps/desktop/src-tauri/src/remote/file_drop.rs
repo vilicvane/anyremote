@@ -11,10 +11,11 @@ use std::{
     sync::{Arc, Weak},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::ClientToScreen,
     UI::{
         Shell::{
-            DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP,
+            DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
             RemoveWindowSubclass, SetWindowSubclass,
         },
         WindowsAndMessaging::{GW_CHILD, GetWindow, WM_DROPFILES, WM_NCDESTROY},
@@ -100,12 +101,17 @@ impl State {
             pending.close();
         }
     }
-    fn begin(&mut self, owner: isize, key: Key) -> Option<Arc<Prompt>> {
+    fn begin(
+        &mut self,
+        owner: isize,
+        key: Key,
+        drop_client_point: Option<[i32; 2]>,
+    ) -> Option<Arc<Prompt>> {
         let grant = self.grant.as_ref().filter(|g| g.key == key)?;
         if self.pending.is_some() {
             return None;
         }
-        let pending = Arc::new(Prompt::new(owner, grant.clone()));
+        let pending = Arc::new(Prompt::new(owner, grant.clone(), drop_client_point));
         self.pending = Some(pending.clone());
         Some(pending)
     }
@@ -203,13 +209,28 @@ impl Drop for Files {
     }
 }
 impl Files {
+    fn drop_client_point(&self, hwnd: HWND, expected_attachment: u64) -> Option<[i32; 2]> {
+        let mut pt = POINT::default();
+        // SAFETY: DragQueryPoint and ClientToScreen read coordinates from the live HDROP and viewer HWND.
+        unsafe {
+            if !DragQueryPoint(self.0, &mut pt).as_bool()
+                || !ClientToScreen(hwnd, &mut pt).as_bool()
+            {
+                return None;
+            }
+        }
+        let (attachment, client_pt) =
+            anyremote_debug_client::mapped_window_client_point(hwnd.0 as isize, [pt.x, pt.y])?;
+        (attachment == expected_attachment).then_some(client_pt)
+    }
+
     fn paths(&self) -> Result<Vec<PathBuf>, &'static str> {
         // SAFETY: each call uses the same owned HDROP. Lengths are checked
         // before allocation and the destination always includes its terminator.
         unsafe {
             let count = DragQueryFileW(self.0, u32::MAX, None) as usize;
             if !(1..=anyremote_session::exchange::MAX_FILES).contains(&count) {
-                return Err("一次可发送 1 至 16 个普通文件。");
+                return Err("一次可发送 1 至 256 个本地文件或文件夹。");
             }
             let mut files = Vec::with_capacity(count);
             for i in 0..count as u32 {
@@ -244,12 +265,22 @@ unsafe extern "system" fn proc(
             && route.enabled.get()
             && let Some(observer) = route.observer.upgrade()
         {
-            let pending = observer
+            let expected_attachment = observer
                 .observed
                 .lock()
                 .unwrap()
                 .file_drop
-                .begin(route.owner, route.key);
+                .grant
+                .as_ref()
+                .filter(|g| g.key == route.key)
+                .map(|g| g.attachment);
+            let drop_client_point =
+                expected_attachment.and_then(|att| files.drop_client_point(hwnd, att));
+            let pending = observer.observed.lock().unwrap().file_drop.begin(
+                route.owner,
+                route.key,
+                drop_client_point,
+            );
             if let Some(pending) = pending {
                 prompt::start(observer, pending, files.paths());
             }

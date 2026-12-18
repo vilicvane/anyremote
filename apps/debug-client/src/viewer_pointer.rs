@@ -65,6 +65,37 @@ fn landing(screen: POINT, hit: HWND) -> Option<MappedPointerPoint> {
     })
 }
 
+pub(crate) fn window_client_point(screen: POINT, hit: HWND) -> Option<(u64, [i32; 2])> {
+    let owner = state::registered(hit)?;
+    let primary = owner.primary.get();
+    // SAFETY: both handles belong to this viewer thread.
+    let root = unsafe { GetAncestor(primary, GA_ROOT) };
+    if hit != primary && !owner.popup.is_surface(hit) && hit != root {
+        return None;
+    }
+    let mut p = screen;
+    // SAFETY: the registered primary is owned by this thread.
+    unsafe { ScreenToClient(primary, &mut p) }
+        .as_bool()
+        .then_some(())?;
+    let _scope = owner.enter();
+    let extent = client_extent(primary).ok()?;
+    let presented = owner.presented.borrow();
+    let picture = presented.as_ref()?;
+    let (_, geometry, _) = picture.scene.window()?;
+    let point = image_point(picture.crop, [p.x, p.y], extent)
+        .or_else(|| picture.crop.signed_point([p.x, p.y], extent))?;
+    let client_w = (i64::from(geometry.client[2]) - i64::from(geometry.client[0])).max(1);
+    let client_h = (i64::from(geometry.client[3]) - i64::from(geometry.client[1])).max(1);
+    let cx =
+        i64::from(point[0]) + i64::from(geometry.capture_origin[0]) - i64::from(geometry.client[0]);
+    let cy =
+        i64::from(point[1]) + i64::from(geometry.capture_origin[1]) - i64::from(geometry.client[1]);
+    let clamped_x = i32::try_from(cx.clamp(0, client_w - 1)).ok()?;
+    let clamped_y = i32::try_from(cy.clamp(0, client_h - 1)).ok()?;
+    Some((picture.attachment, [clamped_x, clamped_y]))
+}
+
 impl SurfacePoint {
     pub(super) fn capture(hwnd: HWND, local: [i32; 2], keys: WPARAM, down: bool) -> Self {
         let owner = current();

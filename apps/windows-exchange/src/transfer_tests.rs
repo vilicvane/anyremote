@@ -44,6 +44,7 @@ async fn a_truncated_file_invalid_digest_and_cancelled_send_leave_a_reusable_qui
                 operation: id,
                 attachment: 17,
                 direction: Direction::Push,
+                drop_client_point: None,
             };
             let mut stream = Stream::open(&viewer.connection, req).await?;
             expect(&mut stream, Status::Ready).await?;
@@ -52,6 +53,7 @@ async fn a_truncated_file_invalid_digest_and_cancelled_send_leave_a_reusable_qui
                     write_message(
                         &mut stream.send,
                         &Manifest::Files {
+                            directories: Vec::new(),
                             files: vec![FileItem {
                                 name: "sample.txt".into(),
                                 size: 3,
@@ -98,6 +100,130 @@ async fn a_truncated_file_invalid_digest_and_cancelled_send_leave_a_reusable_qui
         }
         Ok::<(), anyhow::Error>(())
     };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(run_server, run_client)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_and_recursive_folder_transfers_preserve_pixels_and_nested_tree() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    anyremote_session::generate_identity_pair(dir.path())?;
+    let endpoint = Server::bind(
+        "127.0.0.1:0".parse()?,
+        &Identity::load(&dir.path().join("server.json"))?,
+    )?;
+    let identity = Identity::load(&dir.path().join("client.json"))?;
+    let (host, viewer) = tokio::try_join!(
+        endpoint.accept(),
+        anyremote_session::connect(endpoint.local_addr()?, &identity)
+    )?;
+
+    let rgba = vec![
+        240, 10, 20, 255, 10, 240, 20, 128, // row 0
+        30, 40, 250, 64, 255, 255, 0, 255, // row 1
+    ];
+    let expected_rgba = rgba.clone();
+    let image = image_codec::encode_png(2, 2, rgba)?;
+
+    let folder = dir.path().join("工程目录");
+    std::fs::create_dir(&folder)?;
+    std::fs::create_dir(folder.join("空目录"))?;
+    std::fs::create_dir(folder.join("src"))?;
+    std::fs::write(folder.join("src").join("main.rs"), b"fn main() {}\n")?;
+    std::fs::write(folder.join("README.md"), "说明 🧪".as_bytes())?;
+    let batch = files::sources(vec![folder])?;
+
+    let run_server = async {
+        // 1. Image push
+        let mut s1 = Stream::accept(&host.connection).await?;
+        let r1 = s1.request().await?;
+        ensure!(r1.operation == 1 && r1.drop_client_point.is_none());
+        write_message(&mut s1.send, &Status::Ready).await?;
+        let Received::Image(received_img) = receive(&mut s1).await? else {
+            anyhow::bail!("expected Received::Image");
+        };
+        ensure!(
+            (received_img.width, received_img.height) == (2, 2)
+                && received_img.rgba == expected_rgba,
+            "transferred image RGBA mismatch"
+        );
+        ack(&mut s1, Status::Done).await?;
+        s1.complete();
+
+        // 2. Recursive folder drop push
+        let mut s2 = Stream::accept(&host.connection).await?;
+        let r2 = s2.request().await?;
+        ensure!(r2.operation == 2 && r2.drop_client_point == Some([120, 85]));
+        write_message(&mut s2.send, &Status::Ready).await?;
+        let Received::Files(staged) = receive(&mut s2).await? else {
+            anyhow::bail!("expected Received::Files");
+        };
+        ensure!(
+            staged.paths.len() == 1
+                && staged.paths[0].file_name().and_then(|n| n.to_str()) == Some("工程目录"),
+            "top-level staged path mismatch"
+        );
+        ensure!(
+            staged.paths[0].join("空目录").is_dir()
+                && std::fs::read(staged.paths[0].join("src").join("main.rs"))? == b"fn main() {}\n"
+                && std::fs::read_to_string(staged.paths[0].join("README.md"))? == "说明 🧪",
+            "staged recursive folder contents mismatch"
+        );
+        ack(&mut s2, Status::Done).await?;
+        s2.complete();
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let run_client = async {
+        let mut c1 = Stream::open(
+            &viewer.connection,
+            Request {
+                attachment: 5,
+                operation: 1,
+                direction: Direction::Push,
+                drop_client_point: None,
+            },
+        )
+        .await?;
+        expect(&mut c1, Status::Ready).await?;
+        send(
+            &mut c1,
+            Source::Image(image),
+            &Scope::default(),
+            async || Ok(()),
+        )
+        .await?;
+        expect(&mut c1, Status::Done).await?;
+        c1.end().await?;
+        c1.complete();
+
+        let mut c2 = Stream::open(
+            &viewer.connection,
+            Request {
+                attachment: 5,
+                operation: 2,
+                direction: Direction::Push,
+                drop_client_point: Some([120, 85]),
+            },
+        )
+        .await?;
+        expect(&mut c2, Status::Ready).await?;
+        send(
+            &mut c2,
+            Source::Files(batch),
+            &Scope::default(),
+            async || Ok(()),
+        )
+        .await?;
+        expect(&mut c2, Status::Done).await?;
+        c2.end().await?;
+        c2.complete();
+        Ok::<(), anyhow::Error>(())
+    };
+
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(run_server, run_client)
     })

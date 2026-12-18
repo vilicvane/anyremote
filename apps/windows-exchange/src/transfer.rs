@@ -1,6 +1,7 @@
 use crate::{
     clipboard::{self, Content, Received},
-    files::{self, SourceFile, Staged},
+    files::{self, SourceBatch, Staged},
+    image_codec::{self, ClipboardImage},
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
@@ -37,6 +38,10 @@ pub enum Action {
     PushClipboard,
     PullClipboard,
     SendFiles(Vec<PathBuf>),
+    DropFiles {
+        paths: Vec<PathBuf>,
+        client_point: Option<[i32; 2]>,
+    },
 }
 
 /// Shared by the network operation and the owning attachment actor. Cancellation
@@ -142,6 +147,7 @@ impl Exchange {
             };
             let source = match content {
                 Content::Text(s) => Source::Text(s),
+                Content::Image(image) => Source::Image(image),
                 Content::Files(paths) => Source::Files(files::sources(paths)?),
             };
             scope.check()?;
@@ -149,18 +155,25 @@ impl Exchange {
         })
         .await
     }
-    async fn publish(&self, received: Received, scope: &Scope) -> Result<()> {
+    async fn publish(&self, received: Received, scope: &Scope) -> Result<Option<Vec<PathBuf>>> {
         let scope = scope.clone();
         let retained = self.retained.clone();
         self.blocking(move || {
             clipboard::publish(&received, &scope)?;
-            *retained
+            let mut guard = retained
                 .lock()
-                .map_err(|_| anyhow::anyhow!("clipboard storage unavailable"))? = match received {
-                Received::Files(batch) => Some(batch.directory),
-                Received::Text(_) => None,
-            };
-            Ok(())
+                .map_err(|_| anyhow::anyhow!("clipboard storage unavailable"))?;
+            match received {
+                Received::Files(batch) => {
+                    let paths = batch.paths;
+                    *guard = Some(batch.directory);
+                    Ok(Some(paths))
+                }
+                Received::Text(_) | Received::Image(_) => {
+                    *guard = None;
+                    Ok(None)
+                }
+            }
         })
         .await
     }
@@ -168,7 +181,8 @@ impl Exchange {
 
 enum Source {
     Text(String),
-    Files(Vec<SourceFile>),
+    Image(ClipboardImage),
+    Files(SourceBatch),
 }
 async fn send_body(
     writer: &mut (impl AsyncWrite + Unpin),
@@ -230,12 +244,26 @@ async fn send(
             write_message(&mut stream.send, &Manifest::Text { size }).await?;
             send_body(&mut stream.send, &mut text.as_bytes(), size).await?;
         }
-        Source::Files(files) => {
+        Source::Image(image) => {
+            let size = image.png.len() as u64;
+            write_message(
+                &mut stream.send,
+                &Manifest::Image {
+                    width: image.width,
+                    height: image.height,
+                    size,
+                },
+            )
+            .await?;
+            send_body(&mut stream.send, &mut image.png.as_slice(), size).await?;
+        }
+        Source::Files(batch) => {
             let manifest = Manifest::Files {
-                files: files.iter().map(|f| f.item.clone()).collect(),
+                directories: batch.directories,
+                files: batch.files.iter().map(|f| f.item.clone()).collect(),
             };
             write_message(&mut stream.send, &manifest).await?;
-            for file in files {
+            for file in batch.files {
                 send_body(
                     &mut stream.send,
                     &mut tokio::fs::File::from_std(file.file),
@@ -267,8 +295,30 @@ async fn receive(stream: &mut Stream) -> Result<Received> {
             );
             Received::Text(text)
         }
-        Manifest::Files { files } => {
-            let mut batch = tokio::task::spawn_blocking(Staged::new).await??;
+        Manifest::Image {
+            width,
+            height,
+            size,
+        } => {
+            let mut bytes = Vec::with_capacity(size as usize);
+            receive_body(&mut stream.recv, &mut bytes, size).await?;
+            let image =
+                tokio::task::spawn_blocking(move || image_codec::decode_png(&bytes)).await??;
+            ensure!(
+                image.width == width && image.height == height,
+                "clipboard PNG dimensions differ from manifest"
+            );
+            Received::Image(image)
+        }
+        Manifest::Files { directories, files } => {
+            let mut batch = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut batch = Staged::new()?;
+                for dir in &directories {
+                    batch.create_dir(dir)?;
+                }
+                Ok(batch)
+            })
+            .await??;
             for item in files {
                 let (next, file) = tokio::task::spawn_blocking(move || -> Result<_> {
                     let file = batch.create(&item.name)?;
@@ -319,12 +369,17 @@ pub async fn client(
             } else {
                 Direction::Push
             };
+            let drop_client_point = match &action {
+                Action::DropFiles { client_point, .. } => *client_point,
+                _ => None,
+            };
             let mut stream = Stream::open(
                 &connection,
                 Request {
                     attachment,
                     operation,
                     direction,
+                    drop_client_point,
                 },
             )
             .await?;
@@ -336,10 +391,9 @@ pub async fn client(
                     ack(&mut stream, Status::Done).await?;
                 }
                 action => {
-                    let paths = if let Action::SendFiles(paths) = action {
-                        Some(paths)
-                    } else {
-                        None
+                    let paths = match action {
+                        Action::SendFiles(paths) | Action::DropFiles { paths, .. } => Some(paths),
+                        Action::PushClipboard | Action::PullClipboard => None,
                     };
                     let source = exchange.source(paths, &scope).await?;
                     send(&mut stream, source, &scope, async || Ok(())).await?;
@@ -354,11 +408,22 @@ pub async fn client(
 }
 
 pub async fn server(
+    stream: Stream,
+    direction: Direction,
+    exchange: Exchange,
+    scope: Scope,
+    verify: impl AsyncFnOnce() -> Result<()>,
+) -> Result<()> {
+    server_with_drop(stream, direction, exchange, scope, verify, async |_| {}).await
+}
+
+pub async fn server_with_drop(
     mut stream: Stream,
     direction: Direction,
     exchange: Exchange,
     scope: Scope,
     verify: impl AsyncFnOnce() -> Result<()>,
+    on_files_published: impl AsyncFnOnce(Vec<PathBuf>),
 ) -> Result<()> {
     scope
         .run(async {
@@ -367,7 +432,10 @@ pub async fn server(
                 Direction::Push => {
                     let data = receive(&mut stream).await?;
                     verify().await?;
-                    exchange.publish(data, &scope).await?;
+                    let published_files = exchange.publish(data, &scope).await?;
+                    if let Some(paths) = published_files {
+                        on_files_published(paths).await;
+                    }
                     ack(&mut stream, Status::Done).await?;
                 }
                 Direction::Pull => {

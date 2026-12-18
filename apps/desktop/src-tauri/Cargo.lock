@@ -169,6 +169,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "anyremote-session",
+ "png 0.17.16",
  "sha2",
  "tempfile",
  "tokio",

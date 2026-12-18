@@ -49,16 +49,18 @@ impl Status {
 pub(super) struct Prompt {
     pub(super) owner: isize,
     pub(super) grant: Grant,
+    pub(super) drop_client_point: Option<[i32; 2]>,
     thread: u32,
     status: Mutex<Status>,
 }
 impl Prompt {
-    pub(super) fn new(owner: isize, grant: Grant) -> Self {
+    pub(super) fn new(owner: isize, grant: Grant, drop_client_point: Option<[i32; 2]>) -> Self {
         // SAFETY: the receiving viewer thread owns the dropped-on HWND.
         let thread = unsafe { GetCurrentThreadId() };
         Self {
             owner,
             grant,
+            drop_client_point,
             thread,
             status: Mutex::default(),
         }
@@ -176,11 +178,13 @@ impl Dialog {
             let selection = if files.len() == 1 && !first.is_empty() {
                 format!("“{first}”")
             } else {
-                format!("{} 个文件", files.len())
+                format!("{} 个项目", files.len())
             };
             (
-                format!("将{selection}发送到远端剪贴板？"),
-                format!("目标窗口为“{name}”。发送后可在远端粘贴。"),
+                format!("将{selection}发送到远端窗口？"),
+                format!(
+                    "目标窗口为“{name}”。资源管理器目录视图将直接放入，同时会放入远端剪贴板供粘贴。"
+                ),
                 Some(
                     files
                         .iter()
@@ -246,7 +250,10 @@ impl Dialog {
                 grant.key.connection,
                 grant.attachment,
                 None,
-                EmbeddedExchange::SendFiles(files),
+                EmbeddedExchange::DropFiles {
+                    paths: files,
+                    client_point: self.pending.drop_client_point,
+                },
             )?;
             self.operation.set(state.transfer.as_ref().map(|t| t.id));
             completed

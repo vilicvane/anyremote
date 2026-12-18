@@ -75,6 +75,11 @@ pub(crate) enum Message {
         request: anyremote_session::exchange::Request,
         reply: oneshot::Sender<bool>,
     },
+    ResolveDropTarget {
+        connection: u64,
+        request: anyremote_session::exchange::Request,
+        reply: oneshot::Sender<Option<(isize, [i32; 2])>>,
+    },
     BeginExchange {
         connection: u64,
         request: anyremote_session::exchange::Request,
@@ -731,6 +736,13 @@ impl Runtime {
                 reply,
             } => {
                 let _ = reply.send(self.exchange_current(connection, request));
+            }
+            Message::ResolveDropTarget {
+                connection,
+                request,
+                reply,
+            } => {
+                let _ = reply.send(self.resolve_exchange_drop_target(connection, request));
             }
             Message::BeginExchange {
                 connection,

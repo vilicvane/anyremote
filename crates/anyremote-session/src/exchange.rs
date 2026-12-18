@@ -8,7 +8,11 @@ use std::collections::HashSet;
 
 pub const MAGIC: &[u8; 4] = b"ARX1";
 pub const MAX_TEXT: u64 = 1024 * 1024;
-pub const MAX_FILES: usize = 16;
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_IMAGE_DIMENSION: u32 = 8192;
+pub const MAX_IMAGE_PIXELS_RGBA: u64 = 256 * 1024 * 1024;
+pub const MAX_FILES: usize = 256;
+pub const MAX_PATH_DEPTH: usize = 16;
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK: usize = 64 * 1024;
 
@@ -23,6 +27,8 @@ pub struct Request {
     pub attachment: u64,
     pub operation: u64,
     pub direction: Direction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_client_point: Option<[i32; 2]>,
 }
 
 /// Incomplete exchange streams are stopped in both directions. Control,
@@ -64,6 +70,14 @@ impl Stream {
             request.attachment != 0 && request.operation != 0,
             "invalid exchange identity"
         );
+        if let Some([x, y]) = request.drop_client_point {
+            ensure!(
+                request.direction == Direction::Push
+                    && (0..=32768).contains(&x)
+                    && (0..=32768).contains(&y),
+                "invalid exchange drop coordinates"
+            );
+        }
         Ok(request)
     }
     pub async fn end(&mut self) -> Result<()> {
@@ -103,8 +117,19 @@ pub struct FileItem {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Manifest {
-    Text { size: u64 },
-    Files { files: Vec<FileItem> },
+    Text {
+        size: u64,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        size: u64,
+    },
+    Files {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        directories: Vec<String>,
+        files: Vec<FileItem>,
+    },
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -135,19 +160,86 @@ pub fn valid_name(name: &str) -> bool {
     })
 }
 
+pub fn valid_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for segment in path.split('/') {
+        depth += 1;
+        if depth > MAX_PATH_DEPTH || !valid_name(segment) {
+            return false;
+        }
+    }
+    depth > 0
+}
+
+fn ancestor_prefixes(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(move |(idx, _)| &path[..idx])
+}
+
 impl Manifest {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Text { size } => ensure!(*size <= MAX_TEXT, "clipboard text exceeds limit"),
-            Self::Files { files } => {
-                ensure!((1..=MAX_FILES).contains(&files.len()), "invalid file count");
-                let mut names = HashSet::new();
+            Self::Image {
+                width,
+                height,
+                size,
+            } => {
+                ensure!(
+                    (1..=MAX_IMAGE_DIMENSION).contains(width)
+                        && (1..=MAX_IMAGE_DIMENSION).contains(height),
+                    "clipboard image dimensions out of range"
+                );
+                ensure!(
+                    (1..=MAX_IMAGE_BYTES).contains(size),
+                    "clipboard image byte size out of range"
+                );
+                let decoded_bytes = u64::from(*width)
+                    .saturating_mul(u64::from(*height))
+                    .saturating_mul(4);
+                ensure!(
+                    decoded_bytes <= MAX_IMAGE_PIXELS_RGBA,
+                    "clipboard image pixel count exceeds limit"
+                );
+            }
+            Self::Files { directories, files } => {
+                let entry_count = directories.len().saturating_add(files.len());
+                ensure!((1..=MAX_FILES).contains(&entry_count), "invalid file count");
+                let mut explicit_dirs = HashSet::new();
+                let mut known_dirs = HashSet::new();
+                let mut file_paths = HashSet::new();
+                for dir in directories {
+                    ensure!(valid_relative_path(dir), "invalid directory path");
+                    let folded = dir.to_uppercase();
+                    ensure!(
+                        explicit_dirs.insert(folded.clone()),
+                        "duplicate directory path"
+                    );
+                    for prefix in ancestor_prefixes(&folded) {
+                        known_dirs.insert(prefix.to_owned());
+                    }
+                    known_dirs.insert(folded);
+                }
                 let mut total = 0;
                 for item in files {
                     ensure!(
-                        valid_name(&item.name) && names.insert(item.name.to_uppercase()),
+                        valid_relative_path(&item.name),
                         "invalid or duplicate file name"
                     );
+                    let folded = item.name.to_uppercase();
+                    ensure!(
+                        !known_dirs.contains(&folded) && file_paths.insert(folded.clone()),
+                        "invalid or duplicate file name"
+                    );
+                    for prefix in ancestor_prefixes(&folded) {
+                        ensure!(
+                            !file_paths.contains(prefix),
+                            "file path collides with directory prefix"
+                        );
+                        known_dirs.insert(prefix.to_owned());
+                    }
                     ensure!(item.size <= MAX_BYTES - total, "file byte limit exceeded");
                     total += item.size;
                 }
@@ -182,22 +274,69 @@ mod tests {
             assert!(!valid_name(name), "{name}");
         }
         assert!(valid_name("文档 🎶.txt"));
+        assert!(valid_relative_path("目录/子目录/文档 🎶.txt"));
+        assert!(!valid_relative_path("/目录/a.txt"));
+        assert!(!valid_relative_path("目录/a.txt/"));
+        assert!(!valid_relative_path("目录//a.txt"));
+        assert!(!valid_relative_path(r"目录\a.txt"));
+        assert!(!valid_relative_path("目录/../a.txt"));
+        let too_deep = vec!["dir"; MAX_PATH_DEPTH + 1].join("/");
+        assert!(!valid_relative_path(&too_deep));
+
         let item = |name: &str, size| FileItem {
             name: name.into(),
             size,
         };
         assert!(Manifest::Text { size: MAX_TEXT + 1 }.validate().is_err());
-        for files in [
-            vec![],
-            vec![item("a", MAX_BYTES), item("b", 1)],
-            vec![item("FILE", 1), item("file", 0)],
-            vec![item("a", 1); MAX_FILES + 1],
+        assert!(
+            Manifest::Image {
+                width: 64,
+                height: 64,
+                size: 128,
+            }
+            .validate()
+            .is_ok()
+        );
+        for bad_img in [
+            Manifest::Image {
+                width: 0,
+                height: 64,
+                size: 128,
+            },
+            Manifest::Image {
+                width: MAX_IMAGE_DIMENSION + 1,
+                height: 64,
+                size: 128,
+            },
+            Manifest::Image {
+                width: 64,
+                height: 64,
+                size: 0,
+            },
+            Manifest::Image {
+                width: 64,
+                height: 64,
+                size: MAX_IMAGE_BYTES + 1,
+            },
         ] {
-            assert!(Manifest::Files { files }.validate().is_err());
+            assert!(bad_img.validate().is_err());
+        }
+
+        for (directories, files) in [
+            (vec![], vec![]),
+            (vec![], vec![item("a", MAX_BYTES), item("b", 1)]),
+            (vec![], vec![item("FILE", 1), item("file", 0)]),
+            (vec![], vec![item("a", 1); MAX_FILES + 1]),
+            (vec!["dir".into()], vec![item("DIR", 1)]),
+            (vec![], vec![item("dir", 1), item("dir/child.txt", 1)]),
+            (vec!["dir/sub".into()], vec![item("DIR", 1)]),
+        ] {
+            assert!(Manifest::Files { directories, files }.validate().is_err());
         }
         assert!(
             Manifest::Files {
-                files: vec![item("empty.txt", 0), item("测试.bin", MAX_BYTES)]
+                directories: vec!["空文件夹".into(), "项目/空子目录".into()],
+                files: vec![item("empty.txt", 0), item("项目/测试.bin", MAX_BYTES),],
             }
             .validate()
             .is_ok()

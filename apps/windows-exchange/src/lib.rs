@@ -4,8 +4,9 @@
 
 mod clipboard;
 mod files;
+mod image_codec;
 mod transfer;
-pub use transfer::{Action, Exchange, Scope, client, server};
+pub use transfer::{Action, Exchange, Scope, client, server, server_with_drop};
 
 #[cfg(test)]
 mod native_tests;

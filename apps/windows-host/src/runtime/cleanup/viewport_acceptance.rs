@@ -120,6 +120,7 @@ fn exchange_requires_a_live_selected_binding_and_source_opt_in_even_without_inpu
         attachment,
         operation: 1,
         direction: anyremote_session::exchange::Direction::Push,
+        drop_client_point: None,
     };
     let begin = |host: &mut Runtime, connection, request| {
         let (reply, mut result) = oneshot::channel();

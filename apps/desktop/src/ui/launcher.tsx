@@ -14,6 +14,7 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   FileUp,
+  FolderUp,
   AppWindow,
   LogOut,
   Mic,
@@ -147,6 +148,12 @@ function windowActions(
           label: '发送文件到远端剪贴板…',
           group: '剪贴板',
           icon: FileUp,
+        },
+        {
+          id: 'sendFolders',
+          label: '发送文件夹到远端剪贴板…',
+          group: '剪贴板',
+          icon: FolderUp,
         },
       );
   }

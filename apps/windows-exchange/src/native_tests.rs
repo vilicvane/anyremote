@@ -144,6 +144,7 @@ async fn malformed(connection: &anyremote_session::exchange::Connection, id: u64
             attachment: 7,
             operation: id,
             direction: Direction::Push,
+            drop_client_point: None,
         },
     )
     .await?;
@@ -155,7 +156,14 @@ async fn malformed(connection: &anyremote_session::exchange::Connection, id: u64
         name: "partial.bin".into(),
         size: 65537,
     }];
-    write_message(&mut stream.send, &Manifest::Files { files }).await?;
+    write_message(
+        &mut stream.send,
+        &Manifest::Files {
+            directories: Vec::new(),
+            files,
+        },
+    )
+    .await?;
     stream.send.write_all(&vec![0x71; 65536]).await?;
     if id == 5 {
         stream.send.write_all(&[0; 33]).await?; // last body byte and intentionally incorrect digest
@@ -290,13 +298,21 @@ fn files_stay_on_local_drives_and_never_follow_a_junction() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let safe = dir.path().join("safe");
     fs::create_dir(&safe)?;
+    fs::create_dir(safe.join("empty_sub"))?;
+    fs::create_dir(safe.join("nested"))?;
     fs::write(safe.join("file"), b"selected")?;
+    fs::write(safe.join("nested").join("child.txt"), b"nested-body")?;
+
+    let dir_batch = files::sources(vec![safe.clone()])?;
     ensure!(
-        files::sources(vec![safe.clone()]).is_err(),
-        "directory accepted"
+        dir_batch.directories == vec!["safe/empty_sub".to_string()]
+            && dir_batch.files.len() == 2
+            && dir_batch.files[0].item.name == "safe/file"
+            && dir_batch.files[1].item.name == "safe/nested/child.txt",
+        "ordinary recursive directory structure mismatch"
     );
     ensure!(
-        files::sources(vec![safe.join("file")])?.len() == 1,
+        files::sources(vec![safe.join("file")])?.files.len() == 1,
         "ordinary file rejected"
     );
     for path in [
@@ -321,8 +337,25 @@ fn files_stay_on_local_drives_and_never_follow_a_junction() -> Result<()> {
     );
     ensure!(
         files::sources(vec![dir.path().join("linked").join("file")]).is_err(),
-        "followed a junction"
+        "followed a junction ancestor"
     );
+    ensure!(
+        files::sources(vec![dir.path().join("linked")]).is_err(),
+        "accepted a junction directory directly"
+    );
+    let inner_junction = Command::new("cmd.exe")
+        .current_dir(&safe)
+        .args(["/d", "/c", "mklink", "/J", "inner_link", "nested"])
+        .output()?;
+    ensure!(
+        inner_junction.status.success(),
+        "cannot create nested test junction"
+    );
+    ensure!(
+        files::sources(vec![safe.clone()]).is_err(),
+        "followed a junction inside a selected directory"
+    );
+    fs::remove_dir(safe.join("inner_link"))?;
     fs::remove_dir(dir.path().join("linked"))?;
     Ok(())
 }

@@ -52,7 +52,11 @@ export interface WindowAssets {
   ): Promise<() => void>;
 }
 
-export type ExchangeAction = 'pushClipboard' | 'pullClipboard' | 'sendFiles';
+export type ExchangeAction =
+  | 'pushClipboard'
+  | 'pullClipboard'
+  | 'sendFiles'
+  | 'sendFolders';
 export interface ClipboardExchange {
   start(
     token: string,

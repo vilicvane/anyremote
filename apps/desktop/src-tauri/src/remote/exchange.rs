@@ -10,8 +10,8 @@ use windows::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
         UI::Shell::{
             FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-            FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FileOpenDialog, IFileOpenDialog,
-            SIGDN_FILESYSPATH,
+            FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+            FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
         },
     },
     core::{HRESULT, w},
@@ -23,6 +23,7 @@ pub(crate) enum ExchangeAction {
     PushClipboard,
     PullClipboard,
     SendFiles,
+    SendFolders,
 }
 
 pub(super) struct Transfer {
@@ -89,10 +90,16 @@ impl RemoteSession {
             ExchangeAction::PushClipboard => EmbeddedExchange::PushClipboard,
             ExchangeAction::PullClipboard => EmbeddedExchange::PullClipboard,
             ExchangeAction::SendFiles => {
-                let Some(files) = select_files(view).await? else {
+                let Some(files) = select_items(view, false).await? else {
                     return Ok(false);
                 };
                 EmbeddedExchange::SendFiles(files)
+            }
+            ExchangeAction::SendFolders => {
+                let Some(folders) = select_items(view, true).await? else {
+                    return Ok(false);
+                };
+                EmbeddedExchange::SendFiles(folders)
             }
         };
         let completed = {
@@ -132,12 +139,15 @@ impl RemoteSession {
     }
 }
 
-async fn select_files(view: WebviewWindow) -> Result<Option<Vec<PathBuf>>, String> {
+async fn select_items(view: WebviewWindow, folders: bool) -> Result<Option<Vec<PathBuf>>, String> {
     let (done, result) = oneshot::channel();
     let owner = view.clone();
     view.run_on_main_thread(move || {
-        let files = owner.hwnd().map_err(|e| e.to_string()).and_then(pick);
-        let _ = done.send(files);
+        let items = owner
+            .hwnd()
+            .map_err(|e| e.to_string())
+            .and_then(|hwnd| pick(hwnd, folders));
+        let _ = done.send(items);
     })
     .map_err(|e| e.to_string())?;
     result
@@ -145,23 +155,31 @@ async fn select_files(view: WebviewWindow) -> Result<Option<Vec<PathBuf>>, Strin
         .map_err(|_| "文件选择窗口已关闭。".to_string())?
 }
 
-fn pick(owner: HWND) -> Result<Option<Vec<PathBuf>>, String> {
-    fn dialog(owner: HWND) -> windows::core::Result<Option<Vec<PathBuf>>> {
+fn pick(owner: HWND, folders: bool) -> Result<Option<Vec<PathBuf>>, String> {
+    fn dialog(owner: HWND, folders: bool) -> windows::core::Result<Option<Vec<PathBuf>>> {
         // SAFETY: Tauri's UI thread owns this HWND and COM STA; dialog interfaces
         // are used and released on it. Each returned path is freed with its allocator.
         unsafe {
             let picker: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            picker.SetOptions(
-                picker.GetOptions()?
-                    | FOS_ALLOWMULTISELECT
-                    | FOS_FORCEFILESYSTEM
-                    | FOS_FILEMUSTEXIST
-                    | FOS_NOCHANGEDIR
-                    | FOS_DONTADDTORECENT
-                    | FOS_NODEREFERENCELINKS,
-            )?;
-            picker.SetTitle(w!("选择发送到远端剪贴板的文件"))?;
+            let mut flags = picker.GetOptions()?
+                | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT
+                | FOS_NODEREFERENCELINKS;
+            if folders {
+                flags |= FOS_PICKFOLDERS;
+            } else {
+                flags |= FOS_FILEMUSTEXIST;
+            }
+            picker.SetOptions(flags)?;
+            picker.SetTitle(if folders {
+                w!("选择发送到远端剪贴板的文件夹")
+            } else {
+                w!("选择发送到远端剪贴板的文件")
+            })?;
             if let Err(error) = picker.Show(Some(owner)) {
                 if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                     return Ok(None);
@@ -170,10 +188,10 @@ fn pick(owner: HWND) -> Result<Option<Vec<PathBuf>>, String> {
             }
             let items = picker.GetResults()?;
             let count = items.GetCount()?;
-            if count > 16 {
+            if count as usize > anyremote_session::exchange::MAX_FILES {
                 return Err(windows::core::Error::new(
                     windows::Win32::Foundation::E_INVALIDARG,
-                    "一次最多选择 16 个文件。",
+                    "选择的项目数量超出单次传输上限。",
                 ));
             }
             let mut selected = Vec::with_capacity(count as usize);
@@ -185,5 +203,5 @@ fn pick(owner: HWND) -> Result<Option<Vec<PathBuf>>, String> {
             Ok(Some(selected))
         }
     }
-    dialog(owner).map_err(|e| e.to_string())
+    dialog(owner, folders).map_err(|e| e.to_string())
 }

@@ -1103,6 +1103,9 @@ describe('Windows Remote launcher', () => {
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: '取消传输' })).toBeNull(),
     );
+    expect(
+      screen.getByRole('button', { name: '发送文件夹到远端剪贴板…' }),
+    ).toBeTruthy();
   });
 
   it('opens the selected remote display and closes the same view from its actions', async () => {
