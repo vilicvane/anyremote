@@ -463,13 +463,20 @@ impl Runtime {
         let view = active.view.window().ok()?;
         let member = self.catalog.members.get(&identity.root().value())?;
         let input = active.input_snapshot()?;
+        let sibling_handoff = left_held
+            && view
+                .input
+                .sibling_move_handoff(&member.snapshot)
+                .ok()
+                .flatten()
+                .is_some();
         if !self.gesture_identity_current(&identity)
             || self.catalog_fault.is_some()
             || self.viewport.busy()
             || self.cleanup_recovery.is_some()
             || member.role != WindowRole::Independent
             || member.snapshot.owner != original.owner
-            || !member.snapshot.foreground
+            || (!member.snapshot.foreground && !sibling_handoff)
             || !member.snapshot.visible
             || !member.snapshot.enabled
             || member.snapshot.minimized
@@ -637,7 +644,7 @@ impl Runtime {
                 }
                 // Record terminal intent, without authorizing a write. If the
                 // root already owned a native loop it must retain that route.
-                let root = self.root_move_capture().is_ok();
+                let root = self.root_move_capture().is_ok() || self.sibling_move_capture();
                 self.hit_tests
                     .drag
                     .pending
@@ -694,6 +701,22 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) fn sibling_move_capture(&self) -> bool {
+        let Some(press) = self.hit_tests.drag.active.as_ref() else {
+            return false;
+        };
+        let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
+            return false;
+        };
+        view.target.id() == press.original.id
+            && view
+                .target
+                .snapshot()
+                .ok()
+                .and_then(|snapshot| view.input.sibling_move_handoff(&snapshot).ok().flatten())
+                .is_some()
+    }
+
     pub(in crate::runtime) fn content_release_endpoint(
         &self,
         connection: u64,
@@ -720,6 +743,7 @@ impl Runtime {
                 .is_some_and(|id| id != press.identity.hit())
             || press.motion != Motion::Undecided
             || self.root_move_capture().is_ok()
+            || self.sibling_move_capture()
         {
             return None;
         }
@@ -846,7 +870,7 @@ impl Runtime {
             if !is_left_up(request) {
                 return rt.input_once(connection, request);
             }
-            if rt.root_move_capture().is_ok() {
+            if rt.root_move_capture().is_ok() || rt.sibling_move_capture() {
                 return rt.input_once_at(connection, request, None);
             }
             if !require_root

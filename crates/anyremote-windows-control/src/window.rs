@@ -768,6 +768,39 @@ impl TrackedWindow {
         self.0.validate_native(true)
     }
 
+    /// Authorizes cleanup or native move-handoff tracking for a capture HWND
+    /// owned by this window's exact live process and UI thread on the same
+    /// desktop (including a newly created sibling top-level window such as a
+    /// torn-off browser tab), while rejecting cross-thread `AttachThreadInput`
+    /// queues, foreign processes, and other desktops.
+    pub(crate) fn owns_thread_capture(&self, capture: HWND) -> Result<bool, Error> {
+        if capture.0.is_null() {
+            return Ok(false);
+        }
+
+        self.validate_cleanup_identity()?;
+        // SAFETY: Read-only native child check on a live candidate handle.
+        if capture == self.hwnd() || unsafe { IsChild(self.hwnd(), capture) }.as_bool() {
+            return Ok(true);
+        }
+
+        let mut pid = 0;
+        // SAFETY: Read-only thread/process and root ancestor queries.
+        let (tid, root) = unsafe {
+            (
+                GetWindowThreadProcessId(capture, Some(&mut pid)),
+                GetAncestor(capture, GA_ROOT),
+            )
+        };
+        if tid != self.0.thread_id || pid != self.0.pid || root.0.is_null() {
+            return Ok(false);
+        }
+
+        let same_desktop = desktop_contains(self.0.shared.desktop.0, root)?;
+        self.validate_cleanup_identity()?;
+        Ok(same_desktop)
+    }
+
     // Cleanup may outlive the observer, but never the original native identity.
     pub(crate) fn capture_for_cleanup(&self) -> Result<Option<HWND>, Error> {
         self.ensure_marked()?;
@@ -857,10 +890,7 @@ impl TrackedWindow {
         unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
             .map_err(|e| Error::native("read capture before cancellation", e))?;
         let capture = info.hwndCapture;
-        // SAFETY: IsChild reads the current native relationship. No unknown
-        // capture owner receives a cancellation message.
-        let descendant = unsafe { IsChild(self.hwnd(), capture) }.as_bool();
-        if !capture.0.is_null() && capture != self.hwnd() && !descendant {
+        if !capture.0.is_null() && !self.owns_thread_capture(capture)? {
             return Err(Error::InvalidTarget(
                 "native capture belongs to another window",
             ));
@@ -1557,6 +1587,101 @@ pub(crate) mod tests {
             );
             // Ordinary input still sees the intervening native changes even on a pure round trip.
             assert!(returned.input_revision > frame.input_revision);
+        }
+    }
+
+    #[test]
+    fn thread_capture_ownership_admits_same_thread_siblings_and_rejects_other_threads() {
+        use crate::WindowTracker;
+        use windows::{
+            Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            core::w,
+        };
+
+        // SAFETY: Hidden HWNDs created and destroyed on their own test threads.
+        let (first, sibling) = unsafe {
+            let first = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("capture source"),
+                WS_POPUP,
+                10,
+                10,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let sibling = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("torn-off sibling"),
+                WS_POPUP,
+                40,
+                40,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (first, sibling)
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(first).unwrap();
+        assert!(!tracked.owns_thread_capture(HWND::default()).unwrap());
+        assert!(tracked.owns_thread_capture(first).unwrap());
+        assert!(tracked.owns_thread_capture(sibling).unwrap());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: Hidden HWND owned by this dedicated worker thread.
+            let other = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("other thread window"),
+                    WS_POPUP,
+                    20,
+                    20,
+                    80,
+                    60,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            tx.send(other.0 as usize).unwrap();
+            done_rx.recv().unwrap();
+            unsafe {
+                let _ = DestroyWindow(other);
+            }
+        });
+        let other_hwnd = HWND(rx.recv().unwrap() as *mut _);
+        assert!(!tracked.owns_thread_capture(other_hwnd).unwrap());
+        done_tx.send(()).unwrap();
+        worker.join().unwrap();
+
+        // SAFETY: SetCapture on our own thread's sibling HWND, cancelled by cancel_capture.
+        unsafe {
+            SetCapture(sibling);
+        }
+        assert_eq!(tracked.capture_for_cleanup().unwrap(), Some(sibling));
+        tracked.cancel_capture().unwrap();
+        assert_eq!(tracked.capture_for_cleanup().unwrap(), None);
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(sibling);
+            let _ = DestroyWindow(first);
         }
     }
 }

@@ -937,14 +937,40 @@ impl Runtime {
             "source no longer owns the press"
         );
         let current = deferred::prewrite_read(|| view.target.snapshot())?;
+        let sibling_handoff = view
+            .input
+            .sibling_move_handoff(&current)
+            .map_err(anyhow::Error::from)?
+            .is_some();
         ensure!(
-            current.foreground
+            (current.foreground || sibling_handoff)
                 && current.visible
                 && current.enabled
                 && !current.minimized
                 && current.maximized == original.maximized,
             "source drag target changed"
         );
+        if sibling_handoff {
+            ensure!(
+                !matches!(press.motion, Motion::Resizing(_)) && original.layout_matches(&current),
+                "source geometry changed before sibling handoff"
+            );
+            let p = anchored_client_point(press.anchor, *point, q.point, current.client)?;
+            let screen = anyremote_windows_control::ScreenPoint {
+                x: i32::try_from(i64::from(current.client.left) + i64::from(p.x))?,
+                y: i32::try_from(i64::from(current.client.top) + i64::from(p.y))?,
+            };
+            return match view
+                .input
+                .try_move_sibling_handoff(*epoch, &current, screen)?
+            {
+                Some(delivered) => {
+                    press.delivery.record_sibling(delivered);
+                    Ok(())
+                }
+                None => Err(deferred::awaiting_observation()),
+            };
+        }
         let gui = press
             .follow_root
             .then(|| native_loop(&view.target, &current).ok())

@@ -1965,6 +1965,7 @@ impl Runtime {
                 },
             ),
         };
+        let accepted = matches!(outcome, InputOutcome::Accepted);
         let cleanup_reported = cleanup.is_some();
         self.input_event(
             connection,
@@ -1986,6 +1987,30 @@ impl Runtime {
         // still get their own InputResult without duplicating lease broadcasts.
         if !cleanup_reported && previous_lease != self.state.snapshot().lease {
             self.lease_changed();
+        }
+        if button_changed
+            && accepted
+            && matches!(
+                request.command,
+                InputCommand::Button {
+                    button: anyremote_session::Button::Left,
+                    down: false,
+                    ..
+                }
+            )
+            && self
+                .active
+                .as_ref()
+                .and_then(|active| active.view.window().ok())
+                .is_some_and(|view| {
+                    view.family_foreground
+                        && view
+                            .target
+                            .snapshot()
+                            .is_ok_and(|snapshot| !snapshot.foreground)
+                })
+        {
+            self.observe();
         }
         true
     }
@@ -2235,7 +2260,16 @@ impl Runtime {
         let foreground = members
             .iter()
             .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.snapshot.foreground);
-        if active.view.window()?.family_foreground && !foreground {
+        let sibling_handoff = active
+            .view
+            .window()?
+            .input
+            .sibling_move_handoff(&previous)
+            .ok()
+            .flatten()
+            .is_some();
+        let retain_foreground = foreground || sibling_handoff;
+        if active.view.window()?.family_foreground && !retain_foreground {
             self.release_view();
         }
         let active = self.active.as_mut().expect("retained attachment");
@@ -2277,7 +2311,7 @@ impl Runtime {
         // This family was already validated and committed by observe. A second
         // native read here can turn a later WinEvent into unrelated input cleanup.
         window.previous = previous;
-        window.family_foreground = foreground;
+        window.family_foreground = retain_foreground;
         Ok(())
     }
 

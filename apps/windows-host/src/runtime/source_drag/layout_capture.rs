@@ -150,13 +150,21 @@ impl Runtime {
         }
         let view = self.active.as_ref().context("view ended")?.view.window()?;
         let current = deferred::prewrite_read(|| view.target.snapshot())?;
+        let sibling_handoff = view
+            .input
+            .sibling_move_handoff(&current)
+            .map_err(anyhow::Error::from)?
+            .is_some();
         ensure!(
             current.id == press.original.id
-                && current.foreground
+                && (current.foreground || sibling_handoff)
                 && current.layout_matches(&press.original)
                 && current.position_revision == press.original.position_revision,
             "source placement changed"
         );
+        if sibling_handoff {
+            return self.sibling_handoff_control_input(req, &current);
+        }
         let epoch = press.identity.epoch();
         let moving = matches!(req.command, InputCommand::PointerMove { .. });
         let displaced = if let InputCommand::PointerMove { point, .. } = req.command {
@@ -428,6 +436,73 @@ impl Runtime {
         // Use the existing source route until there is an observed handoff.
         press.delivery.return_to_source();
         Ok(false)
+    }
+
+    fn sibling_handoff_control_input(
+        &mut self,
+        req: &InputRequest,
+        current: &WindowSnapshot,
+    ) -> Result<bool> {
+        let super::State {
+            active: active_press,
+            shield,
+            ..
+        } = &mut self.hit_tests.drag;
+        shield.hide();
+        let press = active_press
+            .as_mut()
+            .context("sibling handoff press ended")?;
+        let epoch = press.identity.epoch();
+        let anchor = press.anchor;
+        let down = press.identity.point();
+        let view = self
+            .active
+            .as_mut()
+            .context("view ended")?
+            .view
+            .window_mut()?;
+
+        if let InputCommand::PointerMove { point: signed, .. } = req.command {
+            let requested = ScreenPoint {
+                x: i32::try_from(i64::from(anchor[0]) + i64::from(signed[0]) - i64::from(down[0]))?,
+                y: i32::try_from(i64::from(anchor[1]) + i64::from(signed[1]) - i64::from(down[1]))?,
+            };
+            let destination = match press.layout.as_ref().and_then(|l| l.workspace.as_ref()) {
+                Some(workspace) => workspace.reachable_point(requested)?,
+                None => requested,
+            };
+            press.delivery.clear();
+            let Some(delivered) =
+                view.input
+                    .try_move_sibling_handoff(epoch, current, destination)?
+            else {
+                return Err(deferred::awaiting_observation());
+            };
+            press.delivery.record_sibling(delivered);
+            return Ok(true);
+        }
+
+        let expected = press
+            .delivery
+            .last_submitted_point()
+            .context("sibling release lacks a submitted endpoint")?;
+        if !view
+            .input
+            .try_release_sibling_handoff(epoch, current, expected)?
+        {
+            return Err(deferred::awaiting_observation());
+        }
+        view.drag_visual_press = None;
+        crate::diagnostic!(
+            "{}",
+            serde_json::json!({
+                "event": "sibling_handoff_release",
+                "request_id": req.id,
+                "source": req.attachment,
+                "landed": [expected.x, expected.y],
+            })
+        );
+        Ok(true)
     }
 }
 

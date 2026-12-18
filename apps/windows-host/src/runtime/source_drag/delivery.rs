@@ -30,6 +30,7 @@ enum Delivery {
     Source(Submitted),
     Mapped(MappedLanding),
     Workspace(WorkspaceMotion),
+    Sibling(ScreenPoint),
 }
 
 #[derive(Default)]
@@ -63,6 +64,16 @@ impl DeliveryLedger {
         }
     }
 
+    pub(super) fn last_submitted_point(&self) -> Option<ScreenPoint> {
+        match &self.last {
+            Some(Delivery::Source(submitted)) => Some(submitted.point),
+            Some(Delivery::Mapped(landing)) => Some(landing.point),
+            Some(Delivery::Workspace(motion)) => Some(motion.point),
+            Some(Delivery::Sibling(point)) => Some(*point),
+            None => None,
+        }
+    }
+
     #[cfg(test)]
     fn has_landing(&self) -> bool {
         self.last.is_some()
@@ -71,7 +82,7 @@ impl DeliveryLedger {
     pub(super) fn outside(&self, source: u64) -> bool {
         match &self.last {
             Some(Delivery::Source(_)) | None => false,
-            Some(Delivery::Mapped(_)) => true,
+            Some(Delivery::Mapped(_)) | Some(Delivery::Sibling(_)) => true,
             Some(Delivery::Workspace(motion)) => motion.attachment != Some(source),
         }
     }
@@ -99,6 +110,11 @@ impl DeliveryLedger {
 
     pub(super) fn record_mapped(&mut self, landing: MappedLanding) {
         self.last = Some(Delivery::Mapped(landing));
+        self.destination_dispatch = None;
+    }
+
+    pub(super) fn record_sibling(&mut self, point: ScreenPoint) {
+        self.last = Some(Delivery::Sibling(point));
         self.destination_dispatch = None;
     }
 
@@ -383,5 +399,25 @@ mod tests {
         assert_eq!(ledger.dispatch_for(&req, down), None);
         req.gesture.as_mut().unwrap().over = None;
         assert_eq!(ledger.dispatch_for(&req, down), None);
+    }
+
+    #[test]
+    fn sibling_handoff_preserves_last_submitted_endpoint_across_routes() {
+        let now = Instant::now();
+        let mut ledger = DeliveryLedger::default();
+        assert_eq!(ledger.last_submitted_point(), None);
+
+        let workspace_pt = ScreenPoint { x: 520, y: 280 };
+        ledger.record_workspace(1, workspace(Some(1), workspace_pt), now);
+        assert_eq!(ledger.last_submitted_point(), Some(workspace_pt));
+
+        let sibling_pt = ScreenPoint { x: 640, y: 360 };
+        ledger.record_sibling(sibling_pt);
+        assert_eq!(ledger.last_submitted_point(), Some(sibling_pt));
+        assert!(ledger.outside(1));
+        assert_eq!(ledger.destination_dispatch, None);
+
+        ledger.clear();
+        assert_eq!(ledger.last_submitted_point(), None);
     }
 }

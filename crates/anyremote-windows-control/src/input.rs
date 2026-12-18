@@ -574,6 +574,7 @@ impl InputController {
             .borrow_mut()
             .as_mut()
             .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok())
+            || self.sibling_move_handoff(&current).ok().flatten().is_some()
     }
 
     /// Actual accepted keyboard ownership, including incomplete cleanup.
@@ -634,6 +635,186 @@ impl InputController {
                 .as_ref()
                 .and_then(system_drag::Drag::detached_broker_capture)
                 .is_some()
+    }
+
+    /// If an owned, unmodified left-button press on the primary window has been
+    /// handed off by that window's own UI thread into a newly foregrounded
+    /// sibling top-level window's native `WM_SYSCOMMAND` move/size loop (such
+    /// as Chromium or Edge tearing off a browser tab mid-drag), returns that
+    /// sibling `HWND`.
+    pub fn sibling_move_handoff(&self, source: &WindowSnapshot) -> Result<Option<HWND>, Error> {
+        let keys = self.keyboard.state();
+        let [(Button::Left, PointerTarget::Window(origin, _))] = self.pointer_targets.as_slice()
+        else {
+            return Ok(None);
+        };
+        if !self.only_left_owned()
+            || !keys.synchronized
+            || !keys.pressed.is_empty()
+            || origin.id() != self.target().id()
+            || origin.id() != source.id
+            || self
+                .system_drag
+                .borrow()
+                .as_ref()
+                .is_some_and(system_drag::Drag::handed_off)
+        {
+            return Ok(None);
+        }
+
+        self.desktop.ensure_active()?;
+        origin.validate()?;
+        self.keyboard.backend().eligible_target(source, &[])?;
+
+        let source_gui = gui_info(source.thread_id)?;
+        let fg_gui = gui_info(0)?;
+        let sibling = source_gui.hwndMoveSize;
+        if !source_gui.flags.contains(GUI_INMOVESIZE)
+            || sibling.0.is_null()
+            || sibling == origin.hwnd()
+            || source_gui.hwndCapture != sibling
+            || fg_gui.hwndCapture != sibling
+            || fg_gui.hwndMoveSize != sibling
+        {
+            return Ok(None);
+        }
+
+        // SAFETY: Read-only foreground, root ancestor, and visibility queries.
+        let (foreground, root, visible) = unsafe {
+            (
+                GetForegroundWindow(),
+                GetAncestor(sibling, GA_ROOT),
+                IsWindowVisible(sibling).as_bool(),
+            )
+        };
+        if foreground != sibling || root != sibling || !visible {
+            return Ok(None);
+        }
+
+        if !origin.owns_thread_capture(sibling)? {
+            return Ok(None);
+        }
+        Ok(Some(sibling))
+    }
+
+    /// Moves the physical pointer during an active same-thread sibling native
+    /// move/size handoff (`sibling_move_handoff`), clamping to reachable
+    /// monitor and clip-cursor bounds. Returns `Ok(None)` without injecting
+    /// input if window geometry or handoff state is mid-transition.
+    pub fn try_move_sibling_handoff(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        point: ScreenPoint,
+    ) -> Result<Option<ScreenPoint>, ControlError> {
+        self.check_epoch(epoch)?;
+        if !self.only_left_owned() {
+            return Err(ControlError {
+                cause: ControlFailure::Native(Error::StaleInput),
+                cleanup: None,
+            });
+        }
+
+        let result = (|| {
+            for button in Button::ALL {
+                if !self.buttons.contains(button)
+                    // SAFETY: Fixed physical button VK; read-only state check.
+                    && unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0
+                {
+                    return Err(Error::ForeignInput(button.virtual_key()));
+                }
+            }
+
+            let sample = self
+                .keyboard
+                .backend()
+                .find(geometry.id)
+                .and_then(|target| target.snapshot())
+                .and_then(|current| {
+                    check_geometry(geometry, &current)?;
+                    Ok(current)
+                });
+            let Some(current) = observed_move_geometry(sample, true)? else {
+                return Ok(None);
+            };
+            let Some(sibling) = self.sibling_move_handoff(&current)? else {
+                return Ok(None);
+            };
+
+            let _dpi = DpiScope::new()?;
+            let destination = root_motion::reachable(
+                POINT {
+                    x: point.x,
+                    y: point.y,
+                },
+                &current,
+                None,
+            )?;
+            let prepared = PreparedMotion {
+                input: absolute_motion(destination)?,
+                window: current.id,
+                destination: MotionDestination {
+                    point: destination,
+                    translation_revision: None,
+                    system_receiver: false,
+                    source_motion: None,
+                },
+            };
+            if self.sibling_move_handoff(&current)? != Some(sibling) {
+                return Ok(None);
+            }
+            self.inject_pointer_motion(prepared).map(Some)
+        })();
+
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Releases the owned left button at `expected` to commit an active
+    /// same-thread sibling native move/size handoff (`sibling_move_handoff`).
+    pub fn try_release_sibling_handoff(
+        &mut self,
+        epoch: u64,
+        geometry: &WindowSnapshot,
+        expected: ScreenPoint,
+    ) -> Result<bool, ControlError> {
+        self.check_epoch(epoch)?;
+        if !self.only_left_owned() {
+            return Err(self.fail(Error::StaleInput));
+        }
+
+        let result = (|| {
+            let sample = self
+                .keyboard
+                .backend()
+                .find(geometry.id)
+                .and_then(|target| target.snapshot())
+                .and_then(|current| {
+                    check_geometry(geometry, &current)?;
+                    Ok(current)
+                });
+            let Some(current) = observed_move_geometry(sample, true)? else {
+                return Ok(false);
+            };
+            let Some(_sibling) = self.sibling_move_handoff(&current)? else {
+                return Ok(false);
+            };
+
+            let _dpi = DpiScope::new()?;
+            let cursor = self.held_drag_cursor()?;
+            if cursor.x != expected.x
+                || cursor.y != expected.y
+                || self
+                    .system_drag
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|drag| drag.last_point() != cursor)
+            {
+                return Err(Error::StaleGeometry);
+            }
+            self.submit_button_up(Button::Left).map(|()| true)
+        })();
+
+        result.map_err(|error| self.fail(error))
     }
 
     /// Starts the user's explicit click on a visible, enabled target that need
@@ -1711,6 +1892,22 @@ impl InputController {
                         return Err(Error::OutsideTarget);
                     }
                     Ok(true)
+                } else if endpoint.is_none()
+                    && button == Button::Left
+                    && let Ok(current) = target.snapshot()
+                    && self.sibling_move_handoff(&current)? == Some(capture)
+                {
+                    let _dpi = DpiScope::new()?;
+                    let cursor = self.held_drag_cursor()?;
+                    if self
+                        .system_drag
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|drag| drag.last_point() != cursor)
+                    {
+                        return Err(Error::StaleGeometry);
+                    }
+                    Ok(true)
                 } else {
                     Ok(false)
                 }
@@ -1881,12 +2078,21 @@ fn cancel_pointer(
     let mut cancelled = Vec::new();
     for target in scope {
         if let Some(capture) = target.capture_for_cleanup()? {
-            let owner = scope
-                .iter()
-                .find(|member| belongs(member.hwnd(), capture))
-                .ok_or(Error::InvalidTarget(
-                    "native capture is outside the input scope",
-                ))?;
+            let owner =
+                if let Some(member) = scope.iter().find(|member| belongs(member.hwnd(), capture)) {
+                    member
+                } else {
+                    let mut sibling_owner = None;
+                    for member in scope {
+                        if member.owns_thread_capture(capture)? {
+                            sibling_owner = Some(member);
+                            break;
+                        }
+                    }
+                    sibling_owner.ok_or(Error::InvalidTarget(
+                        "native capture is outside the input scope",
+                    ))?
+                };
             // An exited process's old HWND may now name somebody else's capture.
             // cancel_capture treats an ended original as already cleaned, which
             // is not sufficient authorization for this currently observed HWND.
