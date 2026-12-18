@@ -35,20 +35,23 @@ impl Stream {
         Ok(stream)
     }
 
-    pub async fn accept(connection: &Connection) -> Result<Self> {
-        let (send, recv) = connection.accept_bi().await?;
-        let mut stream = Self {
+    pub(crate) fn from_accepted(send: SendStream, recv: RecvStream) -> Result<Self> {
+        send.set_priority(-5)?;
+        Ok(Self {
             send,
             recv,
             complete: false,
-        };
-        stream.send.set_priority(-5)?;
+        })
+    }
+
+    pub async fn accept(connection: &Connection) -> Result<Self> {
+        let (send, mut recv) = connection.accept_bi().await?;
         let mut magic = [0u8; 4];
-        tokio::time::timeout(MAGIC_TIMEOUT, stream.recv.read_exact(&mut magic))
+        tokio::time::timeout(MAGIC_TIMEOUT, recv.read_exact(&mut magic))
             .await
             .context("passkey stream header deadline expired")??;
         ensure!(&magic == MAGIC, "unrecognized passkey stream magic");
-        Ok(stream)
+        Self::from_accepted(send, recv)
     }
 
     pub async fn write_packet(&mut self, payload: &[u8]) -> Result<()> {

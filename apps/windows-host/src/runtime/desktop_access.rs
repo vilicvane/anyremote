@@ -32,6 +32,11 @@ impl Runtime {
         let Some(snapshot) = update else {
             return Ok(());
         };
+        if let Some(active) = &self.active {
+            self.last_ordinary_owner = Some(active.identity.connection_id);
+        } else if let Some(parked) = self.parallel.parked.values().next() {
+            self.last_ordinary_owner = Some(parked.identity.connection_id);
+        }
         self.desktop_ready_revision = None;
         self.authority.invalidate_mode_permits();
         self.broadcast(ServerEvent::InputDesktopChanged {
@@ -69,7 +74,42 @@ impl Runtime {
             self.refresh_asset_changes();
             self.refresh_attention();
         }
+        self.sync_uac_target();
         Ok(())
+    }
+
+    pub(super) fn sync_uac_target(&mut self) {
+        let desired = if !self.authority.allowed()
+            || matches!(
+                self.input_desktop.current().state,
+                InputDesktopState::DefaultActive | InputDesktopState::AuthorityUnavailable
+            ) {
+            None
+        } else if let Some(owner) = self
+            .last_ordinary_owner
+            .filter(|id| self.clients.contains_key(id))
+        {
+            Some(owner)
+        } else {
+            let mut unique_peer: Option<&str> = None;
+            let mut ambiguous = false;
+            let mut newest_conn: Option<u64> = None;
+            for (&cid, client) in &self.clients {
+                match unique_peer {
+                    None => unique_peer = Some(client.peer.as_str()),
+                    Some(prev) if prev == client.peer => {}
+                    Some(_) => {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+                newest_conn = Some(newest_conn.map_or(cid, |cur| cur.max(cid)));
+            }
+            if ambiguous { None } else { newest_conn }
+        };
+        if *self.uac_target.borrow() != desired {
+            let _ = self.uac_target.send(desired);
+        }
     }
 
     pub(super) fn confirm_input_desktop(&mut self) {

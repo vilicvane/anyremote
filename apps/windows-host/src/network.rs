@@ -50,6 +50,10 @@ pub(crate) async fn serve(
             )
         })
         .transpose()?;
+    let _uac_task = tokio::spawn(crate::uac_bridge::run_host_bridge(
+        bridge.uac_target.clone(),
+        Arc::clone(&live_connections),
+    ));
     bridge.send(Message::Listening).await?;
     println!(
         "{}",

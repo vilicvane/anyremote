@@ -129,7 +129,7 @@ export function launcherGroups(
     for (const { token, label } of candidates.values()) {
       const iconWindowId = backend.commands.launcherWindows?.[token];
       items.push({
-        id: `${scope ?? backend.id}:${token}`,
+        id: `${backend.id}:${token}`,
         backendId: backend.id,
         title: label,
         subtitle: '启动远端应用',
@@ -155,7 +155,7 @@ export function pathLaunchItems(
     if (backend.status !== 'online' || !launchByPath || !launchScope) return [];
     return [
       {
-        id: `${launchScope}:path`,
+        id: `${backend.id}:path`,
         backendId: backend.id,
         title: remoteLabel(backend, remotes),
         subtitle: '启动 ' + executable,

@@ -136,6 +136,10 @@ export class DesktopGateway implements ClientGateway {
     await invoke('set_launcher_page', { page });
   }
 
+  async isUacPromptActive() {
+    return Boolean(await invoke<boolean>('is_uac_prompt_active'));
+  }
+
   async dismissLauncher() {
     await invoke('dismiss_launcher');
   }

@@ -84,6 +84,8 @@ mod text;
 #[cfg(windows)]
 mod text_fixture;
 #[cfg(windows)]
+mod uac_bridge;
+#[cfg(windows)]
 mod window_frame;
 #[cfg(windows)]
 mod window_icon;
@@ -165,6 +167,40 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             }
         }
         return media_worker::run(software, diagnostics);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--uac-helper") {
+        args.next();
+        let mut session_id = None;
+        let mut host_pid = None;
+        let mut user_sid = None;
+        let mut pipe_name = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--session-id" => {
+                    session_id = Some(
+                        args.next()
+                            .context("--session-id needs an integer")?
+                            .parse()?,
+                    );
+                }
+                "--host-pid" => {
+                    host_pid = Some(args.next().context("--host-pid needs a PID")?.parse()?);
+                }
+                "--user-sid" => {
+                    user_sid = Some(args.next().context("--user-sid needs a SID")?);
+                }
+                "--pipe" => {
+                    pipe_name = Some(args.next().context("--pipe needs a named pipe path")?);
+                }
+                _ => anyhow::bail!("unknown --uac-helper argument: {arg}"),
+            }
+        }
+        return uac_bridge::run_uac_helper(
+            session_id.context("--session-id required")?,
+            host_pid.context("--host-pid required")?,
+            user_sid.context("--user-sid required")?,
+            pipe_name.context("--pipe required")?,
+        );
     }
     if std::env::args().nth(1).as_deref() == Some("--service") {
         args.next();

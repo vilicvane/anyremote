@@ -10,6 +10,7 @@ pub mod passkey;
 pub mod protocol;
 pub mod state;
 pub mod transport;
+pub mod uac;
 
 pub use pairing::{
     AuthorizedClient, ImportedCredential, IssuedPairingCode, PAIRING_ALPN, PAIRING_BUNDLE_FORMAT,

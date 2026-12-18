@@ -394,15 +394,27 @@ export function Launcher({
   }, [remotePage, menuId]);
 
   useEffect(() => {
-    const leave = () => {
+    const discard = () => {
       interaction.current++;
+    };
+    const leave = () => {
+      if (gateway.isUacPromptActive) {
+        void gateway
+          .isUacPromptActive()
+          .then((active) => {
+            if (!active) discard();
+          })
+          .catch(discard);
+      } else {
+        discard();
+      }
     };
     window.addEventListener('blur', leave);
     return () => {
       window.removeEventListener('blur', leave);
-      leave();
+      discard();
     };
-  }, []);
+  }, [gateway]);
 
   useEffect(() => {
     const localServer = gateway.localServer;

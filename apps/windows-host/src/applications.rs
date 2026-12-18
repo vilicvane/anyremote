@@ -15,14 +15,34 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::{Com::*, IO::*, JobObjects::*, Threading::*},
+        Foundation::{
+            CloseHandle, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, HANDLE, HLOCAL,
+            INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        Security::{
+            Authorization::ConvertStringSidToSidW, DuplicateTokenEx, GetLengthSid,
+            GetTokenInformation, PSID, SID_AND_ATTRIBUTES, SecurityImpersonation,
+            SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenImpersonation,
+            TokenIntegrityLevel, TokenUIAccess,
+        },
+        System::{
+            Com::*,
+            IO::*,
+            JobObjects::*,
+            SystemServices::{MAXIMUM_ALLOWED, SE_GROUP_INTEGRITY},
+            Threading::*,
+        },
         UI::{
-            Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager},
-            WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
+            Shell::{
+                AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                ShellExecuteExW,
+            },
+            WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
         },
     },
-    core::{PCWSTR, PWSTR},
+    core::{HRESULT, PCWSTR, PWSTR},
 };
 
 const MAX_APPS: usize = 32;
@@ -40,6 +60,23 @@ pub(crate) struct LaunchGrants {
 pub(crate) enum LaunchSource<'a> {
     Launcher(&'a str),
     Path(&'a str),
+}
+
+pub(crate) enum ElevatedOutcome {
+    Started(Option<native::ProcessLease>),
+    Cancelled,
+    Failed(anyhow::Error),
+}
+
+pub(crate) struct PendingElevation {
+    pub launcher_id: Option<String>,
+    pub label: String,
+    pub receiver: std::sync::mpsc::Receiver<ElevatedOutcome>,
+}
+
+pub(crate) enum LaunchOutcome {
+    Launched(AppInfo),
+    Elevating(PendingElevation),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -576,6 +613,176 @@ impl Applications {
         Some(HandoffTarget::Executable(resolved))
     }
 
+    pub fn launch_or_elevate(
+        &mut self,
+        id: u64,
+        source: LaunchSource<'_>,
+        elevating_count: usize,
+        wake_thread: u32,
+        wake_message: u32,
+    ) -> Result<LaunchOutcome> {
+        ensure!(
+            self.apps.len().saturating_add(elevating_count) < MAX_APPS,
+            "active APP limit reached"
+        );
+        match self.launch(
+            id,
+            match &source {
+                LaunchSource::Launcher(s) => LaunchSource::Launcher(s),
+                LaunchSource::Path(p) => LaunchSource::Path(p),
+            },
+        ) {
+            Ok(info) => Ok(LaunchOutcome::Launched(info)),
+            Err(error) if is_elevation_required(&error) => {
+                let elevation = self.spawn_elevated_worker(source, wake_thread, wake_message)?;
+                Ok(LaunchOutcome::Elevating(elevation))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn spawn_elevated_worker(
+        &self,
+        source: LaunchSource<'_>,
+        wake_thread: u32,
+        wake_message: u32,
+    ) -> Result<PendingElevation> {
+        let configured =
+            matches!(source, LaunchSource::Launcher(id) if self.launchers.contains_key(id));
+        let (launcher_id, label, executable, arguments, directory) = match source {
+            LaunchSource::Launcher(launcher_id) => {
+                let launcher = self.launcher(launcher_id).context("unknown launcher ID")?;
+                if configured {
+                    launcher.validate()?;
+                }
+                match &launcher.target {
+                    LauncherTarget::Executable {
+                        executable,
+                        arguments,
+                        directory,
+                    } => (
+                        Some(launcher_id.to_owned()),
+                        launcher.label.clone(),
+                        executable.clone(),
+                        arguments.clone(),
+                        directory
+                            .clone()
+                            .or_else(|| executable.parent().map(Path::to_path_buf)),
+                    ),
+                    LauncherTarget::AppUserModelId(_) => {
+                        anyhow::bail!("packaged application activation does not use Shell runas")
+                    }
+                }
+            }
+            LaunchSource::Path(path) => {
+                ensure!(self.launch_by_path, "launch by path is disabled");
+                anyremote_session::validate_executable_path(path)?;
+                let executable = PathBuf::from(path);
+                let label = executable
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .filter(|label| !label.is_empty() && label.len() <= 1024)
+                    .context("invalid application name")?
+                    .to_owned();
+                let dir = executable.parent().map(Path::to_path_buf);
+                (None, label, executable, Vec::new(), dir)
+            }
+        };
+
+        let pins = if configured {
+            None
+        } else {
+            let image = crate::local_executable::Image::open(&executable)?;
+            let dir_pin = directory
+                .as_deref()
+                .filter(|dir| Some(*dir) != executable.parent())
+                .map(|dir| {
+                    crate::local_executable::retain(dir, true, false)
+                        .context("local application working directory is unavailable")
+                })
+                .transpose()?;
+            Some((image, dir_pin))
+        };
+
+        let shell_exe = crate::broker_launch::shell_path(&executable)?;
+        let exe_wide = wide(shell_exe.as_os_str())?;
+        let params_wide = arguments_line(&arguments)?;
+        let dir_wide = directory
+            .as_deref()
+            .map(|p| crate::broker_launch::shell_path(p).and_then(|sp| wide(sp.as_os_str())))
+            .transpose()?;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("anyremote-elevated-launch".into())
+            .spawn(move || {
+                let _retained_pins = pins;
+                let outcome = run_shell_elevate(&exe_wide, &params_wide, dir_wide.as_deref());
+                let _ = tx.send(outcome);
+                if wake_thread != 0 {
+                    native::wake_thread(wake_thread, wake_message);
+                }
+            })
+            .context("start elevated launch worker")?;
+
+        Ok(PendingElevation {
+            launcher_id,
+            label,
+            receiver: rx,
+        })
+    }
+
+    pub fn complete_elevated(
+        &mut self,
+        id: u64,
+        elevating_remaining: usize,
+        launcher_id: Option<String>,
+        label: String,
+        lease: Option<native::ProcessLease>,
+    ) -> Result<(AppInfo, bool)> {
+        ensure!(
+            self.apps.len().saturating_add(elevating_remaining) < MAX_APPS,
+            "active APP limit reached"
+        );
+        if let Some(lease) = lease {
+            let pid = lease.pid();
+            let watch = ProcessExitWatch::new(&lease, self.notifications.port.clone(), id)?;
+            let mut members = BTreeMap::new();
+            members.insert(pid, lease.duplicate()?);
+            let info = AppInfo {
+                app_id: id,
+                launcher_id,
+                label,
+                process_id: Some(pid),
+                state: AppState::Running,
+            };
+            self.apps.insert(
+                id,
+                Application {
+                    info: info.clone(),
+                    lifetime: Lifetime::Process {
+                        lease,
+                        _watch: watch,
+                    },
+                    members,
+                },
+            );
+            self.notifications.changed.store(true, Ordering::Release);
+            Ok((info, true))
+        } else {
+            Ok((
+                AppInfo {
+                    app_id: id,
+                    launcher_id,
+                    label,
+                    process_id: None,
+                    state: AppState::Running,
+                },
+                false,
+            ))
+        }
+    }
+
     pub fn launch(&mut self, id: u64, source: LaunchSource<'_>) -> Result<AppInfo> {
         ensure!(self.apps.len() < MAX_APPS, "active APP limit reached");
         let configured =
@@ -716,26 +923,29 @@ impl Applications {
             wShowWindow: windows::Win32::UI::WindowsAndMessaging::SW_HIDE.0 as u16,
             ..startup
         };
-        // SAFETY: explicit executable and bounded Windows-quoted command line;
-        // generic handle inheritance is disabled. An independent console also
-        // prevents console APPs retaining the host's redirected standard pipes;
-        // GUI-subsystem APPs do not acquire a console. Suspension closes the
-        // process-to-job race.
-        unsafe {
-            CreateProcessW(
-                PCWSTR(executable.as_ptr()),
-                Some(PWSTR(command.as_mut_ptr())),
-                None,
-                None,
-                false,
-                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
-                None,
-                directory
-                    .as_ref()
-                    .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-                &startup,
-                &mut process,
-            )?;
+        // Impersonating a Medium-IL non-UIAccess token ensures AppExecLink /
+        // packaged COM broker handoffs (such as Windows 11 Notepad and Windows
+        // Terminal) never inherit the host's UIAccess integrity level.
+        {
+            let _medium = MediumUserImpersonation::enter()?;
+            // SAFETY: explicit executable and bounded Windows-quoted command line;
+            // generic handle inheritance is disabled.
+            unsafe {
+                CreateProcessW(
+                    PCWSTR(executable.as_ptr()),
+                    Some(PWSTR(command.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
+                    None,
+                    directory
+                        .as_ref()
+                        .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                    &startup,
+                    &mut process,
+                )?;
+            }
         }
         let root = Handle(process.hProcess);
         let thread = Handle(process.hThread);
@@ -832,6 +1042,8 @@ fn activate_packaged_application(aumid: &str) -> Result<u32> {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
 
+    let _medium = MediumUserImpersonation::enter()?;
+
     // SAFETY: instantiates the system's out-of-proc ApplicationActivationManager COM server.
     let manager: IApplicationActivationManager = unsafe {
         CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
@@ -891,6 +1103,246 @@ fn command_line(executable: &Path, arguments: &[String]) -> Result<Vec<u16>> {
     );
     output.push(0);
     Ok(output)
+}
+
+fn arguments_line(arguments: &[String]) -> Result<Vec<u16>> {
+    let mut output = Vec::new();
+    for (index, arg) in arguments.iter().enumerate() {
+        if index > 0 {
+            output.push(b' ' as u16);
+        }
+        quote(OsStr::new(arg), &mut output);
+    }
+    ensure!(
+        !output.contains(&0) && output.len() < 32767,
+        "APP arguments exceed Windows limit"
+    );
+    output.push(0);
+    Ok(output)
+}
+
+fn is_elevation_required(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|native| native.code() == HRESULT::from_win32(ERROR_ELEVATION_REQUIRED.0))
+}
+
+fn run_shell_elevate(
+    executable: &[u16],
+    parameters: &[u16],
+    directory: Option<&[u16]>,
+) -> ElevatedOutcome {
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: balances CoInitializeEx on this dedicated worker thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+    // SAFETY: initializes a private STA on this dedicated worker thread for ShellExecuteExW.
+    let com_init =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok() };
+    if let Err(error) = com_init {
+        return ElevatedOutcome::Failed(error.into());
+    }
+    let _apartment = Apartment;
+
+    // SAFETY: allows the UAC prompt and resulting elevated GUI application to take foreground.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    let _medium = match MediumUserImpersonation::enter() {
+        Ok(guard) => guard,
+        Err(error) => return ElevatedOutcome::Failed(error),
+    };
+
+    let verb: [u16; 6] = [
+        b'r' as u16,
+        b'u' as u16,
+        b'n' as u16,
+        b'a' as u16,
+        b's' as u16,
+        0,
+    ];
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(executable.as_ptr()),
+        lpParameters: if parameters.len() > 1 {
+            PCWSTR(parameters.as_ptr())
+        } else {
+            PCWSTR::null()
+        },
+        lpDirectory: directory.map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: all UTF-16 buffers outlive this synchronous ShellExecuteExW call.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+        if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return ElevatedOutcome::Cancelled;
+        }
+        return ElevatedOutcome::Failed(
+            anyhow::Error::from(error).context("launch elevated application"),
+        );
+    }
+    if info.hProcess.is_invalid() || info.hProcess.0.is_null() {
+        return ElevatedOutcome::Started(None);
+    }
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS transferred ownership of info.hProcess to us.
+    match unsafe { native::ProcessLease::from_owned_raw(info.hProcess) } {
+        Ok(lease) => ElevatedOutcome::Started(Some(lease)),
+        Err(error) => ElevatedOutcome::Failed(error),
+    }
+}
+
+/// Temporarily impersonates a Medium-integrity (`S-1-16-8192`), non-UIAccess
+/// token on the calling thread whenever the host itself runs with
+/// `TokenUIAccess = 1` (`S-1-16-12304`). This prevents `DcomLaunch` / `AppInfo`
+/// from propagating UIAccess to MSIX or `AppExecLink` user applications.
+struct MediumUserImpersonation {
+    active: bool,
+}
+
+impl MediumUserImpersonation {
+    fn enter() -> Result<Self> {
+        use std::mem::size_of;
+        let mut proc_token = HANDLE::default();
+        // SAFETY: open current process primary token for read + duplicate.
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut proc_token,
+            )
+            .context("open current process token")?;
+        }
+        let proc_token = Handle(proc_token);
+
+        let mut ui_access = 0u32;
+        let mut ret_len = 0u32;
+        // SAFETY: read 4-byte TokenUIAccess flag.
+        unsafe {
+            GetTokenInformation(
+                proc_token.0,
+                TokenUIAccess,
+                Some((&raw mut ui_access).cast()),
+                size_of::<u32>() as u32,
+                &mut ret_len,
+            )
+            .context("query host TokenUIAccess")?;
+        }
+        if ui_access == 0 {
+            return Ok(Self { active: false });
+        }
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        // SAFETY: read TokenElevation structure.
+        unsafe {
+            GetTokenInformation(
+                proc_token.0,
+                TokenElevation,
+                Some((&raw mut elevation).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .context("query host TokenElevation")?;
+        }
+        if elevation.TokenIsElevated != 0 {
+            return Ok(Self { active: false });
+        }
+
+        let mut imp = HANDLE::default();
+        // SAFETY: duplicate process token into a thread impersonation token.
+        unsafe {
+            DuplicateTokenEx(
+                proc_token.0,
+                TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+                None,
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut imp,
+            )
+            .context("duplicate medium impersonation token")?;
+        }
+        let imp = Handle(imp);
+
+        let zero = 0u32;
+        // SAFETY: clear TokenUIAccess on the duplicated impersonation token.
+        unsafe {
+            SetTokenInformation(
+                imp.0,
+                TokenUIAccess,
+                (&raw const zero).cast(),
+                size_of::<u32>() as u32,
+            )
+            .context("clear TokenUIAccess on application impersonation token")?;
+        }
+
+        let sid_wide = wide(OsStr::new("S-1-16-8192"))?;
+        let mut raw_sid = PSID::default();
+        // SAFETY: parse Medium mandatory integrity SID; freed via LocalFree on drop.
+        unsafe {
+            ConvertStringSidToSidW(PCWSTR(sid_wide.as_ptr()), &mut raw_sid)
+                .context("parse Medium integrity SID")?;
+        }
+        struct SidGuard(PSID);
+        impl Drop for SidGuard {
+            fn drop(&mut self) {
+                // SAFETY: ConvertStringSidToSidW allocated raw_sid with LocalAlloc.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+        let _sid_guard = SidGuard(raw_sid);
+
+        // SAFETY: raw_sid is valid for GetLengthSid.
+        let sid_len = unsafe { GetLengthSid(raw_sid) } as usize;
+        let header_len = size_of::<TOKEN_MANDATORY_LABEL>();
+        let total_bytes = header_len + sid_len;
+        let mut storage = vec![0usize; total_bytes.div_ceil(size_of::<usize>())];
+        // SAFETY: contiguous aligned buffer containing TOKEN_MANDATORY_LABEL + SID bytes.
+        unsafe {
+            let base_ptr = storage.as_mut_ptr().cast::<u8>();
+            let sid_dst = base_ptr.add(header_len);
+            std::ptr::copy_nonoverlapping(raw_sid.0.cast::<u8>(), sid_dst, sid_len);
+            storage
+                .as_mut_ptr()
+                .cast::<TOKEN_MANDATORY_LABEL>()
+                .write(TOKEN_MANDATORY_LABEL {
+                    Label: SID_AND_ATTRIBUTES {
+                        Sid: PSID(sid_dst.cast()),
+                        Attributes: SE_GROUP_INTEGRITY as u32,
+                    },
+                });
+            SetTokenInformation(
+                imp.0,
+                TokenIntegrityLevel,
+                storage.as_ptr().cast(),
+                total_bytes as u32,
+            )
+            .context("lower application impersonation token to Medium integrity")?;
+
+            SetThreadToken(None, Some(imp.0)).context("apply Medium thread impersonation")?;
+        }
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for MediumUserImpersonation {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: revert temporary Medium impersonation on the calling thread.
+            unsafe {
+                let _ = SetThreadToken(None, None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

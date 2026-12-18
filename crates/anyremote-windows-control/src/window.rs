@@ -460,6 +460,18 @@ impl WindowTracker {
         Self::track_shared(&self.shared, hwnd)
     }
 
+    /// Observe a native window's lifetime and physical geometry without writing
+    /// a private `SetPropW` window property.
+    ///
+    /// Use this in lower-integrity capture or thumbnail helper processes that
+    /// observe higher-integrity windows across UIPI when a supervisor already
+    /// owns the authoritative marked lease. Read-only leases retain the target
+    /// process handle, thread ID, desktop containment, and `WinEvent` tracking,
+    /// and are rejected if passed to [`crate::WindowController`] or input capture.
+    pub fn track_read_only(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
+        Self::track_shared_mode(&self.shared, hwnd, false)
+    }
+
     /// Enumerate top-level windows on the original desktop, without APP filtering.
     ///
     /// Successful entries retain the same strong identities as [`Self::track`].
@@ -477,6 +489,14 @@ impl WindowTracker {
     }
 
     pub(crate) fn track_shared(shared: &Arc<Shared>, hwnd: HWND) -> Result<TrackedWindow, Error> {
+        Self::track_shared_mode(shared, hwnd, true)
+    }
+
+    fn track_shared_mode(
+        shared: &Arc<Shared>,
+        hwnd: HWND,
+        marked: bool,
+    ) -> Result<TrackedWindow, Error> {
         let _registration = shared
             .registration
             .lock()
@@ -492,7 +512,9 @@ impl WindowTracker {
             .windows
             .get(&(hwnd.0 as usize))
             .and_then(|entry| entry.lease.upgrade());
-        if let Some(lease) = existing {
+        if let Some(lease) = existing
+            && (!marked || lease.marked)
+        {
             let existing = TrackedWindow(lease);
             if existing.validate().is_ok() {
                 return Ok(existing);
@@ -539,21 +561,24 @@ impl WindowTracker {
             id,
             cookie,
             property,
+            marked,
             retired: AtomicBool::new(false),
             events: Arc::new(AtomicU64::new(revision)),
             geometry: Mutex::new(None),
         });
         lease.validate_native(false)?;
-        // SAFETY: Property name is NUL terminated. Cookie is an opaque nonzero value, not a pointer to dereference.
-        unsafe {
-            SetPropW(
-                hwnd,
-                PCWSTR(lease.property.as_ptr()),
-                Some(HANDLE(cookie as *mut _)),
-            )
+        if marked {
+            // SAFETY: Property name is NUL terminated. Cookie is an opaque nonzero value, not a pointer to dereference.
+            unsafe {
+                SetPropW(
+                    hwnd,
+                    PCWSTR(lease.property.as_ptr()),
+                    Some(HANDLE(cookie as *mut _)),
+                )
+            }
+            .map_err(|e| Error::native("mark controlled window lifetime", e))?;
+            lease.validate_native(true)?;
         }
-        .map_err(|e| Error::native("mark controlled window lifetime", e))?;
-        lease.validate_native(true)?;
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             check_state(&state)?;
@@ -705,14 +730,26 @@ impl TrackedWindow {
         shared.notify();
     }
 
+    pub(crate) fn ensure_marked(&self) -> Result<(), Error> {
+        if self.0.marked {
+            Ok(())
+        } else {
+            Err(Error::InvalidTarget(
+                "read-only window lease cannot authorize input",
+            ))
+        }
+    }
+
     // Capture-only input provenance is prepared while the ordinary window is
     // valid, then retains this process/desktop even if that HWND is destroyed.
     pub(crate) fn pointer_origin_identity(&self) -> Result<(u32, u32, Arc<Desktop>), Error> {
+        self.ensure_marked()?;
         self.validate()?;
         Ok((self.0.pid, self.0.thread_id, self.0.shared.desktop.clone()))
     }
 
     pub(crate) fn capture_marker(&self) -> Result<(Vec<u16>, usize), Error> {
+        self.ensure_marked()?;
         let id = next_id()?;
         let cookie = usize::try_from(id).map_err(|_| Error::ObservationLost)?;
         let mut property = self.0.property[..self.0.property.len() - 1].to_vec();
@@ -725,6 +762,7 @@ impl TrackedWindow {
     }
 
     pub(crate) fn validate_cleanup_identity(&self) -> Result<(), Error> {
+        self.ensure_marked()?;
         // Unlike cancellation of an ended original target, authorizing the
         // currently observed capture HWND requires a still-live strong identity.
         self.0.validate_native(true)
@@ -732,6 +770,7 @@ impl TrackedWindow {
 
     // Cleanup may outlive the observer, but never the original native identity.
     pub(crate) fn capture_for_cleanup(&self) -> Result<Option<HWND>, Error> {
+        self.ensure_marked()?;
         if self.0.original_ended() {
             return Ok(None);
         }
@@ -749,6 +788,7 @@ impl TrackedWindow {
 
     // Short-lived owner-family members use the same strong lifetime registry.
     pub(crate) fn track_related(&self, hwnd: HWND) -> Result<Self, Error> {
+        self.ensure_marked()?;
         self.validate()?;
         WindowTracker::track_shared(&self.0.shared, hwnd)
     }
@@ -794,7 +834,7 @@ impl TrackedWindow {
     /// Reject a stopped observer, exited process, replaced window or missing lifetime marker.
     pub fn validate(&self) -> Result<(), Error> {
         self.0.shared.check()?;
-        self.0.validate_native(true)?;
+        self.0.validate_native(self.0.marked)?;
         self.0.shared.check()
     }
 
@@ -803,6 +843,7 @@ impl TrackedWindow {
     /// the original process and marker. A synchronous cancellation is not proof
     /// that an earlier SendInput DOWN has already been consumed by the APP.
     pub(crate) fn cancel_capture(&self) -> Result<(), Error> {
+        self.ensure_marked()?;
         if self.0.original_ended() {
             return Ok(());
         }
@@ -965,6 +1006,7 @@ struct Lease {
     id: WindowId,
     cookie: usize,
     property: Vec<u16>,
+    marked: bool,
     retired: AtomicBool,
     events: Arc<AtomicU64>,
     geometry: Mutex<Option<WindowSnapshot>>,
@@ -1008,7 +1050,7 @@ impl Lease {
     }
 
     fn remove_marker(&self) {
-        if !self.identity_matches(true) {
+        if !self.marked || !self.identity_matches(true) {
             return;
         }
         // SAFETY: The exact owned marker was just checked; another window's different marker is never intentionally removed.
@@ -1296,6 +1338,7 @@ pub(crate) mod tests {
             id: WindowId(1),
             cookie: 1,
             property: vec![0],
+            marked: true,
             retired: AtomicBool::new(false),
             events: Arc::new(AtomicU64::new(1)),
             geometry: Mutex::new(None),
@@ -1307,6 +1350,49 @@ pub(crate) mod tests {
             target.validate_cleanup_identity(),
             Err(Error::StaleTarget)
         ));
+    }
+
+    #[test]
+    fn read_only_lease_observes_without_property_and_cannot_authorize_input() {
+        let tracker = WindowTracker::new().unwrap();
+        // SAFETY: hidden top-level STATIC window owned and destroyed by this test thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let ro = tracker.track_read_only(hwnd).unwrap();
+        assert!(ro.validate().is_ok());
+        // SAFETY: read property on owned test HWND.
+        let prop = unsafe { GetPropW(hwnd, PCWSTR(ro.0.property.as_ptr())) };
+        assert!(prop.0.is_null());
+        assert!(matches!(ro.ensure_marked(), Err(Error::InvalidTarget(_))));
+        assert!(matches!(ro.capture_marker(), Err(Error::InvalidTarget(_))));
+
+        // Upgrading to a full control lease installs the private property marker.
+        let full = tracker.track(hwnd).unwrap();
+        assert_ne!(full.id(), ro.id());
+        assert!(full.ensure_marked().is_ok());
+        assert!(full.validate().is_ok());
+        drop(full);
+        drop(ro);
+        drop(tracker);
+        // SAFETY: destroy owned test HWND.
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 
     pub(crate) fn snapshot() -> WindowSnapshot {

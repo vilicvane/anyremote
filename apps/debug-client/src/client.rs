@@ -1574,10 +1574,10 @@ impl Client {
                     crate::core::ViewAction::Select(_) | crate::core::ViewAction::OpenWindow(_)
                 ) && self.core.remote_allowed()
                     && self.core.connection_id == Some(connection_id)
-                    && !self.core.switching.busy()
-                    && !self.core.view_transition()
                     && !self.core.duplicate(id)
-                    && self.host_view_busy()
+                    && (self.core.switching.busy()
+                        || self.core.view_transition()
+                        || self.host_view_busy())
                 {
                     self.defer_api_view(id, connection_id, action);
                 } else if let Err(error) =

@@ -41,6 +41,18 @@ impl ProcessLease {
         }?;
         Ok(Self { handle, pid })
     }
+    /// Adopt an owned process handle (such as `SHELLEXECUTEINFOW::hProcess`
+    /// created with `SEE_MASK_NOCLOSEPROCESS`). Always takes ownership of `handle`.
+    ///
+    /// # Safety
+    /// `handle` must be a valid owned process handle granting query and synchronize rights.
+    pub unsafe fn from_owned_raw(handle: windows::Win32::Foundation::HANDLE) -> Result<Self> {
+        // SAFETY: caller transferred ownership of `handle`; wrap immediately so error paths close it.
+        let pid = unsafe { windows::Win32::System::Threading::GetProcessId(handle) };
+        let lease = Self { handle, pid };
+        ensure!(pid != 0, "cannot query PID of adopted process handle");
+        Ok(lease)
+    }
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -91,6 +103,9 @@ impl Drop for ProcessLease {
         }
     }
 }
+
+// SAFETY: ProcessLease owns an independent kernel process handle with no thread affinity.
+unsafe impl Send for ProcessLease {}
 pub(crate) fn trace(stage: &str, attachment: Option<u64>) {
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)

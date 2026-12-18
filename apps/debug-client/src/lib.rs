@@ -38,6 +38,8 @@ mod presenter;
 #[cfg(any(windows, test))]
 mod related_windows;
 #[cfg(windows)]
+mod uac_view;
+#[cfg(windows)]
 mod viewer;
 #[cfg(any(windows, test))]
 mod viewport;
@@ -58,6 +60,8 @@ pub use embedded::{
     DisplayFocus, EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent,
     WindowPresentation,
 };
+#[cfg(windows)]
+pub use uac_view::is_uac_viewer_window;
 #[cfg(windows)]
 pub use viewer::mapped_window_client_point;
 

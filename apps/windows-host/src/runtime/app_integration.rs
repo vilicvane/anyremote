@@ -22,6 +22,14 @@ pub(super) struct LaunchHandoff {
     deadline: Option<Instant>,
 }
 
+pub(super) struct ElevatingLaunch {
+    info: anyremote_session::AppInfo,
+    handoff_target: Option<HandoffTarget>,
+    prior_windows: HashSet<u64>,
+    receiver: std::sync::mpsc::Receiver<crate::applications::ElevatedOutcome>,
+    ready_outcome: Option<crate::applications::ElevatedOutcome>,
+}
+
 pub(super) struct PendingLaunch {
     pub(super) connection: u64,
     request: ControlRequest,
@@ -155,6 +163,11 @@ impl Runtime {
                         && apps.len() < 64
                     {
                         apps.push(handoff.info.clone());
+                    }
+                }
+                for elevating in self.elevating_launches.values() {
+                    if !apps.iter().any(|a| a.app_id == elevating.info.app_id) && apps.len() < 64 {
+                        apps.push(elevating.info.clone());
                     }
                 }
                 self.control_event(
@@ -424,26 +437,62 @@ impl Runtime {
             .then(|| self.applications.handoff_target(&source))
             .flatten();
         let id = self.catalog.reserve_managed()?;
-        let app = match self.applications.launch(id, source) {
-            Ok(app) => app,
+        let outcome = match self.applications.launch_or_elevate(
+            id,
+            source,
+            self.elevating_launches.len(),
+            self.thread_id,
+            WAKE,
+        ) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 self.catalog.retire_managed(id);
                 return Err(error);
             }
         };
-        if let Some(target) = handoff_target {
-            self.launch_handoffs.insert(
-                id,
-                LaunchHandoff {
-                    info: app.clone(),
-                    target,
-                    prior_windows,
-                    exited_at: None,
-                    exit_code: None,
-                    deadline: None,
-                },
-            );
-        }
+        let app = match outcome {
+            crate::applications::LaunchOutcome::Launched(app) => {
+                if let Some(target) = handoff_target {
+                    self.launch_handoffs.insert(
+                        id,
+                        LaunchHandoff {
+                            info: app.clone(),
+                            target,
+                            prior_windows,
+                            exited_at: None,
+                            exit_code: None,
+                            deadline: None,
+                        },
+                    );
+                }
+                app
+            }
+            crate::applications::LaunchOutcome::Elevating(pending) => {
+                self.last_ordinary_owner = Some(connection);
+                // See project-memory Record 93: emit Starting immediately so the
+                // client acknowledges the request before WinSta0\Winlogon suspends
+                // ordinary desktop authority, then report Running or exit 1223
+                // after the remote UAC prompt completes.
+                let starting = anyremote_session::AppInfo {
+                    app_id: id,
+                    launcher_id: pending.launcher_id,
+                    label: pending.label,
+                    process_id: None,
+                    state: anyremote_session::AppState::Starting,
+                };
+                self.elevating_launches.insert(
+                    id,
+                    ElevatingLaunch {
+                        info: starting.clone(),
+                        handoff_target,
+                        prior_windows,
+                        receiver: pending.receiver,
+                        ready_outcome: None,
+                    },
+                );
+                starting
+            }
+        };
         self.control_event(
             connection,
             ServerEvent::AppLaunched {
@@ -457,6 +506,114 @@ impl Runtime {
         self.observe();
         self.advance_launch_handoffs();
         Ok(())
+    }
+
+    pub(super) fn advance_elevating_launches(&mut self) {
+        if self.elevating_launches.is_empty() {
+            return;
+        }
+        for pending in self.elevating_launches.values_mut() {
+            if pending.ready_outcome.is_none()
+                && let Ok(outcome) = pending.receiver.try_recv()
+            {
+                pending.ready_outcome = Some(outcome);
+            }
+        }
+        let ids: Vec<u64> = self
+            .elevating_launches
+            .iter()
+            .filter_map(|(&id, p)| p.ready_outcome.is_some().then_some(id))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut started_any = false;
+        for app_id in ids {
+            let needs_ordinary_ready = matches!(
+                self.elevating_launches
+                    .get(&app_id)
+                    .and_then(|p| p.ready_outcome.as_ref()),
+                Some(crate::applications::ElevatedOutcome::Started(_))
+            );
+            if needs_ordinary_ready && self.authority.allowed() && !self.ordinary_desktop_ready() {
+                continue;
+            }
+            let Some(mut finished) = self.elevating_launches.remove(&app_id) else {
+                continue;
+            };
+            let Some(outcome) = finished.ready_outcome.take() else {
+                continue;
+            };
+            match outcome {
+                crate::applications::ElevatedOutcome::Cancelled => {
+                    self.catalog.retire_managed(app_id);
+                    self.broadcast(ServerEvent::AppExited {
+                        app_id,
+                        exit_code: Some(windows::Win32::Foundation::ERROR_CANCELLED.0),
+                    });
+                }
+                crate::applications::ElevatedOutcome::Failed(error) => {
+                    crate::diagnostic!("elevated APP launch failed: {error:#}");
+                    self.catalog.retire_managed(app_id);
+                    self.broadcast(ServerEvent::AppExited {
+                        app_id,
+                        exit_code: Some(1),
+                    });
+                }
+                crate::applications::ElevatedOutcome::Started(lease) => {
+                    if !self.authority.allowed() {
+                        self.catalog.retire_managed(app_id);
+                        self.broadcast(ServerEvent::AppExited {
+                            app_id,
+                            exit_code: None,
+                        });
+                        continue;
+                    }
+                    let remaining = self.elevating_launches.len();
+                    match self.applications.complete_elevated(
+                        app_id,
+                        remaining,
+                        finished.info.launcher_id,
+                        finished.info.label,
+                        lease,
+                    ) {
+                        Ok((app, has_process)) => {
+                            if let Some(target) = finished.handoff_target {
+                                let now = Instant::now();
+                                self.launch_handoffs.insert(
+                                    app_id,
+                                    LaunchHandoff {
+                                        info: app.clone(),
+                                        target,
+                                        prior_windows: finished.prior_windows,
+                                        exited_at: (!has_process).then_some(now),
+                                        exit_code: (!has_process).then_some(0),
+                                        deadline: (!has_process)
+                                            .then_some(now + HANDOFF_WINDOW_DEADLINE),
+                                    },
+                                );
+                            }
+                            self.broadcast(ServerEvent::AppChanged { app });
+                            started_any = true;
+                        }
+                        Err(error) => {
+                            crate::diagnostic!("adopt elevated APP failed: {error:#}");
+                            self.catalog.retire_managed(app_id);
+                            self.broadcast(ServerEvent::AppExited {
+                                app_id,
+                                exit_code: Some(1),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if started_any {
+            self.observe_apps(true);
+            self.observed = 0;
+            self.observe();
+            self.advance_launch_handoffs();
+        }
     }
 
     pub(super) fn observe_apps(&mut self, force: bool) {
@@ -529,7 +686,7 @@ impl Runtime {
         if self.launch_handoffs.is_empty() {
             return;
         }
-        if !self.desktop_authorized || !self.ordinary_desktop_ready() {
+        if !self.desktop_authorized || !self.authority.allowed() {
             let pending: Vec<u64> = self
                 .launch_handoffs
                 .iter()
@@ -545,6 +702,9 @@ impl Runtime {
                 self.observed = 0;
                 self.broadcast(ServerEvent::AppExited { app_id, exit_code });
             }
+            return;
+        }
+        if !self.ordinary_desktop_ready() {
             return;
         }
 

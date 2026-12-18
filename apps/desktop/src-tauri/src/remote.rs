@@ -518,7 +518,7 @@ impl Observer {
                 let mut observed = self.observed.lock().unwrap();
                 if observed.allowed && observed.connection.is_some_and(|(_, c)| c == connection_id)
                 {
-                    observed.launch.launched(id, app.app_id);
+                    observed.launch.launched(id, app.app_id, app.state);
                 }
             }
             EmbeddedEvent::AppExited {
@@ -527,8 +527,7 @@ impl Observer {
                 exit_code,
             } => {
                 let mut observed = self.observed.lock().unwrap();
-                if observed.allowed && observed.connection.is_some_and(|(_, c)| c == connection_id)
-                {
+                if observed.connection.is_some_and(|(_, c)| c == connection_id) {
                     observed.launch.exited(app_id, exit_code);
                 }
             }

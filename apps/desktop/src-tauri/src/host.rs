@@ -43,8 +43,9 @@ impl OpenReceipt {
                     .clone(),
                 origin,
                 move || {
+                    let fg = crate::launcher::foreground();
                     crate::launcher::activation() == activation
-                        && crate::launcher::foreground() == origin
+                        && (fg == origin || anyremote_debug_client::is_uac_viewer_window(fg))
                         && current()
                 },
             )

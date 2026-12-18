@@ -922,7 +922,7 @@ fn start_direct_host(
     );
     let mut launch = LaunchOptions::new(host_exe);
     launch.create_no_window = true;
-    launch.token_policy = TokenPolicy::RequireNonElevated;
+    launch.token_policy = TokenPolicy::RequireNonElevatedUiAccess;
     launch.args = vec![
         "--listen".into(),
         config.listen_address.clone().into(),
@@ -1136,6 +1136,11 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 });
             }
         })?;
+
+    let uac_supervisor = crate::uac_bridge::ServiceUacSupervisor::start(
+        protected_dir.join("bin").join("anyremote-windows-host.exe"),
+    )
+    .ok();
 
     let mut active: Option<ActiveChild> = None;
     let mut paused_takeover = false;
@@ -1368,6 +1373,27 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             }
         }
 
+        if let Some(uac) = &uac_supervisor {
+            let scope = match &active {
+                Some(ActiveChild::Direct { process, .. }) => {
+                    let id = process.identity();
+                    Some(crate::uac_bridge::SupervisedHost::Direct {
+                        pid: id.pid,
+                        created_100ns: id.creation_time_100ns,
+                        session_id: id.session.session_id,
+                        user_sid: id.session.user_sid.clone(),
+                    })
+                }
+                Some(ActiveChild::Exclusive { run_dir, .. }) => {
+                    Some(crate::uac_bridge::SupervisedHost::Exclusive {
+                        run_dir: run_dir.clone(),
+                    })
+                }
+                None => None,
+            };
+            uac.set_scope(scope);
+        }
+
         match &active {
             Some(ActiveChild::Direct { .. }) => publish_service_status(
                 &state_dir,
@@ -1411,6 +1437,9 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         let _ = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
     }
 
+    if let Some(uac) = &uac_supervisor {
+        uac.set_scope(None);
+    }
     let final_config: ServerConfig = fs::read(state_dir.join(SERVER_CONFIG_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())

@@ -88,7 +88,7 @@ fn capture(request: &Request, cancellation: HANDLE) -> Result<Option<Thumbnail>>
         Unavailable::Changed
     );
     let tracker = WindowTracker::new()?;
-    let target = tracker.track(HWND(request.facts.hwnd as usize as *mut _))?;
+    let target = tracker.track_read_only(HWND(request.facts.hwnd as usize as *mut _))?;
     let name = request
         .marker
         .encode_utf16()

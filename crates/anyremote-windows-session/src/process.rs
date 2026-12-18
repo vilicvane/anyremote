@@ -4,23 +4,30 @@ use crate::{
 use std::{ffi::OsString, os::windows::ffi::OsStrExt, path::PathBuf, time::Duration};
 use windows::{
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{HANDLE, HLOCAL, LocalFree},
         Security::{
-            TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation,
-            TokenIntegrityLevel,
+            Authorization::ConvertStringSidToSidW, DuplicateTokenEx, GetLengthSid, PSID,
+            SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ELEVATION,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenPrimary,
+            TokenUIAccess,
         },
         System::{
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
             RemoteDesktop::ProcessIdToSessionId,
-            SystemServices::SECURITY_MANDATORY_MEDIUM_RID,
+            SystemServices::{
+                MAXIMUM_ALLOWED, SE_GROUP_INTEGRITY, SECURITY_MANDATORY_HIGH_RID,
+                SECURITY_MANDATORY_MEDIUM_RID,
+            },
             Threading::*,
         },
     },
     core::{PCWSTR, PWSTR},
 };
 
+const UIACCESS_INTEGRITY_RID: u32 = SECURITY_MANDATORY_HIGH_RID as u32 + 0x10;
+
 /// Required privilege boundary for the target logon's WTS primary token.
-/// Policies never select a linked token, modify privileges or lower integrity.
+/// Policies never select a linked token, grant elevation or lower integrity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TokenPolicy {
     /// Require `TokenElevation == false` and mandatory integrity at most medium
@@ -28,6 +35,16 @@ pub enum TokenPolicy {
     /// and system integrity are rejected. This is a check, not a sandbox.
     #[default]
     RequireNonElevated,
+    /// Require the session's WTS primary token to satisfy
+    /// [`Self::RequireNonElevated`], then duplicate it with `TokenUIAccess = 1`
+    /// and Windows's interactive UIAccess mandatory integrity (`0x3010`,
+    /// `S-1-16-12304`) before creation. The launched process remains
+    /// non-elevated (`TokenElevation == false`): child processes spawned via
+    /// ordinary `CreateProcessW` automatically revert to medium integrity
+    /// (`0x2000`) with `TokenUIAccess == 0`, while User32 UIPI permits window
+    /// observation, placement and input across split-token high-integrity
+    /// windows on the same interactive desktop.
+    RequireNonElevatedUiAccess,
     /// Use the exact WTS primary token, including any elevation/integrity it
     /// already has. This explicit opt-in does not inherit the broker's token.
     SessionPrimary,
@@ -164,11 +181,23 @@ impl Session {
         let cwd = native::wide(cwd.as_os_str())?;
         let mut command = command_line(options)?;
         let before = self.read()?;
-        let token = native::session_token(self.id())?;
-        if native::identity(native::handle(&token), &before)? != *self.identity() {
+        let base_token = native::session_token(self.id())?;
+        if native::identity(native::handle(&base_token), &before)? != *self.identity() {
             return Err(Error::StaleSession);
         }
-        validate_token_policy(native::handle(&token), options.token_policy)?;
+        let token = match options.token_policy {
+            TokenPolicy::RequireNonElevatedUiAccess => {
+                validate_token_policy(
+                    native::handle(&base_token),
+                    TokenPolicy::RequireNonElevated,
+                )?;
+                duplicate_uiaccess_token(native::handle(&base_token))?
+            }
+            policy => {
+                validate_token_policy(native::handle(&base_token), policy)?;
+                base_token
+            }
+        };
         let mut environment = std::ptr::null_mut();
         // SAFETY: Obtains a new user-specific environment without inheriting the
         // coordinator environment. Token remains live throughout process creation.
@@ -288,16 +317,99 @@ fn process_identity(
     })
 }
 
+fn duplicate_uiaccess_token(
+    base_token: HANDLE,
+) -> Result<std::os::windows::io::OwnedHandle, Error> {
+    let mut duplicated = HANDLE::default();
+    // SAFETY: Duplicates the verified primary user token without elevation.
+    unsafe {
+        DuplicateTokenEx(
+            base_token,
+            TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut duplicated,
+        )
+    }
+    .map_err(|e| Error::native("duplicate session user token for UIAccess", e))?;
+    let duplicated = native::own(duplicated);
+    let ui_access: u32 = 1;
+    // SAFETY: LocalSystem with SeTcbPrivilege sets TokenUIAccess on the owned primary token.
+    unsafe {
+        SetTokenInformation(
+            native::handle(&duplicated),
+            TokenUIAccess,
+            (&raw const ui_access).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .map_err(|e| Error::native("enable TokenUIAccess on session token", e))?;
+
+    let sid_text = native::wide(std::ffi::OsStr::new("S-1-16-12304"))?;
+    let mut raw_sid = PSID::default();
+    // SAFETY: sid_text is NUL-terminated; allocated SID is freed with LocalFree via Guard.
+    unsafe { ConvertStringSidToSidW(PCWSTR(sid_text.as_ptr()), &mut raw_sid) }
+        .map_err(|e| Error::native("parse UIAccess mandatory integrity SID", e))?;
+    struct SidGuard(PSID);
+    impl Drop for SidGuard {
+        fn drop(&mut self) {
+            // SAFETY: ConvertStringSidToSidW allocates raw_sid via LocalAlloc.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+    let _sid_guard = SidGuard(raw_sid);
+    // SAFETY: raw_sid was returned by ConvertStringSidToSidW and remains live.
+    let sid_len = unsafe { GetLengthSid(raw_sid) } as usize;
+    let header_len = size_of::<TOKEN_MANDATORY_LABEL>();
+    let total_bytes = header_len + sid_len;
+    let mut storage = vec![0usize; total_bytes.div_ceil(size_of::<usize>())];
+    // SAFETY: storage is pointer-aligned and holds TOKEN_MANDATORY_LABEL followed by the SID bytes.
+    unsafe {
+        let base_ptr = storage.as_mut_ptr().cast::<u8>();
+        let sid_dst = base_ptr.add(header_len);
+        std::ptr::copy_nonoverlapping(raw_sid.0.cast::<u8>(), sid_dst, sid_len);
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: windows::Win32::Security::SID_AND_ATTRIBUTES {
+                Sid: PSID(sid_dst.cast()),
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        storage
+            .as_mut_ptr()
+            .cast::<TOKEN_MANDATORY_LABEL>()
+            .write(label);
+        SetTokenInformation(
+            native::handle(&duplicated),
+            TokenIntegrityLevel,
+            storage.as_ptr().cast(),
+            total_bytes as u32,
+        )
+    }
+    .map_err(|e| Error::native("set UIAccess mandatory integrity level", e))?;
+
+    validate_token_policy(
+        native::handle(&duplicated),
+        TokenPolicy::RequireNonElevatedUiAccess,
+    )?;
+    Ok(duplicated)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TokenPermissions {
     elevated: bool,
+    ui_access: bool,
     integrity_rid: u32,
 }
 
 fn token_permissions(token: HANDLE) -> Result<TokenPermissions, Error> {
     let elevation = native::token_info(token, TokenElevation)?;
+    let ui_access = native::token_info(token, TokenUIAccess)?;
     let integrity = native::token_info(token, TokenIntegrityLevel)?;
     if elevation.len() * size_of::<usize>() < size_of::<TOKEN_ELEVATION>()
+        || ui_access.len() * size_of::<usize>() < size_of::<u32>()
         || integrity.len() * size_of::<usize>() < size_of::<TOKEN_MANDATORY_LABEL>()
     {
         return Err(Error::InvalidData(
@@ -307,6 +419,8 @@ fn token_permissions(token: HANDLE) -> Result<TokenPermissions, Error> {
     // SAFETY: Both native query buffers are aligned and contain the checked
     // structure for their requested token class. The SID stays in integrity.
     let elevated = unsafe { elevation.as_ptr().cast::<TOKEN_ELEVATION>().read() };
+    // SAFETY: TokenUIAccess returned at least one u32 in aligned storage.
+    let ui_access = unsafe { ui_access.as_ptr().cast::<u32>().read() } != 0;
     // SAFETY: The correctly sized native buffer remains alive while its SID is read.
     let label = unsafe { integrity.as_ptr().cast::<TOKEN_MANDATORY_LABEL>().read() };
     if label.Label.Sid.0.is_null() {
@@ -321,6 +435,7 @@ fn token_permissions(token: HANDLE) -> Result<TokenPermissions, Error> {
         .ok_or(Error::InvalidData("invalid mandatory integrity SID"))?;
     Ok(TokenPermissions {
         elevated: elevated.TokenIsElevated != 0,
+        ui_access,
         integrity_rid,
     })
 }
@@ -333,10 +448,20 @@ fn check_token_permissions(
     permissions: TokenPermissions,
     policy: TokenPolicy,
 ) -> Result<(), Error> {
-    if policy == TokenPolicy::RequireNonElevated
-        && (permissions.elevated
-            || permissions.integrity_rid > SECURITY_MANDATORY_MEDIUM_RID as u32)
-    {
+    let valid = match policy {
+        TokenPolicy::RequireNonElevated => {
+            !permissions.elevated
+                && !permissions.ui_access
+                && permissions.integrity_rid <= SECURITY_MANDATORY_MEDIUM_RID as u32
+        }
+        TokenPolicy::RequireNonElevatedUiAccess => {
+            !permissions.elevated
+                && permissions.ui_access
+                && permissions.integrity_rid == UIACCESS_INTEGRITY_RID
+        }
+        TokenPolicy::SessionPrimary => true,
+    };
+    if !valid {
         return Err(Error::TokenPolicyViolation {
             policy,
             elevated: permissions.elevated,

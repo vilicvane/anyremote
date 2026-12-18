@@ -254,10 +254,12 @@ fn shell_metadata_and_foreign_logon_never_create_desktop_grants() {
             },
             Login {
                 low: actual.low.wrapping_add(1),
+                linked: None,
                 ..actual.clone()
             },
             Login {
                 high: actual.high.wrapping_add(1),
+                linked: None,
                 ..actual.clone()
             },
             Login {
@@ -279,9 +281,12 @@ fn integrity_is_an_access_ceiling_not_a_logon_identity() {
     let host = Login {
         user: vec![1],
         integrity: 0x2000,
+        elevated: false,
+        ui_access: false,
         session: 1,
         low: 7,
         high: 0,
+        linked: Some((8, 0)),
     };
     for integrity in [0, 0x1000, 0x2000] {
         assert!(host.permits(&Login {
@@ -297,12 +302,37 @@ fn integrity_is_an_access_ceiling_not_a_logon_identity() {
     }
     let elevated = Login {
         integrity: 0x3000,
+        elevated: true,
         ..host.clone()
     };
     assert!(!elevated.permits(&elevated));
     assert!(!host.permits(&Login {
         low: 8,
         integrity: 0x1000,
+        ..host.clone()
+    }));
+
+    let uiaccess_host = Login {
+        integrity: 0x3010,
+        ui_access: true,
+        ..host.clone()
+    };
+    assert!(uiaccess_host.permits(&Login {
+        low: 8,
+        integrity: 0x3000,
+        elevated: true,
+        ..host.clone()
+    }));
+    assert!(!uiaccess_host.permits(&Login {
+        low: 8,
+        integrity: 0x4000,
+        elevated: true,
+        ..host.clone()
+    }));
+    assert!(!uiaccess_host.permits(&Login {
+        low: 9,
+        integrity: 0x3000,
+        elevated: true,
         ..host.clone()
     }));
 }

@@ -400,6 +400,7 @@ impl InputController {
         desktop.ensure_active()?;
         let initial = match &target {
             NativeTarget::Window(window) => {
+                window.ensure_marked()?;
                 window.validate()?;
                 vec![window.clone()]
             }
@@ -503,6 +504,7 @@ impl InputController {
                 ));
             }
             for (index, target) in targets.iter().enumerate() {
+                target.ensure_marked()?;
                 if !target.same_tracker(self.target()) {
                     return Err(Error::InvalidTarget("input scope spans window trackers"));
                 }

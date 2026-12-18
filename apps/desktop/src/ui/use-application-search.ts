@@ -63,11 +63,17 @@ export function useApplicationSearch(
     remotes.flatMap((backend) => {
       const { appSearch, launchScope } = backend.commands;
       return backend.status === 'online' && appSearch && launchScope
-        ? [launchScope]
+        ? [[backend.id, launchScope] as const]
         : [];
     }),
   );
-  const scopes = useMemo((): string[] => JSON.parse(scopeKey), [scopeKey]);
+  const targets = useMemo(
+    (): Array<readonly [string, string]> => JSON.parse(scopeKey),
+    [scopeKey],
+  );
+  const connectionKey = JSON.stringify(
+    remotes.map((backend) => [backend.id, backend.status === 'offline']),
+  );
   const term = query.trim();
   const enabled =
     !!term &&
@@ -75,17 +81,26 @@ export function useApplicationSearch(
     !!gateway.searchApplications &&
     !!gateway.launchApplication;
   const [attempt, setAttempt] = useState(0);
-  const key = JSON.stringify([scopeKey, enabled ? term : '', attempt]);
+  const queryKey = JSON.stringify([
+    connectionKey,
+    enabled ? term : '',
+    attempt,
+  ]);
+  const requestKey = JSON.stringify([scopeKey, queryKey]);
   const queue = useRef(new Map<string, PendingSearch>());
   const [state, setState] = useState<{
-    key: string;
+    queryKey: string;
     answers: Map<string, Answer>;
+    byBackend: Map<string, RemoteSearchResults>;
   }>();
-  const answers = state?.key === key ? state.answers : undefined;
+  const activeState = state?.queryKey === queryKey ? state : undefined;
+  const answers = activeState?.answers;
+
   useEffect(() => {
     if (!enabled) return;
     let current = true;
-    for (const scope of scopes) {
+    for (const [backendId, scope] of targets) {
+      if (answers?.has(scope)) continue;
       schedule(queue.current, scope, async () => {
         if (!current) return;
         let answer: Answer;
@@ -95,40 +110,56 @@ export function useApplicationSearch(
           answer = 'failed';
         }
         if (current)
-          setState((previous) => ({
-            key,
-            answers: new Map(previous?.key === key ? previous.answers : []).set(
+          setState((previous) => {
+            const sameQuery = previous?.queryKey === queryKey;
+            const nextAnswers = new Map(sameQuery ? previous.answers : []).set(
               scope,
               answer,
-            ),
-          }));
+            );
+            const nextByBackend = new Map(sameQuery ? previous.byBackend : []);
+            if (answer === 'failed') nextByBackend.delete(backendId);
+            else nextByBackend.set(backendId, answer);
+            return {
+              queryKey,
+              answers: nextAnswers,
+              byBackend: nextByBackend,
+            };
+          });
       });
     }
     return () => {
       current = false;
     };
-  }, [gateway, enabled, scopes, key, term]);
+  }, [gateway, enabled, targets, answers, queryKey, requestKey, term]);
+
   const applications = useMemo(
     () =>
       new Map(
-        Array.from(answers ?? []).flatMap(([scope, answer]) =>
-          answer === 'failed' ? [] : [[scope, answer.applications] as const],
-        ),
+        targets.flatMap(([backendId, scope]) => {
+          const answer = answers?.get(scope);
+          if (answer === 'failed') return [];
+          const resolved = answer ?? activeState?.byBackend.get(backendId);
+          return resolved ? [[scope, resolved.applications] as const] : [];
+        }),
       ),
-    [answers],
+    [targets, answers, activeState],
   );
+  const completedCount = targets.filter(([, scope]) =>
+    answers?.has(scope),
+  ).length;
   return {
     applications,
-    pending: enabled && scopes.length > (answers?.size ?? 0),
-    searchingMultiple: enabled && scopes.length > 1,
+    pending: enabled && targets.length > completedCount,
+    searchingMultiple: enabled && targets.length > 1,
     failed: remotes.filter(
       (backend) =>
         backend.commands.launchScope &&
         answers?.get(backend.commands.launchScope) === 'failed',
     ),
-    truncated: Array.from(answers?.values() ?? []).some(
-      (answer) => answer !== 'failed' && answer.truncated,
-    ),
+    truncated: targets.some(([, scope]) => {
+      const answer = answers?.get(scope);
+      return !!answer && answer !== 'failed' && answer.truncated;
+    }),
     retry: () => setAttempt((prior) => prior + 1),
   };
 }

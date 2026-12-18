@@ -53,10 +53,7 @@ export interface WindowAssets {
 }
 
 export type ExchangeAction =
-  | 'pushClipboard'
-  | 'pullClipboard'
-  | 'sendFiles'
-  | 'sendFolders';
+  'pushClipboard' | 'pullClipboard' | 'sendFiles' | 'sendFolders';
 export interface ClipboardExchange {
   start(
     token: string,
@@ -100,6 +97,8 @@ export interface ClientGateway {
   showLibrary(): Promise<void>;
   /** Switch the native entry window between transient search and regular pages. */
   setLauncherPage?(page: 'search' | 'remotes'): Promise<void>;
+  /** True while AnyRemote's own remote UAC secure-desktop window owns local focus. */
+  isUacPromptActive?(): Promise<boolean>;
   /** Dismiss the launcher without closing mappings or ending the session. */
   dismissLauncher(): Promise<void>;
   /** A native shortcut or entry point requested a fresh launcher interaction. */

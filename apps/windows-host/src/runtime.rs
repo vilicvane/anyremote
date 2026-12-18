@@ -128,6 +128,7 @@ pub(crate) struct Bridge {
     pub(crate) session_id: u64,
     pub(crate) targets: Vec<serde_json::Value>,
     pub(crate) webauthn_pipe: Option<crate::passkey_bridge::PipeEndpoint>,
+    pub(crate) uac_target: tokio::sync::watch::Receiver<Option<u64>>,
 }
 impl Bridge {
     pub(crate) async fn stopped(&self) {
@@ -218,6 +219,7 @@ struct Runtime {
     failed_clients: Vec<u64>,
     activation: Option<Activation>,
     workspace_launch: Option<app_integration::PendingLaunch>,
+    elevating_launches: HashMap<u64, app_integration::ElevatingLaunch>,
     launch_handoffs: HashMap<u64, app_integration::LaunchHandoff>,
     handoff_adopted_apps: std::collections::BTreeMap<u64, anyremote_session::AppInfo>,
     viewport: viewport::Viewports,
@@ -234,6 +236,8 @@ struct Runtime {
     authority: Authority,
     input_desktop: desktop_state::Observer,
     desktop_ready_revision: Option<u64>,
+    last_ordinary_owner: Option<u64>,
+    uac_target: tokio::sync::watch::Sender<Option<u64>>,
     displays: DisplayTracker,
     desktop_authorized: bool,
     workspace_drag: bool,
@@ -360,6 +364,7 @@ pub(crate) fn run(
             thread_id,
             WAKE,
         )?));
+        let (uac_tx, uac_rx) = tokio::sync::watch::channel(None);
         let mut runtime = Runtime {
             tracker,
             catalog,
@@ -384,6 +389,7 @@ pub(crate) fn run(
             failed_clients: Vec::new(),
             activation: None,
             workspace_launch: None,
+            elevating_launches: HashMap::new(),
             launch_handoffs: HashMap::new(),
             handoff_adopted_apps: std::collections::BTreeMap::new(),
             viewport: viewport::Viewports::default(),
@@ -408,6 +414,8 @@ pub(crate) fn run(
             authority,
             input_desktop,
             desktop_ready_revision: None,
+            last_ordinary_owner: None,
+            uac_target: uac_tx,
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
             workspace_drag: settings.workspace_drag && settings.desktop,
@@ -458,6 +466,7 @@ pub(crate) fn run(
                 session_id,
                 targets: ready_targets,
                 webauthn_pipe,
+                uac_target: uac_rx,
             },
         ))
     })();
@@ -547,6 +556,8 @@ pub(crate) fn run(
             runtime.advance_audio();
             runtime.advance_microphone();
             runtime.confirm_input_desktop();
+            runtime.advance_elevating_launches();
+            runtime.sync_uac_target();
             runtime.announce_asset_changes();
             runtime.advance_window_mode();
             runtime.advance_viewport();
@@ -1400,6 +1411,9 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        if self.last_ordinary_owner == Some(connection) {
+            self.last_ordinary_owner = None;
+        }
         self.advance_input_scene("connection ended");
         if self
             .workspace_launch
@@ -1441,6 +1455,7 @@ impl Runtime {
             }
         }
         self.state.disconnect(connection);
+        self.sync_uac_target();
         self.lease_changed();
         crate::diagnostic!(
             "{}",

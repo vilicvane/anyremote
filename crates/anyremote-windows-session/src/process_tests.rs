@@ -37,17 +37,20 @@ fn argv_zero_is_explicit_and_all_arguments_are_quoted() {
 fn default_launch_refuses_elevation_and_above_medium_integrity_independently() {
     let options = LaunchOptions::new(r"C:\Windows\System32\example.exe");
     assert_eq!(options.token_policy, TokenPolicy::RequireNonElevated);
-    for (elevated, integrity_rid) in [
-        (true, 0x1000),
-        (true, 0x2000),
-        (false, 0x2100),
-        (false, 0x3000),
-        (false, 0x4000),
-        (true, 0x3000),
+    for (elevated, ui_access, integrity_rid) in [
+        (true, false, 0x1000),
+        (true, false, 0x2000),
+        (false, true, 0x2000),
+        (false, false, 0x2100),
+        (false, false, 0x3000),
+        (false, true, 0x3010),
+        (false, false, 0x4000),
+        (true, false, 0x3000),
     ] {
         let error = check_token_permissions(
             TokenPermissions {
                 elevated,
+                ui_access,
                 integrity_rid,
             },
             options.token_policy,
@@ -65,12 +68,48 @@ fn default_launch_refuses_elevation_and_above_medium_integrity_independently() {
 }
 
 #[test]
+fn non_elevated_uiaccess_requires_exact_non_elevated_uiaccess_label() {
+    assert!(
+        check_token_permissions(
+            TokenPermissions {
+                elevated: false,
+                ui_access: true,
+                integrity_rid: 0x3010,
+            },
+            TokenPolicy::RequireNonElevatedUiAccess,
+        )
+        .is_ok()
+    );
+    for (elevated, ui_access, integrity_rid) in [
+        (false, false, 0x2000),
+        (false, true, 0x2000),
+        (false, false, 0x3010),
+        (true, true, 0x3010),
+        (false, true, 0x3000),
+        (false, true, 0x4000),
+    ] {
+        assert!(
+            check_token_permissions(
+                TokenPermissions {
+                    elevated,
+                    ui_access,
+                    integrity_rid,
+                },
+                TokenPolicy::RequireNonElevatedUiAccess,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn lower_integrity_is_allowed_but_raw_primary_requires_explicit_opt_in() {
     for integrity_rid in [0, 0x1000, 0x2000] {
         assert!(
             check_token_permissions(
                 TokenPermissions {
                     elevated: false,
+                    ui_access: false,
                     integrity_rid
                 },
                 TokenPolicy::RequireNonElevated,
@@ -82,6 +121,7 @@ fn lower_integrity_is_allowed_but_raw_primary_requires_explicit_opt_in() {
         check_token_permissions(
             TokenPermissions {
                 elevated: true,
+                ui_access: false,
                 integrity_rid: 0x4000
             },
             TokenPolicy::SessionPrimary,
@@ -98,7 +138,7 @@ fn native_token_query_is_read_only_and_invalid_handle_is_not_policy_success() {
     let result = validate_token_policy(native::handle(&token), TokenPolicy::RequireNonElevated);
     assert_eq!(
         result.is_ok(),
-        !before.elevated && before.integrity_rid <= 0x2000
+        !before.elevated && !before.ui_access && before.integrity_rid <= 0x2000
     );
     assert_eq!(token_permissions(native::handle(&token)).unwrap(), before);
     assert!(matches!(

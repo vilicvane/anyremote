@@ -145,10 +145,13 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
             GA_ROOTOWNER, GetAncestor, GetForegroundWindow,
         };
         // SAFETY: read the foreground and its owner on this desktop. A modal
-        // file picker belongs to the launcher for the duration of selection.
+        // file picker or in-process remote UAC viewer belongs to the active
+        // launcher interaction for the duration of that prompt.
         unsafe {
             let foreground = GetForegroundWindow();
-            foreground == hwnd || GetAncestor(foreground, GA_ROOTOWNER) == hwnd
+            foreground == hwnd
+                || GetAncestor(foreground, GA_ROOTOWNER) == hwnd
+                || anyremote_debug_client::is_uac_viewer_window(foreground.0 as isize)
         }
     };
     #[cfg(not(windows))]
@@ -197,6 +200,12 @@ fn report_shortcut_unavailable(app: &AppHandle) {
     {
         diagnostic!("Cannot report unavailable launcher shortcut: {error}");
     }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub fn is_uac_prompt_active() -> bool {
+    anyremote_debug_client::is_uac_viewer_window(foreground())
 }
 
 pub fn show(app: &AppHandle) -> Result<(), String> {

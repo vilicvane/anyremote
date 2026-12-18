@@ -101,6 +101,8 @@ fn main() {
                 host::dismiss_launcher,
                 launcher::set_launcher_page,
                 #[cfg(windows)]
+                launcher::is_uac_prompt_active,
+                #[cfg(windows)]
                 profile_commands::list_remote_profiles,
                 #[cfg(windows)]
                 profile_commands::save_remote_profile,

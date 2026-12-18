@@ -124,7 +124,7 @@ impl Configured {
                 let target = match self.targets.get(&spec.window_id) {
                     Some(target) => target.clone(),
                     None => {
-                        let target = tracker.track(HWND(spec.hwnd as usize as *mut _))?;
+                        let target = tracker.track_read_only(HWND(spec.hwnd as usize as *mut _))?;
                         self.targets.insert(spec.window_id, target.clone());
                         target
                     }

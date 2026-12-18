@@ -240,8 +240,11 @@ async fn connected(
     let received_epoch = Arc::clone(&connection_epoch);
     let passkey_grant: Arc<std::sync::Mutex<Option<crate::passkey::NativeGrant>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let uac_authorized = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let control_passkey_grant = Arc::clone(&passkey_grant);
     let stream_passkey_grant = Arc::clone(&passkey_grant);
+    let control_uac_authorized = Arc::clone(&uac_authorized);
+    let stream_uac_authorized = Arc::clone(&uac_authorized);
     let next_passkey_op = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let mut readers = JoinSet::<Result<()>>::new();
     let control_events = events.clone();
@@ -256,6 +259,7 @@ async fn connected(
                     ..
                 } => {
                     received_epoch.store(*connection_id, std::sync::atomic::Ordering::Release);
+                    control_uac_authorized.store(true, std::sync::atomic::Ordering::Release);
                     let grant = crate::passkey::NativeGrant::new(
                         *session_id,
                         *connection_id,
@@ -270,13 +274,16 @@ async fn connected(
                         .unwrap_or_else(|e| e.into_inner()) = grant;
                 }
                 ServerEvent::WindowsSessionChanged { status }
-                | ServerEvent::WindowsSessionStatus { status, .. }
-                    if status.state != anyremote_session::WindowsSessionState::RemoteAllowed =>
-                {
-                    control_passkey_grant
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
+                | ServerEvent::WindowsSessionStatus { status, .. } => {
+                    let allowed =
+                        status.state == anyremote_session::WindowsSessionState::RemoteAllowed;
+                    control_uac_authorized.store(allowed, std::sync::atomic::Ordering::Release);
+                    if !allowed {
+                        control_passkey_grant
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                    }
                 }
                 _ => {}
             }
@@ -285,15 +292,20 @@ async fn connected(
                 .await?;
         }
     });
-    let passkey_connection = connection.clone();
+    let server_stream_connection = connection.clone();
     let passkey_acceptor = tokio::spawn(async move {
         let mut channels = JoinSet::new();
+        let mut uac_active = false;
+        let (uac_done_tx, mut uac_done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         loop {
             tokio::select! {
                 Some(_) = channels.join_next(), if !channels.is_empty() => {}
-                accepted = anyremote_session::passkey::Stream::accept(&passkey_connection) => {
+                Some(()) = uac_done_rx.recv() => {
+                    uac_active = false;
+                }
+                accepted = anyremote_session::uac::ServerStream::accept(&server_stream_connection) => {
                     match accepted {
-                        Ok(stream) => {
+                        Ok(anyremote_session::uac::ServerStream::Passkey(stream)) => {
                             if channels.len() < anyremote_session::passkey::MAX_CONCURRENT_CHANNELS {
                                 let grant = Arc::clone(&stream_passkey_grant);
                                 let next_op = Arc::clone(&next_passkey_op);
@@ -302,8 +314,19 @@ async fn connected(
                                 });
                             }
                         }
+                        Ok(anyremote_session::uac::ServerStream::Uac(stream)) => {
+                            if !uac_active {
+                                uac_active = true;
+                                let auth = Arc::clone(&stream_uac_authorized);
+                                let done = uac_done_tx.clone();
+                                channels.spawn(async move {
+                                    let _ = crate::uac_view::handle_uac_stream(stream, auth).await;
+                                    let _ = done.send(());
+                                });
+                            }
+                        }
                         Err(_) => {
-                            if passkey_connection.close_reason().is_some() {
+                            if server_stream_connection.close_reason().is_some() {
                                 break;
                             }
                         }

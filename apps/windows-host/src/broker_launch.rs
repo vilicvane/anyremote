@@ -388,7 +388,7 @@ async fn write_start_owner(
 /// Shell APIs receive a normal drive path. Only a canonical local disk prefix
 /// can be converted, and names whose meaning changes outside verbatim syntax
 /// are rejected. Retained installation handles still prove the actual image.
-fn shell_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn shell_path(path: &Path) -> Result<PathBuf> {
     let mut parts = path.components();
     let drive = match parts.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {

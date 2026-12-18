@@ -516,7 +516,11 @@ fn start(mut args: Args) -> Result<()> {
         let mut startup = StartupPolicy::new(journal.session.clone(), post_installation);
         let mut launch = LaunchOptions::new(directory.join("anyremote-windows-host.exe"));
         launch.create_no_window = true;
-        launch.token_policy = TokenPolicy::RequireNonElevated;
+        launch.token_policy = if high {
+            TokenPolicy::RequireNonElevated
+        } else {
+            TokenPolicy::RequireNonElevatedUiAccess
+        };
         launch.args = vec![
             "--identity".into(),
             directory.join("server.json").into(),

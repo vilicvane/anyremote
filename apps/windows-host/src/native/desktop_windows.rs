@@ -17,8 +17,9 @@ use windows::Win32::{
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     Security::{
         GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenIntegrityLevel,
-        TokenSessionId, TokenStatistics, TokenUser,
+        TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS,
+        TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenLinkedToken, TokenSessionId,
+        TokenStatistics, TokenUIAccess, TokenUser,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
     UI::WindowsAndMessaging::*,
@@ -28,30 +29,35 @@ use windows::Win32::{
 struct Login {
     user: Vec<u8>,
     integrity: u32,
+    elevated: bool,
+    ui_access: bool,
     session: u32,
     low: u32,
     high: i32,
+    linked: Option<(u32, i32)>,
 }
 
 impl Login {
     fn permits(&self, target: &Self) -> bool {
-        self.user == target.user
-            && self.session == target.session
-            && self.low == target.low
-            && self.high == target.high
-            && target.integrity <= self.integrity
-            // SECURITY_MANDATORY_HIGH_RID: automatic directory discovery does
-            // not add High access, including when the host itself is elevated.
-            && target.integrity < 0x3000
+        if self.user != target.user || self.session != target.session {
+            return false;
+        }
+        let same_token = self.low == target.low && self.high == target.high;
+        if same_token && target.integrity <= self.integrity && target.integrity < 0x3000 {
+            return true;
+        }
+        // A non-elevated UIAccess host provisioned by LocalSystem in this user's
+        // split-token session may also admit the same user's own High-IL (0x3000)
+        // windows while continuing to exclude SYSTEM (0x4000) and foreign logons.
+        !self.elevated
+            && self.ui_access
+            && self.integrity >= 0x3000
+            && (same_token || self.linked == Some((target.low, target.high)))
+            && target.integrity <= 0x3000
     }
 }
 
-fn login(process: HANDLE) -> Result<Login> {
-    let mut token = HANDLE::default();
-    // SAFETY: query-only primary token on a retained process; transferred below.
-    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token)? };
-    // SAFETY: successful OpenProcessToken transfers one handle, closed by RAII.
-    let _owned = unsafe { OwnedHandle::from_raw_handle(token.0) };
+fn token_basic_identity(token: HANDLE) -> Result<(Vec<u8>, u32, u32, i32)> {
     let mut session = 0u32;
     let mut stats = TOKEN_STATISTICS::default();
     let mut returned = 0;
@@ -93,8 +99,43 @@ fn login(process: HANDLE) -> Result<Login> {
         ensure!(IsValidSid(sid).as_bool(), "invalid token user SID");
         std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize).to_vec()
     };
-    // SAFETY: reuse the aligned buffer for the mandatory label and its SID;
-    // no pointers into the prior TokenUser output survive the owned byte copy.
+    Ok((
+        user_sid,
+        session,
+        stats.AuthenticationId.LowPart,
+        stats.AuthenticationId.HighPart,
+    ))
+}
+
+fn login(process: HANDLE) -> Result<Login> {
+    let mut token = HANDLE::default();
+    // SAFETY: query-only primary token on a retained process; transferred below.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token)? };
+    // SAFETY: successful OpenProcessToken transfers one handle, closed by RAII.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let (user_sid, session, low, high) = token_basic_identity(token)?;
+    let mut returned = 0;
+    let mut user = [0usize; 128];
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ui_access = 0u32;
+    // SAFETY: fixed-size elevation and UIAccess queries on the live owned token.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )?;
+        GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&mut ui_access as *mut u32).cast()),
+            size_of::<u32>() as u32,
+            &mut returned,
+        )?;
+    }
+    // SAFETY: aligned buffer for the mandatory label and its SID.
     let integrity = unsafe {
         GetTokenInformation(
             token,
@@ -113,12 +154,40 @@ fn login(process: HANDLE) -> Result<Login> {
         ensure!(count != 0, "missing integrity RID");
         *GetSidSubAuthority(sid, u32::from(count - 1))
     };
+    let mut linked = None;
+    let mut linked_info = TOKEN_LINKED_TOKEN::default();
+    // SAFETY: read-only query of the split-token pair's linked authentication ID, if present.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenLinkedToken,
+            Some((&mut linked_info as *mut TOKEN_LINKED_TOKEN).cast()),
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut returned,
+        )
+    }
+    .is_ok()
+        && !linked_info.LinkedToken.is_invalid()
+    {
+        // SAFETY: successful TokenLinkedToken transfers one handle, closed by RAII.
+        let _linked_owned = unsafe { OwnedHandle::from_raw_handle(linked_info.LinkedToken.0) };
+        if let Ok((linked_user, linked_session, linked_low, linked_high)) =
+            token_basic_identity(linked_info.LinkedToken)
+            && linked_user == user_sid
+            && linked_session == session
+        {
+            linked = Some((linked_low, linked_high));
+        }
+    }
     Ok(Login {
         user: user_sid,
         integrity,
+        elevated: elevation.TokenIsElevated != 0,
+        ui_access: ui_access != 0,
         session,
-        low: stats.AuthenticationId.LowPart,
-        high: stats.AuthenticationId.HighPart,
+        low,
+        high,
+        linked,
     })
 }
 

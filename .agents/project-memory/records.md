@@ -404,3 +404,7 @@
 --- 31bd655 ---
 
 144. [agent] 打通 Windows `WebAuthN_Channel` 动态虚拟通道端到端 Passkey 转发：会话提供器在准入期内经 Session／SID 校验移交单次运行命名管道给 `TermService`，Host 以 1600 字节 WTS 分片桥接至 `ARPK` QUIC 双向流，兼容 Windows 11 `webauthn.dll` 真实 MS-RDPEWA 报文、CTAP `credProtect` 与 CBOR 凭据响应编码，客户端提供带远端证书指纹核验且默认拒绝的本地同意弹窗及跨并发通道 GUID 取消，并已在双虚拟机完成能力查询、拒绝授权与跨通道取消端到端验收。[WebAuthn／Passkey 动态虚拟通道转发](./144.md)
+
+--- 609687e ---
+
+145. [agent] 支持远端 UAC 安全桌面（`WinSta0\Winlogon`）临时视图与提权应用跨 UIPI 启动映射：Host 主进程使用非提权 `TokenUIAccess = 1`（`S-1-16-12304`）并在启动用户应用与 `ShellExecuteExW("runas")` 时切换 `S-1-16-8192` 模拟令牌，独立捕获进程使用 `WindowTracker::track_read_only` 跨 UIPI 采集 `0x3000` 高完整性窗口，`AnyRemoteServer` 按严格 `consent.exe` 校验在 `WinSta0\Winlogon` 启动 DXGI／GDI `--uac-helper` 经 `ARUC` 流驱动客户端 `AnyRemote · 远端安全桌面 (UAC)`，取消后保留启动器查询与选中项并恢复原映射，已在双虚拟机完成 `MdSched.exe`、`regedit.exe`、`hdwwiz.exe` 取消／确认映射与跨 UIPI 关闭验收。[UAC 安全桌面与提权应用](./145.md)

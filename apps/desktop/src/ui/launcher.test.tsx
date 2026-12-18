@@ -334,6 +334,82 @@ describe('remote application launch', () => {
     expect(focus).toHaveBeenCalledOnce();
     expect(dismiss).not.toHaveBeenCalled();
   });
+
+  it('preserves query and selected searched app across UAC desktop pause and launchScope rotation', async () => {
+    const { user, launch, search, replace, directory, error } =
+      await setupAppSearch();
+    const initial = directory(['工作站']);
+    replace(initial);
+    search.mockResolvedValue({
+      applications: [
+        { token: 'r1-launch-1-1-regedit', label: 'Registry Editor' },
+      ],
+      truncated: false,
+    });
+    await user.type(query(), 'Registry Editor');
+    const option = await screen.findByRole('option', {
+      name: /Registry Editor/,
+    });
+    await user.keyboard('{ArrowDown}');
+    expect(option).toHaveAttribute('aria-selected', 'true');
+
+    let rejectUac!: (reason: Error) => void;
+    launch.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectUac = reject;
+        }),
+    );
+    await user.keyboard('{Enter}');
+    expect(launch).toHaveBeenCalledExactlyOnceWith('scope-1', {
+      kind: 'launcher',
+      token: 'r1-launch-1-1-regedit',
+    });
+
+    // Simulate WinSta0\Winlogon pause followed by UAC cancel and DefaultActive resume with rotated launchScope.
+    replace({
+      ...initial,
+      backends: [
+        {
+          ...initial.backends[0]!,
+          status: 'restricted',
+          description: '远端已切换至 Windows 登录桌面，窗口映射已暂停。',
+          commands: {
+            launchers: [],
+            closeApps: {},
+            returnControl: 'return-1',
+          },
+        },
+      ],
+    });
+    await act(async () => {
+      rejectUac(new Error('远端 UAC 提权已取消。'));
+    });
+    expect(error).toHaveBeenCalledOnce();
+    replace({
+      ...initial,
+      backends: [
+        {
+          ...initial.backends[0]!,
+          commands: {
+            ...initial.backends[0]!.commands,
+            launchScope: 'scope-1-rev2',
+          },
+        },
+      ],
+    });
+
+    expect(query()).toHaveValue('Registry Editor');
+    const restored = await screen.findByRole('option', {
+      name: /Registry Editor/,
+    });
+    expect(restored).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Enter}');
+    expect(launch).toHaveBeenLastCalledWith('scope-1-rev2', {
+      kind: 'launcher',
+      token: 'r1-launch-1-1-regedit',
+    });
+  });
 });
 function preview() {
   return screen.getByRole('region', { name: '窗口预览' });
