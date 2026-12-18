@@ -9,9 +9,15 @@ pub struct OriginRule {
     pub allow_http_localhost: bool,
 }
 
-/// W1 supports exact-host RP IDs, not RP suffix matching or embedded ceremonies.
+enum PolicyMode {
+    AllowList(Vec<OriginRule>),
+    InteractiveHttps { allow_http_localhost: bool },
+}
+
+/// Local relying-party admission checked before opening the local consent prompt.
 /// Public suffixes are rejected using the bundled PSL, including private suffixes.
-pub struct Policy(Vec<OriginRule>);
+pub struct Policy(PolicyMode);
+
 impl Policy {
     pub fn new(rules: Vec<OriginRule>) -> Result<Self> {
         if rules.len() > 64 {
@@ -20,14 +26,34 @@ impl Policy {
         for rule in &rules {
             validate_origin(&rule.origin, &rule.rp_id, rule.allow_http_localhost)?;
         }
-        Ok(Self(rules))
+        Ok(Self(PolicyMode::AllowList(rules)))
     }
+
+    /// Interactive consent-gated policy for general HTTPS WebAuthn ceremonies
+    /// (plus canonical `localhost` origins when enabled). Every permitted request
+    /// still requires explicit per-operation local user consent.
+    pub fn interactive_https(allow_http_localhost: bool) -> Self {
+        Self(PolicyMode::InteractiveHttps {
+            allow_http_localhost,
+        })
+    }
+
     /// Read-only policy decision before asking for user consent. This is not a
     /// consent grant and does not consume or execute the request.
     pub fn permits(&self, request: &Prepared) -> bool {
-        self.0.iter().any(|rule| {
-            rule.origin == request.summary().origin && rule.rp_id == request.summary().rp_id
-        })
+        match &self.0 {
+            PolicyMode::AllowList(rules) => rules.iter().any(|rule| {
+                rule.origin == request.summary().origin && rule.rp_id == request.summary().rp_id
+            }),
+            PolicyMode::InteractiveHttps {
+                allow_http_localhost,
+            } => validate_interactive_origin(
+                &request.summary().origin,
+                &request.summary().rp_id,
+                *allow_http_localhost,
+            )
+            .is_ok(),
+        }
     }
 }
 
@@ -39,11 +65,24 @@ pub enum Consent {
     Reject,
 }
 
-pub(crate) fn validate_origin(origin: &str, rp: &str, allow_http_localhost: bool) -> Result<()> {
+fn valid_registrable_rp(rp: &str) -> bool {
+    !rp.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) && psl::domain_str(rp).is_some()
+}
+
+fn parse_canonical_domain_origin(origin: &str, rp: &str) -> Result<(url::Url, String)> {
     let parsed = url::Url::parse(origin).map_err(|_| Reject::Invalid)?;
     let Some(url::Host::Domain(host)) = parsed.host() else {
         return Err(Reject::Unsupported);
     };
+    let host = host.to_owned();
     if parsed.origin().ascii_serialization() != origin
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -53,8 +92,16 @@ pub(crate) fn validate_origin(origin: &str, rp: &str, allow_http_localhost: bool
     {
         return Err(Reject::Invalid);
     }
-    // Exact host is intentionally narrower than WebAuthn's suffix-RP rule.
-    if host != rp || !rp.is_ascii() {
+    if !rp.is_ascii() {
+        return Err(Reject::Unsupported);
+    }
+    Ok((parsed, host))
+}
+
+pub(crate) fn validate_origin(origin: &str, rp: &str, allow_http_localhost: bool) -> Result<()> {
+    let (parsed, host) = parse_canonical_domain_origin(origin, rp)?;
+    // Exact host is intentionally narrower than WebAuthn's suffix-RP rule for static rules.
+    if host != rp {
         return Err(Reject::Unsupported);
     }
     if host == "localhost" {
@@ -63,19 +110,37 @@ pub(crate) fn validate_origin(origin: &str, rp: &str, allow_http_localhost: bool
         }
         return Err(Reject::Denied);
     }
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https" || !valid_registrable_rp(rp) {
         return Err(Reject::Denied);
     }
-    if rp.split('.').any(|label| {
-        label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }) || psl::domain_str(rp).is_none()
-    {
+    Ok(())
+}
+
+pub(crate) fn validate_interactive_origin(
+    origin: &str,
+    rp: &str,
+    allow_http_localhost: bool,
+) -> Result<()> {
+    let (parsed, host) = parse_canonical_domain_origin(origin, rp)?;
+    if host == "localhost" {
+        if rp != "localhost" {
+            return Err(Reject::Unsupported);
+        }
+        if parsed.scheme() == "https" || (parsed.scheme() == "http" && allow_http_localhost) {
+            return Ok(());
+        }
+        return Err(Reject::Denied);
+    }
+    if parsed.scheme() != "https" || !valid_registrable_rp(rp) {
+        return Err(Reject::Denied);
+    }
+    let same_or_subdomain = host == rp
+        || (host
+            .strip_suffix(rp)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+            && valid_registrable_rp(&host)
+            && psl::domain_str(&host) == psl::domain_str(rp));
+    if !same_or_subdomain {
         return Err(Reject::Denied);
     }
     Ok(())

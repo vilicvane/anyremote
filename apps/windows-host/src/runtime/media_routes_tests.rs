@@ -64,6 +64,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     let clients = HashMap::from([(
         1,
         Client {
+            peer: String::new(),
             events: events.into(),
             media,
             audio: mpsc::channel(4).0,
@@ -198,6 +199,7 @@ fn verify_barrier(drag: bool) {
         let clients = HashMap::from([(
             1,
             Client {
+                peer: String::new(),
                 events: events.into(),
                 media,
                 audio: mpsc::channel(4).0,

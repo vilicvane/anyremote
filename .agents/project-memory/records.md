@@ -400,3 +400,7 @@
 --- a202083 ---
 
 143. [agent] 补齐 `"PNG"` + `CF_DIBV5`／`CF_DIB` 无损透明图像双向剪贴板、保留空目录且严格拦截重解析点的递归文件夹传输与文件夹选择发送动作，以及基于映射窗口坐标换算与 `IShellWindows` -> `IShellView` -> `IDropTarget` 的资源管理器拖放直投（辅以 `CF_HDROP` 剪贴板兜底），并在双虚拟机完成四角像素与半透明通道核对、文件夹拉取及真实资源管理器跨机拖拽直投验收。[图像剪贴板、文件夹传输与直投](./143.md)
+
+--- 31bd655 ---
+
+144. [agent] 打通 Windows `WebAuthN_Channel` 动态虚拟通道端到端 Passkey 转发：会话提供器在准入期内经 Session／SID 校验移交单次运行命名管道给 `TermService`，Host 以 1600 字节 WTS 分片桥接至 `ARPK` QUIC 双向流，兼容 Windows 11 `webauthn.dll` 真实 MS-RDPEWA 报文、CTAP `credProtect` 与 CBOR 凭据响应编码，客户端提供带远端证书指纹核验且默认拒绝的本地同意弹窗及跨并发通道 GUID 取消，并已在双虚拟机完成能力查询、拒绝授权与跨通道取消端到端验收。[WebAuthn／Passkey 动态虚拟通道转发](./144.md)

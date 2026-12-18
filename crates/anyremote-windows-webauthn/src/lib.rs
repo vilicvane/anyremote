@@ -96,6 +96,25 @@ impl Attestation {
         }
     }
 }
+/// Optional CTAP `credProtect` enforcement level requested during creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialProtection {
+    /// `userVerificationOptional` (CTAP policy 1).
+    UserVerificationOptional,
+    /// `userVerificationOptionalWithCredentialIDList` (CTAP policy 2).
+    UserVerificationOptionalWithCredentialIdList,
+    /// `userVerificationRequired` (CTAP policy 3).
+    UserVerificationRequired,
+}
+impl CredentialProtection {
+    pub(crate) fn value(self) -> u32 {
+        match self {
+            Self::UserVerificationOptional => 1,
+            Self::UserVerificationOptionalWithCredentialIdList => 2,
+            Self::UserVerificationRequired => 3,
+        }
+    }
+}
 
 /// RP information supplied by the trusted caller.
 #[derive(Debug, Clone)]
@@ -126,6 +145,8 @@ pub struct CreationOptions {
     pub resident_key: ResidentKey,
     /// Attestation conveyance.
     pub attestation: Attestation,
+    /// Optional CTAP `credProtect` policy requested for the new credential.
+    pub credential_protection: Option<CredentialProtection>,
     /// Existing credential IDs to exclude, at most 128, each 1..=4096 bytes.
     pub exclude_credentials: Vec<Vec<u8>>,
     /// Windows operation timeout, from 1 ms through u32::MAX ms.
@@ -138,6 +159,7 @@ impl Default for CreationOptions {
             user_verification: UserVerification::Preferred,
             resident_key: ResidentKey::Preferred,
             attestation: Attestation::None,
+            credential_protection: None,
             exclude_credentials: Vec::new(),
             timeout: Duration::from_secs(60),
         }
@@ -428,6 +450,8 @@ pub struct CreatedCredential {
     pub authenticator_data: Vec<u8>,
     /// Whether Windows reports a discoverable credential; None if unreported.
     pub resident_key: Option<bool>,
+    /// Native transport bitmask reported by Windows for the authenticator used.
+    pub used_transport: u32,
 }
 /// Signed assertion output.
 #[derive(Debug)]
@@ -442,6 +466,8 @@ pub struct Assertion {
     pub signature: Vec<u8>,
     /// RP-scoped user handle, when supplied by the authenticator.
     pub user_handle: Option<Vec<u8>>,
+    /// Native transport bitmask reported by Windows for the authenticator used.
+    pub used_transport: u32,
 }
 /// Query the platform authenticator without opening authentication UI.
 /// This does not enumerate installed third-party passkey providers.

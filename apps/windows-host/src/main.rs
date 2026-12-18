@@ -68,6 +68,8 @@ mod native;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
+mod passkey_bridge;
+#[cfg(windows)]
 mod remote_display;
 #[cfg(windows)]
 mod runtime;
@@ -253,6 +255,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         desktop: false,
         workspace_drag: false,
         clipboard_exchange: false,
+        passkey: false,
         app_audio: false,
         microphone_endpoint: None,
         text_service: None,
@@ -299,6 +302,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "--allow-app-search" => settings.launch_grants.app_search = true,
             "--allow-launch-by-path" => settings.launch_grants.launch_by_path = true,
             "--allow-clipboard-exchange" => settings.clipboard_exchange = true,
+            "--allow-passkey" => settings.passkey = true,
             "--allow-app-audio" => settings.app_audio = true,
             "--virtual-microphone-endpoint" => {
                 ensure!(
@@ -362,7 +366,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                 return Ok(());
             }
             _ => anyhow::bail!(
-                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--allow-app-search] [--allow-launch-by-path] [--desktop [--workspace-drag] [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
+                "usage: --listen ADDRESS:PORT --identity server.json [--window HWND | --app-window HWND]... [--launchers JSON] [--allow-app-search] [--allow-launch-by-path] [--desktop [--workspace-drag] [--input-broker INSTALLED_EXE]] [--allow-clipboard-exchange] [--allow-passkey] [--allow-app-audio] [--virtual-microphone-endpoint ENDPOINT_ID] [--session-control JSON] [--log-directory DIR] [--fixture] [--software] [--text-service TIP_DLL]; or --init-identities NEW_DIRECTORY; or --text-fixture"
             ),
         }
     }

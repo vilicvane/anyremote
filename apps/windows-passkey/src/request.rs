@@ -54,6 +54,7 @@ enum Operation {
         display_name: String,
         algorithms: Vec<i32>,
         exclude: Vec<Vec<u8>>,
+        cred_protect: Option<u32>,
     },
     Get {
         allow: Vec<Vec<u8>>,
@@ -78,17 +79,52 @@ impl Prepared {
     }
 }
 fn guid(value: Option<&Value>) -> Result<Option<[u8; 16]>> {
-    value
-        .map(|v| v.bytes()?.try_into().map_err(|_| Reject::Invalid))
-        .transpose()
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.bytes()?.try_into().map(Some).map_err(|_| Reject::Invalid),
+    }
 }
 fn uint(v: Option<&Value>, default: u32) -> Result<u32> {
-    v.map(Value::uint).transpose().map(|v| v.unwrap_or(default))
+    match v {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.uint(),
+    }
 }
 fn flag(v: Option<&Value>) -> Result<bool> {
-    v.map(Value::boolean)
-        .transpose()
-        .map(|v| v.unwrap_or(false))
+    match v {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v.boolean(),
+    }
+}
+fn validate_common_outer(outer: &Value, allow_hybrid_filter: bool) -> Result<Option<[u8; 16]>> {
+    if flag(outer.field("thirdPartyPayment"))?
+        || flag(outer.field("remoteWebAuthn"))?
+        || flag(outer.field("pluginAutofillScenarioSupported"))?
+        || flag(outer.field("autoFill"))?
+        || (!allow_hybrid_filter && flag(outer.field("filterHybridTransport"))?)
+    {
+        return Err(Reject::Unsupported);
+    }
+    let _ = flag(outer.field("filterHybridTransport"))?;
+    let _ = flag(outer.field("browserInPrivateMode"))?;
+    if uint(outer.field("authenticatorInfoLogoRequestType"), 0)? != 0 {
+        return Err(Reject::Unsupported);
+    }
+    if let Some(uv_tx) = guid(outer.field("uvTransactionId"))?
+        && uv_tx != [0; 16]
+    {
+        return Err(Reject::Unsupported);
+    }
+    // The specification prose uses transactionid while its wire example uses
+    // transactionId. Accept either documented spelling, never two identities.
+    if outer.field("transactionId").is_some() && outer.field("transactionid").is_some() {
+        return Err(Reject::Invalid);
+    }
+    guid(
+        outer
+            .field("transactionId")
+            .or_else(|| outer.field("transactionid")),
+    )
 }
 fn string(v: &Value) -> Result<String> {
     let s = v.text()?;
@@ -127,7 +163,25 @@ impl Request {
         let outer = cbor::decode(bytes)?;
         let command = outer.required("command")?.uint()?;
         if command == 6 || command == 8 {
-            outer.fields(&["command"])?;
+            outer.fields(&[
+                "command",
+                "flags",
+                "timeout",
+                "transactionId",
+                "transactionid",
+                "thirdPartyPayment",
+                "remoteWebAuthn",
+                "filterHybridTransport",
+                "authenticatorInfoLogoRequestType",
+                "pluginAutofillScenarioSupported",
+                "uvTransactionId",
+                "browserInPrivateMode",
+                "autoFill",
+            ])?;
+            let _ = validate_common_outer(&outer, false)?;
+            if uint(outer.field("flags"), 0)? != 0 || uint(outer.field("timeout"), 0)? != 0 {
+                return Err(Reject::Unsupported);
+            }
             return Ok(if command == 6 {
                 Self::PlatformAvailable
             } else {
@@ -135,7 +189,26 @@ impl Request {
             });
         }
         if command == 7 {
-            outer.fields(&["command", "request"])?;
+            outer.fields(&[
+                "command",
+                "request",
+                "flags",
+                "timeout",
+                "transactionId",
+                "transactionid",
+                "thirdPartyPayment",
+                "remoteWebAuthn",
+                "filterHybridTransport",
+                "authenticatorInfoLogoRequestType",
+                "pluginAutofillScenarioSupported",
+                "uvTransactionId",
+                "browserInPrivateMode",
+                "autoFill",
+            ])?;
+            let _ = validate_common_outer(&outer, false)?;
+            if uint(outer.field("flags"), 0)? != 0 || uint(outer.field("timeout"), 0)? != 0 {
+                return Err(Reject::Unsupported);
+            }
             return Ok(Self::Cancel {
                 cancellation: guid(outer.field("request"))?.ok_or(Reject::Invalid)?,
             });
@@ -155,25 +228,20 @@ impl Request {
             "thirdPartyPayment",
             "remoteWebAuthn",
             "filterHybridTransport",
+            "authenticatorInfoLogoRequestType",
+            "pluginAutofillScenarioSupported",
+            "uvTransactionId",
+            "browserInPrivateMode",
+            "autoFill",
         ])?;
-        if flag(outer.field("thirdPartyPayment"))?
-            || flag(outer.field("filterHybridTransport"))?
-            || flag(outer.field("remoteWebAuthn"))?
-        {
-            return Err(Reject::Unsupported);
-        }
-        // The specification prose uses transactionid while its wire example uses
-        // transactionId. Accept either documented spelling, never two identities.
-        if outer.field("transactionId").is_some() && outer.field("transactionid").is_some() {
-            return Err(Reject::Invalid);
-        }
-        let transaction = guid(
-            outer
-                .field("transactionId")
-                .or_else(|| outer.field("transactionid")),
-        )?;
-        let timeout_ms = uint(outer.field("timeout"), 60_000)?;
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        let transaction = validate_common_outer(&outer, true)?;
+        let raw_timeout = uint(outer.field("timeout"), 60_000)?;
+        let timeout_ms = if raw_timeout == 0 {
+            60_000
+        } else {
+            raw_timeout
+        };
+        if timeout_ms > MAX_TIMEOUT_MS {
             return Err(Reject::Unsupported);
         }
         let parameters = outer.required("webAuthNPara")?;
@@ -188,7 +256,13 @@ impl Request {
             "cancellationId",
             "largeBlobSupport",
             "credLargeBlobOperation",
+            "browserInPrivateMode",
+            "autoFill",
         ])?;
+        if flag(parameters.field("autoFill"))? {
+            return Err(Reject::Unsupported);
+        }
+        let _ = flag(parameters.field("browserInPrivateMode"))?;
         for key in [
             "enterpriseAttestation",
             "largeBlobSupport",
@@ -200,10 +274,15 @@ impl Request {
         }
         let attachment = uint(parameters.field("attachment"), 0)?;
         let verification = parameters.required("userVerification")?.uint()?;
-        let attestation = uint(parameters.field("attestationPreference"), 1)?;
-        if attachment > 2 || !(1..=3).contains(&verification) || !(1..=3).contains(&attestation) {
+        let raw_attestation = uint(parameters.field("attestationPreference"), 0)?;
+        if attachment > 2 || !(1..=3).contains(&verification) || raw_attestation > 3 {
             return Err(Reject::Unsupported);
         }
+        let attestation = if raw_attestation == 0 {
+            1
+        } else {
+            raw_attestation
+        };
         let flags = uint(outer.field("flags"), 0)?;
         let expected_uv = match verification {
             1 => 0x0040_0000,
@@ -238,10 +317,23 @@ impl Request {
         if ctap.required_number(if create { 1 } else { 2 })?.bytes()? != hash {
             return Err(Reject::Invalid);
         }
-        if let Some(extensions) = ctap.number(if create { 6 } else { 4 })
-            && !extensions.map()?.is_empty()
-        {
-            return Err(Reject::Unsupported);
+        let mut cred_protect = None;
+        if let Some(extensions) = ctap.number(if create { 6 } else { 4 }) {
+            let ext_map = extensions.map()?;
+            if !create {
+                if !ext_map.is_empty() {
+                    return Err(Reject::Unsupported);
+                }
+            } else {
+                extensions.fields(&["credProtect"])?;
+                if let Some(level) = extensions.field("credProtect") {
+                    let level = level.uint()?;
+                    if !(1..=3).contains(&level) {
+                        return Err(Reject::Unsupported);
+                    }
+                    cred_protect = Some(level);
+                }
+            }
         }
         let rp = if create {
             let rp = ctap.required_number(2)?;
@@ -312,14 +404,19 @@ impl Request {
                 display_name: string(user.required("displayName")?)?,
                 algorithms,
                 exclude: credentials(ctap.number(5))?,
+                cred_protect,
             }
         } else {
-            if resident != 0 || attestation != 1 {
+            if resident != 0 || raw_attestation > 1 {
                 return Err(Reject::Unsupported);
             }
             Operation::Get {
                 allow: credentials(ctap.number(3))?,
             }
+        };
+        let caller_window = match parameters.field("wnd") {
+            None | Some(Value::Null) => None,
+            Some(wnd) => Some(wnd.u64()?),
         };
         Ok(Self::Authenticate(Box::new(Prepared {
             summary: Summary {
@@ -332,7 +429,7 @@ impl Request {
             },
             cancellation: guid(parameters.field("cancellationId"))?,
             transaction,
-            caller_window: parameters.field("wnd").map(Value::u64).transpose()?,
+            caller_window,
             client_data: client_data.to_vec(),
             options: Options {
                 attachment,
@@ -380,9 +477,9 @@ fn client_data_origin(bytes: &[u8], rp: &str, create: bool) -> Result<String> {
     if data.cross_origin || data.top_origin.is_some() {
         return Err(Reject::Unsupported);
     }
-    // Parsing a localhost request is not permission: Policy::new must explicitly
-    // enable HTTP localhost and authorize still requires its exact origin/RP.
-    crate::policy::validate_origin(&data.origin, rp, true)?;
+    // Parsing a localhost or registrable-suffix request is not permission: Policy
+    // still decides localhost HTTP opt-in and exact-vs-interactive RP admission.
+    crate::policy::validate_interactive_origin(&data.origin, rp, true)?;
     Ok(data.origin)
 }
 
@@ -411,6 +508,7 @@ impl Prepared {
                 display_name,
                 algorithms,
                 exclude,
+                cred_protect,
             } => crate::NativeRequest::Create(w::CreateRequest {
                 rp: w::RelyingParty {
                     id: self.summary.rp_id,
@@ -438,6 +536,12 @@ impl Prepared {
                         3 => w::Attestation::Direct,
                         _ => unreachable!(),
                     },
+                    credential_protection: cred_protect.map(|level| match level {
+                        1 => w::CredentialProtection::UserVerificationOptional,
+                        2 => w::CredentialProtection::UserVerificationOptionalWithCredentialIdList,
+                        3 => w::CredentialProtection::UserVerificationRequired,
+                        _ => unreachable!(),
+                    }),
                     exclude_credentials: exclude,
                     timeout,
                 },

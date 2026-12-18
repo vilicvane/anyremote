@@ -38,6 +38,7 @@ function toDraft(
     allowLaunchByPath: snapshot.config.allowLaunchByPath,
     allowAppAudio: snapshot.config.allowAppAudio,
     allowClipboardExchange: snapshot.config.allowClipboardExchange,
+    allowPasskey: snapshot.config.allowPasskey,
     autoRearmExclusive: snapshot.config.autoRearmExclusive,
     exclusiveUser: snapshot.config.exclusiveUser ?? undefined,
     exclusiveDomain: snapshot.config.exclusiveDomain ?? undefined,
@@ -838,6 +839,19 @@ export function ServerPanel({
                         }
                       />
                       允许剪贴板与文件交换
+                    </label>
+                    <label className="server-check">
+                      <input
+                        type="checkbox"
+                        checked={snapshot.config.allowPasskey}
+                        disabled={working}
+                        onChange={(e) =>
+                          updateConfig({
+                            allowPasskey: e.target.checked,
+                          })
+                        }
+                      />
+                      允许通行密钥（WebAuthn / Passkey）转发
                     </label>
                     <label className="server-check">
                       <input

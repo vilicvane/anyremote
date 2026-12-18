@@ -149,6 +149,7 @@ pub(crate) struct Authority {
     admitted_connect_time_100ns: Option<i64>,
     display_grant: Option<DisplayGrant>,
     placement_grant: Option<PlacementGrant>,
+    webauthn_pipe: Option<crate::passkey_bridge::PipeEndpoint>,
 }
 impl Authority {
     pub fn new(config_path: Option<&Path>) -> Result<Self> {
@@ -218,6 +219,13 @@ impl Authority {
                     connect_time_100ns: snapshot.connect_time_100ns,
                 })
             }),
+            webauthn_pipe: config
+                .as_ref()
+                .map(|config| crate::passkey_bridge::PipeEndpoint {
+                    session_id: config.session.session_id,
+                    user_sid: config.session.user_sid.clone(),
+                    pipe_path: config.webauthn_pipe_name(),
+                }),
             observer: Some(observer),
             control: config.as_ref().map(Control::new).transpose()?.map(Arc::new),
             mode_epoch: Arc::new(()),
@@ -245,6 +253,9 @@ impl Authority {
     }
     pub fn allowed(&self) -> bool {
         self.status.state == State::RemoteAllowed
+    }
+    pub(crate) fn webauthn_pipe(&self) -> Option<crate::passkey_bridge::PipeEndpoint> {
+        self.webauthn_pipe.clone()
     }
     /// Record admitted user input; cleanup after revocation is not activity.
     pub fn record_user_activity(&self) -> Result<()> {

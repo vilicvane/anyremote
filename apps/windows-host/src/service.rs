@@ -950,6 +950,9 @@ fn start_direct_host(
     if config.allow_clipboard_exchange {
         launch.args.push("--allow-clipboard-exchange".into());
     }
+    if config.allow_passkey {
+        launch.args.push("--allow-passkey".into());
+    }
     if let Some(tip) = resolve_tip_dll(protected_dir) {
         launch.args.extend(["--text-service".into(), tip.into()]);
     }
@@ -1055,6 +1058,9 @@ fn start_exclusive_run(
     }
     if config.allow_clipboard_exchange {
         cmd.arg("-AllowClipboardExchange");
+    }
+    if config.allow_passkey {
+        cmd.arg("-AllowPasskey");
     }
     if let Some(tip) = resolve_tip_dll(protected_dir) {
         cmd.arg("-TextService").arg(&tip);

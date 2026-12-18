@@ -30,6 +30,10 @@ fn activity_event_is_scoped_to_run_and_authorization_generation() {
         config.input_activity_event_name(),
         config.event_name(AgentSignal::Ready)
     );
+    assert_eq!(
+        config.webauthn_pipe_name(),
+        r"\\.\pipe\AnyRemote.WebAuthn.1.242e5db4-e2bf-4ef4-91a8-7ff1e6335603"
+    );
 }
 
 #[test]

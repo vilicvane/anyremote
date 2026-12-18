@@ -94,7 +94,7 @@ async fn cancellation_is_bound_to_an_exact_operation_and_releases_the_waiter() {
     let key = binding();
     let job = Arc::new(Job::new().unwrap());
     let mut scope = grant(policy());
-    scope.active = Some((key, job.clone()));
+    scope.active = Some((key, Some([4; 16]), job.clone()));
     scope.cancel(Binding {
         request_sha256: [0; 32],
         ..key
@@ -103,6 +103,7 @@ async fn cancellation_is_bound_to_an_exact_operation_and_releases_the_waiter() {
         grant_id: 14,
         ..key
     });
+    assert!(!scope.cancel_by_remote_id([0; 16]));
     assert!(!job.revoked());
     let (_send, receive) = oneshot::channel();
     let pending = Pending {
@@ -112,6 +113,12 @@ async fn cancellation_is_bound_to_an_exact_operation_and_releases_the_waiter() {
     drop(scope);
     assert!(matches!(pending.result().await, Err(Reject::Cancelled)));
     assert!(job.revoked());
+
+    let remote_job = Arc::new(Job::new().unwrap());
+    let mut remote_scope = grant(policy());
+    remote_scope.active = Some((key, Some([9; 16]), remote_job.clone()));
+    assert!(remote_scope.cancel_by_remote_id([9; 16]));
+    assert!(remote_job.revoked());
 }
 
 #[test]

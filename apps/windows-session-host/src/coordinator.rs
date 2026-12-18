@@ -57,6 +57,7 @@ impl Args {
                     | "--desktop"
                     | "--workspace-drag"
                     | "--allow-clipboard-exchange"
+                    | "--allow-passkey"
                     | "--allow-app-audio"
                     | "--allow-app-search"
                     | "--allow-launch-by-path"
@@ -329,6 +330,7 @@ fn start(mut args: Args) -> Result<()> {
         "--workspace-drag requires --desktop"
     );
     let clipboard_exchange = args.0.remove("--allow-clipboard-exchange").is_some();
+    let passkey = args.0.remove("--allow-passkey").is_some();
     let app_audio = args.0.remove("--allow-app-audio").is_some();
     let app_search = args.0.remove("--allow-app-search").is_some();
     let launch_by_path = args.0.remove("--allow-launch-by-path").is_some();
@@ -538,6 +540,9 @@ fn start(mut args: Args) -> Result<()> {
         }
         if clipboard_exchange {
             launch.args.push("--allow-clipboard-exchange".into());
+        }
+        if passkey {
+            launch.args.push("--allow-passkey".into());
         }
         if app_audio {
             launch.args.push("--allow-app-audio".into());

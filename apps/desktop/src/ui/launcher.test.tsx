@@ -1557,6 +1557,7 @@ describe('online pairing and unified local server panel', () => {
         allowLaunchByPath: false,
         allowAppAudio: true,
         allowClipboardExchange: true,
+        allowPasskey: true,
         autoRearmExclusive: false,
         exclusiveUser: 'vilicvane',
         exclusiveDomain: '.',

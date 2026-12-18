@@ -35,6 +35,7 @@ param(
     [switch]$AllowLaunchByPath,
     [switch]$AllowAppAudio,
     [switch]$AllowClipboardExchange,
+    [switch]$AllowPasskey,
     [ValidateNotNullOrEmpty()][string]$VirtualMicrophoneEndpoint,
     [switch]$AllowTermServiceRestart
 )
@@ -93,6 +94,7 @@ try {
     if ($AllowLaunchByPath) { $arguments += '--allow-launch-by-path' }
     if ($AllowAppAudio) { $arguments += '--allow-app-audio' }
     if ($AllowClipboardExchange) { $arguments += '--allow-clipboard-exchange' }
+    if ($AllowPasskey) { $arguments += '--allow-passkey' }
     if ($VirtualMicrophoneEndpoint) { $arguments += @('--virtual-microphone-endpoint', $VirtualMicrophoneEndpoint) }
     if ($TextService) { $arguments += @('--text-service', $TextService) }
     if ($InputBroker) { $arguments += @('--input-broker', $InputBroker) }

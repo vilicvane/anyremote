@@ -108,11 +108,35 @@ pub fn invoke(request: Request, owner: usize, mut cancellation: GUID) -> Result<
                 pCredentialParameters: algorithms.as_mut_ptr(),
             };
             let mut excluded = credentials(&mut request.options.exclude_credentials);
+            let mut protection = WEBAUTHN_CRED_PROTECT_EXTENSION_IN {
+                dwCredProtect: request
+                    .options
+                    .credential_protection
+                    .map_or(1, |policy| policy.value()),
+                bRequireCredProtect: false.into(),
+            };
+            let mut extensions = Vec::new();
+            if request.options.credential_protection.is_some() {
+                extensions.push(WEBAUTHN_EXTENSION {
+                    pwszExtensionIdentifier: WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT,
+                    cbExtension: size_of::<WEBAUTHN_CRED_PROTECT_EXTENSION_IN>() as u32,
+                    pvExtension: (&mut protection as *mut WEBAUTHN_CRED_PROTECT_EXTENSION_IN)
+                        .cast(),
+                });
+            }
             let data = client_data(&mut request.client_data_json);
             let options = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
                 dwVersion: 4,
                 dwTimeoutMilliseconds: request.options.timeout.as_millis() as u32,
                 CredentialList: credential_list(&mut excluded),
+                Extensions: WEBAUTHN_EXTENSIONS {
+                    cExtensions: extensions.len() as u32,
+                    pExtensions: if extensions.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        extensions.as_mut_ptr()
+                    },
+                },
                 dwAuthenticatorAttachment: request.options.attachment.value(),
                 bRequireResidentKey: matches!(request.options.resident_key, ResidentKey::Required)
                     .into(),
@@ -155,6 +179,7 @@ pub fn invoke(request: Request, owner: usize, mut cancellation: GUID) -> Result<
                     } else {
                         None
                     },
+                    used_transport: native.dwUsedTransport,
                 }
             };
             Ok(Credential::Created(credential))
@@ -197,6 +222,11 @@ pub fn invoke(request: Request, owner: usize, mut cancellation: GUID) -> Result<
                         None
                     } else {
                         Some(copy(native.pbUserId, native.cbUserId)?)
+                    },
+                    used_transport: if native.dwVersion >= 2 {
+                        native.dwUsedTransport
+                    } else {
+                        0
                     },
                 }
             };

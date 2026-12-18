@@ -104,6 +104,14 @@ impl Config {
             && sid == self.user_sid
             && authentication_id == self.target_authentication_id
     }
+
+    /// Run-scoped named pipe created by the authorized host for dynamic WebAuthn channels.
+    pub fn webauthn_pipe_name(&self) -> String {
+        format!(
+            r"\\.\pipe\AnyRemote.WebAuthn.{}.{}",
+            self.target_session_id, self.run_id
+        )
+    }
 }
 
 /// Kernel events created with protected ACLs by the coordinator.

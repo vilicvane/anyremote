@@ -8,7 +8,9 @@ mod response;
 
 pub use policy::{Consent, OriginRule, Policy};
 pub use request::{OperationKind, Prepared, Request, Summary};
-pub use response::{capability_response, failure_response};
+#[cfg(windows)]
+pub use response::credential_response;
+pub use response::{cancel_response, capability_response, failure_response};
 
 pub const MAX_PACKET: usize = 128 * 1024;
 pub const MAX_CLIENT_DATA: usize = 64 * 1024;

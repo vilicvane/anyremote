@@ -6,6 +6,7 @@ pub mod drag_feedback;
 pub mod exchange;
 pub mod media;
 pub mod pairing;
+pub mod passkey;
 pub mod protocol;
 pub mod state;
 pub mod transport;

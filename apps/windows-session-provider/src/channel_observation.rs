@@ -1,23 +1,41 @@
-//! Metadata-only observation of the documented dynamic WebAuthN channel name.
-//! Every request still returns E_NOTIMPL. This is not a channel implementation,
-//! source application attribution, readiness assertion, or authority grant.
+//! Dynamic `WebAuthN_Channel` admission and session-bound WTS pipe handoff.
 //!
 //! Microsoft documents `szEndpointName` as a NUL-terminated input string:
 //! <https://learn.microsoft.com/windows/win32/api/wtsprotocol/nf-wtsprotocol-iwrdsprotocolconnection-createvirtualchannel>.
 //! The exact channel name is MS-RDPEWA section 2.1 (Transport):
 //! <https://learn.microsoft.com/openspecs/windows_protocols/ms-rdpewa/208970f6-5bea-4124-8ec0-38f0c317d9b1>.
 use super::Event;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
-        Foundation::{E_NOTIMPL, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::WaitForSingleObject,
+        Foundation::{
+            CloseHandle, E_ACCESSDENIED, E_NOTIMPL, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
+            ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_EVENT,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        Security::{
+            Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, READ_CONTROL,
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        },
+        System::{
+            Pipes::{GetNamedPipeServerSessionId, WaitNamedPipeW},
+            Threading::WaitForSingleObject,
+        },
     },
-    core::{BOOL, PCSTR, Result},
+    core::{BOOL, PCSTR, PCWSTR, PWSTR, Result},
 };
 
 const ENDPOINT: &[u8] = b"WebAuthN_Channel\0";
 pub(super) const CALLBACK: &str = "Connection.WebAuthNChannel.RequestObserved.MetadataV1";
+pub(super) const OPENED_CALLBACK: &str = "Connection.WebAuthNChannel.Opened";
+const ADMITTED_BITS: u16 = 1 | (1 << 8);
 
 /// Existing log `value` field, versioned by the fixed callback name:
 /// bits 0..1 = internal LogonNotify-confirmed manual event;
@@ -26,9 +44,6 @@ pub(super) const CALLBACK: &str = "Connection.WebAuthNChannel.RequestObserved.Me
 /// bits 6..7 = retained controller process exit;
 /// bit 8 = existing callback session still equals this run's target session.
 /// Each two-bit observation is 0=unsignaled, 1=signaled, 2=unknown.
-/// Unsignaled Close does not prove Close was never entered: writing its durable
-/// receipt can fail before the existing event is signaled. These sequential
-/// native observations are metadata, never a transaction or admission decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Snapshot(u16);
 
@@ -57,6 +72,12 @@ impl Snapshot {
     pub(super) fn bits(self) -> u16 {
         self.0
     }
+
+    /// True only when LogonNotify is confirmed, Close and Revoke are unsignaled,
+    /// the retained coordinator process is still alive, and session matches target.
+    pub(super) fn is_admissible(self) -> bool {
+        self.0 == ADMITTED_BITS
+    }
 }
 
 fn observed(wait: WAIT_EVENT) -> u16 {
@@ -67,34 +88,160 @@ fn observed(wait: WAIT_EVENT) -> u16 {
     }
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: closes an exclusively owned Win32 HANDLE if not transferred to WTS.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: releases the security descriptor allocated by GetSecurityInfo.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(self.0.0)));
+        }
+    }
+}
+
+fn sid_text(sid: PSID) -> Result<String> {
+    let mut text = PWSTR::null();
+    // SAFETY: ConvertSidToStringSidW allocates a LocalFree-managed UTF-16 buffer.
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut text)?;
+    }
+    // SAFETY: text is NUL-terminated for the lifetime of the LocalAlloc buffer.
+    let parsed = unsafe { text.to_string() };
+    // SAFETY: releases the string buffer allocated by ConvertSidToStringSidW.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+    }
+    Ok(parsed?)
+}
+
+/// Open the host's run-scoped WebAuthn pipe and transfer ownership of the raw
+/// overlapped `HANDLE` to `TermService`. If the host has not opened the passkey
+/// pipe (`ERROR_FILE_NOT_FOUND`), returns `E_NOTIMPL` immediately.
+pub(super) fn open_for_wts(pipe_path: &str, session: u32, user_sid: &str) -> Result<usize> {
+    let wide: Vec<u16> = pipe_path.encode_utf16().chain(Some(0)).collect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let handle = loop {
+        // SAFETY: wide is NUL-terminated; SECURITY_IDENTIFICATION prevents the pipe
+        // server from impersonating TermService when opening the endpoint.
+        let opened = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0 | READ_CONTROL.0,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                None,
+            )
+        };
+        match opened {
+            Ok(h) => break OwnedHandle(h),
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
+                return Err(E_NOTIMPL.into());
+            }
+            Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ERROR_SEM_TIMEOUT.into());
+                }
+                // SAFETY: waits for the listener to re-arm the next pipe instance.
+                unsafe {
+                    WaitNamedPipeW(PCWSTR(wide.as_ptr()), left.as_millis().max(1) as u32).ok()?;
+                }
+            }
+            Err(_) => return Err(E_NOTIMPL.into()),
+        }
+    };
+
+    let mut actual_session = 0u32;
+    // SAFETY: queries the kernel-verified session ID of the named pipe server.
+    unsafe {
+        GetNamedPipeServerSessionId(handle.0, &mut actual_session)?;
+    }
+    if actual_session != session {
+        return Err(E_ACCESSDENIED.into());
+    }
+
+    let mut owner = PSID::default();
+    let mut sd = Descriptor(PSECURITY_DESCRIPTOR::default());
+    // SAFETY: reads the kernel object's owner SID into LocalFree-backed descriptor sd.
+    unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd.0),
+        )
+        .ok()?;
+    }
+    if sid_text(owner)? != user_sid {
+        return Err(E_ACCESSDENIED.into());
+    }
+
+    let raw = handle.0.0 as usize;
+    std::mem::forget(handle);
+    Ok(raw)
+}
+
 /// # Safety
 /// A non-null dynamic endpoint must satisfy the documented COM contract: a
-/// readable NUL-terminated string for the duration of the call. This does not
-/// make an arbitrary invalid non-null pointer safe. Static and null requests
-/// are rejected without dereferencing the pointer.
-pub(super) unsafe fn reject(
+/// readable NUL-terminated string for the duration of the call. Static and null
+/// requests are rejected without dereferencing the pointer.
+pub(super) unsafe fn dispatch(
     endpoint: PCSTR,
     is_static: BOOL,
     observe: impl FnOnce() -> Snapshot,
     record: impl FnOnce(Snapshot),
+    open_admitted: impl FnOnce() -> Result<usize>,
 ) -> Result<usize> {
     if !is_static.as_bool() && !endpoint.is_null() {
         let mut exact = true;
         for (index, expected) in ENDPOINT.iter().enumerate() {
             // SAFETY: contract guarantees bytes through the first terminator.
-            // A shorter string mismatches at its NUL and stops immediately;
-            // a longer string mismatches at ENDPOINT's final NUL. No unbounded
-            // scan, string allocation, or unknown-name logging is performed.
             if unsafe { *endpoint.0.add(index) } != *expected {
                 exact = false;
                 break;
             }
         }
         if exact {
-            record(observe());
+            let snapshot = observe();
+            record(snapshot);
+            if snapshot.is_admissible() {
+                return open_admitted();
+            }
         }
     }
     Err(E_NOTIMPL.into())
+}
+
+#[cfg(test)]
+pub(super) unsafe fn reject(
+    endpoint: PCSTR,
+    is_static: BOOL,
+    observe: impl FnOnce() -> Snapshot,
+    record: impl FnOnce(Snapshot),
+) -> Result<usize> {
+    // SAFETY: forwards caller contract to dispatch with an unimplemented fallback.
+    unsafe {
+        dispatch(endpoint, is_static, observe, record, || {
+            Err(E_NOTIMPL.into())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +304,46 @@ mod tests {
         assert_eq!(result.unwrap_err().code(), E_NOTIMPL);
         assert_eq!(observations, 1);
         assert_eq!(records, [0x155]);
+    }
+
+    #[test]
+    fn only_exact_live_session_snapshot_is_admitted_to_open_pipe() {
+        let mut opened = 0;
+        // SAFETY: constant contains the exact terminated endpoint name.
+        let ok = unsafe {
+            dispatch(
+                PCSTR(ENDPOINT.as_ptr()),
+                false.into(),
+                || Snapshot(ADMITTED_BITS),
+                |_| {},
+                || {
+                    opened += 1;
+                    Ok(0x1234)
+                },
+            )
+        };
+        assert_eq!(ok.unwrap(), 0x1234);
+        assert_eq!(opened, 1);
+
+        for rejected_bits in [
+            0u16,
+            1u16,
+            ADMITTED_BITS | (1 << 2),
+            ADMITTED_BITS | (1 << 4),
+            ADMITTED_BITS | (1 << 6),
+        ] {
+            // SAFETY: constant contains the exact terminated endpoint name.
+            let res = unsafe {
+                dispatch(
+                    PCSTR(ENDPOINT.as_ptr()),
+                    false.into(),
+                    || Snapshot(rejected_bits),
+                    |_| {},
+                    || panic!("inadmissible snapshot {rejected_bits:#x} must not open pipe"),
+                )
+            };
+            assert_eq!(res.unwrap_err().code(), E_NOTIMPL);
+        }
     }
 
     #[test]

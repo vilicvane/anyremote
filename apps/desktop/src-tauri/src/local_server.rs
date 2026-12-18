@@ -89,6 +89,8 @@ pub struct ServerConfig {
     pub allow_launch_by_path: bool,
     pub allow_app_audio: bool,
     pub allow_clipboard_exchange: bool,
+    #[serde(default = "default_true")]
+    pub allow_passkey: bool,
     #[serde(default)]
     pub auto_rearm_exclusive: bool,
     #[serde(default)]
@@ -124,6 +126,7 @@ impl Default for ServerConfig {
             allow_launch_by_path: false,
             allow_app_audio: true,
             allow_clipboard_exchange: true,
+            allow_passkey: true,
             auto_rearm_exclusive: false,
             exclusive_user,
             exclusive_domain,
@@ -145,6 +148,8 @@ pub struct ServerConfigDraft {
     pub allow_launch_by_path: bool,
     pub allow_app_audio: bool,
     pub allow_clipboard_exchange: bool,
+    #[serde(default = "default_true")]
+    pub allow_passkey: bool,
     pub auto_rearm_exclusive: bool,
     #[serde(default)]
     pub exclusive_user: Option<String>,
@@ -983,6 +988,9 @@ impl LocalServer {
         if config.allow_clipboard_exchange {
             cmd.arg("--allow-clipboard-exchange");
         }
+        if config.allow_passkey {
+            cmd.arg("--allow-passkey");
+        }
 
         let child = cmd
             .spawn()
@@ -1243,6 +1251,7 @@ impl LocalServer {
             allow_launch_by_path: draft.allow_launch_by_path,
             allow_app_audio: draft.allow_app_audio,
             allow_clipboard_exchange: draft.allow_clipboard_exchange,
+            allow_passkey: draft.allow_passkey,
             auto_rearm_exclusive: draft.auto_rearm_exclusive,
             exclusive_user: draft
                 .exclusive_user

@@ -332,6 +332,7 @@ fn broker_runtime_with_supervisor(
         clients: HashMap::from([(
             connection,
             Client {
+                peer: "test-peer".into(),
                 events: events.into(),
                 media,
                 audio: mpsc::channel(4).0,
@@ -364,6 +365,7 @@ fn broker_runtime_with_supervisor(
         microphone_endpoint: None,
         microphone: crate::microphone::Microphone::new().unwrap(),
         clipboard_exchange: super::super::exchange::Exchanges::new(false),
+        allow_passkey: false,
         observation_recovery: None,
         pending_attaches: Default::default(),
         catalog_fault: None,

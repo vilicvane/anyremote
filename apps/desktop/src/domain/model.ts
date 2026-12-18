@@ -52,6 +52,7 @@ export const serverConfigSchema = z.object({
   allowLaunchByPath: z.boolean(),
   allowAppAudio: z.boolean(),
   allowClipboardExchange: z.boolean(),
+  allowPasskey: z.boolean().default(true),
   autoRearmExclusive: z.boolean(),
   exclusiveUser: z.string().nullable().optional(),
   exclusiveDomain: z.string().nullable().optional(),
@@ -69,6 +70,7 @@ export interface ServerConfigDraft {
   allowLaunchByPath: boolean;
   allowAppAudio: boolean;
   allowClipboardExchange: boolean;
+  allowPasskey: boolean;
   autoRearmExclusive: boolean;
   exclusiveUser?: string | null;
   exclusiveDomain?: string | null;

@@ -124,6 +124,15 @@ impl AgentConfig {
     pub fn input_activity_event_name(&self) -> String {
         activity_event::name(&self.run_id, self.generation)
     }
+
+    /// Run-scoped named pipe created by the authorized host for dynamic WebAuthn channels.
+    #[allow(dead_code)]
+    pub fn webauthn_pipe_name(&self) -> String {
+        format!(
+            r"\\.\pipe\AnyRemote.WebAuthn.{}.{}",
+            self.session.session_id, self.run_id
+        )
+    }
 }
 
 #[cfg(test)]

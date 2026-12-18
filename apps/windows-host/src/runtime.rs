@@ -89,6 +89,9 @@ pub(crate) enum Message {
         connection: u64,
         request: anyremote_session::exchange::Request,
     },
+    AuthorizePasskey {
+        reply: oneshot::Sender<Option<u64>>,
+    },
     Listening,
     Connect {
         peer: String,
@@ -124,6 +127,7 @@ pub(crate) struct Bridge {
     thread_id: u32,
     pub(crate) session_id: u64,
     pub(crate) targets: Vec<serde_json::Value>,
+    pub(crate) webauthn_pipe: Option<crate::passkey_bridge::PipeEndpoint>,
 }
 impl Bridge {
     pub(crate) async fn stopped(&self) {
@@ -148,6 +152,7 @@ pub(crate) struct Settings {
     pub(crate) desktop: bool,
     pub(crate) workspace_drag: bool,
     pub(crate) clipboard_exchange: bool,
+    pub(crate) passkey: bool,
     pub(crate) app_audio: bool,
     pub(crate) microphone_endpoint: Option<String>,
     pub(crate) text_service: Option<std::path::PathBuf>,
@@ -157,6 +162,7 @@ pub(crate) struct Settings {
 }
 
 struct Client {
+    peer: String,
     events: crate::network::outbox::Sender,
     media: mpsc::Sender<VideoFrame>,
     audio: mpsc::Sender<crate::audio::Delivery>,
@@ -232,6 +238,7 @@ struct Runtime {
     desktop_authorized: bool,
     workspace_drag: bool,
     clipboard_exchange: exchange::Exchanges,
+    allow_passkey: bool,
     app_audio: bool,
     audio: crate::audio::Audio,
     pending_audio_starts: HashMap<u64, audio::PendingStart>,
@@ -405,6 +412,7 @@ pub(crate) fn run(
             desktop_authorized: settings.desktop,
             workspace_drag: settings.workspace_drag && settings.desktop,
             clipboard_exchange: exchange::Exchanges::new(settings.clipboard_exchange),
+            allow_passkey: settings.passkey,
             app_audio: settings.app_audio,
             audio: crate::audio::Audio::new()?,
             pending_audio_starts: HashMap::new(),
@@ -435,6 +443,10 @@ pub(crate) fn run(
             .input_broker
             .take()
             .map(|broker| Rc::new(RefCell::new(broker)));
+        let webauthn_pipe = settings
+            .passkey
+            .then(|| runtime.authority.webauthn_pipe())
+            .flatten();
         Ok((
             dpi,
             fixture,
@@ -445,6 +457,7 @@ pub(crate) fn run(
                 thread_id,
                 session_id,
                 targets: ready_targets,
+                webauthn_pipe,
             },
         ))
     })();
@@ -755,6 +768,33 @@ impl Runtime {
                 connection,
                 request,
             } => self.clipboard_exchange.finish(connection, request),
+            Message::AuthorizePasskey { reply } => {
+                let authorized = if !self.allow_passkey
+                    || !self.authority.allowed()
+                    || !self.ordinary_desktop_ready()
+                {
+                    None
+                } else if let Some(active) = &self.active {
+                    Some(active.identity.connection_id)
+                } else {
+                    let mut unique_peer: Option<&str> = None;
+                    let mut ambiguous = false;
+                    let mut newest_conn: Option<u64> = None;
+                    for (&cid, client) in &self.clients {
+                        match unique_peer {
+                            None => unique_peer = Some(client.peer.as_str()),
+                            Some(prev) if prev == client.peer => {}
+                            Some(_) => {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                        newest_conn = Some(newest_conn.map_or(cid, |cur| cur.max(cid)));
+                    }
+                    if ambiguous { None } else { newest_conn }
+                };
+                let _ = reply.send(authorized);
+            }
             Message::Connect {
                 peer,
                 events,
@@ -763,11 +803,12 @@ impl Runtime {
                 microphone,
                 cancellation,
                 result,
-            } => match self.state.connect(peer) {
+            } => match self.state.connect(peer.clone()) {
                 Ok(connection) => {
                     self.clients.insert(
                         connection,
                         Client {
+                            peer,
                             events,
                             media,
                             audio,

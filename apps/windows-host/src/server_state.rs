@@ -54,6 +54,8 @@ pub struct ServerConfig {
     pub allow_launch_by_path: bool,
     pub allow_app_audio: bool,
     pub allow_clipboard_exchange: bool,
+    #[serde(default = "default_true")]
+    pub allow_passkey: bool,
     #[serde(default)]
     pub auto_rearm_exclusive: bool,
     #[serde(default)]
@@ -82,6 +84,7 @@ impl Default for ServerConfig {
             allow_launch_by_path: false,
             allow_app_audio: true,
             allow_clipboard_exchange: true,
+            allow_passkey: true,
             auto_rearm_exclusive: false,
             exclusive_user: None,
             exclusive_domain: None,
@@ -89,6 +92,10 @@ impl Default for ServerConfig {
             pwsh_path: None,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

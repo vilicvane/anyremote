@@ -35,6 +35,21 @@ pub(crate) async fn serve(
         .as_deref()
         .map(DirectoryWatch::start)
         .transpose()?;
+    let live_connections: Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, anyremote_session::passkey::Connection>>,
+    > = Arc::default();
+    let _passkey_listener = bridge
+        .webauthn_pipe
+        .as_ref()
+        .map(|endpoint| {
+            crate::passkey_bridge::Listener::start(
+                endpoint.clone(),
+                bridge.clone(),
+                Arc::clone(&live_connections),
+                tokio::runtime::Handle::current(),
+            )
+        })
+        .transpose()?;
     bridge.send(Message::Listening).await?;
     println!(
         "{}",
@@ -88,7 +103,7 @@ pub(crate) async fn serve(
                 match accepted {
                     Ok(link)=>{
                         if clients.len()>=16 {link.connection.close(1_u32.into(),b"host connection limit");}
-                        else {clients.spawn(client(link,bridge.clone(),status_tracker.clone()));}
+                        else {clients.spawn(client(link,bridge.clone(),status_tracker.clone(),Arc::clone(&live_connections)));}
                     }
                     Err(error)=>crate::diagnostic!("{}",serde_json::json!({"event":"accept_error","error":error.to_string()})),
                 }
@@ -111,6 +126,9 @@ async fn client(
     link: Link,
     bridge: Bridge,
     status_tracker: Option<Arc<HostStatusTracker>>,
+    live_connections: Arc<
+        std::sync::Mutex<std::collections::HashMap<u64, anyremote_session::passkey::Connection>>,
+    >,
 ) -> Result<()> {
     let connection = link.connection.clone();
     let remote_address = connection.remote_address().to_string();
@@ -142,6 +160,10 @@ async fn client(
     let id = response
         .await
         .context("host rejected session registration")?;
+    live_connections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, connection.clone());
     if let Some(tracker) = &status_tracker {
         let closer_conn = connection.clone();
         tracker.client_connected(
@@ -157,9 +179,18 @@ async fn client(
     struct DisconnectStatusGuard {
         id: u64,
         tracker: Option<Arc<HostStatusTracker>>,
+        connections: Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<u64, anyremote_session::passkey::Connection>,
+            >,
+        >,
     }
     impl Drop for DisconnectStatusGuard {
         fn drop(&mut self) {
+            self.connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
             if let Some(tracker) = &self.tracker {
                 tracker.client_disconnected(self.id);
             }
@@ -168,6 +199,7 @@ async fn client(
     let _status_guard = DisconnectStatusGuard {
         id,
         tracker: status_tracker,
+        connections: live_connections,
     };
     let control_send = link.control.send;
     let mut control_receive = link.control.recv;

@@ -22,6 +22,7 @@ fn granted() -> Authority {
         admitted_connect_time_100ns: None,
         display_grant: None,
         placement_grant: None,
+        webauthn_pipe: None,
     }
 }
 

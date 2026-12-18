@@ -911,13 +911,13 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         Ok(())
     }
     fn CreateVirtualChannel(&self, endpoint: &PCSTR, is_static: BOOL, _: u32) -> Result<usize> {
-        // Observation only: never creates a channel, changes connection state,
-        // queries WTS/tokens, or reads any channel payload. Windows documents a
-        // valid NUL-terminated input string for the duration of this callback.
+        // Windows documents a valid NUL-terminated input string for the duration
+        // of this callback. Only an active, non-revoked session matching the
+        // authorized target session and owner SID may connect to the host pipe.
         // SAFETY: the COM caller supplies that string; null is handled before
         // reading, and matching stops at the first differing byte (at most 17).
         unsafe {
-            channel_observation::reject(
+            channel_observation::dispatch(
                 *endpoint,
                 is_static,
                 || {
@@ -937,6 +937,21 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
                         Some(self.control.config.target_session_id),
                         Some(i64::from(snapshot.bits())),
                     )
+                },
+                || {
+                    let pipe = self.control.config.webauthn_pipe_name();
+                    let handle = channel_observation::open_for_wts(
+                        &pipe,
+                        self.control.config.target_session_id,
+                        &self.control.config.user_sid,
+                    )?;
+                    log_event(
+                        channel_observation::OPENED_CALLBACK,
+                        self.id,
+                        Some(self.control.config.target_session_id),
+                        None,
+                    );
+                    Ok(handle)
                 },
             )
         }

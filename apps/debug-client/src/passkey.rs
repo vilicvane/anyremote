@@ -43,7 +43,7 @@ pub struct NativeGrant {
     peer: Peer,
     policy: Arc<Policy>,
     last_operation: u64,
-    active: Option<(Binding, Arc<Job>)>,
+    active: Option<(Binding, Option<[u8; 16]>, Arc<Job>)>,
 }
 #[derive(Clone)]
 struct Peer {
@@ -85,6 +85,10 @@ impl NativeGrant {
         })
     }
 
+    pub fn session_binding(&self) -> (u64, u64, u64) {
+        (self.session, self.connection, self.grant)
+    }
+
     pub fn begin(&mut self, binding: Binding, request: Prepared) -> Result<Pending, Reject> {
         if (binding.session_id, binding.connection_id, binding.grant_id)
             != (self.session, self.connection, self.grant)
@@ -97,7 +101,11 @@ impl NativeGrant {
         self.last_operation = binding.operation_id;
         // A result not yet consumed by the stream still belongs to this grant.
         // Keep its cancellation token reachable until its Pending is dropped.
-        if self.active.as_ref().is_some_and(|(_, job)| !job.revoked()) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(_, _, job)| !job.revoked())
+        {
             return Err(Reject::Denied);
         }
         // A slow system provider may still own an HWND after a reconnect and
@@ -107,6 +115,7 @@ impl NativeGrant {
         let worker_job = job.clone();
         let policy = self.policy.clone();
         let peer = self.peer.clone();
+        let remote_cancel = request.cancellation_id();
         let deadline = Instant::now() + Duration::from_millis(request.summary().timeout_ms.into());
         let (send, receive) = oneshot::channel();
         thread::Builder::new()
@@ -117,21 +126,31 @@ impl NativeGrant {
                 let _ = send.send(result);
             })
             .map_err(|_| Reject::Unsupported)?;
-        self.active = Some((binding, job.clone()));
+        self.active = Some((binding, remote_cancel, job.clone()));
         Ok(Pending { job, receive })
     }
 
     pub fn cancel(&self, binding: Binding) {
-        if let Some((key, job)) = &self.active
+        if let Some((key, _, job)) = &self.active
             && *key == binding
         {
             job.revoke();
         }
     }
+
+    pub fn cancel_by_remote_id(&self, cancellation: [u8; 16]) -> bool {
+        if let Some((_, Some(remote_id), job)) = &self.active
+            && *remote_id == cancellation
+        {
+            job.revoke();
+            return true;
+        }
+        false
+    }
 }
 impl Drop for NativeGrant {
     fn drop(&mut self) {
-        if let Some((_, job)) = self.active.take() {
+        if let Some((_, _, job)) = self.active.take() {
             job.revoke();
         }
     }

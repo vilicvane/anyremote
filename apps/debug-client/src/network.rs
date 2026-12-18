@@ -232,22 +232,84 @@ async fn connected(
     audio: &crate::playback::Receiver,
 ) -> Result<(bool, u64)> {
     let connection = link.connection.clone();
+    let remote_address = connection.remote_address();
+    let peer_fingerprint = link.peer_id.clone();
     let mut media = link.media_receiver();
     let microphone_sender = link.audio_sender();
     let connection_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let received_epoch = Arc::clone(&connection_epoch);
+    let passkey_grant: Arc<std::sync::Mutex<Option<crate::passkey::NativeGrant>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let control_passkey_grant = Arc::clone(&passkey_grant);
+    let stream_passkey_grant = Arc::clone(&passkey_grant);
+    let next_passkey_op = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let mut readers = JoinSet::<Result<()>>::new();
     let control_events = events.clone();
     readers.spawn(async move {
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.control.recv).await?;
             event.validate()?;
-            if let ServerEvent::Welcome { connection_id, .. } = &event {
-                received_epoch.store(*connection_id, std::sync::atomic::Ordering::Release);
+            match &event {
+                ServerEvent::Welcome {
+                    session_id,
+                    connection_id,
+                    ..
+                } => {
+                    received_epoch.store(*connection_id, std::sync::atomic::Ordering::Release);
+                    let grant = crate::passkey::NativeGrant::new(
+                        *session_id,
+                        *connection_id,
+                        1,
+                        remote_address,
+                        peer_fingerprint.clone(),
+                        anyremote_windows_passkey::Policy::interactive_https(true),
+                    )
+                    .ok();
+                    *control_passkey_grant
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = grant;
+                }
+                ServerEvent::WindowsSessionChanged { status }
+                | ServerEvent::WindowsSessionStatus { status, .. }
+                    if status.state != anyremote_session::WindowsSessionState::RemoteAllowed =>
+                {
+                    control_passkey_grant
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                }
+                _ => {}
             }
             control_events
                 .send(Incoming::Server(Box::new(event)))
                 .await?;
+        }
+    });
+    let passkey_connection = connection.clone();
+    let passkey_acceptor = tokio::spawn(async move {
+        let mut channels = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = channels.join_next(), if !channels.is_empty() => {}
+                accepted = anyremote_session::passkey::Stream::accept(&passkey_connection) => {
+                    match accepted {
+                        Ok(stream) => {
+                            if channels.len() < anyremote_session::passkey::MAX_CONCURRENT_CHANNELS {
+                                let grant = Arc::clone(&stream_passkey_grant);
+                                let next_op = Arc::clone(&next_passkey_op);
+                                channels.spawn(async move {
+                                    let _ = handle_passkey_stream(stream, grant, next_op).await;
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if passkey_connection.close_reason().is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
     let input_events = events.clone();
@@ -328,6 +390,12 @@ async fn connected(
             }
         }
     };
+    passkey_grant
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    passkey_acceptor.abort();
+    let _ = passkey_acceptor.await;
     audio.clear();
     microphones.shutdown().await;
     link.connection
@@ -335,4 +403,97 @@ async fn connected(
     readers.abort_all();
     while readers.join_next().await.is_some() {}
     outcome
+}
+
+async fn handle_passkey_stream(
+    mut stream: anyremote_session::passkey::Stream,
+    grant_slot: Arc<std::sync::Mutex<Option<crate::passkey::NativeGrant>>>,
+    next_op: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<()> {
+    use anyremote_windows_passkey::{
+        Reject, Request, cancel_response, credential_response, failure_response, local_capability,
+    };
+
+    while let Some(packet) = stream.read_packet().await? {
+        let parsed = match Request::parse(&packet) {
+            Ok(req) => req,
+            Err(reject) => {
+                stream.write_packet(&failure_response(reject)).await?;
+                continue;
+            }
+        };
+
+        let reply = match parsed {
+            Request::ApiVersion | Request::PlatformAvailable => {
+                let has_grant = grant_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if !has_grant {
+                    failure_response(Reject::Denied)
+                } else {
+                    local_capability(&parsed).unwrap_or_else(failure_response)
+                }
+            }
+            Request::Cancel { cancellation } => {
+                let has_grant = {
+                    let guard = grant_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(grant) = guard.as_ref() {
+                        grant.cancel_by_remote_id(cancellation);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if has_grant {
+                    cancel_response()
+                } else {
+                    failure_response(Reject::Denied)
+                }
+            }
+            Request::Authenticate(prepared) => {
+                let pending = {
+                    let mut guard = grant_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(grant) = guard.as_mut() {
+                        let (session_id, connection_id, grant_id) = grant.session_binding();
+                        let binding = crate::passkey::Binding {
+                            session_id,
+                            connection_id,
+                            grant_id,
+                            operation_id: next_op
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            request_sha256: prepared.summary().request_sha256,
+                        };
+                        grant.begin(binding, *prepared)
+                    } else {
+                        Err(Reject::Denied)
+                    }
+                };
+
+                match pending {
+                    Err(reject) => failure_response(reject),
+                    Ok(pending) => {
+                        let mut unexpected = [0u8; 1];
+                        let outcome = tokio::select! {
+                            biased;
+                            outcome = pending.result() => Some(outcome),
+                            _ = stream.recv.read(&mut unexpected) => None,
+                        };
+                        let Some(outcome) = outcome else {
+                            return Ok(());
+                        };
+                        match outcome {
+                            Ok(cred) => credential_response(&cred).unwrap_or_else(failure_response),
+                            Err(reject) => failure_response(reject),
+                        }
+                    }
+                }
+            }
+        };
+
+        stream.write_packet(&reply).await?;
+    }
+
+    let _ = stream.finish();
+    Ok(())
 }
