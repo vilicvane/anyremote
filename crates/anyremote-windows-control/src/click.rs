@@ -1,11 +1,8 @@
 //! Z-order preparation only for an explicit pointer DOWN.
 use crate::{Error, TrackedWindow};
-use windows::{
-    Win32::{
-        Foundation::{HWND, LPARAM, POINT},
-        UI::WindowsAndMessaging::*,
-    },
-    core::BOOL,
+use windows::Win32::{
+    Foundation::{HWND, POINT},
+    UI::WindowsAndMessaging::*,
 };
 
 struct Entry {
@@ -47,51 +44,33 @@ fn position(target: &TrackedWindow, after: HWND) -> Result<(), Error> {
 
 impl Family {
     fn capture(target: &TrackedWindow, pid: u32) -> Result<Self, Error> {
-        struct Enumeration {
-            root: HWND,
-            windows: Vec<HWND>,
-            overflow: bool,
-        }
-        unsafe extern "system" fn enumerate(hwnd: HWND, parameter: LPARAM) -> BOOL {
-            // SAFETY: EnumWindows invokes synchronously while this stack value lives.
-            let data = unsafe { &mut *(parameter.0 as *mut Enumeration) };
-            // SAFETY: Query only the current native owner relationship.
-            if unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } == data.root {
-                if data.windows.len() == 256 {
-                    data.overflow = true;
-                } else {
-                    data.windows.push(hwnd);
-                }
-            }
-            BOOL(1)
-        }
         target.validate()?;
-        let mut enumeration = Enumeration {
-            // SAFETY: Read the validated target's native root owner.
-            root: unsafe { GetAncestor(target.hwnd(), GA_ROOTOWNER) },
-            windows: Vec::new(),
-            overflow: false,
-        };
-        // SAFETY: Callback and stack storage remain live for this synchronous enumeration.
-        unsafe {
-            EnumWindows(
-                Some(enumerate),
-                LPARAM((&mut enumeration as *mut Enumeration) as isize),
-            )
+        // SAFETY: Read the validated target's native root owner.
+        let root = unsafe { GetAncestor(target.hwnd(), GA_ROOTOWNER) };
+        let all_windows = crate::discovery::enumerate_all_bands()?;
+        let mut windows = Vec::new();
+        let mut overflow = false;
+        for hwnd in all_windows {
+            // SAFETY: Query only the current native owner relationship.
+            if unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } == root {
+                if windows.len() == 256 {
+                    overflow = true;
+                    break;
+                }
+                windows.push(hwnd);
+            }
         }
-        .map_err(|e| Error::native("enumerate click target owner family", e))?;
-        if enumeration.overflow || !enumeration.windows.contains(&target.hwnd()) {
+        if overflow || !windows.contains(&target.hwnd()) {
             return Err(Error::InvalidTarget(
                 "owner family changed or exceeds 256 windows",
             ));
         }
-        let mut entries = Vec::with_capacity(enumeration.windows.len());
-        for hwnd in enumeration.windows {
+        let mut entries = Vec::with_capacity(windows.len());
+        for hwnd in windows {
             let member = target.track_related(hwnd)?;
             let snapshot = member.snapshot()?;
             // SAFETY: Identity is strongly tracked; recheck the current owner relationship.
-            if snapshot.pid != pid || unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } != enumeration.root
-            {
+            if snapshot.pid != pid || unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } != root {
                 return Err(Error::InvalidTarget(
                     "cross-process or changed owner family",
                 ));

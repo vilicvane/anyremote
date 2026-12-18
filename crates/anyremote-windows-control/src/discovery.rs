@@ -140,6 +140,59 @@ fn order_chain(
     Ok(ordered)
 }
 
+/// Enumerate direct top-level windows of the calling thread's desktop across
+/// all Win32 Z-order bands (including immersive/system-broker bands omitted by
+/// `EnumDesktopWindows`) in native front-to-back Z-order.
+pub(crate) fn enumerate_all_bands() -> Result<Vec<HWND>, Error> {
+    // SAFETY: GetDesktopWindow returns the thread desktop's #32769 root window.
+    let desktop_root = unsafe { GetDesktopWindow() };
+    if desktop_root.0.is_null() {
+        return Err(Error::StateChanged);
+    }
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut previous: Option<HWND> = None;
+    loop {
+        // SAFETY: FindWindowExW(None, prev, None, None) walks direct top-level
+        // children of the calling thread's desktop in global Z-order without
+        // sending messages to application window procedures.
+        let next = unsafe {
+            SetLastError(WIN32_ERROR(0));
+            FindWindowExW(None, previous, None, None)
+        };
+        match next {
+            Ok(hwnd) if !hwnd.0.is_null() => {
+                if ordered.len() == LIMIT {
+                    return Err(Error::DiscoveryLimit);
+                }
+                if !seen.insert(hwnd.0 as usize) {
+                    return Err(Error::StateChanged);
+                }
+                // SAFETY: Read-only parent query against the thread's desktop root.
+                if unsafe { GetAncestor(hwnd, GA_PARENT) } == desktop_root {
+                    ordered.push(hwnd);
+                }
+                previous = Some(hwnd);
+            }
+            _ => {
+                let err = windows::core::Error::from_thread();
+                if err.code().0 != 0 {
+                    return Err(Error::native("enumerate desktop z-order bands", err));
+                }
+                // SAFETY: IsWindow tolerates destroyed handles; a vanished anchor
+                // could truncate FindWindowExW before reaching lower siblings.
+                if let Some(prev) = previous
+                    && unsafe { !IsWindow(Some(prev)).as_bool() }
+                {
+                    return Err(Error::StateChanged);
+                }
+                break;
+            }
+        }
+    }
+    Ok(ordered)
+}
+
 pub(crate) fn discover(
     tracker: &WindowTracker,
     shared: &Arc<Shared>,
@@ -147,7 +200,11 @@ pub(crate) fn discover(
 ) -> Result<DesktopSnapshot, Error> {
     shared.check()?;
     let revision = tracker.revision();
-    let handles = match ordered(enumerate(shared.desktop.0)?) {
+    let handles = match if crate::window::same_thread_desktop(shared.desktop.0)? {
+        enumerate_all_bands()
+    } else {
+        ordered(enumerate(shared.desktop.0)?)
+    } {
         Ok(handles) => handles,
         Err(error) => {
             // Guarantee a retry wake even when a reorder event has not arrived yet.

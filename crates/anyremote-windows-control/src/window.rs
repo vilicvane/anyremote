@@ -1107,6 +1107,13 @@ fn desktop_name(desktop: HDESK) -> Result<Vec<u16>, Error> {
     Ok(name)
 }
 
+pub(crate) fn same_thread_desktop(desktop: HDESK) -> Result<bool, Error> {
+    // SAFETY: GetThreadDesktop returns a borrowed handle owned by this thread.
+    let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+        .map_err(|e| Error::native("read caller thread desktop", e))?;
+    Ok(desktop_name(current)? == desktop_name(desktop)?)
+}
+
 fn desktop_contains(desktop: HDESK, target: HWND) -> Result<bool, Error> {
     struct Search {
         target: HWND,
@@ -1131,7 +1138,33 @@ fn desktop_contains(desktop: HDESK, target: HWND) -> Result<bool, Error> {
         )
     }
     .map_err(|e| Error::native("enumerate observer desktop", e))?;
-    Ok(search.found)
+    if search.found {
+        return Ok(true);
+    }
+    // Windows omits immersive and system-broker Z-order bands (such as
+    // OpenWith.exe and CredentialUIBroker.exe) from EnumDesktopWindows even
+    // when they are direct top-level children of the desktop's #32769 root.
+    if same_thread_desktop(desktop)? {
+        // SAFETY: Read-only ancestor and style queries on the attached desktop.
+        let (desktop_root, parent, root, style) = unsafe {
+            SetLastError(WIN32_ERROR(0));
+            let style = GetWindowLongPtrW(target, GWL_STYLE);
+            if style == 0 && GetLastError().0 != 0 {
+                return Ok(false);
+            }
+            (
+                GetDesktopWindow(),
+                GetAncestor(target, GA_PARENT),
+                GetAncestor(target, GA_ROOT),
+                style as u32,
+            )
+        };
+        return Ok(!desktop_root.0.is_null()
+            && parent == desktop_root
+            && root == target
+            && (style & WS_CHILD.0 == 0));
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
