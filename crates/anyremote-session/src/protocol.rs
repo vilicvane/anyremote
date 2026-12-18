@@ -98,6 +98,10 @@ pub struct WindowInfo {
     pub role: WindowRole,
     pub parent_window_id: Option<u64>,
     pub title: String,
+    /// Optional human-readable application name observed from the verified
+    /// source process or package metadata. Presentation-only; grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
     pub process_id: u32,
     /// Creation FILETIME of the verified source process. Together with the PID
     /// this identifies an instance within this session; it grants no authority.

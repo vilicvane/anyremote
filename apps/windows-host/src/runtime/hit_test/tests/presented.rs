@@ -61,6 +61,7 @@ fn only_a_read_only_hit_on_the_same_changed_window_can_use_a_new_frame() {
             target: target.clone(),
             snapshot: snapshot(),
             app_id: 1,
+            app_name: None,
             parent: None,
             role: WindowRole::Independent,
             z_order: 0,

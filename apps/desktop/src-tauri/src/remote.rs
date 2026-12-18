@@ -166,10 +166,17 @@ impl RemoteConfig {
                 *best = rank.min(*best);
             }
             let app = apps.entry(info.app_id).or_insert_with(|| {
-                let name = source_app.filter(|app| !app.label.is_empty()).map_or_else(
-                    || format!("Windows 进程 {}", info.process_id),
-                    |app| app.label.clone(),
-                );
+                let name = source_app
+                    .filter(|app| !app.label.is_empty())
+                    .map(|app| app.label.clone())
+                    .or_else(|| {
+                        info.app_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| format!("Windows 进程 {}", info.process_id));
                 Application {
                     id: attempt.bind(app_id(session, info.app_id)),
                     backend_id: self.backend_id.clone(),
@@ -805,13 +812,35 @@ impl RemoteSession {
             })
             .await?;
         }
-        let attachment = self
-            .target_attachment(session.1, Target::Window(window))
-            .ok_or("远端窗口映射已关闭。")?;
-        self.mapping_step(session, Some(grant), |c, id| {
-            c.select_view(id, session.1, attachment)
-        })
-        .await
+        // `Command::SelectView` runs synchronous catalog observation on the host.
+        // If another window on a busy remote desktop emits a WinEvent mid-scan,
+        // retry `select_view` across the host's ~15ms observation recovery window
+        // instead of tearing down an already-attached view.
+        const SELECT_OBSERVATION_RETRIES: usize = 6;
+        const SELECT_OBSERVATION_RETRY_DELAY: std::time::Duration =
+            std::time::Duration::from_millis(40);
+
+        for attempt in 0..=SELECT_OBSERVATION_RETRIES {
+            let attachment = self
+                .target_attachment(session.1, Target::Window(window))
+                .ok_or("远端窗口映射已关闭。")?;
+            match self
+                .mapping_step(session, Some(grant), |c, id| {
+                    c.select_view(id, session.1, attachment)
+                })
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < SELECT_OBSERVATION_RETRIES
+                        && error.contains("window changed during observation") =>
+                {
+                    tokio::time::sleep(SELECT_OBSERVATION_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("bounded retry loop always returns")
     }
 
     pub(crate) async fn close(&self, id: &str) -> Result<(), String> {

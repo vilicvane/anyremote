@@ -11,13 +11,19 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE},
+        Foundation::{CloseHandle, HANDLE, SIZE},
         Graphics::Gdi::*,
         System::Threading::{
             GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         },
-        UI::{Shell::SHDefExtractIconW, WindowsAndMessaging::*},
+        UI::{
+            Shell::{
+                FOLDERID_AppsFolder, IShellItemImageFactory, KF_FLAG_DONT_VERIFY,
+                SHCreateItemInKnownFolder, SHDefExtractIconW, SIIGBF_ICONONLY,
+            },
+            WindowsAndMessaging::*,
+        },
     },
     core::{PCWSTR, PWSTR},
 };
@@ -93,7 +99,14 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
         }
     }
     if owned.is_none() {
-        owned = process_icon(target, snapshot.pid, edge)?;
+        let effective_pid = crate::app_identity::hosted_uwp_pid(target.hwnd(), snapshot.pid);
+        owned = process_icon(target, effective_pid, edge)?;
+        if owned.is_none()
+            && let Some(icon) = packaged_process_icon(target, effective_pid, edge)?
+        {
+            target.validate()?;
+            return Ok(Some(icon));
+        }
     }
     let pixels = owned
         .map(|icon| rasterize(&icon, edge))
@@ -102,6 +115,98 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
     // A late answer from an old/replaced HWND is never a publishable icon.
     target.validate()?;
     Ok(pixels)
+}
+
+pub(crate) fn read_apps_folder_icon(aumid: &str, edge: u32) -> Result<Option<Icon>> {
+    ensure!(
+        (1..=MAX_EDGE).contains(&edge),
+        "icon edge outside supported range"
+    );
+    if !crate::app_identity::is_packaged_aumid(aumid) {
+        return Ok(None);
+    }
+
+    let wide: Vec<u16> = aumid.encode_utf16().chain(Some(0)).collect();
+
+    // SAFETY: read-only Shell image factory lookup in FOLDERID_AppsFolder.
+    let Ok(factory) = (unsafe {
+        SHCreateItemInKnownFolder::<_, IShellItemImageFactory>(
+            &FOLDERID_AppsFolder,
+            KF_FLAG_DONT_VERIFY,
+            PCWSTR(wide.as_ptr()),
+        )
+    }) else {
+        return Ok(None);
+    };
+
+    // SAFETY: requests an icon-only DIB scaled within edge x edge; returned HBITMAP is owned by Bitmap.
+    let Ok(raw_bitmap) = (unsafe {
+        factory.GetImage(
+            SIZE {
+                cx: edge as i32,
+                cy: edge as i32,
+            },
+            SIIGBF_ICONONLY,
+        )
+    }) else {
+        return Ok(None);
+    };
+    if raw_bitmap.is_invalid() {
+        return Ok(None);
+    }
+
+    let bitmap = Bitmap(raw_bitmap);
+    let plane = plane(bitmap.0)?;
+    let width = plane.width as u32;
+    let height = plane.height as u32;
+    if width == 0 || height == 0 || width > edge || height > edge {
+        return Ok(None);
+    }
+
+    let pixels = plane.bgra.as_chunks::<4>().0;
+    let all_zero_alpha = pixels.iter().all(|px| px[3] == 0);
+    let any_rgb = pixels
+        .iter()
+        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+    if all_zero_alpha && !any_rgb {
+        return Ok(None);
+    }
+
+    let mut rgba = vec![0u8; (edge * edge * 4) as usize];
+    let offset_x = ((edge - width) / 2) as usize;
+    let offset_y = ((edge - height) / 2) as usize;
+
+    for (y, row) in plane.bgra.chunks_exact(plane.width * 4).enumerate() {
+        let dst_row_start = ((offset_y + y) * (edge as usize) + offset_x) * 4;
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            let alpha = if all_zero_alpha { 255 } else { px[3] };
+            let dst = dst_row_start + x * 4;
+            rgba[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], alpha]);
+        }
+    }
+
+    Ok(Some(Icon {
+        width: edge,
+        height: edge,
+        rgba,
+    }))
+}
+
+fn packaged_process_icon(target: &TrackedWindow, pid: u32, edge: u32) -> Result<Option<Icon>> {
+    target.validate()?;
+
+    // SAFETY: query-limited handle to read package AppUserModelId for the live window's process.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return Ok(None);
+    };
+    let process = Process(process);
+    target.validate()?;
+
+    let Some(aumid) = crate::app_identity::process_aumid(process.0) else {
+        return Ok(None);
+    };
+    read_apps_folder_icon(&aumid, edge)
 }
 
 fn copy_borrowed(value: usize) -> Option<OwnedIcon> {

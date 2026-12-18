@@ -350,6 +350,8 @@ fn broker_runtime_with_supervisor(
         failed_clients: Vec::new(),
         activation: None,
         workspace_launch: None,
+        launch_handoffs: HashMap::new(),
+        handoff_adopted_apps: std::collections::BTreeMap::new(),
         viewport: Default::default(),
         hit_tests: hit_test::Worker::new(0).unwrap(),
         input_scene_generation: 0,

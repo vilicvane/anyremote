@@ -52,9 +52,9 @@ fn simultaneous_identical_wire_ids_stay_separate_across_updates_offline_and_read
     let second = register(&mut remotes, &b);
     let da = snapshot(&a, first);
     let db = snapshot(&b, second);
-    assert!(remotes.observe("second", second, db.clone()));
-    assert!(remotes.observe("first", first, da.clone()));
-    assert!(!remotes.observe("first", first, da.clone()));
+    assert!(remotes.observe("second", second, db.clone()).changed);
+    assert!(remotes.observe("first", first, da.clone()).changed);
+    assert!(!remotes.observe("first", first, da.clone()).changed);
     assert_eq!(
         remotes.aggregate().windows,
         [da.windows[0].clone(), db.windows[0].clone()]
@@ -74,8 +74,12 @@ fn simultaneous_identical_wire_ids_stay_separate_across_updates_offline_and_read
         assert_eq!((a.attempt(), b.attempt()), (first, second));
         assert_eq!(a_local, b_local);
     }
-    assert!(remotes.observe("first", first, a.directory("offline", "失去连接")));
-    assert!(!remotes.observe("first", first, da.clone()));
+    assert!(
+        remotes
+            .observe("first", first, a.directory("offline", "失去连接"))
+            .changed
+    );
+    assert!(!remotes.observe("first", first, da.clone()).changed);
     assert_eq!(remotes.aggregate().windows, db.windows);
     assert!(tokens(&da).into_iter().all(|id| remotes.route(id).is_err()));
     assert!(tokens(&db).into_iter().all(|id| remotes.route(id).is_ok()));
@@ -83,8 +87,12 @@ fn simultaneous_identical_wire_ids_stay_separate_across_updates_offline_and_read
     remotes.disconnect("first", true).unwrap();
     let replacement = register(&mut remotes, &a);
     assert_ne!(first, replacement);
-    assert!(!remotes.observe("first", first, da.clone()));
-    assert!(remotes.observe("first", replacement, snapshot(&a, replacement)));
+    assert!(!remotes.observe("first", first, da.clone()).changed);
+    assert!(
+        remotes
+            .observe("first", replacement, snapshot(&a, replacement))
+            .changed
+    );
     assert!(tokens(&da).into_iter().all(|id| remotes.route(id).is_err()));
     assert!(tokens(&db).into_iter().all(|id| remotes.route(id).is_ok()));
 }
@@ -99,7 +107,11 @@ fn saving_same_address_keeps_live_environment_connection_and_guards_endpoint_edi
     assert!(remotes.install(a.clone()).unwrap());
     assert!(remotes.check_start("saved").is_err());
     assert!(remotes.check_start("env").unwrap().is_none());
-    assert!(remotes.observe("env", generation, snapshot(&temporary, generation)));
+    assert!(
+        remotes
+            .observe("env", generation, snapshot(&temporary, generation))
+            .changed
+    );
     assert!(remotes.install(config("other", 4002)).unwrap());
     assert!(remotes.check_start("other").unwrap().is_some());
     assert!(remotes.check(&config("env", 4003)).is_err());
@@ -146,4 +158,75 @@ fn only_last_queued_start_survives_rapid_change_at_one_endpoint() {
     };
     assert!(!worker.replace(&mut later));
     assert_eq!(later.next.unwrap().attempt(), Attempt(17));
+}
+
+#[test]
+fn desired_online_schedules_bounded_backoff_and_halts_on_revocation_or_manual_disconnect() {
+    let mut remotes = Remotes::default();
+    let a = config("first", 4001);
+    let mut attempt = register(&mut remotes, &a);
+    remotes.set_desired_online("first", true).unwrap();
+
+    for expected_ms in [1_000, 2_000, 4_000, 8_000, 15_000, 15_000] {
+        let outcome = remotes.observe("first", attempt, a.directory("offline", "连接中断"));
+        assert!(outcome.changed);
+        let (generation, delay) = outcome.reconnect.expect("backoff scheduled");
+        assert_eq!(delay, Duration::from_millis(expected_ms));
+        assert!(remotes.should_reconnect("first", generation));
+        attempt = remotes.allocate().unwrap();
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt));
+        entry.directory = a.initial_directory();
+        assert!(!remotes.should_reconnect("first", generation));
+    }
+
+    // Online snapshot resets failure count back to initial 1s backoff.
+    assert!(
+        remotes
+            .observe("first", attempt, snapshot(&a, attempt))
+            .changed
+    );
+    let outcome = remotes.observe("first", attempt, a.directory("offline", "服务重启"));
+    let (generation, delay) = outcome.reconnect.expect("reset backoff");
+    assert_eq!(delay, Duration::from_millis(1_000));
+    assert!(remotes.should_reconnect("first", generation));
+
+    // Launcher activation wakes due reconnects immediately and invalidates the pending timer generation.
+    assert_eq!(
+        remotes.take_immediate_reconnects(),
+        vec!["first".to_owned()]
+    );
+    assert!(!remotes.should_reconnect("first", generation));
+
+    // Permanent authorization revocation disables auto-reconnect.
+    attempt = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt));
+        entry.directory = a.initial_directory();
+    }
+    let revoked = remotes.observe(
+        "first",
+        attempt,
+        a.directory(
+            "offline",
+            "Windows Remote 连接已断开：client authorization revoked (code 3)",
+        ),
+    );
+    assert!(revoked.changed);
+    assert!(revoked.reconnect.is_none());
+    assert!(remotes.take_immediate_reconnects().is_empty());
+
+    // Manual disconnect also clears desired_online and cancels pending timers.
+    remotes.set_desired_online("first", true).unwrap();
+    attempt = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt));
+        entry.directory = a.initial_directory();
+    }
+    let dropped = remotes.observe("first", attempt, a.directory("offline", "网络闪断"));
+    let (gen_before_disconnect, _) = dropped.reconnect.unwrap();
+    remotes.disconnect("first", false).unwrap();
+    assert!(!remotes.should_reconnect("first", gen_before_disconnect));
 }

@@ -297,6 +297,12 @@ impl WindowInfo {
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.dpi != 0 && self.monitor_dpi != 0, "missing source DPI");
         anyhow::ensure!(
+            self.app_name
+                .as_ref()
+                .is_none_or(|name| !name.is_empty() && name.len() <= 256 && !name.contains('\0')),
+            "invalid source application name"
+        );
+        anyhow::ensure!(
             self.process_start_time
                 .is_none_or(|time| time != 0 && self.process_id != 0),
             "invalid source process identity"

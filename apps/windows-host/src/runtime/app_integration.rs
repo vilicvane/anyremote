@@ -1,4 +1,26 @@
 use super::*;
+use crate::applications::HandoffTarget;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+/// Bounded wait for a single-instance GUI or packaged launcher shim (e.g.
+/// Explorer, VS Code, Edge, Notepad++, Windows Terminal `wt.exe`) to hand off
+/// to a running or Packaged-COM-activated GUI process of the same identity.
+const HANDOFF_WINDOW_DEADLINE: Duration = Duration::from_millis(5_000);
+/// Grace period after shim exit before adopting an existing foregrounded window
+/// when the single-instance target reuses one window instead of opening a new one.
+const HANDOFF_EXISTING_FALLBACK: Duration = Duration::from_millis(1_800);
+
+pub(super) struct LaunchHandoff {
+    info: anyremote_session::AppInfo,
+    target: HandoffTarget,
+    prior_windows: HashSet<u64>,
+    exited_at: Option<Instant>,
+    exit_code: Option<u32>,
+    deadline: Option<Instant>,
+}
 
 pub(super) struct PendingLaunch {
     pub(super) connection: u64,
@@ -121,11 +143,25 @@ impl Runtime {
                 // Completion-port packets are hints and may be lost. Explicit
                 // lifecycle queries refresh actual job facts without a wake.
                 self.observe_apps(true);
+                let mut apps = self.applications.apps();
+                for info in self.handoff_adopted_apps.values() {
+                    if !apps.iter().any(|a| a.app_id == info.app_id) && apps.len() < 64 {
+                        apps.push(info.clone());
+                    }
+                }
+                for handoff in self.launch_handoffs.values() {
+                    if handoff.exited_at.is_some()
+                        && !apps.iter().any(|a| a.app_id == handoff.info.app_id)
+                        && apps.len() < 64
+                    {
+                        apps.push(handoff.info.clone());
+                    }
+                }
                 self.control_event(
                     connection,
                     ServerEvent::Apps {
                         request_id: request.id,
-                        apps: self.applications.apps(),
+                        apps,
                     },
                 );
             }
@@ -181,7 +217,9 @@ impl Runtime {
             }
             Command::CloseApp { app_id } => {
                 self.observe_apps(true);
-                if !self.applications.contains(*app_id) {
+                if !self.applications.contains(*app_id)
+                    && !self.handoff_adopted_apps.contains_key(app_id)
+                {
                     self.control_event(
                         connection,
                         ServerEvent::Error {
@@ -238,7 +276,16 @@ impl Runtime {
                         )?;
                     }
                 }
-                let app = self.applications.request_close(*app_id)?;
+                let app = if self.applications.contains(*app_id) {
+                    self.applications.request_close(*app_id)?
+                } else {
+                    let adopted = self
+                        .handoff_adopted_apps
+                        .get_mut(app_id)
+                        .context("unknown managed APP")?;
+                    adopted.state = anyremote_session::AppState::CloseRequested;
+                    adopted.clone()
+                };
                 self.control_event(
                     connection,
                     ServerEvent::AppCloseRequested {
@@ -365,6 +412,17 @@ impl Runtime {
             self.application_fault.is_none(),
             "APP lifecycle observation is unavailable"
         );
+        let prior_windows: HashSet<u64> = self
+            .catalog
+            .members
+            .iter()
+            .filter(|(_, m)| m.role == WindowRole::Independent)
+            .map(|(&w_id, _)| w_id)
+            .collect();
+        let handoff_target = self
+            .desktop_authorized
+            .then(|| self.applications.handoff_target(&source))
+            .flatten();
         let id = self.catalog.reserve_managed()?;
         let app = match self.applications.launch(id, source) {
             Ok(app) => app,
@@ -373,6 +431,19 @@ impl Runtime {
                 return Err(error);
             }
         };
+        if let Some(target) = handoff_target {
+            self.launch_handoffs.insert(
+                id,
+                LaunchHandoff {
+                    info: app.clone(),
+                    target,
+                    prior_windows,
+                    exited_at: None,
+                    exit_code: None,
+                    deadline: None,
+                },
+            );
+        }
         self.control_event(
             connection,
             ServerEvent::AppLaunched {
@@ -384,6 +455,7 @@ impl Runtime {
         self.observe_apps(true);
         self.observed = 0;
         self.observe();
+        self.advance_launch_handoffs();
         Ok(())
     }
 
@@ -398,6 +470,24 @@ impl Runtime {
                 }
             }
             for (app_id, exit_code) in observation.exited {
+                let job_created_window = self
+                    .catalog
+                    .members
+                    .values()
+                    .any(|m| m.app_id == app_id && m.role == WindowRole::Independent);
+                if self.desktop_authorized
+                    && !job_created_window
+                    && let Some(handoff) = self.launch_handoffs.get_mut(&app_id)
+                    && allows_handoff_on_exit(&handoff.target, exit_code)
+                {
+                    let now = Instant::now();
+                    handoff.exited_at = Some(now);
+                    handoff.exit_code = exit_code;
+                    handoff.deadline = Some(now + HANDOFF_WINDOW_DEADLINE);
+                    self.observed = 0;
+                    continue;
+                }
+                self.launch_handoffs.remove(&app_id);
                 self.catalog.retire_managed(app_id);
                 self.observed = 0;
                 self.broadcast(ServerEvent::AppExited { app_id, exit_code });
@@ -418,5 +508,315 @@ impl Runtime {
         } else {
             self.application_fault = None;
         }
+    }
+
+    pub(super) fn launch_handoff_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.launch_handoffs
+            .values()
+            .filter_map(|handoff| {
+                let deadline = handoff.deadline?;
+                let fallback = handoff
+                    .exited_at
+                    .map(|exited| exited + HANDOFF_EXISTING_FALLBACK)
+                    .filter(|&at| at > now && at < deadline);
+                Some(fallback.unwrap_or(deadline))
+            })
+            .min()
+    }
+
+    pub(super) fn advance_launch_handoffs(&mut self) {
+        if self.launch_handoffs.is_empty() {
+            return;
+        }
+        if !self.desktop_authorized || !self.ordinary_desktop_ready() {
+            let pending: Vec<u64> = self
+                .launch_handoffs
+                .iter()
+                .filter_map(|(&id, h)| h.exited_at.is_some().then_some(id))
+                .collect();
+            for app_id in pending {
+                let exit_code = self
+                    .launch_handoffs
+                    .remove(&app_id)
+                    .and_then(|h| h.exit_code)
+                    .or(Some(0));
+                self.catalog.retire_managed(app_id);
+                self.observed = 0;
+                self.broadcast(ServerEvent::AppExited { app_id, exit_code });
+            }
+            return;
+        }
+
+        // Drop handoff trackers once the launched job directly opens its own window.
+        self.launch_handoffs.retain(|&app_id, _| {
+            !self
+                .catalog
+                .members
+                .values()
+                .any(|m| m.app_id == app_id && m.role == WindowRole::Independent)
+        });
+
+        let now = Instant::now();
+        for (&app_id, handoff) in &mut self.launch_handoffs {
+            if handoff.exited_at.is_none()
+                && let Some(code) = self.applications.root_exit_code(app_id)
+                && allows_handoff_on_exit(&handoff.target, Some(code))
+            {
+                handoff.exited_at = Some(now);
+                handoff.exit_code = Some(code);
+                handoff.deadline = Some(now + HANDOFF_WINDOW_DEADLINE);
+            }
+        }
+
+        let active_exited: Vec<u64> = self
+            .launch_handoffs
+            .iter()
+            .filter_map(|(&id, h)| h.exited_at.is_some().then_some(id))
+            .collect();
+
+        let mut changed = false;
+        for app_id in active_exited {
+            let Some(handoff) = self.launch_handoffs.get(&app_id) else {
+                continue;
+            };
+            let allow_existing_fallback = handoff.exited_at.is_some_and(|exited| {
+                now.saturating_duration_since(exited) >= HANDOFF_EXISTING_FALLBACK
+            });
+
+            if let Some(target) = self.find_handoff_window(
+                app_id,
+                &handoff.target,
+                &handoff.prior_windows,
+                allow_existing_fallback,
+            ) && self.catalog.bind_handoff_seed(app_id, &target).is_ok()
+            {
+                self.applications.detach_handoff(app_id);
+                if let Some(done) = self.launch_handoffs.remove(&app_id) {
+                    self.handoff_adopted_apps.insert(app_id, done.info);
+                }
+                changed = true;
+                continue;
+            }
+
+            if handoff.deadline.is_some_and(|deadline| now >= deadline) {
+                let exit_code = self
+                    .launch_handoffs
+                    .remove(&app_id)
+                    .and_then(|h| h.exit_code)
+                    .or(Some(0));
+                if !self.applications.contains(app_id) {
+                    self.catalog.retire_managed(app_id);
+                    changed = true;
+                    self.broadcast(ServerEvent::AppExited { app_id, exit_code });
+                }
+            }
+        }
+
+        if changed {
+            self.observed = 0;
+            self.observe();
+        }
+    }
+
+    fn find_handoff_window(
+        &self,
+        app_id: u64,
+        expected: &HandoffTarget,
+        prior_windows: &HashSet<u64>,
+        allow_existing_fallback: bool,
+    ) -> Option<TrackedWindow> {
+        let mut fallback = None;
+        let mut fresh_candidate: Option<(bool, bool, u64, TrackedWindow)> = None;
+
+        for (&window_id, member) in &self.catalog.members {
+            if member.role != WindowRole::Independent
+                || !(member.snapshot.visible || member.snapshot.minimized)
+                || member.app_id == app_id
+            {
+                continue;
+            }
+            if !window_matches_handoff_target(member, expected) {
+                continue;
+            }
+
+            if !prior_windows.contains(&window_id) {
+                let rank = (
+                    !member.snapshot.foreground,
+                    member.snapshot.minimized,
+                    window_id,
+                );
+                if fresh_candidate
+                    .as_ref()
+                    .is_none_or(|(fg, min, id, _)| rank < (*fg, *min, *id))
+                {
+                    fresh_candidate = Some((rank.0, rank.1, rank.2, member.target.clone()));
+                }
+            } else if allow_existing_fallback
+                && self.catalog.is_desktop_member(window_id)
+                && (member.snapshot.foreground || fallback.is_none())
+            {
+                fallback = Some(member.target.clone());
+            }
+        }
+
+        fresh_candidate.map(|(_, _, _, target)| target).or(fallback)
+    }
+}
+
+fn allows_handoff_on_exit(target: &HandoffTarget, exit_code: Option<u32>) -> bool {
+    match target {
+        HandoffTarget::Executable(exe) => {
+            allows_single_instance_handoff_exit(exe, exit_code)
+                && has_live_gui_process_for_image(exe)
+        }
+        // Packaged MSIX entry points such as Windows Terminal (`wt.exe`) activate
+        // their real GUI server (`WindowsTerminal.exe`) out-of-process via
+        // Packaged COM and exit 0 before the new server finishes creating its HWND.
+        HandoffTarget::PackageFamily(_) => exit_code == Some(0),
+    }
+}
+
+fn window_matches_handoff_target(member: &crate::family::Member, expected: &HandoffTarget) -> bool {
+    match expected {
+        HandoffTarget::Executable(exe) => process_matches_executable(member.snapshot.pid, exe),
+        HandoffTarget::PackageFamily(family) => {
+            let effective_pid =
+                crate::app_identity::hosted_uwp_pid(member.target.hwnd(), member.snapshot.pid);
+            process_matches_package_family(effective_pid, family)
+        }
+    }
+}
+
+fn process_matches_package_family(pid: u32, expected_family: &str) -> bool {
+    let Ok(lease) = native::ProcessLease::open(pid) else {
+        return false;
+    };
+    if !lease.alive() {
+        return false;
+    }
+    let Some(aumid) = crate::app_identity::process_aumid(lease.handle()) else {
+        return false;
+    };
+    aumid
+        .split_once('!')
+        .is_some_and(|(family, _)| family.eq_ignore_ascii_case(expected_family))
+}
+
+fn allows_single_instance_handoff_exit(executable: &Path, exit_code: Option<u32>) -> bool {
+    match exit_code {
+        Some(0) => true,
+        // Spawning `%SystemRoot%\explorer.exe` while the interactive Windows
+        // Shell is already running delegates a new `CabinetWClass` window via
+        // COM/DDE to the live shell process and exits with status 1.
+        Some(1) => executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe")),
+        _ => false,
+    }
+}
+
+fn canonical_exe(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|resolved| {
+            resolved
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .map(PathBuf::from)
+        })
+        .or_else(|| Some(path.to_path_buf()))
+}
+
+fn process_matches_executable(pid: u32, expected: &Path) -> bool {
+    let Ok(lease) = native::ProcessLease::open(pid) else {
+        return false;
+    };
+    if !lease.alive() {
+        return false;
+    }
+    let Some(actual) = crate::app_identity::process_image_path(lease.handle()) else {
+        return false;
+    };
+    let Some(actual_canon) = canonical_exe(&actual) else {
+        return false;
+    };
+    actual_canon
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&expected.to_string_lossy())
+}
+
+fn has_live_gui_process_for_image(expected: &Path) -> bool {
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn collect_pids(
+        hwnd: HWND,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> BOOL {
+        let mut pid = 0u32;
+        // SAFETY: reads only the owning PID of each enumerated top-level HWND.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 {
+            // SAFETY: lparam borrows the caller's stack-owned HashSet<u32> during synchronous EnumWindows.
+            let pids = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+            pids.insert(pid);
+        }
+        BOOL(1)
+    }
+
+    let mut pids = HashSet::new();
+    // SAFETY: synchronous top-level window walk on this desktop with valid pointer to `pids`.
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_pids),
+            windows::Win32::Foundation::LPARAM((&mut pids as *mut HashSet<u32>) as isize),
+        )
+    };
+
+    pids.into_iter()
+        .any(|pid| process_matches_executable(pid, expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_handoff_exit_policy_accepts_explorer_exit_one_and_rejects_other_failures() {
+        assert!(allows_single_instance_handoff_exit(
+            Path::new(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            Some(0)
+        ));
+        assert!(!allows_single_instance_handoff_exit(
+            Path::new(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            Some(1)
+        ));
+        assert!(allows_single_instance_handoff_exit(
+            Path::new(r"C:\Windows\explorer.exe"),
+            Some(1)
+        ));
+        assert!(allows_single_instance_handoff_exit(
+            Path::new(r"C:\WINDOWS\Explorer.EXE"),
+            Some(0)
+        ));
+        assert!(!allows_single_instance_handoff_exit(
+            Path::new(r"C:\Windows\explorer.exe"),
+            Some(2)
+        ));
+        assert!(!allows_single_instance_handoff_exit(
+            Path::new(r"C:\Windows\explorer.exe"),
+            None
+        ));
+        assert!(allows_handoff_on_exit(
+            &HandoffTarget::PackageFamily("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into()),
+            Some(0)
+        ));
+        assert!(!allows_handoff_on_exit(
+            &HandoffTarget::PackageFamily("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into()),
+            Some(1)
+        ));
     }
 }

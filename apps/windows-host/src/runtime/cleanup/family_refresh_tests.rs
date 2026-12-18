@@ -108,6 +108,7 @@ fn owned_popup(fixture: &mut Fixture, index: usize) -> Window {
             target,
             snapshot,
             app_id,
+            app_name: None,
             parent: Some(root.id().value()),
             role: WindowRole::Owned,
             z_order: u32::MAX,

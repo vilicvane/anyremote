@@ -8,6 +8,7 @@ pub(super) fn source() -> EmbeddedDirectory {
         role: WindowRole::Independent,
         parent_window_id: None,
         title: "Workspace".into(),
+        app_name: None,
         process_id: 42,
         process_start_time: None,
         dpi: 96,
@@ -323,4 +324,37 @@ fn launcher_icon_reads_are_scoped_to_advertised_sources_kind_and_connection() {
     remote.observer.event(response(21, "editor"));
     assert!(reply.has_changed().is_err());
     assert!(read(key, WindowAssetKind::Icon).is_err());
+}
+
+#[test]
+fn desktop_discovered_windows_prefer_managed_label_then_source_app_name_then_pid() {
+    let config = RemoteConfig::profile(
+        "work".into(),
+        "Work".into(),
+        ([127, 0, 0, 1], 4713).into(),
+        "test.json".into(),
+    );
+    let mut state = source();
+    assert_eq!(
+        config.project(Attempt(1), &state).applications[0].name,
+        "Windows 进程 42"
+    );
+
+    state.windows[0].app_name = Some("Visual Studio Code".into());
+    assert_eq!(
+        config.project(Attempt(1), &state).applications[0].name,
+        "Visual Studio Code"
+    );
+
+    state.apps.push(anyremote_session::AppInfo {
+        app_id: state.windows[0].app_id,
+        launcher_id: Some("vscode".into()),
+        label: "Code Insiders".into(),
+        process_id: Some(42),
+        state: anyremote_session::AppState::Running,
+    });
+    assert_eq!(
+        config.project(Attempt(1), &state).applications[0].name,
+        "Code Insiders"
+    );
 }

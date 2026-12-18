@@ -122,9 +122,14 @@ fn login(process: HANDLE) -> Result<Login> {
     })
 }
 
+fn has_extent_or_minimized(snapshot: &anyremote_windows_control::WindowSnapshot) -> bool {
+    snapshot.minimized || (snapshot.window.width() > 0 && snapshot.window.height() > 0)
+}
+
 fn ordinary(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWND) -> bool {
     let snapshot = &window.snapshot;
     snapshot.visible
+        && has_extent_or_minimized(snapshot)
         && snapshot.owner.is_none()
         && window.root == snapshot.hwnd
         && window.root_owner == snapshot.hwnd
@@ -132,7 +137,10 @@ fn ordinary(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWN
         && window.extended_style.0 & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
         && snapshot.hwnd != shell
         && snapshot.hwnd != desktop
-        && window.class_name != "#32768"
+        && !matches!(
+            window.class_name.as_str(),
+            "#32768" | "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
+        )
         && !(shell_pid != 0
             && snapshot.pid == shell_pid
             && matches!(
@@ -200,6 +208,7 @@ fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
     if after.id != window.snapshot.id
         || after.owner != window.snapshot.owner
         || after.visible != window.snapshot.visible
+        || has_extent_or_minimized(&after) != has_extent_or_minimized(&window.snapshot)
         || root != window.root
         || root_owner != window.root_owner
         || String::from_utf16_lossy(&class[..length as usize]) != window.class_name

@@ -140,12 +140,19 @@ impl Assets {
             ensure!(!cancel.cancelled(), "launcher icon request was cancelled");
             let _pixels = native::PhysicalPixels::new()?;
             let _apartment = native::Apartment::new()?;
-            let image =
-                window_icon::read_executable(&launcher.executable, 48)?.map(|image| WindowBitmap {
-                    width: image.width,
-                    height: image.height,
-                    rgba: image.rgba,
-                });
+            let image = match &launcher.target {
+                crate::applications::LauncherTarget::Executable { executable, .. } => {
+                    window_icon::read_executable(executable, 48)?
+                }
+                crate::applications::LauncherTarget::AppUserModelId(aumid) => {
+                    window_icon::read_apps_folder_icon(aumid, 48)?
+                }
+            }
+            .map(|image| WindowBitmap {
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba,
+            });
             Ok(Asset::Launcher(image))
         })
     }

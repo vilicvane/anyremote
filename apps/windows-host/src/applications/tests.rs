@@ -25,14 +25,9 @@ fn configured_arguments_roundtrip_through_windows_parser() {
         "\\\\",
         "line\nvalue",
     ];
-    let launcher = Launcher {
-        id: "fixture".into(),
-        label: "Fixture".into(),
-        executable: PathBuf::from(r"C:\Test Directory\fixture.exe"),
-        arguments: values.iter().map(|s| (*s).to_owned()).collect(),
-        directory: None,
-    };
-    let command = command_line(&launcher.executable, &launcher.arguments).unwrap();
+    let executable = PathBuf::from(r"C:\Test Directory\fixture.exe");
+    let arguments: Vec<String> = values.iter().map(|s| (*s).to_owned()).collect();
+    let command = command_line(&executable, &arguments).unwrap();
     let mut count = 0;
     // SAFETY: command is null terminated; native output is freed exactly once.
     unsafe {
@@ -50,16 +45,9 @@ fn configured_arguments_roundtrip_through_windows_parser() {
 
 #[test]
 fn command_line_rejects_nul_and_oversized_launches() {
-    let mut launcher = Launcher {
-        id: "fixture".into(),
-        label: "Fixture".into(),
-        executable: PathBuf::from(r"C:\fixture.exe"),
-        arguments: vec!["a\0b".into()],
-        directory: None,
-    };
-    assert!(command_line(&launcher.executable, &launcher.arguments).is_err());
-    launcher.arguments = vec!["a".repeat(32767)];
-    assert!(command_line(&launcher.executable, &launcher.arguments).is_err());
+    let executable = PathBuf::from(r"C:\fixture.exe");
+    assert!(command_line(&executable, &["a\0b".into()]).is_err());
+    assert!(command_line(&executable, &["a".repeat(32767)]).is_err());
 }
 
 #[test]
@@ -108,9 +96,9 @@ fn direct_launch_preserves_the_literal_file_and_uses_its_own_job() {
     let mut belongs = windows::core::BOOL(0);
     // SAFETY: the new APP owns both retained handles through this assertion.
     unsafe {
-        IsProcessInJob(app.root.0, Some(app.job.0), &mut belongs).unwrap();
+        IsProcessInJob(app.root_handle(), Some(app.job_handle()), &mut belongs).unwrap();
         assert_eq!(
-            WaitForSingleObject(app.root.0, 10_000),
+            WaitForSingleObject(app.root_handle(), 10_000),
             windows::Win32::Foundation::WAIT_OBJECT_0
         );
     }
@@ -133,19 +121,19 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
         }
     }
     let executable = std::env::current_exe().unwrap();
-    let launcher = Launcher {
-        id: "job-test".into(),
-        label: "Job test".into(),
-        executable: executable.clone(),
-        arguments: job_fixture::arguments("root"),
-        directory: None,
-    };
+    let launcher = Launcher::executable(
+        "job-test".into(),
+        "Job test".into(),
+        executable.clone(),
+        job_fixture::arguments("root"),
+        None,
+    );
     // This test does not create or activate windows; the completion worker's
     // wake target is deliberately unused and queries below use native handles.
     let mut apps = Applications::new(None, 0, 0, Default::default()).unwrap();
     apps.launchers.insert(launcher.id.clone(), launcher);
     let launched = apps.launch(1, LaunchSource::Launcher("job-test")).unwrap();
-    let prefix = job_fixture::prefix(launched.process_id.unwrap(), apps.apps[&1].root.0);
+    let prefix = job_fixture::prefix(launched.process_id.unwrap(), apps.apps[&1].root_handle());
     let receipt = job_fixture::ChildReceipt::new(&prefix);
     let release = Release(job_fixture::event(&prefix, "Release"));
     let ready = job_fixture::event(&prefix, "Ready");
@@ -158,7 +146,7 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
             apps.apps[&1].exit_code()
         );
         assert_eq!(
-            WaitForSingleObject(apps.apps[&1].root.0, 10_000),
+            WaitForSingleObject(apps.apps[&1].root_handle(), 10_000),
             WAIT_OBJECT_0
         );
     }
@@ -190,7 +178,12 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
     // SAFETY: both the observed child and original APP Job handles are retained.
     unsafe {
         assert_eq!(GetProcessId(child.handle()), child_pid);
-        IsProcessInJob(child.handle(), Some(apps.apps[&1].job.0), &mut belongs).unwrap();
+        IsProcessInJob(
+            child.handle(),
+            Some(apps.apps[&1].job_handle()),
+            &mut belongs,
+        )
+        .unwrap();
     }
     assert!(belongs.as_bool());
     assert!(child.alive());

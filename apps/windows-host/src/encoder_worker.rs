@@ -95,19 +95,16 @@ impl EncoderWorker {
                                 .as_ref()
                                 .is_none_or(|(id, _, _)| *id != job.attachment)
                             {
-                                current = Some((
-                                    job.attachment,
-                                    Encoder::new(
-                                        device.clone(),
-                                        StreamDescription {
-                                            stream_id: job.attachment,
-                                            generation: 1,
-                                            size,
-                                        },
-                                        options.clone(),
-                                    )?,
-                                    0,
-                                ));
+                                let next = Encoder::new(
+                                    device.clone(),
+                                    StreamDescription {
+                                        stream_id: job.attachment,
+                                        generation: 1,
+                                        size,
+                                    },
+                                    options.clone(),
+                                )?;
+                                current = Some((job.attachment, next, 0));
                             }
                             let (_, encoder, last_time) =
                                 current.as_mut().expect("encoder initialized");

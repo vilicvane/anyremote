@@ -82,6 +82,12 @@ impl WorkerStream {
             Self::Monitor(s) => s.poll(encoder),
         }
     }
+    fn pending_wait_ms(&self) -> Option<u32> {
+        match self {
+            Self::Window(s) => s.pending_wait_ms(),
+            Self::Monitor(_) => None,
+        }
+    }
 }
 
 struct Configured {
@@ -131,6 +137,7 @@ impl Configured {
                     target,
                     snapshot,
                     app_id,
+                    app_name: None,
                     parent: None,
                     role: WindowRole::Independent,
                     z_order: index as u32,
@@ -199,6 +206,14 @@ struct Worker {
     thread: u32,
 }
 impl Worker {
+    fn pending_wait_ms(&self) -> u32 {
+        self.configured
+            .as_ref()
+            .filter(|c| !c.invalidated)
+            .and_then(|c| c.stream.as_ref()?.pending_wait_ms())
+            .unwrap_or(u32::MAX)
+    }
+
     fn initialize_media(&mut self) -> Result<()> {
         if self.device.is_none() {
             let device = Device::new(if self.software {
@@ -580,12 +595,13 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
                 return Err(error);
             }
         }
-        // SAFETY: tracker owns this auto-reset handle until after the loop. No
-        // timer is needed for static windows; pipes and capture callbacks wake it.
+        // SAFETY: tracker owns this auto-reset handle until after the loop. Static
+        // bound windows wait indefinitely; only an unbound DWM transition uses a
+        // short bounded retry until its initial surface geometry converges.
         let waited = unsafe {
             MsgWaitForMultipleObjectsEx(
                 Some(&[worker.tracker.change_event()]),
-                u32::MAX,
+                worker.pending_wait_ms(),
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )

@@ -186,6 +186,7 @@ fn window(foreground: bool) -> WindowInfo {
         role: anyremote_session::WindowRole::Independent,
         parent_window_id: None,
         title: "source".into(),
+        app_name: None,
         process_id: 20,
         process_start_time: None,
         dpi: 144,

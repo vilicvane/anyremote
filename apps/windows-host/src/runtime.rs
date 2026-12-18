@@ -207,6 +207,8 @@ struct Runtime {
     failed_clients: Vec<u64>,
     activation: Option<Activation>,
     workspace_launch: Option<app_integration::PendingLaunch>,
+    launch_handoffs: HashMap<u64, app_integration::LaunchHandoff>,
+    handoff_adopted_apps: std::collections::BTreeMap<u64, anyremote_session::AppInfo>,
     viewport: viewport::Viewports,
     hit_tests: hit_test::Worker,
     input_scene_generation: u64,
@@ -370,6 +372,8 @@ pub(crate) fn run(
             failed_clients: Vec::new(),
             activation: None,
             workspace_launch: None,
+            launch_handoffs: HashMap::new(),
+            handoff_adopted_apps: std::collections::BTreeMap::new(),
             viewport: viewport::Viewports::default(),
             hit_tests: hit_test::Worker::new(thread_id)?,
             input_scene_generation: 0,
@@ -505,6 +509,7 @@ pub(crate) fn run(
             runtime.observe_displays(false);
             runtime.hit_tests.poll_shield();
             runtime.observe();
+            runtime.advance_launch_handoffs();
             runtime.advance_held_moves();
             runtime.announce_attention();
             runtime.poll_text();
@@ -600,6 +605,7 @@ impl Runtime {
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.workspace_launch.as_ref().map(|launch| launch.next))
+            .chain(self.launch_handoff_deadline())
             .chain(self.view_selection_deadline())
             .chain(self.window_attach_deadline())
             .chain(self.audio_start_deadline())
@@ -1931,6 +1937,12 @@ impl Runtime {
                 self.broadcast(ServerEvent::WindowClosed { window_id });
             }
             for app_id in changes.applications_closed {
+                if self.handoff_adopted_apps.remove(&app_id).is_some() {
+                    self.broadcast(ServerEvent::AppExited {
+                        app_id,
+                        exit_code: Some(0),
+                    });
+                }
                 self.broadcast(ServerEvent::AppClosed { app_id });
             }
             if self.desktop_catalog_revision() != desktop_revision {

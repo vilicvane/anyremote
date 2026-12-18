@@ -10,6 +10,7 @@ fn window(id: u64) -> WindowInfo {
         mode: None,
         parent_window_id: None,
         title: "own fixture".into(),
+        app_name: None,
         process_id: 1,
         process_start_time: None,
         dpi: 96,

@@ -202,7 +202,12 @@ fn report_shortcut_unavailable(app: &AppHandle) {
 pub fn show(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
     #[cfg(windows)]
-    ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    {
+        ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(host) = app.try_state::<crate::host::Host>() {
+            host.retry_pending_reconnects(app);
+        }
+    }
     window
         .set_always_on_top(true)
         .map_err(|error| error.to_string())?;

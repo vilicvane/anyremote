@@ -213,11 +213,11 @@ fn middle() {
     let mut apps = Applications::new(None, 0, 0, Default::default()).unwrap();
     apps.launchers.insert(
         "stdio-test".into(),
-        Launcher {
-            id: "stdio-test".into(),
-            label: "Standard pipe isolation test".into(),
-            executable: std::env::current_exe().unwrap(),
-            arguments: [
+        Launcher::executable(
+            "stdio-test".into(),
+            "Standard pipe isolation test".into(),
+            std::env::current_exe().unwrap(),
+            [
                 "--exact",
                 CHILD,
                 "--ignored",
@@ -227,15 +227,15 @@ fn middle() {
             .into_iter()
             .map(str::to_owned)
             .collect(),
-            directory: None,
-        },
+            None,
+        ),
     );
     let launched = apps
         .launch(1, LaunchSource::Launcher("stdio-test"))
         .unwrap();
     let identity = (
         launched.process_id.unwrap(),
-        creation_time(apps.apps[&1].root.0),
+        creation_time(apps.apps[&1].root_handle()),
     );
     std::fs::write(
         directory.join("child.json"),

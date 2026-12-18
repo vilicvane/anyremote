@@ -84,6 +84,33 @@ impl super::RemoteSession {
         key: &str,
         kind: WindowAssetKind,
     ) -> Result<WindowAsset, String> {
+        // `ReadWindowAsset` checks catalog observation synchronously on the host
+        // at admission and completion. Retry transient WinEvent observation races
+        // so newly opened apps do not lose their launcher/taskbar icons or thumbnails.
+        const ASSET_OBSERVATION_RETRIES: usize = 5;
+        const ASSET_OBSERVATION_RETRY_DELAY: std::time::Duration =
+            std::time::Duration::from_millis(40);
+
+        for attempt in 0..=ASSET_OBSERVATION_RETRIES {
+            match self.read_asset_once(key, kind).await {
+                Ok(asset) => return Ok(asset),
+                Err(error)
+                    if attempt < ASSET_OBSERVATION_RETRIES
+                        && error.contains("window changed during observation") =>
+                {
+                    tokio::time::sleep(ASSET_OBSERVATION_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("bounded asset retry loop always returns")
+    }
+
+    async fn read_asset_once(
+        &self,
+        key: &str,
+        kind: WindowAssetKind,
+    ) -> Result<WindowAsset, String> {
         let (session, connection, target, id, mut reply, owner) = {
             let mut state = self.observer.observed.lock().unwrap();
             let (session, connection) = state

@@ -37,7 +37,11 @@ use windows::{
     core::PCWSTR,
 };
 
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds genuinely wedged `CaptureService` or GPU driver calls while leaving
+/// headroom for on-demand worker startup plus D3D11/WGC/MFT initialization
+/// during multi-process application launches (such as Electron/Chromium).
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(8);
+const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(8);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_CAPACITY: usize = 8;
 const NOTICE_CAPACITY: usize = 32;
@@ -270,6 +274,7 @@ pub(crate) struct MediaProcess {
     next_operation: u64,
     next_write: u64,
     timeout: Duration,
+    first_frame_encoded: bool,
     ready: bool,
     stop_applied: bool,
     output_closed: bool,
@@ -374,6 +379,7 @@ impl MediaProcess {
             next_operation: 1,
             next_write: 1,
             timeout,
+            first_frame_encoded: false,
             ready: false,
             stop_applied: false,
             output_closed: false,
@@ -686,6 +692,9 @@ impl MediaProcess {
                 ensure!(!self.ready, "duplicate ready event");
                 self.ready = true;
                 self.progress.startup = None;
+                if let Some(queued) = &mut self.progress.queued {
+                    queued.deadline = queued.deadline.max(at + self.timeout);
+                }
             }
             Notice::Event(Event::Applied { operation }) => {
                 if self
@@ -711,7 +720,13 @@ impl MediaProcess {
                 self.progress.set_busy(active, at, self.timeout);
             }
             Notice::Event(Event::Encoding { attachment }) => {
-                self.progress.begin_encoding(attachment, at, self.timeout)?;
+                let encode_timeout = if self.first_frame_encoded {
+                    self.timeout
+                } else {
+                    self.timeout.max(INITIAL_ENCODE_TIMEOUT)
+                };
+                self.progress
+                    .begin_encoding(attachment, at, encode_timeout)?;
             }
             Notice::Event(Event::Feedback(revision, p)) => {
                 self.output.retain(|o| !matches!(o, Output::Feedback(..)));
@@ -719,8 +734,10 @@ impl MediaProcess {
             }
             Notice::Event(Event::Encoded { attachment }) => {
                 self.progress.end_encoding(attachment)?;
+                self.first_frame_encoded = true;
             }
             Notice::Event(Event::Frame { revision, frame }) => {
+                self.first_frame_encoded = true;
                 if self
                     .progress
                     .encoding

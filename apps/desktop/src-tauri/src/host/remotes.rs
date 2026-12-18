@@ -7,19 +7,46 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::oneshot;
+
+/// Bounded exponential backoff when a desired-online remote host restarts or
+/// drops connectivity, avoiding tight QUIC handshake loops while recovering promptly.
+const RECONNECT_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+pub(super) struct ObserveOutcome {
+    pub changed: bool,
+    pub reconnect: Option<(u64, Duration)>,
+}
 
 pub(super) struct Entry {
     pub config: RemoteConfig,
     pub directory: Directory,
     pub session: Option<RemoteSession>,
+    pub desired_online: bool,
+    pub reconnect_failures: u32,
+    pub reconnect_generation: u64,
+    pub reconnect_task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 impl Entry {
     pub fn connected_or_starting(&self) -> bool {
         self.session.is_some() && self.directory.backends[0].status != "offline"
     }
+
+    fn cancel_reconnect_timer(&mut self) {
+        self.reconnect_generation = self.reconnect_generation.wrapping_add(1);
+        if let Some(task) = self.reconnect_task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn permanent_disconnect_reason(description: &str) -> bool {
+    description.contains("client authorization revoked")
+        || description.contains("(code 3)")
+        || description.contains("请检查客户端身份文件和图形设备后重试")
 }
 
 #[derive(Default)]
@@ -153,6 +180,9 @@ impl Remotes {
         }
         if let Ok(entry) = self.entry_mut(&config.backend_id) {
             if !entry.config.same_endpoint(&config) {
+                entry.cancel_reconnect_timer();
+                entry.desired_online = false;
+                entry.reconnect_failures = 0;
                 let previous = entry.session.take();
                 let address = entry.config.address;
                 entry.directory = config.directory("offline", "尚未连接。");
@@ -167,9 +197,68 @@ impl Remotes {
                 directory: config.directory("offline", "尚未连接。"),
                 config,
                 session: None,
+                desired_online: false,
+                reconnect_failures: 0,
+                reconnect_generation: 0,
+                reconnect_task: None,
             });
         }
         Ok(true)
+    }
+
+    pub fn set_desired_online(&mut self, id: &str, desired: bool) -> Result<(), String> {
+        let entry = self.entry_mut(id)?;
+        entry.desired_online = desired;
+        if desired {
+            entry.reconnect_failures = 0;
+        } else {
+            entry.cancel_reconnect_timer();
+        }
+        Ok(())
+    }
+
+    pub fn set_reconnect_task(
+        &mut self,
+        id: &str,
+        generation: u64,
+        task: tauri::async_runtime::JoinHandle<()>,
+    ) {
+        if let Ok(entry) = self.entry_mut(id)
+            && entry.desired_online
+            && entry.reconnect_generation == generation
+        {
+            if let Some(previous) = entry.reconnect_task.replace(task) {
+                previous.abort();
+            }
+        } else {
+            task.abort();
+        }
+    }
+
+    pub fn should_reconnect(&self, id: &str, generation: u64) -> bool {
+        !self.closed
+            && self.entry(id).is_ok_and(|entry| {
+                entry.desired_online
+                    && entry.reconnect_generation == generation
+                    && !entry.connected_or_starting()
+            })
+    }
+
+    /// Returns desired-online remotes that are currently offline waiting on a
+    /// backoff timer, cancelling their sleep so launcher activation retries now.
+    pub fn take_immediate_reconnects(&mut self) -> Vec<String> {
+        if self.closed {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.desired_online && !entry.connected_or_starting() {
+                entry.cancel_reconnect_timer();
+                entry.reconnect_failures = 0;
+                ids.push(entry.config.backend_id.clone());
+            }
+        }
+        ids
     }
 
     pub fn allocate(&mut self) -> Result<Attempt, String> {
@@ -179,6 +268,7 @@ impl Remotes {
 
     pub fn begin(&mut self, id: &str, session: RemoteSession) -> Result<(), String> {
         let entry = self.entry_mut(id)?;
+        entry.cancel_reconnect_timer();
         let address = entry.config.address;
         entry.directory = entry.config.initial_directory();
         let previous = entry.session.replace(session.clone());
@@ -188,6 +278,9 @@ impl Remotes {
 
     pub fn disconnect(&mut self, id: &str, remove: bool) -> Result<(), String> {
         let entry = self.entry_mut(id)?;
+        entry.desired_online = false;
+        entry.reconnect_failures = 0;
+        entry.cancel_reconnect_timer();
         entry.directory = entry.config.directory("offline", "已断开连接。");
         let address = entry.config.address;
         let previous = entry.session.take();
@@ -229,27 +322,62 @@ impl Remotes {
         }
     }
 
-    pub fn observe(&mut self, id: &str, attempt: Attempt, mut directory: Directory) -> bool {
+    pub fn observe(
+        &mut self,
+        id: &str,
+        attempt: Attempt,
+        mut directory: Directory,
+    ) -> ObserveOutcome {
+        let closed = self.closed;
         let Ok(entry) = self.entry_mut(id) else {
-            return false;
+            return ObserveOutcome {
+                changed: false,
+                reconnect: None,
+            };
         };
         if entry.session.as_ref().map(RemoteSession::attempt) != Some(attempt) {
-            return false;
+            return ObserveOutcome {
+                changed: false,
+                reconnect: None,
+            };
         }
         // A name change does not require reconnecting an authenticated session.
         directory.backends[0].name.clone_from(&entry.config.name);
         if entry.directory == directory {
-            return false;
+            return ObserveOutcome {
+                changed: false,
+                reconnect: None,
+            };
         }
+        let status = directory.backends[0].status.clone();
+        let description = directory.backends[0].description.clone();
         entry.directory = directory;
-        if entry.directory.backends[0].status == "offline" {
+        if status == "online" || status == "restricted" {
+            entry.reconnect_failures = 0;
+        }
+        let mut reconnect = None;
+        if status == "offline" {
             // Disconnection is terminal for this attempt. Even a queued directory
             // with the same wire session/connection IDs may no longer regrant it.
             let address = entry.config.address;
             let previous = entry.session.take();
+            if permanent_disconnect_reason(&description) {
+                entry.desired_online = false;
+                entry.reconnect_failures = 0;
+                entry.cancel_reconnect_timer();
+            } else if entry.desired_online && !closed {
+                entry.cancel_reconnect_timer();
+                let index = (entry.reconnect_failures as usize).min(RECONNECT_BACKOFF_MS.len() - 1);
+                let delay = Duration::from_millis(RECONNECT_BACKOFF_MS[index]);
+                entry.reconnect_failures = entry.reconnect_failures.saturating_add(1);
+                reconnect = Some((entry.reconnect_generation, delay));
+            }
             self.schedule(address, previous, None);
         }
-        true
+        ObserveOutcome {
+            changed: true,
+            reconnect,
+        }
     }
 
     pub fn aggregate(&self) -> Directory {
@@ -281,7 +409,9 @@ impl Remotes {
 
     pub fn close(&mut self) -> Vec<oneshot::Receiver<()>> {
         self.closed = true;
-        for entry in std::mem::take(&mut self.entries) {
+        for mut entry in std::mem::take(&mut self.entries) {
+            entry.desired_online = false;
+            entry.cancel_reconnect_timer();
             self.schedule(entry.config.address, entry.session, None);
         }
         std::mem::take(&mut self.lifecycle)

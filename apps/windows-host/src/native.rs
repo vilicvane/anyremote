@@ -47,6 +47,11 @@ impl ProcessLease {
     pub fn handle(&self) -> windows::Win32::Foundation::HANDLE {
         self.handle
     }
+    pub fn into_raw_handle(self) -> windows::Win32::Foundation::HANDLE {
+        let raw = self.handle;
+        std::mem::forget(self);
+        raw
+    }
     pub fn duplicate(&self) -> Result<Self> {
         use windows::Win32::{
             Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},

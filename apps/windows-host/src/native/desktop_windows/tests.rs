@@ -131,11 +131,29 @@ fn ordinary_visible_and_minimized_roots_exclude_hidden_tool_and_owned_windows() 
         let tool = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_TOOLWINDOW, None);
         let passive = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_NOACTIVATE, None);
         let owned = Fixture::new(WS_POPUP | WS_VISIBLE, WINDOW_EX_STYLE(0), Some(normal.0));
+        // SAFETY: zero-area unminimized proxy HWND (matching Shell_SystemDialogProxy) on private test desktop.
+        let zero_sized = Fixture(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("zero-sized proxy"),
+                WS_POPUP | WS_VISIBLE,
+                30,
+                30,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
         let tracker = WindowTracker::new().unwrap();
         let (before, ids) = observed(&tracker);
         let target = selected(&before, normal.0).target.clone();
         assert_eq!(ids, HashSet::from([target.id().value()]));
-        for hwnd in [hidden.0, tool.0, passive.0, owned.0] {
+        for hwnd in [hidden.0, tool.0, passive.0, owned.0, zero_sized.0] {
             assert!(!ids.contains(&selected(&before, hwnd).target.id().value()));
         }
         // SAFETY: minimize only this private desktop's own window, without activation.

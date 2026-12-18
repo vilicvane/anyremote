@@ -1,6 +1,8 @@
 //! Explicit-target Windows host for AnyRemote sessions.
 
 #[cfg(windows)]
+mod app_identity;
+#[cfg(windows)]
 mod applications;
 #[cfg(windows)]
 mod attachment;

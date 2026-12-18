@@ -15,8 +15,12 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
-        System::{IO::*, JobObjects::*, Threading::*},
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::{Com::*, IO::*, JobObjects::*, Threading::*},
+        UI::{
+            Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager},
+            WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
+        },
     },
     core::{PCWSTR, PWSTR},
 };
@@ -38,6 +42,21 @@ pub(crate) enum LaunchSource<'a> {
     Path(&'a str),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffTarget {
+    Executable(PathBuf),
+    PackageFamily(String),
+}
+
+enum LaunchPlan<'a> {
+    Program(Program<'a>),
+    Packaged {
+        launcher_id: &'a str,
+        label: &'a str,
+        aumid: &'a str,
+    },
+}
+
 struct Program<'a> {
     launcher_id: Option<&'a str>,
     label: &'a str,
@@ -46,18 +65,73 @@ struct Program<'a> {
     directory: Option<&'a Path>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ConfiguredLauncher {
+    id: String,
+    label: String,
+    executable: PathBuf,
+    #[serde(default)]
+    arguments: Vec<String>,
+    directory: Option<PathBuf>,
+}
+
+impl From<ConfiguredLauncher> for Launcher {
+    fn from(configured: ConfiguredLauncher) -> Self {
+        Self::executable(
+            configured.id,
+            configured.label,
+            configured.executable,
+            configured.arguments,
+            configured.directory,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LauncherTarget {
+    Executable {
+        executable: PathBuf,
+        arguments: Vec<String>,
+        directory: Option<PathBuf>,
+    },
+    AppUserModelId(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Launcher {
     pub id: String,
     pub label: String,
-    pub executable: PathBuf,
-    #[serde(default)]
-    pub arguments: Vec<String>,
-    pub directory: Option<PathBuf>,
+    pub target: LauncherTarget,
 }
 
 impl Launcher {
+    pub(crate) fn executable(
+        id: String,
+        label: String,
+        executable: PathBuf,
+        arguments: Vec<String>,
+        directory: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            target: LauncherTarget::Executable {
+                executable,
+                arguments,
+                directory,
+            },
+        }
+    }
+
+    pub(crate) fn packaged(id: String, label: String, aumid: String) -> Self {
+        Self {
+            id,
+            label,
+            target: LauncherTarget::AppUserModelId(aumid),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.id.is_empty()
@@ -69,26 +143,41 @@ impl Launcher {
             "invalid launcher identifier"
         );
         ensure!(
-            !self.label.is_empty() && self.label.len() <= 1024,
+            !self.label.is_empty() && self.label.len() <= 1024 && !self.label.contains('\0'),
             "invalid launcher label"
         );
-        ensure!(
-            self.executable.is_absolute() && self.executable.is_file(),
-            "launcher executable must name an existing absolute file"
-        );
-        ensure!(
-            self.directory
-                .as_ref()
-                .is_none_or(|p| p.is_absolute() && p.is_dir()),
-            "launcher directory must be an existing absolute directory"
-        );
-        ensure!(
-            self.arguments.len() <= 128 && self.arguments.iter().all(|s| !s.contains('\0')),
-            "invalid launcher arguments"
-        );
-        command_line(&self.executable, &self.arguments)?;
+        match &self.target {
+            LauncherTarget::Executable {
+                executable,
+                arguments,
+                directory,
+            } => {
+                ensure!(
+                    executable.is_absolute() && executable.is_file(),
+                    "launcher executable must name an existing absolute file"
+                );
+                ensure!(
+                    directory
+                        .as_ref()
+                        .is_none_or(|p| p.is_absolute() && p.is_dir()),
+                    "launcher directory must be an existing absolute directory"
+                );
+                ensure!(
+                    arguments.len() <= 128 && arguments.iter().all(|s| !s.contains('\0')),
+                    "invalid launcher arguments"
+                );
+                command_line(executable, arguments)?;
+            }
+            LauncherTarget::AppUserModelId(aumid) => {
+                ensure!(
+                    crate::app_identity::is_packaged_aumid(aumid),
+                    "invalid packaged launcher AppUserModelId"
+                );
+            }
+        }
         Ok(())
     }
+
     fn info(&self) -> LauncherInfo {
         LauncherInfo {
             id: self.id.clone(),
@@ -179,96 +268,198 @@ impl Drop for Notifications {
     }
 }
 
+struct ProcessExitWatch {
+    cancel: Arc<Handle>,
+}
+
+impl ProcessExitWatch {
+    fn new(process: &native::ProcessLease, port: Arc<Handle>, key: u64) -> Result<Self> {
+        let retained = Handle(process.duplicate()?.into_raw_handle());
+
+        // SAFETY: creates a private manual-reset cancellation event owned by Arc<Handle>.
+        let cancel = Arc::new(Handle(unsafe {
+            CreateEventW(None, true, false, PCWSTR::null())?
+        }));
+        let worker_cancel = cancel.clone();
+
+        std::thread::Builder::new()
+            .name("anyremote-pkg-exit".into())
+            .spawn(move || {
+                let retained = retained;
+                let worker_cancel = worker_cancel;
+                let port = port;
+                let handles = [retained.0, worker_cancel.0];
+
+                // SAFETY: both kernel handles stay alive in `retained` and `worker_cancel`.
+                let status = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if status == WAIT_OBJECT_0 {
+                    // SAFETY: `port` is retained via Arc<Handle>; posts completion hint for `key`.
+                    unsafe {
+                        let _ = PostQueuedCompletionStatus(port.0, 0, key as usize, None);
+                    }
+                }
+            })?;
+
+        Ok(Self { cancel })
+    }
+}
+
+impl Drop for ProcessExitWatch {
+    fn drop(&mut self) {
+        // SAFETY: signals our owned manual-reset event so the wait thread exits promptly.
+        unsafe {
+            let _ = SetEvent(self.cancel.0);
+        }
+    }
+}
+
+enum Lifetime {
+    Job {
+        job: Handle,
+        root: Handle,
+    },
+    Process {
+        lease: native::ProcessLease,
+        _watch: ProcessExitWatch,
+    },
+}
+
 struct Application {
     info: AppInfo,
-    job: Handle,
-    root: Handle,
+    lifetime: Lifetime,
     members: BTreeMap<u32, native::ProcessLease>,
 }
+
 impl Application {
-    fn processes(&mut self) -> Result<Vec<u32>> {
-        // Two ULONGs followed by pointer-sized process IDs; allocation has native
-        // alignment and exceeds the configured job process-count limit.
-        let mut storage = vec![0usize; MAX_PROCESSES + 2];
-        // SAFETY: storage is aligned and large enough for the flexible array.
-        unsafe {
-            QueryInformationJobObject(
-                Some(self.job.0),
-                JobObjectBasicProcessIdList,
-                storage.as_mut_ptr().cast(),
-                (storage.len() * size_of::<usize>()) as u32,
-                None,
-            )?;
+    #[cfg(test)]
+    fn root_handle(&self) -> HANDLE {
+        match &self.lifetime {
+            Lifetime::Job { root, .. } => root.0,
+            Lifetime::Process { lease, .. } => lease.handle(),
         }
-        // SAFETY: successful native query initialized the header in this buffer.
-        let header = unsafe { &*storage.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
-        ensure!(
-            header.NumberOfAssignedProcesses == header.NumberOfProcessIdsInList
-                && header.NumberOfProcessIdsInList as usize <= MAX_PROCESSES,
-            "APP job membership exceeds its bound"
-        );
-        // SAFETY: the checked count fits the supplied allocation.
-        let ids = unsafe {
-            std::slice::from_raw_parts(
-                header.ProcessIdList.as_ptr(),
-                header.NumberOfProcessIdsInList as usize,
-            )
-        };
-        let mut observed = HashSet::new();
-        for &pid in ids {
-            let pid = u32::try_from(pid)?;
-            if self
-                .members
-                .get(&pid)
-                .is_some_and(native::ProcessLease::alive)
-            {
-                observed.insert(pid);
-                continue;
-            }
-            let process = match native::ProcessLease::open(pid) {
-                Ok(process) => process,
-                Err(_) => continue, // An already exited member cannot authorize a window.
-            };
-            let mut belongs = windows::core::BOOL(0);
-            // SAFETY: both handles are retained, so PID reuse cannot pass this check.
-            unsafe {
-                IsProcessInJob(process.handle(), Some(self.job.0), &mut belongs)?;
-            }
-            if belongs.as_bool() && process.alive() {
-                observed.insert(pid);
-                self.members.insert(pid, process);
-            }
-        }
-        self.members
-            .retain(|pid, process| observed.contains(pid) && process.alive());
-        Ok(self.members.keys().copied().collect())
     }
+
+    #[cfg(test)]
+    fn job_handle(&self) -> HANDLE {
+        match &self.lifetime {
+            Lifetime::Job { job, .. } => job.0,
+            Lifetime::Process { .. } => panic!("packaged application is not backed by a Job"),
+        }
+    }
+
+    fn processes(&mut self) -> Result<Vec<u32>> {
+        match &self.lifetime {
+            Lifetime::Process { lease, .. } => {
+                if lease.alive() {
+                    let pid = lease.pid();
+                    if !self
+                        .members
+                        .get(&pid)
+                        .is_some_and(native::ProcessLease::alive)
+                    {
+                        self.members.insert(pid, lease.duplicate()?);
+                    }
+                    Ok(vec![pid])
+                } else {
+                    self.members.clear();
+                    Ok(Vec::new())
+                }
+            }
+            Lifetime::Job { job, .. } => {
+                // Two ULONGs followed by pointer-sized process IDs; allocation has native
+                // alignment and exceeds the configured job process-count limit.
+                let mut storage = vec![0usize; MAX_PROCESSES + 2];
+                // SAFETY: storage is aligned and large enough for the flexible array.
+                unsafe {
+                    QueryInformationJobObject(
+                        Some(job.0),
+                        JobObjectBasicProcessIdList,
+                        storage.as_mut_ptr().cast(),
+                        (storage.len() * size_of::<usize>()) as u32,
+                        None,
+                    )?;
+                }
+                // SAFETY: successful native query initialized the header in this buffer.
+                let header =
+                    unsafe { &*storage.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                ensure!(
+                    header.NumberOfAssignedProcesses == header.NumberOfProcessIdsInList
+                        && header.NumberOfProcessIdsInList as usize <= MAX_PROCESSES,
+                    "APP job membership exceeds its bound"
+                );
+                // SAFETY: the checked count fits the supplied allocation.
+                let ids = unsafe {
+                    std::slice::from_raw_parts(
+                        header.ProcessIdList.as_ptr(),
+                        header.NumberOfProcessIdsInList as usize,
+                    )
+                };
+                let mut observed = HashSet::new();
+                for &pid in ids {
+                    let pid = u32::try_from(pid)?;
+                    if self
+                        .members
+                        .get(&pid)
+                        .is_some_and(native::ProcessLease::alive)
+                    {
+                        observed.insert(pid);
+                        continue;
+                    }
+                    let process = match native::ProcessLease::open(pid) {
+                        Ok(process) => process,
+                        Err(_) => continue, // An already exited member cannot authorize a window.
+                    };
+                    let mut belongs = windows::core::BOOL(0);
+                    // SAFETY: both handles are retained, so PID reuse cannot pass this check.
+                    unsafe {
+                        IsProcessInJob(process.handle(), Some(job.0), &mut belongs)?;
+                    }
+                    if belongs.as_bool() && process.alive() {
+                        observed.insert(pid);
+                        self.members.insert(pid, process);
+                    }
+                }
+                self.members
+                    .retain(|pid, process| observed.contains(pid) && process.alive());
+                Ok(self.members.keys().copied().collect())
+            }
+        }
+    }
+
     fn exit_code(&self) -> Option<u32> {
+        let handle = match &self.lifetime {
+            Lifetime::Job { root, .. } => root.0,
+            Lifetime::Process { lease, .. } => lease.handle(),
+        };
         // SAFETY: the retained original process handle prevents PID reuse.
         unsafe {
-            if WaitForSingleObject(self.root.0, 0) == WAIT_TIMEOUT {
+            if WaitForSingleObject(handle, 0) == WAIT_TIMEOUT {
                 return None;
             }
             let mut code = 0;
-            GetExitCodeProcess(self.root.0, &mut code)
-                .ok()
-                .map(|_| code)
+            GetExitCodeProcess(handle, &mut code).ok().map(|_| code)
         }
     }
+
     fn empty(&self) -> Result<bool> {
-        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: this typed output has the exact native size. Job count, not a
-        // notification or a disappearing root window, proves the APP ended.
-        unsafe {
-            QueryInformationJobObject(
-                Some(self.job.0),
-                JobObjectBasicAccountingInformation,
-                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of_val(&accounting) as u32,
-                None,
-            )?;
+        match &self.lifetime {
+            Lifetime::Process { lease, .. } => Ok(!lease.alive()),
+            Lifetime::Job { job, .. } => {
+                let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                // SAFETY: this typed output has the exact native size. Job count, not a
+                // notification or a disappearing root window, proves the APP ended.
+                unsafe {
+                    QueryInformationJobObject(
+                        Some(job.0),
+                        JobObjectBasicAccountingInformation,
+                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of_val(&accounting) as u32,
+                        None,
+                    )?;
+                }
+                Ok(accounting.ActiveProcesses == 0)
+            }
         }
-        Ok(accounting.ActiveProcesses == 0)
     }
 }
 
@@ -296,9 +487,11 @@ impl Applications {
                 std::fs::metadata(path)?.len() <= 128 * 1024,
                 "launcher configuration exceeds limit"
             );
-            let definitions: Vec<Launcher> = serde_json::from_slice(&std::fs::read(path)?)?;
+            let definitions: Vec<ConfiguredLauncher> =
+                serde_json::from_slice(&std::fs::read(path)?)?;
             ensure!(definitions.len() <= 64, "too many configured launchers");
-            for launcher in definitions {
+            for definition in definitions {
+                let launcher = Launcher::from(definition);
                 launcher.validate()?;
                 ensure!(
                     !launchers.contains_key(&launcher.id),
@@ -347,28 +540,69 @@ impl Applications {
     pub fn contains(&self, id: u64) -> bool {
         self.apps.contains_key(&id)
     }
+    pub fn root_exit_code(&self, id: u64) -> Option<u32> {
+        self.apps.get(&id)?.exit_code()
+    }
+    pub fn detach_handoff(&mut self, id: u64) {
+        self.apps.remove(&id);
+    }
     pub fn launchers(&self) -> Vec<LauncherInfo> {
         self.launchers.values().map(Launcher::info).collect()
     }
     pub fn apps(&self) -> Vec<AppInfo> {
         self.apps.values().map(|a| a.info.clone()).collect()
     }
+    pub fn handoff_target(&self, source: &LaunchSource<'_>) -> Option<HandoffTarget> {
+        let raw = match source {
+            LaunchSource::Launcher(id) => match &self.launcher(id)?.target {
+                LauncherTarget::Executable { executable, .. } => executable.clone(),
+                LauncherTarget::AppUserModelId(aumid) => {
+                    let (family, _) = aumid.split_once('!')?;
+                    return (!family.is_empty())
+                        .then(|| HandoffTarget::PackageFamily(family.to_owned()));
+                }
+            },
+            LaunchSource::Path(path) => PathBuf::from(path),
+        };
+        let resolved = std::fs::canonicalize(&raw)
+            .ok()
+            .and_then(|canon| {
+                canon
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(r"\\?\"))
+                    .map(PathBuf::from)
+            })
+            .unwrap_or(raw);
+        Some(HandoffTarget::Executable(resolved))
+    }
+
     pub fn launch(&mut self, id: u64, source: LaunchSource<'_>) -> Result<AppInfo> {
         ensure!(self.apps.len() < MAX_APPS, "active APP limit reached");
         let configured =
             matches!(source, LaunchSource::Launcher(id) if self.launchers.contains_key(id));
-        let program = match source {
-            LaunchSource::Launcher(id) => {
-                let launcher = self.launcher(id).context("unknown launcher ID")?;
+        let plan = match source {
+            LaunchSource::Launcher(launcher_id) => {
+                let launcher = self.launcher(launcher_id).context("unknown launcher ID")?;
                 if configured {
                     launcher.validate()?;
                 }
-                Program {
-                    launcher_id: Some(id),
-                    label: &launcher.label,
-                    executable: &launcher.executable,
-                    arguments: &launcher.arguments,
-                    directory: launcher.directory.as_deref(),
+                match &launcher.target {
+                    LauncherTarget::Executable {
+                        executable,
+                        arguments,
+                        directory,
+                    } => LaunchPlan::Program(Program {
+                        launcher_id: Some(launcher_id),
+                        label: &launcher.label,
+                        executable,
+                        arguments,
+                        directory: directory.as_deref(),
+                    }),
+                    LauncherTarget::AppUserModelId(aumid) => LaunchPlan::Packaged {
+                        launcher_id,
+                        label: &launcher.label,
+                        aumid,
+                    },
                 }
             }
             LaunchSource::Path(path) => {
@@ -380,15 +614,52 @@ impl Applications {
                     .and_then(OsStr::to_str)
                     .filter(|label| !label.is_empty() && label.len() <= 1024)
                     .context("invalid application name")?;
-                Program {
+                LaunchPlan::Program(Program {
                     launcher_id: None,
                     label,
                     executable,
                     arguments: &[],
                     directory: executable.parent(),
-                }
+                })
             }
         };
+
+        let program = match plan {
+            LaunchPlan::Packaged {
+                launcher_id,
+                label,
+                aumid,
+            } => {
+                let pid = activate_packaged_application(aumid)?;
+                let lease = native::ProcessLease::open(pid)
+                    .context("retain activated packaged application")?;
+                let watch = ProcessExitWatch::new(&lease, self.notifications.port.clone(), id)?;
+                let mut members = BTreeMap::new();
+                members.insert(pid, lease.duplicate()?);
+                let info = AppInfo {
+                    app_id: id,
+                    launcher_id: Some(launcher_id.to_owned()),
+                    label: label.to_owned(),
+                    process_id: Some(pid),
+                    state: AppState::Running,
+                };
+                self.apps.insert(
+                    id,
+                    Application {
+                        info: info.clone(),
+                        lifetime: Lifetime::Process {
+                            lease,
+                            _watch: watch,
+                        },
+                        members,
+                    },
+                );
+                self.notifications.changed.store(true, Ordering::Release);
+                return Ok(info);
+            }
+            LaunchPlan::Program(program) => program,
+        };
+
         // A discovered or directly selected image must still be a local executable
         // at launch time. Keep its path pinned through CreateProcessW.
         let _pins = if configured {
@@ -504,8 +775,7 @@ impl Applications {
             id,
             Application {
                 info: info.clone(),
-                job,
-                root,
+                lifetime: Lifetime::Job { job, root },
                 members: BTreeMap::new(),
             },
         );
@@ -548,6 +818,33 @@ impl Applications {
         }
         Ok(observation)
     }
+}
+
+fn activate_packaged_application(aumid: &str) -> Result<u32> {
+    ensure!(
+        crate::app_identity::is_packaged_aumid(aumid),
+        "invalid packaged AppUserModelId"
+    );
+    let wide = wide(OsStr::new(aumid))?;
+
+    // SAFETY: permits the Windows activation broker to foreground the newly activated package.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    // SAFETY: instantiates the system's out-of-proc ApplicationActivationManager COM server.
+    let manager: IApplicationActivationManager = unsafe {
+        CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+            .or_else(|_| CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL))
+    }
+    .context("open ApplicationActivationManager")?;
+
+    // SAFETY: `wide` is a validated NUL-terminated UTF-16 AUMID with no raw arguments.
+    let pid =
+        unsafe { manager.ActivateApplication(PCWSTR(wide.as_ptr()), PCWSTR::null(), AO_NONE) }
+            .context("activate packaged application")?;
+    ensure!(pid != 0, "packaged application activation returned PID 0");
+    Ok(pid)
 }
 
 fn wide(value: &OsStr) -> Result<Vec<u16>> {

@@ -308,6 +308,7 @@ fn native_frame_metadata_only_leaves_the_independent_root_directory() {
         snapshot: snapshot(&target),
         target,
         app_id: 1,
+        app_name: None,
         parent: None,
         role: anyremote_session::WindowRole::Independent,
         z_order: 0,

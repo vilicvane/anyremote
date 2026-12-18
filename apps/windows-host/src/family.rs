@@ -7,8 +7,15 @@ use crate::native;
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{WindowInfo, WindowRole};
 use anyremote_windows_control::{DesktopSnapshot, TrackedWindow, WindowSnapshot};
-use std::collections::{HashMap, HashSet};
-use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
+use windows::Win32::{
+    Foundation::{GetLastError, HWND, SetLastError, WIN32_ERROR},
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    UI::WindowsAndMessaging::*,
+};
 
 pub(crate) const MAX_MEMBERS: usize = 256;
 pub(crate) const MAX_SURFACES: usize = 16;
@@ -17,11 +24,13 @@ struct Application {
     seeds: HashSet<u64>,
     process: Option<native::ProcessLease>,
     managed: Option<Vec<native::ProcessLease>>,
+    prior_windows: HashSet<u64>,
 }
 
 struct Facts {
     id: u64,
     pid: u32,
+    hosted_pid: u32,
     parent: Option<u64>,
     menu: bool,
     independent: bool,
@@ -31,6 +40,7 @@ struct Grant {
     seeds: HashSet<u64>,
     process: Option<u32>,
     managed: Vec<u32>,
+    prior_windows: HashSet<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Relation {
@@ -39,17 +49,33 @@ struct Relation {
     role: WindowRole,
 }
 
+fn matches_grant_process(grant: &Grant, fact: &Facts) -> bool {
+    grant.process == Some(fact.pid)
+        || grant.managed.contains(&fact.pid)
+        || (fact.hosted_pid != fact.pid && grant.managed.contains(&fact.hosted_pid))
+}
+
 fn granted_roots(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
     let mut admitted = HashMap::new();
     for fact in facts {
         let grant = grants
             .iter()
-            .find(|grant| grant.seeds.contains(&fact.id))
+            .rfind(|grant| grant.seeds.contains(&fact.id))
             .or_else(|| {
-                grants.iter().find(|grant| {
-                    fact.independent
-                        && (grant.process == Some(fact.pid) || grant.managed.contains(&fact.pid))
-                })
+                if !fact.independent {
+                    return None;
+                }
+                grants
+                    .iter()
+                    .rfind(|grant| {
+                        !grant.prior_windows.contains(&fact.id)
+                            && matches_grant_process(grant, fact)
+                    })
+                    .or_else(|| {
+                        grants
+                            .iter()
+                            .rfind(|grant| matches_grant_process(grant, fact))
+                    })
             });
         if let Some(grant) = grant {
             // A specifically selected seed is the explicit root of that grant;
@@ -110,6 +136,7 @@ pub(crate) struct Member {
     pub target: TrackedWindow,
     pub snapshot: WindowSnapshot,
     pub app_id: u64,
+    pub app_name: Option<String>,
     pub parent: Option<u64>,
     pub role: WindowRole,
     pub z_order: u32,
@@ -127,6 +154,7 @@ impl Member {
                 .then(|| crate::window_frame::read(&self.target, &self.snapshot, monitor_dpi))
                 .flatten(),
             title: native::title(&self.target)?,
+            app_name: self.app_name.clone(),
             process_id: self.snapshot.pid,
             process_start_time: self.target.process_start_time(),
             dpi: self.snapshot.dpi,
@@ -158,6 +186,7 @@ pub(crate) struct Catalog {
     // tracker still observes the same lifetime on the authorized desktop.
     desktop_apps: HashMap<u64, u64>,
     pub members: HashMap<u64, Member>,
+    app_names: RefCell<crate::app_identity::AppNameCache>,
     next_app: u64,
 }
 
@@ -199,13 +228,17 @@ impl Catalog {
         desktop_active: bool,
     ) -> bool {
         let window = root.id.value();
+        let hosted_pid = crate::app_identity::hosted_uwp_pid(root.hwnd, root.pid);
         if let Some(app) = self.applications.get(&app_id) {
             return app.seeds.contains(&window)
                 || app
                     .process
                     .iter()
                     .chain(app.managed.iter().flatten())
-                    .any(|process| process.pid() == root.pid && process.alive());
+                    .any(|process| {
+                        (process.pid() == root.pid || process.pid() == hosted_pid)
+                            && process.alive()
+                    });
         }
         desktop_active && self.desktop_apps.get(&window) == Some(&app_id)
     }
@@ -215,15 +248,32 @@ impl Catalog {
             .next_app
             .checked_add(1)
             .context("APP identity exhausted")?;
+        let prior_windows = self.members.keys().copied().collect();
         self.applications.insert(
             self.next_app,
             Application {
                 seeds: HashSet::new(),
                 process: None,
                 managed: Some(Vec::new()),
+                prior_windows,
             },
         );
         Ok(self.next_app)
+    }
+
+    /// Adopts an already-authorized desktop window into a pending single-instance
+    /// launch identity after its short-lived launcher shim hands off and exits.
+    pub fn bind_handoff_seed(&mut self, id: u64, target: &TrackedWindow) -> Result<()> {
+        let app = self
+            .applications
+            .get_mut(&id)
+            .context("managed APP identity is retired")?;
+        target.validate()?;
+        app.seeds.insert(target.id().value());
+        // Switch lifetime tracking from the exited launcher shim job to the
+        // explicit window seed so Catalog closes the APP once this window closes.
+        app.managed = None;
+        Ok(())
     }
     pub fn update_managed(
         &mut self,
@@ -287,6 +337,7 @@ impl Catalog {
                     seeds: HashSet::new(),
                     process,
                     managed: None,
+                    prior_windows: HashSet::new(),
                 },
             );
             self.next_app
@@ -296,12 +347,14 @@ impl Catalog {
             .expect("authorized app")
             .seeds
             .insert(target.id().value());
+        let app_name = self.app_names.borrow_mut().resolve(&target, &snapshot);
         self.members.insert(
             target.id().value(),
             Member {
                 target,
                 snapshot,
                 app_id,
+                app_name,
                 parent: None,
                 role: WindowRole::Independent,
                 z_order: u32::MAX,
@@ -323,12 +376,26 @@ impl Catalog {
             .map(|window| window.target.id().value())
             .collect();
         let previous_desktop_apps: HashSet<_> = self.desktop_apps.values().copied().collect();
-        // Build the next catalog transactionally. A live authorized window that
-        // could not be observed must not be mistaken for a closed/reparented one.
+        // Build the next catalog transactionally. A live authorized top-level
+        // window that could not be observed must not be mistaken for a closed
+        // one, whereas an HWND genuinely reparented into a child surface is no
+        // longer a top-level desktop window and retires cleanly.
         for (&id, member) in &self.members {
             if !observed.contains(&id) && !previous_desktop_apps.contains(&member.app_id) {
+                if desktop
+                    .unavailable
+                    .iter()
+                    .any(|gap| gap.hwnd == member.target.hwnd())
+                {
+                    return Err(anyremote_windows_control::Error::StateChanged.into());
+                }
+
                 match member.target.validate() {
-                    Ok(()) => return Err(anyremote_windows_control::Error::StateChanged.into()),
+                    Ok(()) => {
+                        if !is_reparented_child(&member.target)? {
+                            return Err(anyremote_windows_control::Error::StateChanged.into());
+                        }
+                    }
                     Err(
                         anyremote_windows_control::Error::StaleTarget
                         | anyremote_windows_control::Error::Closed,
@@ -372,12 +439,24 @@ impl Catalog {
             {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
+            let hosted_pid = if window.class_name == "ApplicationFrameWindow" {
+                crate::app_identity::hosted_uwp_pid(window.target.hwnd(), window.snapshot.pid)
+            } else {
+                window.snapshot.pid
+            };
+            let hosted_core_surface = is_hosted_core_window_class(&window.class_name);
+            let cloaked_uwp_frame = !explicit
+                && window.class_name == "ApplicationFrameWindow"
+                && is_window_cloaked(window.target.hwnd());
             facts.push(Facts {
                 id,
                 pid: window.snapshot.pid,
+                hosted_pid,
                 parent: owner.and_then(|owner| by_handle.get(&(owner.0 as usize)).copied()),
                 menu,
                 independent: !menu
+                    && !hosted_core_surface
+                    && !cloaked_uwp_frame
                     && owner.is_none()
                     && window.style.0 & WS_CHILD.0 == 0
                     && window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0,
@@ -401,6 +480,7 @@ impl Catalog {
                     .filter(|p| p.alive())
                     .map(|p| p.pid())
                     .collect(),
+                prior_windows: app.prior_windows.clone(),
             })
             .collect();
         grants.sort_by_key(|grant| grant.app_id);
@@ -423,15 +503,20 @@ impl Catalog {
             admitted.contains_key(window) || self.desktop_apps.contains_key(window)
         });
         let mut members = HashMap::new();
+        let mut app_names = self.app_names.borrow_mut();
         for window in desktop.windows {
             let id = window.target.id().value();
             if let Some(relation) = admitted.get(&id) {
+                let app_name = (relation.role == WindowRole::Independent)
+                    .then(|| app_names.resolve(&window.target, &window.snapshot))
+                    .flatten();
                 members.insert(
                     id,
                     Member {
                         target: window.target,
                         snapshot: window.snapshot,
                         app_id: relation.app_id,
+                        app_name,
                         parent: relation.parent,
                         role: relation.role,
                         z_order: window.z_order,
@@ -439,6 +524,7 @@ impl Catalog {
                 );
             }
         }
+        drop(app_names);
         let mut applications_closed: Vec<_> = self
             .applications
             .keys()
@@ -527,6 +613,56 @@ fn descends(mut window: u64, root: u64, parent: impl Fn(u64) -> Option<u64>) -> 
     false
 }
 
+fn is_hosted_core_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
+    )
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+
+    // SAFETY: bounded read-only DWM attribute query into stack storage.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+fn is_reparented_child(target: &TrackedWindow) -> Result<bool> {
+    let hwnd = target.hwnd();
+
+    // SAFETY: read-only style and root-ancestor queries on the retained HWND,
+    // immediately revalidated below against the tracked window lifetime.
+    let (root, style, failure) = unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let failure = (style == 0 && GetLastError().0 != 0).then(windows::core::Error::from_thread);
+        (GetAncestor(hwnd, GA_ROOT), style as u32, failure)
+    };
+
+    match target.validate() {
+        Ok(()) => {
+            if let Some(failure) = failure {
+                return Err(failure.into());
+            }
+            Ok((style & WS_CHILD.0 != 0) || (!root.0.is_null() && root != hwnd))
+        }
+        Err(
+            anyremote_windows_control::Error::StaleTarget
+            | anyremote_windows_control::Error::Closed,
+        ) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn menu_owner(thread: u32) -> Option<HWND> {
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -563,6 +699,7 @@ mod tests {
         Facts {
             id,
             pid: 10,
+            hosted_pid: 10,
             parent,
             menu: false,
             independent: parent.is_none(),
@@ -574,7 +711,66 @@ mod tests {
             seeds: HashSet::from([seed]),
             process: process.then_some(10),
             managed: Vec::new(),
+            prior_windows: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn repeated_single_process_launches_route_new_windows_to_newest_grant_and_support_hosted_uwp() {
+        let mut first = grant(1, 0, false);
+        first.seeds.clear();
+        first.managed = vec![50];
+
+        let mut second = grant(2, 0, false);
+        second.seeds.clear();
+        second.managed = vec![50];
+        second.prior_windows = HashSet::from([10]);
+
+        let mut uwp_grant = grant(3, 0, false);
+        uwp_grant.seeds.clear();
+        uwp_grant.managed = vec![99];
+
+        let w1 = Facts {
+            id: 10,
+            pid: 50,
+            hosted_pid: 50,
+            parent: None,
+            menu: false,
+            independent: true,
+        };
+        let w2 = Facts {
+            id: 11,
+            pid: 50,
+            hosted_pid: 50,
+            parent: None,
+            menu: false,
+            independent: true,
+        };
+        let uwp_frame = Facts {
+            id: 12,
+            pid: 400,       // ApplicationFrameHost.exe
+            hosted_pid: 99, // CalculatorApp.exe CoreWindow
+            parent: None,
+            menu: false,
+            independent: true,
+        };
+        let unrelated_uwp_frame = Facts {
+            id: 13,
+            pid: 400,
+            hosted_pid: 88, // Other UWP app in same ApplicationFrameHost.exe
+            parent: None,
+            menu: false,
+            independent: true,
+        };
+
+        let admitted = admit(
+            &[w1, w2, uwp_frame, unrelated_uwp_frame],
+            &[first, second, uwp_grant],
+        );
+        assert_eq!(admitted[&10].app_id, 1);
+        assert_eq!(admitted[&11].app_id, 2);
+        assert_eq!(admitted[&12].app_id, 3);
+        assert!(!admitted.contains_key(&13));
     }
 
     #[test]
@@ -701,5 +897,122 @@ mod tests {
         assert_eq!(admit(&facts, &grants)[&3].parent, Some(2));
         facts[2].parent = None;
         assert!(!admit(&facts, &grants).contains_key(&3));
+    }
+
+    #[test]
+    fn reparenting_an_admitted_managed_window_into_a_child_retires_it_without_poisoning_observation()
+     {
+        crate::runtime::native_test_desktop::run(|| {
+            use anyremote_windows_control::{Error as ControlError, WindowTracker};
+            use std::time::{Duration, Instant};
+            use windows::{Win32::System::Threading::GetCurrentThreadId, core::w};
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys the private test HWND created on this thread.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            // SAFETY: opt out only this fresh private-desktop test thread before creating HWNDs.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            // SAFETY: visible only on the owned private test desktop with activation disabled.
+            let host_frame = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("frame"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    20,
+                    20,
+                    360,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+
+            // SAFETY: initially top-level window on the private test desktop before reparenting.
+            let transient_top = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("transient"),
+                    WS_POPUP | WS_VISIBLE,
+                    40,
+                    40,
+                    200,
+                    140,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+
+            let tracker = WindowTracker::new().unwrap();
+            let frame_target = tracker.track(host_frame.0).unwrap();
+            let transient_target = tracker.track(transient_top.0).unwrap();
+
+            let discover = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match tracker.discover() {
+                        Ok(desktop) => break desktop,
+                        Err(ControlError::StateChanged) if Instant::now() < deadline => {
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("private desktop discover failed: {error}"),
+                    }
+                }
+            };
+
+            let mut catalog = Catalog::default();
+            let app_id = catalog.reserve_managed().unwrap();
+            catalog
+                .update_managed(
+                    app_id,
+                    vec![native::ProcessLease::open(std::process::id()).unwrap()],
+                )
+                .unwrap();
+
+            let initial = catalog
+                .observe(discover(), None, &Default::default())
+                .unwrap();
+            catalog.apply(initial);
+            assert!(catalog.members.contains_key(&frame_target.id().value()));
+            assert!(catalog.members.contains_key(&transient_target.id().value()));
+
+            // Reparent transient_top inside host_frame as a child surface, matching UWP CoreWindow hosting.
+            // SAFETY: both HWNDs belong to this private-desktop test thread.
+            unsafe {
+                let _ = SetParent(transient_top.0, Some(host_frame.0)).unwrap();
+                let current_style = GetWindowLongPtrW(transient_top.0, GWL_STYLE) as u32;
+                let child_style = (current_style & !WS_POPUP.0) | WS_CHILD.0;
+                SetWindowLongPtrW(transient_top.0, GWL_STYLE, child_style as isize);
+            }
+
+            assert!(transient_target.validate().is_ok());
+            assert!(is_reparented_child(&transient_target).unwrap());
+
+            let after = catalog
+                .observe(discover(), None, &Default::default())
+                .expect("reparented child must retire cleanly instead of returning StateChanged");
+            let changes = catalog.apply(after);
+            assert!(changes.closed.contains(&transient_target.id().value()));
+            assert!(!catalog.members.contains_key(&transient_target.id().value()));
+            assert!(catalog.members.contains_key(&frame_target.id().value()));
+        });
     }
 }

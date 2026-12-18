@@ -171,8 +171,14 @@ fn configured_icons_are_correlated_without_launching_or_blocking_status() {
             ));
             request(&mut runtime, connection, 2, "editor");
             let job = jobs.recv_timeout(BUDGET).unwrap();
-            assert_eq!(job.launcher.executable, std::env::current_exe().unwrap());
-            assert_eq!(job.launcher.arguments, ["--this-must-never-be-launched"]);
+            assert_eq!(
+                job.launcher.target,
+                crate::applications::LauncherTarget::Executable {
+                    executable: std::env::current_exe().unwrap(),
+                    arguments: vec!["--this-must-never-be-launched".into()],
+                    directory: None,
+                }
+            );
             control(&mut runtime, connection, 3, Command::Status);
             assert!(
                 matches!(&drain(&mut events)[..], [ServerEvent::Status { request_id, status }]

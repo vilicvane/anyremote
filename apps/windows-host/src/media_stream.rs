@@ -18,7 +18,33 @@ use anyremote_session::{
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
 use anyremote_windows_graphics::{Device, Image};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use windows::Win32::Foundation::HWND;
+
+/// Bounded wait before reopening WGC on a static surface whose initial snapshot
+/// arrived before DWM's extended-frame geometry settled.
+const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(160);
+const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
+
+fn start_surface_capture(
+    device: Arc<Device>,
+    hwnd: HWND,
+    (thread, wake): (u32, u32),
+) -> Result<Capture> {
+    Ok(Capture::start_with_device(
+        device,
+        Target::Window(hwnd),
+        Options {
+            max_fps: 30,
+            ..Default::default()
+        },
+        move || native::wake_thread(thread, wake),
+    )?)
+}
 
 #[derive(Clone)]
 struct BoundSurface {
@@ -63,11 +89,20 @@ impl<C, B> Binding<C, B> {
 struct Surface {
     target: TrackedWindow,
     capture: Capture,
+    device: Arc<Device>,
+    wake: (u32, u32),
+    capture_started_at: Instant,
+    last_layout_revision: u64,
+    restarts: u8,
     binding: Binding<Candidate, BoundSurface>,
 }
 impl Surface {
     fn poll(&mut self) -> Result<bool> {
         let before = self.target.snapshot()?;
+        if before.layout_revision != self.last_layout_revision {
+            self.last_layout_revision = before.layout_revision;
+            self.restarts = 0;
+        }
         let frame = self.capture.try_frame().map_err(|error| {
             if error.kind() == anyremote_windows_capture::ErrorKind::SourceClosed
                 && let Err(closed) = self.target.validate()
@@ -81,9 +116,12 @@ impl Surface {
             }
         })?;
         if let Some(frame) = frame {
-            self.binding.candidate = Some(Candidate { frame, before });
+            self.binding.candidate = Some(Candidate {
+                frame,
+                before: before.clone(),
+            });
         }
-        self.binding.resolve(|candidate| {
+        let resolved = self.binding.resolve(|candidate| {
             let after = self.target.snapshot()?;
             if !candidate.before.layout_matches(&after) {
                 return Ok(Bind::Discard);
@@ -97,7 +135,38 @@ impl Surface {
                 snapshot: after,
                 origin,
             }))
-        })
+        })?;
+        if !resolved
+            && self.needs_fresh_bind(&before)
+            && self.restarts < MAX_INITIAL_BIND_RESTARTS
+            && self.capture_started_at.elapsed() >= INITIAL_BIND_RETRY_AFTER
+        {
+            self.binding.candidate = None;
+            self.capture =
+                start_surface_capture(self.device.clone(), self.target.hwnd(), self.wake)?;
+            self.capture_started_at = Instant::now();
+            self.restarts += 1;
+        }
+        Ok(resolved)
+    }
+
+    fn needs_fresh_bind(&self, current: &WindowSnapshot) -> bool {
+        self.binding
+            .bound
+            .as_ref()
+            .is_none_or(|bound| !bound.snapshot.layout_matches(current))
+    }
+
+    fn pending_wait_ms(&self) -> Option<u32> {
+        if self.binding.candidate.is_some() {
+            return Some(16);
+        }
+        let missing_current_layout = self
+            .binding
+            .bound
+            .as_ref()
+            .is_none_or(|bound| bound.snapshot.layout_revision != self.last_layout_revision);
+        (missing_current_layout && self.restarts < MAX_INITIAL_BIND_RESTARTS).then_some(32)
     }
     fn observe(&mut self, snapshot: &WindowSnapshot) -> bool {
         let Some(raw) = &mut self.binding.bound else {
@@ -216,23 +285,25 @@ impl MediaStream {
         for member in members {
             let id = member.target.id().value();
             if let Some(surface) = self.surfaces.get_mut(&id) {
+                if surface.last_layout_revision != member.snapshot.layout_revision {
+                    surface.last_layout_revision = member.snapshot.layout_revision;
+                    surface.restarts = 0;
+                }
                 self.delivery.dirty(surface.observe(&member.snapshot));
             } else {
-                let (thread, wake) = (self.thread, self.wake);
-                let capture = Capture::start_with_device(
-                    self.device.clone(),
-                    Target::Window(member.target.hwnd()),
-                    Options {
-                        max_fps: 30,
-                        ..Default::default()
-                    },
-                    move || native::wake_thread(thread, wake),
-                )?;
+                let wake = (self.thread, self.wake);
+                let capture =
+                    start_surface_capture(self.device.clone(), member.target.hwnd(), wake)?;
                 self.surfaces.insert(
                     id,
                     Surface {
                         target: member.target.clone(),
                         capture,
+                        device: self.device.clone(),
+                        wake,
+                        capture_started_at: Instant::now(),
+                        last_layout_revision: member.snapshot.layout_revision,
+                        restarts: 0,
                         binding: Binding {
                             candidate: None,
                             bound: None,
@@ -275,6 +346,12 @@ impl MediaStream {
     }
     pub fn discard_completion(&mut self, completion: Completion) {
         self.delivery.discard_completion(completion);
+    }
+    pub fn pending_wait_ms(&self) -> Option<u32> {
+        self.order
+            .iter()
+            .filter_map(|id| self.surfaces.get(id)?.pending_wait_ms())
+            .min()
     }
 
     fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> Result<bool> {

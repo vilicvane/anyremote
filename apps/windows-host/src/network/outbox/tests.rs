@@ -13,6 +13,7 @@ pub(crate) fn opened(id: u64) -> ServerEvent {
             role: WindowRole::Independent,
             parent_window_id: None,
             title: format!("synthetic catalogue {id}"),
+            app_name: None,
             process_id: 1,
             process_start_time: None,
             dpi: 96,

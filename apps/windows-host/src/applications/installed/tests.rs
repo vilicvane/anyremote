@@ -151,17 +151,24 @@ fn native_app_paths_values_are_exact_bounded_and_stable() {
     assert_eq!(first.entries.len(), 2);
     let expanded_id = &first.search("expanded").0[0].id;
     assert_eq!(
-        first.get(expanded_id).unwrap().executable,
-        local::canonical(&expanded, false).unwrap()
+        first.get(expanded_id).unwrap().target,
+        LauncherTarget::Executable {
+            executable: local::canonical(&expanded, false).unwrap(),
+            arguments: Vec::new(),
+            directory: None,
+        }
     );
     let id = &matches[0].id;
     assert!(id.starts_with("installed-") && id.len() == 74 && id.is_ascii());
     let actual = first.get(id).unwrap();
     assert_eq!(
-        actual.executable,
-        local::canonical(&executable, false).unwrap()
+        actual.target,
+        LauncherTarget::Executable {
+            executable: local::canonical(&executable, false).unwrap(),
+            arguments: Vec::new(),
+            directory: None,
+        }
     );
-    assert!(actual.arguments.is_empty() && actual.directory.is_none());
     let mut second = Scan::new(HashSet::new());
     registry::discover_test_key(&mut second, registry.key);
     assert_eq!(second.finish().search("Readable").0, matches);
@@ -226,9 +233,14 @@ fn native_start_menu_links_keep_exact_target_and_refuse_argument_semantics() {
         assert_eq!(matches.len(), 1);
         assert_eq!(installed.entries.len(), 1);
         let entry = installed.get(&matches[0].id).unwrap();
-        assert_eq!(entry.executable, local::canonical(&target, false).unwrap());
-        assert_eq!(entry.directory, local::canonical(&files.0, true));
-        assert!(entry.arguments.is_empty());
+        assert_eq!(
+            entry.target,
+            LauncherTarget::Executable {
+                executable: local::canonical(&target, false).unwrap(),
+                arguments: Vec::new(),
+                directory: local::canonical(&files.0, true),
+            }
+        );
     })
     .join()
     .unwrap();
@@ -241,13 +253,13 @@ fn queries_and_catalog_work_cannot_grow_the_snapshot() {
         let id = format!("test-{index}");
         entries.insert(
             id.clone(),
-            Launcher {
+            Launcher::executable(
                 id,
-                label: format!("App {index:03}"),
-                executable: PathBuf::from(r"C:\fixture.exe"),
-                arguments: vec![],
-                directory: None,
-            },
+                format!("App {index:03}"),
+                PathBuf::from(r"C:\fixture.exe"),
+                vec![],
+                None,
+            ),
         );
     }
     let installed = Installed::new(entries, false);
@@ -319,7 +331,10 @@ fn equal_labels_keep_distinct_sources_and_targets_without_replacing_configuratio
     assert_ne!(found[0].id, found[1].id);
     let paths: HashSet<_> = found
         .iter()
-        .map(|i| installed.get(&i.id).unwrap().executable.clone())
+        .map(|i| match &installed.get(&i.id).unwrap().target {
+            LauncherTarget::Executable { executable, .. } => executable.clone(),
+            LauncherTarget::AppUserModelId(_) => panic!("expected executable target"),
+        })
         .collect();
     assert_eq!(
         paths,
@@ -371,12 +386,8 @@ fn actual_host_installed_directory_metadata() {
         for info in found {
             let launcher = installed.get(&info.id).unwrap();
             eprintln!(
-                "  id={} label={:?} executable={:?} arguments={} directory={:?}",
-                info.id,
-                info.label,
-                launcher.executable,
-                launcher.arguments.len(),
-                launcher.directory
+                "  id={} label={:?} target={:?}",
+                info.id, info.label, launcher.target
             );
         }
     }

@@ -48,6 +48,7 @@ pub fn window(foreground: bool, revision: u64) -> WindowInfo {
         role: anyremote_session::WindowRole::Independent,
         parent_window_id: None,
         title: "fixture".into(),
+        app_name: None,
         process_id: 1,
         process_start_time: None,
         dpi: 96,

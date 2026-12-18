@@ -110,6 +110,7 @@ impl Host {
             return Ok(());
         }
         let result = if start {
+            remotes.set_desired_online(&id, true)?;
             self.start_remote(app, &mut remotes, &id)
         } else {
             Ok(())
@@ -125,8 +126,56 @@ impl Host {
     #[cfg(windows)]
     pub(crate) fn connect_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let mut remotes = self.remotes.lock().unwrap();
+        remotes.set_desired_online(id, true)?;
         self.start_remote(app, &mut remotes, id)?;
         self.publish_remote(app, remotes)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn retry_pending_reconnects(&self, app: &AppHandle) {
+        let mut remotes = self.remotes.lock().unwrap();
+        let due = remotes.take_immediate_reconnects();
+        if due.is_empty() {
+            return;
+        }
+        for id in due {
+            if let Err(reason) = self.start_remote(app, &mut remotes, &id)
+                && let Ok(entry) = remotes.entry_mut(&id)
+            {
+                entry.directory = entry.config.directory("offline", &reason);
+            }
+        }
+        if let Err(error) = self.publish_remote(app, remotes) {
+            diagnostic!("Cannot publish immediate remote reconnect: {error}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn schedule_reconnect(
+        app: AppHandle,
+        remotes: &mut Remotes,
+        id: &str,
+        generation: u64,
+        delay: std::time::Duration,
+    ) {
+        let backend = id.to_owned();
+        let task = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let host = app.state::<Host>();
+            let mut registry = host.remotes.lock().unwrap();
+            if !registry.should_reconnect(&backend, generation) {
+                return;
+            }
+            if let Err(reason) = host.start_remote(&app, &mut registry, &backend)
+                && let Ok(entry) = registry.entry_mut(&backend)
+            {
+                entry.directory = entry.config.directory("offline", &reason);
+            }
+            if let Err(error) = host.publish_remote(&app, registry) {
+                diagnostic!("Cannot publish scheduled remote reconnect: {error}");
+            }
+        });
+        remotes.set_reconnect_task(id, generation, task);
     }
 
     #[cfg(windows)]
@@ -158,7 +207,17 @@ impl Host {
             move |directory| {
                 let host = handle.state::<Host>();
                 let mut registry = host.remotes.lock().unwrap();
-                if registry.observe(&backend, attempt, directory)
+                let outcome = registry.observe(&backend, attempt, directory);
+                if let Some((generation, delay)) = outcome.reconnect {
+                    Self::schedule_reconnect(
+                        handle.clone(),
+                        &mut registry,
+                        &backend,
+                        generation,
+                        delay,
+                    );
+                }
+                if outcome.changed
                     && let Err(error) = host.publish_remote(&handle, registry)
                 {
                     diagnostic!("Cannot publish remote directory: {error}");

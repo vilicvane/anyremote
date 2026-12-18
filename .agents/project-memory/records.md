@@ -391,3 +391,8 @@
 --- 35bddc8 ---
 
 140. [user] 实测反馈映射的 Terminal 窗口只能拖动一小段距离，且 Notepad 标签页拖动无反馈。[agent] 根窗口系统移动手势改为校验已生效的布局代数而非起拖前静态矩形，标题栏平移反馈兼容 User32 取整超调与工作区钳制；`anyremote-windows-control` 与 `windows-host` 接入脱离 Win32 线程捕获队列的 WinUI 3 `DataExchangeHost` 进程外拖放路由、`StageShield` 捕获判定与 `DragVisualWindow` 浮动拖影采集，并支持同进程多子线程窗口源内释放；双虚拟机已通过 Terminal 双路径长距／越界拖动、Notepad 标签拖影与拆窗及 6 窗 OLE 回归。[整窗长距拖动与 WinUI 标签拖影](./140.md)
+
+--- 06a81de ---
+
+141. [user] 要求带入用户真实操作与复杂应用（可按需在虚拟机中安装更多程序）持续迭代，并补全已预研的各项能力，按合适频率提交推送，目标是在此轮结束后无易触发的 P0 缺陷与明显功能缺失。
+142. [agent] 补齐 MSIX／打包应用（`FOLDERID_AppsFolder` + `IApplicationActivationManager`）与资源管理器发现启动及 48×48 图标、UWP `ApplicationFrameWindow`（`CoreWindow` 重设父窗退役与真实宿主进程解析）、单实例与 Packaged COM 启动移交（`explorer.exe` 退出码 1、`Code.exe` 残留子进程作业、`wt.exe` 跨进程移交）、友好窗口应用名、`0×0` 系统代理幽灵窗口过滤、静态窗口 DWM 扩展边框异步收敛首帧恢复，以及客户端事件驱动指数退避自动重连，并在双虚拟机完成 8 款复杂应用并发启动映射与服务重启自动重连验收。[打包与单实例应用启动及自动重连](./142.md)
