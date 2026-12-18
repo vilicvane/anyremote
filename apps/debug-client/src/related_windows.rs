@@ -1,11 +1,13 @@
 //! Follow new independent roots of mapped application instances. The directory
 //! describes relationships; an ordinary authorized Attach grants each view.
 use crate::core::{ClientCore, MAX_WINDOW_VIEWS, ViewAction};
-use anyremote_session::{ServerEvent, WindowInfo, WindowRole};
+use anyremote_session::{RetirementReason, ServerEvent, WindowInfo, WindowRole};
 use std::{
     collections::{BTreeSet, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const SOURCE_CLOSE_FOLLOW_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 struct Instance {
@@ -72,6 +74,11 @@ impl Anchor {
 pub(super) struct RelatedWindows {
     scope: Option<(u64, u64, u64)>,
     workspace_displays: bool,
+    desktop_active: bool,
+    desktop_grace_until: Option<Instant>,
+    desktop_seen: BTreeSet<u64>,
+    retried: BTreeSet<u64>,
+    last_anchor: Option<Anchor>,
     watches: Vec<Watch>,
     pending: VecDeque<u64>,
     opening: Option<u64>,
@@ -79,6 +86,7 @@ pub(super) struct RelatedWindows {
 
 impl RelatedWindows {
     pub fn remember_anchor(&mut self, source: &WindowInfo, anchor: Anchor) {
+        self.last_anchor = Some(anchor);
         if let Some(watch) = self
             .watches
             .iter_mut()
@@ -90,11 +98,16 @@ impl RelatedWindows {
 
     pub fn opening_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
         self.is_opening(Some(window.window_id)).then_some(())?;
-        let watch = self.watches.iter().find(|w| w.instance.includes(window))?;
         if self.workspace_displays {
             return Some([window.geometry.client[0], window.geometry.client[1]]);
         }
-        watch.anchor?.project(window.geometry.client)
+        let anchor = self
+            .watches
+            .iter()
+            .find(|w| w.instance.includes(window))
+            .and_then(|w| w.anchor)
+            .or(self.last_anchor)?;
+        anchor.project(window.geometry.client)
     }
 
     pub fn is_opening(&self, id: Option<u64>) -> bool {
@@ -126,6 +139,22 @@ impl RelatedWindows {
         scope.is_some()
     }
 
+    fn desktop_following(&self, core: &ClientCore, now: Instant) -> bool {
+        !core.displays.is_empty()
+            && self.desktop_active
+            && (core.retained.keys().any(|&id| !core.closing_view(id))
+                || self.desktop_grace_until.is_some_and(|until| now < until))
+    }
+
+    fn enqueue(&mut self, window_id: u64) {
+        if self.opening != Some(window_id)
+            && !self.pending.contains(&window_id)
+            && self.pending.len() < MAX_WINDOW_VIEWS
+        {
+            self.pending.push_back(window_id);
+        }
+    }
+
     /// Called only after the Host has attached this root. Subsequent native
     /// retirements do not end the watch: the application can briefly own no
     /// mapped HWND while recreating one. A deliberate last close ends it.
@@ -136,6 +165,18 @@ impl RelatedWindows {
         if core.retained.len() == 1 && !self.is_opening(Some(w.window_id)) {
             self.watches.clear();
             self.pending.clear();
+            self.desktop_seen.clear();
+            self.retried.clear();
+            self.desktop_active = false;
+            self.desktop_grace_until = None;
+        }
+        if !core.displays.is_empty() {
+            if !self.desktop_active {
+                self.desktop_seen = core.windows.iter().map(|win| win.window_id).collect();
+                self.desktop_active = true;
+            }
+            self.desktop_seen.insert(w.window_id);
+            self.desktop_grace_until = None;
         }
         if self.watches.iter().any(|watch| watch.instance.includes(w)) {
             return;
@@ -165,39 +206,153 @@ impl RelatedWindows {
         });
     }
 
-    fn observe_root(&mut self, w: &WindowInfo) {
-        let Some(watch) = self
+    /// Queue an existing unmapped independent window that just acquired remote
+    /// foreground while the user was interacting with a mapped window (for
+    /// example, double-clicking a `.txt` file in Explorer handing off to an
+    /// already-running background Notepad instance).
+    pub fn queue_activated(
+        &mut self,
+        core: &ClientCore,
+        window: &WindowInfo,
+        now: Instant,
+    ) -> bool {
+        if !self.sync(core)
+            || !self.desktop_following(core, now)
+            || window.role != WindowRole::Independent
+            || !window.visible
+            || window.minimized
+            || core
+                .retained
+                .values()
+                .any(|a| a.target.window_id() == Some(window.window_id))
+        {
+            return false;
+        }
+        self.desktop_seen.insert(window.window_id);
+        self.enqueue(window.window_id);
+        self.expects(window.window_id)
+    }
+
+    fn observe_root(&mut self, w: &WindowInfo, desktop_following: bool) {
+        let mut matched = false;
+        if let Some(watch) = self
             .watches
             .iter_mut()
             .find(|watch| watch.instance.includes(w))
-        else {
-            return;
-        };
-        if watch.seen.insert(w.window_id)
-            && w.role == WindowRole::Independent
-            && self.pending.len() < MAX_WINDOW_VIEWS
         {
-            self.pending.push_back(w.window_id);
+            matched = watch.seen.insert(w.window_id);
+        }
+        if desktop_following {
+            matched |= self.desktop_seen.insert(w.window_id);
+        }
+        if matched && w.role == WindowRole::Independent {
+            self.enqueue(w.window_id);
         }
     }
 
     pub fn observe(&mut self, core: &ClientCore, event: &ServerEvent) {
-        if !self.sync(core) || self.watches.is_empty() {
+        self.observe_at(core, event, Instant::now());
+    }
+
+    pub fn observe_at(&mut self, core: &ClientCore, event: &ServerEvent, now: Instant) {
+        if !self.sync(core) || (self.watches.is_empty() && !self.desktop_active) {
             return;
         }
+        if let ServerEvent::Displays { displays, .. } = event
+            && !displays.is_empty()
+            && !self.desktop_active
+            && core.retained.keys().any(|&id| !core.closing_view(id))
+        {
+            self.desktop_seen = core.windows.iter().map(|win| win.window_id).collect();
+            self.desktop_active = true;
+            self.desktop_grace_until = None;
+        }
+        if let ServerEvent::AttachmentRetired {
+            attachment,
+            reason: RetirementReason::SourceClosed,
+            ..
+        } = event
+            && self.desktop_active
+            && !core
+                .retained
+                .keys()
+                .any(|&id| id != *attachment && !core.closing_view(id))
+        {
+            self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
+        }
+        let desktop_following = self.desktop_following(core, now);
         match event {
-            ServerEvent::WindowOpened { window } => self.observe_root(window),
+            ServerEvent::WindowOpened { window } => self.observe_root(window, desktop_following),
             ServerEvent::Windows { windows, .. } => {
                 for w in windows {
-                    self.observe_root(w);
+                    self.observe_root(w, desktop_following);
                 }
             }
-            ServerEvent::WindowClosed { window_id } => self.pending.retain(|id| id != window_id),
+            ServerEvent::WindowClosed { window_id } => {
+                self.pending.retain(|id| id != window_id);
+                self.retried.remove(window_id);
+            }
+            ServerEvent::Error { request_id, .. } => {
+                if let Some(window_id) = core.pending_native_open(request_id.get())
+                    && self.can_retry_live_window(core, window_id, desktop_following)
+                    && self.retried.insert(window_id)
+                {
+                    if self.opening == Some(window_id) {
+                        self.opening = None;
+                    }
+                    self.enqueue(window_id);
+                }
+            }
+            ServerEvent::AttachmentRetired {
+                attachment,
+                reason: RetirementReason::Failure(_),
+                ..
+            } => {
+                if let Some(window_id) = core
+                    .retained
+                    .get(attachment)
+                    .and_then(|a| a.target.window_id())
+                    && self.can_retry_live_window(core, window_id, desktop_following)
+                    && self.retried.insert(window_id)
+                {
+                    if self.opening == Some(window_id) {
+                        self.opening = None;
+                    }
+                    self.enqueue(window_id);
+                }
+            }
             _ => {}
         }
     }
 
+    fn can_retry_live_window(
+        &self,
+        core: &ClientCore,
+        window_id: u64,
+        desktop_following: bool,
+    ) -> bool {
+        core.windows.iter().any(|w| {
+            w.window_id == window_id
+                && w.role == WindowRole::Independent
+                && w.visible
+                && !w.minimized
+                && (desktop_following
+                    || self.watches.iter().any(|watch| watch.instance.includes(w)))
+        })
+    }
+
     pub fn closing(&mut self, core: &ClientCore, attachment: u64) {
+        let has_other_live = core
+            .retained
+            .keys()
+            .any(|&id| id != attachment && !core.closing_view(id));
+        if !has_other_live {
+            self.desktop_active = false;
+            self.desktop_grace_until = None;
+            self.desktop_seen.clear();
+            self.retried.clear();
+            self.pending.clear();
+        }
         let Some(source) = core.retained.get(&attachment).and_then(|a| {
             core.windows
                 .iter()
@@ -218,13 +373,15 @@ impl RelatedWindows {
         if core.retained.len() >= MAX_WINDOW_VIEWS {
             self.pending.clear();
         }
+        let desktop_following = self.desktop_following(core, now);
         let mut next = None;
         self.pending.retain(|&id| {
             let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {
                 return false;
             };
             if w.role != WindowRole::Independent
-                || !self.watches.iter().any(|watch| watch.instance.includes(w))
+                || (!desktop_following
+                    && !self.watches.iter().any(|watch| watch.instance.includes(w)))
                 || core
                     .retained
                     .values()

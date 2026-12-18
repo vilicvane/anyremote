@@ -369,3 +369,26 @@ fn recovery_timeout_is_observable_and_does_not_emit_reset() {
         .unwrap();
     assert!(take_input(&mut core).is_empty());
 }
+
+#[test]
+fn hidden_or_minimized_owned_popup_does_not_satisfy_attached_foreground() {
+    let mut core = super::tests::active();
+    assert!(core.foreground());
+    core.windows[0].foreground = false;
+    assert!(!core.foreground());
+
+    let mut hidden_popup = crate::test_support::window(true, 1);
+    hidden_popup.window_id = 233;
+    hidden_popup.role = anyremote_session::WindowRole::Owned;
+    hidden_popup.parent_window_id = Some(20);
+    hidden_popup.visible = false;
+    core.windows.push(hidden_popup);
+    assert!(!core.foreground());
+
+    core.windows[1].visible = true;
+    core.windows[1].minimized = true;
+    assert!(!core.foreground());
+
+    core.windows[1].minimized = false;
+    assert!(core.foreground());
+}

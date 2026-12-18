@@ -117,9 +117,10 @@ enum PendingInput {
 #[derive(Clone, Copy)]
 struct ResumeAfterCleanup {
     /// Host epoch that was cleaned. Repeated observations of this same epoch
-    /// can tighten the mapping floor after the local sender has been invalidated.
+    /// can supply or tighten the mapping floor after the local sender has been
+    /// invalidated (for example, `Pending` text cleanup followed by `Complete`).
     epoch: u64,
-    mapping: u64,
+    mapping: Option<u64>,
     deadline: Instant,
     intent: ResumeIntent,
 }
@@ -366,6 +367,9 @@ impl ClientCore {
                 anyremote_session::ErrorCode::CleanupPending => {
                     "远端尚未完成上一次窗口操作，请稍后重试。"
                 }
+                _ if error.message == "this window already has a live view" => {
+                    "该窗口已有活动映射，或上一次连接正在清理，请稍后重试。"
+                }
                 _ => &error.message,
             };
             self.effects
@@ -391,6 +395,8 @@ impl ClientCore {
         }
         self.windows.iter().any(|w| {
             w.foreground
+                && w.visible
+                && !w.minimized
                 && crate::window_catalog::root(&self.windows, w.window_id).is_some_and(|root| {
                     Some(root) == self.attachment.as_ref().and_then(|a| a.target.window_id())
                 })
@@ -953,13 +959,16 @@ impl ClientCore {
             self.resume_after_cleanup = None;
             return Ok(());
         }
+        let Some(resume_mapping) = resume.mapping else {
+            return Ok(());
+        };
         let Some(attachment) = self.attachment.as_ref() else {
             return Ok(());
         };
         let Some(header) = header.filter(|header| header.attachment == attachment.id) else {
             return Ok(());
         };
-        if header.mapping_id <= resume.mapping
+        if header.mapping_id <= resume_mapping
             || !self.foreground()
             || !crate::input_gate::input_ready(&header.mapping)
             || matches!(resume.intent, ResumeIntent::Focus(focus) if !focus.matches(header, &self.windows))
@@ -975,7 +984,7 @@ impl ClientCore {
         self.flush_keys(now)?;
         self.control(0, Command::RequestKeyframe { attachment }, now)?;
         self.log(
-            json!({"event":"input_resume","attachment":attachment,"epoch":self.input.epoch(),"resume_after_mapping":resume.mapping,"presented_mapping":header.mapping_id}),
+            json!({"event":"input_resume","attachment":attachment,"epoch":self.input.epoch(),"resume_after_mapping":resume_mapping,"presented_mapping":header.mapping_id}),
         );
         Ok(())
     }
@@ -2047,7 +2056,7 @@ impl ClientCore {
                         if let Some(focus) = recovery {
                             self.resume_after_cleanup = Some(ResumeAfterCleanup {
                                 epoch: state.as_ref().map_or(0, |s| s.keyboard.epoch),
-                                mapping: self.observed_mapping,
+                                mapping: Some(self.observed_mapping),
                                 deadline: focus.deadline(),
                                 intent: ResumeIntent::Focus(focus),
                             });
@@ -2082,12 +2091,25 @@ impl ClientCore {
                         .resume_after_cleanup
                         .is_some_and(|resume| resume.epoch == state.keyboard.epoch);
                 if repeated_cleanup {
-                    if let Some(mapping) = resume_after_mapping {
+                    let viewer_unfocused = self
+                        .resume_after_cleanup
+                        .is_some_and(|r| matches!(r.intent, ResumeIntent::Viewer))
+                        && !self.input.focused();
+                    if viewer_unfocused {
+                        self.resume_after_cleanup = None;
+                    } else if let Some(mapping) = resume_after_mapping {
                         let resume = self
                             .resume_after_cleanup
                             .as_mut()
                             .expect("pending cleanup checked");
-                        resume.mapping = resume.mapping.max(*mapping);
+                        resume.mapping =
+                            Some(resume.mapping.map_or(*mapping, |old| old.max(*mapping)));
+                    } else if matches!(cleanup, Some(CleanupResult::Pending { .. }))
+                        && self
+                            .resume_after_cleanup
+                            .is_some_and(|r| r.mapping.is_none())
+                    {
+                        // Still waiting for terminal cleanup completion of this same epoch.
                     } else if !matches!(cleanup, Some(CleanupResult::Complete))
                         || !self
                             .resume_after_cleanup
@@ -2098,11 +2120,12 @@ impl ClientCore {
                 } else if self.input.snapshot(None, &state.keyboard.clone().into())? {
                     self.invalidate()?;
                     if self.input.focused()
-                        && let Some(mapping) = resume_after_mapping
+                        && (resume_after_mapping.is_some()
+                            || matches!(cleanup, Some(CleanupResult::Pending { .. })))
                     {
                         self.resume_after_cleanup = Some(ResumeAfterCleanup {
                             epoch: state.keyboard.epoch,
-                            mapping: *mapping,
+                            mapping: *resume_after_mapping,
                             deadline: now + Duration::from_secs(5),
                             intent: ResumeIntent::Viewer,
                         });

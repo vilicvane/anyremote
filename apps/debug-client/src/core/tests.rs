@@ -1602,3 +1602,51 @@ fn cleanup_pending_push_withdraws_a_previous_automatic_resume() {
         .unwrap();
     assert!(core.take_effects().is_empty());
 }
+
+#[test]
+fn pending_cleanup_followed_by_complete_resumes_focused_viewer_input() {
+    let mut core = active();
+    core.input.focus(true);
+    let (_, _, epoch) = reset(&mut core);
+    let now = Instant::now();
+    // Asynchronous text-service cleanup initially reports Pending without a mapping floor.
+    core.server(
+        ServerEvent::InputState {
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Pending { error: error() }),
+            resume_after_mapping: None,
+        },
+        now,
+    )
+    .unwrap();
+    core.take_effects();
+    core.resume_input(Some(&header(5, 1)), now).unwrap();
+    assert!(core.take_effects().is_empty());
+
+    // Once terminal cleanup completes for that same epoch, automatic resume arms and fires.
+    core.server(
+        ServerEvent::InputState {
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Complete),
+            resume_after_mapping: Some(5),
+        },
+        now,
+    )
+    .unwrap();
+    core.resume_input(Some(&header(5, 1)), now).unwrap();
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Input(_)))
+    );
+    core.resume_input(Some(&header(6, 1)), now).unwrap();
+    let requests = core
+        .take_effects()
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Input(_)))
+        .count();
+    assert_eq!(requests, 1);
+}

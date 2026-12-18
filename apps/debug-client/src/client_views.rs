@@ -184,6 +184,7 @@ impl Client {
         if !matches!(
             event,
             ServerEvent::WindowOpened { .. }
+                | ServerEvent::WindowChanged { .. }
                 | ServerEvent::WindowClosed { .. }
                 | ServerEvent::Windows { .. }
                 | ServerEvent::AttachmentRetired { .. }
@@ -219,8 +220,26 @@ impl Client {
             .find(|w| w.window_id == window.window_id);
         if previous.is_some_and(|w| w.foreground) != window.foreground {
             let local = self.focused_mapping();
-            if window.foreground && self.views.related.expects(window.window_id) && local.is_some()
-            {
+            let active_local = local.filter(|_| {
+                self.views.follow.settled == local
+                    || (self.core.input.synchronized()
+                        && !self.core.input.arming()
+                        && self.core.foreground())
+            });
+            if active_local.is_some() {
+                self.views.follow.update(local, true);
+            }
+            if window.foreground && active_local.is_some() {
+                self.views
+                    .related
+                    .queue_activated(&self.core, window, Instant::now());
+            }
+            let tracked_target = self.views.related.expects(window.window_id)
+                || self.core.retained.values().any(|a| {
+                    Some(a.connection_id) == self.core.connection_id
+                        && a.target.window_id() == Some(window.window_id)
+                });
+            if window.foreground && tracked_target && local.is_some() {
                 self.views.follow.update(local, true);
             }
             self.views.follow.observe(local);

@@ -71,6 +71,17 @@ impl ClientCore {
         self.submit_view(0, connection, action, now)
     }
 
+    pub(crate) fn pending_native_open(&self, request_id: u64) -> Option<u64> {
+        let pending = self.pending.get(&request_id)?;
+        if !pending.ids.contains(&0) {
+            return None;
+        }
+        match pending.view?.action {
+            ViewAction::OpenWindow(window_id) => Some(window_id),
+            ViewAction::Select(_) | ViewAction::Close(_) => None,
+        }
+    }
+
     fn submit_view(
         &mut self,
         id: u64,
@@ -684,5 +695,144 @@ mod tests {
         );
         assert!(follow.is_opening(Some(88)));
         assert_eq!(follow.opening_origin(&torn_out), Some([-1640, 220]));
+    }
+
+    #[test]
+    fn desktop_authorized_standalone_session_auto_attaches_cross_app_and_activated_windows() {
+        let mut core = super::super::tests::active();
+        core.workspace_displays = true;
+        core.displays.push(DisplayInfo {
+            display_id: 1,
+            revision: 1,
+            name: "DISPLAY1".into(),
+            primary: true,
+            dpi: 96,
+            bounds: [0, 0, 1920, 1080],
+        });
+        let preexisting = WindowInfo {
+            window_id: 40,
+            app_id: 8,
+            process_id: 800,
+            process_start_time: Some(888),
+            foreground: false,
+            ..core.windows[0].clone()
+        };
+        core.update_window(&preexisting);
+        let source = core.attachment.clone().unwrap();
+        core.retained.insert(source.id, source);
+
+        let mut follow = RelatedWindows::default();
+        follow.attached(&core, &core.windows[0]);
+
+        // Pre-existing unmapped background window stays unmapped on directory refresh.
+        let snapshot = core.windows.clone();
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::Windows {
+                request_id: RequestId::new(90).unwrap(),
+                windows: snapshot,
+            },
+        );
+        assert!(!core.view_transition(), "pre-existing background window");
+
+        // Brand-new cross-app window (e.g. Notepad opened from File Explorer) auto-attaches.
+        let mut notepad = WindowInfo {
+            window_id: 55,
+            app_id: 9,
+            process_id: 900,
+            process_start_time: Some(999),
+            geometry: anyremote_session::Geometry {
+                client: [240, 160, 1140, 760],
+                ..core.windows[0].geometry.clone()
+            },
+            visible: false,
+            ..core.windows[0].clone()
+        };
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: notepad.clone(),
+            },
+        );
+        assert!(!core.view_transition(), "hidden at birth");
+
+        notepad.visible = true;
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowChanged {
+                window: notepad.clone(),
+                root_translation: None,
+            },
+        );
+        assert!(follow.is_opening(Some(55)));
+        assert_eq!(follow.opening_origin(&notepad), Some([240, 160]));
+        let wire = core.wire;
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::Attached {
+                request_id: RequestId::new(wire).unwrap(),
+                attachment: Attachment {
+                    id: 11,
+                    connection_id: 1,
+                    target: ViewTarget::Window {
+                        app_id: 9,
+                        window_id: 55,
+                    },
+                },
+                view: ViewInfo::Window(notepad),
+                selected: false,
+            },
+        );
+        let _ = core.take_effects();
+
+        // Single-instance handoff to the pre-existing unmapped window queues OpenWindow.
+        let now = Instant::now();
+        let mut activated = preexisting;
+        activated.foreground = true;
+        core.update_window(&activated);
+        assert!(follow.queue_activated(&core, &activated, now));
+        follow.advance(&mut core, now).unwrap();
+        assert!(follow.is_opening(Some(40)));
+
+        // Transient attach failure on a live window retries at most once.
+        let first_attempt = core.wire;
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::Error {
+                request_id: RequestId::new(first_attempt).unwrap(),
+                attachment: None,
+                error: anyremote_session::Failure {
+                    code: anyremote_session::ErrorCode::CleanupPending,
+                    message: "media worker configuration timed out".into(),
+                },
+            },
+        );
+        assert!(
+            follow.is_opening(Some(40)),
+            "queued one automatic retry for live window"
+        );
+        let second_attempt = core.wire;
+        assert_ne!(first_attempt, second_attempt);
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::Error {
+                request_id: RequestId::new(second_attempt).unwrap(),
+                attachment: None,
+                error: anyremote_session::Failure {
+                    code: anyremote_session::ErrorCode::CleanupPending,
+                    message: "persistent failure".into(),
+                },
+            },
+        );
+        assert!(
+            !follow.is_opening(Some(40)) && !follow.expects(40),
+            "bounded to one retry"
+        );
     }
 }
