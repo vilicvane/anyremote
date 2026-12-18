@@ -364,7 +364,7 @@ impl WindowStream {
             .context("layout root is absent from the retained mapping")?;
         let live = self.root.snapshot()?;
         ensure!(
-            live.owner.is_none() && live.visible && live.enabled && !live.minimized,
+            live.owner == before.owner && live.visible && live.enabled && !live.minimized,
             "layout needs a visible independent window"
         );
         ensure!(

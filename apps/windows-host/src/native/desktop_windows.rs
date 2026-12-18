@@ -195,20 +195,101 @@ fn has_extent_or_minimized(snapshot: &anyremote_windows_control::WindowSnapshot)
     snapshot.minimized || (snapshot.window.width() > 0 && snapshot.window.height() > 0)
 }
 
+pub(crate) fn is_interactive_system_dialog(
+    class_name: &str,
+    extended_style: WINDOW_EX_STYLE,
+) -> bool {
+    extended_style.0 & WS_EX_NOACTIVATE.0 == 0
+        && matches!(class_name, "Open With" | "Credential Dialog Xaml Host")
+}
+
+pub(crate) fn has_hidden_stub_owner_chain(
+    window: &DiscoveredWindow,
+    desktop: &DesktopSnapshot,
+    by_hwnd: &HashMap<usize, &DiscoveredWindow>,
+    mut is_retained_root: impl FnMut(u64) -> bool,
+) -> bool {
+    if window.extended_style.0 & WS_EX_APPWINDOW.0 == 0 {
+        return false;
+    }
+    let Some(mut cursor) = window.snapshot.owner else {
+        return false;
+    };
+    let mut visited = HashSet::from([window.snapshot.hwnd.0 as usize]);
+    loop {
+        if !visited.insert(cursor.0 as usize)
+            || desktop.unavailable.iter().any(|gap| gap.hwnd == cursor)
+        {
+            return false;
+        }
+        let Some(&owner) = by_hwnd.get(&(cursor.0 as usize)) else {
+            return false;
+        };
+        if (owner.snapshot.visible && has_extent_or_minimized(&owner.snapshot))
+            || is_retained_root(owner.target.id().value())
+        {
+            return false;
+        }
+        let Some(next) = owner.snapshot.owner else {
+            break;
+        };
+        cursor = next;
+    }
+    window.root_owner == cursor
+}
+
+#[cfg(test)]
 fn ordinary(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWND) -> bool {
+    ordinary_with_owner_mode(window, false, shell_pid, shell, desktop)
+}
+
+fn ordinary_with_owner_mode(
+    window: &DiscoveredWindow,
+    stub_owned_app: bool,
+    shell_pid: u32,
+    shell: HWND,
+    desktop: HWND,
+) -> bool {
     let snapshot = &window.snapshot;
     snapshot.visible
         && has_extent_or_minimized(snapshot)
-        && snapshot.owner.is_none()
+        && ((snapshot.owner.is_none() && window.root_owner == snapshot.hwnd) || stub_owned_app)
         && window.root == snapshot.hwnd
-        && window.root_owner == snapshot.hwnd
         && window.style.0 & WS_CHILD.0 == 0
-        && window.extended_style.0 & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+        && window.extended_style.0 & WS_EX_NOACTIVATE.0 == 0
+        && (window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0
+            || is_interactive_system_dialog(&window.class_name, window.extended_style))
         && snapshot.hwnd != shell
         && snapshot.hwnd != desktop
         && !matches!(
             window.class_name.as_str(),
             "#32768" | "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
+        )
+        && !(shell_pid != 0
+            && snapshot.pid == shell_pid
+            && matches!(
+                window.class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "EdgeUiInputTopWndClass"
+            ))
+}
+
+fn owned_popup(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWND) -> bool {
+    let snapshot = &window.snapshot;
+    snapshot.visible
+        && snapshot.window.width() > 0
+        && snapshot.window.height() > 0
+        && (snapshot.owner.is_some() || window.class_name == "#32768")
+        && window.root == snapshot.hwnd
+        && window.style.0 & WS_CHILD.0 == 0
+        && snapshot.hwnd != shell
+        && snapshot.hwnd != desktop
+        && !matches!(
+            window.class_name.as_str(),
+            "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
         )
         && !(shell_pid != 0
             && snapshot.pid == shell_pid
@@ -236,7 +317,7 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
 
 fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
     const STYLE_MASK: u32 = WS_CHILD.0;
-    const EXTENDED_MASK: u32 = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+    const EXTENDED_MASK: u32 = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0;
     let target = &window.target;
     target.validate()?;
     let current_style = style(target.hwnd(), GWL_STYLE)? & STYLE_MASK;
@@ -339,28 +420,53 @@ pub(crate) fn permits_drag_landing(
     Ok(permitted && alive(&process)?)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DesktopEligible {
+    pub roots: HashSet<u64>,
+    pub owned: HashSet<u64>,
+}
+
 /// Return eligible IDs from this exact tracker observation. Minimized ordinary
 /// roots remain eligible; this is catalog admission, never an input/capture grant.
 /// Other desktop/logon and inaccessible windows are omitted. An uncertain new
 /// candidate grants nothing; an already published strong root's StateChanged
 /// defers the transaction through the actor's bounded recovery instead of
 /// publishing a false closure. `tracker` must be this actor's tracker.
+#[cfg(test)]
 pub(crate) fn roots(
     tracker: &WindowTracker,
     desktop: &DesktopSnapshot,
     was_published: impl Fn(u64) -> bool,
 ) -> Result<HashSet<u64>> {
-    // SAFETY: borrowed current process pseudo-handle, never closed here.
-    let ours = login(unsafe { GetCurrentProcess() })?;
-    roots_for_login(tracker, desktop, &ours, was_published)
+    Ok(eligible(tracker, desktop, was_published)?.roots)
 }
 
+#[cfg(test)]
 fn roots_for_login(
     tracker: &WindowTracker,
     desktop: &DesktopSnapshot,
     ours: &Login,
     was_published: impl Fn(u64) -> bool,
 ) -> Result<HashSet<u64>> {
+    Ok(eligible_for_login(tracker, desktop, ours, was_published)?.roots)
+}
+
+pub(crate) fn eligible(
+    tracker: &WindowTracker,
+    desktop: &DesktopSnapshot,
+    was_published: impl Fn(u64) -> bool,
+) -> Result<DesktopEligible> {
+    // SAFETY: borrowed current process pseudo-handle, never closed here.
+    let ours = login(unsafe { GetCurrentProcess() })?;
+    eligible_for_login(tracker, desktop, &ours, was_published)
+}
+
+fn eligible_for_login(
+    tracker: &WindowTracker,
+    desktop: &DesktopSnapshot,
+    ours: &Login,
+    was_published: impl Fn(u64) -> bool,
+) -> Result<DesktopEligible> {
     for gap in &desktop.unavailable {
         // A naked HWND is not publication identity. Tracking recovers the
         // still-retained lifetime or creates a new ID after reuse, which
@@ -380,9 +486,18 @@ fn roots_for_login(
     // SAFETY: read-only optional shell identity; absent shell retains PID 0.
     unsafe { GetWindowThreadProcessId(shell, Some(&mut shell_pid)) };
     let mut processes: HashMap<u32, Result<Option<ProcessLease>>> = HashMap::new();
-    let mut result = HashSet::new();
+    let by_hwnd: HashMap<usize, &DiscoveredWindow> = desktop
+        .windows
+        .iter()
+        .map(|window| (window.target.hwnd().0 as usize, window))
+        .collect();
+    let mut result = DesktopEligible::default();
     for window in &desktop.windows {
-        if !ordinary(window, shell_pid, shell, desktop_hwnd) {
+        let stub_owned_app = has_hidden_stub_owner_chain(window, desktop, &by_hwnd, &was_published);
+        let is_root =
+            ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd);
+        let is_owned = !is_root && owned_popup(window, shell_pid, shell, desktop_hwnd);
+        if !is_root && !is_owned {
             continue;
         }
         // Ordinary observations hit this tracker's existing lifetime registry:
@@ -420,7 +535,11 @@ fn roots_for_login(
         }
         match unchanged(window) {
             Ok(true) => {
-                result.insert(window.target.id().value());
+                if is_root {
+                    result.roots.insert(window.target.id().value());
+                } else {
+                    result.owned.insert(window.target.id().value());
+                }
             }
             Ok(false) => {}
             Err(error) => rejected(error.as_ref(), was_published(window.target.id().value()))?,

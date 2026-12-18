@@ -111,6 +111,7 @@ fn owned_popup(fixture: &mut Fixture, index: usize) -> Window {
             app_name: None,
             parent: Some(root.id().value()),
             role: WindowRole::Owned,
+            no_activate: false,
             z_order: u32::MAX,
         },
     );

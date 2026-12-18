@@ -398,3 +398,54 @@ fn another_private_desktop_is_not_an_enumeration_or_tracking_source() {
         );
     });
 }
+
+#[test]
+fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popups() {
+    run(|| {
+        // Hidden StubWindow32-style dummy owner + WS_EX_APPWINDOW property sheet.
+        let hidden_stub = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let props_sheet = Fixture::new(
+            WS_POPUP | WS_CAPTION | WS_VISIBLE,
+            WS_EX_APPWINDOW,
+            Some(hidden_stub.0),
+        );
+        let child_popup = Fixture::new(WS_POPUP | WS_VISIBLE, WS_EX_APPWINDOW, Some(props_sheet.0));
+        // Owned popup without WS_EX_APPWINDOW under a hidden stub stays ineligible as a root.
+        let non_app_owned = Fixture::new(
+            WS_POPUP | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(hidden_stub.0),
+        );
+        let tracker = WindowTracker::new().unwrap();
+        let (snapshot, _) = observed(&tracker);
+        let grant = eligible(&tracker, &snapshot, |_| false).unwrap();
+
+        let stub_id = selected(&snapshot, hidden_stub.0).target.id().value();
+        let props_id = selected(&snapshot, props_sheet.0).target.id().value();
+        let child_id = selected(&snapshot, child_popup.0).target.id().value();
+        let non_app_id = selected(&snapshot, non_app_owned.0).target.id().value();
+
+        assert_eq!(grant.roots, HashSet::from([props_id]));
+        assert!(grant.owned.contains(&child_id));
+        assert!(!grant.roots.contains(&stub_id));
+        assert!(!grant.roots.contains(&non_app_id));
+
+        let mut catalog = crate::family::Catalog::default();
+        let obs = catalog
+            .observe(snapshot, Some(&grant), &HashSet::new())
+            .unwrap();
+        catalog.apply(obs);
+        assert_eq!(
+            catalog.members[&props_id].role,
+            anyremote_session::WindowRole::Independent
+        );
+        assert_eq!(catalog.members[&props_id].parent, None);
+        assert_eq!(
+            catalog.members[&child_id].role,
+            anyremote_session::WindowRole::Owned
+        );
+        assert_eq!(catalog.members[&child_id].parent, Some(props_id));
+        assert!(!catalog.members.contains_key(&stub_id));
+        assert!(!catalog.members.contains_key(&non_app_id));
+    });
+}

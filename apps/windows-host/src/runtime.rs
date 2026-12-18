@@ -1107,14 +1107,7 @@ impl Runtime {
                     .as_ref()
                     .context("attachment is no longer active")?;
                 let members = self.catalog.family(active.window_id()?)?;
-                let target = members
-                    .iter()
-                    .find(|m| m.snapshot.enabled && m.snapshot.foreground)
-                    .or_else(|| {
-                        members.iter().find(|m| {
-                            m.snapshot.enabled && m.role != anyremote_session::WindowRole::Menu
-                        })
-                    })
+                let target = crate::family::select_activation_target(&members)
                     .context("window family has no activatable surface")?
                     .target
                     .clone();
@@ -2024,9 +2017,9 @@ impl Runtime {
         let result = (|| -> Result<()> {
             let desktop = discover(&self.tracker)?;
             let revision = desktop.revision;
-            let roots = desktop_revision
+            let desktop_grant = desktop_revision
                 .map(|_| {
-                    native::desktop_windows::roots(&self.tracker, &desktop, |id| {
+                    native::desktop_windows::eligible(&self.tracker, &desktop, |id| {
                         self.catalog.is_desktop_member(id)
                     })
                 })
@@ -2041,7 +2034,9 @@ impl Runtime {
                 .chain(self.parallel.parked.values().map(|v| &v.identity))
                 .filter_map(|identity| identity.target.window_id())
                 .collect();
-            let observation = self.catalog.observe(desktop, roots.as_ref(), &mapped)?;
+            let observation = self
+                .catalog
+                .observe(desktop, desktop_grant.as_ref(), &mapped)?;
             let directory = observation.directory()?;
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
@@ -2237,7 +2232,9 @@ impl Runtime {
         };
         let previous = root.snapshot.clone();
         let members = self.catalog.family(window_id)?;
-        let foreground = members.iter().any(|m| m.snapshot.foreground);
+        let foreground = members
+            .iter()
+            .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.snapshot.foreground);
         if active.view.window()?.family_foreground && !foreground {
             self.release_view();
         }

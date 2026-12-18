@@ -140,6 +140,7 @@ impl Configured {
                     app_name: None,
                     parent: None,
                     role: WindowRole::Independent,
+                    no_activate: false,
                     z_order: index as u32,
                 })
             })

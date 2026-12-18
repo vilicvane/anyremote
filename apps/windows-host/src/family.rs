@@ -95,7 +95,12 @@ fn granted_roots(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
 
 /// Follow only current owner edges. A changed owner cannot retain the old
 /// family's input or capture authority.
-fn admit_owned(facts: &[Facts], grants: &[Grant], admitted: &mut HashMap<u64, Relation>) {
+fn admit_owned(
+    facts: &[Facts],
+    grants: &[Grant],
+    desktop_owned: Option<&HashSet<u64>>,
+    admitted: &mut HashMap<u64, Relation>,
+) {
     let mut children: HashMap<u64, Vec<&Facts>> = HashMap::new();
     let mut pending = Vec::new();
     for fact in facts {
@@ -107,11 +112,12 @@ fn admit_owned(facts: &[Facts], grants: &[Grant], admitted: &mut HashMap<u64, Re
     }
     while let Some((parent, app_id)) = pending.pop() {
         for &fact in children.get(&parent.id).into_iter().flatten() {
-            let same_process = parent.pid == fact.pid;
+            let same_process = parent.pid == fact.pid || parent.hosted_pid == fact.pid;
             let same_job = grants
                 .iter()
                 .any(|grant| grant.app_id == app_id && grant.managed.contains(&fact.pid));
-            if !same_process && !same_job {
+            let same_desktop_login = desktop_owned.is_some_and(|owned| owned.contains(&fact.id));
+            if !same_process && !same_job && !same_desktop_login {
                 continue;
             }
             admitted.insert(
@@ -139,12 +145,26 @@ pub(crate) struct Member {
     pub app_name: Option<String>,
     pub parent: Option<u64>,
     pub role: WindowRole,
+    pub no_activate: bool,
     pub z_order: u32,
 }
 
 impl Member {
+    pub fn activatable(&self) -> bool {
+        self.snapshot.visible
+            && self.snapshot.enabled
+            && self.role != WindowRole::Menu
+            && !self.no_activate
+    }
+
     pub fn info(&self) -> Result<WindowInfo> {
         let monitor_dpi = native::monitor_dpi(&self.target)?;
+        let raw_title = native::title(&self.target)?;
+        let title = if raw_title.trim().is_empty() && self.role == WindowRole::Independent {
+            self.app_name.clone().unwrap_or(raw_title)
+        } else {
+            raw_title
+        };
         Ok(WindowInfo {
             window_id: self.target.id().value(),
             app_id: self.app_id,
@@ -153,7 +173,7 @@ impl Member {
             frame: (self.role == WindowRole::Independent)
                 .then(|| crate::window_frame::read(&self.target, &self.snapshot, monitor_dpi))
                 .flatten(),
-            title: native::title(&self.target)?,
+            title,
             app_name: self.app_name.clone(),
             process_id: self.snapshot.pid,
             process_start_time: self.target.process_start_time(),
@@ -348,6 +368,11 @@ impl Catalog {
             .seeds
             .insert(target.id().value());
         let app_name = self.app_names.borrow_mut().resolve(&target, &snapshot);
+        // SAFETY: read-only style query on a tracked handle whose identity is validated below.
+        let no_activate = (unsafe { GetWindowLongPtrW(target.hwnd(), GWL_EXSTYLE) } as u32
+            & WS_EX_NOACTIVATE.0)
+            != 0;
+        target.validate()?;
         self.members.insert(
             target.id().value(),
             Member {
@@ -357,6 +382,7 @@ impl Catalog {
                 app_name,
                 parent: None,
                 role: WindowRole::Independent,
+                no_activate,
                 z_order: u32::MAX,
             },
         );
@@ -366,9 +392,11 @@ impl Catalog {
     pub fn observe(
         &self,
         desktop: DesktopSnapshot,
-        desktop_roots: Option<&HashSet<u64>>,
+        desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
         mapped: &HashSet<u64>,
     ) -> Result<Observation> {
+        let desktop_roots = desktop_grant.map(|grant| &grant.roots);
+        let desktop_owned = desktop_grant.map(|grant| &grant.owned);
         let old: HashSet<_> = self.members.keys().copied().collect();
         let observed: HashSet<_> = desktop
             .windows
@@ -409,6 +437,11 @@ impl Catalog {
             .iter()
             .map(|window| (window.target.hwnd().0 as usize, window.target.id().value()))
             .collect();
+        let by_window_hwnd: HashMap<usize, &_> = desktop
+            .windows
+            .iter()
+            .map(|window| (window.target.hwnd().0 as usize, window))
+            .collect();
         let mut facts = Vec::new();
         for window in &desktop.windows {
             let id = window.target.id().value();
@@ -448,18 +481,40 @@ impl Catalog {
             let cloaked_uwp_frame = !explicit
                 && window.class_name == "ApplicationFrameWindow"
                 && is_window_cloaked(window.target.hwnd());
+            let stub_owned_app = !menu
+                && native::desktop_windows::has_hidden_stub_owner_chain(
+                    window,
+                    &desktop,
+                    &by_window_hwnd,
+                    |owner_id| {
+                        old.contains(&owner_id)
+                            || self.desktop_apps.contains_key(&owner_id)
+                            || self
+                                .applications
+                                .values()
+                                .any(|app| app.seeds.contains(&owner_id))
+                    },
+                );
             facts.push(Facts {
                 id,
                 pid: window.snapshot.pid,
                 hosted_pid,
-                parent: owner.and_then(|owner| by_handle.get(&(owner.0 as usize)).copied()),
+                parent: if stub_owned_app {
+                    None
+                } else {
+                    owner.and_then(|owner| by_handle.get(&(owner.0 as usize)).copied())
+                },
                 menu,
                 independent: !menu
                     && !hosted_core_surface
                     && !cloaked_uwp_frame
-                    && owner.is_none()
+                    && (owner.is_none() || stub_owned_app)
                     && window.style.0 & WS_CHILD.0 == 0
-                    && window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0,
+                    && (window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0
+                        || native::desktop_windows::is_interactive_system_dialog(
+                            &window.class_name,
+                            window.extended_style,
+                        )),
             });
         }
         let mut grants: Vec<_> = self
@@ -493,7 +548,7 @@ impl Catalog {
             &mut admitted,
             &mut next_app,
         )?;
-        admit_owned(&facts, &grants, &mut admitted);
+        admit_owned(&facts, &grants, desktop_owned, &mut admitted);
         // A former desktop root may now belong to another root as a popup.
         desktop_apps.retain(|window, app| admitted.get(window).is_none_or(|r| r.app_id == *app));
         desktop::fit_families(&mut admitted, &desktop_apps, mapped, &old)?;
@@ -519,6 +574,7 @@ impl Catalog {
                         app_name,
                         parent: relation.parent,
                         role: relation.role,
+                        no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0,
                         z_order: window.z_order,
                     },
                 );
@@ -597,6 +653,18 @@ impl Catalog {
         members.sort_by_key(|m| m.z_order);
         Ok(members)
     }
+}
+
+pub(crate) fn select_activation_target(members: &[Member]) -> Option<&Member> {
+    members
+        .iter()
+        .find(|m| !m.snapshot.minimized && m.snapshot.foreground && m.activatable())
+        .or_else(|| {
+            members
+                .iter()
+                .find(|m| !m.snapshot.minimized && m.activatable())
+        })
+        .or_else(|| members.iter().find(|m| m.activatable()))
 }
 
 fn descends(mut window: u64, root: u64, parent: impl Fn(u64) -> Option<u64>) -> bool {
@@ -678,7 +746,7 @@ mod tests {
     use super::*;
     fn admit(facts: &[Facts], grants: &[Grant]) -> HashMap<u64, Relation> {
         let mut roots = granted_roots(facts, grants);
-        admit_owned(facts, grants, &mut roots);
+        admit_owned(facts, grants, None, &mut roots);
         roots
     }
     #[test]
@@ -869,7 +937,7 @@ mod tests {
             &mut next,
         )
         .unwrap();
-        admit_owned(&facts, &grants, &mut roots);
+        admit_owned(&facts, &grants, None, &mut roots);
         assert_eq!(external, HashMap::from([(3, 12)]));
         assert_eq!(roots[&1].app_id, 10);
         assert_eq!(roots[&2].app_id, 11);
@@ -883,6 +951,18 @@ mod tests {
             }
         );
         assert!(!roots.contains_key(&5));
+        assert!(!roots.contains_key(&6));
+
+        let desktop_owned = HashSet::from([5]);
+        admit_owned(&facts, &grants, Some(&desktop_owned), &mut roots);
+        assert_eq!(
+            roots[&5],
+            Relation {
+                app_id: 12,
+                parent: Some(3),
+                role: WindowRole::Owned
+            }
+        );
         assert!(!roots.contains_key(&6));
     }
 

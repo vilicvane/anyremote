@@ -344,7 +344,9 @@ impl Runtime {
             identity: identity.clone(),
             target,
             previous: snapshot,
-            family_foreground: members.iter().any(|member| member.snapshot.foreground),
+            family_foreground: members.iter().any(|member| {
+                member.snapshot.visible && !member.snapshot.minimized && member.snapshot.foreground
+            }),
             stream,
             epoch_floor: 0,
         };

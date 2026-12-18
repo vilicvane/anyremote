@@ -345,9 +345,12 @@ fn current_grants_override_a_still_published_managed_or_desktop_member() {
         assert!(!seed.retains_root_grant(app + 1, &original, true));
 
         let mut desktop = Catalog::default();
-        let roots = std::collections::HashSet::from([id]);
+        let grant = crate::native::desktop_windows::DesktopEligible {
+            roots: std::collections::HashSet::from([id]),
+            owned: Default::default(),
+        };
         let observation = desktop
-            .observe(discover(), Some(&roots), &Default::default())
+            .observe(discover(), Some(&grant), &Default::default())
             .unwrap();
         desktop.apply(observation);
         let app = desktop.members[&id].app_id;

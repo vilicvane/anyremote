@@ -40,8 +40,8 @@ use windows::{
 /// Bounds genuinely wedged `CaptureService` or GPU driver calls while leaving
 /// headroom for on-demand worker startup plus D3D11/WGC/MFT initialization
 /// during multi-process application launches (such as Electron/Chromium).
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(8);
-const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(8);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
+const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_CAPACITY: usize = 8;
 const NOTICE_CAPACITY: usize = 32;

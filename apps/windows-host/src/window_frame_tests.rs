@@ -311,6 +311,7 @@ fn native_frame_metadata_only_leaves_the_independent_root_directory() {
         app_name: None,
         parent: None,
         role: anyremote_session::WindowRole::Independent,
+        no_activate: false,
         z_order: 0,
     };
     assert_eq!(member.info().unwrap().frame, Some(all(true)));
@@ -324,4 +325,91 @@ fn native_frame_metadata_only_leaves_the_independent_root_directory() {
     assert_eq!(member.info().unwrap().frame, None);
     member.role = anyremote_session::WindowRole::Menu;
     assert_eq!(member.info().unwrap().frame, None);
+}
+
+#[test]
+fn activation_selection_skips_hidden_and_no_activate_popups() {
+    let root_fx = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let popup_fx = Fixture::new(WS_POPUP, WS_EX_NOACTIVATE, Mode::System);
+    let dialog_fx = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let tracker = WindowTracker::new().unwrap();
+    let root_target = tracker.track(root_fx.hwnd).unwrap();
+    let popup_target = tracker.track(popup_fx.hwnd).unwrap();
+    let dialog_target = tracker.track(dialog_fx.hwnd).unwrap();
+
+    let mut root = crate::family::Member {
+        snapshot: snapshot(&root_target),
+        target: root_target,
+        app_id: 1,
+        app_name: None,
+        parent: None,
+        role: anyremote_session::WindowRole::Independent,
+        no_activate: false,
+        z_order: 2,
+    };
+    root.snapshot.visible = true;
+    root.snapshot.enabled = true;
+    root.snapshot.minimized = false;
+    root.snapshot.foreground = false;
+
+    let mut cached_popup = crate::family::Member {
+        snapshot: snapshot(&popup_target),
+        target: popup_target,
+        app_id: 1,
+        app_name: None,
+        parent: Some(root.target.id().value()),
+        role: anyremote_session::WindowRole::Owned,
+        no_activate: true,
+        z_order: 0,
+    };
+    cached_popup.snapshot.visible = true;
+    cached_popup.snapshot.enabled = true;
+    cached_popup.snapshot.minimized = false;
+    cached_popup.snapshot.foreground = true;
+
+    // Even when a WinUI PopupWindowSiteBridge is topmost or retains stale foreground,
+    // WS_EX_NOACTIVATE prevents selecting it as the SetForegroundWindow target.
+    let family = vec![cached_popup.clone(), root.clone()];
+    assert_eq!(
+        crate::family::select_activation_target(&family).map(|m| m.target.id()),
+        Some(root.target.id())
+    );
+
+    // An owned popup without WS_EX_NOACTIVATE that hid into a popup cache is also skipped.
+    cached_popup.no_activate = false;
+    cached_popup.snapshot.visible = false;
+    let family = vec![cached_popup.clone(), root.clone()];
+    assert_eq!(
+        crate::family::select_activation_target(&family).map(|m| m.target.id()),
+        Some(root.target.id())
+    );
+
+    // A visible, enabled owned dialog in front of the root is selected.
+    let mut dialog = crate::family::Member {
+        snapshot: snapshot(&dialog_target),
+        target: dialog_target,
+        app_id: 1,
+        app_name: None,
+        parent: Some(root.target.id().value()),
+        role: anyremote_session::WindowRole::Owned,
+        no_activate: false,
+        z_order: 1,
+    };
+    dialog.snapshot.visible = true;
+    dialog.snapshot.enabled = true;
+    dialog.snapshot.minimized = false;
+    dialog.snapshot.foreground = false;
+    let family = vec![cached_popup, dialog.clone(), root.clone()];
+    assert_eq!(
+        crate::family::select_activation_target(&family).map(|m| m.target.id()),
+        Some(dialog.target.id())
+    );
+
+    // Minimized root remains selectable when no unminimized surface exists.
+    root.snapshot.minimized = true;
+    let family = vec![root.clone()];
+    assert_eq!(
+        crate::family::select_activation_target(&family).map(|m| m.target.id()),
+        Some(root.target.id())
+    );
 }
